@@ -7,8 +7,10 @@
  * actually publish: a `service.health` envelope carries
  * `{service_id, signature, status, latency_ms}` on topic `host:<host_id>`
  * (`backend/app/services/discovery.py`), so the changed host comes from the
- * topic; and a `deployment.status` envelope omits `to_sha` when no commit was
- * resolved (`backend/app/services/deployments.py`). Both cases drive the real
+ * topic; and a `deployment.status` envelope carries `to_sha`, which the
+ * producer sends as `null` when no commit was resolved
+ * (`backend/app/services/deployments.py`) — an envelope that omits the key is
+ * still accepted. Both cases drive the real
  * module over the real `api/client.ts`, with only `fetch` and `WebSocket`
  * replaced by the hand-written doubles in `src/test/render.tsx` — AAP 0.5.4
  * pins no mocking library.
@@ -203,8 +205,9 @@ describe('stream push invalidation', () => {
     queryClient.setQueryData(queryKeys.deployment(DEPLOYMENT_ID), {});
     queryClient.setQueryData(queryKeys.host(HOST_ID), {});
 
-    // The shape `backend/app/services/deployments.py` publishes when no commit
-    // was resolved: `to_sha` is absent from `data`, not null.
+    // An envelope that omits `to_sha` still parses. The current producer
+    // (`backend/app/services/deployments.py`) always sends the key, as null
+    // when no commit was resolved, so this is the tolerated older shape.
     const envelope: StreamEnvelope = {
       v: 1,
       type: 'deployment.status',

@@ -204,11 +204,13 @@ export interface ServiceHealthPayload {
 
 /**
  * `deployment.status` payload: a deployment or rollback changed status. The
- * envelope carries the `deployment_id`, the `host_id` and the new `status`, and
- * `to_sha` only when a commit was resolved: the producer omits the key when
- * there is none rather than sending null, which is the same optional member the
+ * envelope carries the `deployment_id`, the `host_id`, the new `status` and
+ * `to_sha`, which the producer always publishes and sends as `null` when no
+ * commit was resolved, so a consumer reads `null` rather than `undefined`. The
+ * member is declared optional because it is the same optional member the
  * `status` frame of `WS /api/v1/deployments/{id}/stream` declares for that
- * event (`DeploymentStreamFrame`, plan 0.7.3).
+ * event (`DeploymentStreamFrame`, plan 0.7.3), and an envelope that omits it
+ * still has to validate.
  */
 export interface DeploymentStatusPayload {
   deployment_id: number;

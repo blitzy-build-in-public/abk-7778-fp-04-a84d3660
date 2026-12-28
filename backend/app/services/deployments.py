@@ -44,10 +44,12 @@ has to be durable here — the same boundary ``app.api.deps`` commits the agent-
 revocation at. A refusal's ``denied`` audit row is committed for the same reason: a
 trail that rolled back with the request would show no evidence the gate held.
 
-Two envelope types are published to the realtime hub on ``deploy:<deployment_id>``:
-``deployment.status`` for the lifecycle transitions the plan names (plan 0.4.5), and
-``deployment.output`` for each streamed line, so a connection subscribed to the topic
-sees the same progress a :func:`stream` reader does.
+One envelope type is published to the realtime hub on ``deploy:<deployment_id>``:
+``deployment.status`` for the lifecycle transitions the plan names — one of the eight
+types the dashboard stream carries (plan 0.4.5). A streamed line is not one of those
+eight and never reaches the hub: it travels to its reader only over the deployment
+progress socket ``WS /api/v1/deployments/{id}/stream``, which reads the same
+in-process broadcast :func:`stream` does (plan 0.7.3).
 
 State in this module is single-process by design (plan 0.9.2): the running tasks
 and the per-deployment broadcast live in this process's memory, the same assumption
@@ -617,22 +619,29 @@ def _prune_channels() -> None:
 def _publish_output(
     deployment_id: int, line: str, stream_kind: Literal["stdout", "stderr"]
 ) -> DeploymentStreamFrame:
-    """Broadcast one output line to attached readers and the realtime hub."""
+    """Broadcast one output line to the :func:`stream` readers attached to the run.
+
+    Only the in-process broadcast is written: per-line output belongs to the deployment
+    progress socket (plan 0.7.3), not to the dashboard stream.
+    """
     text = line[:_MAX_LINE_CHARS]
     frame = DeploymentStreamFrame(type="output", line=text, stream=stream_kind)
     channel = _channels.get(deployment_id)
     if channel is not None:
         channel.publish(frame)
-    realtime.publish(
-        _deploy_topic(deployment_id),
-        "deployment.output",
-        {"deployment_id": deployment_id, "line": text, "stream": stream_kind},
-    )
+    # No realtime.publish here: the hub carries exactly the eight envelope types plan
+    # 0.4.5 fixes, and an output line is not one of them — the browser would drop a
+    # ninth type as unknown, losing every line.
     return frame
 
 
 def _publish_terminal(deployment_id: int, host_id: str, outcome: _Outcome) -> DeploymentStreamFrame:
-    """Close the broadcast with the terminal status frame and tell the hub."""
+    """Close the broadcast with the terminal status frame and tell the hub.
+
+    ``to_sha`` is published unconditionally, as JSON ``null`` when no commit landed: the
+    dashboard's ``deployment.status`` payload declares it a required member, so a
+    consumer must read ``null`` there rather than ``undefined``.
+    """
     frame = DeploymentStreamFrame(
         type="status",
         status=outcome.status,
@@ -641,14 +650,16 @@ def _publish_terminal(deployment_id: int, host_id: str, outcome: _Outcome) -> De
     channel = _channels.get(deployment_id)
     if channel is not None:
         channel.publish(frame)
-    data: dict[str, Any] = {
-        "deployment_id": deployment_id,
-        "status": outcome.status,
-        "host_id": host_id,
-    }
-    if outcome.to_sha is not None:
-        data["to_sha"] = outcome.to_sha
-    realtime.publish(_deploy_topic(deployment_id), "deployment.status", data)
+    realtime.publish(
+        _deploy_topic(deployment_id),
+        "deployment.status",
+        {
+            "deployment_id": deployment_id,
+            "status": outcome.status,
+            "host_id": host_id,
+            "to_sha": outcome.to_sha,
+        },
+    )
     return frame
 
 
@@ -1108,6 +1119,9 @@ async def start_deploy(
             "deployment_id": deployment_id,
             "status": DeploymentStatus.running.value,
             "host_id": host_id,
+            # No commit has landed yet; the key stays present because the dashboard's
+            # payload declares it a required member.
+            "to_sha": None,
         },
     )
     logger.info(
@@ -1511,6 +1525,8 @@ async def rollback(
             "deployment_id": new_id,
             "status": DeploymentStatus.running.value,
             "host_id": host_id,
+            # No commit has landed yet; the terminal frame reports the one that did.
+            "to_sha": None,
             "rollback_of": deployment_id,
         },
     )

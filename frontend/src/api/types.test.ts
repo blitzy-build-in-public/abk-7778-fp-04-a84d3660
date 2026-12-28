@@ -16,9 +16,10 @@
  * `ServiceHealthPayload` carries only the `service_id`, `signature`, `status`
  * and `latency_ms` the `service.health` producer publishes on topic
  * `host:<host_id>` (`backend/app/services/discovery.py`), and
- * `DeploymentStatusPayload` leaves `to_sha` optional because its producer
- * omits the key when no commit was resolved
- * (`backend/app/services/deployments.py`).
+ * `DeploymentStatusPayload` carries `to_sha` optional-nullable: its producer
+ * always publishes the key and sends `null` when no commit was resolved
+ * (`backend/app/services/deployments.py`), while an envelope that omits it
+ * still validates.
  *
  * The assertions are type-level only, so `npm run typecheck` (`tsc --noEmit`)
  * is what checks them; the test runner executes each as a no-op.
@@ -95,7 +96,7 @@ describe('dashboard wire contract', () => {
     expectTypeOf<ServiceHealthPayload['latency_ms']>().toEqualTypeOf<number | null>();
   });
 
-  it('leaves deployment.status to_sha optional, as the producer omits the key', () => {
+  it('keeps deployment.status to_sha optional-nullable beside the null the producer sends', () => {
     expectTypeOf<keyof DeploymentStatusPayload>().toEqualTypeOf<
       'deployment_id' | 'host_id' | 'status' | 'to_sha'
     >();

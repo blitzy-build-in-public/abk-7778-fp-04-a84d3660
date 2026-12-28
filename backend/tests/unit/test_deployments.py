@@ -594,6 +594,7 @@ async def test_start_deploy_records_a_running_row_an_open_audit_row_and_a_run_ke
                 "deployment_id": accepted.deployment_id,
                 "status": "running",
                 "host_id": HOST_ID,
+                "to_sha": None,
             },
         )
     ]
@@ -890,7 +891,9 @@ async def test_execute_publishes_the_run_and_records_its_outcome(
     assert terminal[1] == "deployment.status"
     assert terminal[2]["status"] == "succeeded"
     assert terminal[2]["to_sha"] == SHA_TWO
-    assert any(call[1] == "deployment.output" for call in published)
+    # The hub carries only the eight envelope types plan 0.4.5 fixes: the two output
+    # lines publish nothing, so the run's start and end are all that reached it.
+    assert [call[1] for call in published] == ["deployment.status", "deployment.status"]
 
     audits = [sql for sql in store.updates if sql.startswith("UPDATE host_actions")]
     assert len(audits) == 1
@@ -1145,6 +1148,7 @@ async def test_rollback_records_a_new_row_with_the_shas_reversed(
 
     assert fake_hub.known == [response.deployment_id]
     assert published[0][2]["rollback_of"] == original.id
+    assert published[0][2]["to_sha"] is None
 
     await _wait_for_stream(fake_registry)
     assert fake_registry.stream_ops == ["deploy.rollback"]
@@ -1318,6 +1322,35 @@ async def test_stream_relays_a_live_run_and_ends_at_the_terminal_status(
     assert frames[1].stream == "stderr"
     assert (frames[2].status, frames[2].to_sha) == ("succeeded", SHA_TWO)
     await _release_runner(6, runner)
+
+
+async def test_output_lines_reach_the_stream_reader_and_never_the_realtime_hub(
+    fake_session: _FakeSession,
+    published: list[tuple[str, str, dict[str, Any]]],
+    store: _Store,
+) -> None:
+    """A streamed line is not a dashboard envelope: only the progress socket carries it."""
+    store.deployments[7] = _deployment_row(ident=7, status="running")
+    runner = _hold_runner(7)
+    consumer = asyncio.create_task(_collect(deployments.stream(fake_session, 7, now=NOW)))
+    await _wait_for_subscriber(7)
+
+    deployments._publish_output(7, "fetch origin", "stdout")
+    deployments._publish_output(7, "reset --hard", "stderr")
+    assert published == []
+
+    deployments._publish_terminal(
+        7, HOST_ID, deployments._Outcome(status="succeeded", to_sha=SHA_TWO)
+    )
+
+    frames = await consumer
+    assert [frame.type for frame in frames] == ["output", "output", "status"]
+    assert [(frame.line, frame.stream) for frame in frames[:2]] == [
+        ("fetch origin", "stdout"),
+        ("reset --hard", "stderr"),
+    ]
+    assert [call[1] for call in published] == ["deployment.status"]
+    await _release_runner(7, runner)
 
 
 async def test_stream_reports_the_lines_a_reader_fell_behind_on(
@@ -1608,7 +1641,7 @@ async def test_a_terminal_frame_reaches_the_hub_with_nobody_attached(
         (
             "deploy:21",
             "deployment.status",
-            {"deployment_id": 21, "status": "failed", "host_id": HOST_ID},
+            {"deployment_id": 21, "status": "failed", "host_id": HOST_ID, "to_sha": None},
         )
     ]
 

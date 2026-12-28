@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,13 +24,16 @@ import (
 )
 
 // The fixtures every test draws on. The host id is the shape the control plane
-// issues, the token is a value no assertion should ever find in a payload, and
-// the timestamp keeps every corpus line the same length so a seeded count is
-// also a byte count.
+// issues, the token is a value no assertion should ever find in a payload, the
+// source id is the decimal form of the integer log_sources.id the control plane
+// attributes a batch to, the source name is the label the corpus lines carry,
+// and the timestamp keeps every corpus line the same length so a seeded count
+// is also a byte count.
 const (
 	testHostID       = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
 	testToken        = "test-token"
-	testSourceID     = "app"
+	testSourceID     = "7"
+	testSourceName   = "app"
 	testLogTimestamp = "2026-05-04T10:00:00Z"
 
 	// pastBackoffDelay exceeds the retry ceiling the shared backoff policy
@@ -78,11 +84,20 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// loggedRecord is one record a recordLogger kept: the level and the message,
-// which is what a test asserting on "logged once per transition" needs.
+// loggedRecord is one record a recordLogger kept: the level, the message and
+// every attribute rendered as text, which is what a test asserting on "logged
+// once per transition" and on the fields of a record both need.
 type loggedRecord struct {
 	level slog.Level
 	msg   string
+	attrs map[string]string
+}
+
+// attr returns the rendered value of one attribute the record carried, and
+// whether it carried it at all.
+func (r loggedRecord) attr(key string) (string, bool) {
+	value, ok := r.attrs[key]
+	return value, ok
 }
 
 // recordLogger is a slog.Handler that keeps every record and signals a channel
@@ -105,8 +120,13 @@ func (l *recordLogger) Enabled(context.Context, slog.Level) bool { return true }
 
 // Handle keeps the record and signals any waiter.
 func (l *recordLogger) Handle(_ context.Context, rec slog.Record) error {
+	attrs := make(map[string]string, rec.NumAttrs())
+	rec.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = fmt.Sprint(a.Value.Any())
+		return true
+	})
 	l.mu.Lock()
-	l.records = append(l.records, loggedRecord{level: rec.Level, msg: rec.Message})
+	l.records = append(l.records, loggedRecord{level: rec.Level, msg: rec.Message, attrs: attrs})
 	l.mu.Unlock()
 	select {
 	case l.notify <- struct{}{}:
@@ -146,6 +166,37 @@ func (l *recordLogger) messages() []string {
 		out = append(out, rec.msg)
 	}
 	return out
+}
+
+// find returns the first kept record at level whose message contains substr, so
+// a test can assert on the fields of that record rather than on its message
+// alone.
+func (l *recordLogger) find(level slog.Level, substr string) (loggedRecord, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, rec := range l.records {
+		if rec.level == level && strings.Contains(rec.msg, substr) {
+			return rec, true
+		}
+	}
+	return loggedRecord{}, false
+}
+
+// text returns every kept record as one string — its message and each of its
+// attribute values — so a test can assert that something appears nowhere in the
+// agent's log rather than in one record alone.
+func (l *recordLogger) text() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var b strings.Builder
+	for _, rec := range l.records {
+		b.WriteString(rec.msg)
+		for key, value := range rec.attrs {
+			b.WriteString(" " + key + "=" + value)
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 // waitFor blocks until a record containing substr has been kept, or fails the
@@ -204,6 +255,12 @@ type recorder struct {
 	statuses []int
 	requests []recordedRequest
 
+	// errorBody, when set, is the body a failing request is answered with
+	// instead of responseBody's default envelope, so a case can script the
+	// envelope the control plane actually sends — an echo of the submitted lines
+	// included.
+	errorBody string
+
 	// notify signals every accepted batch, so a test driving Follow can wait on
 	// delivery instead of sleeping.
 	notify chan struct{}
@@ -256,7 +313,16 @@ func (r *recorder) handle(w http.ResponseWriter, req *http.Request) {
 		// A 304 carries no body, and writing one would be a protocol error.
 		return
 	}
-	_, _ = w.Write([]byte(responseBody(rec.Status)))
+	respBody := responseBody(rec.Status)
+	if !rec.accepted() {
+		r.mu.Lock()
+		scripted := r.errorBody
+		r.mu.Unlock()
+		if scripted != "" {
+			respBody = scripted
+		}
+	}
+	_, _ = w.Write([]byte(respBody))
 }
 
 // responseBody is the JSON the stand-in answers with: the ingest contract's
@@ -290,6 +356,14 @@ func (r *recorder) setStatuses(codes ...int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.statuses = append([]int(nil), codes...)
+}
+
+// setErrorBody scripts the body the recorder answers a failing request with, so
+// a case can drive the envelope the control plane actually sends.
+func (r *recorder) setErrorBody(body string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.errorBody = body
 }
 
 // reset forgets the requests recorded so far, so a test that restarts the
@@ -355,13 +429,18 @@ func (r *recorder) acceptedLineCount() int {
 	return n
 }
 
-// batchesFrom reports how many requests carried a batch for sourceID.
+// batchesFrom reports how many requests carried a batch for sourceID, which is
+// the decimal form of the integer log_sources.id the batch ships.
 func (r *recorder) batchesFrom(sourceID string) int {
+	id, err := strconv.ParseInt(sourceID, 10, 64)
+	if err != nil || id <= 0 {
+		r.t.Fatalf("batchesFrom(%q): the source id must be the numeric log_sources.id the batch ships", sourceID)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := 0
 	for _, req := range r.requests {
-		if req.Batch.SourceID == sourceID {
+		if req.Batch.SourceID == id {
 			n++
 		}
 	}
@@ -384,6 +463,66 @@ func (r *recorder) waitAccepted(t *testing.T, wantLines int, within time.Duratio
 				within, wantLines, r.acceptedLineCount(), r.count())
 		}
 	}
+}
+
+// errScriptedTransport is the error a scriptedTransport fails with when a case
+// sets no error of its own, so the transport can never answer an attempt with a
+// nil error and no response.
+var errScriptedTransport = errors.New("tailer test: scripted transport failure")
+
+// scriptedTransport is an http.RoundTripper in front of the recorder's own
+// transport, so a test can script a transport failure — a refused dial, a reset
+// connection, a DNS failure — without a listener to race against. The first
+// failures attempts fail with err and reach no recorder at all; every later
+// attempt is delegated, so the retry that recovers travels the real HTTP path.
+//
+// onFailure, when set, runs on the shipping goroutine just before a scripted
+// failure is returned. That is where a case changes the world between a batch
+// being drained and the same batch being put back.
+type scriptedTransport struct {
+	base http.RoundTripper
+
+	mu        sync.Mutex
+	err       error
+	failures  int
+	attempts  int
+	onFailure func()
+}
+
+// RoundTrip counts the attempt, fails it while the scripted failures last and
+// otherwise hands the request to the recorder's transport. An error returned
+// from RoundTrip is wrapped in *url.Error by http.Client exactly as a real
+// refused dial is, which is what makes the cause a test asserts on the one
+// production code produces.
+func (s *scriptedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	s.attempts++
+	failing := s.attempts <= s.failures
+	hook, err, base := s.onFailure, s.err, s.base
+	s.mu.Unlock()
+
+	if !failing {
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		return base.RoundTrip(req)
+	}
+	if hook != nil {
+		hook()
+	}
+	if err == nil {
+		err = errScriptedTransport
+	}
+	return nil, err
+}
+
+// attemptCount reports how many attempts the transport has answered, including
+// the ones that failed before reaching the recorder, so a test can assert that
+// a poll inside the retry delay sent nothing at all.
+func (s *scriptedTransport) attemptCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.attempts
 }
 
 // tailerHarness is a Tailer wired to a scripted control plane, an injected
@@ -517,7 +656,7 @@ func testSourceNamed(t *testing.T, dir, id, name string) Source {
 // use: a timestamp, a level, the source and a searchable phrase. Every line has
 // the same length, which makes a seeded count a byte count too.
 func corpusLine(n int) string {
-	return fmt.Sprintf("%s INFO %s evt=%04d payment-gateway timeout", testLogTimestamp, testSourceID, n)
+	return fmt.Sprintf("%s INFO %s evt=%04d payment-gateway timeout", testLogTimestamp, testSourceName, n)
 }
 
 // writeCorpusLines appends count newline-terminated lines numbered from.. and
@@ -1012,6 +1151,104 @@ func TestRingOverflowDropsOldestAndReportsCount(t *testing.T) {
 	}
 }
 
+// TestPrependedBatchLinesEvictedByTheRingAreCountedAsDropped covers the bounded
+// ring on the retry path. A batch is drained and the request fails, but the
+// source kept reading while it was in flight: the ring filled, so putting the
+// drained batch back has no room for its line and evicts it. That evicted line
+// was dropped, so the next accepted batch has to state the whole loss — the one
+// the push closed out of the ring and the one prepend had no room for — rather
+// than only the first.
+func TestPrependedBatchLinesEvictedByTheRingAreCountedAsDropped(t *testing.T) {
+	var transport *scriptedTransport
+	h := newHarness(t, func(o *Options) {
+		o.RingLines = 2
+		o.MaxBatchLines = 1
+		transport = &scriptedTransport{
+			base:     o.HTTPClient.Transport,
+			failures: 1,
+			err:      &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+		}
+		o.HTTPClient = &http.Client{Transport: transport}
+	})
+
+	src := testSource(t, t.TempDir())
+	writeCorpusLines(t, src.Path, 1, 2)
+	f := h.tailer.newFollower(src)
+
+	// Two more lines arrive while the first batch is in flight. Each is written
+	// to the file and emitted through the follower's own bookkeeping, with the
+	// descriptor moved past the bytes it consumed, so the descriptor, the
+	// buffered reader and the follower's offset stay in step with what the file
+	// now holds and the next poll reads those lines once.
+	arrived := []string{corpusLine(3), corpusLine(4)}
+	transport.onFailure = func() {
+		appendRaw(t, src.Path, terminated(arrived)...)
+		for _, line := range arrived {
+			consumed := int64(len(line) + 1)
+			if _, err := f.file.Seek(consumed, io.SeekCurrent); err != nil {
+				t.Fatalf("seek past the appended line: %v", err)
+			}
+			h.tailer.emit(f, line, consumed)
+		}
+	}
+
+	h.pollNow(f)
+
+	if got := transport.attemptCount(); got != 1 {
+		t.Fatalf("the transport answered %d attempts, want 1", got)
+	}
+	if got := f.dropped; got != 2 {
+		t.Fatalf("dropped=%d, want 2: one line pushed out of the ring while it filled and one that had no room when the batch came back", got)
+	}
+	if got := ringMessages(f.ring); !slices.Equal(got, arrived) {
+		t.Fatalf("the ring holds %v, want the newest lines %v", got, arrived)
+	}
+	if got := f.backoff.Attempts(); got != 1 {
+		t.Fatalf("backoff attempts = %d after the transport failure, want 1", got)
+	}
+
+	// Nothing leaves inside the retry delay, and the failed attempt delivered
+	// nothing to the control plane.
+	h.pollNow(f)
+	if got := transport.attemptCount(); got != 1 {
+		t.Fatalf("a poll inside the retry delay made %d transport attempts, want 1", got)
+	}
+	if got := h.rec.count(); got != 0 {
+		t.Fatalf("the control plane received %d requests from a failed attempt, want 0", got)
+	}
+
+	h.clock.Advance(pastBackoffDelay)
+	h.pollNow(f)
+
+	accepted := h.rec.accepted()
+	if len(accepted) != 1 {
+		t.Fatalf("got %d accepted batches after the control plane recovered, want 1", len(accepted))
+	}
+	if got := accepted[0].Batch.Dropped; got != 2 {
+		t.Fatalf("the accepted batch carries dropped=%d, want 2", got)
+	}
+	if got := messagesOf(accepted[0]); !slices.Equal(got, arrived[:1]) {
+		t.Fatalf("the accepted batch carries %v, want the oldest line the ring kept, %v", got, arrived[:1])
+	}
+	if got := f.dropped; got != 0 {
+		t.Fatalf("dropped=%d after the batch was accepted, want 0", got)
+	}
+
+	// The line the ring still held ships next and reports nothing newly dropped,
+	// because the loss was stated once.
+	h.step(f)
+	accepted = h.rec.accepted()
+	if len(accepted) != 2 {
+		t.Fatalf("got %d accepted batches, want 2", len(accepted))
+	}
+	if got := accepted[1].Batch.Dropped; got != 0 {
+		t.Fatalf("the next accepted batch carries dropped=%d, want 0", got)
+	}
+	if got := messagesOf(accepted[1]); !slices.Equal(got, arrived[1:]) {
+		t.Fatalf("the next accepted batch carries %v, want %v", got, arrived[1:])
+	}
+}
+
 // TestPartialTrailingLineWaitsForNewline covers the write that is still in
 // flight: bytes without their newline are held, not shipped and not consumed, so
 // the line reaches the control plane once and whole.
@@ -1063,7 +1300,7 @@ func TestLineSizeCapTruncatesWithMarker(t *testing.T) {
 	src := testSource(t, t.TempDir())
 	f := h.tailer.newFollower(src)
 
-	prefix := fmt.Sprintf("%s INFO %s evt=0001 ", testLogTimestamp, testSourceID)
+	prefix := fmt.Sprintf("%s INFO %s evt=0001 ", testLogTimestamp, testSourceName)
 	long := prefix + strings.Repeat("x", maxLineBytes+4096-len(prefix))
 	appendRaw(t, src.Path, long+"\n")
 
@@ -1095,7 +1332,7 @@ func TestLineSizeCapTruncatesWithMarker(t *testing.T) {
 // message body.
 func TestLevelParsing(t *testing.T) {
 	stamp := testLogTimestamp + " "
-	message := " " + testSourceID + " evt=0001 payment-gateway timeout"
+	message := " " + testSourceName + " evt=0001 payment-gateway timeout"
 
 	cases := []struct {
 		name string
@@ -1114,7 +1351,7 @@ func TestLevelParsing(t *testing.T) {
 		{"crit shorthand folds onto critical", stamp + "CRIT" + message, levelCritical},
 		{"fatal", stamp + "FATAL" + message, levelFatal},
 		{"emergency folds onto fatal", stamp + "EMERGENCY" + message, levelFatal},
-		{"no level token reads as info", stamp + testSourceID + " evt=0001 payment-gateway timeout", levelInfo},
+		{"no level token reads as info", stamp + testSourceName + " evt=0001 payment-gateway timeout", levelInfo},
 		{"a word containing a level token does not match", stamp + "information about payment-gateway timeout", levelInfo},
 		{
 			// A blank line carries no level token at all: the heuristic answers
@@ -1184,8 +1421,29 @@ func TestBatchRequestShapeAndAuthHeaders(t *testing.T) {
 	if req.Batch.HostID != testHostID {
 		t.Fatalf("host_id = %q, want %q", req.Batch.HostID, testHostID)
 	}
-	if req.Batch.SourceID != testSourceID {
-		t.Fatalf("source_id = %q, want %q", req.Batch.SourceID, testSourceID)
+	// The control plane attributes a batch by the integer log_sources.id
+	// (AgentLogBatch.source_id, log_entries.source_id BIGINT, AAP §0.7.2), never
+	// by the source's name or its decimal config string.
+	wantSourceID, err := strconv.ParseInt(testSourceID, 10, 64)
+	if err != nil {
+		t.Fatalf("the fixture source id %q is not a decimal integer: %v", testSourceID, err)
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(req.Fields["source_id"])))
+	decoder.UseNumber()
+	var wireSourceID any
+	if err := decoder.Decode(&wireSourceID); err != nil {
+		t.Fatalf("decoding the source_id field %s: %v", req.Fields["source_id"], err)
+	}
+	number, isNumber := wireSourceID.(json.Number)
+	if !isNumber {
+		t.Fatalf("source_id on the wire is %s, which decodes as %T, want the JSON number %d",
+			req.Fields["source_id"], wireSourceID, wantSourceID)
+	}
+	if got, err := number.Int64(); err != nil || got != wantSourceID {
+		t.Fatalf("source_id on the wire is %s, want the integer %d", req.Fields["source_id"], wantSourceID)
+	}
+	if req.Batch.SourceID != wantSourceID {
+		t.Fatalf("source_id = %d, want the integer %d", req.Batch.SourceID, wantSourceID)
 	}
 	if !req.Batch.SentAt.Equal(h.clock.Now()) {
 		t.Fatalf("sent_at = %s, want the tailer's clock %s", req.Batch.SentAt, h.clock.Now())
@@ -1220,8 +1478,8 @@ func TestBatchRateLimitedPerHost(t *testing.T) {
 		o.MaxBatchLines = 1
 	})
 	dir := t.TempDir()
-	app := testSourceNamed(t, dir, "app", "app.log")
-	worker := testSourceNamed(t, dir, "worker", "worker.log")
+	app := testSourceNamed(t, dir, "7", "app.log")
+	worker := testSourceNamed(t, dir, "8", "worker.log")
 	writeCorpusLines(t, app.Path, 1, 2)
 	writeCorpusLines(t, worker.Path, 101, 2)
 
@@ -1234,10 +1492,10 @@ func TestBatchRateLimitedPerHost(t *testing.T) {
 	if got := h.rec.count(); got != 1 {
 		t.Fatalf("within one batch interval the host sent %d batches across two sources, want 1", got)
 	}
-	if got := h.rec.batchesFrom("app"); got != 1 {
+	if got := h.rec.batchesFrom("7"); got != 1 {
 		t.Fatalf("the first source sent %d batches, want 1", got)
 	}
-	if got := h.rec.batchesFrom("worker"); got != 0 {
+	if got := h.rec.batchesFrom("8"); got != 0 {
 		t.Fatalf("the second source sent %d batches inside the interval, want 0", got)
 	}
 
@@ -1262,7 +1520,7 @@ func TestBatchRateLimitedPerHost(t *testing.T) {
 	if got := h.rec.count(); got != 3 {
 		t.Fatalf("after two intervals the host sent %d batches, want 3", got)
 	}
-	if got := h.rec.batchesFrom("worker"); got != 1 {
+	if got := h.rec.batchesFrom("8"); got != 1 {
 		t.Fatalf("the second source sent %d batches by the third interval, want 1", got)
 	}
 
@@ -1271,7 +1529,7 @@ func TestBatchRateLimitedPerHost(t *testing.T) {
 	if got := h.rec.count(); got != 4 {
 		t.Fatalf("after three intervals the host sent %d batches, want 4", got)
 	}
-	if got := h.rec.batchesFrom("worker"); got != 2 {
+	if got := h.rec.batchesFrom("8"); got != 2 {
 		t.Fatalf("the second source sent %d batches, want 2", got)
 	}
 }
@@ -1391,26 +1649,148 @@ func TestRejectedBatchIsNotRetriedForever(t *testing.T) {
 	}
 }
 
+// TestFailingResponseBodyIsNeverLogged covers the debug record of a failing
+// response. A 422 validation envelope can echo fragments of the lines the agent
+// has just submitted in its details, so the record carries the status and the
+// envelope's code and bounded message only: no raw body and no details, because
+// the agent's own log has to stay safe to paste (AAP §0.14.1). A failing body
+// that is not that envelope — a proxy's HTML error page — is logged as the
+// status alone.
+func TestFailingResponseBodyIsNeverLogged(t *testing.T) {
+	const echo = "card=4111111111111111 declined for customer 8812"
+
+	t.Run("validation_envelope", func(t *testing.T) {
+		const envelope = `{"error":{"code":"validation_error","message":"batch rejected",` +
+			`"details":{"echo":"` + echo + `"}}}`
+
+		logger := newRecordLogger()
+		h := newHarness(t, func(o *Options) { o.Logger = logger.logger() })
+		h.rec.setErrorBody(envelope)
+		h.rec.setStatuses(http.StatusUnprocessableEntity, http.StatusAccepted)
+
+		src := testSource(t, t.TempDir())
+		writeCorpusLines(t, src.Path, 1, 2)
+		f := h.tailer.newFollower(src)
+
+		h.pollNow(f)
+
+		rec, ok := logger.find(slog.LevelDebug, "tailer: log ingest response")
+		if !ok {
+			t.Fatalf("no debug record for a failing response; kept %q", logger.messages())
+		}
+		if got := rec.attrs["status"]; got != strconv.Itoa(http.StatusUnprocessableEntity) {
+			t.Fatalf("the debug record names status %q, want %d", got, http.StatusUnprocessableEntity)
+		}
+		if got, ok := rec.attr("code"); !ok || got != "validation_error" {
+			t.Fatalf("the debug record names code %q (present=%v), want %q", got, ok, "validation_error")
+		}
+		if got, ok := rec.attr("message"); !ok || got != "batch rejected" {
+			t.Fatalf("the debug record names message %q (present=%v), want %q", got, ok, "batch rejected")
+		}
+		if got, ok := rec.attr("body"); ok {
+			t.Fatalf("the debug record still carries the raw response body: %q", got)
+		}
+
+		// Neither the echoed payload nor the raw envelope reaches any record.
+		logged := logger.text()
+		for _, forbidden := range []string{echo, "4111111111111111", "details", `{"error"`} {
+			if strings.Contains(logged, forbidden) {
+				t.Fatalf("the agent log carries %q, which came from the failing response body:\n%s", forbidden, logged)
+			}
+		}
+	})
+
+	t.Run("not_an_error_envelope", func(t *testing.T) {
+		const proxyPage = `<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>`
+
+		logger := newRecordLogger()
+		h := newHarness(t, func(o *Options) { o.Logger = logger.logger() })
+		h.rec.setErrorBody(proxyPage)
+		h.rec.setStatuses(http.StatusBadGateway, http.StatusAccepted)
+
+		src := testSource(t, t.TempDir())
+		writeCorpusLines(t, src.Path, 1, 1)
+		f := h.tailer.newFollower(src)
+
+		h.pollNow(f)
+
+		rec, ok := logger.find(slog.LevelDebug, "tailer: log ingest response")
+		if !ok {
+			t.Fatalf("no debug record for a failing response; kept %q", logger.messages())
+		}
+		if got := rec.attrs["status"]; got != strconv.Itoa(http.StatusBadGateway) {
+			t.Fatalf("the debug record names status %q, want %d", got, http.StatusBadGateway)
+		}
+		if len(rec.attrs) != 1 {
+			t.Fatalf("a body that is not the error envelope left %v on the debug record, want the status alone", rec.attrs)
+		}
+
+		logged := logger.text()
+		for _, forbidden := range []string{"Bad Gateway", "<html", "nginx"} {
+			if strings.Contains(logged, forbidden) {
+				t.Fatalf("the agent log carries %q, which came from the failing response body:\n%s", forbidden, logged)
+			}
+		}
+	})
+}
+
 // TestMissingSourceLoggedAndRetried covers the source that does not exist yet:
-// the agent warns once, keeps polling, and picks the file up when it appears.
-// Neither Follow nor the poll seam treats the absent path as an error.
+// the warning is written once per transition rather than once per poll, the
+// agent keeps polling, and it picks the file up and delivers its lines when the
+// file appears. Neither Follow nor the poll seam treats the absent path as an
+// error.
 func TestMissingSourceLoggedAndRetried(t *testing.T) {
+	const warnMsg = "tailer: log source is not readable; retrying"
+
+	// The poll seam, driven directly, re-enters noteUnreadable's "already
+	// warned" guard on every poll after the first: three polls of the absent
+	// path must still leave exactly one warning, so a warning written per poll
+	// fails here without depending on any timing.
 	logger := newRecordLogger()
 	h := newHarness(t, func(o *Options) {
 		o.Logger = logger.logger()
 		o.PollInterval = minPollInterval
 	})
 	src := testSource(t, t.TempDir())
+	f := h.tailer.newFollower(src)
+	for i := 0; i < 3; i++ {
+		h.pollNow(f)
+		if got := h.rec.count(); got != 0 {
+			t.Fatalf("poll %d of the absent source shipped %d batches, want none", i+1, got)
+		}
+		if n := logger.count(slog.LevelWarn, warnMsg); n != 1 {
+			t.Fatalf("after %d polls of the absent source the warning was logged %d times, want once per transition", i+1, n)
+		}
+	}
+
+	seeded := writeCorpusLines(t, src.Path, 1, 3)
+	h.deliver(f, len(seeded))
+	if got := h.rec.acceptedMessages(); !slices.Equal(got, seeded) {
+		t.Fatalf("delivered %v, want the %d lines written after the source appeared", got, len(seeded))
+	}
+	if n := logger.count(slog.LevelWarn, warnMsg); n != 1 {
+		t.Fatalf("the missing source was logged %d times across the transition, want once", n)
+	}
+
+	// Follow's own loop does the same: it warns once, keeps polling while the
+	// path is absent, picks the file up when it appears, and returns nil when
+	// its context is cancelled.
+	loopLogger := newRecordLogger()
+	loop := newHarness(t, func(o *Options) {
+		o.Logger = loopLogger.logger()
+		o.PollInterval = minPollInterval
+	})
+	loopSrc := testSource(t, t.TempDir())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- h.tailer.Follow(ctx, src) }()
+	go func() { done <- loop.tailer.Follow(ctx, loopSrc) }()
 
-	logger.waitFor(t, "tailer: log source is not readable; retrying", waitLimit)
+	loopLogger.waitFor(t, warnMsg, waitLimit)
 
-	seeded := writeCorpusLines(t, src.Path, 1, 3)
-	h.rec.waitAccepted(t, len(seeded), waitLimit)
+	loopLines := writeCorpusLines(t, loopSrc.Path, 1, 3)
+	loop.rec.waitAccepted(t, len(loopLines), waitLimit)
 
 	cancel()
 	select {
@@ -1422,10 +1802,10 @@ func TestMissingSourceLoggedAndRetried(t *testing.T) {
 		t.Fatal("Follow did not return after the context was cancelled")
 	}
 
-	if got := h.rec.acceptedMessages(); !slices.Equal(got, seeded) {
-		t.Fatalf("delivered %v, want the %d lines written after the source appeared", got, len(seeded))
+	if got := loop.rec.acceptedMessages(); !slices.Equal(got, loopLines) {
+		t.Fatalf("delivered %v, want the %d lines written after the source appeared", got, len(loopLines))
 	}
-	if n := logger.count(slog.LevelWarn, "tailer: log source is not readable; retrying"); n != 1 {
+	if n := loopLogger.count(slog.LevelWarn, warnMsg); n != 1 {
 		t.Fatalf("the missing source was logged %d times, want once per transition", n)
 	}
 }
@@ -1523,7 +1903,6 @@ func TestFollowReturnsNilOnCancelAndFlushesPositions(t *testing.T) {
 
 	h.rec.waitAccepted(t, len(seeded), waitLimit)
 
-	cancelled := time.Now()
 	cancel()
 	select {
 	case err := <-done:
@@ -1532,9 +1911,6 @@ func TestFollowReturnsNilOnCancelAndFlushesPositions(t *testing.T) {
 		}
 	case <-time.After(waitLimit):
 		t.Fatal("Follow did not return after the context was cancelled")
-	}
-	if elapsed := time.Since(cancelled); elapsed > waitLimit {
-		t.Fatalf("Follow took %s to return after cancellation", elapsed)
 	}
 
 	if err := h.tailer.Close(); err != nil {
@@ -1783,6 +2159,174 @@ func TestRetryableResponsesAreRetried(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTransportFailureIsRetriedThroughBackoff covers the outcome no HTTP status
+// can express: the control plane is unreachable, so there is no response to
+// script at all (AAP N3). A refused dial, a reset connection, a DNS failure and
+// a timed-out attempt all reach no recorder, put the whole batch back in the
+// ring, advance the backoff and send nothing again inside the delay; once the
+// control plane answers, the retry delivers every line exactly once, leaves the
+// ring empty and resets the backoff.
+func TestTransportFailureIsRetriedThroughBackoff(t *testing.T) {
+	causes := []struct {
+		name string
+		err  error
+	}{
+		{"refused_dial", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}},
+		{"connection_reset", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}},
+		{"dns_failure", &net.DNSError{Err: "no such host", Name: "control-plane.invalid", IsNotFound: true}},
+		{"timeout", context.DeadlineExceeded},
+	}
+
+	for _, cause := range causes {
+		t.Run(cause.name, func(t *testing.T) {
+			var transport *scriptedTransport
+			h := newHarness(t, func(o *Options) {
+				transport = &scriptedTransport{
+					base:     o.HTTPClient.Transport,
+					failures: 1,
+					err:      cause.err,
+				}
+				o.HTTPClient = &http.Client{Transport: transport}
+			})
+
+			src := testSource(t, t.TempDir())
+			seeded := writeCorpusLines(t, src.Path, 1, 2)
+			f := h.tailer.newFollower(src)
+
+			h.pollNow(f)
+			if got := transport.attemptCount(); got != 1 {
+				t.Fatalf("the transport answered %d attempts after an unreachable control plane, want 1", got)
+			}
+			if got := h.rec.count(); got != 0 {
+				t.Fatalf("the failed attempt delivered %d requests to the control plane, want 0", got)
+			}
+			if got := f.ring.len(); got != len(seeded) {
+				t.Fatalf("ring holds %d lines after a transport failure, want %d put back", got, len(seeded))
+			}
+			assertSameMessages(t, seeded, ringMessages(f.ring))
+			if got := f.backoff.Attempts(); got != 1 {
+				t.Fatalf("backoff attempts = %d after a transport failure, want 1", got)
+			}
+
+			// Inside the retry delay nothing is attempted at all.
+			h.pollNow(f)
+			if got := transport.attemptCount(); got != 1 {
+				t.Fatalf("a poll inside the retry delay made %d transport attempts, want 1", got)
+			}
+
+			h.clock.Advance(pastBackoffDelay)
+			h.pollNow(f)
+
+			accepted := h.rec.accepted()
+			if len(accepted) != 1 {
+				t.Fatalf("got %d accepted batches once the control plane answered, want 1", len(accepted))
+			}
+			assertSameMessages(t, seeded, messagesOf(accepted[0]))
+			assertNoDuplicates(t, messagesOf(accepted[0]))
+			if got := f.ring.len(); got != 0 {
+				t.Fatalf("ring holds %d lines after the retry was accepted, want 0", got)
+			}
+			if got := f.backoff.Attempts(); got != 0 {
+				t.Fatalf("backoff attempts = %d after an accepted batch, want 0", got)
+			}
+		})
+	}
+}
+
+// TestTransportFailureRecordCarriesTheCause covers the record an undelivered
+// batch leaves behind: it names the cause as well as the source, the line count,
+// the attempt and the delay, so a refused dial, a TLS failure and a DNS failure
+// are distinguishable in the agent's log. The cause is bounded, and it carries
+// no credential — the agent token travels in the Authorization header, which no
+// error text repeats.
+func TestTransportFailureRecordCarriesTheCause(t *testing.T) {
+	const retryWarn = "tailer: log batch was not delivered; retrying"
+	maxCause := errorCauseBytes + len(truncationMarker)
+
+	t.Run("refused_dial", func(t *testing.T) {
+		logger := newRecordLogger()
+		h := newHarness(t, func(o *Options) {
+			o.Logger = logger.logger()
+			o.HTTPClient = &http.Client{Transport: &scriptedTransport{
+				base:     o.HTTPClient.Transport,
+				failures: 1,
+				err:      &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			}}
+		})
+
+		src := testSource(t, t.TempDir())
+		writeCorpusLines(t, src.Path, 1, 2)
+		f := h.tailer.newFollower(src)
+
+		h.pollNow(f)
+
+		rec, ok := logger.find(slog.LevelWarn, retryWarn)
+		if !ok {
+			t.Fatalf("no warn record for an undelivered batch; kept %q", logger.messages())
+		}
+		cause, ok := rec.attr("error")
+		if !ok {
+			t.Fatalf("the retry warning carries no error attribute: %v", rec.attrs)
+		}
+		if !strings.Contains(cause, "connection refused") {
+			t.Fatalf("the retry warning's error attribute is %q, want the refused dial's cause", cause)
+		}
+		if len(cause) > maxCause {
+			t.Fatalf("the error attribute is %d bytes, want at most %d: %q", len(cause), maxCause, cause)
+		}
+		if strings.Contains(cause, testToken) {
+			t.Fatalf("the retry warning's error attribute carried the agent token: %q", cause)
+		}
+		if got := rec.attrs["source"]; got != testSourceID {
+			t.Fatalf("the retry warning names source %q, want %q", got, testSourceID)
+		}
+		if got := rec.attrs["lines"]; got != "2" {
+			t.Fatalf("the retry warning names %q lines, want 2", got)
+		}
+		if got := rec.attrs["attempt"]; got != "1" {
+			t.Fatalf("the retry warning names attempt %q, want 1", got)
+		}
+	})
+
+	t.Run("long_cause_is_bounded", func(t *testing.T) {
+		longCause := "tls: " + strings.Repeat("handshake-failure-detail ", 200)
+		logger := newRecordLogger()
+		h := newHarness(t, func(o *Options) {
+			o.Logger = logger.logger()
+			o.HTTPClient = &http.Client{Transport: &scriptedTransport{
+				base:     o.HTTPClient.Transport,
+				failures: 1,
+				err:      errors.New(longCause),
+			}}
+		})
+
+		src := testSource(t, t.TempDir())
+		writeCorpusLines(t, src.Path, 1, 1)
+		f := h.tailer.newFollower(src)
+
+		h.pollNow(f)
+
+		rec, ok := logger.find(slog.LevelWarn, retryWarn)
+		if !ok {
+			t.Fatalf("no warn record for an undelivered batch; kept %q", logger.messages())
+		}
+		cause, ok := rec.attr("error")
+		if !ok {
+			t.Fatalf("the retry warning carries no error attribute: %v", rec.attrs)
+		}
+		if len(cause) > maxCause {
+			t.Fatalf("a %d-byte transport error produced a %d-byte attribute, want at most %d",
+				len(longCause), len(cause), maxCause)
+		}
+		if !strings.HasSuffix(cause, truncationMarker) {
+			t.Fatalf("a bounded cause does not end with the truncation marker: %q", cause)
+		}
+		if !strings.Contains(cause, "tls: handshake-failure-detail") {
+			t.Fatalf("the bounded cause does not carry the error text: %q", cause)
+		}
+	})
 }
 
 // TestUnauthorizedBatchIsLoggedOncePerTransition covers the loud record a refused
@@ -2072,6 +2616,8 @@ func TestValidateSourceRejects(t *testing.T) {
 		want error
 	}{
 		{"no id", Source{Path: filepath.Join(dir, "app.log"), AllowedRoots: []string{dir}}, errSourceInvalid},
+		{"non-numeric id", Source{ID: "app", Path: filepath.Join(dir, "app.log"), AllowedRoots: []string{dir}}, errSourceInvalid},
+		{"non-positive id", Source{ID: "0", Path: filepath.Join(dir, "app.log"), AllowedRoots: []string{dir}}, errSourceInvalid},
 		{"no path", Source{ID: testSourceID, AllowedRoots: []string{dir}}, errSourceInvalid},
 		{"relative path", Source{ID: testSourceID, Path: "app.log", AllowedRoots: []string{dir}}, errSourceInvalid},
 		{"no allowed roots", Source{ID: testSourceID, Path: filepath.Join(dir, "app.log")}, errSourceNotAllowed},

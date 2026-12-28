@@ -20,6 +20,13 @@ because ``TaskCreateRequest`` of ``influxdb-client==1.50.0`` takes only
 ``option task`` line, which would leave the body with two invalid option
 declarations.
 
+The look-back is rendered as one duration literal per definition, held in
+``lookback`` and equal to ``every`` plus ``offset``: Flux supports neither
+duration + duration nor duration - duration, so ``range(start: -task.every -
+1m)`` fails every run with "duration is not Subtractable". The offset keeps
+its purpose — it leaves room for a late report without widening the window
+(plan 0.4.4).
+
 The unit suite in ``backend/tests/unit`` mirrors these assertions against this
 module:
 
@@ -28,7 +35,10 @@ module:
 2. ``TASK_DEFINITIONS`` holds exactly two entries, ``raw_to_5m`` then
    ``5m_to_1h``, with the ``every``, ``offset`` and ``window`` values plan
    0.4.4 fixes;
-3. rendering each entry produces its exact Flux body;
+3. rendering each entry produces its exact Flux body, whose pipeline holds the
+   single look-back literal of ``lookback`` (``range(start: -6m)`` for
+   ``raw_to_5m``, ``range(start: -65m)`` for ``5m_to_1h``) and never the
+   invalid ``-task.every`` arithmetic Flux cannot evaluate;
 4. rendering with other bucket names reproduces them verbatim, proving no
    bucket name is baked in;
 5. every rendered body holds exactly one ``to(`` and one ``option task = {``,
@@ -73,6 +83,9 @@ class TaskDefinition:
 
     ``every``, ``offset`` and ``window`` are Flux duration literals, not Python
     durations, because they are rendered into the task body verbatim.
+    ``lookback`` is the one duration literal the pipeline's ``range`` reads: it
+    equals ``every`` plus ``offset``, folded together here because Flux
+    supports neither duration + duration nor duration - duration.
     ``source_key`` and ``target_key`` are the resolution keys of the bucket
     mapping (``"raw"``, ``"5m"``, ``"1h"``), never bucket names: the names come
     from settings through :meth:`render`, so no bucket name exists in this
@@ -82,6 +95,7 @@ class TaskDefinition:
     name: str
     every: str
     offset: str
+    lookback: str
     source_key: str
     target_key: str
     window: str
@@ -102,12 +116,14 @@ class TaskDefinition:
         offset: ...}`` record, and an f-string reads those braces as replacement
         fields, either raising or silently dropping them. The rendered body is
         exactly one ``option task`` record, the ``from`` pipeline reading the
-        source bucket, a look-back of ``task.every`` plus this task's offset so
-        a late report still lands in its window, a filter on
-        :data:`MEASUREMENTS`, a ``mean`` ``aggregateWindow`` that emits no
-        empty windows, and one ``to`` into the target bucket. No ``keep``,
-        ``drop`` or ``rename`` is applied: a rollup carries the tags and fields
-        of the raw schema so every bucket answers the same queries.
+        source bucket, a look-back of :attr:`lookback` — one duration literal
+        equal to ``every`` plus this task's offset, because Flux supports
+        neither duration + duration nor duration - duration — so a late report
+        still lands in its window, a filter on :data:`MEASUREMENTS`, a ``mean``
+        ``aggregateWindow`` that emits no empty windows, and one ``to`` into
+        the target bucket. No ``keep``, ``drop`` or ``rename`` is applied: a
+        rollup carries the tags and fields of the raw schema so every bucket
+        answers the same queries.
         """
         if not org.strip():
             raise AppError(
@@ -135,7 +151,7 @@ class TaskDefinition:
                 option_line,
                 "",
                 f'from(bucket: "{source}")',
-                f"    |> range(start: -task.every - {self.offset})",
+                f"    |> range(start: -{self.lookback})",
                 f"    |> filter(fn: (r) => {measurement_filter})",
                 f"    |> aggregateWindow(every: {self.window}, fn: mean, createEmpty: false)",
                 f'    |> to(bucket: "{target}", org: "{org}")',
@@ -164,6 +180,7 @@ TASK_DEFINITIONS: tuple[TaskDefinition, ...] = (
         name=RAW_TO_5M,
         every="5m",
         offset="1m",
+        lookback="6m",
         source_key="raw",
         target_key="5m",
         window="5m",
@@ -172,6 +189,7 @@ TASK_DEFINITIONS: tuple[TaskDefinition, ...] = (
         name=FIVE_MINUTES_TO_1H,
         every="1h",
         offset="5m",
+        lookback="65m",
         source_key="5m",
         target_key="1h",
         window="1h",

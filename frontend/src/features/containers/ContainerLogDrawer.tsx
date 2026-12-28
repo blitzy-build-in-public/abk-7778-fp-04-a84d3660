@@ -14,8 +14,11 @@
  *   `MAX_LINES` lines; the oldest are discarded and counted in a visible
  *   "N lines dropped" notice, while the high and low water marks tell the
  *   server to pause and resume the stream so a fast daemon cannot grow browser
- *   memory. The drawer never queues frames: what does not fit is dropped and
- *   reported.
+ *   memory. The marks are measured on the render backlog — lines received but
+ *   not yet committed to the DOM — because that is the quantity that drains:
+ *   the retained buffer only grows to the cap, so marks on it could pause once
+ *   and never resume. The drawer never queues frames: what does not fit is
+ *   dropped and reported.
  * - Single-use tickets (plan 0.4.5). Each connection mints its own 60-second
  *   ticket for `resource: 'containers'` bound to this host and container and
  *   presents it as `?ticket=`. A spent or expired ticket is never reused: a
@@ -55,18 +58,38 @@ import { colors, fonts, fontSizes, lineHeight, radii, space, spacePx } from '../
 export const MAX_LINES = 2000;
 
 /**
- * Buffered lines at which the drawer sends `pause`. Set below `MAX_LINES` so
- * the frames already in flight when the pause takes effect still land inside
- * the buffer instead of being dropped on arrival (plan 0.4.5).
+ * Un-rendered lines at which the drawer sends `pause`. Measured on the render
+ * backlog — lines received but not yet committed to the DOM — because the
+ * retained buffer never decreases: marks on it could pause once and never
+ * resume. Set below `MAX_LINES` so the frames already in flight when the pause
+ * takes effect still land inside the buffer instead of being dropped on
+ * arrival (plan 0.4.5).
  */
 export const PAUSE_ABOVE = 1500;
 
 /**
- * Buffered lines below which a paused stream is resumed. The distance from
- * `PAUSE_ABOVE` is the hysteresis that keeps a stream hovering at the high
- * mark from pausing and resuming on every frame (plan 0.4.5).
+ * Un-rendered lines below which a backpressure pause is resumed. The distance
+ * from `PAUSE_ABOVE` is the hysteresis that keeps a stream hovering at the
+ * high mark from pausing and resuming on every frame (plan 0.4.5). An
+ * operator's pause is never lifted here.
  */
 export const RESUME_BELOW = 500;
+
+/**
+ * The flow-control decision for a render backlog: pause at the high-water
+ * mark, resume at the low-water mark, strictly alternating and never repeated.
+ * Exported so a pure test can prove both marks, which a whole-burst component
+ * test can only observe on the far side of the thresholds.
+ */
+export function nextFlowCommand(pendingLines: number, paused: boolean): 'pause' | 'resume' | null {
+  if (!paused && pendingLines >= PAUSE_ABOVE) {
+    return 'pause';
+  }
+  if (paused && pendingLines <= RESUME_BELOW) {
+    return 'resume';
+  }
+  return null;
+}
 
 /** Lines of backlog requested when the parent passes no `tailLines`. */
 const DEFAULT_TAIL_LINES = 200;
@@ -108,6 +131,14 @@ interface LogLine {
 
 /** The one frame shape the drawer ever sends (plan 0.4.5). */
 type OutboundFrame = { type: 'pause' | 'resume' | 'close' };
+
+/**
+ * Who asked the server to pause this stream: `'backpressure'` is the drawer's
+ * own high-water decision and resumes once the render backlog drains,
+ * `'operator'` is the Pause button and only the operator lifts it, and `null`
+ * means the stream is running.
+ */
+type PauseOrigin = 'backpressure' | 'operator' | null;
 
 /** Badge shown in the panel header for each phase. */
 const PHASE_BADGES: Record<DrawerPhase, { readonly tone: StatusTone; readonly label: string }> = {
@@ -362,16 +393,20 @@ export function ContainerLogDrawer({
 
   const socketRef = useRef<WebSocket | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  // Mirrors of the buffer count, the drop tally and the key counter, kept
+  // Mirrors of the buffer count, the drop tally and the key counters, kept
   // beside the state because a burst of frames is handled in one task and the
   // decisions must follow the order the frames arrived in, not the length of
-  // the last committed render (plan 0.4.5).
+  // the last committed render (plan 0.4.5). `lineKeyRef` counts the lines
+  // received and `renderedKeyRef` holds the newest key React has committed, so
+  // their difference is the render backlog the water marks measure.
   const lineCountRef = useRef(0);
   const lineKeyRef = useRef(0);
+  const renderedKeyRef = useRef(0);
   const droppedRef = useRef(0);
-  // True while the server has been told to pause this stream, whether by the
-  // operator or by the high-water mark.
-  const pausedRef = useRef(false);
+  // Who asked the server to pause this stream, or `null` while it runs: a
+  // backpressure pause resumes itself once the backlog drains, an operator
+  // pause is lifted only by the operator.
+  const pauseOriginRef = useRef<PauseOrigin>(null);
   // True once the stream reached a terminal state, so the socket events that
   // follow a close the drawer itself performed are ignored.
   const endedRef = useRef(false);
@@ -409,8 +444,9 @@ export function ContainerLogDrawer({
   const resetStream = useCallback((): void => {
     lineCountRef.current = 0;
     lineKeyRef.current = 0;
+    renderedKeyRef.current = 0;
     droppedRef.current = 0;
-    pausedRef.current = false;
+    pauseOriginRef.current = null;
     endedRef.current = false;
     closeSentRef.current = false;
     followingRef.current = true;
@@ -424,13 +460,44 @@ export function ContainerLogDrawer({
   }, []);
 
   /**
+   * Run the flow-control water marks against the render backlog: lines received
+   * but not yet committed to the DOM, which is the quantity that drains.
+   *
+   * A pause the drawer itself took resumes once React has rendered enough of
+   * the burst to drop the backlog below the low mark, so pause and resume
+   * alternate for as long as the drawer is open. A pause the operator asked for
+   * is left alone: nothing here may resume a stream the operator stopped by
+   * hand (plan 0.4.5).
+   */
+  const applyFlow = useCallback((): void => {
+    const origin = pauseOriginRef.current;
+    if (origin === 'operator') {
+      return;
+    }
+    const backlog = Math.max(0, lineKeyRef.current - renderedKeyRef.current);
+    const command = nextFlowCommand(backlog, origin !== null);
+    if (command === 'pause') {
+      pauseOriginRef.current = 'backpressure';
+      sendFrame({ type: 'pause' });
+      setPhase((current) => (current === 'open' ? 'paused' : current));
+      return;
+    }
+    if (command === 'resume') {
+      pauseOriginRef.current = null;
+      sendFrame({ type: 'resume' });
+      setPhase((current) => (current === 'paused' ? 'open' : current));
+    }
+  }, [sendFrame]);
+
+  /**
    * Append one line, trim the buffer to the cap and run the flow-control water
    * marks.
    *
-   * The pause is sent when the count crosses the high-water mark from below,
-   * and only then: a resume issued by hand while the buffer is still above the
-   * mark must not re-pause on the very next line, or a burst would toggle the
-   * stream on every frame (plan 0.4.5).
+   * The marks are measured on the render backlog and not on the retained count,
+   * which only ever grows to `MAX_LINES`: the pause fires when a burst pushes
+   * un-rendered lines past the high-water mark, and the drain effect resumes it
+   * below the low-water mark once React has committed those lines, so a second
+   * burst can pause the stream again (plan 0.4.5).
    */
   const appendLine = useCallback(
     (text: string): void => {
@@ -454,19 +521,9 @@ export function ContainerLogDrawer({
           : appended;
       });
 
-      if (!pausedRef.current && previousCount < PAUSE_ABOVE && nextCount >= PAUSE_ABOVE) {
-        pausedRef.current = true;
-        sendFrame({ type: 'pause' });
-        setPhase((current) => (current === 'open' ? 'paused' : current));
-        return;
-      }
-      if (pausedRef.current && nextCount <= RESUME_BELOW) {
-        pausedRef.current = false;
-        sendFrame({ type: 'resume' });
-        setPhase((current) => (current === 'paused' ? 'open' : current));
-      }
+      applyFlow();
     },
-    [sendFrame],
+    [applyFlow],
   );
 
   /**
@@ -490,16 +547,19 @@ export function ContainerLogDrawer({
     [sendFrame],
   );
 
-  /** Operator pause: the same server verb the high-water mark uses (plan 0.4.5). */
+  /**
+   * Operator pause: the same server verb the high-water mark uses, recorded as
+   * the operator's so the drain never resumes it on its own (plan 0.4.5).
+   */
   const handlePause = useCallback((): void => {
-    pausedRef.current = true;
+    pauseOriginRef.current = 'operator';
     sendFrame({ type: 'pause' });
     setPhase((current) => (current === 'open' ? 'paused' : current));
   }, [sendFrame]);
 
   /** Operator resume: the stream continues from where the server paused it. */
   const handleResume = useCallback((): void => {
-    pausedRef.current = false;
+    pauseOriginRef.current = null;
     sendFrame({ type: 'resume' });
     setPhase((current) => (current === 'paused' ? 'open' : current));
   }, [sendFrame]);
@@ -542,7 +602,7 @@ export function ContainerLogDrawer({
     if (viewport !== null) {
       viewport.scrollTop = viewport.scrollHeight;
     }
-    if (pausedRef.current) {
+    if (pauseOriginRef.current !== null) {
       handleResume();
     }
   }, [handleResume]);
@@ -678,6 +738,20 @@ export function ContainerLogDrawer({
       resetStream();
     };
   }, [appendLine, attempt, containerId, finishStream, hostId, open, resetStream, tailLines]);
+
+  // The drain half of the flow control: every commit of `lines` takes un-rendered
+  // lines off the backlog, so record the newest key that reached the DOM and
+  // re-run the water marks, which resumes a backpressure pause below
+  // `RESUME_BELOW`. An empty buffer has no key to record, so the reset case is a
+  // no-op rather than a phantom drain.
+  useEffect(() => {
+    const newestKey = lines[lines.length - 1]?.key ?? 0;
+    if (newestKey <= renderedKeyRef.current) {
+      return;
+    }
+    renderedKeyRef.current = newestKey;
+    applyFlow();
+  }, [applyFlow, lines]);
 
   // Keep the newest line in view while following, and do nothing at all once
   // the operator has scrolled up: the scroll position then belongs to them.

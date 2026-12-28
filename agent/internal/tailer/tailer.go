@@ -35,6 +35,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -99,11 +100,29 @@ const (
 	// one per source, so it stays modest.
 	readBufferBytes = 64 << 10
 
-	// errorBodyPreviewBytes is how much of a failing response is kept for the
-	// debug log record. The body is drained in full either way; only this much
-	// is ever formatted into a log line, so a proxy's HTML error page cannot
-	// bloat the agent's own log, which an operator is meant to be able to paste.
+	// errorBodyPreviewBytes is how much of a failing response is copied out to
+	// decode the control plane's error envelope. The body is drained in full
+	// either way, so the connection can be reused; the preview is parsed and
+	// never logged, so neither a proxy's HTML error page nor a validation error
+	// that echoes the submitted lines can put application log content into the
+	// agent's own log, which an operator is meant to be able to paste (AAP
+	// §0.14.1).
 	errorBodyPreviewBytes = 512
+
+	// errorCodeBytes and errorMessageBytes bound the two envelope fields the
+	// debug record keeps out of a failing response. The code is a short stable
+	// identifier the product names; the message is free text the control plane
+	// composed, and bounded so it cannot become the agent's log.
+	errorCodeBytes    = 64
+	errorMessageBytes = 160
+
+	// errorCauseBytes bounds the transport error text a record carries. What
+	// http.Client hands back is a *url.Error: its text names the operation and
+	// the backend URL, and carries no credential because the agent token travels
+	// in the Authorization header, which no error text repeats. It is bounded
+	// anyway, so a deeply wrapped chain cannot bloat or fragment the agent's own
+	// log (AAP §0.14.1).
+	errorCauseBytes = 200
 
 	// fingerprintProbeBytes and fingerprintHexLength give the first-line
 	// fingerprint its shape: at most 256 bytes read from offset 0, hashed with
@@ -140,9 +159,9 @@ const (
 // Sentinel errors. Every refusal of a log source wraps one of them, so a caller
 // asserts the class with errors.Is.
 var (
-	// errSourceInvalid marks a definition the agent can never follow: no id, no
-	// path, a relative path, or an allowed root that is not a clean absolute
-	// path.
+	// errSourceInvalid marks a definition the agent can never follow: no id, an
+	// id that is not a positive decimal integer, no path, a relative path, or an
+	// allowed root that is not a clean absolute path.
 	errSourceInvalid = errors.New("tailer: invalid log source")
 	// errSourceNotAllowed marks a path that does not lie inside its source's
 	// allowed_roots. It is a refusal, not a transient failure: the file may be
@@ -363,11 +382,12 @@ func clampPollInterval(d time.Duration) time.Duration {
 // returns nil.
 //
 // It returns a non-nil error only for a source definition the agent can never
-// follow — no id, no path, a relative path, or a path outside the source's
-// allowed_roots — and that error satisfies errors.Is against errSourceInvalid
-// or errSourceNotAllowed. Everything else is a condition to wait out: a file
-// that does not exist yet, a file that disappears mid-rotation, a permission
-// the host administrator has not granted yet, a control plane that is down.
+// follow — no id, an id that is not a positive decimal integer, no path, a
+// relative path, or a path outside the source's allowed_roots — and that error
+// satisfies errors.Is against errSourceInvalid or errSourceNotAllowed.
+// Everything else is a condition to wait out: a file that does not exist yet, a
+// file that disappears mid-rotation, a permission the host administrator has
+// not granted yet, a control plane that is down.
 // Each is logged once per transition and retried on the next poll, because the
 // agent runs on every production server and a log file must never be the reason
 // it stops.
@@ -975,12 +995,33 @@ func (t *Tailer) logPollError(f *follower, err error) {
 	t.log().Debug("tailer: polling the log source failed; retrying", "source", f.src.ID, "error", err)
 }
 
+// parseSourceID returns the integer log_sources.id the configured source id
+// names. The control plane issues that id as a decimal number and the agent
+// carries it in LogSource.ID as a string; a batch whose source_id is not a
+// positive integer can never be attributed to a configured source (AAP §0.7.2),
+// so an id that does not parse is refused where the source is validated and
+// again where the batch is encoded.
+func parseSourceID(id string) (int64, error) {
+	if id == "" || strings.IndexFunc(id, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return 0, fmt.Errorf("%w: log source id %q is not a positive decimal integer", errSourceInvalid, id)
+	}
+	sourceID, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || sourceID <= 0 {
+		return 0, fmt.Errorf("%w: log source id %q is not a positive decimal integer", errSourceInvalid, id)
+	}
+	return sourceID, nil
+}
+
 // validateSource reports whether a source can be followed at all, and returns
-// the sentinel-classed error when it cannot: no id, no path, a relative path, a
-// ".." element, or a path outside the source's allowed_roots.
+// the sentinel-classed error when it cannot: no id, an id that is not a positive
+// decimal integer, no path, a relative path, a ".." element, or a path outside
+// the source's allowed_roots.
 func validateSource(src Source) error {
 	if src.ID == "" {
 		return fmt.Errorf("%w: log source id must not be empty", errSourceInvalid)
+	}
+	if _, err := parseSourceID(src.ID); err != nil {
+		return err
 	}
 	if src.Path == "" {
 		return fmt.Errorf("%w: log source %q has no path", errSourceInvalid, src.ID)
@@ -1003,7 +1044,9 @@ func validateSource(src Source) error {
 // leave the ring, the dropped count has been reported once and is cleared, and
 // the backoff resets. A transport error, a 429 or a 5xx means "not now" — the
 // lines go back to the ring in their original order and the source waits for
-// the shared exponential backoff. A 401 or 403 is treated the same way with one
+// the shared exponential backoff. A transport failure carries its cause into the
+// record, bounded, because a refused dial, a TLS failure and a DNS failure are
+// three different things to fix. A 401 or 403 is treated the same way with one
 // loud record per transition, because a refused token is a configuration fact
 // and not a reason to stop the agent. Any other 4xx is a permanent rejection:
 // that batch is dropped so a payload this version builds wrongly cannot wedge
@@ -1011,6 +1054,13 @@ func validateSource(src Source) error {
 // plane refused will be refused again (AAP §0.14.1). The dropped count survives
 // that path: those lines really were dropped, and the next accepted batch
 // should say so.
+//
+// Putting a batch back is not always possible: the ring is bounded (AAP §0.4.2),
+// so a source that kept reading while the request was in flight may have filled
+// it, and the lines that no longer fit are evicted from the oldest end. Every
+// path that prepends adds the count prepend reports to the source's dropped
+// total, which is what keeps the next accepted batch's dropped field an honest
+// statement of the loss instead of an under-report.
 func (t *Tailer) ship(ctx context.Context, f *follower) error {
 	if f.ring.len() == 0 || ctx.Err() != nil {
 		return nil
@@ -1030,7 +1080,7 @@ func (t *Tailer) ship(ctx context.Context, f *follower) error {
 
 	body, err := t.encodeBatch(f, batch)
 	if err != nil {
-		f.ring.prepend(batch)
+		f.dropped += int64(f.ring.prepend(batch))
 		return err
 	}
 
@@ -1049,15 +1099,16 @@ func (t *Tailer) ship(ctx context.Context, f *follower) error {
 		return nil
 
 	case postErr != nil:
-		f.ring.prepend(batch)
+		f.dropped += int64(f.ring.prepend(batch))
 		delay := f.backoff.Next()
 		f.nextShipAt = t.clock().Add(delay)
 		t.log().Warn("tailer: log batch was not delivered; retrying",
-			"source", f.src.ID, "lines", len(batch), "attempt", f.backoff.Attempts(), "retry_in", delay)
+			"source", f.src.ID, "lines", len(batch), "attempt", f.backoff.Attempts(), "retry_in", delay,
+			"error", errText(postErr))
 		return nil
 
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		f.ring.prepend(batch)
+		f.dropped += int64(f.ring.prepend(batch))
 		delay := f.backoff.Next()
 		f.nextShipAt = t.clock().Add(delay)
 		if f.authLogged {
@@ -1071,7 +1122,7 @@ func (t *Tailer) ship(ctx context.Context, f *follower) error {
 		return nil
 
 	case status == http.StatusTooManyRequests || status >= 500:
-		f.ring.prepend(batch)
+		f.dropped += int64(f.ring.prepend(batch))
 		delay := f.backoff.Next()
 		f.nextShipAt = t.clock().Add(delay)
 		t.log().Warn("tailer: control plane could not accept the log batch; retrying",
@@ -1086,7 +1137,7 @@ func (t *Tailer) ship(ctx context.Context, f *follower) error {
 		return nil
 
 	default:
-		f.ring.prepend(batch)
+		f.dropped += int64(f.ring.prepend(batch))
 		delay := f.backoff.Next()
 		f.nextShipAt = t.clock().Add(delay)
 		t.log().Warn("tailer: unexpected response for the log batch; retrying",
@@ -1096,12 +1147,16 @@ func (t *Tailer) ship(ctx context.Context, f *follower) error {
 }
 
 // logBatch is the body POST /api/v1/agent/logs accepts: the plan's snake_case
-// contract (AAP §0.7.3). Dropped carries the lines the ring had no room for
-// since the last accepted batch.
+// contract (AAP §0.7.3). SourceID is the integer log_sources.id the control
+// plane attributes the batch to: AgentLogBatch.source_id is an int and
+// log_entries.source_id a BIGINT against log_sources.id (AAP §0.7.2), while the
+// agent's configuration carries that same id as the decimal string
+// LogSource.ID. Dropped carries the lines the ring had no room for since the
+// last accepted batch.
 type logBatch struct {
 	SchemaVersion int       `json:"schema_version"`
 	HostID        string    `json:"host_id"`
-	SourceID      string    `json:"source_id"`
+	SourceID      int64     `json:"source_id"`
 	SentAt        time.Time `json:"sent_at"`
 	Dropped       int64     `json:"dropped"`
 	Lines         []Line    `json:"lines"`
@@ -1109,10 +1164,14 @@ type logBatch struct {
 
 // encodeBatch renders one batch as JSON.
 func (t *Tailer) encodeBatch(f *follower, lines []Line) ([]byte, error) {
+	sourceID, err := parseSourceID(f.src.ID)
+	if err != nil {
+		return nil, fmt.Errorf("tailer: encode log batch for source %s: %w", f.src.ID, err)
+	}
 	payload := logBatch{
 		SchemaVersion: logSchemaVersion,
 		HostID:        t.opts.HostID,
-		SourceID:      f.src.ID,
+		SourceID:      sourceID,
 		SentAt:        t.clock().UTC(),
 		Dropped:       f.dropped,
 		Lines:         lines,
@@ -1127,9 +1186,14 @@ func (t *Tailer) encodeBatch(f *follower, lines []Line) ([]byte, error) {
 // post performs one delivery attempt and returns the response's status code.
 //
 // The body is always drained and closed, so the connection can go back to the
-// pool, and only errorBodyPreviewBytes of a failing response's text is kept for
-// a debug record. The agent token travels in the Authorization header and is
-// never logged, never formatted into an error and never echoed into a record.
+// pool. Only errorBodyPreviewBytes of a failing response is read at all, and it
+// is decoded for the control plane's error envelope rather than logged: the
+// debug record carries the status and the envelope's code and bounded message
+// only. A validation error can echo fragments of the lines the agent just
+// submitted, and the agent's own log has to stay safe to paste (AAP §0.14.1),
+// so details and the raw body are never logged. The agent token travels in the
+// Authorization header and is never logged, never formatted into an error and
+// never echoed into a record.
 func (t *Tailer) post(ctx context.Context, body []byte) (int, error) {
 	attemptCtx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
@@ -1158,10 +1222,42 @@ func (t *Tailer) post(ctx context.Context, body []byte) (int, error) {
 	preview, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyPreviewBytes))
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		t.log().Debug("tailer: log ingest response",
-			"status", resp.StatusCode, "body", strings.TrimSpace(string(preview)))
+		attrs := []any{"status", resp.StatusCode}
+		if code, message, ok := parseErrorEnvelope(preview); ok {
+			attrs = append(attrs,
+				"code", capMessage(code, errorCodeBytes),
+				"message", capMessage(message, errorMessageBytes))
+		}
+		t.log().Debug("tailer: log ingest response", attrs...)
 	}
 	return resp.StatusCode, nil
+}
+
+// errorEnvelope is the control plane's uniform error shape (AAP §0.7.3):
+// {"error": {"code": "...", "message": "...", "details": {...}}}. Only code and
+// message are kept: details can echo the batch the agent submitted, so nothing
+// of it is retained or logged.
+type errorEnvelope struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// parseErrorEnvelope decodes the uniform error envelope out of the bounded
+// preview of a failing response, reporting whether the body was that envelope at
+// all. A proxy's HTML error page, an empty body or a body whose envelope was cut
+// short by the preview reports false, and the caller logs the status alone
+// rather than anything the body happened to say.
+func parseErrorEnvelope(preview []byte) (code, message string, ok bool) {
+	var envelope errorEnvelope
+	if err := json.Unmarshal(preview, &envelope); err != nil {
+		return "", "", false
+	}
+	if envelope.Error.Code == "" && envelope.Error.Message == "" {
+		return "", "", false
+	}
+	return envelope.Error.Code, envelope.Error.Message, true
 }
 
 // batchGate spaces shipped batches across every source on this host. The control
@@ -1257,7 +1353,10 @@ func (r *ringBuffer) drain(max int) []Line {
 // prepend puts drained lines back at the oldest end in their original order, so
 // a batch that could not be delivered leaves the ring as it was. It returns how
 // many lines had no room: the oldest ones, since the ring holds newer lines by
-// then.
+// then. Those lines are evicted, so a caller that discards the count loses the
+// drop from its accounting — the ring holds 1,000 lines per source (AAP §0.4.2)
+// and the dropped total is how an operator learns the source outran the
+// delivery budget.
 func (r *ringBuffer) prepend(lines []Line) int {
 	dropped := 0
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -1467,9 +1566,23 @@ func levelOf(text string) string {
 	return levelInfo
 }
 
-// capMessage applies the bound on a line's text, appending the truncation
-// marker when it has to cut, so a truncated line is visibly truncated rather
-// than silently shorter than the line it came from.
+// errText renders an error for a log attribute: one line of its text, bounded
+// to errorCauseBytes. Whitespace runs are collapsed so a wrapped error that
+// carries newlines cannot split one record into several, and nothing secret is
+// in it — the agent token travels in the Authorization header, which no error
+// text repeats. It is what makes a transport failure's cause safe to paste
+// (AAP §0.14.1).
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return capMessage(strings.Join(strings.Fields(err.Error()), " "), errorCauseBytes)
+}
+
+// capMessage applies a bound to text — a log line's message or a diagnostic
+// attribute — appending the truncation marker when it has to cut, so anything
+// truncated is visibly truncated rather than silently shorter than what it came
+// from.
 func capMessage(text string, maxBytes int) string {
 	if maxBytes <= 0 || len(text) <= maxBytes {
 		return text

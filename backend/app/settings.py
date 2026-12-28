@@ -44,6 +44,7 @@ __all__ = [
     "install_log_redaction",
     "redact",
     "reset_settings_cache",
+    "validate_influx_bucket_name",
 ]
 
 # A signing key and a token pepper are the two values the whole authentication
@@ -203,6 +204,48 @@ def _is_private_host(host: str) -> bool:
     return address.is_loopback or address.is_private
 
 
+# The shape of a configured InfluxDB bucket name. Flux has no bind parameters,
+# so a bucket name becomes text inside a double-quoted string literal in every
+# chart query (``app/influx/queries.py``) and in both rollup task bodies
+# (``app/influx/tasks.py``); a quote, a backslash or whitespace in the name
+# would render a malformed query whose only symptom is an opaque
+# ``storage_unavailable`` at chart time. The character class is the subset
+# Flux carries unescaped and InfluxDB accepts (it rejects a quote in a name);
+# it is deliberately tighter than InfluxDB's own acceptance, which tolerates a
+# space, a backslash and names longer than 64 characters.
+_INFLUX_BUCKET_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+# The rejected name is never interpolated into the message: it is operator
+# input on its way to a log line or an error report, exactly as the CORS origin
+# and URL rules are.
+_INFLUX_BUCKET_NAME_ERROR = (
+    "must be 1 to 64 characters of letters, digits, '_', '-' or '.': the bucket "
+    "name is rendered into Flux queries and rollup task bodies, which have no "
+    "bind parameters, so a quote, a backslash or whitespace would produce a "
+    "malformed query"
+)
+
+
+def validate_influx_bucket_name(value: str, env_key: str) -> str:
+    """Return ``value`` when Flux can carry it as a bucket name, or refuse it.
+
+    This is the one definition of the rule, so ``app.settings`` refuses a
+    malformed ``FLEETVIEW_INFLUX_BUCKET_*`` variable at process start and
+    ``app.influx.queries.bucket_for`` cannot render a name read outside the
+    settings object. Escaping the name in the renderers instead would only move
+    a name InfluxDB cannot hold downstream, to the rollup tasks that render the
+    same names into their ``from(bucket: ...)`` and ``to(bucket: ...)`` bodies.
+
+    ``env_key`` names the variable being checked, so the raised
+    :class:`ValueError` says which one an operator must correct — the shape of
+    ``app.schemas.common.validate_email_address``. The rejected value is never
+    echoed.
+    """
+    if _INFLUX_BUCKET_NAME_PATTERN.fullmatch(value) is None:
+        raise ValueError(f"{env_key} {_INFLUX_BUCKET_NAME_ERROR}")
+    return value
+
+
 _RequiredStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _SecretStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=_MIN_SECRET_LENGTH)]
 _OptionalStr = Annotated[str | None, BeforeValidator(_blank_to_none)]
@@ -301,6 +344,24 @@ class Settings(BaseSettings):
     @classmethod
     def _check_influx_url(cls, value: str) -> str:
         return _require_http_url(value, "FLEETVIEW_INFLUX_URL")
+
+    # A bucket name is not interpolated escaped anywhere: it is checked here,
+    # once, so every renderer — chart queries and rollup task bodies alike —
+    # receives a name Flux can carry.
+    @field_validator("influx_bucket_raw")
+    @classmethod
+    def _check_influx_bucket_raw(cls, value: str) -> str:
+        return validate_influx_bucket_name(value, "FLEETVIEW_INFLUX_BUCKET_RAW")
+
+    @field_validator("influx_bucket_5m")
+    @classmethod
+    def _check_influx_bucket_5m(cls, value: str) -> str:
+        return validate_influx_bucket_name(value, "FLEETVIEW_INFLUX_BUCKET_5M")
+
+    @field_validator("influx_bucket_1h")
+    @classmethod
+    def _check_influx_bucket_1h(cls, value: str) -> str:
+        return validate_influx_bucket_name(value, "FLEETVIEW_INFLUX_BUCKET_1H")
 
     @field_validator("public_url")
     @classmethod

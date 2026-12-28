@@ -12,7 +12,10 @@ a log line or an error.
 Transport is the async client for all request-path work, so no blocking call
 sits on the event loop (plan 0.14.1). The synchronous admin client exists only
 for bucket and task bootstrap, and is always driven inside
-``asyncio.to_thread``.
+``asyncio.to_thread``. Both clients are constructed with an explicit
+``timeout=_INFLUX_TIMEOUT_MS``, so every write, Flux query, ping, bucket and
+task bootstrap call is bounded by this module's own constant rather than by an
+``influxdb-client`` default that could change silently on upgrade.
 
 Required install
 ----------------
@@ -44,16 +47,31 @@ Write path
 whole application (plan 0.4.4): one bounded write per chunk, chunked at
 ``_WRITE_CHUNK`` points, retried once on a retryable failure and otherwise
 surfaced as ``AppError(storage_unavailable, 503)`` so ingest answers ``503``
-and the agent spools (plan 0.3.3). A ``4xx`` from InfluxDB is a defect (bad
-token, bad line protocol) and is never retried.
+and the agent spools (plan 0.3.3). A ``4xx`` from InfluxDB is a permanent
+defect (bad token, malformed line protocol, field-type conflict, a sample
+outside the raw bucket's retention window) and is never retried: it is raised
+as ``AppError(validation_error, 422)`` carrying ``status`` and
+``retryable: False`` in its details, so ingest answers a rejection the agent
+does not spool forever (plan 0.14.1). ``408`` and ``429`` stay availability
+answers. A read failure stays ``storage_unavailable``: a chart endpoint reports
+the store unavailable rather than an empty chart.
 
 Bootstrap
 ---------
 :meth:`InfluxStore.ensure_buckets` and :meth:`InfluxStore.ensure_tasks` are
 idempotent and never raise: a failure is logged redacted, stored in
 ``bootstrap_error`` for ``GET /system/health`` and retried by the scheduler ten
-minutes later (plan 0.7.4). An existing bucket is never mutated, because a
-retention change on data-bearing data would delete history.
+minutes later (plan 0.7.4). Each scope keeps its own error slot
+(``_bucket_bootstrap_error``, ``_task_bootstrap_error``) and a successful call
+clears only its own, so a scheduler tick that converges the buckets never
+erases a rollup-task failure; ``bootstrap_error`` is a read-only property that
+reports the task slot first. ``ensure_buckets`` converges an existing bucket to
+``BUCKET_SPECS`` by patching a differing retention or shard group, because plan
+0.4.4 makes the three buckets enforce the retention windows themselves and
+shortening a raw bucket to the promised 30 days only drops samples older than
+the promise. ``ensure_tasks`` also reads each task's latest run, so a task that
+exists and is active but fails on every run degrades storage health instead of
+reporting success.
 
 Test contract
 -------------
@@ -83,21 +101,34 @@ module:
 8. a write failing with a 5xx (an ``InfluxDBError`` whose
    ``response.status`` is 503, or an ``ApiException`` with ``status`` 503), a
    connection error or a timeout is retried once and then raises
-   ``AppError(ErrorCode.storage_unavailable, 503)``; a 401 raises immediately;
-   neither the raised message nor a log line contains the token;
+   ``AppError(ErrorCode.storage_unavailable, 503)``; a write rejected with a
+   ``4xx`` other than ``408`` and ``429`` raises
+   ``AppError(ErrorCode.validation_error, 422)`` with
+   ``details={"operation": "write", "status": <code>, "retryable": False}``
+   after one attempt; ``408``, ``429`` and a fault with no HTTP status stay
+   ``storage_unavailable`` and are never retried; neither the raised message
+   nor a log line contains the token;
 9. ``query`` flattens a ``TableList`` of two ``FluxTable`` objects (3 + 2
    records) and a plain record list into one flat list, and a failing query
    raises ``AppError(storage_unavailable, 503)``;
 10. ``ensure_buckets`` creates the three missing buckets with the retention
     and shard-group seconds of ``BUCKET_SPECS``, creates nothing on a second
-    call, never updates a bucket whose retention differs (it logs one warning)
-    and returns ``False`` with ``bootstrap_error`` set when the admin client
-    raises;
+    call, converges an existing bucket whose readable retention or shard-group
+    seconds differ to those values in one ``update_bucket`` call and one
+    warning while leaving a matching or unreadable one untouched, and returns
+    ``False`` with ``bootstrap_error`` set when the admin client raises;
 11. ``ensure_tasks`` creates ``raw_to_5m`` then ``5m_to_1h`` from
     ``TaskCreateRequest(flux=<TaskDefinition.render(...)>, status="active")``
     with no ``every``/``offset`` argument, creates nothing on a second call,
     updates a task whose flux differs once, reactivates an inactive task,
-    recreates a deleted one and returns ``False`` on failure;
+    recreates a deleted one, reads each task's latest run with
+    ``get_runs(task_id, limit=5)`` — the newest by start time among them, so
+    runs sharing one schedule instant do not decide it — and returns ``False``
+    with a task-naming
+    ``bootstrap_error`` carrying the redacted, capped last run-log message when
+    that run's status is ``failed`` (a task with no runs is not a failure);
+    a failure in either scope is kept in its own slot until that scope
+    succeeds again;
 12. ``ping`` returns ``True`` on success and ``False`` without raising when
     the probe fails or exceeds its two-second timeout;
 13. ``close`` is idempotent and safe on a store that never opened a client;
@@ -109,7 +140,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -129,6 +160,7 @@ from influxdb_client.client.query_api_async import QueryApiAsync
 from influxdb_client.client.tasks_api import TasksApi
 from influxdb_client.client.write.point import Point
 from influxdb_client.client.write_api_async import WriteApiAsync
+from influxdb_client.domain.bucket import Bucket
 from influxdb_client.domain.bucket_retention_rules import BucketRetentionRules
 from influxdb_client.domain.task_create_request import TaskCreateRequest
 from influxdb_client.domain.task_update_request import TaskUpdateRequest
@@ -229,6 +261,26 @@ _WRITE_CHUNK = 1_000
 # GET /healthz must stay fast: a storage probe that hangs must not hold
 # readiness open longer than this (plan 0.4.7/0.7.3).
 _PING_TIMEOUT_SECONDS = 2.0
+
+# The per-call timeout, in milliseconds, handed to both InfluxDB client
+# constructors (the library's own parameter is milliseconds and its implicit
+# default is a value an upgrade could change). Every write, Flux query, ping,
+# bucket and task bootstrap call is bounded by this constant, so no hung store
+# can hold a request or a worker thread open indefinitely.
+_INFLUX_TIMEOUT_MS = 10_000
+
+# A failed rollup run's log message is carried into bootstrap_error and so into
+# GET /system/health. The run log's last message is the Flux error text; the
+# cap keeps a long engine message from turning the health payload into a dump.
+_TASK_RUN_LOG_LIMIT = 200
+
+# How many runs of a rollup task are read to find its latest one. InfluxDB
+# orders runs by scheduled_for descending but does not order runs that share a
+# scheduled_for instant between themselves, and a manual run at the instant of a
+# scheduled one is the case this happens in; reading a few and picking the newest
+# by start time settles that tie. Five covers a failed run and the retries an
+# operator or a test can trigger at the same instant.
+_TASK_RUN_HISTORY_LIMIT = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +391,20 @@ def build_points(report: AgentReport) -> list[Point]:
     return points
 
 
+def _http_status(exc: BaseException) -> int | None:
+    """Return the HTTP status an InfluxDB client exception carries, when it has one.
+
+    ``InfluxDBError`` of 1.50.0 carries no ``status`` of its own: the HTTP code
+    lives on ``response.status``. ``ApiException`` has it directly. Anything
+    else — a transport failure, a ``ValueError`` — carries no status at all and
+    answers ``None``.
+    """
+    if not isinstance(exc, (InfluxDBError, ApiException)):
+        return None
+    status = getattr(exc, "status", None) or getattr(getattr(exc, "response", None), "status", None)
+    return status if isinstance(status, int) else None
+
+
 def _is_retryable(exc: BaseException) -> bool:
     """Return whether a failed InfluxDB call is worth one immediate retry.
 
@@ -346,20 +412,14 @@ def _is_retryable(exc: BaseException) -> bool:
     ``OSError`` subclass, so connection refused, DNS failure and reset are all
     covered without importing aiohttp for its exception classes, and a timeout
     is the same class of fault. A server-side 5xx is retryable. Everything else
-    — a 4xx from a bad token or a malformed line protocol — is a defect to
-    surface immediately rather than wait out.
+    — a 4xx from a bad token, a malformed line protocol, a field-type conflict
+    or a sample outside the retention window — is a defect to surface
+    immediately rather than wait out.
     """
     if isinstance(exc, (ConnectionError, OSError, TimeoutError)):
         return True
-    if isinstance(exc, (InfluxDBError, ApiException)):
-        # InfluxDBError of 1.50.0 carries no ``status`` of its own: the HTTP
-        # code lives on ``response.status``. ApiException has it directly.
-        status = getattr(exc, "status", None) or getattr(
-            getattr(exc, "response", None), "status", None
-        )
-        if isinstance(status, int):
-            return 500 <= status < 600
-    return False
+    status = _http_status(exc)
+    return status is not None and 500 <= status < 600
 
 
 def _flatten(result: object) -> list[FluxRecord]:
@@ -410,15 +470,101 @@ def _normalize_flux(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def _retention_mismatch(bucket: object, spec: BucketSpec) -> int | None:
-    """Return the bucket's existing ``every_seconds`` when it differs from ``spec``."""
+# The floor for a run timestamp that is absent or not a datetime, so a run with
+# an unreadable instant sorts behind every run that carries one.
+_MIN_RUN_INSTANT = datetime.min.replace(tzinfo=UTC)
+
+
+def _run_instant(value: object) -> datetime:
+    """Return ``value`` as a comparable UTC instant, or the floor when it is not one."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    return _MIN_RUN_INSTANT
+
+
+def _latest_run(runs: Sequence[object]) -> object | None:
+    """Return the run that started most recently, or ``None`` for no runs.
+
+    ``TasksApi.get_runs`` returns runs ordered by ``scheduled_for`` descending,
+    but runs sharing one ``scheduled_for`` — a scheduled run and a manual run of
+    the same instant — come back in no guaranteed order (observed on InfluxDB
+    2.10.3: a failed run before an earlier success at the same instant). Ordering
+    by schedule instant, then start instant, then run id — which InfluxDB mints
+    in time order — picks the run that actually ran last, so a later success
+    clears an earlier failure rather than being reported as one.
+    """
+    if not runs:
+        return None
+    return max(
+        runs,
+        key=lambda run: (
+            _run_instant(getattr(run, "scheduled_for", None)),
+            _run_instant(getattr(run, "started_at", None)),
+            str(getattr(run, "id", "")),
+        ),
+    )
+
+
+def _run_log_message(run: object) -> str:
+    """Return the last usable message of a task run's log, or an empty string.
+
+    ``TasksApi.get_runs`` of influxdb-client 1.50.0 answers ``Run.log`` as a
+    list of dicts carrying a ``"message"`` key; a ``LogEvent`` object with the
+    same attribute is accepted too. The last message is the run's error text —
+    the first embeds the whole Flux body — so the scan keeps the last non-blank
+    message it finds.
+    """
+    entries = getattr(run, "log", None)
+    if not isinstance(entries, Iterable) or isinstance(entries, (str, bytes)):
+        return ""
+    message = ""
+    for entry in entries:
+        text: object = (
+            entry.get("message") if isinstance(entry, Mapping) else getattr(entry, "message", None)
+        )
+        if isinstance(text, str) and text.strip():
+            message = text.strip()
+    return message
+
+
+def _run_failure_detail(run: object, limit: int) -> str:
+    """Return a failed run's log text, redacted first and then capped at ``limit``.
+
+    Redaction runs before the cap: truncating a token first would leave a
+    fragment of it behind where the redaction pattern could no longer match.
+    """
+    detail = redact(_run_log_message(run)).strip()
+    if len(detail) <= limit:
+        return detail
+    return detail[: limit - 3].rstrip() + "..."
+
+
+def _retention_difference(bucket: object, spec: BucketSpec) -> tuple[int | None, int | None] | None:
+    """Return a bucket's differing ``(every_seconds, shard_group_seconds)``, or ``None``.
+
+    Only the bucket's first readable retention rule is compared. A present
+    integer ``every_seconds`` that differs from ``spec.retention_seconds``, or a
+    present integer ``shard_group_duration_seconds`` that differs from
+    ``spec.shard_group_seconds``, is a mismatch; a missing or ``None`` value is
+    unknown rather than wrong and never triggers a change, which keeps the call
+    idempotent against any shape the API answers with. The returned pair carries
+    the observed value where there was one and ``None`` where it was unknown, so
+    the warning can name both sides honestly.
+    """
     rules = getattr(bucket, "retention_rules", None)
     if not isinstance(rules, Iterable):
         return None
     for rule in rules:
         every = getattr(rule, "every_seconds", None)
-        if isinstance(every, int) and every != spec.retention_seconds:
-            return every
+        shard = getattr(rule, "shard_group_duration_seconds", None)
+        every_differs = isinstance(every, int) and every != spec.retention_seconds
+        shard_differs = isinstance(shard, int) and shard != spec.shard_group_seconds
+        if every_differs or shard_differs:
+            return (
+                every if isinstance(every, int) else None,
+                shard if isinstance(shard, int) else None,
+            )
+        return None
     return None
 
 
@@ -461,8 +607,23 @@ class InfluxStore:
         # Serialises bootstrap so a scheduler tick and a request cannot race to
         # create the same bucket or task.
         self._bootstrap_lock = asyncio.Lock()
-        # Last bootstrap failure, redacted, for GET /system/health (plan 0.7.4).
-        self.bootstrap_error: str | None = None
+        # Last bootstrap failure per scope, redacted, for GET /system/health
+        # (plan 0.7.4). One slot each so a successful tick in one scope cannot
+        # erase the other scope's failure; read through ``bootstrap_error``.
+        self._bucket_bootstrap_error: str | None = None
+        self._task_bootstrap_error: str | None = None
+
+    @property
+    def bootstrap_error(self) -> str | None:
+        """The last bootstrap failure, redacted, for ``GET /system/health``.
+
+        The task slot is reported ahead of the bucket slot: a rollup task that
+        exists but fails on every run leaves the 5m and 1h buckets empty while
+        the raw bucket keeps filling, which is the more urgent half of degraded
+        storage. Each scope owns its slot, so a scheduler tick that converges
+        the buckets never clears a task failure and vice versa (plan 0.7.4).
+        """
+        return self._task_bootstrap_error or self._bucket_bootstrap_error
 
     # --- Lazily created clients ---------------------------------------------
 
@@ -473,6 +634,7 @@ class InfluxStore:
                 url=self._settings.influx_url,
                 token=self._settings.influx_token,
                 org=self._settings.influx_org,
+                timeout=_INFLUX_TIMEOUT_MS,
             )
         return self._client_async
 
@@ -495,6 +657,7 @@ class InfluxStore:
                 url=self._settings.influx_url,
                 token=self._settings.influx_token,
                 org=self._settings.influx_org,
+                timeout=_INFLUX_TIMEOUT_MS,
             )
         return self._admin_client
 
@@ -511,9 +674,12 @@ class InfluxStore:
         Each chunk is retried once on a retryable failure (transport error,
         timeout or 5xx); a failure that remains is raised as
         ``AppError(storage_unavailable, 503)`` so ingest answers ``503`` and the
-        agent spools (plan 0.3.3). A 4xx is raised immediately: a bad token or
-        a malformed line protocol is a defect to surface, not a fault to wait
-        out. No message carries the token.
+        agent spools (plan 0.3.3). A ``4xx`` other than ``408`` and ``429`` is
+        raised immediately as ``AppError(validation_error, 422)``: a bad token,
+        a malformed line protocol, a field-type conflict or a sample outside the
+        retention window cannot succeed on a retry, and answering ``503`` would
+        make the agent spool that report for ever (plan 0.14.1). No message
+        carries the token.
         """
         if not points:
             return
@@ -522,7 +688,16 @@ class InfluxStore:
             await self._write_chunk(chunk)
 
     async def _write_chunk(self, chunk: list[Point]) -> None:
-        """Write one bounded chunk, retrying a retryable failure exactly once."""
+        """Write one bounded chunk, retrying a retryable failure exactly once.
+
+        A retryable failure — a transport error, a timeout or a 5xx — is retried
+        once and then raised as ``storage_unavailable`` (``503``) so the agent
+        spools. A ``4xx`` other than ``408`` and ``429`` is a permanent
+        rejection and is raised as ``validation_error`` (``422``) with
+        ``retryable: False`` in its details and no second attempt, so a defect
+        is not retried for ever. The detail is redacted before it reaches the
+        log or the error.
+        """
         retried = False
         while True:
             try:
@@ -542,6 +717,14 @@ class InfluxStore:
                     continue
                 detail = redact(str(exc)).strip() or type(exc).__name__
                 logger.warning("InfluxDB write failed: %s", detail)
+                status = _http_status(exc)
+                if status is not None and 400 <= status < 500 and status not in (408, 429):
+                    raise AppError(
+                        code=ErrorCode.validation_error,
+                        message=f"time-series store rejected the samples: {detail}",
+                        status_code=422,
+                        details={"operation": "write", "status": status, "retryable": False},
+                    ) from exc
                 raise AppError(
                     code=ErrorCode.storage_unavailable,
                     message=f"time-series store unavailable while writing samples: {detail}",
@@ -558,8 +741,12 @@ class InfluxStore:
         :func:`_flatten` produces the flat ``list[FluxRecord]`` callers want.
         Any failure is raised as ``AppError(storage_unavailable, 503)`` — a
         chart endpoint answers ``storage_unavailable`` rather than ``200`` with
-        an empty series (plan 0.3.3). A read is not retried: the browser has an
-        error state, and silently doubling a chart's latency is worse.
+        an empty series (plan 0.3.3). That holds for a ``4xx`` too: unlike a
+        write, a read feeds no spooling agent, and a query the store rejects is
+        an answer about the dashboard's own request, which the chart endpoint
+        reports as the store being unavailable. A read is not retried: the
+        browser has an error state, and silently doubling a chart's latency is
+        worse.
         """
         try:
             result = await self._query_api().query(flux)
@@ -577,16 +764,21 @@ class InfluxStore:
     # --- Bootstrap ----------------------------------------------------------
 
     async def ensure_buckets(self) -> bool:
-        """Ensure the three metric buckets exist, without ever raising.
+        """Ensure the three metric buckets exist with the retention the plan fixes, without raising.
 
         Idempotent and safe to call from the lifespan and every ten minutes
-        from the scheduler (plan 0.7.4). An existing bucket is never mutated:
-        creating data-bearing retention changes would delete history, and the
-        plan says "created if absent" (plan 0.4.7); a retention difference is
-        logged as one warning and left alone.
+        from the scheduler (plan 0.7.4). A missing bucket is created with the
+        retention and shard-group seconds of ``BUCKET_SPECS``; an existing
+        bucket whose readable retention or shard-group seconds differ is patched
+        to them in one ``update_bucket`` call with one warning, because plan
+        0.4.4 makes the three buckets enforce the retention windows themselves
+        and shortening a raw bucket to the promised 30 days only drops samples
+        older than that promise. A bucket that already matches, or whose rule
+        cannot be read, is left untouched.
 
-        Returns ``True`` when all three buckets exist afterwards and ``False``
-        when the check failed, in which case the redacted reason is stored in
+        Returns ``True`` when all three buckets exist with the planned
+        retention afterwards and ``False`` when the check failed, in which case
+        the redacted reason is stored in the bucket slot behind
         ``bootstrap_error`` for ``GET /system/health`` and logged. Callers must
         not wrap this in a fatal handler: a bootstrap failure degrades storage
         health, it does not stop the API.
@@ -597,11 +789,11 @@ class InfluxStore:
             except Exception as exc:
                 self._record_bootstrap_failure("bucket", exc)
                 return False
-            self.bootstrap_error = None
+            self._bucket_bootstrap_error = None
             return True
 
     def _ensure_buckets_sync(self) -> None:
-        """Create the missing buckets; runs off the event loop in a worker thread."""
+        """Create the missing buckets and converge existing ones; runs off the event loop."""
         api: BucketsApi = self._admin().buckets_api()
         existing: dict[str, object] = {}
         for bucket in _listing(api.find_buckets(), "buckets"):
@@ -626,16 +818,57 @@ class InfluxStore:
                     description=f"Fleetview {spec.key} metrics",
                 )
                 continue
-            differing = _retention_mismatch(bucket, spec)
-            if differing is not None:
-                logger.warning(
-                    "InfluxDB bucket %s keeps its existing retention of %s seconds; "
-                    "the configured retention for %s is %s seconds",
-                    name,
-                    differing,
-                    spec.key,
-                    spec.retention_seconds,
-                )
+            difference = _retention_difference(bucket, spec)
+            if difference is None:
+                continue
+            self._converge_bucket(api, name, bucket, spec, difference)
+
+    def _converge_bucket(
+        self,
+        api: BucketsApi,
+        name: str,
+        bucket: object,
+        spec: BucketSpec,
+        difference: tuple[int | None, int | None],
+    ) -> None:
+        """Patch one existing bucket's retention and shard group to ``spec``.
+
+        plan 0.4.4 makes the three buckets enforce the retention windows
+        themselves, so a bucket that keeps points for ever diverges from the 30
+        days the plan promises for raw data. Converging is safe where the
+        bucket was created with a longer window than configured: shortening a
+        raw bucket to the promised 30 days only drops samples older than that
+        promise. The existing name and description are passed through because
+        ``BucketsApi.update_bucket`` builds its ``PatchBucketRequest`` from the
+        whole ``Bucket`` it is handed.
+        """
+        old_retention, old_shard = difference
+        bucket_id = getattr(bucket, "id", None)
+        if not isinstance(bucket_id, str) or not bucket_id:
+            raise ValueError(f"existing InfluxDB bucket {name!r} has no id")
+        api.update_bucket(
+            Bucket(
+                id=bucket_id,
+                name=name,
+                description=getattr(bucket, "description", None),
+                retention_rules=[
+                    BucketRetentionRules(
+                        type="expire",
+                        every_seconds=spec.retention_seconds,
+                        shard_group_duration_seconds=spec.shard_group_seconds,
+                    )
+                ],
+            )
+        )
+        logger.warning(
+            "InfluxDB bucket %s had retention %s and shard group %s; updated both to the "
+            "configured %d-second retention and %d-second shard group",
+            name,
+            "unknown" if old_retention is None else f"{old_retention} seconds",
+            "unknown" if old_shard is None else f"{old_shard} seconds",
+            spec.retention_seconds,
+            spec.shard_group_seconds,
+        )
 
     async def ensure_tasks(self) -> bool:
         """Ensure both rollup tasks exist with the current definitions.
@@ -648,6 +881,11 @@ class InfluxStore:
         someone paused by hand is reactivated so downsampling cannot silently
         stop and leave the SLA reconciliation reading stale buckets.
 
+        A task that exists and is active but whose latest run failed is a
+        bootstrap failure: ``False`` is returned, ``bootstrap_error`` names the
+        task and carries the run log's last message redacted and capped. A task
+        with no runs has never failed.
+
         ``create_task_every`` is deliberately not used: it prepends its own
         ``option task`` line, leaving the body with two conflicting options.
         """
@@ -657,20 +895,26 @@ class InfluxStore:
             except Exception as exc:
                 self._record_bootstrap_failure("task", exc)
                 return False
-            self.bootstrap_error = None
+            self._task_bootstrap_error = None
             return True
 
     def _ensure_tasks_sync(self) -> None:
-        """Create or repair the rollup tasks; runs off the event loop."""
+        """Create or repair the rollup tasks; runs off the event loop.
+
+        Both tasks are created or repaired before any failed run is reported,
+        so one task's failed run never leaves the other missing or stale.
+        """
         api: TasksApi = self._admin().tasks_api()
         buckets = self._settings.influx_buckets
         org = self._settings.influx_org
+        failures: list[str] = []
         for definition in TASK_DEFINITIONS:
             body = definition.render(buckets, org=org)
             found = _listing(api.find_tasks(name=definition.name), "tasks")
             existing = found[0] if found else None
+            task_id: str | None
             if existing is None:
-                api.create_task(
+                created = api.create_task(
                     task_create_request=TaskCreateRequest(
                         org=org,
                         flux=body,
@@ -678,21 +922,61 @@ class InfluxStore:
                         description=f"Fleetview rollup {definition.name}",
                     )
                 )
+                task_id = getattr(created, "id", None)
+            else:
+                task_id = getattr(existing, "id", None)
+                if task_id is None:
+                    raise ValueError(f"existing InfluxDB task {definition.name!r} has no id")
+                existing_flux = getattr(existing, "flux", None)
+                existing_text = existing_flux if isinstance(existing_flux, str) else ""
+                if _normalize_flux(existing_text) != _normalize_flux(body):
+                    _update_task(api, task_id, TaskUpdateRequest(flux=body))
+                if getattr(existing, "status", None) != "active":
+                    _update_task(api, task_id, TaskUpdateRequest(status="active"))
+            if not isinstance(task_id, str) or not task_id:
+                # The task itself is ensured, but the API's answer carries no id
+                # to read its runs with, so the run check cannot run.
                 continue
-            task_id = getattr(existing, "id", None)
-            if task_id is None:
-                raise ValueError(f"existing InfluxDB task {definition.name!r} has no id")
-            existing_flux = getattr(existing, "flux", None)
-            existing_text = existing_flux if isinstance(existing_flux, str) else ""
-            if _normalize_flux(existing_text) != _normalize_flux(body):
-                _update_task(api, task_id, TaskUpdateRequest(flux=body))
-            if getattr(existing, "status", None) != "active":
-                _update_task(api, task_id, TaskUpdateRequest(status="active"))
+            failure = self._task_run_failure(api, definition.name, task_id)
+            if failure is not None:
+                failures.append(failure)
+        if failures:
+            raise RuntimeError("; ".join(failures))
+
+    def _task_run_failure(self, api: TasksApi, name: str, task_id: str) -> str | None:
+        """Return a description of a rollup task's failed latest run, or ``None``.
+
+        A task can exist, be active and still fail on every scheduled run, so
+        creation alone is not evidence that downsampling works (plan 0.7.4: a
+        bootstrap failure marks storage degraded in ``GET /system/health``).
+        A history of ``_TASK_RUN_HISTORY_LIMIT`` runs is read and the newest one
+        is picked by :func:`_latest_run`: the API orders runs by
+        ``scheduled_for`` descending, but runs sharing one schedule instant — a
+        scheduled run and a manual run of the same instant — come back in no
+        guaranteed order, so taking the first element could report a failure
+        that a later run at the same instant already cleared. A task created a
+        moment ago has no runs at all and is not a failure.
+        """
+        runs = _listing(api.get_runs(task_id, limit=_TASK_RUN_HISTORY_LIMIT), "runs")
+        latest = _latest_run(runs)
+        if latest is None:
+            return None
+        if getattr(latest, "status", None) != "failed":
+            return None
+        detail = _run_failure_detail(latest, _TASK_RUN_LOG_LIMIT)
+        if not detail:
+            return f"task {name!r} latest run failed without a log message"
+        return f"task {name!r} latest run failed: {detail}"
 
     def _record_bootstrap_failure(self, scope: str, exc: BaseException) -> None:
-        """Store and log a redacted bootstrap failure reason."""
+        """Store and log a redacted bootstrap failure reason in its scope's slot."""
         detail = redact(str(exc)).strip() or type(exc).__name__
-        self.bootstrap_error = detail
+        if scope == "bucket":
+            self._bucket_bootstrap_error = detail
+        elif scope == "task":
+            self._task_bootstrap_error = detail
+        else:
+            raise ValueError(f"unknown bootstrap scope {scope!r}")
         logger.warning("InfluxDB %s bootstrap failed: %s", scope, detail)
 
     # --- Health and shutdown ------------------------------------------------

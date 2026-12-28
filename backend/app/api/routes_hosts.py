@@ -17,10 +17,11 @@ Two contracts this module owns, and why they are shaped the way they are:
   carry it, and no log line here names one.
 * **A host's managed configuration reaches its agent as one ``config.sync``
   frame** (:func:`push_config_sync`). Every administrator write to a log source
-  or a service check republishes the host's whole effective configuration
-  through ``app.agent_hub.registry.registry.request``. An offline host is not an
-  error but a ``False`` return: the change is stored, and the agent applies it
-  on reconnect (plan 0.4.2).
+  or a service check commits the change first and republishes the host's whole
+  effective configuration through ``app.agent_hub.registry.registry.request``
+  afterwards. Any push failure is logged as a warning and answered ``False``; the
+  stored change stands, and the agent applies it on reconnect (plan 0.4.2). An
+  offline host is the ordinary case of that and is not warned about.
 
 Reads are single statements. ``GET /hosts`` and ``GET /hosts/{id}`` select named
 host columns plus correlated subqueries — ``open_alerts``, the host's labels as
@@ -57,6 +58,7 @@ Two decisions a reader would otherwise expect to go the other way:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -111,7 +113,7 @@ from app.schemas.hosts import (
     ServiceCheckUpdate,
 )
 from app.security.allowlist import validate_log_path
-from app.security.tokens import mint_agent_token
+from app.security.tokens import auth_failures, mint_agent_token
 from app.services import logs as log_service
 from app.services import topology
 
@@ -137,6 +139,17 @@ _LATEST_METRICS_WINDOW: Final[timedelta] = timedelta(minutes=10)
 # applies the payload to disk before answering, so this is a file write on a
 # live channel rather than a network round trip.
 _CONFIG_SYNC_TIMEOUT: Final[float] = 10.0
+
+# The most rows one fleet read returns. Plan 0.7.3 publishes ``GET /hosts`` as a
+# flat array with no pagination envelope, so this ceiling is what bounds the
+# hosts a single request can read; 1000 sits well past the 200-host fleet the
+# plan sizes for (plan 0.9.2).
+_MAX_HOST_ROWS: Final[int] = 1000
+
+# The most rows one host's log-source or service-check list returns. Plan 0.7.3
+# publishes both as flat arrays with no pagination envelope either, so this
+# ceiling is what bounds what one request reads for a host.
+_MAX_HOST_SUBRESOURCE_ROWS: Final[int] = 200
 
 # The closed host-status vocabulary, read from the enum the ``hosts.status`` check
 # constraint mirrors, so a status the database refuses cannot be offered here.
@@ -540,7 +553,10 @@ async def _latest_metrics(host_id: str) -> HostLatestMetrics:
 
     Four raw reads through :func:`app.influx.queries.metric_query` — one per
     family, because a family is all a chart or a summary needs and the query
-    builder owns the measurement, the tags and the bucket.
+    builder owns the measurement, the tags and the bucket. The four reads are
+    independent, so they are issued concurrently and the summary costs one store
+    round trip rather than four in sequence (the store client is documented safe
+    to share across coroutines on one event loop, ``app.influx.client``).
 
     A ``storage_unavailable`` failure is answered with an empty summary rather
     than an error: the host summary must still render its status, counts and
@@ -551,19 +567,32 @@ async def _latest_metrics(host_id: str) -> HostLatestMetrics:
     stop = _now()
     start = stop - _LATEST_METRICS_WINDOW
     store = get_influx()
-    try:
-        cpu_records = await store.query(metric_query("cpu", host_id, start, stop, Resolution.raw))
-        mem_records = await store.query(metric_query("mem", host_id, start, stop, Resolution.raw))
-        disk_records = await store.query(metric_query("disk", host_id, start, stop, Resolution.raw))
-        net_records = await store.query(metric_query("net", host_id, start, stop, Resolution.raw))
-    except AppError as error:
-        if error.code is not ErrorCode.storage_unavailable:
-            raise
-        logger.info(
-            "host summary answered without latest metrics: time-series store unavailable",
-            extra={"host_id": host_id},
-        )
-        return HostLatestMetrics()
+    # Every query is rendered before any read starts: ``metric_query`` validates
+    # the host id and the window, so a refusal there raises with no coroutine
+    # left un-awaited behind it.
+    cpu_query = metric_query("cpu", host_id, start, stop, Resolution.raw)
+    mem_query = metric_query("mem", host_id, start, stop, Resolution.raw)
+    disk_query = metric_query("disk", host_id, start, stop, Resolution.raw)
+    net_query = metric_query("net", host_id, start, stop, Resolution.raw)
+    results = await asyncio.gather(
+        store.query(cpu_query),
+        store.query(mem_query),
+        store.query(disk_query),
+        store.query(net_query),
+        return_exceptions=True,
+    )
+    records: list[list[Any]] = []
+    for result in results:
+        if isinstance(result, BaseException):
+            if isinstance(result, AppError) and result.code is ErrorCode.storage_unavailable:
+                logger.info(
+                    "host summary answered without latest metrics: time-series store unavailable",
+                    extra={"host_id": host_id},
+                )
+                return HostLatestMetrics()
+            raise result
+        records.append(result)
+    cpu_records, mem_records, disk_records, net_records = records
     return _summarise_samples(cpu_records, mem_records, disk_records, net_records)
 
 
@@ -696,11 +725,15 @@ async def push_config_sync(session: AsyncSession, host: Host) -> bool:
     """Send ``host``'s effective agent configuration as one ``config.sync`` frame.
 
     Returns ``True`` when the agent acknowledged the push and ``False`` when the
-    host has no control channel: a stored change to an offline host is applied on
-    reconnect, so an offline host is not an error (plan 0.4.2). Only
-    ``agent_offline`` is answered with ``False``; every other failure propagates,
-    because a frame the agent refused or a send that timed out is a defect an
-    operator has to see.
+    push did not get through. Every caller has already committed the change, so
+    any push failure is logged as a warning and answered ``False``: the stored
+    change stands, and the agent applies it on its next sync (plan 0.4.2). An
+    offline host is the ordinary case — there is no channel to push to yet — and
+    is answered ``False`` without a warning. Any other ``AppError`` (the agent
+    refused the frame, did not answer within ``_CONFIG_SYNC_TIMEOUT``, or the send
+    failed) is a warning naming the host and the error code, never the frame's
+    payload or a token (plan 0.14.1). A failure that is not an ``AppError`` is a
+    defect rather than a push failure, so it propagates.
 
     The frame's id is minted here: ``config_sync_frame`` carries none because a
     ``config.sync`` frame is identified by its type alone, while the registry
@@ -714,9 +747,39 @@ async def push_config_sync(session: AsyncSession, host: Host) -> bool:
         await registry.request(host.id, frame, timeout=_CONFIG_SYNC_TIMEOUT)
     except AppError as error:
         if error.code is ErrorCode.agent_offline:
+            # No control channel right now: the ordinary case for a host that is
+            # momentarily disconnected, whose agent syncs on reconnect (plan 0.4.2).
             return False
-        raise
+        # The change is already committed, so a push the agent refused or never
+        # answered must not turn a stored write into a failed request — a retry
+        # of the same write would collide with the row it stored. The line carries
+        # the host and the code, never the frame's payload or any credential.
+        logger.warning(
+            "config.sync push failed for host_id=%s: code=%s",
+            host.id,
+            error.code,
+            extra={"host_id": host.id, "error_code": str(error.code)},
+        )
+        return False
     return True
+
+
+def _end_tail_streams(host_id: str, source_id: int) -> int:
+    """End every live tail stream of a removed source and log how many were told.
+
+    ``app.services.logs.notify_source_removed`` answers the number of open
+    ``WS /api/v1/logs/tail`` streams it ended; the count is logged beside the host
+    and source it belongs to, and no line here names any log content or credential
+    (plan 0.14.1). A source nobody is tailing answers zero and is still logged, so
+    the record shows the removal reached the router.
+    """
+    ended = log_service.notify_source_removed(host_id, source_id)
+    logger.info(
+        "log tail streams ended for removed source: %d stream(s)",
+        ended,
+        extra={"host_id": host_id, "source_id": source_id},
+    )
+    return ended
 
 
 # --------------------------------------------------------------------------- host routes
@@ -745,6 +808,10 @@ async def list_hosts(
     stored values (plan 0.7.2). ``last_report_at`` and ``clock_offset_ms`` travel
     verbatim — the last-report age and the clock-skew warning are derived by the
     client from those numbers (plan 0.4.6).
+
+    The answer carries at most ``_MAX_HOST_ROWS`` (1000) hosts: plan 0.7.3
+    publishes the fleet list as one flat array with no pagination, so the ceiling
+    is what bounds a single read.
     """
     statement = _fleet_statement()
     if label is not None:
@@ -759,7 +826,8 @@ async def list_hosts(
         )
     if status is not None:
         statement = statement.where(Host.status == _validated_status_filter(status))
-    rows = (await session.execute(statement.order_by(Host.name, Host.id))).all()
+    statement = statement.order_by(Host.name, Host.id).limit(_MAX_HOST_ROWS)
+    rows = (await session.execute(statement)).all()
     return [_host_read(row) for row in rows]
 
 
@@ -859,13 +927,18 @@ async def update_host(
     labels: a member the request did not mention is left exactly as it was.
     ``disabled: true`` moves the host to ``disabled`` without deleting its
     history; ``false`` restores the status its last availability interval
-    records, or ``pending`` when it never had one. Nothing here reaches the
-    agent — a host's own identity and enablement are control-plane state, not
-    agent configuration (plan 0.4.2). The updated host is answered under
-    ``host``, as plan 0.7.3 publishes the write.
+    records, or ``pending`` when it never had one, and clears the consecutive
+    agent authentication failures counted for the host so a re-enabled host does
+    not resume one failure from the revocation threshold (plan 0.4.2). Nothing
+    here reaches the agent — a host's own identity and enablement are
+    control-plane state, not agent configuration (plan 0.4.2). The updated host
+    is answered under ``host``, as plan 0.7.3 publishes the write.
     """
     host = await _get_host(session, id)
     changes = body.model_dump(exclude_unset=True)
+    # Only a request that sets ``disabled`` to false re-enables the host, and only
+    # that request clears the failure count below; a rename leaves it untouched.
+    re_enabled = changes.get("disabled") is False
 
     new_name = changes.get("name")
     if isinstance(new_name, str) and new_name != host.name:
@@ -891,6 +964,13 @@ async def update_host(
         await session.rollback()
         raise _conflict(_HOST_NAME_CONFLICT, name=str(changes.get("name", ""))) from error
 
+    # Re-enabling a host starts its agent authentication from a clean count: the
+    # failures recorded before belong to whatever was presented while the host was
+    # failing, and carrying them over would leave the host one failure away from
+    # the threshold that revokes its token in app.api.deps (plan 0.4.2).
+    if re_enabled:
+        auth_failures.reset(host.id)
+
     updated = await _read_host(session, host.id)
     if updated is None:
         raise _host_not_found(host.id)
@@ -909,8 +989,12 @@ async def delete_host(
     within the transaction, and the row delete cascades every host-scoped table
     by foreign key (plan 0.7.2). The metric series stay in InfluxDB until their
     retention expires and become unreachable from the API, because no host row
-    names them any more (plan 0.7.2). The live control channel is closed and the
-    topology cache forgets the host once the delete has committed.
+    names them any more (plan 0.7.2). The host's log source ids are read before
+    the delete so every live tail stream following one of them ends once the
+    delete has committed, yielding its ``source removed`` end frame instead of
+    holding a socket for a source that no longer exists (plan 0.10.2). The live
+    control channel is closed and the topology cache forgets the host once the
+    delete has committed.
     """
     host = await _get_host(session, id)
     host_id = host.id
@@ -919,9 +1003,22 @@ async def delete_host(
     ).scalar_one_or_none()
     if token_row is not None and token_row.revoked_at is None:
         token_row.revoked_at = _now()
+    # Read before the delete: the cascade removes these rows, while the tail
+    # streams that follow them live in process memory and can only be told by id.
+    source_ids: Sequence[int] = (
+        (await session.execute(select(LogSource.id).where(LogSource.host_id == host_id)))
+        .scalars()
+        .all()
+    )
     await session.delete(host)
     await session.commit()
 
+    # Every log source of the host went with it, so each open tail stream ends with
+    # the documented ``source removed`` frame rather than holding a dead socket.
+    # Told first of the post-commit steps: the rows are already gone, and ending the
+    # streams must not depend on the agent channel closing cleanly below.
+    for source_id in source_ids:
+        _end_tail_streams(host_id, source_id)
     # The delete has committed, so the agent's token is revoked and its next
     # request would be refused with 401. Dropping the live channel ends its open
     # streams now instead of leaving it connected until it learns that for itself.
@@ -946,6 +1043,10 @@ async def rotate_agent_token(
     any revocation is cleared; the previous token stops being accepted at the
     host's next request (plan 0.4.3, key custody). A host that somehow has no
     token row gets one, because rotation must always leave a usable credential.
+    The consecutive agent authentication failures counted for the host are cleared
+    once the rotation has committed: they were counted against the superseded
+    token, and one failure on the new one would otherwise reach the revocation
+    threshold in ``app.api.deps`` straight away (plan 0.4.2).
     """
     host = await _get_host(session, id)
     minted = mint_agent_token()
@@ -966,6 +1067,11 @@ async def rotate_agent_token(
         token_row.created_at = _now()
         token_row.revoked_at = None
     await session.commit()
+    # The failures counted so far belong to the token that was just replaced, so
+    # the new credential starts from zero: carrying them over would leave it one
+    # failure away from the threshold that revokes the row and marks the host
+    # auth_failed in app.api.deps (plan 0.4.2).
+    auth_failures.reset(host.id)
     return AgentTokenResponse(agent_token=minted.token)
 
 
@@ -978,10 +1084,18 @@ async def list_log_sources(
     session: deps.SessionDep,
     _viewer: deps.ViewerDep,
 ) -> list[LogSourceRead]:
-    """List the log sources configured for one host, ordered by name."""
+    """List the log sources configured for one host, ordered by name.
+
+    At most ``_MAX_HOST_SUBRESOURCE_ROWS`` (200) sources are returned: plan 0.7.3
+    publishes the list as a flat array with no pagination, so the ceiling bounds
+    what one request reads for a host.
+    """
     host = await _get_host(session, id)
     return await log_service.log_sources_for_host(
-        session, host.id, sizes=_log_source_sizes(host.id)
+        session,
+        host.id,
+        sizes=_log_source_sizes(host.id),
+        limit=_MAX_HOST_SUBRESOURCE_ROWS,
     )
 
 
@@ -1044,8 +1158,12 @@ async def update_log_source(
     The request carries no ``allowed_root``, so a new path is judged against the
     root the source is already confined to: repointing a source cannot walk it
     out of the root the administrator granted (plan 0.4.3). A source that does
-    not belong to this host is ``404``, never another host's source. The updated
-    source is answered under ``source``, as plan 0.7.3 publishes it.
+    not belong to this host is ``404``, never another host's source. A source the
+    request leaves disabled, or repoints to a different path, has the live tail
+    streams following it ended with the documented ``source removed`` end frame
+    once the change is committed; a request that neither disables nor repoints it
+    leaves them open. The updated source is answered under ``source``, as plan
+    0.7.3 publishes it.
     """
     host = await _get_host(session, id)
     source = (
@@ -1062,6 +1180,7 @@ async def update_log_source(
         )
 
     changes = body.model_dump(exclude_unset=True)
+    previous_path = source.path
     new_path = changes.get("path")
     if isinstance(new_path, str):
         source.path = _validated_log_path(new_path, source.allowed_root)
@@ -1070,6 +1189,13 @@ async def update_log_source(
         source.enabled = new_enabled
     await session.commit()
 
+    # A source that ends up disabled or moved to another path is gone for anyone
+    # tailing it: the streams already open on it end with the documented
+    # ``source removed`` frame instead of holding a socket that can never carry
+    # another line (plan 0.10.2). Notifying after the commit tells them only
+    # about a change the database now holds.
+    if source.enabled is False or source.path != previous_path:
+        _end_tail_streams(host.id, source.id)
     await push_config_sync(session, host)
     return LogSourceResponse(source=_log_source_read(source, _log_source_sizes(host.id)))
 
@@ -1083,11 +1209,19 @@ async def list_service_checks(
     session: deps.SessionDep,
     _viewer: deps.ViewerDep,
 ) -> list[ServiceCheckRead]:
-    """List the administrator-defined health checks of one host."""
+    """List the administrator-defined health checks of one host.
+
+    At most ``_MAX_HOST_SUBRESOURCE_ROWS`` (200) checks are returned: plan 0.7.3
+    publishes the list as a flat array with no pagination, so the ceiling bounds
+    what one request reads for a host.
+    """
     host = await _get_host(session, id)
     rows = (
         await session.execute(
-            select(ServiceCheck).where(ServiceCheck.host_id == host.id).order_by(ServiceCheck.id)
+            select(ServiceCheck)
+            .where(ServiceCheck.host_id == host.id)
+            .order_by(ServiceCheck.id)
+            .limit(_MAX_HOST_SUBRESOURCE_ROWS)
         )
     ).scalars()
     return [ServiceCheckRead.model_validate(row) for row in rows]

@@ -198,7 +198,11 @@ type Config struct {
 // LogSource is one log file the agent may follow. It carries JSON tags because
 // the control plane manages the list through config.sync.
 type LogSource struct {
-	// ID identifies the source in stored log entries and in the dashboard.
+	// ID is the numeric log_sources.id the control plane issued for this source,
+	// in decimal: the value config.sync pushes and the YAML id an operator
+	// writes. It identifies the source in the host inventory, and the tailer
+	// ships it as the integer source_id of a log batch, so it must be a positive
+	// decimal integer for the control plane to attribute lines to the source.
 	ID string `yaml:"id" json:"id"`
 	// Path is the file to follow; it must lie inside one of AllowedRoots.
 	Path string `yaml:"path" json:"path"`

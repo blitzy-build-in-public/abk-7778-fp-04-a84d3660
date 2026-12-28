@@ -83,6 +83,11 @@ _ADMIN_ROLE: Final[str] = DbRole.admin.value
 # slips past the pre-check into ``409 conflict`` instead of a ``500``.
 _UNIQUE_VIOLATION: Final[str] = "23505"
 
+# The most accounts one list read returns. Plan 0.7.3 publishes ``GET /users`` as a flat
+# array with no pagination envelope, so this ceiling is what bounds the accounts a single
+# request can read; 500 seats far past the administrative accounts the plan sizes for.
+_MAX_USER_ROWS: Final[int] = 500
+
 # Fixed refusal texts. None of them repeats an address, a password or a hash: the duplicate
 # refusal is worded so that it identifies the caller's own mistake without confirming which
 # other account, if any, holds the address.
@@ -152,7 +157,7 @@ def _is_unique_violation(error: IntegrityError) -> bool:
     summary="List the dashboard accounts",
 )
 async def list_users(admin: AdminDep, session: SessionDep) -> list[UserRead]:
-    """Return every dashboard account, oldest first.
+    """Return the dashboard accounts, oldest first.
 
     Ordered by ``created_at`` with the id as a tiebreaker: accounts the seed CLI creates in
     one transaction share a transaction timestamp, and a listing whose order could change
@@ -162,8 +167,12 @@ async def list_users(admin: AdminDep, session: SessionDep) -> list[UserRead]:
     Each row is read through :class:`~app.schemas.users.UserRead`, which names the columns
     it returns: the ``password_hash`` the query loads has no field to land in, so it cannot
     reach the response by being added to the model here.
+
+    At most ``_MAX_USER_ROWS`` (500) accounts are returned: plan 0.7.3 publishes the list as
+    a flat array with no pagination, so the ceiling bounds a single read.
     """
-    rows = (await session.execute(select(User).order_by(User.created_at, User.id))).scalars().all()
+    statement = select(User).order_by(User.created_at, User.id).limit(_MAX_USER_ROWS)
+    rows = (await session.execute(statement)).scalars().all()
     return [UserRead.model_validate(row) for row in rows]
 
 

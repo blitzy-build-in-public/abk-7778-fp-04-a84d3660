@@ -26,6 +26,11 @@ What the suite pins, and why each pin matters:
 * **The absence of any bucket name, derived field name or empty-window aggregate in the
   module**, because bucket names are configuration (plan 0.4.7) and ``usage_total`` is
   derived at alert evaluation rather than stored (plan 0.4.4).
+* **A configured bucket name Flux cannot carry is refused, not escaped.** The name is
+  interpolated into a double-quoted string literal with no bind parameters, so a quote, a
+  backslash, whitespace or a name longer than 64 characters is a 400 ``validation_error``
+  naming the ``FLEETVIEW_INFLUX_BUCKET_*`` variable and never echoing the value, while
+  letters, digits, ``_``, ``-`` and ``.`` pass through verbatim.
 
 The expected query strings are spelled out as literals rather than rebuilt from the module's
 own constants, so a template change fails here instead of agreeing with itself.
@@ -75,6 +80,26 @@ BAD_HOST_IDS = [
     pytest.param("01ARZ3NDEK", id="too-short"),
     pytest.param("01arz3ndektsv4rrffq69g5fav", id="lowercase"),
     pytest.param("", id="empty"),
+]
+
+# Bucket names a misconfigured deployment could supply. Flux has no bind parameters, so
+# each would be interpolated into a double-quoted string literal as it stands and render a
+# query that does not parse (plan 0.4.7): the name is refused, never escaped.
+UNRENDERABLE_BUCKET_NAMES = [
+    pytest.param('site"raw', id="double-quote"),
+    pytest.param("site\\raw", id="backslash"),
+    pytest.param("site raw", id="space"),
+    pytest.param("site\nraw", id="newline"),
+    pytest.param("s" * 65, id="65-characters"),
+]
+
+# The characters a configured bucket name may be made of, at both ends of the length range.
+RENDERABLE_BUCKET_NAMES = [
+    pytest.param("site_raw", id="letters-and-underscore"),
+    pytest.param("site-5m.v2", id="dash-and-dot"),
+    pytest.param("Site_5M.2026-03", id="digits-and-mixed-case"),
+    pytest.param("0", id="one-digit"),
+    pytest.param("b" * 64, id="64-characters"),
 ]
 
 PUBLIC_BUILDERS = (
@@ -272,6 +297,59 @@ def test_bucket_for_refuses_a_missing_or_blank_bucket_naming_the_key(
     assert error.status_code == 400
     assert error.details == {"bucket_key": resolution.value}
     assert f"for the {resolution.value!r} resolution" in error.message
+
+
+@pytest.mark.parametrize("resolution", list(Resolution))
+@pytest.mark.parametrize("name", UNRENDERABLE_BUCKET_NAMES)
+def test_bucket_for_refuses_a_bucket_name_flux_cannot_carry(
+    monkeypatch: pytest.MonkeyPatch, resolution: Resolution, name: str
+) -> None:
+    """Assertion 2: an unrenderable name is a 400 naming the variable, never echoed."""
+    buckets = dict(BUCKETS)
+    buckets[resolution.value] = name
+    _patch_buckets(monkeypatch, buckets)
+
+    with pytest.raises(AppError) as excinfo:
+        bucket_for(resolution)
+
+    error = excinfo.value
+    env_key = f"FLEETVIEW_INFLUX_BUCKET_{resolution.value.upper()}"
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 400
+    assert error.details == {"bucket_key": resolution.value}
+    assert env_key in error.message
+    # The refused name is operator input on its way to a log line, so it is not echoed.
+    assert name not in error.message
+
+
+@pytest.mark.parametrize("name", RENDERABLE_BUCKET_NAMES)
+def test_bucket_for_accepts_a_bucket_name_flux_can_carry(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Assertion 2: letters, digits, '_', '-' and '.' pass through verbatim."""
+    _patch_buckets(monkeypatch, {"raw": name, "5m": name, "1h": name})
+
+    assert bucket_for(Resolution.raw) == name
+
+
+def test_no_builder_renders_a_query_from_an_unrenderable_bucket_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Assertion 7: both builders refuse the name before any Flux text is produced."""
+    buckets = dict(BUCKETS)
+    buckets["raw"] = 'site"raw'
+    _patch_buckets(monkeypatch, buckets)
+
+    with pytest.raises(AppError) as metric_error:
+        metric_query("cpu", HOST_ID, NOW - timedelta(hours=1), NOW, Resolution.raw)
+    with pytest.raises(AppError) as availability_error:
+        availability_query(HOST_ID, NOW - timedelta(days=7), NOW)
+
+    for error in (metric_error.value, availability_error.value):
+        assert error.code is ErrorCode.validation_error
+        assert error.status_code == 400
+        assert error.details == {"bucket_key": "raw"}
+        assert "FLEETVIEW_INFLUX_BUCKET_RAW" in error.message
 
 
 @pytest.mark.parametrize("resolution", ["", "daily", "RAW", "30s", "5M"])

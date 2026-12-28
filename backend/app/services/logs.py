@@ -1289,6 +1289,7 @@ async def log_sources_for_host(
     host_id: str,
     *,
     sizes: Mapping[int, int] | None = None,
+    limit: int | None = None,
 ) -> list[LogSourceRead]:
     """Return the log sources configured for a host, ordered by name.
 
@@ -1297,7 +1298,8 @@ async def log_sources_for_host(
     the file size the agent last reported for it; that number has no column —
     the agent's inventory is what carries it — so the caller passes it in and a
     source the host has not reported since configuration renders with
-    ``last_seen_size`` ``None``.
+    ``last_seen_size`` ``None``. ``limit`` bounds the number of sources returned;
+    ``None`` leaves the query unbounded.
     """
     rows = (
         await session.execute(
@@ -1310,6 +1312,7 @@ async def log_sources_for_host(
             )
             .where(LogSource.host_id == host_id)
             .order_by(LogSource.name, LogSource.id)
+            .limit(limit)
         )
     ).all()
     known_sizes = sizes or {}

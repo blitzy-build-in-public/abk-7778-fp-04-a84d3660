@@ -21,14 +21,17 @@ What the suite pins, and why each pin matters:
 * **The write path (items 7-8).** One bounded write per chunk, the raw bucket from
   settings, a single retry for a transport fault, a timeout or a 5xx, and
   ``AppError(storage_unavailable, 503)`` for everything that still fails — which is what
-  makes ingest answer ``503`` so the agent spools (plan 0.3.3). A 4xx is a defect and is
-  never retried, and neither the error message nor a log line carries the token (plan
-  0.4.7).
+  makes ingest answer ``503`` so the agent spools (plan 0.3.3). A 4xx other than 408 and
+  429 is a permanent rejection: never retried, raised as ``validation_error``/``422`` with
+  ``retryable: False`` so ingest does not spool that report for ever (plan 0.14.1), and
+  neither the error message nor a log line carries the token (plan 0.4.7).
 * **The query path (item 9).** A chart endpoint must answer ``storage_unavailable`` rather
   than an empty series, and reads are never retried.
 * **Bootstrap (items 10-11).** ``ensure_buckets`` and ``ensure_tasks`` are idempotent,
   never raise, record a redacted reason in ``bootstrap_error`` for ``GET /system/health``
-  and never mutate an existing bucket's retention (plan 0.7.4).
+  and keep one error slot per scope so neither clears the other (plan 0.7.4), converge
+  an existing bucket to the retention and shard group of ``BUCKET_SPECS`` (plan 0.4.4),
+  and report a rollup task whose latest run failed.
 * **Health and shutdown (items 12-13).** ``ping`` answers ``True`` or ``False`` within its
   two-second timeout; ``close`` is idempotent and safe on a store that never opened a
   client.
@@ -53,7 +56,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,6 +66,7 @@ import pytest
 from influxdb_client.client.exceptions import InfluxDBError
 from influxdb_client.client.flux_table import FluxRecord, FluxTable, TableList
 from influxdb_client.client.write.point import Point
+from influxdb_client.domain.bucket import Bucket
 from influxdb_client.domain.bucket_retention_rules import BucketRetentionRules
 from influxdb_client.domain.task_create_request import TaskCreateRequest
 from influxdb_client.domain.task_update_request import TaskUpdateRequest
@@ -334,17 +338,21 @@ class _FakeAsyncClient:
 
 
 class _FakeBucketsApi:
-    """Stands in for ``BucketsApi``: answers the listing and keeps what it creates.
+    """Stands in for ``BucketsApi``: answers the listing, keeps what it creates and patches.
 
     ``find_buckets`` of 1.50.0 answers a ``Buckets`` object holding ``.buckets``, which the
     double reproduces, and a created bucket is listed afterwards as the server would do.
+    ``update_bucket`` records the ``Bucket`` it was handed and applies its retention rules
+    to the stored bucket, so a second ``ensure_buckets`` sees the converged values.
     """
 
     def __init__(self, existing: Sequence[object] = (), failure: BaseException | None = None):
         self.buckets: list[object] = list(existing)
         self.failure = failure
+        self.update_failure: BaseException | None = None
         self.find_calls = 0
         self.created: list[dict[str, Any]] = []
+        self.updated: list[object] = []
 
     def find_buckets(self) -> object:
         self.find_calls += 1
@@ -355,22 +363,46 @@ class _FakeBucketsApi:
     def create_bucket(self, **kwargs: Any) -> object:
         self.created.append(kwargs)
         bucket = SimpleNamespace(
+            id=f"created-bucket-{len(self.buckets)}",
             name=kwargs["bucket_name"],
+            description=kwargs.get("description"),
             retention_rules=list(kwargs["retention_rules"]),
         )
         self.buckets.append(bucket)
         return bucket
 
+    def update_bucket(self, bucket: object) -> object:
+        self.updated.append(bucket)
+        if self.update_failure is not None:
+            raise self.update_failure
+        for stored in self.buckets:
+            if getattr(stored, "name", None) != getattr(bucket, "name", None):
+                continue
+            stored.retention_rules = list(getattr(bucket, "retention_rules", None) or [])
+            description = getattr(bucket, "description", None)
+            if description is not None:
+                stored.description = description
+        return bucket
+
 
 class _TasksApiBase:
-    """Shared by the task API doubles: find by name, create, and apply an update."""
+    """Shared by the task API doubles: find by name, create, update and list runs."""
 
     def __init__(
-        self, tasks: Sequence[object] = (), find_failure: BaseException | None = None
+        self,
+        tasks: Sequence[object] = (),
+        find_failure: BaseException | None = None,
+        runs: Mapping[str, Sequence[object]] | None = None,
+        get_runs_failure: BaseException | None = None,
     ) -> None:
         self.tasks: list[Any] = list(tasks)
         self.find_failure = find_failure
+        self.runs: dict[str, list[object]] = {
+            task_id: list(task_runs) for task_id, task_runs in (runs or {}).items()
+        }
+        self.get_runs_failure = get_runs_failure
         self.find_calls: list[dict[str, Any]] = []
+        self.run_calls: list[dict[str, Any]] = []
         self.created: list[TaskCreateRequest] = []
         self.updates: list[tuple[str, TaskUpdateRequest]] = []
 
@@ -381,6 +413,19 @@ class _TasksApiBase:
             raise self.find_failure
         name = kwargs.get("name")
         return [task for task in self.tasks if getattr(task, "name", None) == name]
+
+    def get_runs(self, task_id: str, **kwargs: Any) -> list[object]:
+        """Answer the runs of ``task_id`` newest first, as ``TasksApi.get_runs`` does.
+
+        A task with no recorded runs answers the empty list — what a task created a
+        moment ago returns — and ``limit`` is honoured the way the API does it.
+        """
+        self.run_calls.append({"task_id": task_id, **kwargs})
+        if self.get_runs_failure is not None:
+            raise self.get_runs_failure
+        recorded = list(self.runs.get(task_id, []))
+        limit = kwargs.get("limit")
+        return recorded[:limit] if isinstance(limit, int) else recorded
 
     def create_task(self, task_create_request: TaskCreateRequest) -> object:
         """Record the request and register the task the server would create from it."""
@@ -429,16 +474,38 @@ def _task_name(flux: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _run(
+    status: str,
+    *,
+    log: Sequence[object] | None = None,
+    scheduled_for: datetime | None = None,
+    started_at: datetime | None = None,
+    run_id: str = "run-1",
+) -> SimpleNamespace:
+    """Return one task run as ``TasksApi.get_runs`` of 1.50.0 answers it."""
+    return SimpleNamespace(
+        id=run_id,
+        status=status,
+        scheduled_for=scheduled_for or COLLECTED_AT,
+        started_at=started_at or scheduled_for or COLLECTED_AT,
+        log=list(log) if log is not None else [],
+    )
+
+
 def _task_api(
-    style: str, tasks: Sequence[object], find_failure: BaseException | None
+    style: str,
+    tasks: Sequence[object],
+    find_failure: BaseException | None,
+    runs: Mapping[str, Sequence[object]] | None,
+    get_runs_failure: BaseException | None,
 ) -> _TasksApiBase:
     """Build the task API double whose update surface matches ``style``."""
     if style == "request":
-        return _PartialUpdateTasksApi(tasks, find_failure)
+        return _PartialUpdateTasksApi(tasks, find_failure, runs, get_runs_failure)
     if style == "plain":
-        return _WholeUpdateTasksApi(tasks, find_failure)
+        return _WholeUpdateTasksApi(tasks, find_failure, runs, get_runs_failure)
     if style == "none":
-        return _NoUpdateTasksApi(tasks, find_failure)
+        return _NoUpdateTasksApi(tasks, find_failure, runs, get_runs_failure)
     raise ValueError(f"unknown update style {style!r}")
 
 
@@ -494,12 +561,14 @@ class _Fakes:
         find_buckets_failure: BaseException | None = None,
         tasks: Sequence[object] = (),
         find_tasks_failure: BaseException | None = None,
+        runs: Mapping[str, Sequence[object]] | None = None,
+        get_runs_failure: BaseException | None = None,
         update_style: str = "request",
     ) -> None:
         self.write = _FakeWriteApi(write_failures)
         self.query = _FakeQueryApi(query_result, query_failure)
         self.buckets = _FakeBucketsApi(buckets, find_buckets_failure)
-        self.tasks = _task_api(update_style, tasks, find_tasks_failure)
+        self.tasks = _task_api(update_style, tasks, find_tasks_failure, runs, get_runs_failure)
         self._async_options: dict[str, Any] = {
             "ping_result": ping_result,
             "ping_delay": ping_delay,
@@ -560,9 +629,33 @@ RETRYABLE_FAILURES = [
     pytest.param(lambda: TimeoutError("timed out"), id="timeout"),
 ]
 
-NON_RETRYABLE_FAILURES = [
-    pytest.param(lambda: ApiException(status=401, reason="unauthorized"), id="api-exception-401"),
-    pytest.param(lambda: _influx_error(400, "invalid line protocol"), id="influxdb-error-400"),
+# A 4xx other than 408/429 is a permanent rejection: one attempt, validation_error/422.
+REJECTED_FAILURES = [
+    pytest.param(
+        lambda: ApiException(status=401, reason="unauthorized"),
+        401,
+        id="api-exception-401-bad-token",
+    ),
+    pytest.param(
+        lambda: _influx_error(400, "invalid line protocol"), 400, id="influxdb-error-400-malformed"
+    ),
+    pytest.param(
+        lambda: ApiException(status=422, reason="field type conflict"),
+        422,
+        id="api-exception-422-field-type-conflict",
+    ),
+]
+
+# Faults that stay storage_unavailable/503 without an immediate retry: 408 and 429 are
+# availability answers, and a fault carrying no HTTP status is unknown rather than a
+# rejection the store made.
+NON_RETRYABLE_AVAILABILITY_FAILURES = [
+    pytest.param(
+        lambda: ApiException(status=408, reason="request timeout"), id="api-exception-408"
+    ),
+    pytest.param(
+        lambda: ApiException(status=429, reason="too many requests"), id="api-exception-429"
+    ),
     pytest.param(
         lambda: InfluxDBError(message="no response"), id="influxdb-error-without-a-status"
     ),
@@ -824,6 +917,34 @@ def test_a_report_with_no_disk_or_net_entries_yields_only_cpu_and_mem() -> None:
     assert [_parts(point)[0] for point in points] == ["cpu", "mem"]
 
 
+# --- HTTP status helper, shared by retryability and error mapping ----------------
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        pytest.param(
+            lambda: ApiException(status=401, reason="unauthorized"), 401, id="api-exception-status"
+        ),
+        pytest.param(
+            lambda: _influx_error(503, "upstream unavailable"),
+            503,
+            id="influxdb-error-response-status",
+        ),
+        pytest.param(
+            lambda: InfluxDBError(message="no response"), None, id="influxdb-error-no-status"
+        ),
+        pytest.param(lambda: ConnectionRefusedError("refused"), None, id="transport-error"),
+        pytest.param(lambda: ValueError("unexpected failure"), None, id="other-exception"),
+    ],
+)
+def test_http_status_reads_the_status_from_either_exception_shape(
+    failure: Any, expected: int | None
+) -> None:
+    """Contract item 8: one helper extracts the status both retryability and mapping use."""
+    assert client_module._http_status(failure()) is expected
+
+
 # --- Contract items 7-8: the write path ------------------------------------------
 
 
@@ -862,7 +983,12 @@ async def test_write_samples_writes_bounded_chunks_to_the_raw_bucket(
     assert fakes.write.calls[2]["record"][-1] is points[-1]
     assert fakes.async_clients[0].write_api_calls == 1
     assert fakes.async_kwargs == [
-        {"url": INFLUX_URL, "token": INFLUX_TOKEN, "org": INFLUX_ORG},
+        {
+            "url": INFLUX_URL,
+            "token": INFLUX_TOKEN,
+            "org": INFLUX_ORG,
+            "timeout": client_module._INFLUX_TIMEOUT_MS,
+        },
     ]
 
 
@@ -897,11 +1023,61 @@ async def test_write_retries_once_and_succeeds_when_the_retry_is_accepted(
     assert len(fakes.write.calls[1]["record"]) == 3
 
 
-@pytest.mark.parametrize("failure", NON_RETRYABLE_FAILURES)
-async def test_write_raises_immediately_for_a_failure_that_is_not_retryable(
+@pytest.mark.parametrize(("failure", "status"), REJECTED_FAILURES)
+async def test_write_rejected_with_a_4xx_raises_a_non_retryable_validation_error(
+    monkeypatch: pytest.MonkeyPatch, failure: Any, status: int
+) -> None:
+    """Contract item 8: a 4xx rejection is permanent — one attempt, validation_error/422.
+
+    Answering ``503`` would make ingest tell the agent to spool and retry a report
+    that can never be accepted (plan 0.3.3, 0.14.1).
+    """
+    error = failure()
+    store, fakes = _store(monkeypatch, write_failures=[error, error])
+
+    with pytest.raises(AppError) as raised:
+        await store.write_samples(_points(1))
+
+    assert len(fakes.write.calls) == 1
+    assert raised.value.code is ErrorCode.validation_error
+    assert raised.value.status_code == 422
+    assert raised.value.details == {"operation": "write", "status": status, "retryable": False}
+    assert raised.value.__cause__ is error
+    assert raised.value.message.startswith("time-series store rejected the samples")
+
+
+async def test_a_rejected_write_redacts_the_token_from_its_message_and_log_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Contract item 8 and plan 0.4.7: a 4xx detail is redacted like every other error."""
+    error = _influx_error(400, f"bad line protocol for token {INFLUX_TOKEN}")
+    store, _fakes = _store(monkeypatch, write_failures=[error, error])
+
+    with (
+        caplog.at_level(logging.WARNING, logger="app.influx.client"),
+        pytest.raises(AppError) as raised,
+    ):
+        await store.write_samples(_points(1))
+
+    assert raised.value.code is ErrorCode.validation_error
+    reported = " ".join(
+        [
+            str(raised.value),
+            raised.value.message,
+            json.dumps(raised.value.details),
+            caplog.text,
+        ]
+    )
+    assert INFLUX_TOKEN not in reported
+    assert "bad line protocol for token ***" in raised.value.message
+    assert "***" in caplog.text
+
+
+@pytest.mark.parametrize("failure", NON_RETRYABLE_AVAILABILITY_FAILURES)
+async def test_write_keeps_storage_unavailable_for_a_fault_that_is_not_a_rejection(
     monkeypatch: pytest.MonkeyPatch, failure: Any
 ) -> None:
-    """Contract item 8: a 4xx or an unknown fault is surfaced at once and never retried."""
+    """Contract item 8: 408, 429 and an unknown fault answer 503 after one attempt."""
     error = failure()
     store, fakes = _store(monkeypatch, write_failures=[error, error])
 
@@ -911,6 +1087,7 @@ async def test_write_raises_immediately_for_a_failure_that_is_not_retryable(
     assert len(fakes.write.calls) == 1
     assert raised.value.code is ErrorCode.storage_unavailable
     assert raised.value.status_code == 503
+    assert raised.value.details == {"operation": "write"}
     assert raised.value.__cause__ is error
 
 
@@ -1019,6 +1196,26 @@ async def test_query_raises_storage_unavailable_without_retrying(
     assert INFLUX_TOKEN not in caplog.text
 
 
+@pytest.mark.parametrize(("failure", "status"), REJECTED_FAILURES)
+async def test_a_query_rejected_with_a_4xx_still_answers_storage_unavailable(
+    monkeypatch: pytest.MonkeyPatch, failure: Any, status: int
+) -> None:
+    """Contract item 9: a read failure is an availability answer, a 4xx included.
+
+    Only a write feeds a spooling agent; a chart query the store rejects is reported
+    as ``storage_unavailable`` rather than as a validation error about the dashboard.
+    """
+    store, fakes = _store(monkeypatch, query_failure=failure())
+
+    with pytest.raises(AppError) as raised:
+        await store.query(FLUX_QUERY)
+
+    assert len(fakes.query.calls) == 1
+    assert raised.value.code is ErrorCode.storage_unavailable
+    assert raised.value.status_code == 503
+    assert raised.value.details == {"operation": "query"}
+
+
 async def test_a_query_failure_without_a_message_is_reported_by_its_exception_type(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1048,6 +1245,22 @@ async def test_the_async_client_and_its_api_handles_are_built_once_and_reused(
     assert fakes.async_clients[0].query_api_calls == 1
     assert len(fakes.write.calls) == 2
     assert len(fakes.query.calls) == 2
+
+
+async def test_both_clients_are_constructed_with_the_named_module_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The transport policy: one named constant bounds every outbound InfluxDB call."""
+    assert client_module._INFLUX_TIMEOUT_MS == 10_000
+    store, fakes = _store(monkeypatch)
+
+    await store.write_samples(_points(1))
+    assert await store.ensure_buckets() is True
+
+    (async_kwargs,) = fakes.async_kwargs
+    (admin_kwargs,) = fakes.admin_kwargs
+    assert async_kwargs["timeout"] == 10_000
+    assert admin_kwargs["timeout"] == 10_000
 
 
 # --- Listing helper, shared by both bootstrap paths ------------------------------
@@ -1115,7 +1328,12 @@ async def test_ensure_buckets_creates_the_three_missing_buckets_and_nothing_on_a
         assert rule.every_seconds == retention_seconds
         assert rule.shard_group_duration_seconds == shard_group_seconds
     assert fakes.admin_kwargs == [
-        {"url": INFLUX_URL, "token": INFLUX_TOKEN, "org": INFLUX_ORG},
+        {
+            "url": INFLUX_URL,
+            "token": INFLUX_TOKEN,
+            "org": INFLUX_ORG,
+            "timeout": client_module._INFLUX_TIMEOUT_MS,
+        },
     ]
 
     assert await store.ensure_buckets() is True
@@ -1126,22 +1344,60 @@ async def test_ensure_buckets_creates_the_three_missing_buckets_and_nothing_on_a
 
 
 @pytest.mark.parametrize(
-    ("rules_factory", "warning_count"),
+    ("rules_factory", "expected_update", "expected_old"),
     [
-        pytest.param(lambda: None, 0, id="no-retention-rules"),
-        pytest.param(lambda: [SimpleNamespace(every_seconds=None)], 0, id="interval-absent"),
-        pytest.param(lambda: [SimpleNamespace(every_seconds=2_592_000)], 0, id="matching"),
-        pytest.param(lambda: [SimpleNamespace(every_seconds=86_400)], 1, id="different"),
+        pytest.param(lambda: None, None, None, id="no-retention-rules"),
+        pytest.param(
+            lambda: [SimpleNamespace(every_seconds=None)], None, None, id="interval-absent"
+        ),
+        pytest.param(
+            lambda: [SimpleNamespace(every_seconds=2_592_000, shard_group_duration_seconds=86_400)],
+            None,
+            None,
+            id="matching",
+        ),
+        pytest.param(
+            lambda: [SimpleNamespace(every_seconds=0, shard_group_duration_seconds=604_800)],
+            (2_592_000, 86_400),
+            "had retention 0 seconds and shard group 604800 seconds",
+            id="both-differ-like-the-local-stack",
+        ),
+        pytest.param(
+            lambda: [SimpleNamespace(every_seconds=86_400, shard_group_duration_seconds=86_400)],
+            (2_592_000, 86_400),
+            "had retention 86400 seconds and shard group 86400 seconds",
+            id="retention-differs",
+        ),
+        pytest.param(
+            lambda: [
+                SimpleNamespace(every_seconds=2_592_000, shard_group_duration_seconds=604_800)
+            ],
+            (2_592_000, 86_400),
+            "had retention 2592000 seconds and shard group 604800 seconds",
+            id="shard-group-differs",
+        ),
+        pytest.param(
+            lambda: [SimpleNamespace(every_seconds=None, shard_group_duration_seconds=604_800)],
+            (2_592_000, 86_400),
+            "had retention unknown and shard group 604800 seconds",
+            id="shard-group-differs-with-unknown-retention",
+        ),
     ],
 )
-async def test_ensure_buckets_warns_once_and_never_mutates_an_existing_bucket(
+async def test_ensure_buckets_converges_an_existing_bucket_to_the_plan_contract(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     rules_factory: Any,
-    warning_count: int,
+    expected_update: tuple[int, int] | None,
+    expected_old: str | None,
 ) -> None:
-    """Contract item 10: a retention difference is logged once and the bucket is left alone."""
-    bucket = SimpleNamespace(name="site_raw", retention_rules=rules_factory())
+    """Contract item 10: a differing retention or shard group is patched once with one warning."""
+    bucket = SimpleNamespace(
+        id="bucket-raw",
+        name="site_raw",
+        description="Fleetview raw metrics",
+        retention_rules=rules_factory(),
+    )
     store, fakes = _store(monkeypatch, buckets=[bucket])
 
     with caplog.at_level(logging.WARNING, logger="app.influx.client"):
@@ -1150,11 +1406,98 @@ async def test_ensure_buckets_warns_once_and_never_mutates_an_existing_bucket(
     assert store.bootstrap_error is None
     assert [call["bucket_name"] for call in fakes.buckets.created] == ["site_5m", "site_1h"]
     bucket_warnings = [record for record in caplog.records if "site_raw" in record.getMessage()]
-    assert len(bucket_warnings) == warning_count
-    if warning_count:
-        assert bucket.retention_rules[0].every_seconds == 86_400
-        assert "keeps its existing retention of 86400 seconds" in caplog.text
-        assert "the configured retention for raw is 2592000 seconds" in caplog.text
+    if expected_update is None:
+        assert fakes.buckets.updated == []
+        assert bucket_warnings == []
+        return
+    assert len(fakes.buckets.updated) == 1
+    updated = fakes.buckets.updated[0]
+    assert isinstance(updated, Bucket)
+    assert updated.id == "bucket-raw"
+    assert updated.name == "site_raw"
+    assert updated.description == "Fleetview raw metrics"
+    (rule,) = updated.retention_rules
+    assert rule.type == "expire"
+    assert (rule.every_seconds, rule.shard_group_duration_seconds) == expected_update
+    assert (
+        bucket.retention_rules[0].every_seconds,
+        bucket.retention_rules[0].shard_group_duration_seconds,
+    ) == expected_update
+    assert len(bucket_warnings) == 1
+    message = bucket_warnings[0].getMessage()
+    assert expected_old is not None
+    assert expected_old in message
+    assert (
+        f"updated both to the configured {expected_update[0]}-second retention "
+        f"and {expected_update[1]}-second shard group" in message
+    )
+
+
+async def test_ensure_buckets_updates_a_differing_bucket_only_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract item 10: the patched rules are read back, so a second call updates nothing."""
+    bucket = SimpleNamespace(
+        id="bucket-raw",
+        name="site_raw",
+        description=None,
+        retention_rules=[
+            SimpleNamespace(every_seconds=0, shard_group_duration_seconds=604_800),
+        ],
+    )
+    store, fakes = _store(monkeypatch, buckets=[bucket])
+
+    assert await store.ensure_buckets() is True
+    assert len(fakes.buckets.updated) == 1
+
+    assert await store.ensure_buckets() is True
+    assert len(fakes.buckets.updated) == 1
+    assert store.bootstrap_error is None
+
+
+async def test_ensure_buckets_records_a_redacted_failure_when_the_update_raises(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Contract item 10: a rejected patch is a recorded bootstrap failure, never raised."""
+    bucket = SimpleNamespace(
+        id="bucket-raw",
+        name="site_raw",
+        description=None,
+        retention_rules=[
+            SimpleNamespace(every_seconds=0, shard_group_duration_seconds=604_800),
+        ],
+    )
+    store, fakes = _store(monkeypatch, buckets=[bucket])
+    fakes.buckets.update_failure = RuntimeError(f"update_bucket rejected token {INFLUX_TOKEN}")
+
+    with caplog.at_level(logging.WARNING, logger="app.influx.client"):
+        assert await store.ensure_buckets() is False
+
+    assert store.bootstrap_error is not None
+    assert INFLUX_TOKEN not in store.bootstrap_error
+    assert "***" in store.bootstrap_error
+    assert "InfluxDB bucket bootstrap failed" in caplog.text
+    assert INFLUX_TOKEN not in caplog.text
+
+
+async def test_ensure_buckets_records_a_failure_when_an_existing_bucket_has_no_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract item 10: a bucket the API lists without an id cannot be patched."""
+    bucket = SimpleNamespace(
+        name="site_raw",
+        retention_rules=[
+            SimpleNamespace(every_seconds=0, shard_group_duration_seconds=604_800),
+        ],
+    )
+    store, fakes = _store(monkeypatch, buckets=[bucket])
+
+    assert await store.ensure_buckets() is False
+
+    assert store.bootstrap_error is not None
+    assert "site_raw" in store.bootstrap_error
+    assert "has no id" in store.bootstrap_error
+    assert fakes.buckets.updated == []
 
 
 async def test_ensure_buckets_records_a_redacted_failure_and_clears_it_on_success(
@@ -1358,6 +1701,262 @@ async def test_ensure_tasks_records_a_redacted_find_failure(
     assert store.bootstrap_error is not None
     assert INFLUX_TOKEN not in store.bootstrap_error
     assert "***" in store.bootstrap_error
+
+
+@pytest.mark.parametrize(
+    ("log", "expected"),
+    [
+        pytest.param([{"message": "first"}, {"message": "  last  "}], "last", id="dicts"),
+        pytest.param(
+            [SimpleNamespace(message="first"), SimpleNamespace(message="last")],
+            "last",
+            id="log-events",
+        ),
+        pytest.param([{"message": "only"}], "only", id="single-entry"),
+        pytest.param([], "", id="empty-log"),
+        pytest.param(None, "", id="no-log"),
+        pytest.param([{"message": 7}, {"message": "   "}], "", id="no-usable-message"),
+    ],
+)
+def test_run_log_message_takes_the_last_usable_message(log: object, expected: str) -> None:
+    """Contract item 11: the run log's last message is the error text, never the first."""
+    assert client_module._run_log_message(SimpleNamespace(log=log)) == expected
+
+
+async def test_ensure_tasks_reports_a_failed_latest_run_with_its_redacted_last_log_message(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Contract item 11: a task that exists and fails on every run degrades storage health.
+
+    The message names the task and carries the run log's last entry, redacted, never
+    the first entry — which embeds the whole Flux body.
+    """
+    body = TASK_DEFINITIONS[0].render(BUCKETS, org=INFLUX_ORG)
+    existing = SimpleNamespace(id="task-raw", name="raw_to_5m", flux=body, status="active")
+    log = [
+        {"message": body},
+        {"message": f"error @4:21-4:37: duration is not Subtractable (token {INFLUX_TOKEN})"},
+    ]
+    store, fakes = _store(
+        monkeypatch, tasks=[existing], runs={"task-raw": [_run("failed", log=log)]}
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.influx.client"):
+        assert await store.ensure_tasks() is False
+
+    reported = store.bootstrap_error
+    assert reported is not None
+    assert "raw_to_5m" in reported
+    assert "duration is not Subtractable" in reported
+    assert "option task" not in reported
+    assert INFLUX_TOKEN not in reported
+    assert "***" in reported
+    assert "InfluxDB task bootstrap failed" in caplog.text
+    assert INFLUX_TOKEN not in caplog.text
+    assert fakes.tasks.run_calls[0] == {"task_id": "task-raw", "limit": 5}
+    # The other rollup task is still ensured before the failed run is reported.
+    assert [created.description for created in fakes.tasks.created] == ["Fleetview rollup 5m_to_1h"]
+
+
+async def test_a_failed_run_log_message_is_redacted_then_capped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract item 11: the recorded log text is redacted before it is capped."""
+    existing = SimpleNamespace(
+        id="task-raw",
+        name="raw_to_5m",
+        flux=TASK_DEFINITIONS[0].render(BUCKETS, org=INFLUX_ORG),
+        status="active",
+    )
+    log = [{"message": f"error with token {INFLUX_TOKEN} then " + "x" * 600}]
+    store, _fakes = _store(
+        monkeypatch, tasks=[existing], runs={"task-raw": [_run("failed", log=log)]}
+    )
+
+    assert await store.ensure_tasks() is False
+
+    reported = store.bootstrap_error
+    assert reported is not None
+    prefix = "task 'raw_to_5m' latest run failed: "
+    assert reported.startswith(prefix)
+    assert len(reported) <= len(prefix) + 200
+    assert reported.endswith("...")
+    assert INFLUX_TOKEN not in reported
+    assert "***" in reported
+
+
+async def test_a_failed_run_without_a_log_message_is_reported_by_task_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract item 11: a failed run whose log carries nothing still names the task."""
+    existing = SimpleNamespace(
+        id="task-raw",
+        name="raw_to_5m",
+        flux=TASK_DEFINITIONS[0].render(BUCKETS, org=INFLUX_ORG),
+        status="active",
+    )
+    store, _fakes = _store(monkeypatch, tasks=[existing], runs={"task-raw": [_run("failed")]})
+
+    assert await store.ensure_tasks() is False
+
+    assert store.bootstrap_error == "task 'raw_to_5m' latest run failed without a log message"
+
+
+async def test_ensure_tasks_takes_the_newest_run_by_start_time_when_instants_tie(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract item 11: runs sharing one ``scheduled_for`` are ordered by start time.
+
+    InfluxDB orders runs by ``scheduled_for`` descending and leaves runs that share
+    one schedule instant unordered (observed on 2.10.3: a failed manual run came
+    back ahead of an earlier success at the same instant). The run that started last
+    decides, so a later success is not reported as a failure of the task.
+    """
+    existing = SimpleNamespace(
+        id="task-raw",
+        name="raw_to_5m",
+        flux=TASK_DEFINITIONS[0].render(BUCKETS, org=INFLUX_ORG),
+        status="active",
+    )
+    same_instant = COLLECTED_AT
+    runs = [
+        _run(
+            "failed",
+            log=[{"message": "duration is not Subtractable"}],
+            scheduled_for=same_instant,
+            started_at=same_instant + timedelta(seconds=5),
+            run_id="run-b",
+        ),
+        _run(
+            "success",
+            log=[{"message": "completed"}],
+            scheduled_for=same_instant,
+            started_at=same_instant + timedelta(seconds=1),
+            run_id="run-a",
+        ),
+        _run(
+            "success",
+            log=[{"message": "completed"}],
+            scheduled_for=same_instant,
+            started_at=same_instant + timedelta(seconds=7),
+            run_id="run-c",
+        ),
+    ]
+    store, _fakes = _store(monkeypatch, tasks=[existing], runs={"task-raw": runs})
+
+    assert await store.ensure_tasks() is True
+    assert store.bootstrap_error is None
+
+
+async def test_ensure_tasks_still_reports_a_failure_that_started_last_at_a_tied_instant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract item 11: the order of equally scheduled runs decides, not their position."""
+    existing = SimpleNamespace(
+        id="task-raw",
+        name="raw_to_5m",
+        flux=TASK_DEFINITIONS[0].render(BUCKETS, org=INFLUX_ORG),
+        status="active",
+    )
+    runs = [
+        _run(
+            "success",
+            log=[{"message": "completed"}],
+            started_at=COLLECTED_AT + timedelta(seconds=1),
+            run_id="run-a",
+        ),
+        _run(
+            "failed",
+            log=[{"message": "duration is not Subtractable"}],
+            started_at=COLLECTED_AT + timedelta(seconds=4),
+            run_id="run-b",
+        ),
+    ]
+    store, _fakes = _store(monkeypatch, tasks=[existing], runs={"task-raw": runs})
+
+    assert await store.ensure_tasks() is False
+    assert store.bootstrap_error is not None
+    assert "duration is not Subtractable" in store.bootstrap_error
+
+
+@pytest.mark.parametrize("status", ["success", "canceled"], ids=["succeeded", "not-failed"])
+async def test_ensure_tasks_accepts_a_latest_run_that_did_not_fail(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    """Contract item 11: only a ``failed`` latest run is a bootstrap failure."""
+    existing = SimpleNamespace(
+        id="task-raw",
+        name="raw_to_5m",
+        flux=TASK_DEFINITIONS[0].render(BUCKETS, org=INFLUX_ORG),
+        status="active",
+    )
+    store, _fakes = _store(
+        monkeypatch, tasks=[existing], runs={"task-raw": [_run(status, log=[{"message": "ok"}])]}
+    )
+
+    assert await store.ensure_tasks() is True
+    assert store.bootstrap_error is None
+
+
+async def test_ensure_tasks_treats_a_brand_new_task_with_no_runs_as_healthy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract item 11: a task created a moment ago has no runs and has not failed."""
+    store, fakes = _store(monkeypatch)
+
+    assert await store.ensure_tasks() is True
+
+    assert store.bootstrap_error is None
+    assert [call["limit"] for call in fakes.tasks.run_calls] == [5, 5]
+
+
+async def test_a_failed_task_survives_a_successful_ensure_buckets_until_a_later_run_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract item 11: each bootstrap scope owns its error slot, so neither clears the other."""
+    existing = SimpleNamespace(
+        id="task-raw",
+        name="raw_to_5m",
+        flux=TASK_DEFINITIONS[0].render(BUCKETS, org=INFLUX_ORG),
+        status="active",
+    )
+    store, fakes = _store(
+        monkeypatch,
+        tasks=[existing],
+        runs={"task-raw": [_run("failed", log=[{"message": "duration is not Subtractable"}])]},
+    )
+
+    assert await store.ensure_tasks() is False
+    assert store.bootstrap_error is not None
+    assert "raw_to_5m" in store.bootstrap_error
+
+    # A scheduler tick that converges the buckets must not erase the task failure.
+    assert await store.ensure_buckets() is True
+    assert store.bootstrap_error is not None
+    assert "raw_to_5m" in store.bootstrap_error
+
+    # The next tick sees a successful latest run and clears the task slot.
+    fakes.tasks.runs["task-raw"] = [_run("success", log=[{"message": "completed"}])]
+    assert await store.ensure_tasks() is True
+    assert store.bootstrap_error is None
+
+
+async def test_a_bucket_failure_survives_a_successful_ensure_tasks_until_buckets_converge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract item 11: a task success does not clear the bucket slot either."""
+    store, fakes = _store(monkeypatch, find_buckets_failure=RuntimeError("bucket listing failed"))
+
+    assert await store.ensure_tasks() is True
+    assert await store.ensure_buckets() is False
+    assert store.bootstrap_error == "bucket listing failed"
+
+    assert await store.ensure_tasks() is True
+    assert store.bootstrap_error == "bucket listing failed"
+
+    fakes.buckets.failure = None
+    assert await store.ensure_buckets() is True
+    assert store.bootstrap_error is None
 
 
 # --- Contract item 12: the health probe ------------------------------------------

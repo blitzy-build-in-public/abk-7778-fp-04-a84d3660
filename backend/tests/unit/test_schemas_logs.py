@@ -492,22 +492,36 @@ def test_log_batch_in_requires_a_ulid_host_and_a_source_id_and_defaults_lines_to
     batch = LogBatchIn.model_validate({"host_id": HOST_ID, "source_id": 7})
 
     assert (batch.host_id, batch.source_id, batch.lines) == (HOST_ID, 7, [])
-    assert batch.model_dump() == {"host_id": HOST_ID, "source_id": 7, "lines": []}
+    assert (batch.schema_version, batch.sent_at, batch.dropped) == (1, None, 0)
+    assert batch.model_dump() == {
+        "schema_version": 1,
+        "host_id": HOST_ID,
+        "source_id": 7,
+        "sent_at": None,
+        "dropped": 0,
+        "lines": [],
+    }
 
 
 def test_log_batch_in_ignores_unknown_fields_and_validates_its_lines() -> None:
     batch = LogBatchIn.model_validate(
         {
+            "schema_version": 1,
             "host_id": HOST_ID,
             "source_id": 7,
+            "sent_at": "2026-03-01T10:00:00Z",
+            "dropped": 3,
             "agent_version": "1.2.3",
-            "lines": [{"ts": NOW, "message": "line"}],
+            "lines": [{"seq": 1, "ts": NOW, "message": "line"}],
         }
     )
 
     assert batch.model_dump() == {
+        "schema_version": 1,
         "host_id": HOST_ID,
         "source_id": 7,
+        "sent_at": NOW,
+        "dropped": 3,
         "lines": [{"ts": NOW, "level": "info", "message": "line"}],
     }
 
@@ -528,6 +542,10 @@ def test_log_batch_in_ignores_unknown_fields_and_validates_its_lines() -> None:
         ),
         (
             {"host_id": HOST_ID, "source_id": "seven"},
+            [("int_parsing", ("source_id",), _INT_PARSING)],
+        ),
+        (
+            {"host_id": HOST_ID, "source_id": "app"},
             [("int_parsing", ("source_id",), _INT_PARSING)],
         ),
         (

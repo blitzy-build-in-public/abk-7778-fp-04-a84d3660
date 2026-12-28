@@ -16,11 +16,15 @@
  *   frames (plan 0.7.3). `usePullImage` reads that body through
  *   `api/client.ts`'s `streamNdjson`, so there is no WebSocket ticket here and
  *   no raw `fetch` either.
- * - **A verdict, never a spinner that silently ends.** Success renders the
- *   pulled reference and the digest the daemon resolved; a daemon failure
- *   renders the daemon's own message in `StateMessage`, whose `role="alert"`
- *   announces it (plan 0.7.5). A pull whose terminal frame carried no digest
- *   says `digest not reported` rather than inventing one.
+ * - **A verdict, never a spinner that silently ends.** Success is reported only
+ *   once the stream carried the terminal `done` frame `ImagePullFrame`
+ *   guarantees, and then renders the pulled reference and the digest the daemon
+ *   resolved; a daemon failure renders the daemon's own message in
+ *   `StateMessage`, whose `role="alert"` announces it (plan 0.7.5). A stream
+ *   that ends with neither terminal frame was cut short by a proxy or a dying
+ *   server, so it is reported as a failure rather than as a pull nobody
+ *   confirmed (plan 0.14.1). A pull whose terminal frame carried no digest says
+ *   `digest not reported` rather than inventing one.
  *
  * Registry allowlists, the host's `image_allowlist` and "the container id was
  * just listed on that host" are host-side configuration (plan 0.4.2, 0.4.3), so
@@ -95,6 +99,16 @@ const AGENT_OFFLINE_REASON = "The host's agent is not connected";
 /** The one sentence for a failure that carried no message of its own. */
 const UNEXPECTED_ERROR = 'The pull failed and the server reported no reason.';
 
+/**
+ * The sentence for a stream that ended without a terminal frame.
+ *
+ * `ImagePullFrame` guarantees exactly one `done` or `error` per stream, so a
+ * body that simply stops was cut short — by a proxy, or by a server that died
+ * mid-pull — and the daemon never said what became of the image. Reporting the
+ * pull as complete would be a false record of what the host holds (plan 0.14.1).
+ */
+const INCOMPLETE_STREAM_ERROR = 'The pull stream ended before the daemon reported a result.';
+
 /* ============================================================================
  * Reference validation
  * ========================================================================== */
@@ -156,6 +170,15 @@ type PullEvent =
   | { readonly kind: 'progress'; readonly line: string }
   | { readonly kind: 'done'; readonly digest: string | null }
   | { readonly kind: 'failed'; readonly message: string };
+
+/**
+ * The terminal frame a pull stream has carried, `none` until one arrives.
+ *
+ * The verdict reads this rather than the body ending: a body ending proves only
+ * that the connection closed, and only the daemon's own `done` frame says the
+ * image is on the host.
+ */
+type TerminalFrame = 'none' | 'done' | 'error';
 
 /** Narrow an untyped value — a parsed JSON object, or anything else — to a record. */
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -554,9 +577,9 @@ export function ImagePullForm({
     // One attempt's capture: `onFrame` is called by the stream reader as each
     // frame arrives and the verdict is assembled when it ends, so the two halves
     // meet in an object neither half can read out of date.
-    const capture: { digest: string | null; daemonError: string | null } = {
+    const capture: { digest: string | null; terminal: TerminalFrame } = {
       digest: null,
-      daemonError: null,
+      terminal: 'none',
     };
 
     // A new attempt starts from a clean form: a previous verdict must never sit
@@ -584,6 +607,7 @@ export function ImagePullForm({
           update((current) => ({ ...current, progress: appendLine(current.progress, event.line) }));
           return;
         case 'done':
+          capture.terminal = 'done';
           capture.digest = event.digest;
           update((current) => ({
             ...current,
@@ -591,7 +615,7 @@ export function ImagePullForm({
           }));
           return;
         case 'failed':
-          capture.daemonError = event.message;
+          capture.terminal = 'error';
           update((current) => ({ ...current, pullError: event.message }));
           return;
       }
@@ -603,10 +627,25 @@ export function ImagePullForm({
         if (controller.signal.aborted) {
           return;
         }
-        if (capture.daemonError !== null) {
+        if (capture.terminal === 'error') {
           // The daemon's message is already on screen; the tail has served its
           // purpose and goes, leaving the failure as the only verdict.
           update((current) => ({ ...current, progress: [] }));
+          return;
+        }
+        if (capture.terminal !== 'done') {
+          // The stream ended without the terminal frame `ImagePullFrame`
+          // guarantees, so nothing confirmed the pull: the operator is told it
+          // failed rather than shown a success the host cannot back (plan
+          // 0.14.1). No toast is raised and `onPulled` is not called, because
+          // the parent would then refetch and preselect an image that may not
+          // be there.
+          update((current) => ({
+            ...current,
+            progress: [],
+            result: null,
+            pullError: INCOMPLETE_STREAM_ERROR,
+          }));
           return;
         }
         const digest = capture.digest;

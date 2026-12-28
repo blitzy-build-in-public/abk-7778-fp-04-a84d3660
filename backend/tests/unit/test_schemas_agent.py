@@ -199,7 +199,10 @@ _MINIMAL_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
 
 _EXPECTED_FIELDS: list[tuple[type[BaseModel], tuple[str, ...]]] = [
     (AgentFrameEnvelope, ("id", "type", "stream_id", "seq", "payload", "error")),
-    (AgentLogBatch, ("host_id", "source_id", "lines")),
+    (
+        AgentLogBatch,
+        ("schema_version", "host_id", "source_id", "sent_at", "dropped", "lines"),
+    ),
     (AgentLogLine, ("ts", "level", "message")),
     (
         AgentReport,
@@ -1334,24 +1337,113 @@ def test_agent_log_batch_carries_lines_for_one_source() -> None:
         }
     )
 
+    assert batch.schema_version == 1
     assert batch.host_id == ULID
     assert batch.source_id == 3
+    assert batch.sent_at is None
+    assert batch.dropped == 0
     assert batch.lines == [AgentLogLine(ts=COLLECTED_AT, message="started")]
     assert json.loads(batch.model_dump_json()) == {
+        "schema_version": 1,
         "host_id": ULID,
         "source_id": 3,
+        "sent_at": None,
+        "dropped": 0,
         "lines": [{"ts": "2026-05-04T10:15:30Z", "level": "info", "message": "started"}],
     }
     assert AgentLogBatch.model_validate_json(batch.model_dump_json()) == batch
 
 
+def test_agent_log_batch_accepts_the_agents_full_envelope() -> None:
+    """The keys the agent sends are all part of the contract, not ignored extras."""
+    batch = AgentLogBatch.model_validate(
+        {
+            "schema_version": 1,
+            "host_id": ULID,
+            "source_id": 7,
+            "sent_at": "2026-05-04T10:15:30Z",
+            "dropped": 2,
+            "lines": [
+                {
+                    "seq": 1,
+                    "ts": "2026-05-04T10:15:30Z",
+                    "level": "warn",
+                    "message": "payment-gateway timeout",
+                }
+            ],
+        }
+    )
+
+    assert batch.schema_version == 1
+    assert batch.sent_at == COLLECTED_AT
+    assert batch.dropped == 2
+    assert batch.lines == [
+        AgentLogLine(ts=COLLECTED_AT, level="warn", message="payment-gateway timeout")
+    ]
+    assert json.loads(batch.model_dump_json()) == {
+        "schema_version": 1,
+        "host_id": ULID,
+        "source_id": 7,
+        "sent_at": "2026-05-04T10:15:30Z",
+        "dropped": 2,
+        "lines": [
+            {
+                "ts": "2026-05-04T10:15:30Z",
+                "level": "warn",
+                "message": "payment-gateway timeout",
+            }
+        ],
+    }
+
+
 def test_agent_log_batch_defaults_lines_and_requires_source_id() -> None:
     batch = AgentLogBatch.model_validate({"host_id": ULID, "source_id": 0})
     assert batch.lines == []
+    assert (batch.schema_version, batch.sent_at, batch.dropped) == (1, None, 0)
 
     with pytest.raises(ValidationError) as excinfo:
         AgentLogBatch.model_validate({"host_id": ULID})
     assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [("missing", ("source_id",))]
+
+
+@pytest.mark.parametrize("source_id", ["app", "seven", ""])
+def test_agent_log_batch_refuses_a_non_numeric_source_id(source_id: str) -> None:
+    """``source_id`` is the integer ``log_sources.id``, never the source's name."""
+    with pytest.raises(ValidationError) as excinfo:
+        AgentLogBatch.model_validate({"host_id": ULID, "source_id": source_id})
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [
+        ("int_parsing", ("source_id",))
+    ]
+
+
+@pytest.mark.parametrize("version", [0, 2, -1, 99])
+def test_an_unsupported_schema_version_is_refused_for_a_log_batch(version: int) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        AgentLogBatch.model_validate({"host_id": ULID, "source_id": 7, "schema_version": version})
+
+    errors = excinfo.value.errors()
+    assert [(error["type"], error["loc"]) for error in errors] == [
+        ("value_error", ("schema_version",))
+    ]
+    assert errors[0]["msg"] == (
+        f"Value error, unsupported schema_version {version}; supported: [1]"
+    )
+
+
+@pytest.mark.parametrize("dropped", [-1, -100])
+def test_agent_log_batch_refuses_a_negative_dropped_count(dropped: int) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        AgentLogBatch.model_validate({"host_id": ULID, "source_id": 7, "dropped": dropped})
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [
+        ("greater_than_equal", ("dropped",))
+    ]
+
+
+def test_agent_log_batch_rejects_a_naive_sent_at() -> None:
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        AgentLogBatch.model_validate({"host_id": ULID, "source_id": 7, "sent_at": NAIVE_TIMESTAMP})
 
 
 @pytest.mark.parametrize(("accepted", "duplicate"), [(True, False), (True, True), (False, False)])

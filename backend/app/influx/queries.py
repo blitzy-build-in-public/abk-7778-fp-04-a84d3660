@@ -18,19 +18,30 @@ configuration.
 
 Two rules bound what may be interpolated into a Flux string. Flux has no bind
 parameters, so every value in a rendered query arrives as text. ``host_id`` is
-the only value that varies, and it is validated against the shared ULID type
-before it reaches a string; the measurement, the aggregate tag value and every
-column name come from constants in this module. No tag value a host reports — a
-device name, a mount path, a filesystem type, an interface name — is ever
-interpolated: those appear only as filter results and as kept columns. A later
-edit that interpolates a tag or field name taken from a report must not be
-accepted.
+the only value that varies per call, and it is validated against the shared
+ULID type before it reaches a string; the measurement, the aggregate tag value
+and every column name come from constants in this module. A bucket name is
+configuration, and it is validated where it is configured rather than escaped
+here: ``app.settings.validate_influx_bucket_name`` admits only 1 to 64
+characters of letters, digits, ``_``, ``-`` and ``.`` (plan 0.4.7), so a name
+holding a quote, a backslash or whitespace is a configuration error named at
+process start. Escaping it at this end would instead repair one renderer and
+leave the malformed name in the rollup task bodies, which interpolate the same
+names, and would turn an operator's mistake into a query that parses to
+something other than the bucket they meant. :func:`bucket_for` passes the name
+it reads through the same rule, because a mapping supplied outside the settings
+object — patched in a test, assembled by a caller — never met the settings
+validators. No tag value a host reports — a device name, a mount path, a
+filesystem type, an interface name — is ever interpolated: those appear only as
+filter results and as kept columns. A later edit that interpolates a tag or
+field name taken from a report must not be accepted.
 
 The failures raised here are the caller's mistakes and nothing else:
 ``invalid_range`` for a window that is inverted, empty or wider than the hourly
 bucket's 730-day retention, ``invalid_host_id`` for an id that is not a ULID,
-and ``validation_error`` for a family, a resolution or a bucket mapping outside
-the closed sets. A store that cannot be reached is ``storage_unavailable`` from
+and ``validation_error`` for a family, a resolution, a bucket mapping outside
+the closed sets or a configured bucket name that cannot be rendered into a Flux
+string literal. A store that cannot be reached is ``storage_unavailable`` from
 ``app.influx.client``, and is never converted here into an empty series: an
 empty series reads as a quiet host (plan 0.3.3).
 
@@ -158,6 +169,14 @@ _ROLLUP_EVERY: Final[dict[Resolution, str]] = {
     Resolution.one_hour: "1h",
 }
 
+# The environment variable each resolution's bucket name is configured through
+# (plan 0.4.7), named in the refusal so an operator knows which one to correct.
+_BUCKET_ENV_KEYS: Final[dict[Resolution, str]] = {
+    Resolution.raw: "FLEETVIEW_INFLUX_BUCKET_RAW",
+    Resolution.five_minutes: "FLEETVIEW_INFLUX_BUCKET_5M",
+    Resolution.one_hour: "FLEETVIEW_INFLUX_BUCKET_1H",
+}
+
 
 def _as_utc(moment: datetime) -> datetime:
     """Return ``moment`` in UTC, reading a naive value as UTC.
@@ -265,11 +284,17 @@ def bucket_for(resolution: Resolution) -> str:
     0.4.7), so a literal here would silently diverge from the store the backend
     writes to.
 
+    A name is returned only when Flux can carry it: the string literal this
+    module renders from it is unescaped, so a quote, a backslash or whitespace
+    would produce a malformed query whose only symptom is an opaque
+    ``storage_unavailable``. ``app.settings`` refuses such a name at process
+    start; this re-check catches a mapping that never met those validators.
+
     ``get_settings`` is imported inside the function on purpose: importing this
     module must not pull in the configuration layer, and a test that patches the
     settings provider sees the patch take effect at the call.
     """
-    from app.settings import get_settings
+    from app.settings import get_settings, validate_influx_bucket_name
 
     resolved = _validated_resolution(resolution)
     buckets = get_settings().influx_buckets
@@ -282,7 +307,16 @@ def bucket_for(resolution: Resolution) -> str:
             ),
             details={"bucket_key": resolved.value},
         )
-    return name
+    try:
+        return validate_influx_bucket_name(name, _BUCKET_ENV_KEYS[resolved])
+    except ValueError as error:
+        # The validator's message names the variable and never echoes the
+        # rejected name, which is operator input.
+        raise AppError(
+            code=ErrorCode.validation_error,
+            message=str(error),
+            details={"bucket_key": resolved.value},
+        ) from error
 
 
 def choose_resolution(

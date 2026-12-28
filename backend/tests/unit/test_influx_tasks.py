@@ -9,6 +9,7 @@ guards, the validation errors for missing buckets, and the brace balance.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -30,11 +31,14 @@ ORG = "fleetview"
 
 # The rendered bodies byte for byte, spelled out rather than rebuilt from the module's
 # own constants, so a change to the template fails here instead of agreeing with itself.
+# The look-back is one duration literal per task: Flux supports neither duration +
+# duration nor duration - duration, so ``-task.every - 1m`` fails every run with
+# "duration is not Subtractable" and the rollup buckets stay empty.
 EXPECTED_RAW_TO_5M = (
     'option task = {name: "raw_to_5m", every: 5m, offset: 1m}\n'
     "\n"
     'from(bucket: "fleetview_raw")\n'
-    "    |> range(start: -task.every - 1m)\n"
+    "    |> range(start: -6m)\n"
     '    |> filter(fn: (r) => r._measurement == "cpu" or r._measurement == "mem" or '
     'r._measurement == "disk" or r._measurement == "net")\n'
     "    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n"
@@ -44,13 +48,33 @@ EXPECTED_5M_TO_1H = (
     'option task = {name: "5m_to_1h", every: 1h, offset: 5m}\n'
     "\n"
     'from(bucket: "fleetview_5m")\n'
-    "    |> range(start: -task.every - 5m)\n"
+    "    |> range(start: -65m)\n"
     '    |> filter(fn: (r) => r._measurement == "cpu" or r._measurement == "mem" or '
     'r._measurement == "disk" or r._measurement == "net")\n'
     "    |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)\n"
     '    |> to(bucket: "fleetview_1h", org: "fleetview")'
 )
 EXPECTED_BODIES = (EXPECTED_RAW_TO_5M, EXPECTED_5M_TO_1H)
+
+# One Flux duration literal and its length in nanoseconds, for the every + offset check.
+_FLUX_DURATION = re.compile(r"(?P<count>\d+)(?P<unit>ns|us|ms|s|m|h|d|w)")
+_UNIT_NANOSECONDS = {
+    "ns": 1,
+    "us": 1_000,
+    "ms": 1_000_000,
+    "s": 1_000_000_000,
+    "m": 60 * 1_000_000_000,
+    "h": 3_600 * 1_000_000_000,
+    "d": 86_400 * 1_000_000_000,
+    "w": 604_800 * 1_000_000_000,
+}
+
+
+def _duration_ns(literal: str) -> int:
+    """Return one Flux duration literal in nanoseconds, rejecting anything compound."""
+    match = _FLUX_DURATION.fullmatch(literal)
+    assert match is not None, f"{literal!r} is not a single Flux duration literal"
+    return int(match["count"]) * _UNIT_NANOSECONDS[match["unit"]]
 
 
 def test_import_needs_no_environment_and_pulls_in_no_client_or_settings() -> None:
@@ -91,6 +115,29 @@ def test_definitions_hold_the_two_tasks_in_rollup_order() -> None:
     assert (second.every, second.offset, second.window) == ("1h", "5m", "1h")
     assert (second.source_key, second.target_key) == ("5m", "1h")
     assert MEASUREMENTS == ("cpu", "mem", "disk", "net")
+
+
+def test_lookback_is_one_duration_literal_equal_to_every_plus_offset() -> None:
+    """Assertion 2: the look-back is a single literal holding every + offset.
+
+    Flux has no duration arithmetic, so the offset is folded into one literal per
+    definition rather than rendered as ``-task.every - <offset>``.
+    """
+    assert [definition.lookback for definition in TASK_DEFINITIONS] == ["6m", "65m"]
+    for definition in TASK_DEFINITIONS:
+        assert _duration_ns(definition.lookback) == (
+            _duration_ns(definition.every) + _duration_ns(definition.offset)
+        )
+        body = definition.render(BUCKETS, org=ORG)
+        assert f"    |> range(start: -{definition.lookback})\n" in body
+
+
+def test_no_rendered_body_uses_duration_arithmetic() -> None:
+    """Assertion 2: the regression guard — no body contains the invalid ``-task.every``."""
+    for definition in TASK_DEFINITIONS:
+        body = definition.render(BUCKETS, org=ORG)
+        assert "-task.every" not in body
+        assert "task.every" not in body
 
 
 def test_render_produces_the_exact_flux_body() -> None:

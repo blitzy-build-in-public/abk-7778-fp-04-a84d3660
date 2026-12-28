@@ -413,13 +413,37 @@ class AgentLogBatch(BaseModel):
     :class:`AgentLogLine` as ``LogLineIn``; those aliases are the names the
     routers and services use, while the definitions stay here because the agent
     is their only producer.
+
+    ``source_id`` is the integer ``log_sources.id`` (BIGINT, plan 0.7.2) the
+    batch belongs to — never the source name. The agent carries the same id in
+    its configuration as a decimal string and ships it here as a JSON number.
+    ``schema_version`` is the agent's envelope version, refused unless
+    :data:`SUPPORTED_SCHEMA_VERSIONS` names it, exactly as for
+    :class:`AgentReport`. ``sent_at`` is the agent's send instant, ``null`` when
+    it is absent. ``dropped`` counts the lines the agent's bounded ring discarded
+    since the last accepted batch, so that accounting is part of the contract
+    instead of silently discarded.
     """
 
     model_config = ConfigDict(extra="ignore")
 
+    schema_version: int = 1
     host_id: ULID
     source_id: int
+    sent_at: UtcDatetime | None = None
+    dropped: int = Field(default=0, ge=0)
     lines: list[AgentLogLine] = []
+
+    @field_validator("schema_version")
+    @classmethod
+    def _validate_schema_version(cls, value: int) -> int:
+        """Accept only a version this backend knows how to read."""
+        if value not in SUPPORTED_SCHEMA_VERSIONS:
+            raise ValueError(
+                f"unsupported schema_version {value}; "
+                f"supported: {sorted(SUPPORTED_SCHEMA_VERSIONS)}"
+            )
+        return value
 
 
 class ReportAck(BaseModel):

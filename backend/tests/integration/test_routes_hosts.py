@@ -37,9 +37,13 @@ a stubbed signing key, and requests issued through ``httpx.ASGITransport``.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 import os
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -62,9 +66,13 @@ from app.api import routes_hosts
 from app.db.models import Base, Host, User
 from app.db.session import get_session
 from app.schemas.agent import InventoryBlock, LogSourceInfo
-from app.schemas.common import AppError
+from app.schemas.common import AppError, ErrorCode
+from app.schemas.logs import LogTailFrame
 from app.security import jwt as jwt_module
+from app.security import tokens as tokens_module
 from app.security.jwt import create_access_token
+from app.security.tokens import auth_failures
+from app.services import logs as logs_service
 from app.services import topology
 
 pytestmark = pytest.mark.integration
@@ -78,9 +86,10 @@ HOST_NAME = "sim-host-a"
 # The size the agent's inventory reports for the configured source.
 REPORTED_SIZE = 48_213
 
-# Assembled at run time so no credential-shaped literal sits in this file; this is a test
-# signing key, never a deployed secret.
+# Assembled at run time so no credential-shaped literal sits in this file; these are test
+# signing values, never deployed secrets.
 SECRET = "integration-hosts" + "-secret" * 8
+TOKEN_PEPPER = "integration-hosts" + "-pepper" * 8
 
 
 def _database_url() -> str:
@@ -112,14 +121,17 @@ class _Database:
 
 @pytest.fixture(autouse=True)
 def _process_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bind the configuration the access-token helpers read to a stub, never the environment.
+    """Bind the configuration the token helpers read to a stub, never the environment.
 
-    ``app.security.jwt`` binds ``get_settings`` at import, so it is patched on that module
-    too; the stub carries only the signing key every token in this suite is minted under.
+    ``app.security.jwt`` and ``app.security.tokens`` each bind ``get_settings`` at
+    import, so it is patched on those modules too; the stub carries only the signing
+    key every access token in this suite is minted under and the pepper the rotation
+    route hashes a fresh agent token with.
     """
-    stub = SimpleNamespace(jwt_secret=SECRET)
+    stub = SimpleNamespace(jwt_secret=SECRET, agent_token_pepper=TOKEN_PEPPER)
     monkeypatch.setattr(settings_module, "get_settings", lambda: stub)
     monkeypatch.setattr(jwt_module, "get_settings", lambda: stub)
+    monkeypatch.setattr(tokens_module, "get_settings", lambda: stub)
 
 
 @pytest.fixture
@@ -553,3 +565,335 @@ async def test_a_host_config_write_without_a_bearer_token_is_unauthorized(
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthorized"
+
+
+# --------------------------------------------- post-commit side effects: tail streams
+#
+# A disabled, repointed or deleted log source must end the live tail streams following
+# it with the documented ``{"type": "end", "reason": "source removed"}`` frame (plan
+# 0.10.2 row 6, negative case). ``app.services.logs.tail_frames`` is driven here exactly
+# as the tail socket consumes it, and ``notify_source_removed`` returning the number of
+# streams it ended is asserted through the INFO line the router logs.
+
+
+@asynccontextmanager
+async def _live_tail(
+    host_id: str, source_id: int
+) -> AsyncIterator[tuple[AsyncIterator[LogTailFrame], asyncio.Task[LogTailFrame]]]:
+    """Open one live tail reader on a source and yield it with its pending first frame.
+
+    The subscription is registered when the generator first runs, so the helper waits
+    until ``subscriber_count`` sees it before yielding: a removal issued before that
+    would find nobody to tell. Closing the generator on the way out unsubscribes it, so
+    no stream outlives its test.
+    """
+    stream = logs_service.tail_frames(host_id, source_id)
+    reader: asyncio.Task[LogTailFrame] = asyncio.create_task(anext(stream))
+    try:
+        # One turn of the loop runs the reader up to its first wait; the second is slack.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        subscribed = logs_service.subscriber_count(host_id, source_id)
+        assert subscribed == 1, "the tail reader did not subscribe"
+        yield stream, reader
+    finally:
+        if not reader.done():
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader
+        await stream.aclose()
+
+
+async def _create_log_source(
+    app: FastAPI,
+    database: _Database,
+    *,
+    name: str,
+    path: str,
+    allowed_root: str = "/var/log",
+) -> int:
+    """Create one log source through the API and return its id."""
+    created = await _request(
+        app,
+        "POST",
+        f"/api/v1/hosts/{database.host_id}/log-sources",
+        payload={"name": name, "path": path, "allowed_root": allowed_root},
+        headers=_admin(database),
+    )
+    assert created.status_code == 201
+    return int(created.json()["source"]["id"])
+
+
+def _notify_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Return the records the router's source-removal notification logged."""
+    return [record for record in caplog.records if "log tail streams ended" in record.getMessage()]
+
+
+async def test_disabling_a_log_source_ends_its_tail_stream_with_source_removed(
+    database: _Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``PATCH ... {"enabled": false}`` ends the open tail and logs how many it told."""
+    app = _build_app(database.session)
+    source_id = await _create_log_source(
+        app, database, name="nginx-access", path="/var/log/nginx/access.log"
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.api.routes_hosts"):
+        async with _live_tail(database.host_id, source_id) as (stream, reader):
+            patched = await _request(
+                app,
+                "PATCH",
+                f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}",
+                payload={"enabled": False},
+                headers=_admin(database),
+            )
+            assert patched.status_code == 200
+            assert patched.json()["source"]["enabled"] is False
+
+            frame = await asyncio.wait_for(reader, timeout=5)
+            assert frame.type == "end"
+            assert frame.reason == "source removed"
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
+
+    records = _notify_records(caplog)
+    assert [record.getMessage() for record in records] == [
+        "log tail streams ended for removed source: 1 stream(s)"
+    ]
+    assert getattr(records[0], "host_id", None) == database.host_id
+    assert getattr(records[0], "source_id", None) == source_id
+
+
+async def test_repointing_a_log_source_ends_its_tail_stream_with_source_removed(
+    database: _Database,
+) -> None:
+    """A path change inside the allowed root is a removal for anyone tailing the source."""
+    app = _build_app(database.session)
+    source_id = await _create_log_source(app, database, name="app", path="/var/log/app.log")
+
+    async with _live_tail(database.host_id, source_id) as (stream, reader):
+        patched = await _request(
+            app,
+            "PATCH",
+            f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}",
+            payload={"path": "/var/log/other.log"},
+            headers=_admin(database),
+        )
+        assert patched.status_code == 200
+        assert patched.json()["source"]["path"] == "/var/log/other.log"
+
+        frame = await asyncio.wait_for(reader, timeout=5)
+        assert frame.type == "end"
+        assert frame.reason == "source removed"
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+
+async def test_deleting_a_host_ends_the_tail_streams_of_its_log_sources(
+    database: _Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``DELETE /hosts/{id}`` tells every source's streams and logs each returned count."""
+    app = _build_app(database.session)
+    first = await _create_log_source(
+        app, database, name="nginx-access", path="/var/log/nginx/access.log"
+    )
+    second = await _create_log_source(
+        app, database, name="nginx-error", path="/var/log/nginx/error.log"
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.api.routes_hosts"):
+        async with (
+            _live_tail(database.host_id, first) as (first_stream, first_reader),
+            _live_tail(database.host_id, second) as (second_stream, second_reader),
+        ):
+            deleted = await _request(
+                app,
+                "DELETE",
+                f"/api/v1/hosts/{database.host_id}",
+                headers=_admin(database),
+            )
+            assert deleted.status_code == 204
+            assert deleted.content == b""
+
+            for stream, reader in (
+                (first_stream, first_reader),
+                (second_stream, second_reader),
+            ):
+                frame = await asyncio.wait_for(reader, timeout=5)
+                assert frame.type == "end"
+                assert frame.reason == "source removed"
+                with pytest.raises(StopAsyncIteration):
+                    await anext(stream)
+
+    logged = {record.source_id: record.getMessage() for record in _notify_records(caplog)}
+    assert logged == {
+        first: "log tail streams ended for removed source: 1 stream(s)",
+        second: "log tail streams ended for removed source: 1 stream(s)",
+    }
+
+
+async def test_a_patch_that_neither_disables_nor_repoints_leaves_the_tail_open(
+    database: _Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Re-enabling an enabled source, or repeating its path, ends no live stream."""
+    app = _build_app(database.session)
+    path = "/var/log/app.log"
+    source_id = await _create_log_source(app, database, name="app", path=path)
+
+    with caplog.at_level(logging.INFO, logger="app.api.routes_hosts"):
+        async with _live_tail(database.host_id, source_id) as (_stream, reader):
+            for payload in ({"enabled": True}, {"path": path}):
+                patched = await _request(
+                    app,
+                    "PATCH",
+                    f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}",
+                    payload=payload,
+                    headers=_admin(database),
+                )
+                assert patched.status_code == 200
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                assert not reader.done()
+            assert logs_service.subscriber_count(database.host_id, source_id) == 1
+
+    assert _notify_records(caplog) == []
+
+
+# --------------------------------------- post-commit side effects: config.sync push
+#
+# The row is committed before the configuration is pushed, so a push that times out or
+# is refused must not turn the stored write into a failed request (plan 0.4.2). An
+# offline host is the ordinary case and stays silent; any other ``AppError`` is logged
+# as one warning naming the host and the error code (plan 0.14.1).
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "status_code", "warns"),
+    [
+        pytest.param(
+            ErrorCode.agent_error,
+            "agent did not answer within 10.0s",
+            502,
+            True,
+            id="agent-error",
+        ),
+        pytest.param(ErrorCode.agent_offline, "agent offline", 503, False, id="agent-offline"),
+    ],
+)
+async def test_a_stored_log_source_stands_when_the_config_sync_push_fails(
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    code: ErrorCode,
+    message: str,
+    status_code: int,
+    warns: bool,
+) -> None:
+    """201 with the stored source whatever the push did, warning only off-line excluded."""
+    app = _build_app(database.session)
+
+    async def _failing_push(*_args: object, **_kwargs: object) -> object:
+        raise AppError(code=code, message=message, status_code=status_code)
+
+    monkeypatch.setattr(routes_hosts.registry, "request", _failing_push)
+
+    with caplog.at_level(logging.WARNING, logger="app.api.routes_hosts"):
+        response = await _request(
+            app,
+            "POST",
+            f"/api/v1/hosts/{database.host_id}/log-sources",
+            payload={"name": "app", "path": "/var/log/app.log", "allowed_root": "/var/log"},
+            headers=_admin(database),
+        )
+
+    assert response.status_code == 201
+    assert response.json()["source"]["name"] == "app"
+    listed = await _request(
+        app,
+        "GET",
+        f"/api/v1/hosts/{database.host_id}/log-sources",
+        headers=_admin(database),
+    )
+    assert [row["name"] for row in listed.json()] == ["app"]
+
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    if not warns:
+        assert warnings == []
+        return
+    assert len(warnings) == 1
+    record = warnings[0]
+    assert database.host_id in record.getMessage()
+    assert str(code) in record.getMessage()
+    assert getattr(record, "host_id", None) == database.host_id
+    assert getattr(record, "error_code", None) == str(code)
+
+
+# ------------------------------------------ post-commit side effects: agent auth count
+#
+# The consecutive agent authentication failures live in process memory, keyed by host id
+# (``app.security.tokens.auth_failures``), and the fifth one revokes the token row and
+# marks the host ``auth_failed`` (plan 0.4.2). A credential the administrator has just
+# rotated, or a host they have just re-enabled, must not inherit the failures counted
+# before it. Every test here resets the tracker in a ``finally`` so the shared map never
+# carries state from one test into the next.
+
+
+async def test_rotating_the_agent_token_clears_the_accumulated_failure_count(
+    database: _Database,
+) -> None:
+    """Four failures counted against the old token do not count against the new one."""
+    app = _build_app(database.session)
+    auth_failures.reset(database.host_id)
+    try:
+        for _ in range(4):
+            auth_failures.record_failure(database.host_id)
+        assert auth_failures.is_revoked(database.host_id) is False
+
+        rotated = await _request(
+            app,
+            "POST",
+            f"/api/v1/hosts/{database.host_id}/token",
+            headers=_admin(database),
+        )
+
+        assert rotated.status_code == 200
+        assert list(rotated.json()) == ["agent_token"]
+        assert rotated.json()["agent_token"]
+        assert auth_failures.failures(database.host_id) == 0
+        # One failure on the brand-new token is one failure, not the fifth.
+        auth_failures.record_failure(database.host_id)
+        assert auth_failures.is_revoked(database.host_id) is False
+    finally:
+        auth_failures.reset(database.host_id)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_failures"),
+    [
+        pytest.param({"disabled": False}, 0, id="re-enabled"),
+        pytest.param({"name": "sim-host-b"}, 4, id="other-edit"),
+    ],
+)
+async def test_only_re_enabling_a_host_clears_its_agent_failure_count(
+    database: _Database, payload: dict[str, object], expected_failures: int
+) -> None:
+    """``disabled: false`` clears the count; an edit that does not re-enable keeps it."""
+    app = _build_app(database.session)
+    path = f"/api/v1/hosts/{database.host_id}"
+    auth_failures.reset(database.host_id)
+    try:
+        disabled = await _request(
+            app, "PATCH", path, payload={"disabled": True}, headers=_admin(database)
+        )
+        assert disabled.status_code == 200
+        assert disabled.json()["host"]["status"] == "disabled"
+        for _ in range(4):
+            auth_failures.record_failure(database.host_id)
+
+        patched = await _request(app, "PATCH", path, payload=payload, headers=_admin(database))
+
+        assert patched.status_code == 200
+        assert auth_failures.failures(database.host_id) == expected_failures
+        assert auth_failures.is_revoked(database.host_id) is False
+    finally:
+        auth_failures.reset(database.host_id)

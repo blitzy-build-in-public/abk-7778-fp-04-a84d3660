@@ -217,6 +217,9 @@ the column alone". The plaintext password is excluded from the model's `repr` an
 response model declares a field that could carry a password hash. `MeResponse`
 (`GET /api/v1/auth/me`) is `{id, email, role}`.
 
+`GET /api/v1/users` returns at most 500 accounts: the list is a flat array with no
+pagination, so the ceiling bounds what one request reads.
+
 ### Hosts
 
 `HostSummary` (`frontend/src/api/types.ts`: `HostSummary`) is one row of
@@ -236,6 +239,10 @@ response model declares a field that could carry a password hash. `MeResponse`
 
 `GET /api/v1/hosts?label=` filters on `host_labels` and `?status=` on `hosts.status`, so
 the list, the filter and the host scope selector read one value.
+
+`GET /api/v1/hosts` returns at most 1000 hosts, and a host's `log-sources` and
+`service-checks` lists at most 200 each: all three are flat arrays with no pagination, so
+the ceilings bound what one request reads.
 
 `GET /api/v1/hosts/{id}` answers `{host, counts, latest_metrics}`:
 `counts` is `{open_alerts, services, deployments, log_sources}` and `latest_metrics` is
@@ -355,7 +362,8 @@ bounds the page and `cursor` is the opaque `(ts, id)` of the previous page's las
 A log source (`GET /api/v1/hosts/{id}/log-sources`, `{source}` on the two write
 endpoints) is `{id, name, path, allowed_root, enabled, last_seen_size}`: `allowed_root` is
 the `log_sources.allowed_root` column the agent re-checks before opening `path`;
-`last_seen_size` is the size the agent last reported, `null` before it has.
+`last_seen_size` is the size the agent last reported, `null` before it has. A source's
+`id` is the integer `log_sources.id` the agent sends as a log batch's `source_id`.
 
 An administrator-defined check (`GET /api/v1/hosts/{id}/service-checks`, `{check}` on the
 write endpoints) is `{id, kind, target, port, path, interval_seconds}` with `kind` one of
@@ -754,8 +762,14 @@ attempt produced a measurement), the unit the agent's probe publishes and
 
 ### `POST /api/v1/agent/logs`
 
-The body is `AgentLogBatch` (`app.schemas.agent`): `{host_id, source_id, lines}`, where
-each line is an `AgentLogLine` `{ts, level, message}` with `message` capped at 65,536
+The body is `AgentLogBatch` (`app.schemas.agent`):
+`{schema_version, host_id, source_id, sent_at, dropped, lines}`. `source_id` is the integer
+`log_sources.id` the batch belongs to — a JSON number, not the source name and not a
+string; the agent's `log_sources[].id` configuration value carries the same id as a decimal
+string and the batch ships it as an integer. `schema_version` must be a version the backend
+supports (1), `host_id` is a ULID, `sent_at` is the agent's send instant, and `dropped`
+counts the lines the agent's bounded ring discarded since the last accepted batch. Each
+line is an `AgentLogLine` `{ts, level, message}` with `message` capped at 65,536
 characters, matching the store-side cap. Limited to 60 batches per minute per host.
 
 ### `WS /api/v1/agent/channel`

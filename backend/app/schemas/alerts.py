@@ -2,8 +2,9 @@
 
 These models are the whole body surface of the alert endpoints of plan 0.7.3:
 ``POST /alert-rules`` takes :class:`AlertRuleCreate`, ``PATCH /alert-rules/{id}``
-takes :class:`AlertRuleUpdate`, ``PUT /alert-rules/{id}/overrides/{host_id}``
-takes :class:`AlertRuleOverridePut`, ``GET /alert-rules`` answers
+takes :class:`AlertRuleUpdate`, both answer :class:`AlertRuleResponse`,
+``PUT /alert-rules/{id}/overrides/{host_id}`` takes
+:class:`AlertRuleOverridePut`, ``GET /alert-rules`` answers
 :class:`AlertRuleWithOverrides`, ``GET /alerts`` answers :class:`AlertWithContext`,
 and the three operator actions take :class:`AlertAckRequest`,
 :class:`AlertResolveRequest` and :class:`AlertSilenceRequest`.
@@ -67,6 +68,7 @@ __all__ = [
     "AlertRuleOverridePut",
     "AlertRuleOverrideRead",
     "AlertRuleRead",
+    "AlertRuleResponse",
     "AlertRuleUpdate",
     "AlertRuleWithOverrides",
     "AlertSeverity",
@@ -442,6 +444,23 @@ class AlertRuleRead(BaseModel):
     channel_config: ChannelConfig | None = None
     repeat_interval_seconds: int
     enabled: bool
+
+
+class AlertRuleResponse(BaseModel):
+    """Response of ``POST /alert-rules`` and ``PATCH /alert-rules/{id}``: the rule under ``rule``.
+
+    Plan 0.7.3 publishes both mutations as ``{rule}`` — the wrapper its other
+    single-object responses use — and the dashboard client reads ``body.rule``, so
+    the affected rule is nested under that key instead of returned flat. The
+    wrapper adds no field and validates nothing of its own: ``rule`` is the same
+    :class:`AlertRuleRead` the ``GET /alert-rules`` rows carry, whose only
+    notification configuration is ``channel_config.recipients``, so a credential
+    still has no path into a response through it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    rule: AlertRuleRead
 
 
 class AlertRuleOverridePut(BaseModel):

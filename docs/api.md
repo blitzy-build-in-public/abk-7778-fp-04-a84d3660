@@ -752,7 +752,7 @@ once with a `response` frame:
 |---|---|---|
 | `docker.list`, `docker.inspect`, `docker.start`, `docker.stop`, `docker.restart` | request | One of the five single-response Docker calls |
 | `docker.logs`, `docker.pull` | stream | Container logs and image-pull progress as a frame stream |
-| `pty.open` | stream | Spawn the host PTY for a terminal session; `pty.data` carries its output |
+| `pty.open` | stream | Spawn the host PTY for a terminal session; its output streams back on `stream.data` frames, tagged with the `stream_id` and a per-stream `seq` |
 | `pty.input`, `pty.resize`, `pty.close` | stream control | Keystrokes, window geometry and close for the open `stream_id` |
 | `deploy.run`, `deploy.rollback` | stream | Git work and the configured service restart, with streamed output |
 | `logs.read` | stream | Operator-initiated log backfill from a configured source |

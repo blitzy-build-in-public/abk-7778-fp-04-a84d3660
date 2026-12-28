@@ -1,0 +1,298 @@
+# Fleetview local stack: the whole product on one machine.
+#
+#   cp .env.example .env
+#   docker compose -f deploy/compose/docker-compose.yml --env-file .env up -d --build
+#
+# (`make up` runs exactly that.) The root docker-compose.yml includes this file,
+# so `docker compose up` from the repository root does the same thing.
+#
+# Every service reads its configuration from the environment the `--env-file`
+# supplies; nothing is baked into an image and no credential is written here.
+# Each service is given only the keys it consumes, rather than the whole file
+# through `env_file`, so a secret the container has no use for never reaches it.
+#
+# Bring-up order is expressed with conditions, not sleeps:
+#   postgres + influxdb healthy  ->  backend healthy  ->  seed exits 0  ->  sim hosts
+# The backend migrates its schema and creates the three InfluxDB buckets and the
+# two Flux rollup tasks before it answers `GET /healthz`. The seed job creates
+# the admin user, the three host records with their agent tokens and the default
+# rules, and writes each host's token into the `seed-data` volume. The simulated
+# hosts start only after that job exits successfully, so every agent boots with a
+# token that already exists.
+#
+# Behaviour of the `seed-data` volume (mounted at /seed in the seed job and
+# read-only at /seed in each simulated host), one file per host name:
+#   /seed/<host-name>.host_id   the host's ULID, one line
+#   /seed/<host-name>.token     the host's one-time agent token, one line
+# so a simulated host's entrypoint copies /seed/$FLEETVIEW_HOST_NAME.token into
+# the agent's token_file and boots the agent with that host's identity.
+
+name: fleetview
+
+# The backend image is built once and used twice: the long-running `backend`
+# service and the one-shot `seed` job that runs a CLI entry point from the same
+# image. Both reference the same image name so only one image is ever built.
+x-backend-image: &backend-image fleetview-backend:local
+x-backend-build: &backend-build
+  context: ../..
+  # Multi-stage: node:22.24.0-alpine3.25 builds frontend/, then
+  # python:3.12.16-slim-trixie runs the app and serves the built SPA.
+  dockerfile: backend/Dockerfile
+  args:
+    # Compiled into the browser bundle; blank means same-origin, which is how
+    # the backend serves the SPA.
+    VITE_API_BASE_URL: ${VITE_API_BASE_URL}
+
+# The environment the backend process and the seed CLI share. Both validate the
+# same `Settings` model at start-up, so both need the store URLs, the signing
+# secret, the token pepper, the bucket names and the notification channels.
+# The bootstrap administrator is deliberately absent: only the seed CLI reads
+# it, and the server process never does.
+x-backend-environment: &backend-environment
+  FLEETVIEW_JWT_SECRET: ${FLEETVIEW_JWT_SECRET}
+  FLEETVIEW_AGENT_TOKEN_PEPPER: ${FLEETVIEW_AGENT_TOKEN_PEPPER}
+  FLEETVIEW_DATABASE_URL: ${FLEETVIEW_DATABASE_URL}
+  FLEETVIEW_INFLUX_URL: ${FLEETVIEW_INFLUX_URL}
+  FLEETVIEW_INFLUX_TOKEN: ${FLEETVIEW_INFLUX_TOKEN}
+  FLEETVIEW_INFLUX_ORG: ${FLEETVIEW_INFLUX_ORG}
+  FLEETVIEW_INFLUX_BUCKET_RAW: ${FLEETVIEW_INFLUX_BUCKET_RAW}
+  FLEETVIEW_INFLUX_BUCKET_5M: ${FLEETVIEW_INFLUX_BUCKET_5M}
+  FLEETVIEW_INFLUX_BUCKET_1H: ${FLEETVIEW_INFLUX_BUCKET_1H}
+  FLEETVIEW_SMTP_HOST: ${FLEETVIEW_SMTP_HOST}
+  FLEETVIEW_SMTP_PORT: ${FLEETVIEW_SMTP_PORT}
+  FLEETVIEW_SMTP_STARTTLS: ${FLEETVIEW_SMTP_STARTTLS}
+  FLEETVIEW_SMTP_USERNAME: ${FLEETVIEW_SMTP_USERNAME}
+  FLEETVIEW_SMTP_PASSWORD: ${FLEETVIEW_SMTP_PASSWORD}
+  FLEETVIEW_SMTP_FROM: ${FLEETVIEW_SMTP_FROM}
+  FLEETVIEW_SLACK_WEBHOOK_URL: ${FLEETVIEW_SLACK_WEBHOOK_URL}
+  FLEETVIEW_PUBLIC_URL: ${FLEETVIEW_PUBLIC_URL}
+  FLEETVIEW_CORS_ORIGINS: ${FLEETVIEW_CORS_ORIGINS}
+  FLEETVIEW_LOG_RETENTION_DAYS: ${FLEETVIEW_LOG_RETENTION_DAYS}
+
+# What the three simulated hosts have in common: the image built from
+# deploy/simhost/Dockerfile (debian:13.8-slim plus nginx, redis-server, git and
+# the Docker CLI), the host's own token and identity from the seed volume, and
+# the outer daemon's socket so the co-located agent can list and act on the
+# containers this stack runs.
+x-simhost: &simhost
+  build:
+    context: ../..
+    dockerfile: deploy/simhost/Dockerfile
+  image: fleetview-simhost:local
+  restart: unless-stopped
+  volumes:
+    - seed-data:/seed:ro
+    - /var/run/docker.sock:/var/run/docker.sock
+  depends_on:
+    seed:
+      # Not "started": the agent's token has to exist before it boots, and the
+      # job writes it on its way out.
+      condition: service_completed_successfully
+  healthcheck:
+    # The agent process is what makes a simulated host a monitored host; the
+    # end-to-end acceptance signal is its first accepted report in GET /hosts.
+    test: ["CMD-SHELL", "pgrep -x fleetview-agent >/dev/null"]
+    interval: 10s
+    timeout: 5s
+    retries: 12
+    start_period: 20s
+
+services:
+  # ---------------------------------------------------------------------------
+  # Stores
+  # ---------------------------------------------------------------------------
+
+  postgres:
+    image: postgres:17.12-alpine3.25
+    restart: unless-stopped
+    environment:
+      # The superuser and database the image creates on first boot; the user and
+      # database must match FLEETVIEW_DATABASE_URL above.
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  influxdb:
+    image: influxdb:2.10.3
+    restart: unless-stopped
+    environment:
+      # InfluxDB's own first-boot bootstrap, read by this image alone. MODE=setup
+      # runs the initial setup once against an empty volume and then starts the
+      # server, so an untouched volume converges unattended.
+      DOCKER_INFLUXDB_INIT_MODE: ${DOCKER_INFLUXDB_INIT_MODE}
+      DOCKER_INFLUXDB_INIT_USERNAME: ${DOCKER_INFLUXDB_INIT_USERNAME}
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${DOCKER_INFLUXDB_INIT_PASSWORD}
+      DOCKER_INFLUXDB_INIT_ORG: ${DOCKER_INFLUXDB_INIT_ORG}
+      DOCKER_INFLUXDB_INIT_BUCKET: ${DOCKER_INFLUXDB_INIT_BUCKET}
+      # The raw bucket's expiry. The setup step creates fleetview_raw with
+      # DOCKER_INFLUXDB_INIT_RETENTION and nothing else in this stack applies it:
+      # without this line the bucket is created with no expiry at all (and 7-day
+      # shard groups) and only a later convergence pass by the backend shortens it.
+      # 30d is the raw window the plan states, and InfluxDB derives 1-day shard
+      # groups from a retention of that size.
+      DOCKER_INFLUXDB_INIT_RETENTION: ${DOCKER_INFLUXDB_INIT_RETENTION}
+      # The all-access token the setup step issues; the backend presents the same
+      # value as FLEETVIEW_INFLUX_TOKEN and holds no other credential.
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${DOCKER_INFLUXDB_INIT_ADMIN_TOKEN}
+    ports:
+      - "8086:8086"
+    volumes:
+      - influxdb-data:/var/lib/influxdb2
+      - influxdb-config:/etc/influxdb2
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8086/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  # ---------------------------------------------------------------------------
+  # Control plane
+  # ---------------------------------------------------------------------------
+
+  backend:
+    image: *backend-image
+    build: *backend-build
+    restart: unless-stopped
+    # The image entrypoint runs `alembic upgrade head`, creates the three buckets
+    # and the two Flux rollup tasks if absent, and then starts uvicorn.
+    environment: *backend-environment
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      influxdb:
+        condition: service_healthy
+    healthcheck:
+      # /healthz reports database and storage reachability separately and answers
+      # 503 when either is down; any non-200 is unhealthy. `python` is the image's
+      # own interpreter — the runtime image carries no curl.
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import sys, urllib.request
+          try:
+              ok = urllib.request.urlopen("http://127.0.0.1:8000/healthz", timeout=4).status == 200
+          except Exception:
+              ok = False
+          sys.exit(0 if ok else 1)
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 20s
+
+  seed:
+    image: *backend-image
+    build: *backend-build
+    # One-shot: it runs to completion once, and a non-zero exit fails the stack's
+    # bring-up instead of being retried forever.
+    restart: "no"
+    # The image's default command starts the API server, so the job replaces the
+    # entrypoint rather than passing arguments to it: the schema is already
+    # migrated by the backend service this job waits for.
+    entrypoint: ["python", "-m", "app.cli", "seed"]
+    environment:
+      <<: *backend-environment
+      # The bootstrap login, read here and nowhere else: the server process never
+      # sees these two values.
+      FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL: ${FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL}
+      FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD: ${FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD}
+    volumes:
+      - seed-data:/seed
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Simulated managed hosts
+  # ---------------------------------------------------------------------------
+
+  sim-host-a:
+    <<: *simhost
+    # The name the seed job created the host under, and the one its agent
+    # reports; the host's own token is /seed/sim-host-a.token.
+    hostname: sim-host-a
+    environment:
+      FLEETVIEW_HOST_NAME: sim-host-a
+
+  sim-host-b:
+    <<: *simhost
+    hostname: sim-host-b
+    environment:
+      FLEETVIEW_HOST_NAME: sim-host-b
+
+  sim-host-c:
+    <<: *simhost
+    hostname: sim-host-c
+    environment:
+      FLEETVIEW_HOST_NAME: sim-host-c
+
+  # ---------------------------------------------------------------------------
+  # Notification receivers
+  # ---------------------------------------------------------------------------
+
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    restart: unless-stopped
+    ports:
+      # 1025 is the SMTP listener the backend submits to; 8025 is the HTTP API
+      # and web UI an operator (and the acceptance suite) asserts against.
+      - "1025:1025"
+      - "8025:8025"
+    healthcheck:
+      # `GET /api/v1/messages` answering is what proves the capture API is up.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8025/api/v1/messages"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  slackstub:
+    image: python:3.12.16-slim-trixie
+    restart: unless-stopped
+    # The stub is a single standard-library file, mounted read-only: no build
+    # step and no packages beyond the base image.
+    command: ["python", "/app/slackstub/main.py"]
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8099"
+    volumes:
+      - ../slackstub/main.py:/app/slackstub/main.py:ro
+    ports:
+      - "8099:8099"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import sys, urllib.request
+          try:
+              ok = urllib.request.urlopen("http://127.0.0.1:8099/_health", timeout=3).status == 200
+          except Exception:
+              ok = False
+          sys.exit(0 if ok else 1)
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+volumes:
+  postgres-data:
+  influxdb-data:
+  influxdb-config:
+  # Written by the seed job, read by the three simulated hosts.
+  seed-data:

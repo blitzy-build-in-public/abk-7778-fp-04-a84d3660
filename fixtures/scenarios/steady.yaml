@@ -13,12 +13,14 @@
 # Cardinality: 1 cpu + 1 mem + 4 disk + 3 net = 9 series per host.
 # Determinism and the clock: every value below is a literal, and the only inputs are the fixed
 # seed and the step index. start_at is the timeline origin only - the driver computes
-# step = floor((at - start_at) / interval_seconds) and wraps it modulo the step count for
-# repeat: loop. A sample's timestamp is always the injected at supplied to Source.Sample(at)
-# and is never derived from start_at, so a stack started months after 2026-05-04 still writes
-# metric points inside last-hour chart windows.
-# Repeat: loop - after step 5 the sequence restarts at step 0. The file is loop-safe because no
-# monotonic quantity decreases at the wrap: recv_errors and sent_errors are constant 0.
+# step = floor((at - start_at) / interval_seconds), clamped to the last step for repeat: hold.
+# A sample's timestamp is always the injected at supplied to Source.Sample(at) and is never
+# derived from start_at, so a stack started months after 2026-05-04 still writes metric points
+# inside last-hour chart windows.
+# Repeat: hold - once step 5 is reached the driver repeats step 5 indefinitely. Step 5 is a
+# quiet step below every threshold (usage_total 22.7, mem.used_percent 47.8, disk 60.0 on /,
+# 45.0 on /var, redis-server present), so holding it keeps the alert transition "none" for as
+# long as the stack runs.
 #
 # Each step carries its complete metrics block and inherits nothing from the previous step. The
 # disk block is identical in all six steps; only cpu, mem and net move. usage_total is never a
@@ -29,7 +31,7 @@ description: Steady baseline in which every metric stays below every alert thres
 seed: 1001
 interval_seconds: 30
 start_at: "2026-05-04T10:00:00Z"
-repeat: loop
+repeat: hold
 steps:
   # step 0 - baseline
   - metrics:
@@ -351,7 +353,7 @@ steps:
           sent_bps: 212447.2
           recv_errors: 0
           sent_errors: 0
-  # step 5 - quiet step, then the sequence wraps to step 0
+  # step 5 - quiet step, held forever by repeat: hold
   - metrics:
       cpu:
         usage_user: 17.5

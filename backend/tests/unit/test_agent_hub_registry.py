@@ -6,10 +6,11 @@ through ``AgentRegistry.request`` or ``AgentRegistry.open_stream``, and every ho
 or disconnect reaches the rest of the application through the ``PresenceListener`` seam.
 This suite pins that contract on both branches of each entry point: registration and
 replacement on the running loop, presence-notification order and listener isolation,
-per-request correlation and error mapping with pending-future cleanup, the bounded
-per-stream queue and its idempotent terminal states, the per-connection send, close and
-read-loop lifecycle with the 123-byte close-reason bound and the injected-clock liveness
-deadline, and the module-level singleton helpers. Everything is driven through a fake
+the bounded drain ``close_all`` gives a shutdown even when a listener stalls, per-request
+correlation and error mapping with pending-future cleanup, the bounded per-stream queue
+and its idempotent terminal states, the per-connection send, close and read-loop
+lifecycle with the 123-byte close-reason bound and the injected-clock liveness deadline,
+and the module-level singleton helpers. Everything is driven through a fake
 ``WebSocketLike`` socket and a recording ``PresenceListener`` on the event loop only — no
 network, no real socket and no database — with ``now=`` supplied wherever the API takes it
 so the liveness tests never sleep on the wall clock.
@@ -59,6 +60,8 @@ OTHER_HOST_ID = "host-secondary"
 STREAM_ID = "stream-primary"
 # Data a fake frame carries that no repr or error message may ever echo.
 PAYLOAD_SECRET = "operator-keystrokes-must-not-leak"
+# The warning close_all logs when its bounded drain runs out of time.
+DRAIN_TIMEOUT_WARNING = "agent-hub drain timed out; cancelled remaining background tasks"
 
 # Every frame type the control plane may send, which is a protocol fault when inbound.
 OUTBOUND_FRAME_TYPES = sorted(
@@ -2190,6 +2193,119 @@ async def test_cancelling_a_scheduled_presence_notification_propagates_cancellat
     agent_registry.set_presence_listener(None)
     await agent_registry.close_all()
     assert listener.events == []
+
+
+async def test_close_all_returns_at_the_drain_deadline_when_a_presence_listener_stalls(
+    agent_registry: AgentRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A listener that never returns must not hold close_all past its drain bound."""
+    listener = RecordingListener()
+    gate = asyncio.Event()
+    listener.gate = gate
+    agent_registry.set_presence_listener(listener)
+    first_socket = FakeSocket()
+    second_socket = FakeSocket()
+    agent_registry.register(HOST_ID, first_socket)
+    agent_registry.register(OTHER_HOST_ID, second_socket)
+    await _settle()
+    monkeypatch.setattr(registry_module, "_DRAIN_TIMEOUT", 0.01)
+
+    with caplog.at_level(logging.WARNING, logger="app.agent_hub.registry"):
+        await asyncio.wait_for(agent_registry.close_all(), timeout=1.0)
+
+    assert first_socket.close_calls == [(CLOSE_HOST_RESTART, "backend_restart")]
+    assert second_socket.close_calls == [(CLOSE_HOST_RESTART, "backend_restart")]
+    assert agent_registry.connected_hosts() == []
+    assert agent_registry.stats() == {"connected": 0, "pending_requests": 0, "open_streams": 0}
+    timed_out = [
+        record for record in caplog.records if record.getMessage() == DRAIN_TIMEOUT_WARNING
+    ]
+    assert len(timed_out) == 1
+    assert timed_out[0].drain_timeout_seconds == 0.01
+    assert timed_out[0].pending_tasks >= 1
+    # Release the listener so no cancelled notification is left waiting on it.
+    gate.set()
+    await _wait_until(lambda: not agent_registry._background)
+    assert listener.events == []
+
+
+async def test_close_all_drain_bound_holds_when_a_background_task_ignores_cancellation(
+    agent_registry: AgentRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The drain returns at the deadline and cancels what is left without awaiting it."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _refuse_to_stop() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    agent_registry._spawn(_refuse_to_stop())
+    await started.wait()
+    monkeypatch.setattr(registry_module, "_DRAIN_TIMEOUT", 0.01)
+
+    with caplog.at_level(logging.WARNING, logger="app.agent_hub.registry"):
+        await asyncio.wait_for(agent_registry.close_all(), timeout=1.0)
+
+    timed_out = [
+        record for record in caplog.records if record.getMessage() == DRAIN_TIMEOUT_WARNING
+    ]
+    assert len(timed_out) == 1
+    assert timed_out[0].drain_timeout_seconds == 0.01
+    assert timed_out[0].pending_tasks == 1
+    task = next(task for task in agent_registry._background if not task.done())
+    assert task.cancelled() is False
+    release.set()
+    await task
+    await _wait_until(lambda: not agent_registry._background)
+
+
+async def test_cancelling_a_queued_presence_notification_never_runs_its_listener(
+    agent_registry: AgentRegistry,
+) -> None:
+    """A chain cancelled behind a stalled one raises CancelledError and never starts."""
+    entered = 0
+
+    class _CountingListener(RecordingListener):
+        async def _record(self, kind: str, host_id: str, reason: str | None) -> None:
+            nonlocal entered
+            entered += 1
+            await super()._record(kind, host_id, reason)
+
+    listener = _CountingListener()
+    gate = asyncio.Event()
+    listener.gate = gate
+    agent_registry.set_presence_listener(listener)
+    agent_registry.register(HOST_ID, FakeSocket())
+    read_task = _read_task_for(HOST_ID)
+    await _wait_until(lambda: entered == 1)
+    stalled_chain = agent_registry._presence_tail
+    assert stalled_chain is not None
+    agent_registry.unregister(HOST_ID, "first_out")
+    queued_chain = agent_registry._presence_tail
+    assert queued_chain is not None
+    assert queued_chain is not stalled_chain
+    await _settle(2)
+
+    queued_chain.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await queued_chain
+
+    assert entered == 1
+    assert listener.events == []
+    assert stalled_chain.done() is False
+    gate.set()
+    await _wait_until(lambda: listener.events == [("connected", HOST_ID, None)])
+    await _cancel(read_task)
+    await _wait_until(lambda: agent_registry._presence_tail is None)
+    assert entered == 1
 
 
 async def test_consume_exception_ignores_pending_and_retrieves_done_failures() -> None:

@@ -109,8 +109,10 @@ _MAX_ERROR_CHARS: Final[int] = 300
 _DEFAULT_REQUEST_TIMEOUT: Final[float] = 30.0
 
 # How long ``close_all`` waits for the background work a shutdown schedules —
-# the presence notifications it just queued and the read loops it cancelled.
-# The lifespan shutdown has a 10-second budget (plan 0.7.3), so this is bounded.
+# the presence notifications it just queued and the read loops it cancelled. The
+# wait returns at this deadline whatever is still running, so a listener that
+# never returns cannot stretch it: the lifespan shutdown has a 10-second budget
+# (plan 0.7.3), and half of it is the most the drain may take.
 _DRAIN_TIMEOUT: Final[float] = 5.0
 
 _AGENT_ERROR_FALLBACK: Final[str] = "agent reported an error"
@@ -998,17 +1000,35 @@ class AgentRegistry:
         shutdown just scheduled — the disconnect notifications and the cancelled
         read loops — is given a bounded chance to finish, so a restart does not
         lose the record that a host went away.
+
+        The bound is unconditional: this returns ``_DRAIN_TIMEOUT`` seconds after
+        the sockets close whether or not the remaining work finished. Whatever is
+        still running at the deadline has cancellation requested and is left to
+        wind down on its own — the drain never waits on a task that ignores a
+        cancellation — and the overrun is logged as a warning, because a shutdown
+        that ran out of time is a fact an operator has to be able to see
+        (plan 0.14.1).
         """
         for host_id in list(self._connections):
             await self.aclose_host(host_id, reason, CLOSE_HOST_RESTART)
         pending = [task for task in list(self._background) if not task.done()]
         if not pending:
             return
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(
-                asyncio.gather(*pending, return_exceptions=True),
-                timeout=_DRAIN_TIMEOUT,
-            )
+        # ``asyncio.wait`` returns at the deadline by itself, whereas a gather only
+        # completes once every task in it has: one task that swallows cancellation
+        # would hold the shutdown past its budget (plan 0.7.3).
+        _, still_running = await asyncio.wait(pending, timeout=_DRAIN_TIMEOUT)
+        if not still_running:
+            return
+        for task in still_running:
+            task.cancel()
+        logger.warning(
+            "agent-hub drain timed out; cancelled remaining background tasks",
+            extra={
+                "pending_tasks": len(still_running),
+                "drain_timeout_seconds": _DRAIN_TIMEOUT,
+            },
+        )
 
     async def reap_dead_connections(self, now: float | None = None) -> list[str]:
         """Close channels that have been silent past the liveness deadline.
@@ -1140,11 +1160,26 @@ class AgentRegistry:
         previous: asyncio.Task[None] | None,
         coro: Coroutine[Any, Any, None],
     ) -> None:
-        """Await the presence notification scheduled before this one, then this one."""
+        """Await the presence notification scheduled before this one, then this one.
+
+        The wait on ``previous`` goes through :func:`asyncio.wait` rather than
+        ``await previous``. Awaiting the task would hand this chain the previous
+        task's cancellation as its own: a cancelled chain would swallow that
+        ``CancelledError``, go on to run its listener and never complete, which is
+        what let a stalled listener hold ``close_all`` past its drain bound.
+        ``asyncio.wait`` sees the previous task finish whatever its outcome, leaves
+        it running when this chain is cancelled, and raises here only for this
+        chain's own cancellation.
+        """
+        if previous is not None and not previous.done():
+            try:
+                await asyncio.wait((previous,))
+            except asyncio.CancelledError:
+                # Cancelled before this notification started: close the listener
+                # coroutine we were handed, since nothing will ever await it.
+                coro.close()
+                raise
         try:
-            if previous is not None:
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await previous
             await coro
         except asyncio.CancelledError:
             raise

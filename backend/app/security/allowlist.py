@@ -123,6 +123,18 @@ REVISION_SHA_LENGTH: Final[int] = 40
 # default the agent applies and not a second policy.
 DEFAULT_REGISTRIES: Final[tuple[str, ...]] = ("docker.io",)
 
+# Docker Hub answers to three host names — ``docker.io`` is the short form,
+# ``index.docker.io`` the historical one and ``registry-1.docker.io`` the API
+# endpoint the daemon actually calls — so an allowlist entry naming any of them
+# admits a reference naming any other. The spellings are the agent's
+# (``internal/docker/allowlist.go``'s ``registryAliases``), so the two gates
+# fold the same names onto one registry.
+_DOCKER_HUB_ALIASES: Final[dict[str, str]] = {
+    "docker.io": DEFAULT_REGISTRIES[0],
+    "index.docker.io": DEFAULT_REGISTRIES[0],
+    "registry-1.docker.io": DEFAULT_REGISTRIES[0],
+}
+
 MIN_BREACH_COUNT: Final[int] = 1
 MAX_BREACH_COUNT: Final[int] = 10
 MIN_REPEAT_INTERVAL_SECONDS: Final[int] = 60
@@ -198,6 +210,9 @@ _IMAGE_REFERENCE_RULE: Final[str] = (
     "image reference must match ^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?"
     "(@sha256:[a-f0-9]{64})?$ and be at most 255 characters"
 )
+_IMAGE_REFERENCE_SEGMENT_RULE: Final[str] = (
+    "image reference must not contain '.' or '..' or an empty path segment"
+)
 _REGISTRY_RULE: Final[str] = "image registry must be on the allowed registry list"
 _REVISION_RULE: Final[str] = (
     "revision must be a 40-character lowercase hex sha or a branch name matching "
@@ -251,6 +266,20 @@ def validate_log_path(path: str, allowed_root: str) -> str:
     ``/var/logs-evil/app.log`` shares a prefix with ``/var/logs`` and would
     otherwise pass.
 
+    That lexical test alone cannot meet AAP 0.4.3's rule that logs are opened
+    only under the configured ``allowed_roots``: a symlink inside the root that
+    points outside it passes a lexical test and fails only on the host. Once the
+    lexical checks pass, the root and the path are therefore resolved with
+    :func:`posixpath.realpath` — on Linux the very same function as
+    :func:`os.path.realpath`, and this module already imports ``posixpath`` for
+    its host-path handling — and the same boundary test is applied to the
+    resolved pair, so a symlink leaving the root is refused whether dangling or
+    not while a symlink that stays inside it is accepted. The lexical checks run
+    first because resolving a relative root or path would depend on the process's
+    working directory. Containment is decided on the resolved paths; the
+    lexically **normalised** path is what is returned, so
+    ``/var/log/../log/app.log`` still comes back as ``/var/log/app.log``.
+
     This is the first gate, not the only one: the agent re-checks the same rule
     against its local ``allowed_roots`` when the source is pushed to it (AAP
     0.4.3), so a compromised control plane cannot turn a host's tailer into a
@@ -269,6 +298,13 @@ def validate_log_path(path: str, allowed_root: str) -> str:
         or ".." in normalised.split("/")
         or (normalised != root and not normalised.startswith(prefix))
     ):
+        _fail(ErrorCode.validation_error, _LOG_PATH_RULE)
+    # The lexical test cannot see a symlink inside the root pointing out of it,
+    # so containment is decided again on the resolved paths (AAP 0.4.3). Both
+    # arguments are absolute by now, so resolution does not depend on the cwd.
+    resolved_root = posixpath.realpath(root)
+    resolved = posixpath.realpath(normalised)
+    if resolved != resolved_root and not resolved.startswith(resolved_root.rstrip("/") + "/"):
         _fail(ErrorCode.validation_error, _LOG_PATH_RULE)
     return normalised
 
@@ -304,6 +340,15 @@ def validate_image_reference(reference: str) -> str:
     reference is later placed: whitespace, a newline, a NUL, ``;``, ``$``, a
     backtick or a backslash.
 
+    The path may also carry no ``.``, ``..`` or empty segment. The grammar's
+    character class admits all three, and the agent refuses them
+    (``internal/docker/allowlist.go``), so ``nginx/../etc``, ``nginx/./x``,
+    ``nginx//x`` and ``nginx/`` would otherwise pass this gate and then fail on
+    every host. The segments are taken the way the agent's ``referencePath``
+    takes them — the digest is cut at the first ``@`` and the tag at the first
+    ``:`` of what remains — and that cut is positional because the grammar
+    admits ``:`` only as the tag separator and no ``/`` may follow it.
+
     Note what this grammar does **not** admit: a registry carrying a port
     (``localhost:5000/app``), because ``:`` may appear only in the tag position
     after the name. Such a reference is rejected here rather than in
@@ -316,7 +361,28 @@ def validate_image_reference(reference: str) -> str:
         or not IMAGE_REFERENCE_RE.fullmatch(reference)
     ):
         _fail(ErrorCode.validation_error, _IMAGE_REFERENCE_RULE)
+    # The pattern fixes the shape, so the tag and the digest come off
+    # positionally: the only ':' it admits outside the digest is the tag
+    # separator, and no '/' may follow either. The segments are then judged as
+    # the agent judges them, so nothing passes here only to be refused on every
+    # host.
+    name = reference.split("@", 1)[0].partition(":")[0]
+    if any(segment in ("", ".", "..") for segment in name.split("/")):
+        _fail(ErrorCode.validation_error, _IMAGE_REFERENCE_SEGMENT_RULE)
     return reference
+
+
+def _canonical_registry(host: str) -> str:
+    """Return the one name the registry ``host`` is known by.
+
+    The agent's ``canonicalRegistry`` in ``internal/docker/allowlist.go`` is
+    mirrored exactly: surrounding whitespace is dropped, the host is lower-cased,
+    a single trailing ``/`` is stripped and Docker Hub's spellings are folded
+    onto the canonical host. An entry that names nothing stays empty, so it
+    matches no reference.
+    """
+    canonical = host.strip().lower().removesuffix("/")
+    return _DOCKER_HUB_ALIASES.get(canonical, canonical)
 
 
 def validate_registry(reference: str, allowed: Sequence[str] = DEFAULT_REGISTRIES) -> str:
@@ -328,6 +394,12 @@ def validate_registry(reference: str, allowed: Sequence[str] = DEFAULT_REGISTRIE
     ``library/nginx`` resolve to ``docker.io`` while ``ghcr.io/owner/img``
     resolves to ``ghcr.io``. Comparison against ``allowed`` is
     case-insensitive.
+
+    Docker Hub's three host names are folded onto one canonical registry — both
+    on the parsed registry and on every entry of ``allowed`` — so an allowlist
+    naming ``index.docker.io`` or ``registry-1.docker.io`` admits a reference
+    naming ``docker.io`` and the other way round, exactly as the agent folds
+    them. The canonical name is what is returned.
 
     :func:`validate_image_reference` runs first, so a malformed reference never
     reaches the parser. An administrator widens ``registry_allowlist`` per host
@@ -341,8 +413,8 @@ def validate_registry(reference: str, allowed: Sequence[str] = DEFAULT_REGISTRIE
     name = validated.split("@", 1)[0]
     head, separator, _ = name.partition("/")
     is_registry = separator == "/" and ("." in head or ":" in head or head == "localhost")
-    registry = head if is_registry else DEFAULT_REGISTRIES[0]
-    if registry.lower() not in {entry.lower() for entry in allowed}:
+    registry = _canonical_registry(head if is_registry else DEFAULT_REGISTRIES[0])
+    if registry not in {_canonical_registry(entry) for entry in allowed}:
         _fail(ErrorCode.validation_error, _REGISTRY_RULE)
     return registry
 
@@ -411,15 +483,18 @@ def validate_threshold(metric: str, value: float) -> float:
     """Return ``value`` as a ``float`` when it is a legal threshold for ``metric``.
 
     ``bool`` is refused explicitly — ``isinstance(True, int)`` is ``True``, so a
-    flag posted into the threshold field would otherwise arrive as ``1`` — and a
-    non-finite value (``nan``, ``inf``) is refused because no comparison against
-    it can ever be false and the rule would fire forever. The bound then follows
-    the metric's unit: :data:`PERCENT_METRICS` must be within 0-100,
-    :data:`BYTE_METRICS`, :data:`COUNT_METRICS` and
+    flag posted into the threshold field would otherwise arrive as ``1`` — and so
+    is any other non-numeric value, with that same validation error: a value
+    that is not an ``int`` or a ``float`` would otherwise reach
+    :func:`math.isfinite` and escape as a ``TypeError``, surfacing as a 500
+    instead of a 400. A non-finite value (``nan``, ``inf``) is refused because no
+    comparison against it can ever be false and the rule would fire forever. The
+    bound then follows the metric's unit: :data:`PERCENT_METRICS` must be within
+    0-100, :data:`BYTE_METRICS`, :data:`COUNT_METRICS` and
     :data:`PROCESS_PRESENT_METRIC` must be zero or greater. A metric outside
     those families is refused rather than given a bound nobody defined.
     """
-    if isinstance(value, bool) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         _fail(ErrorCode.validation_error, _FINITE_NUMBER_RULE)
     threshold = float(value)
     if metric in PERCENT_METRICS:

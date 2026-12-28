@@ -95,8 +95,12 @@ class ServiceHealthEventRead(BaseModel):
 
     status: ServiceStatus
     # Absent when the check could not complete: a connect timeout has no
-    # round-trip time to report.
-    latency_ms: float | None = None
+    # round-trip time to report. A present value is whole milliseconds, the unit
+    # the agent's probe publishes (``int64`` ms, sub-millisecond attempts report
+    # 0 — plan 0.4.2) and the one ``services_health_events.latency_ms`` stores as
+    # an INTEGER column (plan 0.7.2); ``int`` is therefore the type that
+    # round-trips the stored value, so a stored 4 serialises as 4 and never 4.0.
+    latency_ms: int | None = None
     # The probe's own short text (``connect timed out``, ``HTTP 502``). It must
     # never carry a credential or a full URL that embeds one: an HTTP check's
     # target can include a userinfo component or a token in its query string,

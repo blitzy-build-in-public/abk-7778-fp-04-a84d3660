@@ -19,6 +19,7 @@ __all__ = [
     "AvailabilityIntervalRead",
     "UptimeResponse",
     "UptimeStatus",
+    "UptimeTotals",
 ]
 
 # The only two values `host_status_events.status` may hold. `degraded` and
@@ -54,11 +55,14 @@ class AvailabilityIntervalRead(BaseModel):
     reason: str | None = None
 
 
-class UptimeResponse(BaseModel):
-    """Response of ``GET /api/v1/uptime``: the intervals of a window and their totals.
+class UptimeTotals(BaseModel):
+    """The interval-derived totals of one ``GET /api/v1/uptime`` window.
 
-    ``totals`` holds the figures the SLA screen reads, all in seconds over the
-    requested window except ``availability_percent``:
+    The four figures are always present and the model is closed, matching the
+    dashboard's ``UptimeTotals`` interface key for key: a figure the server
+    could not compute would otherwise arrive as a missing key that no reader
+    can tell from zero, and an unknown key is a contract error rather than a
+    field silently dropped (plan 0.7.3's ``{intervals, totals}`` body).
 
     - ``up_seconds``: time the host spent in an ``up`` interval inside the window.
     - ``down_seconds``: time the host spent in a ``down`` interval inside the window.
@@ -67,12 +71,35 @@ class UptimeResponse(BaseModel):
       ``100.0`` when ``total_seconds`` is zero, because an empty window has no
       unavailable time to report.
 
+    These totals are the interval view computed from ``host_status_events`` in
+    PostgreSQL (plan 0.4.4), never the contractual figure and never a sample
+    count: the same window is recomputed independently by ``GET /reports/sla``,
+    and only that endpoint's numbers are reported as SLA.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    up_seconds: float
+    down_seconds: float
+    total_seconds: float
+    availability_percent: float
+
+
+class UptimeResponse(BaseModel):
+    """Response of ``GET /api/v1/uptime``: the intervals of a window and their totals.
+
+    ``totals`` is the required :class:`UptimeTotals` block the SLA screen reads,
+    so the body always carries its four keys — ``up_seconds``, ``down_seconds``,
+    ``total_seconds`` and ``availability_percent`` — with the interval-derived
+    semantics documented there. A response built without it is rejected rather
+    than emitted as an empty object.
+
     These totals are the interval view, never the contractual figure: the same
     window is recomputed independently by ``GET /reports/sla``, and only that
     endpoint's numbers are reported as SLA.
 
-    An empty ``intervals`` list with ``total_seconds`` of ``0`` is the correct
-    answer for a window that ends before the host was registered.
+    An empty ``intervals`` list with ``totals.total_seconds`` of ``0`` is the
+    correct answer for a window that ends before the host was registered.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -81,8 +108,7 @@ class UptimeResponse(BaseModel):
         default_factory=list,
         description="Availability intervals overlapping the requested window.",
     )
-    totals: dict[str, float] = Field(
-        default_factory=dict,
+    totals: UptimeTotals = Field(
         description=(
             "Window totals in seconds (up_seconds, down_seconds, total_seconds) "
             "plus availability_percent."

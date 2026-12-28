@@ -28,6 +28,7 @@ __all__ = [
     "SlaFleetReport",
     "SlaHostReport",
     "SlaReportResponse",
+    "SlaWindow",
 ]
 
 # The percentage an SLA report is judged against when its request names no
@@ -172,6 +173,32 @@ class SlaFleetReport(BaseModel):
     mttr_seconds: float | None = None
 
 
+class SlaWindow(BaseModel):
+    """The window an SLA report covers, as the server resolved it.
+
+    ``from`` and ``to`` are the two instants the requested range resolved to:
+    a relative request such as ``-7d`` is echoed back as concrete timestamps the
+    client can display and re-request, so the window a report was computed over
+    is never a guess. Both are required and the model is closed, matching the
+    dashboard's ``SlaWindow`` interface key for key: an open dictionary would let
+    a report with no stated window pass validation and break the screen that
+    labels it (plan 0.7.3).
+
+    ``from`` is a Python keyword, so the attribute is ``from_`` and both
+    ``alias`` and ``serialization_alias`` are ``"from"``, following
+    :class:`app.schemas.system.EmailChannelStatus`: FastAPI serialises response
+    models with ``response_model_by_alias`` enabled, so the JSON body carries
+    ``{"from": ..., "to": ...}``, while ``populate_by_name`` accepts the
+    ``from_`` attribute spelling as well as the wire keys the SLA service
+    passes.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    from_: UtcDatetime = Field(alias="from", serialization_alias="from")
+    to: UtcDatetime
+
+
 class SlaReportResponse(BaseModel):
     """The body of ``GET /api/v1/reports/sla`` behind the Uptime and SLA screen.
 
@@ -180,13 +207,15 @@ class SlaReportResponse(BaseModel):
     ``GET /api/v1/incidents`` returns, so the screen can draw the report and the
     timeline from one response.
 
-    ``window`` carries ``from`` and ``to`` exactly as the server resolved them,
+    ``window`` is the required closed :class:`SlaWindow` carrying the two
+    resolved timestamps ``from`` and ``to`` exactly as the server resolved them,
     so a relative request such as ``-7d`` is echoed back as concrete timestamps
-    the client can display and re-request. ``target`` is a parameter of this
-    request, the percentage ``hosts_below_target`` is counted against, and not
-    a stored per-host commitment: the SLO is not modelled (plan 0.4.8). The
-    report is computed on request and never snapshotted, so a corrected
-    acknowledgement is reflected immediately.
+    the client can display and re-request; a report that named no window is
+    rejected rather than serialised as an empty object. ``target`` is a
+    parameter of this request, the percentage ``hosts_below_target`` is counted
+    against, and not a stored per-host commitment: the SLO is not modelled
+    (plan 0.4.8). The report is computed on request and never snapshotted, so a
+    corrected acknowledgement is reflected immediately.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -194,5 +223,5 @@ class SlaReportResponse(BaseModel):
     per_host: list[SlaHostReport] = Field(default_factory=list)
     fleet: SlaFleetReport
     incidents: list[IncidentRead] = Field(default_factory=list)
-    window: dict[str, UtcDatetime] = Field(default_factory=dict)
+    window: SlaWindow
     target: float = DEFAULT_SLA_TARGET

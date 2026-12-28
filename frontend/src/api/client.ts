@@ -295,7 +295,9 @@ function asErrorEnvelope(value: unknown): ApiErrorEnvelope | null {
   const body: ApiErrorBody = {
     code,
     message,
-    details: isRecord(details) ? details : null,
+    // A body that omits `details`, or sends it as null, is normalised to the
+    // server's own default: `ErrorDetail` always serialises an object.
+    details: isRecord(details) ? details : {},
   };
   return { error: body };
 }

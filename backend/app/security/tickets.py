@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ from app.schemas.common import AppError, ErrorCode
 
 __all__ = [
     "MAX_TICKETS",
+    "RESOURCE_REQUIRED_ROLE",
     "TICKET_TTL",
     "Ticket",
     "TicketResource",
@@ -104,6 +106,47 @@ class TicketResource(StrEnum):
     containers = "containers"
 
 
+# The minimum role of the surface each ticket is for (plan 0.7.3): viewer+ for
+# the dashboard stream, operator+ for log tails and container logs. The mint
+# enforces this map itself, so a ticket can never be used to reach a surface the
+# caller could not open directly, whichever route minted it.
+RESOURCE_REQUIRED_ROLE: dict[TicketResource, str] = {
+    TicketResource.stream: "viewer",
+    TicketResource.logs: "operator",
+    TicketResource.containers: "operator",
+}
+
+# The dashboard role hierarchy, admin > operator > viewer (plan 0.7.2). A role
+# reaches the mint as the access token's claim string (``app.security.jwt.ROLES``
+# holds the same spellings as ``app.schemas.users.Role``), so the check ranks the
+# string rather than a type: "operator+" means operator or admin, "viewer+" any
+# of the three, and a claim outside this map is refused like one below the
+# requirement.
+_ROLE_RANK: dict[str, int] = {"viewer": 1, "operator": 2, "admin": 3}
+
+# Minting happens inside an authenticated HTTP call, so a role refusal is an HTTP
+# 403; the 4403 close code above belongs to the socket handshake that consumes a
+# ticket.
+_ROLE_FORBIDDEN_STATUS_CODE = 403
+
+
+def _require_role(resource: TicketResource, role: str) -> None:
+    """Raise ``forbidden`` unless ``role`` may open the surface ``resource`` names.
+
+    ``role`` is the access-token role claim. The refusal names the surface and
+    the role it requires and carries no ticket value and no parameter, so the
+    message is safe to return to the caller and to log (plan 0.7.3).
+    """
+    required = RESOURCE_REQUIRED_ROLE[resource]
+    rank = _ROLE_RANK.get(role)
+    if rank is None or rank < _ROLE_RANK[required]:
+        raise AppError(
+            code=ErrorCode.forbidden,
+            message=f"minting a ticket for {resource.value} requires the {required} role",
+            status_code=_ROLE_FORBIDDEN_STATUS_CODE,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class Ticket:
     """One minted ticket, as the consuming route sees it.
@@ -135,14 +178,24 @@ def params_digest(params: Mapping[str, str] | None) -> str:
     parameters are digested on consume and compared against the digest stored
     with the ticket. The parameters themselves are never retained, because the
     store has no use for them and a digest cannot be mistaken for a credential
-    when the table is dumped. ``None`` and an empty mapping digest the same
-    empty input, so a ticket bound to no parameters has one representation.
+    when the table is dumped.
+
+    The canonical form is a JSON array of sorted ``[key, value]`` pairs with no
+    whitespace (``[["host_id","h1"],["source_id","s1"]]``), and no parameters
+    encode as ``[]``, so ``None`` and an empty mapping digest the same input and
+    a ticket bound to no parameters has one representation. JSON escapes the
+    quotes, backslashes and separators inside a key or a value, so two distinct
+    parameter sets can never encode to the same text: joining the pairs
+    unescaped as ``key=value&key=value`` was not injective, since
+    ``{"a": "b&c=d"}`` and ``{"a": "b", "c": "d"}`` both joined to
+    ``a=b&c=d`` and digested alike.
 
     The ordering must stay sorted: the same parameters supplied in a different
-    insertion order have to produce the same digest.
+    insertion order have to produce the same digest. Mapping keys are unique, so
+    sorting the items orders them by key.
     """
-    pairs = "&".join(f"{key}={params[key]}" for key in sorted(params)) if params else ""
-    return hashlib.sha256(pairs.encode("utf-8")).hexdigest()
+    canonical = json.dumps(sorted(params.items()), separators=(",", ":")) if params else "[]"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class TicketStore:
@@ -178,12 +231,20 @@ class TicketStore:
         user_id: int,
         resource: TicketResource,
         *,
+        role: str,
         params: Mapping[str, str] | None = None,
         session_id: str | None = None,
         ttl: timedelta = TICKET_TTL,
         now: datetime | None = None,
     ) -> Ticket:
         """Mint a single-use ticket for ``user_id`` and ``resource``.
+
+        ``role`` is the caller's access-token role claim, and the mint itself
+        enforces the surface's minimum role (plan 0.7.3, see
+        :data:`RESOURCE_REQUIRED_ROLE`) before the table is touched: a ``viewer``
+        cannot mint for ``logs`` or ``containers`` whatever the calling route
+        checked, and a role outside the vocabulary is refused the same way with
+        :class:`AppError` carrying code ``forbidden`` and HTTP status ``403``.
 
         ``params`` are the values the socket must present to consume the ticket
         (``host_id`` and ``source_id`` for a log tail, ``host_id`` and
@@ -192,11 +253,11 @@ class TicketStore:
         path names. ``ttl`` and ``now`` exist for tests and deterministic
         callers.
 
-        The role the target surface requires is checked by the calling route
-        before it gets here (plan 0.7.3). The resource binding enforced on
-        consume is what keeps a ticket minted for one surface from opening
-        another; together the two checks cover every socket.
+        The resource binding enforced on consume is the second half of the
+        check: with the role gate here it keeps a ticket minted for one surface
+        from opening another, so the two together cover every socket.
         """
+        _require_role(resource, role)
         async with self._lock:
             moment = self._now(now)
             if len(self._tickets) >= self._max_tickets:

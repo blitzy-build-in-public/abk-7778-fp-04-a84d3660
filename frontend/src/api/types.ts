@@ -26,11 +26,14 @@
  * Inner body of the uniform API error envelope, `{"error": {...}}`, from
  * `backend/app/schemas/common.py`. `client.ts` unwraps the envelope and
  * re-throws this object, so callers read `code`, `message` and `details`.
+ * `details` is always present as an object on the wire — the backend's
+ * `ErrorDetail` defaults it to `{}` and the envelope never sends it as null
+ * (plan 0.7.3) — so the type carries no null.
  */
 export interface ApiErrorBody {
   code: string;
   message: string;
-  details: Record<string, unknown> | null;
+  details: Record<string, unknown>;
 }
 
 /** Outer wire shape of every non-2xx response: `{"error": ApiErrorBody}`. */
@@ -997,15 +1000,18 @@ export interface SlaReportResponse {
  * One entry of the incident timeline (`GET /api/v1/incidents`). `kind` stays a
  * plain string so an unknown kind renders neutrally; today's kinds are a
  * status change, an alert firing, an acknowledgement and a resolution.
- * `host_id` is null for an event that names no single host, and `host` (the
- * display name mirroring the backend's `host_name`) is null with it. `alert_id`
- * is the numeric alert instance id the row links to, null for rows that did not
- * come from an alert.
+ * `host_id` is null for an event that names no single host, and the display
+ * name is null with it. The backend sends that display name twice: `host_name`
+ * is the field the incident model holds and `host` is its computed mirror
+ * under the spelling plan 0.7.3 documents for `GET /api/v1/incidents`, so both
+ * carry the same value or are null together. `alert_id` is the numeric alert
+ * instance id the row links to, null for rows that did not come from an alert.
  */
 export interface Incident {
   at: string;
   kind: string;
   host_id: string | null;
+  host_name: string | null;
   host: string | null;
   summary: string;
   alert_id: number | null;
@@ -1022,11 +1028,17 @@ export type ActionResult = 'ok' | 'error' | 'denied';
  * One audit row (`GET /api/v1/host-actions`). It carries the argument digest
  * and a bounded `args_summary` and deliberately no raw argument field: no
  * payload, command line or keystroke content is stored or returned (plan 0.4.3).
+ *
+ * `args_summary` and `args_digest` are NOT NULL in `host_actions`, so both are
+ * always present as strings. `host_name` is joined by the backend for display
+ * and `duration_ms` is null while the action is still running — a terminal
+ * session row is opened before it ends and closed with its duration — so both
+ * are nullable on the wire.
  */
 export interface HostAction {
   id: number;
   host_id: string;
-  host_name: string;
+  host_name: string | null;
   user_id: number | null;
   user_email: string | null;
   action: string;
@@ -1035,7 +1047,7 @@ export interface HostAction {
   result: ActionResult;
   error: string | null;
   started_at: string;
-  duration_ms: number;
+  duration_ms: number | null;
 }
 
 /** Query parameters of `GET /api/v1/host-actions`. */

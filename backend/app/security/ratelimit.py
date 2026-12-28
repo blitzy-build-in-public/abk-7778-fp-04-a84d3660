@@ -24,6 +24,7 @@ product behaviour, not tuning knobs.
 
 from __future__ import annotations
 
+import heapq
 import math
 import time
 from collections.abc import Callable
@@ -66,6 +67,13 @@ SEARCH_PER_USER: tuple[int, timedelta] = (60, timedelta(minutes=1))
 # (each bucket is a few floats plus its short string key) when an unknown
 # caller sprays distinct keys at an unauthenticated endpoint.
 MAX_BUCKETS = 10_000
+
+# A tenth of the cap: the smallest batch ``_evict`` drops once the live key set
+# is over ``max_buckets``, so the scan that picks the victims is paid once per
+# batch's worth of new keys instead of once per new key. At MAX_BUCKETS that is
+# up to 1,000 keys, amortising one O(n log k) heap selection over those 1,000
+# requests in place of an O(n log n) full sort on every request that adds a key.
+_EVICT_DIVISOR = 10
 
 
 @dataclass(slots=True)
@@ -198,42 +206,48 @@ class Limiter:
         return len(self._buckets)
 
     def _evict(self, now: float, *, protect: str) -> None:
-        """Drop buckets while the live set is over ``max_buckets``.
+        """Evict a batch of buckets once the live set is over ``max_buckets``.
 
         Called only when a brand-new key has just pushed the dict past the
         cap, never on the common path of an existing key, so the steady state
-        stays a single dict lookup. A bucket that has refilled to its ceiling
-        is indistinguishable from one that never existed, so dropping it
-        costs its principal nothing and is preferred; only if no bucket has
-        refilled does the oldest go regardless, because unbounded growth is
-        the worse failure and reaching that point means more distinct keys
-        than the cap in one refill window. ``protect`` is the key being
-        checked right now — its bucket is live state this call is about to
-        spend from, so it is never a candidate.
+        stays a single dict lookup.
+
+        Victims are chosen in ONE pass with ``heapq.nsmallest`` over each
+        candidate's ``(tier, updated_at, key)``, where the tier is ``0`` for a
+        bucket that has refilled to its ceiling (``full_at <= now``) and ``1``
+        for one an active principal is still drawing on. That single ordering
+        carries the whole preference: refilled buckets first — they are
+        indistinguishable from one that never existed, so dropping one costs
+        its principal nothing — oldest ``updated_at`` first within each tier,
+        and oldest ``updated_at`` regardless once the refilled ones run out.
+        ``protect`` is the key being checked right now — its bucket is live
+        state this call is about to spend from, so it is never a candidate.
+        Unbounded growth is the worse failure, so if more must go than have
+        refilled, the oldest of the rest go with them.
+
+        At least ``max_buckets // _EVICT_DIVISOR`` entries, and never fewer
+        than the excess, are dropped in that one scan. Batching is what bounds
+        the cost on the unauthenticated, per-IP login route: a spray of
+        distinct keys pays for the scan once per batch of new keys rather than
+        sorting the whole map on every request that adds one, and the keys that
+        remain all sit under the cap until the next batch's worth arrive.
         """
         excess = len(self._buckets) - self._max_buckets
         if excess <= 0:
             return
+        # ``excess`` is at least 1 past the return above, so ``batch`` is too
+        # for every cap, including one below ``_EVICT_DIVISOR``.
+        batch = max(excess, self._max_buckets // _EVICT_DIVISOR)
 
-        refilled = sorted(
+        victims = heapq.nsmallest(
+            batch,
             (
-                (key, bucket)
+                (0 if bucket.full_at <= now else 1, bucket.updated_at, key)
                 for key, bucket in self._buckets.items()
-                if key != protect and bucket.full_at <= now
+                if key != protect
             ),
-            key=lambda item: item[1].updated_at,
         )
-        for key, _bucket in refilled[:excess]:
-            del self._buckets[key]
-
-        excess = len(self._buckets) - self._max_buckets
-        if excess <= 0:
-            return
-        oldest = sorted(
-            ((key, bucket) for key, bucket in self._buckets.items() if key != protect),
-            key=lambda item: item[1].updated_at,
-        )
-        for key, _bucket in oldest[:excess]:
+        for _tier, _updated_at, key in victims:
             del self._buckets[key]
 
 

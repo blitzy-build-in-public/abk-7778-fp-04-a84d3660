@@ -3,7 +3,9 @@
 The module is the wire contract of ``GET /api/v1/services`` and
 ``GET /api/v1/services/{id}/health``: a never-probed service reads as ``unknown`` with no
 ports, every model refuses keys it does not declare and a status outside the four-value
-vocabulary, and every timestamp is timezone-aware and normalised to UTC.
+vocabulary, every timestamp is timezone-aware and normalised to UTC, and a health event's
+latency stays whole milliseconds — the unit the agent reports and the INTEGER column
+stores — so a fractional value is refused.
 """
 
 from __future__ import annotations
@@ -71,7 +73,7 @@ def test_models_refuse_unknown_keys(model: type[ServiceRead | ServiceWithStatus]
         },
         ServiceHealthEventRead: {
             "status": "down",
-            "latency_ms": 12.5,
+            "latency_ms": 12,
             "detail": "connect timed out",
             "created_at": CHECKED_AT,
         },
@@ -162,3 +164,22 @@ def test_service_health_response_defaults_to_an_empty_event_list() -> None:
     assert len(response.events) == 1
     assert response.events[0].latency_ms is None
     assert response.events[0].detail == "connection refused"
+
+
+def test_a_stored_latency_round_trips_as_whole_milliseconds() -> None:
+    event = ServiceHealthEventRead.model_validate(
+        {"status": "ok", "latency_ms": 4, "created_at": CHECKED_AT}
+    )
+
+    assert event.latency_ms == 4
+    assert isinstance(event.latency_ms, int)
+    assert event.model_dump()["latency_ms"] == 4
+    assert '"latency_ms":4' in event.model_dump_json()
+
+
+@pytest.mark.parametrize("latency_ms", [12.5, 0.5])
+def test_a_health_event_refuses_a_fractional_latency(latency_ms: float) -> None:
+    with pytest.raises(ValidationError):
+        ServiceHealthEventRead.model_validate(
+            {"status": "ok", "latency_ms": latency_ms, "created_at": CHECKED_AT}
+        )

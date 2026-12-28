@@ -187,20 +187,23 @@ class LoginRequest(BaseModel):
 class TokenResponse(BaseModel):
     """Body of both ``POST /api/v1/auth/login`` and ``POST /api/v1/auth/refresh``.
 
+    The body is exactly the two members plan 0.7.3 publishes for both routes:
+    ``access_token``, the 15-minute bearer credential for the HTTP API, and
+    ``expires_in``, its lifetime in seconds, so a client can refresh before it
+    lapses. No third member is declared — the token type is fixed by the auth
+    scheme of the ``Authorization`` header, and echoing it back would widen a
+    published shape ``frontend/src/api/types.ts`` does not describe.
+
     The refresh token is deliberately not a field of this model: the auth route
     sets it as an ``HttpOnly`` cookie, so it never appears in a response body and
-    cannot be read back by the SPA (plan 0.3.2, 0.4.5). ``access_token`` is the
-    15-minute bearer credential for the HTTP API; ``expires_in`` is its lifetime in
-    seconds, so a client can refresh before it lapses.
+    cannot be read back by the SPA (plan 0.3.2, 0.4.5). ``extra="forbid"`` is what
+    keeps an undeclared member out of that response.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     access_token: str
     expires_in: int
-    # S105 matches the field name and not the value: "bearer" is the authentication
-    # scheme of RFC 6750, not a credential.
-    token_type: Literal["bearer"] = "bearer"  # noqa: S105
 
 
 class MeResponse(BaseModel):

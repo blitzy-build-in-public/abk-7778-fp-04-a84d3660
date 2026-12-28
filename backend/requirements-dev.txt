@@ -5,3 +5,4 @@ pytest-cov==7.1.0
 ruff==0.17.8
 mypy==2.5.0
 httpx==0.29.0
+urllib3==2.8.1  # imported directly by tests/unit/test_influx_client.py to stub an InfluxDB error response; influxdb-client==1.50.0 only requires >=1.26.0

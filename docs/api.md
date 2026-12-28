@@ -322,8 +322,15 @@ daemon's state (`running`, `exited`, …) so an unknown daemon state cannot brea
 and `ports` is `[{private_port, public_port, type, ip}]`.
 `POST /api/v1/hosts/{id}/containers/{cid}/actions` answers `{container, audit_id}`, where
 `audit_id` is the `host_actions` row recording who acted and for how long.
-`POST /api/v1/hosts/{id}/images/pull` streams `{type: "progress", status, progress?}`,
-`{type: "status", message}` and `{type: "error", message}` frames.
+`POST /api/v1/hosts/{id}/images/pull` streams `ImagePullFrame` frames
+(`app.schemas.containers`; TS `ImagePullFrame`). `type` is one of three values:
+`{type: "progress", id?, status?, progress?}` for each layer step the daemon reports, with
+`id` the daemon's layer id, `status` its phase and `progress` its own progress text for
+the layer being pulled, then exactly one terminal frame — `{type: "done", digest?}`
+carrying the resolved `sha256:…` digest (`null` when the daemon reported none), or
+`{type: "error", error?}` carrying the failure text (the daemon's message for a daemon
+failure). There is no `status` frame type and no `message` member: a failure's text is
+its `error`. Every member but `type` may arrive omitted or `null`.
 
 The pull's validation boundary is split between the two processes. Its `reference` must
 match the grammar of §0.4.3: a malformed reference is refused with `validation_error`

@@ -1,9 +1,10 @@
 """Unit tests for the Flux rollup task definitions in ``app.influx.tasks``.
 
-The seven assertions of the module docstring are mirrored here one test each, in the
+The eight assertions of the module docstring are mirrored here one test each, in the
 same order: the pure-import contract, the two definitions and their schedule values,
 the exact rendered body, the absence of any baked-in bucket name, the body's shape
-guards, the validation errors for missing buckets, and the brace balance.
+guards, the validation errors for missing buckets, the brace balance, and the validation
+errors for an organisation Flux cannot carry.
 """
 
 from __future__ import annotations
@@ -55,6 +56,23 @@ EXPECTED_5M_TO_1H = (
     '    |> to(bucket: "fleetview_1h", org: "fleetview")'
 )
 EXPECTED_BODIES = (EXPECTED_RAW_TO_5M, EXPECTED_5M_TO_1H)
+
+# Organisations Flux cannot carry: each would be interpolated into the unescaped
+# ``to(bucket: ..., org: "...")`` literal as it stands.
+_UNRENDERABLE_ORGS = [
+    pytest.param('acme"org', id="double-quote"),
+    pytest.param("acme\\org", id="backslash"),
+    pytest.param("acme org", id="space"),
+    pytest.param("acme\norg", id="newline"),
+    pytest.param("o" * 65, id="65-characters"),
+]
+
+# Organisations that render to nothing: refused before any body is built.
+_BLANK_ORGS = [
+    pytest.param("", id="empty"),
+    pytest.param("   ", id="spaces"),
+    pytest.param("\t", id="tab"),
+]
 
 # One Flux duration literal and its length in nanoseconds, for the every + offset check.
 _FLUX_DURATION = re.compile(r"(?P<count>\d+)(?P<unit>ns|us|ms|s|m|h|d|w)")
@@ -209,3 +227,30 @@ def test_rendered_bodies_have_balanced_braces_and_open_with_the_option_record() 
         assert body.count("{") == body.count("}")
         assert body.count("(") == body.count(")")
         assert body == expected
+
+
+@pytest.mark.parametrize("org", _UNRENDERABLE_ORGS)
+def test_render_rejects_an_org_flux_cannot_carry_naming_the_task(org: str) -> None:
+    """Assertion 8: a malformed org raises validation_error and renders no body."""
+    for definition in TASK_DEFINITIONS:
+        with pytest.raises(AppError) as excinfo:
+            definition.render(BUCKETS, org=org)
+
+        error = excinfo.value
+        assert error.code is ErrorCode.validation_error
+        assert error.details == {"task": definition.name}
+        assert "FLEETVIEW_INFLUX_ORG" in error.message
+        assert org not in error.message
+
+
+@pytest.mark.parametrize("org", _BLANK_ORGS)
+def test_render_rejects_a_blank_org_with_validation_error(org: str) -> None:
+    """Assertion 8: a whitespace-only org is refused with validation_error."""
+    for definition in TASK_DEFINITIONS:
+        with pytest.raises(AppError) as excinfo:
+            definition.render(BUCKETS, org=org)
+
+        error = excinfo.value
+        assert error.code is ErrorCode.validation_error
+        assert error.details == {"task": definition.name}
+        assert "the organisation is empty" in error.message

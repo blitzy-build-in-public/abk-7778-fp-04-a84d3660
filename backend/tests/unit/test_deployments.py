@@ -1313,7 +1313,9 @@ async def test_stream_on_a_finished_run_yields_its_excerpt_then_one_terminal_sta
 
     assert [frame.type for frame in frames] == ["output", "output", "status"]
     assert [frame.line for frame in frames[:2]] == ["fetch origin", "reset --hard"]
+    assert [frame.stream for frame in frames[:2]] == ["stdout", "stdout"]
     assert (frames[2].status, frames[2].to_sha) == ("succeeded", SHA_TWO)
+    assert frames[2].stream is None
 
 
 async def test_stream_on_a_failed_run_reports_the_recorded_failure(
@@ -1412,6 +1414,7 @@ async def test_stream_reports_the_lines_a_reader_fell_behind_on(
     notices = [frame for frame in frames if frame.line and "dropped" in frame.line]
     assert len(notices) == 1
     assert "6 output lines dropped" in notices[0].line
+    assert notices[0].stream == "stdout"
     assert len(frames) == deployments.STREAM_QUEUE_MAX + 1
     assert frames[0] is notices[0]
     assert frames[-1].type == "status"
@@ -1437,6 +1440,7 @@ async def test_stream_closes_a_run_whose_runner_is_gone(
     assert [frame.type for frame in frames] == ["output", "output", "status"]
     assert frames[0].line == "fetch origin"
     assert frames[1].line == deployments._INTERRUPTED_RULE
+    assert [frame.stream for frame in frames[:2]] == ["stdout", "stdout"]
     assert frames[2].status == "failed"
     assert store.commits == 1
 
@@ -1456,6 +1460,32 @@ async def test_stream_leaves_a_finished_run_alone_when_it_attaches(
     assert [frame.type for frame in second] == ["output", "status"]
     assert store.deployments[14].status == "succeeded"
     assert store.commits == 0
+
+
+async def test_the_wire_shape_carries_stream_on_replayed_and_notice_frames_but_not_status(
+    fake_session: _FakeSession, store: _Store
+) -> None:
+    """The route dumps frames with ``exclude_none=True``; every output frame keeps ``stream``."""
+    store.deployments[15] = _deployment_row(ident=15, status="running", excerpt="fetch origin")
+    runner = _hold_runner(15)
+    consumer = asyncio.create_task(_collect(deployments.stream(fake_session, 15, now=NOW)))
+    await _wait_for_subscriber(15)
+
+    for index in range(deployments.STREAM_QUEUE_MAX + 5):
+        deployments._publish_output(15, f"line {index}", "stdout")
+    deployments._publish_terminal(
+        15, HOST_ID, deployments._Outcome(status="succeeded", to_sha=SHA_TWO)
+    )
+
+    frames = await consumer
+    wire = [frame.model_dump(mode="json", exclude_none=True) for frame in frames]
+    assert wire[0] == {"type": "output", "line": "fetch origin", "stream": "stdout"}
+    assert wire[1]["type"] == "output"
+    assert "output lines dropped" in wire[1]["line"]
+    assert wire[1]["stream"] == "stdout"
+    assert wire[-1] == {"type": "status", "status": "succeeded", "to_sha": SHA_TWO}
+    assert "stream" not in wire[-1]
+    await _release_runner(15, runner)
 
 
 # ------------------------------------------------------------------ read helpers

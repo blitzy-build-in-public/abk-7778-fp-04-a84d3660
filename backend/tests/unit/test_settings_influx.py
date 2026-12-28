@@ -1,12 +1,14 @@
-"""Unit tests for the ``FLEETVIEW_INFLUX_BUCKET_*`` validation in ``app.settings``.
+"""Unit tests for the InfluxDB name validation in ``app.settings``.
 
 Plan 0.4.7 gives the three bucket names the startup validation "Non-empty; created if
-absent", and plan 0.4.4 renders them into Flux queries and rollup task bodies. Flux has no
-bind parameters, so a name becomes text inside a double-quoted string literal: a configured
-name holding a quote, a backslash or whitespace would render a malformed query whose only
-symptom is an opaque ``storage_unavailable``. The rule therefore refuses it at process
-start, naming the variable and never echoing the value — the same shape as the CORS origin
-and URL rules.
+absent" and requires a malformed variable to fail at process start naming the variable, and
+plan 0.4.4 renders the bucket names and the organisation into Flux queries and rollup task
+bodies. Flux has no bind parameters, so each name becomes text inside a double-quoted
+string literal: a configured value holding a quote, a backslash or whitespace would render
+a malformed query whose only symptom is an opaque ``storage_unavailable``. The rule
+therefore refuses it at process start, naming the variable and never echoing the value —
+the same shape as the CORS origin and URL rules, for ``FLEETVIEW_INFLUX_BUCKET_*`` and
+``FLEETVIEW_INFLUX_ORG`` alike.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from app.settings import Settings, validate_influx_bucket_name
+from app.settings import Settings, validate_influx_bucket_name, validate_influx_org_name
 
 # Assembled from parts so no long credential-shaped literal sits in the file; the values
 # only need to clear the 32-character floor the model enforces.
@@ -30,7 +32,7 @@ _BUCKET_FIELDS = [
 ]
 
 # Names Flux cannot carry: each would be interpolated into a string literal as it stands.
-_UNRENDERABLE_BUCKET_NAMES = [
+_UNRENDERABLE_NAMES = [
     pytest.param('site"raw', id="double-quote"),
     pytest.param("site\\raw", id="backslash"),
     pytest.param("site raw", id="space"),
@@ -45,6 +47,14 @@ _RENDERABLE_BUCKET_NAMES = [
     pytest.param("Site_5M.2026-03", id="digits-and-mixed-case"),
     pytest.param("0", id="one-digit"),
     pytest.param("b" * 64, id="64-characters"),
+]
+
+# Organisation names the same character class admits, at both ends of the length range.
+_RENDERABLE_ORG_NAMES = [
+    pytest.param("fleetview", id="letters"),
+    pytest.param("site-5m.v2", id="dash-and-dot"),
+    pytest.param("Site_5M.2026-03", id="digits-and-mixed-case"),
+    pytest.param("o" * 64, id="64-characters"),
 ]
 
 
@@ -86,7 +96,7 @@ def test_a_renderable_bucket_name_is_accepted_verbatim(name: str) -> None:
 
 
 @pytest.mark.parametrize(("field", "env_key"), _BUCKET_FIELDS)
-@pytest.mark.parametrize("name", _UNRENDERABLE_BUCKET_NAMES)
+@pytest.mark.parametrize("name", _UNRENDERABLE_NAMES)
 def test_an_unrenderable_bucket_name_is_refused_naming_the_key(
     field: str, env_key: str, name: str
 ) -> None:
@@ -107,7 +117,7 @@ def test_the_public_rule_returns_the_name_it_accepts() -> None:
     )
 
 
-@pytest.mark.parametrize("name", _UNRENDERABLE_BUCKET_NAMES)
+@pytest.mark.parametrize("name", _UNRENDERABLE_NAMES)
 def test_the_public_rule_raises_a_value_error_naming_the_key(name: str) -> None:
     """``app.influx.queries`` converts this ``ValueError``; it names the key, not the value."""
     with pytest.raises(ValueError) as excinfo:
@@ -115,5 +125,39 @@ def test_the_public_rule_raises_a_value_error_naming_the_key(name: str) -> None:
 
     message = str(excinfo.value)
     assert "FLEETVIEW_INFLUX_BUCKET_5M" in message
+    assert "letters, digits" in message
+    assert name not in message
+
+
+@pytest.mark.parametrize("name", _RENDERABLE_ORG_NAMES)
+def test_a_renderable_org_name_is_accepted_verbatim(name: str) -> None:
+    """Letters, digits, '_', '-' and '.' are stored unchanged as the organisation."""
+    assert _settings(influx_org=name).influx_org == name
+
+
+@pytest.mark.parametrize("name", _UNRENDERABLE_NAMES)
+def test_an_unrenderable_org_name_is_refused_naming_the_key(name: str) -> None:
+    """An organisation Flux cannot carry fails at construction, naming the key, never echoing it."""
+    with pytest.raises(ValidationError) as excinfo:
+        _settings(influx_org=name)
+
+    message = str(excinfo.value)
+    assert "FLEETVIEW_INFLUX_ORG" in message
+    assert name not in message
+
+
+def test_the_public_org_rule_returns_the_name_it_accepts() -> None:
+    """The organisation rule is exported and returns an accepted name as-is."""
+    assert validate_influx_org_name("fleetview", "FLEETVIEW_INFLUX_ORG") == "fleetview"
+
+
+@pytest.mark.parametrize("name", _UNRENDERABLE_NAMES)
+def test_the_public_org_rule_raises_a_value_error_naming_the_key(name: str) -> None:
+    """``app.influx.tasks`` converts this ``ValueError``; it names the key, not the value."""
+    with pytest.raises(ValueError) as excinfo:
+        validate_influx_org_name(name, "FLEETVIEW_INFLUX_ORG")
+
+    message = str(excinfo.value)
+    assert "FLEETVIEW_INFLUX_ORG" in message
     assert "letters, digits" in message
     assert name not in message

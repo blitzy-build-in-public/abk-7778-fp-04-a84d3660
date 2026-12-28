@@ -45,6 +45,7 @@ __all__ = [
     "redact",
     "reset_settings_cache",
     "validate_influx_bucket_name",
+    "validate_influx_org_name",
 ]
 
 # A signing key and a token pepper are the two values the whole authentication
@@ -204,25 +205,33 @@ def _is_private_host(host: str) -> bool:
     return address.is_loopback or address.is_private
 
 
-# The shape of a configured InfluxDB bucket name. Flux has no bind parameters,
-# so a bucket name becomes text inside a double-quoted string literal in every
-# chart query (``app/influx/queries.py``) and in both rollup task bodies
-# (``app/influx/tasks.py``); a quote, a backslash or whitespace in the name
-# would render a malformed query whose only symptom is an opaque
-# ``storage_unavailable`` at chart time. The character class is the subset
-# Flux carries unescaped and InfluxDB accepts (it rejects a quote in a name);
-# it is deliberately tighter than InfluxDB's own acceptance, which tolerates a
-# space, a backslash and names longer than 64 characters.
-_INFLUX_BUCKET_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+# The shape of a configured InfluxDB name — a bucket name or the organisation.
+# Flux has no bind parameters, so both become text inside a double-quoted
+# string literal: a bucket name in every chart query
+# (``app/influx/queries.py``) and in both rollup task bodies
+# (``app/influx/tasks.py``), the organisation in the ``to(org: ...)`` of both
+# rollup task bodies. A quote, a backslash or whitespace in either would render
+# a malformed query whose only symptom is an opaque ``storage_unavailable`` at
+# chart time. The character class is the subset Flux carries unescaped and
+# InfluxDB accepts (it rejects a quote in a name); it is deliberately tighter
+# than InfluxDB's own acceptance, which tolerates a space, a backslash and
+# names longer than 64 characters.
+_INFLUX_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
-# The rejected name is never interpolated into the message: it is operator
-# input on its way to a log line or an error report, exactly as the CORS origin
-# and URL rules are.
+# The requirement both kinds of name share; each error adds the sentence saying
+# where the value is interpolated. The rejected name is never interpolated into
+# the message: it is operator input on its way to a log line or an error
+# report, exactly as the CORS origin and URL rules are.
+_INFLUX_NAME_REQUIREMENT = "must be 1 to 64 characters of letters, digits, '_', '-' or '.'"
 _INFLUX_BUCKET_NAME_ERROR = (
-    "must be 1 to 64 characters of letters, digits, '_', '-' or '.': the bucket "
-    "name is rendered into Flux queries and rollup task bodies, which have no "
-    "bind parameters, so a quote, a backslash or whitespace would produce a "
-    "malformed query"
+    f"{_INFLUX_NAME_REQUIREMENT}: the bucket name is rendered into Flux queries "
+    "and rollup task bodies, which have no bind parameters, so a quote, a "
+    "backslash or whitespace would produce a malformed query"
+)
+_INFLUX_ORG_NAME_ERROR = (
+    f"{_INFLUX_NAME_REQUIREMENT}: the organisation is rendered into rollup task "
+    "bodies, which have no bind parameters, so a quote, a backslash or "
+    "whitespace would produce a malformed task body"
 )
 
 
@@ -241,8 +250,30 @@ def validate_influx_bucket_name(value: str, env_key: str) -> str:
     ``app.schemas.common.validate_email_address``. The rejected value is never
     echoed.
     """
-    if _INFLUX_BUCKET_NAME_PATTERN.fullmatch(value) is None:
+    if _INFLUX_NAME_PATTERN.fullmatch(value) is None:
         raise ValueError(f"{env_key} {_INFLUX_BUCKET_NAME_ERROR}")
+    return value
+
+
+def validate_influx_org_name(value: str, env_key: str) -> str:
+    """Return ``value`` when Flux can carry it as an organisation name, or refuse it.
+
+    The organisation is interpolated into the same unescaped double-quoted Flux
+    string literals as a bucket name — ``to(bucket: ..., org: ...)`` in both
+    rollup task bodies (``app/influx/tasks.py``) — under the same character
+    class, so ``app.settings`` refuses a malformed ``FLEETVIEW_INFLUX_ORG`` at
+    process start and ``app.influx.tasks.TaskDefinition.render`` re-checks a
+    value that never met that validator. A quote or a backslash there would
+    render a malformed task body whose only symptom is a rollup bucket that
+    stays empty.
+
+    ``env_key`` names the variable being checked, so the raised
+    :class:`ValueError` says which one an operator must correct — the shape of
+    ``app.schemas.common.validate_email_address``. The rejected value is never
+    echoed.
+    """
+    if _INFLUX_NAME_PATTERN.fullmatch(value) is None:
+        raise ValueError(f"{env_key} {_INFLUX_ORG_NAME_ERROR}")
     return value
 
 
@@ -344,6 +375,15 @@ class Settings(BaseSettings):
     @classmethod
     def _check_influx_url(cls, value: str) -> str:
         return _require_http_url(value, "FLEETVIEW_INFLUX_URL")
+
+    # The organisation is rendered into the same unescaped Flux string literals
+    # as a bucket name — ``to(bucket: ..., org: ...)`` in both rollup task
+    # bodies — so it is checked here, once, and TaskDefinition.render re-checks a
+    # value that never met this validator.
+    @field_validator("influx_org")
+    @classmethod
+    def _check_influx_org(cls, value: str) -> str:
+        return validate_influx_org_name(value, "FLEETVIEW_INFLUX_ORG")
 
     # A bucket name is not interpolated escaped anywhere: it is checked here,
     # once, so every renderer — chart queries and rollup task bodies alike —

@@ -1599,6 +1599,11 @@ async def stream(
     and one terminal ``status`` frame and returns, so the socket the router serves ends
     with the answer rather than waiting for frames that will never come.
 
+    Every ``output`` frame carries a ``stream`` member, as the published frame contract
+    requires (plan 0.7.3): a live frame carries the stream the agent reported, while a
+    replayed excerpt line and the dropped-frames notice are reported as ``stdout``
+    because the stored excerpt keeps no per-line stream attribution.
+
     A deployment the control plane inherited in ``running`` from a process that is no
     longer running it is closed as ``failed`` here — the reason the plan gives for
     losing in-flight work on a restart (plan 0.4.5) — instead of holding a socket open
@@ -1641,7 +1646,11 @@ async def stream(
     terminal_frame = channel.terminal
     try:
         for line in _excerpt_lines(excerpt_text):
-            yield DeploymentStreamFrame(type="output", line=line)
+            # ``stream`` is always present on an output frame: the published contract gives
+            # it as ``stdout``|``stderr`` and the route drops a None member, so a replayed
+            # line — which the single stored excerpt cannot attribute to either stream —
+            # takes the same ``stdout`` default _stream_kind applies to an unnamed stream.
+            yield DeploymentStreamFrame(type="output", line=line, stream="stdout")
         if queue is None:
             if terminal_frame is not None:
                 yield terminal_frame
@@ -1651,7 +1660,11 @@ async def stream(
             if queue.dropped:
                 dropped = queue.dropped
                 queue.dropped = 0
-                yield DeploymentStreamFrame(type="output", line=_dropped_notice(dropped))
+                # The notice is this service's own line on the run's ordinary output, and
+                # carries ``stream`` for the same published frame contract.
+                yield DeploymentStreamFrame(
+                    type="output", line=_dropped_notice(dropped), stream="stdout"
+                )
             yield frame
             if frame.type == "status":
                 return

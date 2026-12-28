@@ -11,7 +11,10 @@ or repair the tasks, so a fresh database converges without a manual step
 The module is pure: it performs no I/O, opens no client, reads no environment
 variable and imports neither ``app.settings`` nor ``influxdb_client``. Bucket
 names and the organisation arrive as arguments, so nothing in a rendered body
-is hard-coded and no token, URL or credential can reach one (plan 0.4.7).
+is hard-coded and no token, URL or credential can reach one (plan 0.4.7). The
+organisation rule is imported inside :meth:`TaskDefinition.render`, exactly as
+``app.influx.queries.bucket_for`` imports the settings provider, so importing
+this module still pulls in neither ``app.settings`` nor ``influxdb_client``.
 
 ``every`` and ``offset`` are rendered into the Flux ``option task`` record
 because ``TaskCreateRequest`` of ``influxdb-client==1.50.0`` takes only
@@ -48,7 +51,12 @@ module:
    :attr:`ErrorCode.validation_error` and naming the missing key;
 7. every rendered body has balanced braces and starts with
    ``option task = {`` — the regression guard for the brace hazard noted on
-   :meth:`TaskDefinition.render`.
+   :meth:`TaskDefinition.render`;
+8. rendering with an organisation Flux cannot carry — a quote, a backslash,
+   whitespace or more than 64 characters — raises :class:`AppError` carrying
+   :attr:`ErrorCode.validation_error` and naming the task, never echoing the
+   value and never producing a malformed body; a whitespace-only organisation is
+   refused the same way.
 """
 
 from __future__ import annotations
@@ -75,6 +83,10 @@ MEASUREMENTS: tuple[str, ...] = ("cpu", "mem", "disk", "net")
 # an existing task by name before deciding whether it needs repair.
 RAW_TO_5M = "raw_to_5m"
 FIVE_MINUTES_TO_1H = "5m_to_1h"
+
+# The variable the organisation comes from (plan 0.4.7), named by the validation
+# error so an operator knows which one to correct.
+_ORG_ENV_KEY = "FLEETVIEW_INFLUX_ORG"
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +121,13 @@ class TaskDefinition:
         :attr:`ErrorCode.validation_error` naming the key, because settings
         guarantee all three names are configured and a bare ``KeyError`` would
         otherwise surface from a background job without saying which bucket
-        was unset.
+        was unset. A blank organisation raises the same error, and an
+        organisation Flux cannot carry — a quote, a backslash, whitespace or
+        more than 64 characters — is refused by
+        ``app.settings.validate_influx_org_name`` and re-raised as that error
+        without echoing the value: it sits in the unescaped ``to(org: ...)``
+        literal exactly as a bucket name does, so a malformed one would create
+        a task that fails every run and leaves the rollup buckets empty.
 
         The body is assembled by concatenation rather than an f-string over the
         whole template: Flux writes its options as a ``{name: ..., every: ...,
@@ -131,6 +149,21 @@ class TaskDefinition:
                 message=f"cannot render Flux task {self.name!r}: the organisation is empty",
                 details={"task": self.name},
             )
+        # Imported inside the function so importing this module pulls in neither
+        # app.settings nor influxdb_client, the same reason
+        # app.influx.queries.bucket_for imports its settings provider here.
+        from app.settings import validate_influx_org_name
+
+        try:
+            org = validate_influx_org_name(org, _ORG_ENV_KEY)
+        except ValueError as error:
+            # The validator's message names the variable and never echoes the
+            # rejected organisation, which is operator input.
+            raise AppError(
+                code=ErrorCode.validation_error,
+                message=str(error),
+                details={"task": self.name},
+            ) from error
         source = self._bucket(buckets, self.source_key)
         target = self._bucket(buckets, self.target_key)
 

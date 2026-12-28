@@ -14,8 +14,8 @@ Three contracts meet on these routes and are held here, each against a live data
   loser's claim matches no row. A lock-free read followed by an unconditional revoke lets
   both requests mint a successor and both answer ``200``, which is the defect this case
   catches.
-* **Login and logout.** ``POST /auth/login`` answers ``{access_token, expires_in,
-  token_type}`` with the refresh cookie set ``HttpOnly``, ``Secure``, ``SameSite=Lax``,
+* **Login and logout.** ``POST /auth/login`` answers ``{access_token, expires_in}``
+  with the refresh cookie set ``HttpOnly``, ``Secure``, ``SameSite=Lax``,
   ``path=/`` and the seven-day lifetime, persists the session and stamps
   ``users.last_login_at``. ``POST /auth/logout`` revokes the presented row, clears the
   cookie and answers ``204`` again on a second call and with no cookie at all — idempotent,
@@ -346,9 +346,8 @@ async def test_refresh_rotation_revokes_the_presented_row_and_mints_one_successo
 
     assert rotated.status_code == 200
     body = rotated.json()
-    assert list(body) == ["access_token", "expires_in", "token_type"]
+    assert list(body) == ["access_token", "expires_in"]
     assert body["expires_in"] == ACCESS_LIFETIME_SECONDS
-    assert body["token_type"] == "bearer"
     claims = decode_token(body["access_token"])
     assert (claims.user_id, claims.role) == (database.user_id, "operator")
 
@@ -460,9 +459,8 @@ async def test_login_issues_an_access_token_and_a_refresh_cookie(
 
     assert response.status_code == 200
     body = response.json()
-    assert list(body) == ["access_token", "expires_in", "token_type"]
+    assert list(body) == ["access_token", "expires_in"]
     assert body["expires_in"] == ACCESS_LIFETIME_SECONDS
-    assert body["token_type"] == "bearer"
     claims = decode_token(body["access_token"])
     assert (claims.user_id, claims.role) == (database.user_id, "operator")
 

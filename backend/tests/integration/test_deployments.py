@@ -663,6 +663,7 @@ async def test_stream_replays_a_finished_deployment_from_the_database(
 
     assert [frame.type for frame in frames] == ["output", "output", "status"]
     assert [frame.line for frame in frames[:2]] == ["fetch origin", "reset --hard"]
+    assert [frame.stream for frame in frames[:2]] == ["stdout", "stdout"]
     assert (frames[2].status, frames[2].to_sha) == ("succeeded", COMMIT_TWO)
     async with factory() as check:
         stored = await check.get(Deployment, int(row.id))

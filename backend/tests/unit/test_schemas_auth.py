@@ -13,10 +13,11 @@ The module owns every body that hands out a credential or opens a dashboard sock
 * **The stream envelope.** ``StreamEnvelope`` defaults ``v`` to 1, rejects a naive timestamp and
   serialises ``ts`` to ISO-8601 text in both dump modes, so an envelope reaches the socket as
   JSON without a second conversion; every documented type validates on every documented topic.
-* **The credential and identity bodies.** ``TokenResponse`` carries the access token and no
-  field that could hold a refresh token or a signing secret (plan 0.4.7), ``MeResponse``
-  projects a user row to ``id``/``email``/``role`` and drops the stored hash, and
-  ``LoginRequest`` accepts the reserved-domain bootstrap administrator of the local stack.
+* **The credential and identity bodies.** ``TokenResponse`` carries exactly the two members
+  plan 0.7.3 publishes — the access token and its lifetime — and no field that could hold a
+  refresh token or a signing secret (plan 0.4.7), ``MeResponse`` projects a user row to
+  ``id``/``email``/``role`` and drops the stored hash, and ``LoginRequest`` accepts the
+  reserved-domain bootstrap administrator of the local stack.
 * **The subscription message.** ``SubscribeMessage`` admits ``subscribe``, ``unsubscribe`` and
   ``ping``, refuses every other action and any unknown key, refuses a ping that names topics,
   and accepts an empty subscribe or unsubscribe list as a no-op.
@@ -626,33 +627,25 @@ def test_a_type_the_plan_does_not_list_yet_still_validates() -> None:
 # -------------------------------------------------------------------------- response and login
 
 
-def test_token_response_defaults_the_bearer_token_type() -> None:
+def test_token_response_dumps_exactly_the_published_pair() -> None:
+    """Plan 0.7.3 publishes ``{access_token, expires_in}`` and no third member."""
     token = TokenResponse(access_token="t", expires_in=900)
 
-    assert token.token_type == "bearer"
-    assert token.model_dump() == {"access_token": "t", "expires_in": 900, "token_type": "bearer"}
+    assert list(token.model_dump()) == ["access_token", "expires_in"]
+    assert token.model_dump() == {"access_token": "t", "expires_in": 900}
 
 
 def test_token_response_declares_no_refresh_or_secret_field() -> None:
     """The refresh token travels in an HttpOnly cookie, so the body has no field for it."""
-    assert set(TokenResponse.model_fields) == {"access_token", "expires_in", "token_type"}
+    assert list(TokenResponse.model_fields) == ["access_token", "expires_in"]
 
 
-@pytest.mark.parametrize("field", ["refresh_token", "refresh", "secret"])
+@pytest.mark.parametrize("field", ["token_type", "refresh_token", "refresh", "secret"])
 def test_token_response_refuses_an_extra_key(field: str) -> None:
     with pytest.raises(ValidationError) as excinfo:
         TokenResponse.model_validate({"access_token": "t", "expires_in": 900, field: "value"})
 
     assert _error_shape(excinfo) == [("extra_forbidden", (field,))]
-
-
-def test_token_response_refuses_another_token_type() -> None:
-    with pytest.raises(ValidationError) as excinfo:
-        TokenResponse.model_validate(
-            {"access_token": "t", "expires_in": 900, "token_type": "Bearer"}
-        )
-
-    assert _error_shape(excinfo) == [("literal_error", ("token_type",))]
 
 
 @pytest.mark.parametrize("field", ["access_token", "expires_in"])

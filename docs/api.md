@@ -707,8 +707,11 @@ recv_errors, sent_errors}`.
 (`ListeningPort` `{protocol, address, port, pid?, process?}`), `connections[]`
 (`ConnectionInfo` `{protocol, local_address, local_port, remote_address, remote_port,
 state, pid?, process?}`), `processes[]` (`ProcessInfo`), `units[]` (`SystemdUnit`),
-`containers[]` (`ContainerInfo`), `log_sources[]` (`LogSourceInfo`), and `systemd` (false
-on a host without systemd, whose unit list is then empty).
+`containers[]` (`ContainerInfo`), `log_sources[]` (`LogSourceInfo`), `systemd` (false
+on a host without systemd, whose unit list is then empty), and `container_runtime_error`
+(the stable code `runtime_unavailable` when the agent could not reach the host's Docker
+daemon, `null` or absent otherwise — including a host with no containers — so a reader
+can tell an unreachable daemon from an empty host; plan 0.3.3).
 
 `ServiceSignalIn` is `{signature, unit?, state, ports[], checks[]}` where each check is a
 `ServiceCheckResult` `{name, status?, latency_ms?, detail?}`: `status` is `ok`,

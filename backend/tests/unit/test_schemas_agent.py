@@ -280,6 +280,7 @@ _EXPECTED_FIELDS: list[tuple[type[BaseModel], tuple[str, ...]]] = [
             "containers",
             "log_sources",
             "systemd",
+            "container_runtime_error",
         ),
     ),
     (ListeningPort, ("protocol", "address", "port", "pid", "process")),
@@ -1075,6 +1076,7 @@ def test_inventory_block_defaults_every_extended_field() -> None:
         "containers": [],
         "log_sources": [],
         "systemd": True,
+        "container_runtime_error": None,
     }
 
 
@@ -1156,6 +1158,35 @@ def test_inventory_block_reports_a_host_without_systemd() -> None:
 
     assert inventory.systemd is False
     assert inventory.units == []
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param("runtime_unavailable", id="runtime-unavailable"),
+        pytest.param("daemon_denied", id="unknown-future-code"),
+    ],
+)
+def test_agent_report_preserves_the_container_runtime_error_code(code: str) -> None:
+    report = AgentReport.model_validate(
+        _report(inventory=_inventory(container_runtime_error=code, containers=[]))
+    )
+
+    assert report.inventory.container_runtime_error == code
+    assert report.model_dump()["inventory"]["container_runtime_error"] == code
+    assert json.loads(report.model_dump_json())["inventory"]["container_runtime_error"] == code
+
+
+def test_agent_report_tells_an_unreachable_daemon_from_an_empty_host() -> None:
+    unreachable = AgentReport.model_validate(
+        _report(inventory=_inventory(container_runtime_error="runtime_unavailable", containers=[]))
+    )
+    empty = AgentReport.model_validate(_report(inventory=_inventory(containers=[])))
+
+    assert unreachable.inventory.containers == empty.inventory.containers == []
+    assert unreachable.inventory.container_runtime_error == "runtime_unavailable"
+    assert empty.inventory.container_runtime_error is None
+    assert json.loads(empty.model_dump_json())["inventory"]["container_runtime_error"] is None
 
 
 def test_inventory_block_rejects_a_naive_boot_time() -> None:

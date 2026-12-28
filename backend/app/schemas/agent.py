@@ -271,6 +271,13 @@ class InventoryBlock(BaseModel):
     discovery then falls back to process and listening-port signatures, and a
     ``service_kind=systemd`` deployment target fails with
     ``systemd_unavailable`` before any git work (plan 0.4.3, 0.10.1).
+
+    ``container_runtime_error`` carries the stable code ``runtime_unavailable``
+    when the agent could not reach the host's Docker daemon, and is ``None``
+    when the daemon answered — including a host with no containers — so a
+    reader can tell an unreachable daemon from an empty host (plan 0.3.3). It
+    is a plain string rather than a literal vocabulary so that a status code a
+    newer agent introduces still validates instead of failing the whole report.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -293,6 +300,7 @@ class InventoryBlock(BaseModel):
     containers: list[ContainerInfo] = []
     log_sources: list[LogSourceInfo] = []
     systemd: bool = True
+    container_runtime_error: str | None = None
 
 
 class ServiceCheckResult(BaseModel):

@@ -289,9 +289,10 @@ type Net struct {
 // CPU, memory, disk and network alone, which is why the agent also reports what
 // it runs and what it listens on.
 //
-// Two fields are additive to the literal plan 0.4.2 payload and both are safe
-// because the backend's agent models ignore unknown keys (extra="ignore"):
-// Systemd and ContainerRuntimeError.
+// Two fields are additive to the literal plan 0.4.2 payload: Systemd and
+// ContainerRuntimeError. Both are mirrored by the backend's InventoryBlock
+// (backend/app/schemas/agent.py) under the same JSON keys, so the control plane
+// reads back the same values the agent reports here.
 type Inventory struct {
 	// Hostname is the host's short name. It is required by the backend model
 	// and is empty only on a host whose /proc refused the lookup.
@@ -345,12 +346,10 @@ type Inventory struct {
 	// 0.3.3: the container surface shows "runtime unavailable" for that host
 	// instead of an empty panel).
 	//
-	// It is additive to the literal plan 0.4.2 payload and the backend's
-	// InventoryBlock ignores it (extra="ignore"): the committed model has no
-	// field for it, so a backend reading only its own block learns "no
-	// containers", while a reader that honours this key can tell an empty host
-	// from an unreachable daemon. It is omitted when empty, which is the normal
-	// case.
+	// It is additive to the literal plan 0.4.2 payload and is mirrored by the
+	// backend's InventoryBlock (backend/app/schemas/agent.py) under the same
+	// JSON key, so a reader of the stored report can tell an empty host from an
+	// unreachable daemon. It is omitted when empty, which is the normal case.
 	ContainerRuntimeError string `json:"container_runtime_error,omitempty"`
 }
 

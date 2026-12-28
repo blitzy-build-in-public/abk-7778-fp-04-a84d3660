@@ -1,19 +1,22 @@
 /**
- * Tabs — the tab list primitive of the dashboard (plan 0.6.2, 0.6.5).
+ * Tabs — the tab list primitive of the dashboard (plan 0.6.2, 0.6.3, 0.6.5).
  *
  * Two consumers shape it, and one contract serves both:
  *
  * - The host detail screen gives each section a real URL by passing `to` per
  *   item (`/hosts/:id/metrics`, `.../containers`, ...). Those items render as
- *   react-router `NavLink`s, so the route is the selection and a hard refresh
- *   lands on the same section.
+ *   react-router `Link`s, so every section has an href a hard refresh lands on
+ *   while `value` stays the selection.
  * - Local-state groups (the alerts page's rules/active/history split, for
  *   example) pass `value` plus `onChange` and no `to`. Those items render as
  *   the `Button` primitive, the tree's only button.
  *
- * `aria-selected` is derived from `value` and so is every visual difference
- * between a selected and an idle tab, which keeps the state assistive
- * technology reads and the state on screen from ever disagreeing.
+ * `aria-selected` and `aria-current` are both derived from `value`, and so is
+ * every visual difference between a selected and an idle tab, which keeps the
+ * state assistive technology reads and the state on screen from ever
+ * disagreeing: the route a tab links to never decides either signal, so a
+ * routed list whose `value` does not follow the location still names exactly
+ * the tab the caller selected.
  *
  * Keyboard contract (plan 0.6.5): roving tabindex puts exactly one tab in the
  * Tab order, so Tab enters and leaves the list as a single stop. On a focused
@@ -22,13 +25,16 @@
  * and selection move together. Enter and Space stay the native activation of
  * the anchor and the button and are never intercepted.
  *
- * Styling contract (plan 0.6.5): every value comes from `theme.ts`. The design
- * layer exports no border-width token for a strip, so the selected tab is
- * carried by its `surface` fill over the `bg`-shaded list, its text colour and
- * an underline on its label — never a 1px rule and never by colour alone, with
- * `aria-selected` as the authoritative signal. The global `*:focus-visible`
- * ring of `styles/tokens.css` is the focus indicator for every stop and is
- * never restated or suppressed.
+ * Styling contract (plan 0.6.3, 0.6.5): every value comes from `theme.ts`. The
+ * active tab's fill is `surface` blended with `--fv-color-primary`, the token
+ * plan 0.6.3 assigns to the active tab, so the selection is the brand colour
+ * without costing the label its contrast: `colors.text` on a solid `primary`
+ * fill measures 4.2:1 and `primary` on `surface` 2.83:1, both below the 4.5:1
+ * AA minimum for the 14px label, where the blend measures 9.7:1. The label
+ * colour and underline carry the rest of the difference between a selected and
+ * an idle tab, so selection is never colour alone, with `aria-selected` as the
+ * authoritative signal. The global `*:focus-visible` ring of `styles/tokens.css`
+ * is the focus indicator for every stop and is never restated or suppressed.
  *
  * A11Y: the dense `sm` tab stands about 26px tall, below the 44px
  * touch-target guidance. The token scale has no taller tab size and the dense
@@ -37,7 +43,7 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, ReactElement, ReactNode } from 'react';
-import { NavLink } from 'react-router';
+import { Link } from 'react-router';
 
 import { colors, fonts, fontSizes, lineHeight, radii, space, transition } from '../../theme';
 import { Button } from './Button';
@@ -49,9 +55,9 @@ export interface TabItem {
   /** Visible label. A node rather than a string so a caller can pass markup. */
   label: ReactNode;
   /**
-   * Route for this tab. When present the tab renders as a `NavLink` and
-   * navigation changes the selection; when absent it renders as a `Button`
-   * that calls `onChange`.
+   * Route for this tab. When present the tab renders as a react-router `Link`
+   * and activating it navigates; when absent it renders as a `Button` that
+   * calls `onChange`.
    */
   to?: string;
   /** Trailing content inside the tab, e.g. an alert count; rendered as given. */
@@ -72,7 +78,7 @@ export interface TabsProps {
 
 /**
  * The list is a `bg`-filled rail, so the strip separates from the content
- * below it by shading rather than by a rule; the selected tab's `surface`
+ * below it by shading rather than by a rule; the selected tab's primary-tinted
  * fill then reads as the raised one.
  */
 const TABLIST_STYLE: CSSProperties = {
@@ -102,8 +108,22 @@ const TAB_BASE_STYLE: CSSProperties = {
   transition: `background-color ${transition}, color ${transition}`,
 };
 
+/**
+ * Share of `--fv-color-primary` in the active tab's fill; the rest is
+ * `surface`. Plan 0.6.3 assigns the brand token to the active tab, and blending
+ * it keeps `colors.text` on the fill at 9.7:1: a solid `primary` fill measures
+ * 4.2:1 against `text`, and `primary` on `surface` measures 2.83:1, both below
+ * the 4.5:1 AA minimum for the 14px label. Deriving the fill with `color-mix()`
+ * over two tokens is the same route `Button` takes for its hover and pressed
+ * shades, so no colour literal is written here.
+ */
+const SELECTED_PRIMARY_PERCENT = 22;
+
+/** The active tab's fill: `surface` tinted with the brand token (plan 0.6.3). */
+const SELECTED_FILL = `color-mix(in srgb, ${colors.primary} ${SELECTED_PRIMARY_PERCENT}%, ${colors.surface})`;
+
 const TAB_SELECTED_STYLE: CSSProperties = {
-  backgroundColor: colors.surface,
+  backgroundColor: SELECTED_FILL,
   color: colors.text,
 };
 
@@ -142,7 +162,7 @@ function buttonFrameStyle(selected: boolean): CSSProperties {
   return {
     display: 'inline-flex',
     borderRadius: radii.sm,
-    backgroundColor: selected ? colors.surface : 'transparent',
+    backgroundColor: selected ? SELECTED_FILL : 'transparent',
     transition: `background-color ${transition}`,
   };
 }
@@ -186,8 +206,9 @@ interface FocusRequest {
 }
 
 /**
- * A horizontal tab list whose selection is `value`: `NavLink`s when items
- * carry `to`, `Button`s otherwise, with roving tabindex and arrow-key focus.
+ * A horizontal tab list whose selection is `value`: react-router `Link`s when
+ * items carry `to`, `Button`s otherwise, with roving tabindex and arrow-key
+ * focus.
  */
 export function Tabs({ items, value, onChange, 'aria-label': ariaLabel }: TabsProps): ReactElement {
   // Keyed by `value` rather than held as a list, so focus lookups survive an
@@ -238,8 +259,8 @@ export function Tabs({ items, value, onChange, 'aria-label': ariaLabel }: TabsPr
       return;
     }
     if (next.to !== undefined) {
-      // Activation goes through the link's own click, so NavLink stays in
-      // charge of routing and the route-driven `value` follows it.
+      // Activation goes through the link's own click, so the router stays in
+      // charge of the URL and a routed caller's `value` follows it.
       const nextElement = tabRefs.current.get(next.value);
       if (nextElement instanceof HTMLAnchorElement) {
         nextElement.click();
@@ -265,7 +286,11 @@ export function Tabs({ items, value, onChange, 'aria-label': ariaLabel }: TabsPr
 
         if (item.to !== undefined) {
           return (
-            <NavLink
+            // `Link`, not `NavLink`: NavLink writes its own `aria-current`
+            // from its route match after spreading the props it was given, so
+            // the DOM would mark whichever tab the location matches instead of
+            // the selected one. `Link` passes the attribute straight through.
+            <Link
               key={item.value}
               to={item.to}
               role="tab"
@@ -278,7 +303,7 @@ export function Tabs({ items, value, onChange, 'aria-label': ariaLabel }: TabsPr
             >
               {label}
               {badge}
-            </NavLink>
+            </Link>
           );
         }
 

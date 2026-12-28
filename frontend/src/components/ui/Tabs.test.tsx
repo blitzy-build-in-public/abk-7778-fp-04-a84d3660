@@ -2,13 +2,13 @@
  * Behavioural tests for the tab list primitive (AAP 0.6.2, 0.6.3, 0.6.5, 0.14.2).
  *
  * `Tabs` serves two consumers from one contract — the host detail screen routes
- * each section (`to`, rendered as a `NavLink`) and local-state groups call
- * `onChange` (rendered as the `Button` primitive) — so what is asserted here is
- * the contract both inherit: `aria-selected` and every visual difference between
- * a selected and an idle tab are derived from `value` alone, exactly one tab is
- * in the Tab order (the selected one, or the first when `value` names none), and
- * the roving keys move focus and selection together with wraparound while Enter
- * and Space stay the browser's own.
+ * each section (`to`, rendered as a react-router `Link`) and local-state groups
+ * call `onChange` (rendered as the `Button` primitive) — so what is asserted
+ * here is the contract both inherit: `aria-selected` and every visual difference
+ * between a selected and an idle tab are derived from `value` alone, exactly one
+ * tab is in the Tab order (the selected one, or the first when `value` names
+ * none), and the roving keys move focus and selection together with wraparound
+ * while Enter and Space stay the browser's own.
  *
  * Two consequences of composing other primitives are pinned as they actually
  * behave rather than as they might be assumed to behave:
@@ -16,8 +16,12 @@
  * - The button path paints the selection fill on a role-less wrapper `span`,
  *   because `Button` writes its own background after spreading its props; the
  *   `Button` inside stays the tab and keeps its ghost variant's own colour.
- * - `aria-current` comes from `NavLink`'s route match (`isActive`), so it is
- *   asserted only where the current location matches the tab's `to`.
+ * - The routed path renders react-router's `Link`, not `NavLink`: `NavLink`
+ *   rewrites `aria-current` from its own route match after spreading its props,
+ *   so it would mark the location-matching tab instead of the selected one.
+ *   `aria-current="page"` therefore comes from `value` exactly as
+ *   `aria-selected` does, and the cases where `value` and the location disagree
+ *   are pinned here alongside the one where they agree.
  *
  * Inline declarations are read through `element.style` rather than `toHaveStyle`:
  * jsdom's CSSOM normalises what it stores (hex colours become `rgb()`, font
@@ -55,6 +59,12 @@ const ROUTED_TABS: TabItem[] = SECTION_TABS.map((tab) => ({
   ...tab,
   to: `/hosts/h1/${tab.value}`,
 }));
+
+/**
+ * Values a routed list can be given that name a tab other than the one the
+ * location `/hosts/h1/containers` matches, so `value` and the route disagree.
+ */
+const DECOUPLED_ROUTE_VALUES: readonly string[] = ['metrics', 'services'];
 
 /** A single-tab list, for the cases where the only neighbour of a tab is itself. */
 const SINGLE_TAB: SectionTab[] = [{ value: 'metrics', label: 'Metrics' }];
@@ -176,6 +186,21 @@ function rgbOf(hex: string): string {
   const green = Number.parseInt(value.slice(2, 4), 16);
   const blue = Number.parseInt(value.slice(4, 6), 16);
   return `rgb(${red}, ${green}, ${blue})`;
+}
+
+/** Share of `--fv-color-primary` in the active tab's fill (plan 0.6.3). */
+const ACTIVE_TAB_PRIMARY_PERCENT = 22;
+
+/** The remaining share, which the active tab's fill takes from `surface`. */
+const ACTIVE_TAB_SURFACE_PERCENT = 100 - ACTIVE_TAB_PRIMARY_PERCENT;
+
+/**
+ * The active tab's fill as jsdom's CSSOM stores it: the component writes
+ * `color-mix()` over the hex tokens and jsdom serialises each token to `rgb()`,
+ * spelling out the complementary percentage the component leaves implicit.
+ */
+function selectedFill(): string {
+  return `color-mix(in srgb, ${rgbOf(colors.primary)} ${ACTIVE_TAB_PRIMARY_PERCENT}%, ${rgbOf(colors.surface)} ${ACTIVE_TAB_SURFACE_PERCENT}%)`;
 }
 
 /** The one tab list a rendered tree holds. */
@@ -312,6 +337,19 @@ function renderRouteTabs(
   return { container };
 }
 
+/**
+ * Renders a routed host section list whose `value` the caller fixes, so the
+ * selection can be decoupled from the location the router reports.
+ */
+function renderRoutedTabs(entry: string, value: string): { container: HTMLElement } {
+  const { container } = render(
+    <MemoryRouter initialEntries={[entry]}>
+      <Tabs items={ROUTED_TABS} value={value} aria-label={TAB_LIST_LABEL} />
+    </MemoryRouter>,
+  );
+  return { container };
+}
+
 describe('Tabs tab list', () => {
   it('renders one horizontal tab list named by aria-label on the token rail', () => {
     const { container, getByRole } = render(
@@ -394,7 +432,7 @@ describe('Tabs selection', () => {
     const selected = tabOfValue(list, 'containers');
     expect(selected).toHaveAttribute('aria-selected', 'true');
     expect(selected.tabIndex).toBe(0);
-    expect(frameOf(selected).style.backgroundColor).toBe(rgbOf(colors.surface));
+    expect(frameOf(selected).style.backgroundColor).toBe(selectedFill());
     expect(labelSpanOf(selected).style.color).toBe(rgbOf(colors.text));
     expect(labelSpanOf(selected).style.textDecoration).toBe('underline');
 
@@ -463,7 +501,7 @@ describe('Tabs selection', () => {
     expect(selected).toHaveAttribute('aria-selected', 'true');
     expect(selected).toHaveAttribute('aria-current', 'page');
     expect(selected.tabIndex).toBe(0);
-    expect(selected.style.backgroundColor).toBe(rgbOf(colors.surface));
+    expect(selected.style.backgroundColor).toBe(selectedFill());
     expect(selected.style.color).toBe(rgbOf(colors.text));
     expect(labelSpanOf(selected).style.color).toBe(rgbOf(colors.text));
     expect(labelSpanOf(selected).style.textDecoration).toBe('underline');
@@ -471,7 +509,7 @@ describe('Tabs selection', () => {
     for (const value of ['metrics', 'services']) {
       const idle = tabOfValue(list, value);
       expect(idle, `aria-selected of ${value}`).toHaveAttribute('aria-selected', 'false');
-      // NavLink marks only the tab the location matches, so an idle tab carries none.
+      // `aria-current` follows `value`, so an idle tab carries none.
       expect(idle.hasAttribute('aria-current'), `aria-current of ${value}`).toBe(false);
       expect(idle.tabIndex, `tabIndex of ${value}`).toBe(-1);
       expect(idle.style.backgroundColor, `fill of ${value}`).toBe('transparent');
@@ -481,6 +519,54 @@ describe('Tabs selection', () => {
       );
       expect(labelSpanOf(idle).style.textDecoration, `label underline of ${value}`).toBe('none');
     }
+  });
+
+  it.each(DECOUPLED_ROUTE_VALUES)(
+    'marks the value-named tab %s current and leaves the route-matching tab unmarked',
+    (value) => {
+      const { container } = renderRoutedTabs('/hosts/h1/containers', value);
+      const list = tablistOf(container);
+
+      const selected = tabOfValue(list, value);
+      expect(selected).toHaveAttribute('aria-selected', 'true');
+      expect(selected).toHaveAttribute('aria-current', 'page');
+      expect(selected.tabIndex).toBe(0);
+      expect(selected.style.backgroundColor).toBe(selectedFill());
+      expect(labelSpanOf(selected).style.color).toBe(rgbOf(colors.text));
+      expect(labelSpanOf(selected).style.textDecoration).toBe('underline');
+
+      // The location matches `/hosts/h1/containers` throughout, yet the route
+      // decides nothing here: that tab and the remaining idle tab both read
+      // idle and carry no `aria-current`.
+      for (const idleValue of SECTION_TABS.map((tab) => tab.value).filter((v) => v !== value)) {
+        const idle = tabOfValue(list, idleValue);
+        expect(idle, `aria-selected of ${idleValue}`).toHaveAttribute('aria-selected', 'false');
+        expect(idle.hasAttribute('aria-current'), `aria-current of ${idleValue}`).toBe(false);
+        expect(idle.tabIndex, `tabIndex of ${idleValue}`).toBe(-1);
+        expect(idle.style.backgroundColor, `fill of ${idleValue}`).toBe('transparent');
+      }
+    },
+  );
+
+  it('leaves every routed tab unmarked when value names no item', () => {
+    const { container } = renderRoutedTabs('/hosts/h1/containers', 'deployments');
+    const list = tablistOf(container);
+    const tabs = tabsOf(list);
+    expect(tabs).toHaveLength(3);
+
+    for (const tab of tabs) {
+      const name = tab.textContent ?? '';
+      expect(tab, `aria-selected of ${name}`).toHaveAttribute('aria-selected', 'false');
+      expect(tab.hasAttribute('aria-current'), `aria-current of ${name}`).toBe(false);
+      expect(tab.style.backgroundColor, `fill of ${name}`).toBe('transparent');
+      expect(labelSpanOf(tab).style.textDecoration, `label underline of ${name}`).toBe('none');
+    }
+
+    // The list stays reachable through its first tab without claiming a
+    // selection, even though the location matches the `containers` route.
+    expect(tabAt(list, 0).tabIndex).toBe(0);
+    expect(tabOfValue(list, 'containers').tabIndex).toBe(-1);
+    expect(tabOfValue(list, 'services').tabIndex).toBe(-1);
   });
 
   it('draws the link tab on the shared tab geometry and type scale', () => {

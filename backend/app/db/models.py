@@ -313,6 +313,10 @@ class Host(Base):
 
     __tablename__ = "hosts"
     __table_args__ = (
+        # The id is a 26-character uppercase Crockford ULID minted by app.schemas.common.new_ulid,
+        # and the API refuses any other shape as invalid_host_id, so a row outside that shape would
+        # be unreachable: the store holds the claim as well.
+        sa.CheckConstraint("id ~ '^[0-9A-HJKMNP-TV-Z]{26}$'", name="id_ulid"),
         sa.CheckConstraint("name ~ '^[a-z0-9-]{1,64}$'", name="name_format"),
         sa.CheckConstraint(
             "status IN ('pending', 'up', 'degraded', 'down', 'auth_failed', 'disabled')",
@@ -795,6 +799,10 @@ class ServiceHealthEvent(Base):
     __tablename__ = "services_health_events"
     __table_args__ = (
         sa.CheckConstraint("status IN ('ok', 'degraded', 'down')", name="status_allowed"),
+        # read_service_health filters by service_id over a created_at window in created_at, id
+        # order, and discovery reads the newest event per service; the table is retained 30 days
+        # (plan 0.4.4) and PostgreSQL does not index a foreign key column on its own.
+        sa.Index("ix_services_health_events_service_created", "service_id", "created_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)
@@ -819,7 +827,27 @@ class HostStatusEvent(Base):
     """
 
     __tablename__ = "host_status_events"
-    __table_args__ = (sa.CheckConstraint("status IN ('up', 'down')", name="status_allowed"),)
+    __table_args__ = (
+        sa.CheckConstraint("status IN ('up', 'down')", name="status_allowed"),
+        # Every interval transition, current_status and the date reads take the newest interval
+        # of one host in started_at DESC, id DESC order; the table is retained 400 days
+        # (plan 0.4.4).
+        sa.Index(
+            "ix_host_status_events_host_started",
+            "host_id",
+            sa.desc(sa.column("started_at")),
+            sa.desc(sa.column("id")),
+        ),
+        # _open_interval_row adds ended_at IS NULL and locks the row FOR UPDATE; the partial index
+        # answers that lookup without carrying the closed intervals of 400 days.
+        sa.Index(
+            "ix_host_status_events_open",
+            "host_id",
+            sa.desc(sa.column("started_at")),
+            sa.desc(sa.column("id")),
+            postgresql_where=sa.text("ended_at IS NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)
     host_id: Mapped[str] = mapped_column(
@@ -852,6 +880,22 @@ class Deployment(Base):
         sa.CheckConstraint("from_sha ~ '^[0-9a-f]{40}$'", name="from_sha_hex"),
         sa.CheckConstraint("to_sha ~ '^[0-9a-f]{40}$'", name="to_sha_hex"),
         sa.CheckConstraint("status IN ('running', 'succeeded', 'failed')", name="status_allowed"),
+        # rollback_target runs on every deploy and every agent-offline attempt: the newest
+        # succeeded deployment of one host and target in started_at DESC, id DESC order.
+        sa.Index(
+            "ix_deployments_host_target_started",
+            "host_id",
+            "target_id",
+            sa.desc(sa.column("started_at")),
+            sa.desc(sa.column("id")),
+        ),
+        # list_deployments pages the 180-day history (plan 0.4.4) in started_at DESC, id DESC
+        # order, with or without a host filter.
+        sa.Index(
+            "ix_deployments_started",
+            sa.desc(sa.column("started_at")),
+            sa.desc(sa.column("id")),
+        ),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)
@@ -933,6 +977,26 @@ class HostAction(Base):
         # The audit summary is bounded where it is written: the check protects the row,
         # not the response, so an over-long value can never reach the read contract.
         sa.CheckConstraint("char_length(args_summary) <= 500", name="args_summary_length"),
+        # list_actions pages the 180-day trail (plan 0.4.4) in started_at DESC, id DESC order on
+        # an opaque (started_at, id) cursor; the host- and user-filtered forms get their own
+        # leading key so each still reads in that order.
+        sa.Index(
+            "ix_host_actions_started",
+            sa.desc(sa.column("started_at")),
+            sa.desc(sa.column("id")),
+        ),
+        sa.Index(
+            "ix_host_actions_host_started",
+            "host_id",
+            sa.desc(sa.column("started_at")),
+            sa.desc(sa.column("id")),
+        ),
+        sa.Index(
+            "ix_host_actions_user_started",
+            "user_id",
+            sa.desc(sa.column("started_at")),
+            sa.desc(sa.column("id")),
+        ),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)

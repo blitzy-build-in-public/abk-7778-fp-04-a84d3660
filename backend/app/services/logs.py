@@ -260,8 +260,13 @@ _ENSURE_PARTITION_SQL: Final[str] = "SELECT ensure_log_partition(:day)"
 # term arrives as a bound parameter.
 _FULL_TEXT_SQL: Final[str] = "log_entries.ts_search @@ websearch_to_tsquery('english', :q)"
 
-# The day partitions are the children of the partitioned parent in this
-# session's schema; `log_entries_YYYYMMDD` is the only name shape retention acts on.
+# The day partitions are the children of the partitioned parent, and
+# `log_entries_YYYYMMDD` is the only name shape retention acts on. The parent is
+# resolved by name through the search path — `parent.oid = to_regclass(:parent)`
+# — exactly as migration 0002's `ensure_log_partition` resolves it, so creation
+# and this enumeration cannot diverge. The `DROP TABLE` in `drop_expired` stays
+# unqualified and so resolves through that same search path, reaching the
+# partition in the parent's own schema.
 _PARTITION_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^log_entries_([0-9]{8})$")
 
 _CHILD_PARTITIONS_SQL: Final[str] = (
@@ -269,8 +274,7 @@ _CHILD_PARTITIONS_SQL: Final[str] = (
     "FROM pg_inherits "
     "JOIN pg_class AS parent ON pg_inherits.inhparent = parent.oid "
     "JOIN pg_class AS child ON pg_inherits.inhrelid = child.oid "
-    "JOIN pg_namespace AS namespace ON namespace.oid = parent.relnamespace "
-    "WHERE parent.relname = :parent AND namespace.nspname = current_schema() "
+    "WHERE parent.oid = to_regclass(:parent) "
     "ORDER BY child.relname"
 )
 
@@ -1259,7 +1263,7 @@ async def drop_expired(
 
 
 async def _partition_names(session: AsyncSession) -> list[str]:
-    """Return the day partitions attached to ``log_entries`` in this session's schema."""
+    """Return the day partitions of the ``log_entries`` the search path resolves to."""
     result = await session.execute(
         text(_CHILD_PARTITIONS_SQL).bindparams(
             bindparam("parent", value=_LOG_ENTRIES_TABLE, type_=String)

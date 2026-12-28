@@ -13,7 +13,9 @@ final shape. This revision creates, in order:
   ``id DESC``, the order and the opaque ``(ts, id)`` cursor page that plan 0.7.3 specifies);
 * the partition helpers ``log_partition_name(target_date date)`` and
   ``ensure_log_partition(target_date date)`` — the only code anywhere that turns a date into
-  partition DDL;
+  partition DDL. ``ensure_log_partition`` resolves the ``log_entries`` parent by name through the
+  session ``search_path`` and creates the day partition in that parent's own schema, never in
+  whichever schema happens to lead the path;
 * the trigger function ``log_entries_ts_search_vector()`` and the trigger
   ``trg_log_entries_ts_search``, which derive ``ts_search`` from ``message``;
 * today's partition, in UTC, created by calling ``ensure_log_partition`` rather than by
@@ -83,11 +85,28 @@ CREATE OR REPLACE FUNCTION ensure_log_partition(target_date date) RETURNS void
 AS $function$
 DECLARE
     partition_name text;
+    parent_schema text;
+    qualified_partition text;
     day_start timestamptz;
     day_end timestamptz;
 BEGIN
     IF target_date IS NULL THEN
         RAISE EXCEPTION 'ensure_log_partition requires a target date';
+    END IF;
+
+    -- The parent is resolved by name through the search path, and its own namespace is then
+    -- carried explicitly into the existence test and the CREATE: an unqualified CREATE TABLE
+    -- would place the partition in the creation namespace instead, which is where retention
+    -- does not look for it once the two differ. It is resolved before log_partition_name, which
+    -- lives beside the parent, so a search path that cannot see the parent reports that here
+    -- rather than as an undefined log_partition_name.
+    SELECT n.nspname INTO parent_schema
+    FROM pg_class AS c
+    JOIN pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE c.oid = to_regclass('log_entries');
+    IF parent_schema IS NULL THEN
+        RAISE EXCEPTION
+            'ensure_log_partition requires log_entries to be visible in the search path';
     END IF;
 
     partition_name := log_partition_name(target_date);
@@ -98,10 +117,13 @@ BEGIN
     day_start := (target_date::timestamp AT TIME ZONE 'UTC');
     day_end := ((target_date + 1)::timestamp AT TIME ZONE 'UTC');
 
-    IF to_regclass(partition_name) IS NULL THEN
+    qualified_partition := quote_ident(parent_schema) || '.' || quote_ident(partition_name);
+
+    IF to_regclass(qualified_partition) IS NULL THEN
         BEGIN
-            EXECUTE 'CREATE TABLE ' || quote_ident(partition_name)
-                || ' PARTITION OF log_entries FOR VALUES FROM (' || quote_literal(day_start)
+            EXECUTE 'CREATE TABLE ' || qualified_partition
+                || ' PARTITION OF ' || quote_ident(parent_schema)
+                || '.log_entries FOR VALUES FROM (' || quote_literal(day_start)
                 || ') TO (' || quote_literal(day_end) || ')';
         EXCEPTION WHEN duplicate_table THEN
             NULL;

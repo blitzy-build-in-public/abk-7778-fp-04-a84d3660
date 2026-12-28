@@ -82,7 +82,9 @@ from app.agent_hub.protocol import (
     OP_DOCKER_RESTART,
     OP_DOCKER_START,
     OP_DOCKER_STOP,
+    OP_PTY_INPUT,
     OP_PTY_OPEN,
+    OP_PTY_RESIZE,
     request_frame,
     stream_open_frame,
 )
@@ -136,6 +138,8 @@ __all__ = [
     "reset_actions_state",
     "session",
     "sessions_for_host",
+    "terminal_input",
+    "terminal_resize",
     "touch",
 ]
 
@@ -233,6 +237,7 @@ _OPERATOR_ROLES: Final[frozenset[str]] = frozenset({"operator", "admin"})
 
 _ACTION_RULE: Final[str] = "action must be one of start, stop or restart"
 _GEOMETRY_RULE: Final[str] = "cols must be an integer 20-500 and rows an integer 5-200"
+_INPUT_RULE: Final[str] = "terminal input data must be a string"
 _TAIL_RULE: Final[str] = "tail must be an integer"
 _OPERATOR_RULE: Final[str] = "opening a terminal requires the operator role"
 _LIMIT_RULE: Final[str] = "terminal session limit reached"
@@ -1419,6 +1424,37 @@ async def open_terminal(
         ticket=ticket.value,
         expires_at=expires_at,
     )
+
+
+async def terminal_input(session_id: str, data: str) -> None:
+    """Send one chunk of an operator's keystrokes to a session's PTY.
+
+    The text travels as a ``pty.input`` operation on the session's own stream and goes
+    only into the PTY's stdin: it never becomes a command line, a file path or a shell
+    argument, and it is never logged or stored anywhere (plan 0.4.3). The session lookup
+    raises ``not_found`` for an unknown id, so a frame racing a close is a refusal here
+    rather than a frame addressed to a stream the agent no longer holds; a stream that
+    has closed raises ``agent_offline`` from the handle. ``data`` must be text: any
+    other type is refused ``400 validation_error`` before a frame exists.
+    """
+    term = session(session_id)
+    if not isinstance(data, str):
+        raise AppError(code=ErrorCode.validation_error, message=_INPUT_RULE, status_code=400)
+    await term.stream.send_control(OP_PTY_INPUT, {"data": data})
+
+
+async def terminal_resize(session_id: str, cols: int, rows: int) -> None:
+    """Send a new terminal geometry to a session's PTY as one ``pty.resize`` operation.
+
+    Both dimensions pass through the same range check the PTY is opened with (cols
+    20-500, rows 5-200), so a resize frame cannot hand the agent a window-size ioctl it
+    would refuse; an out-of-range or non-integer value is ``400 validation_error`` and
+    nothing is sent. An unknown session is ``not_found``.
+    """
+    term = session(session_id)
+    cols_value = _geometry(cols, low=PTY_MIN_COLS, high=PTY_MAX_COLS)
+    rows_value = _geometry(rows, low=PTY_MIN_ROWS, high=PTY_MAX_ROWS)
+    await term.stream.send_control(OP_PTY_RESIZE, {"cols": cols_value, "rows": rows_value})
 
 
 def touch(session_id: str, *, now: datetime | None = None) -> None:

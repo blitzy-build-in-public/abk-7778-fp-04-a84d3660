@@ -8,19 +8,33 @@ here rather than by a supervisor restarting it.
 
 What is registered
 ------------------
-Three loops exist in this tree and all three are registered:
+Plan 0.7.4's loops all live in this process and every one of them is registered:
+the six loops ``GET /api/v1/system/health`` publishes (``liveness``, ``evaluation``,
+``topology``, ``log_partitions``, ``retention``, ``influx_tasks``), the agent-channel
+sweep and the housekeeping tick.
 
+* ``liveness`` every :data:`app.workers.liveness.INTERVAL_SECONDS` (15 s), calling
+  ``await app.workers.liveness.run()``: the host liveness sweep that marks a host
+  ``degraded`` past 1.5 report intervals and ``down`` at three, opening and closing
+  ``host_status_events``. The worker opens its own ``session_scope()`` per tick, so
+  the scheduler never opens or passes a session.
+* ``evaluation`` every :data:`app.workers.evaluation.INTERVAL_SECONDS` (15 s), calling
+  ``await app.workers.evaluation.run()``: the alert evaluation sweep for hosts whose
+  reports have gone stale, the scheduled half of plan 0.4.6 (ingest evaluates the
+  report in hand). It likewise owns its session.
 * ``topology`` every :data:`app.workers.topology_worker.REFRESH_INTERVAL_SECONDS`
   (30 s), calling ``await app.workers.topology_worker.run()`` with no arguments. The
   worker opens its own ``session_scope()`` per tick, so the scheduler never opens or
   passes a session, and the exception it raises on a failed refresh is what becomes
   the job's ``last_error``.
-* ``agent_channels`` every :data:`AGENT_CHANNELS_INTERVAL_SECONDS` (10 s), calling
-  ``await app.agent_hub.registry.registry.reap_dead_connections()``. The registry
-  states the cadence itself: the control plane pings each agent every 20 s and a
-  connection silent for 30 s is dead, so a 10 s sweep notices a dead channel within
-  one report interval. The registry is read through its module on every tick, so a
-  ``reset_registry()`` in a test takes effect.
+* ``log_partitions`` every :data:`app.workers.log_partitions.INTERVAL_SECONDS`
+  (1 hour), calling ``await app.workers.log_partitions.run()``: creates tomorrow's
+  ``log_entries`` day partition ahead of midnight and drops the partitions past the
+  retention window, recording ``job_runs.run_key = 'partition:<date>'`` so a retried
+  tick is idempotent.
+* ``retention`` every :data:`app.workers.retention.INTERVAL_SECONDS` (1 hour), calling
+  ``await app.workers.retention.run()``: deletes the rows past each window plan 0.4.4
+  fixes in bounded batches and drops expired log partitions.
 * ``influx_tasks`` every :data:`INFLUX_TASKS_INTERVAL_SECONDS` (10 minutes), calling
   :func:`bootstrap_influx` on the store ``app.influx.client.get_influx()`` returns.
   Plan 0.7.4 schedules the InfluxDB bucket and Flux task bootstrap "at startup and
@@ -30,6 +44,20 @@ Three loops exist in this tree and all three are registered:
   ``monkeypatch.setattr(influx_client, "get_influx", ...)`` takes effect, and a
   bootstrap that cannot complete never raises: it degrades storage in the health
   report instead of marking this job failed.
+* ``agent_channels`` every :data:`AGENT_CHANNELS_INTERVAL_SECONDS` (10 s), calling
+  ``await app.agent_hub.registry.registry.reap_dead_connections()``. The registry
+  states the cadence itself: the control plane pings each agent every 20 s and a
+  connection silent for 30 s is dead, so a 10 s sweep notices a dead channel within
+  one report interval. The registry is read through its module on every tick, so a
+  ``reset_registry()`` in a test takes effect.
+* ``housekeeping`` every :data:`HOUSEKEEPING_INTERVAL_SECONDS` (60 s), purging expired
+  single-use stream tickets and closing terminal sessions that are idle or past their
+  hard maximum. Plan 0.7.4's table names no cadence for either because both are
+  housekeeping rather than a feature loop, and 60 s serves both: a ticket lives 60 s
+  (plan 0.4.5), so an expired one leaves the store within a minute of its lifetime,
+  and a terminal session idles out at 15 minutes (plan 0.4.3), so an idle shell is
+  ended within a minute of that limit. Both calls are idempotent, so a retried tick
+  cannot purge or close anything twice.
 
 Because every job runs its first tick immediately, the ``influx_tasks`` job repeats
 the steps the lifespan has just taken. The steps are idempotent by contract
@@ -37,12 +65,12 @@ the steps the lifespan has just taken. The steps are idempotent by contract
 boot pays one extra admin round trip and a boot that could not reach the store is
 retried at once rather than ten minutes later.
 
-The other loops plan 0.7.4 names — the host liveness sweep, the alert evaluation
-sweep, log partition maintenance and retention enforcement — do not exist in this
-tree yet. This module is where each of them registers when its module lands: one
-:class:`Job` in :func:`default_jobs`, and no placeholder job is registered ahead of
-it, because a job that does nothing would report itself healthy in ``GET /healthz``
-and ``GET /api/v1/system/health``.
+Each sweep and maintenance loop is its own module — ``liveness``, ``evaluation``,
+``log_partitions``, ``retention`` — exposing an ``INTERVAL_SECONDS`` cadence and a
+zero-argument ``run()`` tick that owns its session, its transaction boundary and its
+own idempotency rule; this module only lists them. No placeholder job is registered
+for a loop that does not exist, because a job that does nothing would report itself
+healthy in ``GET /healthz`` and ``GET /api/v1/system/health``.
 
 Failure isolation
 -----------------
@@ -71,15 +99,29 @@ from typing import Final
 from app.agent_hub import registry as hub_registry
 from app.influx import client as influx_client
 from app.schemas.system import WorkerStatus
+from app.security import tickets
+from app.services import actions
 from app.settings import redact
-from app.workers import topology_worker
+from app.workers import (
+    evaluation,
+    liveness,
+    log_partitions,
+    retention,
+    topology_worker,
+)
 
 __all__ = [
     "AGENT_CHANNELS_INTERVAL_SECONDS",
     "DEFAULT_STOP_TIMEOUT",
+    "HOUSEKEEPING_INTERVAL_SECONDS",
     "INFLUX_TASKS_INTERVAL_SECONDS",
     "JOB_AGENT_CHANNELS",
+    "JOB_EVALUATION",
+    "JOB_HOUSEKEEPING",
     "JOB_INFLUX_TASKS",
+    "JOB_LIVENESS",
+    "JOB_LOG_PARTITIONS",
+    "JOB_RETENTION",
     "JOB_TOPOLOGY",
     "Job",
     "Scheduler",
@@ -99,17 +141,29 @@ logger = logging.getLogger(__name__)
 #: interval (``app.agent_hub.registry.AgentRegistry.reap_dead_connections``).
 AGENT_CHANNELS_INTERVAL_SECONDS: Final[float] = 10.0
 
+#: The housekeeping tick's cadence: expired stream tickets leave the store and idle
+#: terminal sessions are closed within a minute of their lifetime or idle limit. Plan
+#: 0.7.4's worker table names no cadence for either, and 60 s is the cadence it gives
+#: the uptime interval closer — the same order of housekeeping.
+HOUSEKEEPING_INTERVAL_SECONDS: Final[float] = 60.0
+
 #: The InfluxDB bootstrap's cadence: plan 0.7.4 schedules it "at startup and every 10
 #: minutes", which is what recreates a bucket or a rollup task deleted from a running
 #: store without restarting the API.
 INFLUX_TASKS_INTERVAL_SECONDS: Final[float] = 600.0
 
 #: Job names, spelled once: they are the ``WorkerStatus.job`` values the health
-#: endpoints report and the names a log line carries. ``influx_tasks`` is the name
-#: ``docs/api.md`` publishes for this loop in the ``workers.jobs`` list.
+#: endpoints report and the names a log line carries. The six loop names are the ones
+#: ``app.schemas.system.WorkerStatus`` and ``docs/api.md`` publish in the ``workers.jobs``
+#: list.
+JOB_LIVENESS: Final[str] = "liveness"
+JOB_EVALUATION: Final[str] = "evaluation"
 JOB_TOPOLOGY: Final[str] = "topology"
-JOB_AGENT_CHANNELS: Final[str] = "agent_channels"
+JOB_LOG_PARTITIONS: Final[str] = "log_partitions"
+JOB_RETENTION: Final[str] = "retention"
 JOB_INFLUX_TASKS: Final[str] = "influx_tasks"
+JOB_AGENT_CHANNELS: Final[str] = "agent_channels"
+JOB_HOUSEKEEPING: Final[str] = "housekeeping"
 
 #: How long :meth:`Scheduler.stop` waits for cancelled tasks before giving up on them.
 #: The lifespan shutdown has a 10-second SIGTERM budget shared by every close step
@@ -175,6 +229,28 @@ async def _reap_agent_channels() -> list[str]:
     return await hub_registry.registry.reap_dead_connections()
 
 
+async def _housekeeping() -> None:
+    """Purge expired stream tickets and close idle terminals: the 60-second job tick.
+
+    Both are reached through their modules (``tickets.tickets`` is the process-wide
+    store the routes mint from and is never rebound; ``actions.reap_idle_terminals``
+    completes each audit row in a transaction of its own when it has no session), so
+    a test that resets either singleton or monkeypatches the reaper sees its patch
+    take effect on the next tick. Neither is swallowed: an exception propagates so
+    ``_run_tick`` records it in ``last_error`` for the health report, and both are
+    idempotent, so the following tick's retry cannot purge a ticket or close a session
+    twice.
+    """
+    purged = await tickets.tickets.purge_expired()
+    closed = await actions.reap_idle_terminals()
+    if purged or closed:
+        logger.info(
+            "Housekeeping: purged %d expired stream ticket(s), closed %d idle terminal session(s)",
+            purged,
+            len(closed),
+        )
+
+
 async def bootstrap_influx(store: influx_client.InfluxStore) -> bool:
     """Ensure the three buckets and the two rollup tasks exist; never raise.
 
@@ -232,17 +308,45 @@ async def _refresh_influx_tasks() -> None:
 
 
 def default_jobs() -> tuple[Job, ...]:
-    """Return fresh :class:`Job` records for the loops that exist in this tree.
+    """Return fresh :class:`Job` records for every loop plan 0.7.4 runs in this process.
 
-    A new tuple of new jobs on every call: the module-level scheduler and
+    Each sweep and maintenance loop keeps its cadence in its own module
+    (``INTERVAL_SECONDS``) and its tick there too (``run``), so this list states what
+    runs and in which order it is reported, never a second copy of a cadence. A new
+    tuple of new jobs on every call: the module-level scheduler and
     :func:`reset_scheduler` therefore never share a ``last_error`` or a
     ``last_run_at``.
     """
     return (
         Job(
+            name=JOB_LIVENESS,
+            interval_seconds=liveness.INTERVAL_SECONDS,
+            tick=liveness.run,
+        ),
+        Job(
+            name=JOB_EVALUATION,
+            interval_seconds=evaluation.INTERVAL_SECONDS,
+            tick=evaluation.run,
+        ),
+        Job(
             name=JOB_TOPOLOGY,
             interval_seconds=topology_worker.REFRESH_INTERVAL_SECONDS,
             tick=topology_worker.run,
+        ),
+        Job(
+            name=JOB_LOG_PARTITIONS,
+            interval_seconds=log_partitions.INTERVAL_SECONDS,
+            tick=log_partitions.run,
+        ),
+        Job(
+            name=JOB_RETENTION,
+            interval_seconds=retention.INTERVAL_SECONDS,
+            tick=retention.run,
+        ),
+        Job(
+            name=JOB_INFLUX_TASKS,
+            interval_seconds=INFLUX_TASKS_INTERVAL_SECONDS,
+            tick=_refresh_influx_tasks,
         ),
         Job(
             name=JOB_AGENT_CHANNELS,
@@ -250,9 +354,9 @@ def default_jobs() -> tuple[Job, ...]:
             tick=_reap_agent_channels,
         ),
         Job(
-            name=JOB_INFLUX_TASKS,
-            interval_seconds=INFLUX_TASKS_INTERVAL_SECONDS,
-            tick=_refresh_influx_tasks,
+            name=JOB_HOUSEKEEPING,
+            interval_seconds=HOUSEKEEPING_INTERVAL_SECONDS,
+            tick=_housekeeping,
         ),
     )
 

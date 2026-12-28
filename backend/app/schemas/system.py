@@ -43,7 +43,8 @@ class WorkerStatus(BaseModel):
     """Last outcome of one background loop, as ``GET /api/v1/system/health`` reports it.
 
     ``job`` is the scheduler's job name — ``liveness``, ``evaluation``, ``topology``,
-    ``log_partitions``, ``retention`` or ``influx_tasks`` (plan 0.7.4). The dashboard
+    ``log_partitions``, ``retention``, ``influx_tasks``, ``agent_channels`` or
+    ``housekeeping`` (plan 0.7.4). The dashboard
     contract names the field ``job`` (``frontend/src/api/types.ts``), so that is what
     the wire carries; ``name`` is accepted as an input alias so code that speaks of a
     job's name validates against the same model.

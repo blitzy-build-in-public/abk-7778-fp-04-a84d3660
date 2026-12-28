@@ -6,9 +6,9 @@ The module is the declared wire shape of the four container endpoints (plan 0.7.
 is restricted to the three verbs a lifecycle action may name — ``start``, ``stop`` and
 ``restart`` — because creating, exec-ing into, pausing and removing a container are out
 of scope (plan 0.9.2) and the agent compiles in no daemon path to them (plan 0.4.3),
-``ImagePullRequest`` judges an image reference against plan 0.4.3's grammar before it can
-become a frame, and ``ContainerLogFrame`` and ``ImagePullFrame`` are the two streamed
-frame shapes.
+``ImagePullRequest`` carries the image reference to the pull service, which is the one
+gate against plan 0.4.3's grammar and records a refused reference ``denied``, and
+``ContainerLogFrame`` and ``ImagePullFrame`` are the two streamed frame shapes.
 
 Three properties are pinned here because a later change could quietly reverse them. Every
 model is closed (``extra="forbid"``), so a member the contract does not declare is refused
@@ -16,9 +16,11 @@ instead of dropped. ``ContainerRead`` judges none of the daemon's own values: it
 ``state`` and ``status`` are plain strings, because Docker's state set grows with the
 daemon and the allowlist's container-id check guards an id an operator *sends* — the
 router applies it to the ``{cid}`` path parameter — not one a daemon answers, which
-checking here would only turn into a 500. And ``ImagePullRequest`` folds the allowlist's
-``AppError`` into a ``ValueError`` carrying the allowlist's rule text, never the rejected
-reference, so a shell-shaped reference cannot echo its payload back through the 422 body.
+checking here would only turn into a 500. And ``ImagePullRequest`` judges neither the
+reference's grammar nor its length: the refusal that must leave a ``denied`` row in
+``host_actions`` belongs to ``app.services.actions.pull_image``, which a model-level
+validator would pre-empt, so the rule is published as a JSON-schema annotation held equal
+to the allowlist's own pattern and bound.
 """
 
 from __future__ import annotations
@@ -31,7 +33,6 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from app.schemas import containers
-from app.schemas.common import AppError
 from app.schemas.containers import (
     ContainerActionRequest,
     ContainerActionResponse,
@@ -41,14 +42,8 @@ from app.schemas.containers import (
     ImagePullFrame,
     ImagePullRequest,
 )
+from app.security import allowlist as security_allowlist
 
-# The allowlist's rule texts, asserted verbatim: a reworded rule is a contract change.
-_GRAMMAR_RULE = (
-    "image reference must match ^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?"
-    "(@sha256:[a-f0-9]{64})?$ and be at most 255 characters"
-)
-_SEGMENT_RULE = "image reference must not contain '.' or '..' or an empty path segment"
-_REPOSITORY_RULE = "image reference must name a repository after the registry host"
 _DIGEST = "sha256:" + "a" * 64
 # Pydantic's own refusal wording, repeated often enough to name once.
 _STR_TYPE = "Input should be a valid string"
@@ -465,73 +460,74 @@ def test_image_pull_request_accepts_a_well_formed_reference(reference: str) -> N
 
 
 @pytest.mark.parametrize(
-    ("reference", "rule"),
+    "reference",
     [
-        ("nginx;rm -rf /", _GRAMMAR_RULE),
-        ("nginx rm", _GRAMMAR_RULE),
-        (" nginx", _GRAMMAR_RULE),
-        ("nginx\n", _GRAMMAR_RULE),
-        (" ", _GRAMMAR_RULE),
-        ("nginx$HOME", _GRAMMAR_RULE),
-        ("nginx`id`", _GRAMMAR_RULE),
-        ("nginx\\x", _GRAMMAR_RULE),
-        ("nginx\x00", _GRAMMAR_RULE),
-        ("Nginx", _GRAMMAR_RULE),
-        ("-nginx", _GRAMMAR_RULE),
-        ("nginx:", _GRAMMAR_RULE),
-        ("nginx@sha256:abc", _GRAMMAR_RULE),
-        (f"nginx@sha256:{'A' * 64}", _GRAMMAR_RULE),
-        ("nginx@sha512:" + "a" * 64, _GRAMMAR_RULE),
-        ("nginx:1.23/x", _GRAMMAR_RULE),
-        ("localhost:5000/app", _GRAMMAR_RULE),
-        ("registry.example.com:5000/app:1.0", _GRAMMAR_RULE),
-        ("é", _GRAMMAR_RULE),
-        ("nginx/../etc", _SEGMENT_RULE),
-        ("nginx/./x", _SEGMENT_RULE),
-        ("nginx//x", _SEGMENT_RULE),
-        ("nginx/", _SEGMENT_RULE),
-        ("nginx/..", _SEGMENT_RULE),
-        ("team/app/.", _SEGMENT_RULE),
-        (f"docker.io//library/nginx@{_DIGEST}", _SEGMENT_RULE),
-        ("docker.io", _REPOSITORY_RULE),
-        ("docker.io:1.23", _REPOSITORY_RULE),
-        ("index.docker.io", _REPOSITORY_RULE),
-        ("registry-1.docker.io", _REPOSITORY_RULE),
-        ("localhost", _REPOSITORY_RULE),
-        ("localhost:5000", _REPOSITORY_RULE),
-        ("ghcr.io", _REPOSITORY_RULE),
-        ("my.registry:5000", _REPOSITORY_RULE),
-        ("nginx.", _REPOSITORY_RULE),
+        "nginx;rm -rf /",
+        "nginx rm",
+        " nginx",
+        "nginx\n",
+        " ",
+        "nginx$HOME",
+        "nginx`id`",
+        "nginx\\x",
+        "nginx\x00",
+        "Nginx",
+        "-nginx",
+        "nginx:",
+        "nginx@sha256:abc",
+        f"nginx@sha256:{'A' * 64}",
+        "nginx@sha512:" + "a" * 64,
+        "nginx:1.23/x",
+        "localhost:5000/app",
+        "registry.example.com:5000/app:1.0",
+        "é",
+        "nginx/../etc",
+        "nginx/./x",
+        "nginx//x",
+        "nginx/",
+        "nginx/..",
+        "team/app/.",
+        f"docker.io//library/nginx@{_DIGEST}",
+        "docker.io",
+        "docker.io:1.23",
+        "index.docker.io",
+        "registry-1.docker.io",
+        "localhost",
+        "localhost:5000",
+        "ghcr.io",
+        "my.registry:5000",
+        "nginx.",
+        "",
+        "a" * 256,
     ],
 )
-def test_image_pull_request_refuses_a_reference_outside_the_published_rules(
-    reference: str, rule: str
-) -> None:
-    """Each refusal carries the allowlist's rule text, so the reference is never echoed."""
-    with pytest.raises(ValidationError) as excinfo:
-        ImagePullRequest(reference=reference)
+def test_image_pull_request_carries_every_reference_the_grammar_refuses(reference: str) -> None:
+    """No reference is judged here: the pull service refuses it and audits the refusal.
 
-    assert _errors(excinfo) == [("value_error", ("reference",), f"Value error, {rule}")]
+    These are the references ``app.security.allowlist.validate_image_reference`` refuses
+    (``tests/unit/test_allowlist.py`` holds that list). The model passes every one of them
+    through unchanged so the refusal happens where it can be recorded: a validator on this
+    model would refuse them inside request validation, no audit row could be written, and
+    the ``denied`` entry docs/api.md promises for a malformed reference would never exist.
+    """
+    request = ImagePullRequest(reference=reference)
+
+    assert request.reference == reference
+    assert request.model_dump() == {"reference": reference}
 
 
-@pytest.mark.parametrize(
-    ("reference", "expected"),
-    [
-        ("", ("string_too_short", ("reference",), "String should have at least 1 character")),
-        (
-            "a" * 256,
-            ("string_too_long", ("reference",), "String should have at most 255 characters"),
-        ),
-    ],
-)
-def test_image_pull_request_enforces_the_length_bound_on_the_field(
-    reference: str, expected: Expected
-) -> None:
-    """The field's own bound is judged before the validator, so the message is pydantic's."""
-    with pytest.raises(ValidationError) as excinfo:
-        ImagePullRequest(reference=reference)
+def test_the_published_reference_annotation_restates_the_allowlist_rule() -> None:
+    """The JSON-schema annotation is a restatement of the allowlist's shape, not a second rule.
 
-    assert _errors(excinfo) == [expected]
+    The models carry the reference untouched and the pull service validates it through
+    ``app.security.allowlist.validate_image_reference``, so the annotation must move with
+    the allowlist or the published OpenAPI shape stops matching the rule.
+    """
+    published: dict[str, Any] = ImagePullRequest.model_json_schema()["properties"]["reference"]
+
+    assert published["pattern"] == security_allowlist.IMAGE_REFERENCE_RE.pattern
+    assert published["minLength"] == 1
+    assert published["maxLength"] == security_allowlist.MAX_IMAGE_REFERENCE_LENGTH
 
 
 @pytest.mark.parametrize("reference", [None, 123, ["nginx"]])
@@ -540,21 +536,6 @@ def test_image_pull_request_refuses_a_non_string_reference(reference: object) ->
         ImagePullRequest.model_validate({"reference": reference})
 
     assert _errors(excinfo) == [("string_type", ("reference",), _STR_TYPE)]
-
-
-def test_the_reference_validator_reraises_the_allowlist_rule_as_a_value_error() -> None:
-    """``app.security.allowlist`` stays the authority behind the published grammar.
-
-    The validator turns the allowlist's ``AppError`` into a ``ValueError`` whose text is
-    the rule, never the rejected reference, so the 422 body cannot echo a payload.
-    """
-    with pytest.raises(ValueError) as excinfo:
-        ImagePullRequest._validate_reference("nginx;rm -rf /")
-
-    assert str(excinfo.value) == _GRAMMAR_RULE
-    assert isinstance(excinfo.value.__cause__, AppError)
-    assert "nginx;rm" not in str(excinfo.value)
-    assert ImagePullRequest._validate_reference("nginx:1.23") == "nginx:1.23"
 
 
 # ---------------------------------------------------------------------- ContainerLogFrame

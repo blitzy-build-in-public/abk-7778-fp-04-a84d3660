@@ -1,0 +1,417 @@
+"""Ingest of agent reports: validation, dedupe, evaluation and the store write (plan 0.4.2).
+
+``POST /api/v1/agent/reports`` hands each validated :class:`~app.schemas.agent.AgentReport`
+to :func:`ingest_report`, the one path a sample takes from a host into the control plane.
+A report is refused when it names a host other than the authenticated agent, recognised
+when its ``(host_id, sequence)`` pair has already been evaluated, evaluated against the
+alert rules, folded into service discovery, recorded on the host row and committed — and
+only then written to InfluxDB as one batch (plan 0.3.2, 0.7.1, 0.8.2).
+
+Evaluation before the store write, and the commit before both
+-------------------------------------------------------------
+Plan 0.3.3 settles the order: "Evaluation has already run on the report in hand before
+the write ... alerts and notifications continue through the outage; ingest answers 503 so
+the agent spools and retries." That only holds if the alert state is durable before
+InfluxDB is touched, so :func:`ingest_report` commits the evaluation, the discovery, the
+host row and the up interval first and writes the samples afterwards. A storage outage
+then rolls back nothing, and the agent's retry of the same sequence is a duplicate that
+skips evaluation and gets a second chance at the write.
+
+A duplicate skips evaluation and discovery only
+-----------------------------------------------
+Idempotency is on ``(host_id, sequence)`` against a short recent-sequence window
+(plan 0.4.2): a retry must not advance a breach count twice, so evaluation and discovery
+are skipped — but its samples are still written, at the report's original
+``collected_at``, because after a storage outage the retry is the only chance that window
+has of reaching InfluxDB. The sequence enters the window only after the commit succeeds,
+so a commit that failed leaves the report re-evaluable on retry, while a retry after a
+store failure is recognised as a duplicate.
+
+The dedupe window is process-local
+----------------------------------
+``_recent_sequences`` is module state inside one uvicorn process: the
+:data:`RECENT_SEQUENCES_PER_HOST` newest sequences of each of at most
+:data:`MAX_TRACKED_HOSTS` hosts, oldest evicted first. A second backend replica would
+keep its own window and could re-evaluate a sequence the first one already scored; that
+is the single-process assumption the realtime hub and the alert evaluator share
+(plan 0.9.2), and correcting it would need the shared state the plan deliberately does
+not have.
+
+The two savepoints, and the evaluator seam
+------------------------------------------
+Evaluation and discovery each run inside their own savepoint. A defect in either costs
+that report's evaluation or discovery and never the accepted report itself (plan 0.4.6);
+the exception is caught outside the ``async with session.begin_nested()`` block so it
+leaves the block — which is what rolls the savepoint back — before it is logged through
+``app.settings.redact`` and swallowed. The evaluator is
+:func:`app.services.alerting.evaluate_report`, resolved through
+:func:`importlib.import_module` on each call rather than imported here: ``ingest`` has to
+import and run before that module lands, and resolving it outside the savepoint's
+``except`` keeps a missing module a loud ``ModuleNotFoundError`` rather than a per-report
+warning that would hide the defect. :func:`set_evaluator` installs a test's own callable,
+and :func:`reset_ingest_state` clears both the window and the hook.
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+from collections import OrderedDict
+from datetime import UTC, datetime
+from typing import Any, Final, Protocol, cast
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import Host
+from app.influx.client import build_points, get_influx
+from app.schemas.agent import AgentReport, ReportAck
+from app.schemas.common import AppError, ErrorCode
+from app.services import discovery, realtime, topology, uptime
+from app.services.realtime import TOPIC_FLEET
+from app.settings import redact
+
+__all__ = [
+    "MAX_TRACKED_HOSTS",
+    "RECENT_SEQUENCES_PER_HOST",
+    "Evaluator",
+    "ingest_report",
+    "reset_ingest_state",
+    "set_evaluator",
+]
+
+logger = logging.getLogger(__name__)
+
+# How many recent sequences are remembered per host. A retry follows its original within
+# seconds — the agent spools a report the backend could not take and flushes in sequence
+# order — so a window of sixty-four reports is minutes of cadence, while being bounded it
+# keeps the process's memory flat whatever the uptime.
+RECENT_SEQUENCES_PER_HOST: Final[int] = 64
+
+# How many hosts' windows are held in memory. The plan sizes the fleet at 200 hosts
+# (plan 0.3.3); the window keeps five times that, so hosts created and deleted forever
+# cannot grow it without bound.
+MAX_TRACKED_HOSTS: Final[int] = 1000
+
+# ``hosts.agent_version`` is VARCHAR(32) while the report schema admits 64 characters, so
+# a longer version string is clamped here rather than failing the report insert.
+_AGENT_VERSION_MAX_CHARS: Final[int] = 32
+
+# The one envelope this module publishes once a report's samples have landed
+# (plan 0.4.5, docs/api.md).
+_METRIC_SUMMARY_TYPE: Final[str] = "host.metric_summary"
+
+# Where the production evaluator lives. Resolved on each call and never imported at
+# module load, so this package imports before that module exists (module docstring).
+_EVALUATOR_MODULE: Final[str] = "app.services.alerting"
+
+# The process-local dedupe window: host id -> the sequences already evaluated for it, in
+# insertion order so the oldest sequence of a host — and the oldest host — is evicted
+# first.
+_recent_sequences: OrderedDict[str, OrderedDict[int, None]] = OrderedDict()
+
+# A test's evaluator, standing in for app.services.alerting.evaluate_report. ``None``
+# means resolve the production one.
+_evaluator: Evaluator | None = None
+
+
+class Evaluator(Protocol):
+    """The alert evaluation ingest calls for each report that is not a duplicate.
+
+    Structurally identical to :func:`app.services.alerting.evaluate_report`, the single
+    place a threshold decision is made (plan 0.4.6): a coroutine taking the host row, the
+    report in hand, the caller's session and the receipt instant. Declaring the call as a
+    protocol keeps the two sides in agreement and lets a test inject its own evaluator
+    without importing that module.
+    """
+
+    async def __call__(
+        self,
+        host: Host,
+        report: AgentReport,
+        *,
+        session: AsyncSession,
+        now: datetime | None = None,
+    ) -> None:
+        """Evaluate ``report`` against the rules that apply to ``host``."""
+
+
+def set_evaluator(evaluator: Evaluator | None) -> None:
+    """Install ``evaluator`` as the callable ingest uses, or clear it with ``None``.
+
+    Not a production operation: the backend always evaluates through
+    :func:`app.services.alerting.evaluate_report`, which this hook returns to when it is
+    cleared. It exists so a test can drive ingest's ordering, its savepoint and its
+    failure path without a real rule set.
+    """
+    global _evaluator
+    _evaluator = evaluator
+
+
+def reset_ingest_state() -> None:
+    """Clear the dedupe window and any installed evaluator, for tests.
+
+    Not a production operation: a restart clears both, and a report the window no longer
+    holds is treated as new rather than lost.
+    """
+    global _evaluator
+    _recent_sequences.clear()
+    _evaluator = None
+
+
+async def ingest_report(
+    report: AgentReport,
+    host: Host,
+    *,
+    session: AsyncSession,
+    received_at: datetime | None = None,
+) -> ReportAck:
+    """Ingest one report from an authenticated host's agent and answer its ack.
+
+    In order: refuse a report naming another host, recognise a sequence already
+    evaluated, evaluate the report in hand, run service discovery, update the host row
+    and open or refresh its ``up`` interval, record the inventory for the topology cache,
+    commit — and only then write the samples to InfluxDB and publish the report's
+    headline values (plan 0.3.2, 0.3.3, 0.4.2, 0.4.5).
+
+    ``received_at`` is the backend receipt time the host row and the availability
+    interval are stamped with; a naive value is read as UTC, and ``None`` means now.
+    It is never ``report.collected_at``, which is the host's own clock: liveness and
+    alert windows are measured on the fleet clock (plan 0.4.2).
+
+    A report whose ``(host_id, sequence)`` is in the recent window skips evaluation and
+    discovery and answers ``duplicate=True``, while its samples are still written. An
+    ``AppError`` from the time-series store propagates unchanged — ``503
+    storage_unavailable`` makes the agent spool and retry, ``422 validation_error`` is a
+    permanent rejection it must not retry — and the commit above it has already made the
+    evaluation, the host row and the interval durable.
+    """
+    moment = _receipt_moment(received_at)
+    _require_report_host(report, host)
+
+    host_id = host.id
+    duplicate = _is_duplicate(host_id, report.sequence)
+    if not duplicate:
+        # Resolved before the savepoint and outside its ``except``: a missing evaluator
+        # module is a defective deployment and must be loud.
+        evaluator = _resolve_evaluator()
+        await _run_evaluation(evaluator, host, report, session=session, now=moment)
+        await _run_discovery(session, host, report, now=moment)
+
+    _apply_host_updates(host, report, moment)
+    # Before the host's status is read below: the accepted report lifts a host the
+    # liveness sweep marked ``degraded`` back to ``up`` (plan 0.4.6).
+    await uptime.mark_up(session, host, moment)
+
+    # Every accepted report, a duplicate included: a retried report's samples still land,
+    # so its inventory is still the host's latest. record_inventory never raises, which
+    # is why no savepoint or try wraps it.
+    topology.record_inventory(
+        host_id,
+        report.inventory,
+        host_name=host.name,
+        host_status=host.status,
+        last_report_at=moment,
+        report_interval_seconds=host.report_interval_seconds,
+    )
+    realtime.hub.mark_host_known(host_id)
+
+    # The load-bearing order (plan 0.3.3): evaluation, discovery, the host row and the up
+    # interval must be durable BEFORE InfluxDB is touched, so a storage outage cannot
+    # roll alert state back and the agent's retry is deduplicated against a committed
+    # evaluation.
+    await session.commit()
+    # Only now, so a commit that failed leaves the report re-evaluable on retry.
+    _remember_sequence(host_id, report.sequence)
+
+    points = build_points(report)
+    await get_influx().write_samples(points)
+
+    # After the write succeeded, and only then: the summary describes values that are in
+    # the store. A store failure propagates above this line.
+    realtime.publish(
+        TOPIC_FLEET,
+        _METRIC_SUMMARY_TYPE,
+        _metric_summary(report),
+        now=moment,
+    )
+    logger.info(
+        "agent report ingested: host_id=%s sequence=%s duplicate=%s points=%d spool_dropped=%d",
+        host_id,
+        report.sequence,
+        duplicate,
+        len(points),
+        report.spool_dropped,
+    )
+    return ReportAck(accepted=True, duplicate=duplicate)
+
+
+def _receipt_moment(received_at: datetime | None) -> datetime:
+    """Return the instant ingest treats as the report's receipt on the fleet clock.
+
+    An aware timestamp is normalised to UTC and a naive one is read as UTC — the rule
+    :mod:`app.services.uptime`, :mod:`app.services.realtime` and
+    :mod:`app.influx.queries` apply — so a caller that forgot its zone cannot place the
+    receipt hours away from the moment it meant. ``None`` means now.
+    """
+    if received_at is None:
+        return datetime.now(tz=UTC)
+    if received_at.tzinfo is None or received_at.utcoffset() is None:
+        return received_at.replace(tzinfo=UTC)
+    return received_at.astimezone(UTC)
+
+
+def _require_report_host(report: AgentReport, host: Host) -> None:
+    """Refuse a report that names a host other than the authenticated agent.
+
+    The agent token authenticates one host (plan 0.4.2, 0.7.3), so a body carrying
+    another host's id is refused before any row is read or written: an agent may not
+    write samples, service rows or inventory for a host it does not own.
+    """
+    if report.host_id != host.id:
+        raise AppError(
+            code=ErrorCode.forbidden,
+            message="the report names a host other than the authenticated agent",
+            status_code=403,
+        )
+
+
+def _is_duplicate(host_id: str, sequence: int) -> bool:
+    """Return whether ``(host_id, sequence)`` is already in the recent-sequence window."""
+    seen = _recent_sequences.get(host_id)
+    return seen is not None and sequence in seen
+
+
+def _remember_sequence(host_id: str, sequence: int) -> None:
+    """Record ``sequence`` as evaluated for ``host_id``, evicting the oldest entries.
+
+    Bounded twice — :data:`RECENT_SEQUENCES_PER_HOST` sequences per host and
+    :data:`MAX_TRACKED_HOSTS` hosts, oldest first — so the window cannot grow with
+    either the fleet or the uptime of the process.
+    """
+    seen = _recent_sequences.get(host_id)
+    if seen is None:
+        seen = OrderedDict()
+        _recent_sequences[host_id] = seen
+    else:
+        _recent_sequences.move_to_end(host_id)
+    seen[sequence] = None
+    seen.move_to_end(sequence)
+    while len(seen) > RECENT_SEQUENCES_PER_HOST:
+        seen.popitem(last=False)
+    while len(_recent_sequences) > MAX_TRACKED_HOSTS:
+        _recent_sequences.popitem(last=False)
+
+
+def _resolve_evaluator() -> Evaluator:
+    """Return the evaluator this process calls for a report that is not a duplicate.
+
+    A test's installed hook wins; otherwise :func:`app.services.alerting.evaluate_report`
+    is looked up now, on this report. A missing module raises here, outside every
+    ``except`` that could log and swallow it.
+    """
+    if _evaluator is not None:
+        return _evaluator
+    module = importlib.import_module(_EVALUATOR_MODULE)
+    return cast(Evaluator, module.evaluate_report)
+
+
+async def _run_evaluation(
+    evaluator: Evaluator,
+    host: Host,
+    report: AgentReport,
+    *,
+    session: AsyncSession,
+    now: datetime,
+) -> None:
+    """Evaluate one report in its own savepoint, keeping the report accepted if it fails.
+
+    The exception is caught outside the ``async with`` block because the savepoint rolls
+    back only when the error leaves it: catching inside would keep whatever half-written
+    alert rows the evaluator had made. The failure is logged with its text redacted and
+    swallowed, so a defect here costs that report's evaluation and never the report
+    itself — the samples still land and the agent still gets its ack (plan 0.4.6).
+    """
+    host_id = host.id
+    sequence = report.sequence
+    try:
+        async with session.begin_nested():
+            await evaluator(host, report, session=session, now=now)
+    except Exception as error:
+        logger.warning(
+            "alert evaluation failed: host_id=%s sequence=%s error=%s",
+            host_id,
+            sequence,
+            redact(f"{type(error).__name__}: {error}").strip(),
+        )
+
+
+async def _run_discovery(
+    session: AsyncSession,
+    host: Host,
+    report: AgentReport,
+    *,
+    now: datetime,
+) -> None:
+    """Run service discovery for one report in its own savepoint.
+
+    :func:`app.services.discovery.apply_inventory` lets a database error propagate so a
+    half-written transition cannot disagree with the service row; rolling back to this
+    savepoint is what makes that safe for ingest, and the failure is logged redacted and
+    swallowed so discovery costs that report's services and never the accepted report
+    (plan 0.4.6, and the contract stated in the discovery module's docstring).
+    """
+    host_id = host.id
+    sequence = report.sequence
+    try:
+        async with session.begin_nested():
+            await discovery.apply_inventory(
+                session, host, report.inventory, report.services, now=now
+            )
+    except Exception as error:
+        logger.warning(
+            "service discovery failed: host_id=%s sequence=%s error=%s",
+            host_id,
+            sequence,
+            redact(f"{type(error).__name__}: {error}").strip(),
+        )
+
+
+def _apply_host_updates(host: Host, report: AgentReport, moment: datetime) -> None:
+    """Record on the host row what this accepted report says about the host.
+
+    ``last_report_at`` is the BACKEND receipt time and never ``report.collected_at``:
+    liveness and alert windows are measured on the fleet clock, so a fast host clock
+    cannot look alive while silent and a slow one cannot stretch a window (plan 0.4.2).
+    ``clock_offset_ms`` is stored verbatim — the ``clock_skew`` warning for an offset
+    beyond 60 seconds is derived from this column at read time, so no second flag and no
+    threshold lives here. ``agent_version`` is written only when the report carries one:
+    ``hosts.agent_version`` is VARCHAR(32) while the schema admits 64 characters, so a
+    longer version is clamped rather than failing the whole report, and an absent version
+    never erases a known one.
+    """
+    host.last_report_at = moment
+    host.report_interval_seconds = report.interval_seconds
+    host.clock_offset_ms = report.clock_offset_ms
+    version = report.agent_version.strip()
+    if version:
+        host.agent_version = version[:_AGENT_VERSION_MAX_CHARS]
+
+
+def _metric_summary(report: AgentReport) -> dict[str, Any]:
+    """Return the ``host.metric_summary`` payload for one report (docs/api.md).
+
+    The six headline members the dashboard stream carries once a report's samples have
+    landed: ``cpu_percent`` is ``100 - usage_idle`` because the report carries the idle
+    share and never a derived total (plan 0.4.6); ``disk_percent`` is the fullest
+    filesystem's ``used_percent``, and ``None`` for a host that reported no filesystem;
+    the two network rates are sums over the interfaces the host reported.
+    """
+    metrics = report.metrics
+    return {
+        "host_id": report.host_id,
+        "cpu_percent": 100.0 - metrics.cpu.usage_idle,
+        "mem_percent": metrics.mem.used_percent,
+        "disk_percent": max((disk.used_percent for disk in metrics.disk), default=None),
+        "net_recv_bps": sum((interface.recv_bps for interface in metrics.net), 0.0),
+        "net_sent_bps": sum((interface.sent_bps for interface in metrics.net), 0.0),
+    }

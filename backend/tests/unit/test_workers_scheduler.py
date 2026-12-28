@@ -14,19 +14,30 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from types import ModuleType
 
 import pytest
 
 from app.agent_hub import registry as hub_registry
 from app.influx import client as influx_client
 from app.schemas.system import WorkerStatus
+from app.security import tickets as tickets_module
+from app.security.tickets import TicketResource
+from app.services import actions as actions_module
+from app.workers import evaluation, liveness, log_partitions, retention, topology_worker
 from app.workers import scheduler as scheduler_module
-from app.workers import topology_worker
 from app.workers.scheduler import (
     AGENT_CHANNELS_INTERVAL_SECONDS,
+    HOUSEKEEPING_INTERVAL_SECONDS,
     INFLUX_TASKS_INTERVAL_SECONDS,
     JOB_AGENT_CHANNELS,
+    JOB_EVALUATION,
+    JOB_HOUSEKEEPING,
     JOB_INFLUX_TASKS,
+    JOB_LIVENESS,
+    JOB_LOG_PARTITIONS,
+    JOB_RETENTION,
     JOB_TOPOLOGY,
     Job,
     Scheduler,
@@ -63,18 +74,34 @@ async def _noop() -> None:
 # --- The registered jobs -----------------------------------------------------------
 
 
-def test_default_jobs_are_the_three_loops_that_exist_in_this_tree() -> None:
+def test_default_jobs_are_every_loop_plan_0_7_4_runs_in_this_process() -> None:
     jobs = default_jobs()
 
     assert [(job.name, job.interval_seconds) for job in jobs] == [
+        (JOB_LIVENESS, liveness.INTERVAL_SECONDS),
+        (JOB_EVALUATION, evaluation.INTERVAL_SECONDS),
         (JOB_TOPOLOGY, topology_worker.REFRESH_INTERVAL_SECONDS),
-        (JOB_AGENT_CHANNELS, AGENT_CHANNELS_INTERVAL_SECONDS),
+        (JOB_LOG_PARTITIONS, log_partitions.INTERVAL_SECONDS),
+        (JOB_RETENTION, retention.INTERVAL_SECONDS),
         (JOB_INFLUX_TASKS, INFLUX_TASKS_INTERVAL_SECONDS),
+        (JOB_AGENT_CHANNELS, AGENT_CHANNELS_INTERVAL_SECONDS),
+        (JOB_HOUSEKEEPING, HOUSEKEEPING_INTERVAL_SECONDS),
     ]
+    assert liveness.INTERVAL_SECONDS == 15.0
+    assert evaluation.INTERVAL_SECONDS == 15.0
     assert topology_worker.REFRESH_INTERVAL_SECONDS == 30
-    assert AGENT_CHANNELS_INTERVAL_SECONDS == 10.0
+    assert log_partitions.INTERVAL_SECONDS == 3600.0
+    assert retention.INTERVAL_SECONDS == 3600.0
     assert INFLUX_TASKS_INTERVAL_SECONDS == 600.0
-    assert jobs[0].tick is topology_worker.run
+    assert AGENT_CHANNELS_INTERVAL_SECONDS == 10.0
+    assert HOUSEKEEPING_INTERVAL_SECONDS == 60.0
+    assert [job.tick for job in jobs[:5]] == [
+        liveness.run,
+        evaluation.run,
+        topology_worker.run,
+        log_partitions.run,
+        retention.run,
+    ]
 
 
 def test_default_jobs_are_fresh_records_on_every_call() -> None:
@@ -83,6 +110,109 @@ def test_default_jobs_are_fresh_records_on_every_call() -> None:
 
     assert first is not second
     assert all(left is not right for left, right in zip(first, second, strict=True))
+
+
+@pytest.mark.parametrize(
+    ("name", "module"),
+    [
+        pytest.param(JOB_LIVENESS, liveness, id="liveness"),
+        pytest.param(JOB_EVALUATION, evaluation, id="evaluation"),
+        pytest.param(JOB_LOG_PARTITIONS, log_partitions, id="log_partitions"),
+        pytest.param(JOB_RETENTION, retention, id="retention"),
+    ],
+)
+async def test_each_sweep_and_maintenance_job_ticks_through_its_own_module(
+    monkeypatch: pytest.MonkeyPatch, name: str, module: ModuleType
+) -> None:
+    calls: list[tuple[object, ...]] = []
+
+    async def fake_run(*args: object) -> None:
+        calls.append(args)
+
+    monkeypatch.setattr(module, "run", fake_run)
+    job = next(job for job in default_jobs() if job.name == name)
+
+    await job.tick()
+
+    # No argument: the worker owns its session, its clock and its transaction boundary.
+    assert calls == [()]
+
+
+async def test_the_housekeeping_job_purges_expired_tickets_and_reaps_idle_terminals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class _FakeTicketStore:
+        async def purge_expired(self) -> int:
+            calls.append("purge")
+            return 2
+
+    async def fake_reap() -> list[str]:
+        calls.append("reap")
+        return []
+
+    monkeypatch.setattr(tickets_module, "tickets", _FakeTicketStore())
+    monkeypatch.setattr(actions_module, "reap_idle_terminals", fake_reap)
+    job = next(job for job in default_jobs() if job.name == JOB_HOUSEKEEPING)
+
+    await job.tick()
+
+    assert calls == ["purge", "reap"]
+
+
+async def test_the_housekeeping_tick_purges_an_expired_ticket_from_the_real_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scheduler's tick reaches the process-wide store the routes mint from."""
+
+    async def no_idle_terminals() -> list[str]:
+        return []
+
+    monkeypatch.setattr(actions_module, "reap_idle_terminals", no_idle_terminals)
+    tickets_module.reset_tickets()
+    try:
+        minted = datetime.now(UTC) - timedelta(seconds=120)
+        await tickets_module.tickets.mint(
+            7,
+            TicketResource.stream,
+            role="operator",
+            ttl=timedelta(seconds=60),
+            now=minted,
+        )
+        assert len(tickets_module.tickets) == 1
+        tick = next(job for job in default_jobs() if job.name == JOB_HOUSEKEEPING).tick
+
+        await tick()
+
+        assert len(tickets_module.tickets) == 0
+    finally:
+        tickets_module.reset_tickets()
+
+
+async def test_a_failing_housekeeping_tick_is_recorded_as_the_jobs_last_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeTicketStore:
+        async def purge_expired(self) -> int:
+            return 0
+
+    async def broken_reap() -> list[str]:
+        raise RuntimeError("the audit row could not be completed")
+
+    monkeypatch.setattr(tickets_module, "tickets", _FakeTicketStore())
+    monkeypatch.setattr(actions_module, "reap_idle_terminals", broken_reap)
+    tick = next(job for job in default_jobs() if job.name == JOB_HOUSEKEEPING).tick
+    scheduler = Scheduler([Job(name=JOB_HOUSEKEEPING, interval_seconds=0.01, tick=tick)])
+    await scheduler.start()
+    try:
+        await _wait_until(lambda: scheduler.status()[0].last_error is not None)
+    finally:
+        await scheduler.stop()
+
+    assert scheduler.status()[0].last_error == (
+        "RuntimeError: the audit row could not be completed"
+    )
 
 
 async def test_the_agent_channels_job_reaps_through_the_module_registry(
@@ -268,9 +398,14 @@ def test_reset_scheduler_replaces_the_process_scheduler_with_fresh_jobs() -> Non
 
     assert scheduler_module.scheduler is not first
     assert [status.job for status in scheduler_module.status()] == [
+        JOB_LIVENESS,
+        JOB_EVALUATION,
         JOB_TOPOLOGY,
-        JOB_AGENT_CHANNELS,
+        JOB_LOG_PARTITIONS,
+        JOB_RETENTION,
         JOB_INFLUX_TASKS,
+        JOB_AGENT_CHANNELS,
+        JOB_HOUSEKEEPING,
     ]
     for stale, fresh in zip(first_jobs, scheduler_module.scheduler.jobs(), strict=True):
         assert stale is not fresh

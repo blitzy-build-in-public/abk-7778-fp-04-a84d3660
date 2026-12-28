@@ -118,6 +118,7 @@ from app.settings import redact
 
 __all__ = [
     "BATCH_SIZE",
+    "INTERVAL_SECONDS",
     "RETENTION_WINDOWS",
     "RetentionError",
     "RetentionResult",
@@ -127,6 +128,12 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+#: The scheduler's cadence for this loop: plan 0.7.4 schedules retention enforcement
+#: every hour, the period that bounds how long past its window a row can survive. The
+#: scheduler reads this constant rather than repeating the number, as it does for every
+#: other worker module.
+INTERVAL_SECONDS: Final[float] = 3600.0
 
 #: Rows deleted per statement. Plan 0.7.4 fixes the bound at 10,000: a bounded delete
 #: keeps the lock and the WAL record of one statement small enough that concurrent

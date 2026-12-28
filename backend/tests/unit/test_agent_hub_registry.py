@@ -35,6 +35,8 @@ from app.agent_hub.protocol import (
     INBOUND_TYPES,
     OP_DOCKER_LOGS,
     OP_PROBE_RUN,
+    OP_PTY_INPUT,
+    OP_PTY_RESIZE,
     OP_STREAM_CLOSE,
     PONG_TIMEOUT,
     SERVER_PING_INTERVAL,
@@ -186,6 +188,11 @@ def _stream_data(stream_id: str | None, seq: int | None = None, data: str = "chu
 
 def _stream_end(stream_id: str | None) -> Frame:
     return Frame(type=FrameType.STREAM_END, stream_id=stream_id)
+
+
+def _stream_end_with(stream_id: str | None, payload: dict[str, Any]) -> Frame:
+    """A ``stream.end`` frame carrying the payload a PTY ends its stream with."""
+    return Frame(type=FrameType.STREAM_END, stream_id=stream_id, payload=payload)
 
 
 def _stream_error(stream_id: str | None, error: str | None) -> Frame:
@@ -402,6 +409,109 @@ async def test_stream_handle_finish_is_idempotent_and_wakes_a_waiting_consumer()
 
     assert await waiting is None
     assert handle.closed is True
+
+
+async def test_stream_handle_finish_records_the_end_payload_and_returns_a_copy() -> None:
+    connection = _connect_direct(FakeSocket())
+    handle = _make_handle(connection)
+
+    handle.finish({"exit_code": 3, "reason": "shell_exit"})
+
+    assert handle.end_payload == {"exit_code": 3, "reason": "shell_exit"}
+    assert await handle.recv() is None
+    returned = handle.end_payload
+    assert returned is not None
+    returned["exit_code"] = 99
+    assert handle.end_payload == {"exit_code": 3, "reason": "shell_exit"}
+
+    # The first terminal transition decided how the stream ended; a later one adds nothing.
+    handle.finish({"reason": "peer_close"})
+    assert handle.end_payload == {"exit_code": 3, "reason": "shell_exit"}
+
+
+async def test_stream_handle_terminal_states_without_a_payload_leave_end_payload_none() -> None:
+    connection = _connect_direct(FakeSocket())
+    finished = _make_handle(connection, stream_id="stream-finished")
+    failed = _make_handle(connection, stream_id="stream-failed")
+    closed = _make_handle(connection, stream_id="stream-closed")
+
+    finished.finish()
+    finished.finish({})
+    failed.fail("connection lost")
+    await closed.aclose()
+
+    assert finished.end_payload is None
+    assert failed.end_payload is None
+    assert closed.end_payload is None
+
+
+async def test_stream_handle_send_control_writes_one_request_frame(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    socket = FakeSocket()
+    connection = _connect_direct(socket)
+    handle = _make_handle(connection)
+    connection.streams[STREAM_ID] = handle
+
+    with caplog.at_level(logging.DEBUG, logger="app.agent_hub.registry"):
+        await handle.send_control(OP_PTY_INPUT, {"data": PAYLOAD_SECRET})
+
+    assert len(socket.sent) == 1
+    control = socket.sent[0]
+    assert control.type is FrameType.REQUEST
+    assert control.stream_id == STREAM_ID
+    assert control.payload == {"op": OP_PTY_INPUT, "data": PAYLOAD_SECRET}
+    assert control.id is not None
+    assert control.id != ""
+    assert control.seq is None
+    assert PAYLOAD_SECRET not in caplog.text
+
+
+async def test_stream_handle_send_control_carries_geometry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    socket = FakeSocket()
+    connection = _connect_direct(socket)
+    handle = _make_handle(connection)
+
+    with caplog.at_level(logging.DEBUG, logger="app.agent_hub.registry"):
+        await handle.send_control(OP_PTY_RESIZE, {"cols": 120, "rows": 40})
+
+    assert socket.sent[0].payload == {"op": OP_PTY_RESIZE, "cols": 120, "rows": 40}
+    description = repr(handle)
+    assert "120" not in description
+    assert "40" not in description
+
+
+async def test_stream_handle_send_control_raises_agent_offline_after_termination() -> None:
+    socket = FakeSocket()
+    connection = _connect_direct(socket)
+    handle = _make_handle(connection)
+
+    handle.finish()
+
+    with pytest.raises(AppError) as raised:
+        await handle.send_control(OP_PTY_INPUT, {"data": "typed-at-a-prompt"})
+
+    assert raised.value.code is ErrorCode.agent_offline
+    assert raised.value.status_code == 503
+    assert raised.value.message == "the stream is closed"
+    assert raised.value.details == {"host_id": HOST_ID}
+    assert socket.sent == []
+
+
+async def test_stream_handle_send_control_propagates_a_connection_failure() -> None:
+    socket = FakeSocket()
+    socket.send_error = RuntimeError("write failed")
+    connection = _connect_direct(socket)
+    handle = _make_handle(connection)
+
+    with pytest.raises(AppError) as raised:
+        await handle.send_control(OP_PTY_INPUT, {"data": "typed-at-a-prompt"})
+
+    assert raised.value.code is ErrorCode.agent_offline
+    assert raised.value.status_code == 503
+    assert raised.value.message == "agent connection lost"
 
 
 @pytest.mark.parametrize(
@@ -1152,6 +1262,28 @@ async def test_read_loop_stream_end_finishes_the_stream_and_drops_its_sequence()
     assert first is not None
     assert first.payload == {"data": "last"}
     assert await handle.recv() is None
+
+
+async def test_read_loop_stream_end_records_the_payload_for_the_consumer() -> None:
+    socket = FakeSocket()
+    connection = _connect_direct(socket)
+    handle = _make_handle(connection)
+    connection.streams[STREAM_ID] = handle
+    assert connection.seq.observe(STREAM_ID, 0) is None
+    socket.feed(_stream_data(STREAM_ID, seq=1, data="last"))
+    socket.feed(_stream_end_with(STREAM_ID, {"exit_code": 3, "reason": "shell_exit"}))
+    socket.feed_disconnect()
+
+    await connection.read_loop()
+
+    assert handle.closed is True
+    assert connection.streams == {}
+    assert connection.seq.last_seq(STREAM_ID) is None
+    first = await handle.recv()
+    assert first is not None
+    assert first.payload == {"data": "last"}
+    assert await handle.recv() is None
+    assert handle.end_payload == {"exit_code": 3, "reason": "shell_exit"}
 
 
 @pytest.mark.parametrize(

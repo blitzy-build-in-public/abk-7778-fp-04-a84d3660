@@ -41,7 +41,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol
@@ -264,6 +264,7 @@ class StreamHandle:
         self._queue: asyncio.Queue[Frame | _Terminal] = asyncio.Queue(maxsize=queue_max)
         self._terminated = False
         self._exhausted = False
+        self._end_payload: dict[str, Any] | None = None
         #: Frames discarded because the consumer was slower than the agent.
         self.dropped: int = 0
 
@@ -291,6 +292,20 @@ class StreamHandle:
     def closed(self) -> bool:
         """Whether a terminal transition has already happened."""
         return self._terminated
+
+    @property
+    def end_payload(self) -> dict[str, Any] | None:
+        """The agent's ``stream.end`` payload, or ``None`` when none arrived.
+
+        :meth:`AgentConnection._on_stream_end` records the payload through
+        :meth:`finish`, so a consumer whose :meth:`recv` has returned ``None`` can
+        still read the agent's ``exit_code`` and ``reason``: on a terminal stream those
+        are the two fields ``agent/internal/channel/pty.go`` puts in ``stream.end`` so
+        the browser can tell a shell that exited from a session the agent closed and
+        say which limit closed it. The caller gets a copy, so it cannot mutate what the
+        registry recorded.
+        """
+        return None if self._end_payload is None else dict(self._end_payload)
 
     def push(self, frame: Frame) -> None:
         """Queue one ``stream.data`` frame for the consumer without awaiting.
@@ -350,9 +365,36 @@ class StreamHandle:
             )
         self._terminate(_Terminal(error=error))
 
-    def finish(self) -> None:
-        """End the stream cleanly (the agent sent ``stream.end``); idempotent."""
+    def finish(self, payload: Mapping[str, Any] | None = None) -> None:
+        """End the stream cleanly (the agent sent ``stream.end``); idempotent.
+
+        ``payload`` is the agent's ``stream.end`` payload, recorded so it can be read
+        from :attr:`end_payload` after :meth:`recv` returns ``None``. A call that
+        carries nothing, or a call after the handle has already terminated, leaves the
+        recorded payload as it was: the first terminal transition is the one that
+        decided how the stream ended.
+        """
+        if not self._terminated and payload:
+            self._end_payload = dict(payload)
         self._terminate(_Terminal())
+
+    async def send_control(self, op: str, payload: Mapping[str, Any] | None = None) -> None:
+        """Send one stream-control operation on this stream, such as ``pty.input``.
+
+        The frame is a ``request`` bound to this stream's id
+        (:func:`app.agent_hub.protocol.stream_control_frame`) and carries an operator's
+        keystrokes or the terminal geometry; the frame is never logged. A handle that has
+        already terminated raises ``agent_offline`` (503), because the agent holds no
+        stream left to address, and anything the connection raises propagates unchanged.
+        """
+        if self._terminated:
+            raise AppError(
+                code=ErrorCode.agent_offline,
+                message="the stream is closed",
+                status_code=503,
+                details={"host_id": self._connection.host_id},
+            )
+        await self._connection.send(stream_control_frame(op, self._stream_id, payload))
 
     async def aclose(self, *, notify_agent: bool = True) -> None:
         """Close the stream from this side, idempotently.
@@ -702,7 +744,7 @@ class AgentConnection:
         handle = self.streams.pop(stream_id, None)
         self.seq.drop(stream_id)
         if handle is not None:
-            handle.finish()
+            handle.finish(frame.payload)
 
     async def _on_stream_error(self, frame: Frame, _connection: ConnectionLike) -> None:
         """Fail the stream the agent reported an error on."""

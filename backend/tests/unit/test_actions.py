@@ -38,7 +38,8 @@ commits it makes before raising a refusal or a failure.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+import logging
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -95,6 +96,7 @@ class _FakeStream:
         self.op = "test"
         self.items: list[Any] = list(items)
         self.closes: list[bool] = []
+        self.controls: list[tuple[str, dict[str, Any]]] = []
         self.closed = False
 
     async def recv(self) -> Frame | None:
@@ -104,6 +106,9 @@ class _FakeStream:
         if isinstance(item, BaseException):
             raise item
         return item
+
+    async def send_control(self, op: str, payload: Mapping[str, Any] | None = None) -> None:
+        self.controls.append((op, dict(payload or {})))
 
     async def aclose(self, *, notify_agent: bool = True) -> None:
         self.closes.append(notify_agent)
@@ -1031,6 +1036,100 @@ async def test_open_terminal_revokes_its_ticket_when_the_pty_cannot_open(
     assert fake_session.rows[0].result == "error"
     assert fake_session.commits == 1
     assert actions.sessions_for_host(HOST_ID) == []
+
+
+async def test_terminal_input_sends_one_pty_input_and_never_logs_the_keystrokes(
+    fake_registry: _FakeRegistry,
+    fake_session: _FakeSession,
+    host: Host,
+    actor: User,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """What the operator typed reaches the PTY's stdin and no log record."""
+    fake_registry.connected.add(HOST_ID)
+    response = await actions.open_terminal(fake_session, host, actor, 80, 24, now=NOW)
+    stream = fake_registry.next_stream
+    assert stream is not None
+    typed = "rm -rf / # unit-test keystrokes that must stay out of every log"
+
+    with caplog.at_level(logging.DEBUG, logger="app.services.actions"):
+        await actions.terminal_input(response.session_id, typed)
+
+    assert stream.controls == [("pty.input", {"data": typed})]
+    assert typed not in caplog.text
+    assert all(typed not in str(record.__dict__) for record in caplog.records)
+
+    # An empty chunk is a legitimate input frame — an xterm.js paste of nothing.
+    await actions.terminal_input(response.session_id, "")
+    assert stream.controls[-1] == ("pty.input", {"data": ""})
+
+
+async def test_terminal_input_refuses_a_non_string_and_an_unknown_session(
+    fake_registry: _FakeRegistry, fake_session: _FakeSession, host: Host, actor: User
+) -> None:
+    fake_registry.connected.add(HOST_ID)
+    response = await actions.open_terminal(fake_session, host, actor, 80, 24, now=NOW)
+    stream = fake_registry.next_stream
+    assert stream is not None
+
+    with pytest.raises(AppError) as invalid:
+        await actions.terminal_input(response.session_id, 5)  # type: ignore[arg-type]
+
+    assert invalid.value.code is ErrorCode.validation_error
+    assert invalid.value.status_code == 400
+    assert stream.controls == []
+
+    with pytest.raises(AppError) as missing:
+        await actions.terminal_input(OTHER_HOST_ID, "typed")
+
+    assert missing.value.code is ErrorCode.not_found
+    assert missing.value.status_code == 404
+    assert stream.controls == []
+
+
+async def test_terminal_resize_sends_the_validated_geometry(
+    fake_registry: _FakeRegistry, fake_session: _FakeSession, host: Host, actor: User
+) -> None:
+    fake_registry.connected.add(HOST_ID)
+    response = await actions.open_terminal(fake_session, host, actor, 80, 24, now=NOW)
+    stream = fake_registry.next_stream
+    assert stream is not None
+
+    await actions.terminal_resize(response.session_id, 132, 43)
+
+    assert stream.controls == [("pty.resize", {"cols": 132, "rows": 43})]
+
+
+@pytest.mark.parametrize(
+    ("cols", "rows"),
+    [(19, 24), (501, 24), (80, 4), (80, 201), (True, 24), (80, 24.0)],
+    ids=["cols-low", "cols-high", "rows-low", "rows-high", "bool-cols", "float-rows"],
+)
+async def test_terminal_resize_refuses_geometry_outside_the_pty_range(
+    fake_registry: _FakeRegistry,
+    fake_session: _FakeSession,
+    host: Host,
+    actor: User,
+    cols: Any,
+    rows: Any,
+) -> None:
+    fake_registry.connected.add(HOST_ID)
+    response = await actions.open_terminal(fake_session, host, actor, 80, 24, now=NOW)
+    stream = fake_registry.next_stream
+    assert stream is not None
+
+    with pytest.raises(AppError) as invalid:
+        await actions.terminal_resize(response.session_id, cols, rows)
+
+    assert invalid.value.code is ErrorCode.validation_error
+    assert invalid.value.status_code == 400
+    assert stream.controls == []
+
+    with pytest.raises(AppError) as missing:
+        await actions.terminal_resize(OTHER_HOST_ID, 80, 24)
+
+    assert missing.value.code is ErrorCode.not_found
+    assert missing.value.status_code == 404
 
 
 async def test_a_session_goes_idle_at_exactly_the_idle_timeout_and_is_reaped(

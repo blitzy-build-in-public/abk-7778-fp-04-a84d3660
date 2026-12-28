@@ -22,17 +22,19 @@ error goes out through the uniform envelope in :mod:`app.schemas.common`.
 Nothing here executes anything. What these models accept are validated values,
 not text (plan 0.4.3): a lifecycle action is one of three fixed verbs and an
 image reference is checked against the grammar plan 0.4.3 fixes before it can
-become a frame. No model carries a registry credential or an auth header,
-because the platform never manages registry credentials (plan 0.4.8, feature 3).
+become a frame. That check is the pull service's (``app.services.actions``), which
+records a refused reference ``denied``; :class:`ImagePullRequest` carries the
+reference rather than pre-empting the gate, because a model-level refusal happens
+inside request validation, where no audit row can be written. No model carries a
+registry credential or an auth header, because the platform never manages
+registry credentials (plan 0.4.8, feature 3).
 """
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-
-from app.schemas.common import AppError
+from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
     "ContainerActionRequest",
@@ -149,13 +151,38 @@ class ContainerActionResponse(BaseModel):
     audit_id: int
 
 
+# The published shape of an image reference (plan 0.4.3), attached to the request
+# model as a JSON-schema annotation and never as a ``Field`` constraint: pydantic
+# enforces a declared constraint *before* the handler runs, so a reference outside
+# the grammar would be refused inside request validation, where no audit row can be
+# written, and ``app.services.actions.pull_image`` — the one gate before the pull's
+# first frame, which records the refusal ``denied`` in ``host_actions`` — would never
+# see it (docs/api.md, plan 0.10.2). ``tests/unit/test_schemas_containers.py`` holds
+# this annotation equal to the allowlist's pattern and bound, so the OpenAPI document
+# stays truthful while the allowlist alone validates.
+_IMAGE_REFERENCE_SCHEMA: Final[dict[str, Any]] = {
+    "pattern": r"^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?(@sha256:[a-f0-9]{64})?$",
+    "minLength": 1,
+    "maxLength": 255,
+}
+_ImageReference = Annotated[str, Field(json_schema_extra=_IMAGE_REFERENCE_SCHEMA)]
+
+
 class ImagePullRequest(BaseModel):
     """Body of ``POST /api/v1/hosts/{id}/images/pull``.
 
-    Only the reference's **shape** is decided here: plan 0.4.3's grammar, which
-    on its own refuses whitespace, ``;``, ``$``, a backtick and a backslash, so a
-    reference carrying shell text never leaves the API (plan 0.4.3, 0.4.8
-    feature 3).
+    The reference travels as the operator sent it. The grammar plan 0.4.3 fixes is
+    applied by :func:`app.services.actions.pull_image`, the single gate before the
+    pull's first frame: a reference the grammar refuses — whitespace, ``;``, ``$``, a
+    backtick, a backslash, an empty or over-long string — never becomes a frame on the
+    host's channel, is answered ``validation_error`` and is recorded ``denied`` in
+    ``host_actions`` (plan 0.4.3, 0.4.8 feature 3). Judging it here would refuse the
+    same references one layer earlier, inside request validation, where no audit row
+    can be written and the refusal would leave the trail silent.
+
+    What this model still decides is that the reference is a string and that the body
+    carries no other member (the model is closed), so a request naming no reference at
+    all is a ``422`` from request validation rather than a pull attempt.
 
     Which registry a reference may name is the *host's* configuration rather
     than this model's or the control plane's: ``docker.registry_allowlist``
@@ -168,32 +195,11 @@ class ImagePullRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # The cap is the allowlist's own MAX_IMAGE_REFERENCE_LENGTH, stated on the
-    # field so the OpenAPI schema tells a client the bound the validator
-    # enforces.
-    reference: str = Field(min_length=1, max_length=255)
-
-    @field_validator("reference")
-    @classmethod
-    def _validate_reference(cls, value: str) -> str:
-        """Return the reference when it matches plan 0.4.3's grammar, else raise.
-
-        ``app.security.allowlist`` raises ``AppError``, which outside request
-        validation would be rendered as its own error shape. Converting the
-        failure to ``ValueError`` folds the allowlist's rule message into the
-        422 ``validation_error`` body every other field failure produces.
-
-        The import is made here rather than at module scope because
-        ``app.security.allowlist`` imports ``AppError`` from
-        ``app.schemas.common``, and a module-scope import would close that
-        cycle.
-        """
-        from app.security.allowlist import validate_image_reference
-
-        try:
-            return validate_image_reference(value)
-        except AppError as exc:
-            raise ValueError(exc.message) from exc
+    # The pattern and the cap are the allowlist's own, restated as schema
+    # annotations so the OpenAPI document tells a client the rule
+    # ``app.security.allowlist.validate_image_reference`` enforces in the pull
+    # service.
+    reference: _ImageReference
 
 
 class ContainerLogFrame(BaseModel):

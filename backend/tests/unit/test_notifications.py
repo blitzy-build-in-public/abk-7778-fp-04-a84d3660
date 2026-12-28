@@ -560,6 +560,9 @@ def test_public_surface_exposes_the_required_names() -> None:
         "sleeper",
         "monotonic",
         "alert_link",
+        "health",
+        "ChannelHealth",
+        "NotificationHealth",
     }
     assert required <= set(notifications.__all__)
     for name in required:
@@ -1205,12 +1208,139 @@ async def test_deliver_email_raises_permanent_for_a_five_hundred_reply(wire: Any
     assert "550" in str(raised.value)
 
 
-async def test_deliver_email_lets_a_temporary_reply_propagate(wire: Any) -> None:
-    temporary = aiosmtplib.SMTPResponseException(451, "4.3.0 try again")
+async def test_deliver_email_turns_a_temporary_reply_into_a_retryable_failure(wire: Any) -> None:
+    temporary = aiosmtplib.SMTPResponseException(451, "4.3.0 <alice@example.com> try later")
     wire(smtp=_SmtpStub(temporary))
 
-    with pytest.raises(aiosmtplib.SMTPResponseException):
+    with pytest.raises(notifications._RetryableFailure) as raised:
         await deliver_email(_job())
+
+    assert str(raised.value) == "smtp temporarily refused the message (451)"
+    assert "alice@example.com" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("error", "failure_type", "expected"),
+    [
+        (
+            aiosmtplib.SMTPRecipientsRefused(
+                [aiosmtplib.SMTPRecipientRefused(450, "4.2.1 <alice@example.com> busy", RECIPIENT)]
+            ),
+            notifications._RetryableFailure,
+            "smtp temporarily refused the recipients (450)",
+        ),
+        (
+            aiosmtplib.SMTPRecipientsRefused(
+                [aiosmtplib.SMTPRecipientRefused(552, "5.2.2 <alice@example.com> full", RECIPIENT)]
+            ),
+            notifications._PermanentFailure,
+            "smtp refused the message (552)",
+        ),
+        (
+            aiosmtplib.SMTPServerDisconnected(f"connection dropped after RCPT TO {RECIPIENT}"),
+            notifications._RetryableFailure,
+            "smtp delivery failed (SMTPServerDisconnected)",
+        ),
+    ],
+)
+async def test_deliver_email_reports_only_the_smtp_code_class(
+    wire: Any,
+    error: BaseException,
+    failure_type: type[BaseException],
+    expected: str,
+) -> None:
+    wire(smtp=_SmtpStub(error))
+
+    with pytest.raises(failure_type) as raised:
+        await deliver_email(_job())
+
+    assert str(raised.value) == expected
+    assert RECIPIENT not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (None, "delivery failed"),
+        (
+            aiosmtplib.SMTPResponseException(451, "4.3.0 <alice@example.com> try later"),
+            "smtp temporarily refused the message (451)",
+        ),
+        (
+            aiosmtplib.SMTPResponseException(554, "5.7.1 <alice@example.com> rejected"),
+            "smtp refused the message (554)",
+        ),
+        (
+            aiosmtplib.SMTPRecipientsRefused(
+                [aiosmtplib.SMTPRecipientRefused(450, "try later", "alice@example.com")]
+            ),
+            "smtp temporarily refused the recipients (450)",
+        ),
+        (
+            aiosmtplib.SMTPRecipientsRefused(
+                [
+                    aiosmtplib.SMTPRecipientRefused(452, "busy", "alice@example.com"),
+                    aiosmtplib.SMTPRecipientRefused(551, "no such user", "bob@example.com"),
+                ]
+            ),
+            "smtp refused the message (551)",
+        ),
+        (aiosmtplib.SMTPRecipientsRefused([]), "smtp temporarily refused the recipients"),
+        (
+            aiosmtplib.SMTPTimeoutError("timed out talking to the relay"),
+            "smtp delivery failed (SMTPTimeoutError)",
+        ),
+        (RuntimeError("   "), "RuntimeError"),
+        (RuntimeError(f"relay refused {WEBHOOK_URL}"), "relay refused ***"),
+    ],
+)
+def test_failure_text_never_renders_a_server_reply_or_an_address(
+    error: BaseException | None, expected: str
+) -> None:
+    text = notifications._failure_text(error)
+
+    assert text == expected
+    assert "alice@example.com" not in text
+    assert "bob@example.com" not in text
+    assert _WEBHOOK_PATH not in text
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            aiosmtplib.SMTPRecipientsRefused(
+                [aiosmtplib.SMTPRecipientRefused(450, "try later", "alice@example.com")]
+            ),
+            "smtp temporarily refused the recipients (450)",
+        ),
+        (
+            aiosmtplib.SMTPResponseException(451, "4.3.0 <alice@example.com> try later"),
+            "smtp temporarily refused the message (451)",
+        ),
+    ],
+)
+async def test_a_temporary_smtp_refusal_never_records_the_recipient_address(
+    wire: Any,
+    clock: _Clock,
+    caplog: pytest.LogCaptureFixture,
+    error: BaseException,
+    expected: str,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="app.services.notifications")
+    wiring = wire(smtp=_SmtpStub(*[error for _ in range(MAX_ATTEMPTS)]))
+
+    await notifications._process_job(await _queued_job(wiring, channel=EMAIL))
+
+    row = wiring.session.rows[0]
+    assert row.status == DeliveryStatus.failed
+    assert row.attempts == MAX_ATTEMPTS
+    assert row.error == expected
+    assert len(clock.delays) == MAX_ATTEMPTS - 1
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert warnings, "the failed delivery must still reach the WARNING log"
+    assert all("alice@example.com" not in record.getMessage() for record in warnings)
+    assert "alice@example.com" not in caplog.text
 
 
 async def test_deliver_slack_refuses_an_unconfigured_channel(wire: Any) -> None:
@@ -1875,3 +2005,215 @@ def test_module_imports_without_configuration_or_the_transport_layer() -> None:
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+# --------------------------------------------------------------------------- health
+
+
+async def test_health_reports_every_channel_down_before_the_workers_start(wire: Any) -> None:
+    wire()
+
+    report = notifications.health()
+
+    assert report.ok is False
+    assert list(report.channels) == list(CHANNELS)
+    for channel in CHANNELS:
+        state = report.channels[channel]
+        assert state.channel == channel
+        assert state.enabled is True
+        assert state.worker_running is False
+        assert state.queue_depth == 0
+        assert state.queue_size == QUEUE_SIZE
+        assert state.breaker_failures == 0
+        assert state.breaker_open is False
+        assert state.breaker_open_seconds == 0.0
+        assert state.last_failure_at is None
+        assert state.last_error is None
+    assert report.detail == "email dispatcher is not running; slack dispatcher is not running"
+    assert report.last_failure_at is None
+    assert report.last_error is None
+
+
+async def test_health_reports_running_workers_and_the_queue_depth(wire: Any) -> None:
+    wiring = wire()
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        value=93.2,
+        now=NOW,
+    )
+    assert notifications.health().channels[EMAIL].queue_depth == 1
+
+    await notifications.start()
+
+    running = notifications.health()
+    assert running.ok is True
+    assert running.detail == "email and slack notification dispatchers running"
+    assert {channel: state.worker_running for channel, state in running.channels.items()} == {
+        EMAIL: True,
+        SLACK: True,
+    }
+    assert running.channels[EMAIL].queue_depth == 1
+    assert running.channels[EMAIL].queue_size == QUEUE_SIZE
+    assert running.channels[SLACK].queue_depth == 0
+
+    await notifications.stop()
+
+    stopped = notifications.health()
+    assert stopped.ok is False
+    assert {channel: state.worker_running for channel, state in stopped.channels.items()} == {
+        EMAIL: False,
+        SLACK: False,
+    }
+
+
+async def test_health_reports_an_open_circuit_breaker(wire: Any, clock: _Clock) -> None:
+    wiring = wire()
+    wiring.slack.responses[:] = [
+        _FakeResponse(500) for _ in range(BREAKER_THRESHOLD * MAX_ATTEMPTS)
+    ]
+
+    for _ in range(BREAKER_THRESHOLD):
+        await notifications._process_job(await _queued_job(wiring, channel=SLACK))
+
+    report = notifications.health()
+
+    slack_state = report.channels[SLACK]
+    assert slack_state.breaker_open is True
+    assert slack_state.breaker_open_seconds == BREAKER_COOLDOWN_SECONDS
+    assert slack_state.breaker_failures == BREAKER_THRESHOLD
+    assert report.channels[EMAIL].breaker_open is False
+    assert report.channels[EMAIL].breaker_open_seconds == 0.0
+    assert report.channels[EMAIL].breaker_failures == 0
+    assert report.ok is False
+    assert "slack circuit breaker is open" in report.detail
+
+
+async def test_health_reports_a_channel_failure_and_a_later_success_clears_it(wire: Any) -> None:
+    wiring = wire()
+    wiring.slack.responses[:] = [_FakeResponse(500) for _ in range(MAX_ATTEMPTS)]
+    await notifications._process_job(await _queued_job(wiring, channel=SLACK))
+
+    failed = notifications.health()
+    slack_state = failed.channels[SLACK]
+    assert failed.ok is False
+    assert slack_state.last_error == "slack webhook answered 500"
+    assert slack_state.last_failure_at is not None
+    assert failed.last_error == slack_state.last_error
+    assert failed.last_failure_at == slack_state.last_failure_at
+    assert failed.channels[EMAIL].last_error is None
+    assert failed.channels[EMAIL].last_failure_at is None
+    assert failed.detail == (
+        "email dispatcher is not running; "
+        "slack dispatcher is not running; "
+        "slack delivery failed: slack webhook answered 500"
+    )
+
+    await notifications.start()
+    assert notifications.health().detail == "slack delivery failed: slack webhook answered 500"
+    await notifications.stop()
+
+    wiring.slack.responses[:] = [_FakeResponse(200)]
+    await notifications._process_job(await _queued_job(wiring, channel=SLACK))
+    await notifications.start()
+
+    cleared = notifications.health()
+    assert cleared.channels[SLACK].last_error is None
+    assert cleared.channels[SLACK].last_failure_at is None
+    assert cleared.last_error is None
+    assert cleared.last_failure_at is None
+    assert cleared.ok is True
+    assert cleared.detail == "email and slack notification dispatchers running"
+    await notifications.stop()
+
+
+async def test_health_reports_a_delivery_whose_channel_queue_was_full(
+    wire: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wiring = wire()
+    monkeypatch.setitem(notifications._queues, EMAIL, asyncio.Queue(maxsize=1))
+    notifications._queues[EMAIL].put_nowait(_job())
+
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+
+    report = notifications.health()
+    state = report.channels[EMAIL]
+    assert state.last_error == "queue_full"
+    assert state.last_failure_at is not None
+    assert state.queue_depth == 1
+    assert state.queue_size == QUEUE_SIZE
+    assert report.ok is False
+    assert report.last_error == "queue_full"
+    assert "email delivery failed: queue_full" in report.detail
+
+
+async def test_health_treats_a_disabled_channel_as_configured_off(wire: Any) -> None:
+    wire(settings=_settings(slack_channel_enabled=False, slack_webhook_url=None))
+    await notifications.start()
+
+    report = notifications.health()
+
+    assert report.channels[SLACK].enabled is False
+    assert report.channels[SLACK].worker_running is False
+    assert report.channels[EMAIL].enabled is True
+    assert report.channels[EMAIL].worker_running is True
+    assert report.ok is True
+    assert report.detail == "email notification dispatcher running"
+    await notifications.stop()
+
+
+async def test_health_with_no_channel_configured_is_ok_and_says_so(wire: Any) -> None:
+    wire(
+        settings=_settings(
+            smtp_host=None,
+            smtp_from=None,
+            email_channel_enabled=False,
+            slack_webhook_url=None,
+            slack_channel_enabled=False,
+        )
+    )
+
+    report = notifications.health()
+
+    assert report.ok is True
+    assert report.detail == "no notification channel is configured"
+    assert {channel: state.enabled for channel, state in report.channels.items()} == {
+        EMAIL: False,
+        SLACK: False,
+    }
+
+
+async def test_health_never_carries_a_secret(wire: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _real_settings(monkeypatch)
+    wiring = wire(settings=settings)
+    wiring.slack.responses[:] = [
+        httpx.ConnectError(f"failed to connect to {WEBHOOK_URL}") for _ in range(MAX_ATTEMPTS)
+    ]
+    wiring.smtp.responses[:] = [
+        RuntimeError(f"relay refused {WEBHOOK_URL} with {SMTP_PASSWORD}")
+        for _ in range(MAX_ATTEMPTS)
+    ]
+
+    slack_job = await _queued_job(wiring, channel=SLACK)
+    email_job = await _queued_job(wiring, channel=EMAIL)
+    await notifications._process_job(slack_job)
+    await notifications._process_job(email_job)
+
+    report = notifications.health()
+    rendered = repr(report)
+
+    assert report.channels[SLACK].last_error == "slack webhook request failed (ConnectError)"
+    assert report.channels[EMAIL].last_error == "relay refused *** with ***"
+    assert WEBHOOK_URL not in rendered
+    assert _WEBHOOK_PATH not in rendered
+    assert SMTP_PASSWORD not in rendered

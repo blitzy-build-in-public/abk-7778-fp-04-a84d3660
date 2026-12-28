@@ -2,13 +2,14 @@
 
 This module enforces the rule the privileged-surface design rests on (AAP 0.4.3,
 0.4.7): a privileged operation takes a **validated value, not text**. A container
-operation may name only a container id, an image pull only a reference from an
-allowlisted registry, a deployment only a configured target plus a revision, a
-log tail only a path inside an administrator's root. **Nothing here executes
-anything** — every function is a pure predicate over a string or a number that
-returns the accepted value (normalised where noted) or raises
-:class:`app.schemas.common.AppError`. Callers use the return value, never the
-raw input.
+operation may name only a container id, an image pull only a reference matching
+the plan's image-reference grammar (which registry a host allows is that host's
+own ``docker.registry_allowlist``, enforced by the agent), a deployment only a
+configured target plus a revision, a log tail only a path inside an
+administrator's root. **Nothing here executes anything** — every function is a
+pure predicate over a string or a number that returns the accepted value
+(normalised where noted) or raises :class:`app.schemas.common.AppError`.
+Callers use the return value, never the raw input.
 
 Two rules govern every rejection, and they are why the messages below are
 module constants rather than f-strings:
@@ -127,8 +128,8 @@ DEFAULT_REGISTRIES: Final[tuple[str, ...]] = ("docker.io",)
 # ``index.docker.io`` the historical one and ``registry-1.docker.io`` the API
 # endpoint the daemon actually calls — so an allowlist entry naming any of them
 # admits a reference naming any other. The spellings are the agent's
-# (``internal/docker/allowlist.go``'s ``registryAliases``), so the two gates
-# fold the same names onto one registry.
+# (``internal/docker/allowlist.go``'s ``registryAliases``), so this validator and
+# the agent fold the same names onto one registry.
 _DOCKER_HUB_ALIASES: Final[dict[str, str]] = {
     "docker.io": DEFAULT_REGISTRIES[0],
     "index.docker.io": DEFAULT_REGISTRIES[0],
@@ -421,8 +422,12 @@ def validate_registry(reference: str, allowed: Sequence[str] = DEFAULT_REGISTRIE
 
     :func:`validate_image_reference` runs first, so a malformed reference never
     reaches the parser. An administrator widens ``registry_allowlist`` per host
-    in the agent configuration (AAP 0.4.2); this list is that same default
-    applied at the API edge, not a second policy the agent could disagree with.
+    in the agent configuration (AAP 0.4.2) and the agent enforces that list:
+    the control plane holds no copy of it, so nothing under ``app`` calls this
+    on the request path. It stays as the reviewed mirror of the rule the agent
+    applies (``internal/docker/allowlist.go``), folding Docker Hub's spellings
+    and defaulting to :data:`DEFAULT_REGISTRIES`, for a caller handed a concrete
+    list — the two sides then canonicalise the same names the same way.
     """
     validated = validate_image_reference(reference)
     # The digest and the tag are not part of the path, so only the name portion

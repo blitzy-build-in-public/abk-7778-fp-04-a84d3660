@@ -28,14 +28,20 @@ Exactly four spellings, no wildcard, no regex and no nested namespace (plan 0.4.
 Anything else is refused rather than guessed at: a topic is a routing key a browser
 names, and the hub cannot know what an unfamiliar spelling was meant to select.
 
-Message types published by other services
------------------------------------------
-The hub publishes nothing of its own but :data:`LAGGED_TYPE`. The senders own these
-names, and the list is the contract they share (plan 0.4.5)::
+Message types on the dashboard stream
+-------------------------------------
+The eight envelope types the dashboard stream carries are fixed by plan 0.4.5, and
+the senders share them with the browser. Each is published through :func:`publish`
+on behalf of another service, except :data:`LAGGED_TYPE` — the eighth name in the
+list — which the hub itself builds when a connection's queue overflows::
 
     host.status        host.metric_summary    alert.state
     alert.event        service.health         deployment.status
-    action.result      stream.closed
+    action.result      stream.lagged
+
+``stream.closed`` is not one of them: it is the interactive-terminal termination
+signal plan 0.4.5 describes — the terminal socket's ``closed`` frame carrying
+``reason: host_restarted`` — and it never travels on the dashboard hub.
 
 A payload carries ids, states, numbers and short summaries only. No token, webhook
 URL, SMTP credential or raw request body is ever placed in one (plan 0.4.7), and no

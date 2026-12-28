@@ -14,9 +14,11 @@ socket:
   writes one ``host_actions`` row with ``ok`` and a duration;
 * an id that is not on *that* host, a malformed id and a verb outside the map are
   refused before any frame, the first two audited as ``denied``;
-* an image pull is refused for a reference the grammar rejects and for a registry
-  off the allowlist, both audited ``denied``, and an accepted pull streams progress
-  frames and completes its single audit row with the resolved digest;
+* an image pull is refused for a reference the grammar rejects, audited ``denied``,
+  while a reference naming a registry other than docker.io is accepted at the API
+  edge — the host's ``docker.registry_allowlist`` is agent configuration, so the
+  agent decides — opens the pull stream and completes its single audit row with the
+  resolved digest;
 * a terminal session returns an id, a path, a ticket bound to that session and an
   expiry, sends one ``pty.open`` with the requested geometry, audits one
   ``terminal.session`` row containing the geometry and nothing typed, refuses a
@@ -39,7 +41,6 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -591,24 +592,21 @@ async def test_agent_offline_is_audited_as_an_error_and_another_host_still_answe
 
 
 @pytest.mark.parametrize(
-    ("reference", "reason"),
+    "reference",
     [
-        ("nginx; rm -rf /", "invalid_image_reference"),
-        ("nginx latest", "invalid_image_reference"),
-        ("nginx/../etc", "invalid_image_reference"),
-        ("ghcr.io/owner/app:1.0", "registry_not_allowed"),
-        ("quay.io/team/app", "registry_not_allowed"),
+        "nginx; rm -rf /",
+        "nginx latest",
+        "nginx/../etc",
     ],
 )
-async def test_pull_image_refuses_an_unacceptable_reference(
+async def test_pull_image_refuses_a_malformed_reference(
     fake_registry: _FakeRegistry,
     fake_session: _FakeSession,
     host: Host,
     actor: User,
     reference: str,
-    reason: str,
 ) -> None:
-    """A reference carrying shell text or naming another registry is audited denied."""
+    """A reference the plan's grammar rejects is audited denied and opens no stream."""
     fake_registry.connected.add(HOST_ID)
 
     with pytest.raises(AppError) as raised:
@@ -619,7 +617,7 @@ async def test_pull_image_refuses_an_unacceptable_reference(
     row = fake_session.rows[0]
     assert row.action == "image.pull"
     assert row.result == "denied"
-    assert row.error == reason
+    assert row.error == "invalid_image_reference"
     assert row.duration_ms == 0
     assert fake_session.commits == 1
 
@@ -741,51 +739,46 @@ async def test_pull_image_audits_an_offline_host_as_an_error(
     assert fake_session.commits == 1
 
 
-async def test_registry_allowlist_falls_back_to_the_default_when_no_setting_exists(
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "ghcr.io/owner/app:1.0",
+        "quay.io/team/app",
+        "registry.example.com/team/app:2.0",
+    ],
+)
+async def test_pull_image_accepts_a_registry_the_host_may_allow(
     fake_registry: _FakeRegistry,
     fake_session: _FakeSession,
     host: Host,
     actor: User,
-    monkeypatch: pytest.MonkeyPatch,
+    reference: str,
 ) -> None:
-    """An unreadable configuration refuses everything but the default registry."""
+    """The registry allowlist is the host's agent configuration, not an API gate.
+
+    An administrator widens ``docker.registry_allowlist`` per host in the agent's
+    own configuration (plan 0.4.2), which the control plane holds no copy of, so a
+    reference naming a registry other than docker.io opens the pull stream and
+    leaves the decision to the agent's own allowlist before any daemon call.
+    """
     fake_registry.connected.add(HOST_ID)
     fake_registry.next_stream = _FakeStream(_stream_data({"digest": DIGEST}))
 
-    def _unconfigured() -> Any:
-        raise RuntimeError("FLEETVIEW_JWT_SECRET is unset")
+    pull = await actions.pull_image(fake_session, host, reference, actor, now=NOW)
+    frames = [frame async for frame in pull]
 
-    monkeypatch.setattr(actions, "get_settings", _unconfigured)
-    with pytest.raises(AppError) as refused:
-        await actions.pull_image(fake_session, host, "ghcr.io/owner/app:1.0", actor, now=NOW)
-    assert refused.value.code is ErrorCode.validation_error
-    assert fake_session.rows[0].error == "registry_not_allowed"
-
-    pull = await actions.pull_image(fake_session, host, "nginx:latest", actor, now=NOW)
-    assert [frame.type async for frame in pull] == ["done"]
-
-
-async def test_registry_allowlist_reads_a_configured_list_when_present(
-    fake_registry: _FakeRegistry,
-    fake_session: _FakeSession,
-    host: Host,
-    actor: User,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_registry.connected.add(HOST_ID)
-    fake_registry.next_stream = _FakeStream(_stream_data({"digest": DIGEST}))
-    monkeypatch.setattr(
-        actions,
-        "get_settings",
-        lambda: SimpleNamespace(image_registry_allowlist=["ghcr.io"]),
-    )
-
-    with pytest.raises(AppError) as refused:
-        await actions.pull_image(fake_session, host, "nginx:latest", actor, now=NOW)
-    assert refused.value.code is ErrorCode.validation_error
-
-    pull = await actions.pull_image(fake_session, host, "ghcr.io/owner/app:1.0", actor, now=NOW)
-    assert [frame.type async for frame in pull] == ["done"]
+    assert fake_registry.stream_ops == ["docker.pull"]
+    assert fake_registry.streams_opened[0][1].payload == {
+        "op": "docker.pull",
+        "reference": reference,
+    }
+    assert [frame.type for frame in frames] == ["done"]
+    assert pull.reference == reference
+    opened = fake_session.rows[0]
+    assert opened.action == "image.pull"
+    assert opened.result == "ok"
+    assert opened.duration_ms is None
+    assert f"reference={reference}" in opened.args_summary
 
 
 # ------------------------------------------------------------------ container logs

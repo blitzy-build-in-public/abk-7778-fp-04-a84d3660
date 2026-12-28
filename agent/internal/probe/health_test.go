@@ -1,14 +1,19 @@
 package probe
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	gcommon "github.com/shirou/gopsutil/v4/common"
 	"github.com/shirou/gopsutil/v4/process"
 )
 
@@ -144,8 +150,11 @@ func TestRunCancelledContextReportsEveryCheckDown(t *testing.T) {
 				if results[i].Status != StatusDown {
 					t.Errorf("results[%d] = %+v, want %s", i, results[i], StatusDown)
 				}
-				if results[i].Detail != detailContextCancelled && results[i].Detail != detailDeadlineExceeded {
-					t.Errorf("results[%d] = %+v, want detail %s or %s", i, results[i], detailContextCancelled, detailDeadlineExceeded)
+				// A context that had already ended is a cancellation, never the
+				// guard timer's deadline_exceeded: accepting either code would
+				// let a run that labelled a cancelled probe as a hung one pass.
+				if results[i].Detail != detailContextCancelled {
+					t.Errorf("results[%d] = %+v, want detail %s", i, results[i], detailContextCancelled)
 				}
 				if results[i].Name != list.checks[i].Name {
 					t.Errorf("results[%d].Name = %q, want %q", i, results[i].Name, list.checks[i].Name)
@@ -884,6 +893,43 @@ func TestProbeProcessReportsACancelledContext(t *testing.T) {
 	}
 }
 
+// TestProbeProcessReportsAnEnumerationFailure covers both arms of a failed
+// process-table read: a table that cannot be opened is reported down with
+// enumeration_failed — the detail no other probe path produces, so an operator
+// can tell a broken host from a service that is not running — and the same
+// unreadable table on a check whose context has already ended reports the
+// cancellation it is, so an aborted probe is not mistaken for that fault.
+//
+// The table is unreadable because gopsutil is pointed at a path that does not
+// exist through its own context override, which is the only seam this package
+// has for it: probeProcess reads the real /proc otherwise.
+func TestProbeProcessReportsAnEnumerationFailure(t *testing.T) {
+	t.Parallel()
+
+	absentRoot := filepath.Join(t.TempDir(), "absent-proc-root")
+	ctx := context.WithValue(context.Background(), gcommon.EnvKey, gcommon.EnvMap{
+		gcommon.HostProcEnvKey: absentRoot,
+	})
+
+	result := runCheck(ctx, Check{ID: "proc", Name: "enumeration", Kind: KindProcess, Target: "nginx"}, newHTTPClient())
+	if result.Status != StatusDown || result.Detail != detailEnumerationFailed {
+		t.Errorf("process check on an unreadable process table = %+v, want %s/%s", result, StatusDown, detailEnumerationFailed)
+	}
+	if result.Name != "enumeration" {
+		t.Errorf("process check on an unreadable process table Name = %q, want the check's name", result.Name)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	result = runCheck(cancelled, Check{ID: "proc-cancelled", Kind: KindProcess, Target: "nginx"}, newHTTPClient())
+	if result.Status != StatusDown || result.Detail != detailContextCancelled {
+		t.Errorf("cancelled process check on an unreadable process table = %+v, want %s/%s", result, StatusDown, detailContextCancelled)
+	}
+	if result.Name != "proc-cancelled" {
+		t.Errorf("cancelled process check Name = %q, want the check's id", result.Name)
+	}
+}
+
 // TestProcessMatchesReadsNameExeAndArgv covers the three places a process name
 // can appear: a nil process matches nothing, this process matches its own name,
 // and a name it does not carry fails all three comparisons.
@@ -908,6 +954,256 @@ func TestProcessMatchesReadsNameExeAndArgv(t *testing.T) {
 	}
 	if processMatches(ctx, self, "fleetview-probe-absent-process") {
 		t.Error("processMatches(self, absent name) = true, want false")
+	}
+}
+
+// probeHelperMarker is the environment marker that turns a re-executed test
+// binary into the helper process the long-name matching test starts. It is set
+// only on that child's environment, never in this process and never through the
+// environment of this process's own tests.
+const probeHelperMarker = "FLEETVIEW_PROBE_HELPER"
+
+// probeHelperReady is what the helper prints once it is running its own code.
+// The test waits for this line rather than for a delay: before exec completes
+// the child still carries the parent's comm, executable and command line, so a
+// test that only slept could read the wrong process and prove nothing.
+const probeHelperReady = "fleetview-probe-helper-ready"
+
+// probeHelperLifetime bounds how long the helper lives. Its parent kills it at
+// the end of the test, so this is only the ceiling that keeps a stray child
+// from outliving a parent that died before its cleanup ran.
+const probeHelperLifetime = 30 * time.Second
+
+// probeHelperStartBound is how long the test waits for the helper's ready line
+// before giving up. Starting a binary on a loaded host takes a fraction of a
+// second, so this bound only fires when the exec itself failed.
+const probeHelperStartBound = 30 * time.Second
+
+// TestProbeHelperProcess is the body of the helper process, not a test of this
+// package: the long-name matching test re-executes the test binary with
+// probeHelperMarker set, and this test then reports ready on stdout and sleeps
+// until its parent kills it. An ordinary run never sets the marker, so it skips
+// and can never delay the suite.
+func TestProbeHelperProcess(t *testing.T) {
+	if os.Getenv(probeHelperMarker) != "1" {
+		t.Skip("helper process body: re-executed by TestProbeProcessMatchesLongNamesThroughExeAndArgv0 only")
+	}
+	// Written straight to stdout, which is the pipe the parent reads: the
+	// child's own testing.T never reports, because the parent kills it.
+	fmt.Fprintln(os.Stdout, probeHelperReady)
+	time.Sleep(probeHelperLifetime)
+}
+
+// copyExecutable writes a runnable copy of exe into the test's temporary
+// directory under name, so a child process can be started from a file whose
+// basename the test chooses. The kernel takes comm and /proc/pid/exe from the
+// executed file, so copying is the only way to give a process an executable
+// name longer than comm can hold.
+func copyExecutable(t *testing.T, exe, name string) string {
+	t.Helper()
+
+	src, err := os.Open(exe)
+	if err != nil {
+		t.Fatalf("open %q: %v", exe, err)
+	}
+	defer src.Close()
+
+	dest := filepath.Join(t.TempDir(), name)
+	dst, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if err != nil {
+		t.Fatalf("create %q: %v", dest, err)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		t.Fatalf("copy %q to %q: %v", exe, dest, err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatalf("close %q: %v", dest, err)
+	}
+	return dest
+}
+
+// startProbeHelper starts a re-executed test binary as a child process whose
+// executable path and argv[0] the caller chooses, and returns a handle on that
+// child once its exec has completed. The child is killed and reaped when the
+// test ends, so no helper outlives its test.
+func startProbeHelper(t *testing.T, exePath, argv0 string) *process.Process {
+	t.Helper()
+
+	cmd := exec.Command(exePath, "-test.run=^TestProbeHelperProcess$")
+	// cmd.Path keeps naming the file to execute while Args[0] becomes the
+	// argv the child sees, which is what makes the two arms of processMatches
+	// separable: the kernel reads comm and /proc/pid/exe from the executed
+	// file and cmdline[0] from argv.
+	cmd.Args[0] = argv0
+	cmd.Env = append(os.Environ(), probeHelperMarker+"=1")
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("helper %q stdout pipe: %v", exePath, err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper %q with argv[0] %q: %v", exePath, argv0, err)
+	}
+	t.Cleanup(func() {
+		// Kill, then Wait rather than Process.Wait: Wait also closes the
+		// stdout pipe this process holds, so neither the pipe nor the child
+		// outlives the test.
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	// The ready line can only come from the exec'd image, so reading it is the
+	// point at which /proc/<pid> belongs to the helper. Lines before it are
+	// skipped, because the child's runtime may write its own output first.
+	ready := make(chan bool, 1)
+	go func() {
+		reader := bufio.NewReader(stdout)
+		for {
+			line, err := reader.ReadString('\n')
+			if strings.TrimSpace(line) == probeHelperReady {
+				ready <- true
+				return
+			}
+			if err != nil {
+				ready <- false
+				return
+			}
+		}
+	}()
+	select {
+	case ok := <-ready:
+		if !ok {
+			t.Fatalf("helper %q with argv[0] %q exited before reporting ready", exePath, argv0)
+		}
+	case <-time.After(probeHelperStartBound):
+		t.Fatalf("helper %q with argv[0] %q did not report ready within %s", exePath, argv0, probeHelperStartBound)
+	}
+
+	child, err := process.NewProcess(int32(cmd.Process.Pid))
+	if err != nil {
+		t.Fatalf("process.NewProcess(%d): %v", cmd.Process.Pid, err)
+	}
+	return child
+}
+
+// TestProbeProcessMatchesLongNamesThroughExeAndArgv0 covers the two arms of
+// processMatches that a name longer than the kernel's 15-character comm field
+// depends on: one child process matches only through the executable's basename
+// and another only through argv[0], and each answers ok. Linux truncates comm,
+// so a "process not running" rule naming a long process would match nothing and
+// fire on a running service if either arm regressed; each case proves which arm
+// matched by asserting the other two attributes do not carry the target.
+func TestProbeProcessMatchesLongNamesThroughExeAndArgv0(t *testing.T) {
+	t.Parallel()
+
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable(): %v", err)
+	}
+
+	// Both targets are longer than comm can hold, so neither can ever match
+	// through NameWithContext.
+	const (
+		exeTarget   = "fleetview-probe-exe-only-target"
+		argv0Target = "fleetview-probe-argv0-only-target"
+		otherName   = "fleetview-probe-argv0-other"
+	)
+
+	cases := []struct {
+		name     string
+		exePath  string
+		argv0    string
+		target   string
+		matchArm string
+	}{
+		{
+			// The copied binary runs under a name longer than comm holds, with
+			// a different argv[0]: comm keeps the first 15 characters of the
+			// copied name ("fleetview-probe") and argv[0] is otherName, so only
+			// the executable's basename can carry the target.
+			name:     "executable basename",
+			exePath:  copyExecutable(t, selfExe, exeTarget),
+			argv0:    otherName,
+			target:   exeTarget,
+			matchArm: "exe",
+		},
+		{
+			// The test binary itself under a long argv[0]: comm and
+			// /proc/<pid>/exe keep the test binary's own names, so only argv[0]
+			// can carry the target.
+			name:     "argv0 basename",
+			exePath:  selfExe,
+			argv0:    filepath.Join(t.TempDir(), argv0Target),
+			target:   argv0Target,
+			matchArm: "argv0",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			child := startProbeHelper(t, tc.exePath, tc.argv0)
+			pid := child.Pid
+
+			comm, err := child.NameWithContext(ctx)
+			if err != nil {
+				t.Fatalf("NameWithContext(%d): %v", pid, err)
+			}
+			exe, err := child.ExeWithContext(ctx)
+			if err != nil {
+				t.Fatalf("ExeWithContext(%d): %v", pid, err)
+			}
+			argv, err := child.CmdlineSliceWithContext(ctx)
+			if err != nil {
+				t.Fatalf("CmdlineSliceWithContext(%d): %v", pid, err)
+			}
+			if len(argv) == 0 || argv[0] == "" {
+				t.Fatalf("CmdlineSliceWithContext(%d) = %v, want a non-empty argv[0]", pid, argv)
+			}
+
+			// comm must never carry a target this long: if it did, the case
+			// would pass through the arm it is meant to exclude.
+			if comm == tc.target {
+				t.Fatalf("helper %d reports comm %q equal to the target, so the comm arm matches and this case proves nothing", pid, comm)
+			}
+			exeBase := path.Base(exe)
+			argv0Base := path.Base(argv[0])
+			switch tc.matchArm {
+			case "exe":
+				if exeBase != tc.target {
+					t.Fatalf("helper %d executable basename = %q, want %q", pid, exeBase, tc.target)
+				}
+				if argv0Base == tc.target {
+					t.Fatalf("helper %d argv[0] basename = %q equals the target, so the argv[0] arm matches too and this case proves nothing", pid, argv0Base)
+				}
+			case "argv0":
+				if argv0Base != tc.target {
+					t.Fatalf("helper %d argv[0] basename = %q, want %q", pid, argv0Base, tc.target)
+				}
+				if exeBase == tc.target {
+					t.Fatalf("helper %d executable basename = %q equals the target, so the exe arm matches too and this case proves nothing", pid, exeBase)
+				}
+			}
+
+			if !processMatches(ctx, child, tc.target) {
+				t.Errorf("processMatches(%d, %q) = false, want true: only the %s arm carries the target", pid, tc.target, tc.matchArm)
+			}
+			result := runCheck(ctx, Check{ID: tc.name, Kind: KindProcess, Target: tc.target}, newHTTPClient())
+			if result.Status != StatusOK || result.Detail != "" {
+				t.Errorf("probe of long-named process %q = %+v, want %s with an empty detail", tc.target, result, StatusOK)
+			}
+			if result.Name != tc.name {
+				t.Errorf("probe of %q Name = %q, want the check's id %q", tc.target, result.Name, tc.name)
+			}
+		})
+	}
+
+	// A long target that names nothing still fails all three arms, so the two
+	// matches above are not a blanket "any long name matches".
+	absent := "fleetview-probe-absent-long-process-name"
+	result := runCheck(context.Background(), Check{ID: "absent-long", Kind: KindProcess, Target: absent}, newHTTPClient())
+	if result.Status != StatusDown || result.Detail != detailProcessNotFound {
+		t.Errorf("probe of absent long name %q = %+v, want %s/%s", absent, result, StatusDown, detailProcessNotFound)
 	}
 }
 
@@ -1015,6 +1311,129 @@ func TestRunAbortsMidFlightAndReportsEveryCheckDown(t *testing.T) {
 		}
 		if results[i].Status != StatusOK && results[i].Detail == "" {
 			t.Errorf("results[%d] = %+v, want a detail explaining the failure", i, results[i])
+		}
+	}
+}
+
+// fifoReleaseOnce returns a function that opens the FIFO at path for writing
+// and closes it again, which is what ends the blocking open a probe worker is
+// stuck in. It runs at most once and is safe to call from a cleanup, so a
+// failed assertion in the test that owns the FIFO cannot leave that worker
+// blocked for the life of the test binary.
+func fifoReleaseOnce(t *testing.T, path string) func() {
+	t.Helper()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			// Opening for writing pairs with the worker's blocked read-open:
+			// the two opens complete together, and the worker's attempt to
+			// list the FIFO as a process table then fails, because a FIFO is
+			// not a directory.
+			writer, err := os.OpenFile(path, os.O_WRONLY, 0)
+			if err != nil {
+				t.Logf("release the blocked probe on %q: %v", path, err)
+				return
+			}
+			_ = writer.Close()
+		})
+	}
+}
+
+// TestRunGuardEndsARunWhoseProbeOutlivesItsTimeout proves Run's guard timer is
+// what ends a run whose check outlives its own timeout: the check is reported
+// down with the guard's own detail, and the run returns at the guard instead of
+// waiting for the probe.
+//
+// Why a FIFO as the process table: every probe path in this package honours its
+// context, so no ordinary check can outlive the timeout runCheck derives for
+// it. Opening a FIFO for reading blocks in the kernel until a writer opens it
+// and ignores the context deadline, which is what makes a real KindProcess
+// check block past its timeout when gopsutil is pointed at the FIFO through the
+// context override it reads the process table from.
+func TestRunGuardEndsARunWhoseProbeOutlivesItsTimeout(t *testing.T) {
+	t.Parallel()
+
+	blockedRoot := filepath.Join(t.TempDir(), "blocked-proc-root")
+	if err := syscall.Mkfifo(blockedRoot, 0o600); err != nil {
+		t.Fatalf("mkfifo %q: %v", blockedRoot, err)
+	}
+	release := fifoReleaseOnce(t, blockedRoot)
+	// Registered after TempDir, so it runs before it: the worker is unblocked
+	// while the FIFO it is opening still exists.
+	t.Cleanup(release)
+
+	ctx := context.WithValue(context.Background(), gcommon.EnvKey, gcommon.EnvMap{
+		gcommon.HostProcEnvKey: blockedRoot,
+	})
+
+	const timeout = 500 * time.Millisecond
+	check := Check{ID: "blocked-proc", Name: "blocked proc", Kind: KindProcess, Target: "nginx", Timeout: timeout}
+
+	started := time.Now()
+	results := Run(ctx, []Check{check})
+	elapsed := time.Since(started)
+	// Let the worker's open return, so its goroutine ends here rather than
+	// outliving the test.
+	release()
+
+	if len(results) != 1 {
+		t.Fatalf("Run returned %d results for 1 check", len(results))
+	}
+	// The guard fires one check timeout plus guardMargin after the run starts,
+	// so a run that ended sooner was not ended by the guard.
+	if elapsed < timeout+guardMargin {
+		t.Errorf("run of a blocked check ended after %s, want at least %s: the guard is what ends a probe stuck past its timeout", elapsed, timeout+guardMargin)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("run of a blocked check took %s, want the guard to end it promptly", elapsed)
+	}
+	if results[0].Status != StatusDown || results[0].Detail != detailDeadlineExceeded {
+		t.Errorf("results[0] = %+v, want %s/%s", results[0], StatusDown, detailDeadlineExceeded)
+	}
+	if results[0].Name != check.Name {
+		t.Errorf("results[0].Name = %q, want %q", results[0].Name, check.Name)
+	}
+	t.Logf("guard ended the run after %s: %s/%s", elapsed, results[0].Status, results[0].Detail)
+}
+
+// cancelledWithoutDone is a context.Context that reports itself cancelled while
+// its Done channel is nil. Run reads both: the done branch consults ctx.Err()
+// and the cancellation branch waits on ctx.Done(), and Go's select picks at
+// random between two ready cases, so a real cancellation cannot pin which
+// branch reports the abort. With Done nil the done branch is the only ready
+// case, which is what lets a test produce the cancelled detail from that branch
+// alone.
+type cancelledWithoutDone struct{}
+
+func (cancelledWithoutDone) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (cancelledWithoutDone) Done() <-chan struct{}       { return nil }
+func (cancelledWithoutDone) Err() error                  { return context.Canceled }
+func (cancelledWithoutDone) Value(any) any               { return nil }
+
+// TestRunDoneBranchReportsACancelledContext covers the other half of Run's abort
+// handling: a run whose workers left every check unpublished because the context
+// was already cancelled is reported down as cancelled for each check, with the
+// check's name, when the done branch is the only case ready.
+func TestRunDoneBranchReportsACancelledContext(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := loadServer(t, time.Millisecond)
+	checks := httpChecks(4, srv.URL)
+	for i := range checks {
+		checks[i].Timeout = time.Second
+	}
+
+	results := Run(cancelledWithoutDone{}, checks)
+	if len(results) != len(checks) {
+		t.Fatalf("Run returned %d results for %d checks", len(results), len(checks))
+	}
+	for i := range checks {
+		if results[i].Status != StatusDown || results[i].Detail != detailContextCancelled {
+			t.Errorf("results[%d] = %+v, want %s/%s", i, results[i], StatusDown, detailContextCancelled)
+		}
+		if results[i].Name != checks[i].Name {
+			t.Errorf("results[%d].Name = %q, want %q", i, results[i].Name, checks[i].Name)
 		}
 	}
 }

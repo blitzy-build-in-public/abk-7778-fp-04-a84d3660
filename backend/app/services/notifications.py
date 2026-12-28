@@ -5,9 +5,17 @@ bulkhead: email and Slack each own a bounded queue, one worker task and one
 circuit breaker, so a dead SMTP relay can neither delay nor fail a Slack post,
 and a slow channel can never slow alert evaluation down.
 
-* **Evaluation never awaits delivery.** :func:`enqueue` writes the delivery rows
-  and hands a job to the channel's queue; it never calls an adapter and never
-  sleeps. A full queue fails that delivery row instead of blocking the caller.
+* **Evaluation never awaits delivery, and delivery never precedes durability.**
+  :func:`enqueue` writes the delivery rows and hands a job to the channel's
+  queue only once the transaction that wrote them commits: it registers the job
+  on the session and puts it on the queue from the session's ``after_commit``
+  hook, so a rollback discards it and nothing is ever sent for an alert that was
+  never stored. The hand-off is still a non-blocking ``put_nowait`` on the commit
+  path — it never calls an adapter and never sleeps — and a full queue fails
+  that delivery row with ``queue_full`` after the commit instead of blocking the
+  caller. ``app.services.alerting`` must therefore call :func:`enqueue` inside
+  the transaction that writes the alert instance and its delivery rows, and
+  commit that session.
 * **The worker owns the retry policy.** The adapters raise; the channel worker
   classifies what they raised into retryable (a timeout, a 429, a 5xx) or
   permanent (any other 4xx), sleeps the backoff and records the outcome. Nothing
@@ -20,8 +28,11 @@ and a slow channel can never slow alert evaluation down.
 * **Secrets never leave the process.** The SMTP password and the Slack webhook
   URL come from :mod:`app.settings` and appear in no log line, no exception
   message and no stored error: the Slack adapter reports a status code or a
-  transport class and never the URL, and every error text passes through
+  transport class and never the URL, and any other error text passes through
   :func:`app.settings.redact` before it reaches ``notification_deliveries.error``.
+  A failure text is built from the SMTP code class and never from the server's
+  reply or a refused address (:func:`_failure_text`), because a reply quotes the
+  recipient it refused.
 
 Process-wide state (queues, worker tasks, breakers, the Slack serialisation
 gate) lives in this module because the control plane is one process by design
@@ -49,8 +60,9 @@ from typing import Any, Final, Protocol
 
 import aiosmtplib
 import httpx
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from app.db.models import DeliveryStatus, NotificationDelivery, NotificationState
 from app.db.session import session_scope
@@ -70,7 +82,9 @@ __all__ = [
     "SLACK",
     "SLACK_MIN_INTERVAL_SECONDS",
     "SLACK_PAYLOAD_LIMIT",
+    "ChannelHealth",
     "DeliveryJob",
+    "NotificationHealth",
     "RuleFacts",
     "alert_link",
     "build_html_body",
@@ -81,6 +95,7 @@ __all__ = [
     "deliver_slack",
     "display_label",
     "enqueue",
+    "health",
     "monotonic",
     "reset_notifications",
     "sleeper",
@@ -302,16 +317,66 @@ class _Breaker:
             self.open_until = now + BREAKER_COOLDOWN_SECONDS
 
 
+@dataclass(frozen=True, slots=True)
+class _LastFailure:
+    """The most recent failed delivery on one channel: when, and the text it stored.
+
+    ``error`` is the sanitized text :func:`_record_failed` wrote to
+    ``notification_deliveries.error``, so it carries no secret, no recipient
+    address and no server reply (plan 0.4.7). :func:`_record_sent` clears the
+    channel's entry: a delivery that went out means the channel works again.
+    """
+
+    at: datetime
+    error: str
+
+
 def _new_queue() -> asyncio.Queue[DeliveryJob]:
     """A fresh bounded queue for one channel."""
     return asyncio.Queue(maxsize=QUEUE_SIZE)
 
 
+@dataclass(slots=True)
+class _PendingJob:
+    """One job waiting for the transaction that wrote its delivery row to commit.
+
+    ``transaction`` is the ``SessionTransaction`` the row was flushed in — the
+    open savepoint when there is one, the root transaction otherwise — so a
+    rollback can discard exactly the jobs it undoes and leave the rest queued.
+    """
+
+    transaction: Any
+    channel: str
+    job: DeliveryJob
+
+
+# The keys this module keeps in ``Session.info``: the jobs awaiting their
+# transaction's commit, and the flag that this session's two listeners are
+# already installed. Namespaced so nothing else sharing a session can collide.
+_PENDING_KEY: Final[str] = "fleetview_notifications_pending"
+_HOOKS_KEY: Final[str] = "fleetview_notifications_hooks"
+
 _queues: dict[str, asyncio.Queue[DeliveryJob]] = {channel: _new_queue() for channel in CHANNELS}
 _breakers: dict[str, _Breaker] = {channel: _Breaker() for channel in CHANNELS}
 _tasks: list[asyncio.Task[None]] = []
+# Row writes scheduled from a commit hook: the hook is synchronous, so the
+# ``queue_full`` record of a full queue runs as a task of its own.
+_background: set[asyncio.Task[None]] = set()
 # Monotonic instant of the last Slack slot taken; None until the first post.
 _slack_last_post: float | None = None
+# The most recent failed delivery per channel, cleared by the next success on
+# that channel: what :func:`health` reports as the dispatcher's last failure.
+_last_failures: dict[str, _LastFailure] = {}
+
+
+def _note_failure(channel: str, text: str) -> None:
+    """Record one channel's latest failure for :func:`health` (plan 0.7.4).
+
+    Every path that fails a delivery calls this — a refused SMTP or Slack send
+    and a job that found its channel's queue full — so the dispatcher's report
+    names the failure an operator would otherwise have to find in the log.
+    """
+    _last_failures[channel] = _LastFailure(at=datetime.now(tz=UTC), error=text)
 
 
 # --- Small value helpers ------------------------------------------------------
@@ -560,11 +625,15 @@ def _slack_link(url: str) -> str:
 async def deliver_email(job: DeliveryJob) -> None:
     """Send one notification as a multipart/alternative email.
 
-    Raises whatever SMTP answered: :class:`_PermanentFailure` for a 5xx reply —
-    SMTP's permanent class, which is what a refused recipient or refused content
-    answers with — and the underlying error for a 4xx reply, a timeout or a
-    dropped connection. The worker, not this function, decides whether another
-    attempt follows (plan 0.4.6).
+    Every SMTP answer becomes a module failure, so a raw aiosmtplib exception
+    never leaves this adapter and nothing downstream renders its text:
+    :class:`_PermanentFailure` for a 5xx reply — SMTP's permanent class, which is
+    what a refused recipient or refused content answers with — and
+    :class:`_RetryableFailure` for a 4xx reply, a recipient list temporarily
+    refused, a timeout or a dropped connection. The permanent message carries the
+    5xx code and the retryable one the code class or the exception's own type
+    name, never the server's reply, which quotes the refused address. The worker,
+    not this function, decides whether another attempt follows (plan 0.4.6).
     """
     settings = get_settings()
     sender = settings.smtp_from
@@ -591,15 +660,17 @@ async def deliver_email(job: DeliveryJob) -> None:
             start_tls=settings.smtp_starttls,
             timeout=ATTEMPT_TIMEOUT_SECONDS,
         )
+    except aiosmtplib.SMTPRecipientsRefused as error:
+        refusal = _permanent_refusal_code(error)
+        if refusal is not None:
+            raise _PermanentFailure(f"smtp refused the message ({refusal})") from None
+        raise _RetryableFailure(_recipient_refusal_text(error)) from None
     except aiosmtplib.SMTPResponseException as error:
         if error.code >= 500:
             raise _PermanentFailure(f"smtp refused the message ({error.code})") from None
-        raise
-    except aiosmtplib.SMTPRecipientsRefused as error:
-        refusal = _permanent_refusal_code(error)
-        if refusal is None:
-            raise
-        raise _PermanentFailure(f"smtp refused the message ({refusal})") from None
+        raise _RetryableFailure(f"smtp temporarily refused the message ({error.code})") from None
+    except aiosmtplib.SMTPException as error:
+        raise _RetryableFailure(f"smtp delivery failed ({type(error).__name__})") from None
 
 
 async def deliver_slack(job: DeliveryJob) -> None:
@@ -669,6 +740,62 @@ def _permanent_refusal_code(error: aiosmtplib.SMTPRecipientsRefused) -> int | No
     return None
 
 
+def _retryable_refusal_code(error: aiosmtplib.SMTPRecipientsRefused) -> int | None:
+    """The lowest code among a refusal list with no 5xx, or None when it is empty.
+
+    SMTP's 4xx class is temporary, so the lowest code is the one that tells an
+    operator how long the server expects the recipient to stay refused. The
+    refusals hold the addresses, so only the codes are read here.
+    """
+    codes = [int(refusal.code) for refusal in error.recipients]
+    return min(codes) if codes else None
+
+
+def _recipient_refusal_text(error: aiosmtplib.SMTPRecipientsRefused) -> str:
+    """The failure text of a refused recipient list, built from its codes alone.
+
+    A 5xx among the refusals means the delivery will never be accepted and is
+    reported with that code; an all-4xx list is SMTP's temporary class and
+    reports the lowest code, or no code at all when the error holds no refusal
+    to read. Neither the server's reply text nor a refused address is ever
+    interpolated: ``str()`` on this exception renders both.
+    """
+    permanent = _permanent_refusal_code(error)
+    if permanent is not None:
+        return f"smtp refused the message ({permanent})"
+    temporary = _retryable_refusal_code(error)
+    if temporary is None:
+        return "smtp temporarily refused the recipients"
+    return f"smtp temporarily refused the recipients ({temporary})"
+
+
+def _failure_text(error: BaseException | None) -> str:
+    """The sanitized text one failed delivery logs and stores.
+
+    The email adapter converts what the relay answered into a module failure
+    whose message names the reply's code class and nothing else, so the usual
+    path here reads no server text at all; the aiosmtplib branches cover an
+    exception raised by another path and still interpolate only a code or a type
+    name. That matters because ``str()`` of a refusal quotes the address the
+    server refused, and a recipient address is a named sensitive class that must
+    reach neither the WARNING line nor ``notification_deliveries.error``. Any
+    other error is redacted through :func:`app.settings.redact` and falls back to
+    its class name when it renders nothing.
+    """
+    if error is None:
+        return "delivery failed"
+    if isinstance(error, aiosmtplib.SMTPRecipientsRefused):
+        return _recipient_refusal_text(error)
+    if isinstance(error, aiosmtplib.SMTPResponseException):
+        if error.code >= 500:
+            return f"smtp refused the message ({error.code})"
+        return f"smtp temporarily refused the message ({error.code})"
+    if isinstance(error, aiosmtplib.SMTPException):
+        return f"smtp delivery failed ({type(error).__name__})"
+    text = redact(str(error)).strip()
+    return text or type(error).__name__
+
+
 def _capped_retry_after(header: str | None) -> float | None:
     """Parse a ``Retry-After`` (seconds or an HTTP date) into a capped delay."""
     if header is None:
@@ -705,8 +832,9 @@ async def enqueue(
 ) -> list[int]:
     """Queue one delivery per requested channel and return the delivery ids.
 
-    Called by ``app.services.alerting`` after the transition has been flushed.
-    Each requested channel is decided on its own:
+    Called by ``app.services.alerting`` inside the transaction that writes the
+    transition, after that transaction has been flushed; alerting commits the
+    same session. Each requested channel is decided on its own:
 
     1. A channel the process configuration cannot send on is skipped with a
        warning and no row: the operator learns a channel is disabled from
@@ -716,10 +844,16 @@ async def enqueue(
        ``suppressed`` row, an incremented ``suppressed_count``, nothing queued.
     3. A silenced instance sends nothing: the overlay keeps the alert visible
        without notifying it (plan 0.4.6).
-    4. Otherwise a ``queued`` row is flushed before the job reaches the channel's
-       queue, so a worker can never write to a row that is not there yet. A full
-       queue fails that row with ``queue_full`` rather than blocking the caller:
-       evaluation must never wait for delivery.
+    4. Otherwise a ``queued`` row is flushed now and the job reaches the channel's
+       queue only when that row's transaction commits, from the session's
+       ``after_commit`` hook. The worker opens its own session, so a job handed
+       over before the commit could send before the row is durable, record its
+       outcome against a row it cannot see — and be delivered for an alert a
+       later rollback undoes. A rollback therefore discards the job, and a
+       savepoint rollback discards only the jobs recorded inside it. The hand-off
+       is still a non-blocking ``put_nowait`` on the commit path, so evaluation
+       never waits for delivery; a full queue fails that row with ``queue_full``
+       after the commit rather than blocking the caller.
 
     The returned ids are the rows this call created, in the order the channels
     were given.
@@ -799,19 +933,155 @@ async def enqueue(
             first_seen_at=_as_utc(read.started_at),
             occurred_at=moment,
         )
-        try:
-            _queues[channel].put_nowait(job)
-        except asyncio.QueueFull:
-            row.status = DeliveryStatus.failed
-            row.error = "queue_full"
-            await session.flush()
-            logger.warning(
-                "notification queue for %s is full; delivery %d recorded as queue_full",
-                channel,
-                row.id,
-            )
+        await _hand_off(session, channel, job, row)
         delivery_ids.append(row.id)
     return delivery_ids
+
+
+async def _hand_off(
+    session: AsyncSession, channel: str, job: DeliveryJob, row: NotificationDelivery
+) -> None:
+    """Hand ``job`` to its channel's queue once the row's transaction commits.
+
+    On a SQLAlchemy session the job is recorded in ``session.info`` against the
+    transaction it was flushed in and put on the queue from the session's
+    ``after_commit`` listener (plan 0.4.6): the worker opens its own session, so
+    a row that has not committed yet is invisible to it, and a rollback must
+    leave nothing delivered. A session double without SQLAlchemy's transaction
+    machinery has no commit to wait for, so the job is put on the queue straight
+    after the flush — the ordering its row still needs.
+    """
+    sync: Session | None = getattr(session, "sync_session", None)
+    if sync is None:
+        await _put_nowait_now(session, channel, job, row)
+        return
+    pending: list[_PendingJob] = sync.info.setdefault(_PENDING_KEY, [])
+    pending.append(
+        _PendingJob(
+            transaction=sync.get_nested_transaction() or sync.get_transaction(),
+            channel=channel,
+            job=job,
+        )
+    )
+    if not sync.info.get(_HOOKS_KEY):
+        event.listen(sync, "after_commit", _on_commit)
+        event.listen(sync, "after_soft_rollback", _on_soft_rollback)
+        sync.info[_HOOKS_KEY] = True
+
+
+async def _put_nowait_now(
+    session: AsyncSession, channel: str, job: DeliveryJob, row: NotificationDelivery
+) -> None:
+    """Put ``job`` on its queue at once, failing the row if the queue is full."""
+    try:
+        _queues[channel].put_nowait(job)
+    except asyncio.QueueFull:
+        row.status = DeliveryStatus.failed
+        row.error = "queue_full"
+        _note_failure(channel, "queue_full")
+        await session.flush()
+        logger.warning(
+            "notification queue for %s is full; delivery %d recorded as queue_full",
+            channel,
+            row.id,
+        )
+
+
+def _on_commit(session: Session) -> None:
+    """Put a committing transaction's jobs on their channel queues.
+
+    SQLAlchemy dispatches ``after_commit`` when a savepoint is released as well
+    as when the transaction commits for real; only the latter makes the delivery
+    rows durable, and inside this handler ``get_nested_transaction()`` is
+    ``None`` exactly then. Nothing here raises: an exception would fail the
+    caller's commit.
+    """
+    if session.get_nested_transaction() is not None:
+        return
+    pending: list[_PendingJob] = session.info.pop(_PENDING_KEY, [])
+    for entry in pending:
+        _dispatch(entry.channel, entry.job)
+
+
+def _on_soft_rollback(session: Session, previous_transaction: Any) -> None:
+    """Discard the jobs that the rolled-back transaction wrote.
+
+    SQLAlchemy dispatches ``after_soft_rollback`` for a savepoint rollback and
+    for a root rollback. Each pending job is kept unless the transaction it was
+    recorded in is ``previous_transaction`` or nested inside it, so a savepoint
+    rollback drops only the jobs recorded in that savepoint.
+    """
+    pending: list[_PendingJob] | None = session.info.get(_PENDING_KEY)
+    if not pending:
+        return
+    kept = [entry for entry in pending if not _within(entry.transaction, previous_transaction)]
+    if kept:
+        session.info[_PENDING_KEY] = kept
+    else:
+        session.info.pop(_PENDING_KEY, None)
+
+
+def _within(transaction: Any, ancestor: Any) -> bool:
+    """Whether ``ancestor`` is ``transaction`` or one of its parent transactions."""
+    current = transaction
+    while current is not None:
+        if current is ancestor:
+            return True
+        current = current.parent
+    return False
+
+
+def _dispatch(channel: str, job: DeliveryJob) -> None:
+    """Put one committed job on its channel queue without blocking the commit.
+
+    A full queue is a recorded failure, not a wait: the ``queue_full`` row write
+    is scheduled as a task of its own because this runs synchronously inside the
+    commit hook. Nothing raises out of here for the same reason.
+    """
+    try:
+        _queues[channel].put_nowait(job)
+    except asyncio.QueueFull:
+        _note_failure(channel, "queue_full")
+        logger.warning(
+            "notification queue for %s is full; delivery %d recorded as queue_full",
+            channel,
+            job.delivery_id,
+        )
+        _schedule_queue_full(job.delivery_id)
+    except Exception as error:
+        logger.error(
+            "could not hand notification delivery %d to the %s queue: %s",
+            job.delivery_id,
+            channel,
+            type(error).__name__,
+        )
+
+
+def _schedule_queue_full(delivery_id: int) -> None:
+    """Record a committed job's ``queue_full`` failure as its own task.
+
+    The commit hook is synchronous, so the row write cannot be awaited there. If
+    no loop is running there is nowhere to schedule it: the coroutine is closed
+    and the loss logged rather than raised out of the hook.
+    """
+    coroutine = _mark_queue_full(delivery_id)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        coroutine.close()
+        logger.error(
+            "notification queue_full for delivery %d could not be recorded: no running event loop",
+            delivery_id,
+        )
+        return
+    task = loop.create_task(coroutine, name=f"fleetview-notification-queue-full-{delivery_id}")
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+async def _mark_queue_full(delivery_id: int) -> None:
+    """Mark one committed delivery failed with ``queue_full``."""
+    await _mark_delivery(delivery_id, status=DeliveryStatus.failed, error="queue_full")
 
 
 def _host_name(host: HostLike | str) -> str:
@@ -934,6 +1204,15 @@ def _recipient_label(channel: str, recipients: tuple[str, ...]) -> str:
 
 # --- Worker lifecycle ---------------------------------------------------------
 
+# The asyncio task name of each channel's dispatcher. The name is what
+# :func:`_worker_running` matches to tell an operator whether a channel has a
+# live consumer, so :func:`start` names its tasks from this one mapping and
+# :func:`health` reads it.
+_WORKER_NAMES: Final[dict[str, str]] = {
+    EMAIL: "fleetview-email-worker",
+    SLACK: "fleetview-slack-worker",
+}
+
 
 async def start() -> None:
     """Start one worker task per enabled channel; a second call is a no-op.
@@ -946,9 +1225,9 @@ async def start() -> None:
         return
     settings = get_settings()
     if settings.email_channel_enabled:
-        _tasks.append(asyncio.create_task(_email_worker(), name="fleetview-email-worker"))
+        _tasks.append(asyncio.create_task(_email_worker(), name=_WORKER_NAMES[EMAIL]))
     if settings.slack_channel_enabled:
-        _tasks.append(asyncio.create_task(_slack_worker(), name="fleetview-slack-worker"))
+        _tasks.append(asyncio.create_task(_slack_worker(), name=_WORKER_NAMES[SLACK]))
 
 
 async def stop() -> None:
@@ -958,7 +1237,9 @@ async def stop() -> None:
     operator sees what was not delivered. Cancellation is bounded by
     ``SHUTDOWN_BUDGET_SECONDS`` and the queued rows are marked in a session of
     their own, so a worker stuck in a slow relay cannot hold the process open.
-    Idempotent: a second call finds no tasks and no queued rows.
+    Any ``queue_full`` row write a commit hook scheduled is awaited first, so a
+    job that never reached its queue is recorded as a full queue rather than as
+    a shutdown. Idempotent: a second call finds no tasks and no queued rows.
     """
     tasks = list(_tasks)
     _tasks.clear()
@@ -974,6 +1255,8 @@ async def stop() -> None:
             error = task.exception()
             if error is not None:
                 logger.warning("notification worker stopped with %s", type(error).__name__)
+    if _background:
+        await asyncio.wait(set(_background), timeout=SHUTDOWN_BUDGET_SECONDS)
     _drain_queues()
     await _fail_queued_deliveries("shutdown")
 
@@ -988,12 +1271,14 @@ def reset_notifications() -> None:
     them with its own and expects them to stay until it is done.
     """
     global _slack_last_post
+    _background.clear()
     for channel in CHANNELS:
         _queues[channel] = _new_queue()
     for breaker in _breakers.values():
         breaker.failures = 0
         breaker.open_until = None
     _slack_last_post = None
+    _last_failures.clear()
 
 
 async def _email_worker() -> None:
@@ -1029,6 +1314,156 @@ async def _worker_loop(channel: str) -> None:
             )
         finally:
             queue.task_done()
+
+
+# --- Health reporting ---------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelHealth:
+    """One notification channel's dispatcher state, as ``GET /system/health`` reads it.
+
+    Every field is process state an operator can act on: whether the channel is
+    configured (:attr:`enabled`), whether its worker task is alive
+    (:attr:`worker_running`), how much work is waiting (:attr:`queue_depth` of
+    :attr:`queue_size`), where the channel's circuit breaker stands
+    (:attr:`breaker_failures`, :attr:`breaker_open`, :attr:`breaker_open_seconds`)
+    and the last failure it recorded (:attr:`last_failure_at`, :attr:`last_error`).
+    The two failure fields are cleared by the next successful delivery on the
+    same channel (plan 0.4.6, plan 0.7.4).
+    """
+
+    channel: str
+    enabled: bool
+    worker_running: bool
+    queue_depth: int
+    queue_size: int
+    breaker_failures: int
+    breaker_open: bool
+    breaker_open_seconds: float
+    last_failure_at: datetime | None
+    last_error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationHealth:
+    """The notification dispatcher's health: the producer for ``GET /system/health``.
+
+    ``channels`` is keyed by channel name in :data:`CHANNELS` order and holds a
+    disabled channel too, with ``enabled=False``, so a reader never has to tell a
+    missing channel from an unconfigured one. ``ok`` is ``False`` whenever an
+    enabled channel has no running worker, any channel's circuit breaker is open,
+    or a channel records a last failure; ``detail`` says which of those, in one
+    deterministic sentence. ``last_failure_at`` and ``last_error`` are the most
+    recent failure across both channels, ``None`` when neither has failed since
+    the process started.
+    """
+
+    ok: bool
+    detail: str
+    last_failure_at: datetime | None
+    last_error: str | None
+    channels: dict[str, ChannelHealth]
+
+
+def _worker_running(channel: str) -> bool:
+    """Whether the dispatcher task of ``channel`` is alive in this process.
+
+    A worker's task sits in ``_tasks`` from :func:`start` until :func:`stop`
+    clears the list; a task that ended on its own — the one thing the worker
+    loop is written not to do — is ``done()`` and reads as not running here.
+    """
+    name = _WORKER_NAMES.get(channel)
+    if name is None:
+        return False
+    return any(task.get_name() == name and not task.done() for task in _tasks)
+
+
+def _join_channels(channels: Sequence[str]) -> str:
+    """Join channel names as a sentence: ``email``, ``slack`` or ``email and slack``."""
+    names = list(channels)
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def health() -> NotificationHealth:
+    """Report the notification dispatcher's process state for ``GET /system/health``.
+
+    This is the producer for the ``notifications`` dispatcher job (plan 0.7.4,
+    plan 0.7.3): ``app/api/routes_system.py`` renders the job inside the
+    ``workers`` component, mapping this report onto a ``WorkerStatus`` —
+    ``last_error`` from :attr:`NotificationHealth.last_error` and ``last_run_at``
+    from :attr:`NotificationHealth.last_failure_at`, the most recent outcome the
+    dispatcher recorded (``None`` while nothing has failed) — and
+    :attr:`NotificationHealth.detail` onto the component's ``detail``.
+    ``app.workers.scheduler`` reports the same job from the same report, so both
+    surfaces show one truth.
+
+    The call is synchronous, side-effect free and touches no store: it reads the
+    process-wide state this module already holds — worker tasks, queues, circuit
+    breakers and the last failure of each channel. Configuration comes from
+    :func:`app.settings.get_settings`; the settings-unavailable case cannot reach
+    this function because :mod:`app.settings` refuses to start the process
+    without a valid configuration.
+
+    ``ok`` is ``False`` and ``detail`` names the reason whenever an enabled
+    channel has no running worker, any channel's circuit breaker is open, or a
+    channel's last delivery failed. When the dispatcher is healthy, ``detail``
+    names the running dispatchers.
+    """
+    settings = get_settings()
+    now = monotonic()
+    channels: dict[str, ChannelHealth] = {}
+    problems: list[str] = []
+    running: list[str] = []
+    latest: _LastFailure | None = None
+    for channel in CHANNELS:
+        enabled = _channel_enabled(settings, channel)
+        queue = _queues[channel]
+        breaker = _breakers[channel]
+        remaining = max(0.0, breaker.open_until - now) if breaker.open_until is not None else 0.0
+        breaker_open = remaining > 0.0
+        failure = _last_failures.get(channel)
+        worker_running = _worker_running(channel)
+        channels[channel] = ChannelHealth(
+            channel=channel,
+            enabled=enabled,
+            worker_running=worker_running,
+            queue_depth=queue.qsize(),
+            queue_size=QUEUE_SIZE,
+            breaker_failures=breaker.failures,
+            breaker_open=breaker_open,
+            breaker_open_seconds=round(remaining, 3),
+            last_failure_at=None if failure is None else failure.at,
+            last_error=None if failure is None else failure.error,
+        )
+        if enabled and worker_running:
+            running.append(channel)
+        if enabled and not worker_running:
+            problems.append(f"{channel} dispatcher is not running")
+        if breaker_open:
+            problems.append(f"{channel} circuit breaker is open")
+        if failure is not None:
+            problems.append(f"{channel} delivery failed: {failure.error}")
+            if latest is None or failure.at > latest.at:
+                latest = failure
+    if problems:
+        detail = "; ".join(problems)
+    elif running:
+        plural = "s" if len(running) > 1 else ""
+        detail = f"{_join_channels(running)} notification dispatcher{plural} running"
+    else:
+        detail = "no notification channel is configured"
+    return NotificationHealth(
+        ok=not problems,
+        detail=detail,
+        last_failure_at=None if latest is None else latest.at,
+        last_error=None if latest is None else latest.error,
+        channels=channels,
+    )
 
 
 async def _process_job(job: DeliveryJob) -> None:
@@ -1134,9 +1569,12 @@ async def _record_sent(job: DeliveryJob, attempts: int, latency_ms: int) -> None
 
     The state row keeps its ``suppressed_count``: only :func:`enqueue` increments
     it. ``last_status`` records the instance state this send covered, which is
-    what makes a later state change send immediately.
+    what makes a later state change send immediately. The channel's recorded
+    failure is cleared here: a delivery that went out means the channel works
+    again (plan 0.7.4).
     """
     sent_at = datetime.now(tz=UTC)
+    _last_failures.pop(job.channel, None)
     try:
         async with session_scope() as session:
             row = await session.get(NotificationDelivery, job.delivery_id)
@@ -1169,9 +1607,9 @@ async def _record_sent(job: DeliveryJob, attempts: int, latency_ms: int) -> None
 
 
 async def _record_failed(job: DeliveryJob, attempts: int, error: BaseException | None) -> None:
-    """Mark one delivery failed with the redacted error text — never a secret."""
-    text = redact(str(error)) if error is not None else "delivery failed"
-    text = _truncate(text, ERROR_COLUMN_LIMIT)
+    """Mark one delivery failed with the sanitized error text — never a secret or an address."""
+    text = _truncate(_failure_text(error), ERROR_COLUMN_LIMIT)
+    _note_failure(job.channel, text)
     logger.warning(
         "notification delivery %d on %s failed after %d attempt(s): %s",
         job.delivery_id,

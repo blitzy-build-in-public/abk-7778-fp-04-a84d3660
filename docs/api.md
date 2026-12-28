@@ -318,6 +318,16 @@ and `ports` is `[{private_port, public_port, type, ip}]`.
 `POST /api/v1/hosts/{id}/images/pull` streams `{type: "progress", status, progress?}`,
 `{type: "status", message}` and `{type: "error", message}` frames.
 
+The pull's validation boundary is split between the two processes. Its `reference` must
+match the grammar of §0.4.3: a malformed reference is refused with `validation_error`
+and the action is audited `denied` before any frame is sent. The registry allowlist is
+not a control-plane setting: it is the host's `docker.registry_allowlist` in the agent's
+own configuration (§0.4.2), default `docker.io` and widened per host by an
+administrator, so the agent enforces it before any daemon call. A refusal there reaches
+the browser as the stream's terminal `{type: "error", error}` frame carrying the agent's
+stable code (for example `invalid_reference`), and the pull's `host_actions` row is
+completed with result `error`.
+
 `TerminalSessionRequest` (`app.schemas.terminals`; TS `TerminalSessionRequest`) is
 `{cols, rows}` with `cols` 20–500 and `rows` 5–200. `TerminalSessionResponse` is
 `{session_id, ws_url, ticket, expires_at}`: `session_id` is a ULID bound to the creating

@@ -31,9 +31,10 @@ append-only, and a failed run leaves its previous commit as the rollback target.
 returns; the run itself is one asyncio task with its own session
 (``app.db.session.session_scope``), because a deployment takes seconds to minutes
 and the request that started it is long gone by the time it ends. Progress is pushed
-over the realtime hub on ``deploy:<deployment_id>`` and over the in-process broadcast
-``stream()`` reads, with the plan's 10-second poll as the client's fallback
-(plan 0.4.5).
+over the realtime hub on ``deploy:<deployment_id>`` (the lifecycle
+``deployment.status`` transitions) and over the in-process broadcast ``stream()``
+reads (the streamed lines and the terminal frame), with the plan's 10-second poll as
+the client's fallback (plan 0.4.5).
 
 Both rows this module commits are committed deliberately: the deployment before its
 task is created, and the failed row an offline host leaves behind before the
@@ -541,11 +542,12 @@ def _offer(queue: _SubscriberQueue, frame: DeploymentStreamFrame) -> None:
 class _Channel:
     """The in-process broadcast of one deployment's frames.
 
-    A deployment's progress has two audiences: the browser sockets attached through
-    :func:`stream` and the realtime hub. The hub carries the same events to any
-    connection subscribed to ``deploy:<id>``; this object is what a ``stream()``
-    generator attaches to, because a generator reading the hub's fan-out would have to
-    be a hub subscriber with a role and a ticket.
+    The deployment progress socket is the only audience for these frames: each
+    ``stream()`` generator attaches here to read a run's output lines and its terminal
+    status. The realtime hub is not fed from this object — it carries only the
+    ``deployment.status`` envelope on ``deploy:<id>`` (plan 0.4.5), never a line — and a
+    generator reading the hub's fan-out would have to be a hub subscriber with a role
+    and a ticket.
 
     Once the terminal ``status`` frame has been broadcast the channel is closed: the
     frame is remembered so a reader that attaches a moment later still receives it
@@ -1150,7 +1152,8 @@ async def _execute(
 
     This is the task :func:`start_deploy` and :func:`rollback` create. It opens the
     stream on the host's control channel, publishes each output line to the attached
-    readers and the realtime hub, and stops at the agent's terminal frame — or at the
+    :func:`stream` readers (the realtime hub carries only ``deployment.status``), and
+    stops at the agent's terminal frame — or at the
     end of the stream, an agent failure, or this process shutting down, each of which
     is recorded as a failure rather than left to hang.
 

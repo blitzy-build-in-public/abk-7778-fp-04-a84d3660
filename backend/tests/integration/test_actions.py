@@ -402,7 +402,6 @@ REFUSALS = [
         "operator",
     ),
     ("pull_image_invalid_reference", "image.pull", "invalid_image_reference", "operator"),
-    ("pull_image_registry_not_allowed", "image.pull", "registry_not_allowed", "operator"),
     ("open_container_logs_invalid_id", "container.logs", "invalid_container_id", "operator"),
     (
         "open_container_logs_container_not_on_host",
@@ -459,8 +458,6 @@ async def _refuse(case: str, session: AsyncSession, host: Host, actor: User) -> 
             )
         case "pull_image_invalid_reference":
             await actions.pull_image(session, host, "nginx; rm -rf /", actor, now=NOW)
-        case "pull_image_registry_not_allowed":
-            await actions.pull_image(session, host, "ghcr.io/owner/app:1.0", actor, now=NOW)
         case "open_container_logs_invalid_id":
             await actions.open_container_logs(
                 session, host, "not-a-container-id", actor=actor, now=NOW

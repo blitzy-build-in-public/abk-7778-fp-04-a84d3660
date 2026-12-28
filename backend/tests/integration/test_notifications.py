@@ -2,12 +2,15 @@
 
 What is asserted here the unit suite's fake session cannot show: the rows the
 dispatch actually writes. A ``queued`` delivery is flushed before the job is
-handed to a worker, a delivered job lands ``sent`` with its attempt count,
-``sent_at`` and ``latency_ms``, the ``notification_state`` row is created by the
-first send and updated in place — keeping its ``suppressed_count`` — by the
-next, a repeat inside ``repeat_interval_seconds`` writes a ``suppressed`` row
-and increments that counter, a state change sends again immediately, and
-``stop`` marks every still-queued row ``failed`` with ``error="shutdown"``.
+handed to a worker, and the hand-off waits for the transaction that wrote it to
+commit — a rollback delivers nothing, a savepoint rollback drops only the jobs
+recorded inside it, and a full queue is recorded as ``queue_full`` after the
+commit — a delivered job lands ``sent`` with its attempt count, ``sent_at`` and
+``latency_ms``, the ``notification_state`` row is created by the first send and
+updated in place — keeping its ``suppressed_count`` — by the next, a repeat
+inside ``repeat_interval_seconds`` writes a ``suppressed`` row and increments
+that counter, a state change sends again immediately, and ``stop`` marks every
+still-queued row ``failed`` with ``error="shutdown"``.
 
 The transports are a loopback SMTP sink and a loopback HTTP sink rather than
 Mailpit and the Slack stub, so the adapters also travel their real protocol
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import secrets
 from collections.abc import AsyncIterator
@@ -392,6 +396,25 @@ async def _enqueue(
         return ids
 
 
+async def _enqueue_in(
+    stack: _Stack, session: AsyncSession, *, channels: list[str] | None = None
+) -> list[int]:
+    """Enqueue inside ``session`` and leave the transaction open for the caller."""
+    instance = await session.get(AlertInstance, stack.instance_id)
+    rule = await session.get(AlertRule, stack.rule_id)
+    host = await session.get(Host, stack.host_id)
+    assert instance is not None and rule is not None and host is not None
+    return await notifications.enqueue(
+        session,
+        instance=instance,
+        rule=rule,
+        host=host,
+        channels=channels if channels is not None else [EMAIL, SLACK],
+        value=93.2,
+        now=NOW,
+    )
+
+
 async def _deliveries(stack: _Stack) -> list[NotificationDelivery]:
     """Every delivery row, in creation order, read in a fresh session."""
     async with stack.sessionmaker() as session:
@@ -432,6 +455,117 @@ async def test_enqueue_writes_a_queued_row_per_channel_and_hands_over_the_job(
     ]
     assert notifications._queues[EMAIL].qsize() == 1
     assert notifications._queues[SLACK].qsize() == 1
+
+
+async def test_a_rolled_back_transaction_delivers_nothing(stack: _Stack) -> None:
+    async with stack.sessionmaker() as session:
+        ids = await _enqueue_in(stack, session, channels=[EMAIL])
+
+        assert len(ids) == 1
+        assert notifications._queues[EMAIL].qsize() == 0
+        assert await _deliveries(stack) == []
+
+        await session.rollback()
+
+        assert notifications._PENDING_KEY not in session.info
+
+    assert notifications._queues[EMAIL].qsize() == 0
+    assert await _deliveries(stack) == []
+
+
+async def test_the_job_is_handed_over_only_after_the_commit(stack: _Stack) -> None:
+    async with stack.sessionmaker() as session:
+        ids = await _enqueue_in(stack, session, channels=[EMAIL])
+
+        assert len(ids) == 1
+        assert notifications._queues[EMAIL].qsize() == 0
+        assert await _deliveries(stack) == []
+
+        await session.commit()
+
+        assert notifications._PENDING_KEY not in session.info
+
+    assert notifications._queues[EMAIL].qsize() == 1
+    rows = await _deliveries(stack)
+    assert [(row.id, row.channel, row.status) for row in rows] == [
+        (ids[0], EMAIL, DeliveryStatus.queued)
+    ]
+    job = notifications._queues[EMAIL].get_nowait()
+    notifications._queues[EMAIL].task_done()
+    assert job.delivery_id == ids[0]
+
+
+async def test_a_savepoint_rollback_drops_only_the_job_recorded_inside_it(
+    stack: _Stack,
+) -> None:
+    async with stack.sessionmaker() as session:
+        outer = await _enqueue_in(stack, session, channels=[EMAIL])
+        savepoint = await session.begin_nested()
+        inner = await _enqueue_in(stack, session, channels=[EMAIL])
+
+        await savepoint.rollback()
+
+        assert len(outer) == 1 and len(inner) == 1
+        assert notifications._queues[EMAIL].qsize() == 0
+        pending = session.info[notifications._PENDING_KEY]
+        assert [entry.job.delivery_id for entry in pending] == outer
+        await session.commit()
+
+    assert notifications._queues[EMAIL].qsize() == 1
+    job = notifications._queues[EMAIL].get_nowait()
+    notifications._queues[EMAIL].task_done()
+    assert job.delivery_id == outer[0]
+    rows = await _deliveries(stack)
+    assert [row.id for row in rows] == [outer[0]]
+
+
+async def test_a_released_savepoint_hands_over_its_job_only_at_the_root_commit(
+    stack: _Stack,
+) -> None:
+    async with stack.sessionmaker() as session:
+        outer = await _enqueue_in(stack, session, channels=[EMAIL])
+        async with session.begin_nested():
+            inner = await _enqueue_in(stack, session, channels=[EMAIL])
+
+        assert len(outer) == 1 and len(inner) == 1
+        assert notifications._queues[EMAIL].qsize() == 0
+        await session.commit()
+
+    assert notifications._queues[EMAIL].qsize() == 2
+    jobs = [notifications._queues[EMAIL].get_nowait() for _ in range(2)]
+    for _ in jobs:
+        notifications._queues[EMAIL].task_done()
+    assert [job.delivery_id for job in jobs] == outer + inner
+
+
+async def test_a_full_queue_is_recorded_after_the_commit(
+    stack: _Stack, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="app.services.notifications")
+    queue: asyncio.Queue[notifications.DeliveryJob] = asyncio.Queue(maxsize=1)
+    monkeypatch.setitem(notifications._queues, EMAIL, queue)
+    first = await _enqueue(stack, channels=[EMAIL])
+    assert queue.qsize() == 1
+    assert notifications._background == set()
+
+    second = await _enqueue(stack, channels=[EMAIL])
+
+    assert queue.qsize() == 1
+    assert len(notifications._background) == 1
+    assert "queue_full" in caplog.text
+    await asyncio.wait(set(notifications._background), timeout=5.0)
+    await asyncio.sleep(0)
+    assert notifications._background == set()
+
+    rows = await _deliveries(stack)
+    assert [(row.id, row.status, row.error) for row in rows] == [
+        (first[0], DeliveryStatus.queued, None),
+        (second[0], DeliveryStatus.failed, "queue_full"),
+    ]
+    failed = notifications.health()
+    assert failed.channels[EMAIL].last_error == "queue_full"
+    assert failed.channels[EMAIL].last_failure_at is not None
+    assert "email delivery failed: queue_full" in failed.detail
 
 
 async def test_one_enqueue_produces_one_sent_email_and_one_sent_slack(stack: _Stack) -> None:
@@ -602,3 +736,53 @@ async def test_a_disabled_channel_writes_no_row_and_the_other_still_delivers(
     rows = await _deliveries(stack)
     assert [(row.channel, row.status) for row in rows] == [(EMAIL, DeliveryStatus.sent)]
     assert stack.http.requests == []
+
+
+async def test_a_temporary_rcpt_refusal_hides_the_address_and_health_clears_on_success(
+    stack: _Stack, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="app.services.notifications")
+    stack.smtp.rcpt_reply = f"450 4.2.1 <{RECIPIENT}> mailbox busy"
+    await notifications.start()
+
+    await _enqueue(stack, channels=[EMAIL])
+    await _drain()
+
+    rows = await _deliveries(stack)
+    assert len(rows) == 1
+    assert rows[0].status == DeliveryStatus.failed
+    assert rows[0].attempts == notifications.MAX_ATTEMPTS
+    assert rows[0].error == "smtp temporarily refused the recipients (450)"
+    assert RECIPIENT not in rows[0].error
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert warnings
+    assert RECIPIENT not in caplog.text
+    assert stack.smtp.messages == []
+
+    failed = notifications.health()
+    assert failed.ok is False
+    assert failed.detail == "email delivery failed: smtp temporarily refused the recipients (450)"
+    assert failed.channels[EMAIL].worker_running is True
+    assert failed.channels[EMAIL].last_error == "smtp temporarily refused the recipients (450)"
+    assert failed.channels[EMAIL].last_failure_at is not None
+    assert failed.channels[EMAIL].breaker_failures == 1
+    assert failed.channels[EMAIL].breaker_open is False
+    assert failed.last_error == failed.channels[EMAIL].last_error
+    assert failed.last_failure_at == failed.channels[EMAIL].last_failure_at
+
+    stack.smtp.rcpt_reply = None
+    await _enqueue(stack, channels=[EMAIL])
+    await _drain()
+
+    rows = await _deliveries(stack)
+    assert [row.status for row in rows] == [DeliveryStatus.failed, DeliveryStatus.sent]
+    assert len(stack.smtp.messages) == 1
+    recovered = notifications.health()
+    assert recovered.ok is True
+    assert recovered.channels[EMAIL].last_error is None
+    assert recovered.channels[EMAIL].last_failure_at is None
+    assert recovered.last_error is None
+    assert recovered.last_failure_at is None
+    assert recovered.detail == "email and slack notification dispatchers running"
+
+    await notifications.stop()

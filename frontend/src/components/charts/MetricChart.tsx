@@ -109,7 +109,7 @@ export interface MetricChartProps {
   unit: MetricUnit;
   /** Alert threshold to draw. Absent or not finite, no line is drawn. */
   threshold?: number;
-  /** Label of the threshold line; defaults to the threshold and its unit. */
+  /** Label of the threshold line; defaults to the threshold formatted in `unit`. */
   thresholdLabel?: string;
   /** y-axis bounds; a percentage chart is 0-100 unless this overrides it. */
   yDomain?: YDomain;
@@ -169,6 +169,35 @@ const SERIES_STROKE_WIDTH = 2;
  * stroke dominant over the fill on the dark surface.
  */
 const AREA_FILL_OPACITY = 0.18;
+
+/**
+ * Fewest finite samples that draw a segment: one point cannot, so a series
+ * holding at least one but fewer than this many finite samples has no mark of
+ * its own on the plot unless one is drawn for it.
+ */
+const MIN_SEGMENT_SAMPLES = 2;
+
+/**
+ * Radius of the marker standing in for a one-sample series, in SVG user
+ * units: half a `spacePx[1]` step. The design layer exports no chart
+ * dot-radius token — the same gap `SERIES_STROKE_WIDTH` is stated for — so the
+ * size is derived from the spacing scale once here.
+ */
+const SINGLE_SAMPLE_DOT_RADIUS = spacePx[1] / 2;
+
+/**
+ * Recharts draws neither a curve nor a dot for a series whose finite samples
+ * sit among `null` rows (`shouldRenderDots` is true only when `dot` is set or
+ * the whole points array has length 1), and its own fallback dot for the
+ * length-1 case is an unthemed `#fff` circle. A series without a segment is
+ * therefore given a marker painted in its resolved series colour; the stroke it
+ * inherits from the series is that same colour, so no off-theme fill or edge
+ * reaches the DOM. A series with a segment keeps `dot={false}` so a dense
+ * window is not painted with dots.
+ */
+function singleSampleDot(stroke: string): { r: number; fill: string } {
+  return { r: SINGLE_SAMPLE_DOT_RADIUS, fill: stroke };
+}
 
 /** Sentence of the empty state: an operator learns the window is empty, not that a host is idle. */
 const DEFAULT_EMPTY_MESSAGE = 'no data in this window';
@@ -497,14 +526,38 @@ function pivotSeries(series: readonly MetricChartSeries[]): MetricChartRow[] {
   return [...rows.values()].sort((left, right) => left.t - right.t);
 }
 
+/** A row's value for `key` when it is a finite number, or `null` where it is a gap. */
+function finiteRowValue(row: MetricChartRow, key: string): number | null {
+  const value = row[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 /** True when at least one row carries a finite value for one of the plotted series. */
 function hasPlottableValue(rows: readonly MetricChartRow[], keys: readonly string[]): boolean {
-  return rows.some((row) =>
-    keys.some((key) => {
-      const value = row[key];
-      return typeof value === 'number' && Number.isFinite(value);
-    }),
-  );
+  return rows.some((row) => keys.some((key) => finiteRowValue(row, key) !== null));
+}
+
+/**
+ * Finite sample count per series key over the plotted rows, so the component
+ * knows once per row set which series cannot draw a segment of their own and
+ * need the single-sample marker instead.
+ */
+function countFiniteSamples(
+  rows: readonly MetricChartRow[],
+  keys: readonly string[],
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const key of keys) {
+    counts.set(key, 0);
+  }
+  for (const row of rows) {
+    for (const key of keys) {
+      if (finiteRowValue(row, key) !== null) {
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  return counts;
 }
 
 /* ============================================================================
@@ -571,6 +624,10 @@ export function MetricChart({
   );
 
   const seriesKeys = useMemo(() => series.map((entry) => entry.key), [series]);
+
+  // Finite samples per series over the rows actually plotted: a series holding
+  // one of them draws no segment, so it is given a visible marker below.
+  const sampleCounts = useMemo(() => countFiniteSamples(rows, seriesKeys), [rows, seriesKeys]);
 
   // Window length in milliseconds, which decides whether an x tick needs the
   // date beside the time.
@@ -645,7 +702,10 @@ export function MetricChart({
         strokeWidth={borderWidth}
         ifOverflow="extendDomain"
         label={{
-          value: thresholdLabel ?? `${threshold}${unit}`,
+          // The default reads in the same format as the axis ticks and the
+          // tooltip, so a bytes or rate threshold prints `1.0 KiB` / `1.0 MiB/s`
+          // instead of the raw number glued to the unit's spelling.
+          value: thresholdLabel ?? formatMetricValue(unit, threshold),
           position: 'insideTopRight',
           fill: chart.threshold.stroke,
           fontSize: chart.tick.fontSize,
@@ -701,9 +761,15 @@ export function MetricChart({
 
   // `connectNulls={false}` is what makes a gap visible; `isAnimationActive`
   // stays off because the design layer animates state changes, not data
-  // (plan 0.6.3).
+  // (plan 0.6.3). A series with one finite sample carries a marker instead of
+  // a segment (`singleSampleDot`).
   const seriesNodes: ReactNode[] = series.map((entry) => {
     const stroke = resolveSeriesColor(entry);
+    const finiteSamples = sampleCounts.get(entry.key) ?? 0;
+    const dot =
+      finiteSamples > 0 && finiteSamples < MIN_SEGMENT_SAMPLES
+        ? singleSampleDot(stroke)
+        : false;
     return area ? (
       <Area
         key={entry.key}
@@ -714,7 +780,7 @@ export function MetricChart({
         fill={stroke}
         fillOpacity={AREA_FILL_OPACITY}
         strokeWidth={SERIES_STROKE_WIDTH}
-        dot={false}
+        dot={dot}
         connectNulls={false}
         isAnimationActive={false}
       />
@@ -726,7 +792,7 @@ export function MetricChart({
         name={entry.label}
         stroke={stroke}
         strokeWidth={SERIES_STROKE_WIDTH}
-        dot={false}
+        dot={dot}
         connectNulls={false}
         isAnimationActive={false}
       />

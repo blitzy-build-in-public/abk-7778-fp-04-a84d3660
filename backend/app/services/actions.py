@@ -9,12 +9,15 @@ function below obeys them.
 
 **Validated values, never text.** A container action names an id that passed
 ``validate_container_id`` and is confirmed against the listing the host itself just
-answered with; an image pull names a reference that passed the plan's grammar and
-the registry allowlist; a terminal names a session id this module minted. No path,
-command, unit name or free-form string reaches a frame, and the three verbs
-``docker.start``, ``docker.stop`` and ``docker.restart`` are the whole lifecycle
-vocabulary — there is no code path to ``exec``, ``create`` or ``remove`` (plan
-0.4.3, plan 0.9.2).
+answered with; an image pull names a reference that passed the plan's grammar, and
+whether the registry it names may be pulled is the host's own
+``docker.registry_allowlist`` — agent configuration, which the plan names the
+configuration source for the pull restrictions (plan 0.4.2) and which the agent
+checks before it touches the daemon; a terminal names a session id this module
+minted. No path, command, unit name or free-form string reaches a frame, and the
+three verbs ``docker.start``, ``docker.stop`` and ``docker.restart`` are the whole
+lifecycle vocabulary — there is no code path to ``exec``, ``create`` or ``remove``
+(plan 0.4.3, plan 0.9.2).
 
 **Capability before frame.** Role is enforced by the routers that call in and
 re-checked here before a shell is opened; capacity (the two-sessions-per-host
@@ -96,14 +99,12 @@ from app.schemas.containers import (
 )
 from app.schemas.terminals import TerminalSessionResponse
 from app.security.allowlist import (
-    DEFAULT_REGISTRIES,
     validate_container_id,
     validate_image_reference,
-    validate_registry,
 )
 from app.security.tickets import TicketResource, tickets
 from app.services.audit import args_summary, record, record_denied
-from app.settings import get_settings, redact
+from app.settings import redact
 
 __all__ = [
     "ACTION_VERBS",
@@ -454,28 +455,6 @@ def _match_container(containers: list[ContainerRead], container_id: str) -> Cont
     if len(matches) == 1:
         return matches[0]
     return None
-
-
-def _registry_allowlist() -> tuple[str, ...]:
-    """Return the registries an image reference may name.
-
-    The authoritative list is the host's ``docker.registry_allowlist`` in the
-    agent's configuration (plan 0.4.2), which the agent re-checks itself; this is
-    the API-edge copy of it, read from the process configuration where a deployment
-    sets a fleet-wide default. Settings that declare no such field — the shipped
-    configuration does not, since the allowlist is per-host agent configuration —
-    and a process whose configuration cannot be read fall back to
-    :data:`app.security.allowlist.DEFAULT_REGISTRIES`, which is the narrowest policy
-    and the same default the agent applies. The fallback never widens anything.
-    """
-    try:
-        settings = get_settings()
-    except Exception:  # an unconfigured process still refuses everything but docker.io
-        return DEFAULT_REGISTRIES
-    configured = getattr(settings, "image_registry_allowlist", None)
-    if configured:
-        return tuple(str(entry) for entry in configured)
-    return DEFAULT_REGISTRIES
 
 
 def _geometry(value: object, *, low: int, high: int) -> int:
@@ -982,14 +961,23 @@ async def pull_image(
 ) -> ImagePullSession:
     """Pull an image on ``host`` and return the stream of progress frames.
 
-    Two gates run before the frame exists: the reference must match the plan's
+    One gate runs before the frame exists: the reference must match the plan's
     grammar (:func:`app.security.allowlist.validate_image_reference`, which also
-    refuses whitespace, ``;``, ``$`` and a backtick) and the registry it names must
-    be on the allowlist (:func:`app.security.allowlist.validate_registry`). Either
-    refusal is recorded as ``denied``, committed and raises, so an image reference
+    refuses whitespace, ``;``, ``$`` and a backtick). A reference the grammar
+    rejects is recorded as ``denied``, committed and raises, so an image reference
     carrying shell text is refused here *and* audited as denied rather than
-    reaching the host (plan 0.4.8 feature 3). The agent's own allowlist re-checks
-    both.
+    reaching the host (plan 0.4.8 feature 3).
+
+    The registry allowlist is not a gate of this module. It is the host's
+    ``docker.registry_allowlist`` in the agent's configuration, which the plan names
+    the configuration source for the pull restrictions and which an administrator
+    widens per host (plan 0.4.2); the control plane holds no copy of it, so a check
+    here could only apply the default and would refuse a registry the host allows.
+    The agent refuses a reference naming a registry that is not on that list before
+    any daemon call (``agent/internal/channel/docker.go``), and the refusal reaches
+    the browser as the stream's terminal ``error`` frame carrying the agent's stable
+    code (``invalid_reference``); the audit row opened here is then completed with
+    result ``error``.
 
     The audit row is opened here, with ``duration_ms`` NULL, and completed by the
     returned session when the pull ends: one row per pull, ending with the digest
@@ -1008,19 +996,6 @@ async def pull_image(
             action="image.pull",
             args={"reference": _clip(candidate)},
             reason="invalid_image_reference",
-            moment=moment,
-        )
-        raise
-    try:
-        validate_registry(validated, _registry_allowlist())
-    except AppError:
-        await _deny(
-            session,
-            actor=actor,
-            host=host,
-            action="image.pull",
-            args={"reference": validated},
-            reason="registry_not_allowed",
             moment=moment,
         )
         raise

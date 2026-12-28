@@ -158,11 +158,12 @@ class ImagePullRequest(BaseModel):
     feature 3).
 
     Which registry a reference may name is the *host's* configuration rather
-    than this model's: ``docker.registry_allowlist`` lives in the agent's
-    ``agent.yaml`` (plan 0.4.2) and an administrator widens it per host, so the
-    registry decision belongs to ``app/services/actions.py``, which reads that
-    configuration, and is re-checked by the agent. Hard-coding ``docker.io``
-    here would overrule a host configured for another registry.
+    than this model's or the control plane's: ``docker.registry_allowlist``
+    lives in the agent's ``agent.yaml`` (plan 0.4.2) and an administrator
+    widens it per host, so the agent decides the registry and refuses one that
+    is not on that list before it touches the daemon. Hard-coding ``docker.io``
+    here — or at the API edge — would overrule a host configured for another
+    registry.
     """
 
     model_config = ConfigDict(extra="forbid")

@@ -80,7 +80,7 @@ from starlette.websockets import WebSocketState
 
 from app.db.models import Host, HostStatus, HostToken, User
 from app.db.models import Session as SessionRow
-from app.db.session import get_session
+from app.db.session import get_session, session_scope
 from app.schemas.auth import TicketRequest
 from app.schemas.auth import TicketResource as RequestTicketResource
 from app.schemas.common import ULID, AppError, ErrorCode
@@ -729,14 +729,20 @@ def ticket_dependency(
     session id that its router compares against the session id in the path; passing
     ``None`` skips the parameter digest comparison.
 
+    The handshake's single lookup opens its own session and releases it as soon as that
+    lookup returns, rather than taking the request-scoped session: a dashboard socket
+    lives until it is closed or the user logs out (plan 0.4.5), so a request-scoped
+    session would pin a pooled connection for the socket's lifetime.
+
     On success the dependency returns the :class:`~app.security.tickets.Ticket` and
     stashes the user and the ticket on ``websocket.state`` for the route that follows.
     """
     if required_role not in ROLE_RANK:
         raise ValueError(f"ticket_dependency received unknown role: {required_role!r}")
 
-    async def dependency(websocket: WebSocket, session: SessionDep) -> Ticket:
-        user = await _socket_user(websocket, session)
+    async def dependency(websocket: WebSocket) -> Ticket:
+        async with session_scope() as session:
+            user = await _socket_user(websocket, session)
         if user is None:
             await _deny(websocket, _CLOSE_UNAUTHORIZED, "socket session is not valid")
 

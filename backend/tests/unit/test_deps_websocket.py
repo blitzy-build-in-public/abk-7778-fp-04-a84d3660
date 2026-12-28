@@ -13,7 +13,7 @@ close raised while the socket is still connecting is answered by uvicorn as an H
 ``403`` that the browser reports as ``1006``.
 
 This suite drives the real dependency over ASGI through a small FastAPI application
-whose session dependency is a recorded fake and whose ticket store is the module-level
+whose handshake session is a recorded fake scope and whose ticket store is the module-level
 one, emptied around every test. Most tests run the application's ASGI callable directly,
 so the message sequence itself is asserted — ``websocket.accept`` followed by exactly one
 ``websocket.close`` carrying the code — and one states what a connecting browser
@@ -45,7 +45,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -60,7 +61,6 @@ from app.api.deps import (
     log_tail_params,
     ticket_dependency,
 )
-from app.db.session import get_session
 from app.security.jwt import format_refresh_cookie
 from app.security.passwords import hash_password
 from app.security.tickets import Ticket, TicketResource, reset_tickets, tickets
@@ -121,6 +121,12 @@ class FakeSession:
         return _Result(self.row)
 
 
+# The FakeSession the app built for the current test hands to the handshake: ``_build_app``
+# stores the session it was given here and the autouse ``_session_scope`` fixture yields it
+# from ``app.api.deps.session_scope``.
+_handshake_session: FakeSession | None = None
+
+
 def _row(
     *,
     user_id: int = USER_ID,
@@ -156,9 +162,17 @@ async def _expired_session(websocket: WebSocket) -> None:
 
 
 def _build_app(session: FakeSession) -> FastAPI:
-    """Build a FastAPI app mounting one browser socket route per surface."""
+    """Build a FastAPI app mounting one browser socket route per surface.
+
+    The session is recorded for the autouse ``_session_scope`` fixture to yield from
+    ``app.api.deps.session_scope``: ``ticket_dependency`` opens its own short session for
+    the handshake lookup and releases it before the socket outlives it, so the seam it
+    reads is the module-level ``session_scope`` and no longer the request-scoped
+    ``get_session`` dependency.
+    """
+    global _handshake_session
+    _handshake_session = session
     app = FastAPI()
-    app.dependency_overrides[get_session] = lambda: session
 
     stream_dependency = ticket_dependency(TicketResource.stream)
     logs_dependency = ticket_dependency(
@@ -286,6 +300,29 @@ def _empty_ticket_store() -> Iterator[None]:
     reset_tickets()
     yield
     reset_tickets()
+
+
+@pytest.fixture(autouse=True)
+def _session_scope(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Replace ``app.api.deps.session_scope`` with a scope over the test's FakeSession.
+
+    ``ticket_dependency`` opens its own session for the handshake lookup and releases it
+    as soon as that lookup returns, because a dashboard socket lives until it closes
+    (plan 0.4.5); the seam it reads is therefore the module-level ``session_scope`` and
+    no longer the request-scoped ``get_session`` dependency. The fake scope commits
+    nothing and records nothing, so every assertion on ``FakeSession.statements`` still
+    describes exactly the statements the handshake ran.
+    """
+    global _handshake_session
+
+    @asynccontextmanager
+    async def scope() -> AsyncIterator[FakeSession]:
+        assert _handshake_session is not None, "_build_app was not called for this test"
+        yield _handshake_session
+
+    monkeypatch.setattr(deps, "session_scope", scope)
+    yield
+    _handshake_session = None
 
 
 # --- The refusal reaches the wire with its documented code ------------------------

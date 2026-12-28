@@ -1,0 +1,934 @@
+"""Unit tests for ``app.services.sla``: the SLA report and the incident timeline.
+
+The service is driven through its two public functions over a fake async session that
+answers each statement by the table it selects from, and a fake InfluxDB store installed
+on ``app.influx.client.get_influx``. Nothing here depends on the wall clock: every window,
+interval, acknowledgement and resolution instant is a fixed UTC constant, so a failure is a
+defect rather than a flake (plan 0.14.2).
+
+What the suite pins:
+
+* **Refusals.** An empty, inverted or wider-than-400-days window is ``invalid_range`` 422
+  (with ``details={"max_days": 400}`` on the width refusal); a target of 0, a negative, an
+  over-100, a NaN or an infinite value is ``validation_error`` 422; a malformed host id is
+  ``invalid_host_id`` 422 without echoing the rejected text; a well-formed id that names no
+  host is ``not_found`` 404 listing the unknown ids sorted.
+* **Per-host arithmetic.** An ``up`` interval is clipped to the window and to the host's
+  ``registered_at``, an interval still open counts to the window end, an interval wholly
+  outside the window contributes nothing, downtime is the window minus availability and a
+  host with no window width at all reads ``100.0`` percent.
+* **The target.** ``meets_target`` is set against the requested target rather than the
+  schema's 99.9 % default, and the fleet's ``hosts_below_target`` counts the rows that
+  missed it.
+* **Incident metrics.** Instances overlapping the window are counted whatever their state,
+  MTTA/MTTR are means over the acknowledgement and resolution instants inside the window
+  (clamped at zero) and each is ``None`` — never ``0.0`` — when nothing was measured.
+* **The fleet roll-up.** Availability is time-weighted and the two response-time means are
+  pooled over every incident of the selected hosts, not averaged from the per-host means.
+* **The reconciliation.** Records are summed from ``.values`` (a ``FluxRecord`` shape) and
+  from plain mappings alike, a host with no record reports ``0``, a
+  ``storage_unavailable`` store leaves that host's figure ``None`` with one warning and
+  never fails the report or replaces the contractual availability, any other failure
+  propagates, and an empty selection issues no query at all.
+* **The timeline.** Kinds and one-sentence summaries for host status changes, alert events
+  and failed deployments; ascending order with a deterministic tiebreak; and the wire body
+  carrying the window under ``{"from", "to"}``.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from app.influx import client as influx_client
+from app.schemas.common import AppError, ErrorCode
+from app.schemas.reports import DEFAULT_SLA_TARGET, IncidentRead
+from app.services import sla
+
+# Three canonical 26-character ULIDs: two hosts this suite seeds and one that names none.
+HOST_A = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+HOST_B = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
+UNKNOWN_A = "01BX5ZZKBKACTAV9WEVGEMMVRY"
+UNKNOWN_B = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+
+# One hour wide, so a full availability row reads 3600 seconds.
+START = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
+STOP = START + timedelta(hours=1)
+
+# A host enrolled long before the window, so its total is the whole window.
+ENROLLED = START - timedelta(days=30)
+
+
+@dataclass
+class _Data:
+    """The rows the fake session answers with, in each statement's column order."""
+
+    hosts: list[tuple[str, str, datetime]] = field(default_factory=list)
+    intervals: list[tuple[str, str, datetime, datetime | None]] = field(default_factory=list)
+    status_events: list[tuple[str, str, datetime, str | None, str | None]] = field(
+        default_factory=list
+    )
+    instances: list[tuple[str, datetime, datetime | None, datetime | None]] = field(
+        default_factory=list
+    )
+    alert_events: list[tuple[str, datetime, int, str, str, str]] = field(default_factory=list)
+    deployments: list[tuple[str, str, datetime, datetime | None, str | None]] = field(
+        default_factory=list
+    )
+
+
+class _FakeResult:
+    """The one slice of ``sqlalchemy.Result`` the service reads."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[Any]:
+        return list(self._rows)
+
+
+class _FakeSession:
+    """A session double that answers each statement by the table it selects from.
+
+    Routing on the compiled SQL keeps the test independent of the order in which the
+    service issues its statements, and the status-event read is split by its selected
+    columns: the availability read takes ``ended_at`` and the timeline read takes
+    ``reason``.
+    """
+
+    def __init__(self, data: _Data) -> None:
+        self.data = data
+        self.statements: list[str] = []
+
+    async def execute(self, statement: Any) -> _FakeResult:
+        sql = str(statement)
+        self.statements.append(sql)
+        if "FROM hosts" in sql:
+            return _FakeResult(list(self.data.hosts))
+        if "FROM host_status_events" in sql:
+            if "host_status_events.reason" in sql:
+                # ``app.services.uptime.status_transitions`` reads named columns of its
+                # lag() subquery, so the timeline rows are attribute-bearing like a Row.
+                names = {host_id: name for host_id, name, _enrolled in self.data.hosts}
+                return _FakeResult(
+                    [
+                        SimpleNamespace(
+                            host_id=host_id,
+                            name=names.get(host_id, host_id),
+                            status=status,
+                            started_at=started_at,
+                            reason=reason,
+                            previous_status=previous_status,
+                        )
+                        for host_id, status, started_at, reason, previous_status in (
+                            self.data.status_events
+                        )
+                    ]
+                )
+            return _FakeResult(list(self.data.intervals))
+        if "FROM alert_instances" in sql:
+            return _FakeResult(list(self.data.instances))
+        if "FROM alert_events" in sql:
+            return _FakeResult(list(self.data.alert_events))
+        if "FROM deployments" in sql:
+            return _FakeResult(list(self.data.deployments))
+        raise AssertionError(f"unexpected statement issued by the service: {sql}")
+
+
+class _FakeStore:
+    """A store double that answers each host's reconciliation query from prepared data.
+
+    ``query`` finds the host id its Flux text carries, so a per-host refusal or record set
+    is answered for that host alone and the test can prove the report kept going for the
+    others.
+    """
+
+    def __init__(
+        self,
+        records: dict[str, list[object]] | None = None,
+        errors: dict[str, BaseException] | None = None,
+    ) -> None:
+        self.records = records or {}
+        self.errors = errors or {}
+        self.queries: list[str] = []
+
+    async def query(self, flux: str) -> list[object]:
+        self.queries.append(flux)
+        host_id = next(
+            (key for key in (*self.records, *self.errors) if key in flux),
+            None,
+        )
+        if host_id is not None and host_id in self.errors:
+            raise self.errors[host_id]
+        return list(self.records.get(host_id, [])) if host_id is not None else []
+
+
+@pytest.fixture(autouse=True)
+def _bucket_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point ``availability_query`` at fixed bucket names without building ``Settings``."""
+    buckets = {"raw": "fleetview_raw", "5m": "fleetview_5m", "1h": "fleetview_1h"}
+    monkeypatch.setattr(
+        "app.settings.get_settings", lambda: SimpleNamespace(influx_buckets=buckets)
+    )
+
+
+@pytest.fixture
+def store(monkeypatch: pytest.MonkeyPatch) -> _FakeStore:
+    """Install a fake InfluxDB store behind ``app.influx.client.get_influx``."""
+    fake = _FakeStore()
+    monkeypatch.setattr(influx_client, "get_influx", lambda: fake)
+    return fake
+
+
+def _window_data(**overrides: Any) -> _Data:
+    """Return one enrolled host with no intervals, instances or events, plus overrides."""
+    payload: dict[str, Any] = {"hosts": [(HOST_A, "web-1", ENROLLED)]}
+    payload.update(overrides)
+    return _Data(**payload)
+
+
+def _full_availability_data() -> _Data:
+    """Return the 70 % host: 2100 available seconds of a 3000-second window."""
+    enrolled = START + timedelta(minutes=10)
+    return _Data(
+        hosts=[(HOST_A, "web-1", enrolled)],
+        intervals=[
+            # An up interval that began before enrolment: only its part after enrolment counts.
+            (HOST_A, "up", START - timedelta(minutes=20), START + timedelta(minutes=15)),
+            # An up interval wholly inside the window.
+            (HOST_A, "up", START + timedelta(minutes=20), START + timedelta(minutes=35)),
+            # An interval still open at the window end: counted up to the window end.
+            (HOST_A, "up", START + timedelta(minutes=45), None),
+            # A down interval: never added to availability, counted as downtime by subtraction.
+            (HOST_A, "down", START + timedelta(minutes=35), START + timedelta(minutes=45)),
+            # An interval wholly before the window: clipped to nothing, never negative.
+            (HOST_A, "up", START - timedelta(hours=2), START - timedelta(hours=1)),
+        ],
+    )
+
+
+def _error(raised: pytest.ExceptionInfo[AppError]) -> AppError:
+    """Return the raised ``AppError`` narrowed for the assertions below."""
+    return raised.value
+
+
+def _naive(moment: datetime) -> datetime:
+    """Return ``moment`` without its zone, as a caller that forgot one would send it."""
+    return moment.replace(tzinfo=None)
+
+
+# ----------------------------------------------------------------------------- refusals
+
+
+@pytest.mark.parametrize(
+    ("start", "stop"),
+    [
+        (STOP, START),
+        (START, START),
+    ],
+    ids=["inverted", "empty"],
+)
+async def test_empty_or_inverted_window_is_invalid_range(
+    store: _FakeStore, start: datetime, stop: datetime
+) -> None:
+    session = _FakeSession(_Data())
+
+    with pytest.raises(AppError) as raised:
+        await sla.report(session, start=start, stop=stop)
+
+    error = _error(raised)
+    assert error.code is ErrorCode.invalid_range
+    assert error.status_code == 422
+    assert "empty or ends before it starts" in error.message
+    assert session.statements == []
+
+
+async def test_window_wider_than_retention_is_invalid_range(store: _FakeStore) -> None:
+    session = _FakeSession(_Data())
+
+    with pytest.raises(AppError) as raised:
+        await sla.report(session, start=STOP - timedelta(days=400, seconds=1), stop=STOP)
+
+    error = _error(raised)
+    assert error.code is ErrorCode.invalid_range
+    assert error.status_code == 422
+    assert "400-day retention" in error.message
+    assert error.details == {"max_days": 400}
+    assert session.statements == []
+
+
+async def test_window_of_exactly_the_retention_is_accepted(store: _FakeStore) -> None:
+    result = await sla.report(_FakeSession(_Data()), start=STOP - timedelta(days=400), stop=STOP)
+
+    assert result.per_host == []
+    assert result.window.from_ == STOP - timedelta(days=400)
+    assert result.window.to == STOP
+
+
+@pytest.mark.parametrize(
+    "target",
+    [0.0, -5.0, 100.5, float("nan"), float("inf")],
+    ids=["zero", "negative", "over100", "nan", "inf"],
+)
+async def test_target_outside_the_allowed_range_is_validation_error(
+    store: _FakeStore, target: float
+) -> None:
+    session = _FakeSession(_Data())
+
+    with pytest.raises(AppError) as raised:
+        await sla.report(session, start=START, stop=STOP, target=target)
+
+    error = _error(raised)
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 422
+    assert error.details == {"min_exclusive": 0.0, "max": 100.0}
+    assert session.statements == []
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    ["not-a-ulid!", HOST_A.lower(), "I" * 26, ""],
+    ids=["punctuation", "lowercase", "excluded-letter", "blank"],
+)
+async def test_malformed_host_id_is_refused_without_echoing_it(
+    store: _FakeStore, rejected: str
+) -> None:
+    session = _FakeSession(_Data(hosts=[(HOST_A, "web-1", ENROLLED)]))
+
+    with pytest.raises(AppError) as raised:
+        await sla.report(session, start=START, stop=STOP, host_ids=[HOST_A, rejected])
+
+    error = _error(raised)
+    assert error.code is ErrorCode.invalid_host_id
+    assert error.status_code == 422
+    assert error.message == "host_ids must be 26-character uppercase ULIDs"
+    if rejected:
+        assert rejected not in error.message
+        assert rejected not in str(error.details)
+    assert session.statements == []
+
+
+async def test_unknown_host_id_is_not_found_listing_the_sorted_ids(store: _FakeStore) -> None:
+    session = _FakeSession(_Data(hosts=[(HOST_A, "web-1", ENROLLED)]))
+
+    with pytest.raises(AppError) as raised:
+        await sla.report(session, start=START, stop=STOP, host_ids=[HOST_A, UNKNOWN_B, UNKNOWN_A])
+
+    error = _error(raised)
+    assert error.code is ErrorCode.not_found
+    assert error.status_code == 404
+    assert error.message == "no host has those ids"
+    assert error.details == {"host_ids": sorted([UNKNOWN_A, UNKNOWN_B])}
+
+
+async def test_one_unknown_host_id_is_not_found_in_the_singular(store: _FakeStore) -> None:
+    session = _FakeSession(_Data(hosts=[(HOST_A, "web-1", ENROLLED)]))
+
+    with pytest.raises(AppError) as raised:
+        await sla.report(session, start=START, stop=STOP, host_ids=[UNKNOWN_A])
+
+    error = _error(raised)
+    assert error.code is ErrorCode.not_found
+    assert error.message == "no host has that id"
+    assert error.details == {"host_ids": [UNKNOWN_A]}
+
+
+# ------------------------------------------------------------------------ per-host maths
+
+
+async def test_per_host_availability_clips_to_the_window_and_the_enrolment(
+    store: _FakeStore,
+) -> None:
+    result = await sla.report(_FakeSession(_full_availability_data()), start=START, stop=STOP)
+
+    row = result.per_host[0]
+    assert row.host_id == HOST_A
+    assert row.host_name == "web-1"
+    assert row.total_seconds == pytest.approx(3000.0)
+    assert row.available_seconds == pytest.approx(2100.0)
+    assert row.downtime_seconds == pytest.approx(900.0)
+    assert row.availability_percent == pytest.approx(70.0)
+
+
+async def test_host_enrolled_after_the_window_reads_full_availability(store: _FakeStore) -> None:
+    data = _window_data(
+        hosts=[(HOST_A, "web-1", STOP + timedelta(days=1))],
+        intervals=[(HOST_A, "up", START, STOP)],
+    )
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    row = result.per_host[0]
+    assert row.total_seconds == 0.0
+    assert row.available_seconds == 0.0
+    assert row.downtime_seconds == 0.0
+    assert row.availability_percent == 100.0
+    assert row.meets_target is True
+    assert result.fleet.availability_percent == 100.0
+
+
+async def test_meets_target_is_set_against_the_requested_target(store: _FakeStore) -> None:
+    strict = await sla.report(_FakeSession(_full_availability_data()), start=START, stop=STOP)
+    lenient = await sla.report(
+        _FakeSession(_full_availability_data()), start=START, stop=STOP, target=50.0
+    )
+
+    assert strict.target == DEFAULT_SLA_TARGET
+    assert strict.per_host[0].availability_percent == pytest.approx(70.0)
+    assert strict.per_host[0].meets_target is False
+    assert strict.fleet.hosts_below_target == 1
+    assert lenient.target == 50.0
+    assert lenient.per_host[0].meets_target is True
+    assert lenient.fleet.hosts_below_target == 0
+
+
+async def test_target_at_the_upper_bound_is_accepted(store: _FakeStore) -> None:
+    data = _window_data(intervals=[(HOST_A, "up", START, STOP)])
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP, target=100.0)
+
+    assert result.per_host[0].availability_percent == pytest.approx(100.0)
+    assert result.per_host[0].meets_target is True
+
+
+async def test_naive_bounds_and_stored_instants_are_read_as_utc(store: _FakeStore) -> None:
+    data = _Data(
+        hosts=[(HOST_A, "web-1", _naive(ENROLLED))],
+        intervals=[(HOST_A, "up", _naive(START), _naive(STOP))],
+    )
+
+    result = await sla.report(_FakeSession(data), start=_naive(START), stop=_naive(STOP))
+
+    assert result.window.from_ == START
+    assert result.window.to == STOP
+    assert result.per_host[0].available_seconds == pytest.approx(3600.0)
+    assert result.per_host[0].availability_percent == pytest.approx(100.0)
+
+
+async def test_unexpected_interval_status_is_an_internal_error(store: _FakeStore) -> None:
+    data = _window_data(intervals=[(HOST_A, "degraded", START, STOP)])
+
+    with pytest.raises(AppError) as raised:
+        await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    error = _error(raised)
+    assert error.code is ErrorCode.internal_error
+    assert error.status_code == 500
+
+
+async def test_unexpected_status_in_the_timeline_is_an_internal_error(store: _FakeStore) -> None:
+    data = _window_data(status_events=[(HOST_A, "degraded", START, None, None)])
+
+    with pytest.raises(AppError) as raised:
+        await sla.incidents(_FakeSession(data), start=START, stop=STOP)
+
+    error = _error(raised)
+    assert error.code is ErrorCode.internal_error
+    assert error.status_code == 500
+
+
+# -------------------------------------------------------------------- incident metrics
+
+
+async def test_incident_metrics_count_overlaps_and_measure_only_in_window_instants(
+    store: _FakeStore,
+) -> None:
+    data = _window_data(
+        instances=[
+            # Started before the window; acknowledged and resolved inside it.
+            (
+                HOST_A,
+                START - timedelta(minutes=10),
+                START + timedelta(minutes=5),
+                START + timedelta(minutes=20),
+            ),
+            # Acknowledged before the window: counted, acknowledged duration not sampled,
+            # resolved inside the window: resolution duration sampled.
+            (
+                HOST_A,
+                START - timedelta(minutes=30),
+                START - timedelta(minutes=10),
+                START + timedelta(minutes=10),
+            ),
+            # Still open and unacknowledged: counted, no sample at all.
+            (HOST_A, START + timedelta(minutes=10), None, None),
+            # Acknowledged inside the window, resolved after it: resolution not sampled.
+            (
+                HOST_A,
+                START + timedelta(minutes=30),
+                START + timedelta(minutes=50),
+                START + timedelta(hours=2),
+            ),
+            # A clock oddity: acknowledged before it started, clamped to a zero duration.
+            (HOST_A, START + timedelta(minutes=40), START + timedelta(minutes=30), None),
+        ]
+    )
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    row = result.per_host[0]
+    assert row.incident_count == 5
+    assert row.mtta_seconds == pytest.approx((900.0 + 1200.0 + 0.0) / 3.0)
+    assert row.mttr_seconds == pytest.approx((1800.0 + 2400.0) / 2.0)
+
+
+@pytest.mark.parametrize(
+    ("instances", "expected_count"),
+    [
+        ([], 0),
+        ([(HOST_B, START + timedelta(minutes=5), None, None)], 1),
+        ([(HOST_B, START + timedelta(minutes=5), START + timedelta(hours=3), None)], 1),
+    ],
+    ids=["no-instances", "open-instance", "acknowledged-after-window"],
+)
+async def test_mtta_and_mttr_are_none_when_nothing_was_measured(
+    store: _FakeStore,
+    instances: list[tuple[str, datetime, datetime | None, datetime | None]],
+    expected_count: int,
+) -> None:
+    data = _Data(hosts=[(HOST_B, "db-1", ENROLLED)], instances=instances)
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    row = result.per_host[0]
+    assert row.incident_count == expected_count
+    assert row.mtta_seconds is None
+    assert row.mttr_seconds is None
+    assert result.fleet.incident_count == expected_count
+    assert result.fleet.mtta_seconds is None
+    assert result.fleet.mttr_seconds is None
+
+
+# ------------------------------------------------------------------------- fleet roll-up
+
+
+async def test_fleet_rollup_is_time_weighted_and_pools_response_times(store: _FakeStore) -> None:
+    data = _Data(
+        hosts=[
+            (HOST_A, "web-1", ENROLLED),
+            (HOST_B, "web-2", START + timedelta(minutes=30)),
+        ],
+        intervals=[
+            (HOST_A, "up", START, None),
+            (HOST_B, "up", START + timedelta(minutes=30), START + timedelta(minutes=45)),
+        ],
+        instances=[
+            (HOST_A, START + timedelta(minutes=1), START + timedelta(minutes=1, seconds=100), None),
+            (
+                HOST_A,
+                START + timedelta(minutes=10),
+                START + timedelta(minutes=15),
+                START + timedelta(minutes=20),
+            ),
+            (
+                HOST_B,
+                START + timedelta(minutes=31),
+                START + timedelta(minutes=41),
+                None,
+            ),
+        ],
+    )
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    web1, web2 = result.per_host
+    assert web1.availability_percent == pytest.approx(100.0)
+    assert web1.mtta_seconds == pytest.approx(200.0)
+    assert web1.mttr_seconds == pytest.approx(600.0)
+    assert web2.total_seconds == pytest.approx(1800.0)
+    assert web2.availability_percent == pytest.approx(50.0)
+    assert web2.mtta_seconds == pytest.approx(600.0)
+    assert web2.mttr_seconds is None
+
+    fleet = result.fleet
+    assert fleet.host_count == 2
+    assert fleet.available_seconds == pytest.approx(4500.0)
+    assert fleet.total_seconds == pytest.approx(5400.0)
+    assert fleet.downtime_seconds == pytest.approx(900.0)
+    assert fleet.availability_percent == pytest.approx(4500.0 / 5400.0 * 100.0)
+    assert fleet.incident_count == 3
+    assert fleet.hosts_below_target == 1
+    # Pooled over the three incidents, not the mean of the per-host means (which is 400).
+    assert fleet.mtta_seconds == pytest.approx((100.0 + 300.0 + 600.0) / 3.0)
+    assert fleet.mttr_seconds == pytest.approx(600.0)
+
+
+# ------------------------------------------------------------------------ reconciliation
+
+
+async def test_reconciled_sample_count_sums_flux_records_of_both_shapes(
+    store: _FakeStore,
+) -> None:
+    store.records[HOST_A] = [
+        SimpleNamespace(values={"_value": 3.0}),
+        {"_value": 4.0},
+        {"_value": None},
+        {"_value": float("nan")},
+        {"_value": "12"},
+        {"_value": True},
+        {"other": 9.0},
+        object(),
+    ]
+    store.records[HOST_B] = []
+    data = _Data(hosts=[(HOST_A, "web-1", ENROLLED), (HOST_B, "web-2", ENROLLED)])
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    web1, web2 = result.per_host
+    assert web1.reconciled_sample_count == 7
+    assert web2.reconciled_sample_count == 0
+    # The reconciliation is displayed beside the contractual figure and never replaces it.
+    assert web1.availability_percent == pytest.approx(0.0)
+    assert len(store.queries) == 2
+    assert HOST_A in store.queries[0]
+    assert HOST_B in store.queries[1]
+    assert "aggregateWindow" in store.queries[0]
+
+
+async def test_unavailable_store_reports_null_reconciliation_without_failing(
+    store: _FakeStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    store.records[HOST_B] = [{"_value": 5.0}]
+    store.errors[HOST_A] = AppError(
+        code=ErrorCode.storage_unavailable, message="time-series store down", status_code=503
+    )
+    data = _Data(
+        hosts=[(HOST_A, "web-1", ENROLLED), (HOST_B, "web-2", ENROLLED)],
+        intervals=[(HOST_A, "up", START, STOP)],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.services.sla"):
+        result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    web1, web2 = result.per_host
+    assert web1.reconciled_sample_count is None
+    assert web1.availability_percent == pytest.approx(100.0)
+    assert web2.reconciled_sample_count == 5
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("unexpected store defect"),
+        AppError(code=ErrorCode.validation_error, message="bad query", status_code=422),
+    ],
+    ids=["runtime", "non-storage-app-error"],
+)
+async def test_any_other_reconciliation_failure_propagates(
+    store: _FakeStore, failure: BaseException
+) -> None:
+    store.errors[HOST_A] = failure
+
+    with pytest.raises(type(failure)):
+        await sla.report(_FakeSession(_window_data()), start=START, stop=STOP)
+
+
+async def test_no_reconciliation_query_when_no_host_is_selected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _forbidden() -> object:
+        raise AssertionError("get_influx must not be called for an empty selection")
+
+    monkeypatch.setattr(influx_client, "get_influx", _forbidden)
+
+    result = await sla.report(_FakeSession(_Data()), start=START, stop=STOP)
+
+    assert result.per_host == []
+    assert result.incidents == []
+    assert result.fleet.host_count == 0
+    assert result.fleet.availability_percent == 100.0
+    assert result.fleet.mtta_seconds is None
+
+
+# ------------------------------------------------------------------- host ordering/selection
+
+
+async def test_hosts_are_reported_in_query_order_and_filtered_when_selected(
+    store: _FakeStore,
+) -> None:
+    data = _Data(hosts=[(HOST_A, "alpha", ENROLLED), (HOST_B, "beta", ENROLLED)])
+    whole_fleet_session = _FakeSession(data)
+
+    whole_fleet = await sla.report(whole_fleet_session, start=START, stop=STOP)
+
+    assert [row.host_name for row in whole_fleet.per_host] == ["alpha", "beta"]
+    assert "ORDER BY hosts.name ASC, hosts.id ASC" in whole_fleet_session.statements[0]
+    assert "hosts.id IN" not in whole_fleet_session.statements[0]
+
+    selected_session = _FakeSession(_Data(hosts=[(HOST_B, "beta", ENROLLED)]))
+    selected = await sla.report(selected_session, start=START, stop=STOP, host_ids=[HOST_B])
+
+    assert [row.host_id for row in selected.per_host] == [HOST_B]
+    assert "hosts.id IN" in selected_session.statements[0]
+
+    empty_selection = await sla.report(_FakeSession(data), start=START, stop=STOP, host_ids=[])
+
+    assert [row.host_name for row in empty_selection.per_host] == ["alpha", "beta"]
+
+
+async def test_repeated_host_ids_collapse_to_one_row_and_one_query(store: _FakeStore) -> None:
+    data = _Data(hosts=[(HOST_A, "web-1", ENROLLED)])
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP, host_ids=[HOST_A, HOST_A])
+
+    assert [row.host_id for row in result.per_host] == [HOST_A]
+    assert len(store.queries) == 1
+
+
+# ----------------------------------------------------------------------------- timeline
+
+
+@pytest.mark.parametrize(
+    ("event_type", "expected_kind", "expected_verb"),
+    [
+        ("firing", "alert_firing", "fired"),
+        ("  FIRING  ", "alert_firing", "fired"),
+        ("acknowledged", "alert_acknowledged", "acknowledged"),
+        ("ack", "alert_acknowledged", "acknowledged"),
+        ("resolved", "alert_resolved", "resolved"),
+        ("silenced", "alert_silenced", "silenced"),
+        ("silence", "alert_silenced", "silenced"),
+        ("pending", "alert_pending", "pending"),
+        ("alert_custom", "alert_custom", "custom"),
+        ("escalated", "alert_escalated", "escalated"),
+        ("", "alert_event", "event"),
+        ("   ", "alert_event", "event"),
+    ],
+)
+async def test_alert_event_kinds_and_summaries(
+    store: _FakeStore,
+    event_type: str,
+    expected_kind: str,
+    expected_verb: str,
+) -> None:
+    session = _FakeSession(
+        _window_data(
+            alert_events=[
+                (event_type, START + timedelta(minutes=5), 42, HOST_A, "", "CPU above 90%")
+            ]
+        )
+    )
+
+    rows = await sla.incidents(session, start=START, stop=STOP)
+
+    assert [(row.kind, row.summary) for row in rows] == [
+        (expected_kind, f"CPU above 90% {expected_verb} on web-1")
+    ]
+    row = rows[0]
+    assert row.alert_id == 42
+    assert row.host_id == HOST_A
+    assert row.host_name == row.host == "web-1"
+    # No alert value or payload is selected into the timeline at all.
+    alert_sql = next(sql for sql in session.statements if "FROM alert_events" in sql)
+    assert "alert_events.value" not in alert_sql
+
+
+async def test_alert_summary_names_the_instance_target_in_parentheses(store: _FakeStore) -> None:
+    session = _FakeSession(
+        _window_data(
+            alert_events=[
+                ("firing", START + timedelta(minutes=5), 7, HOST_A, "/var/lib", "Disk above 85%")
+            ]
+        )
+    )
+
+    rows = await sla.incidents(session, start=START, stop=STOP)
+
+    assert rows[0].summary == "Disk above 85% fired on web-1 (/var/lib)"
+
+
+async def test_host_status_and_deployment_summaries_and_instants(store: _FakeStore) -> None:
+    data = _window_data(
+        status_events=[
+            (HOST_A, "down", START + timedelta(minutes=1), "silence", None),
+            (HOST_A, "down", START + timedelta(minutes=2), None, "down"),
+            (HOST_A, "up", START + timedelta(minutes=3), "report", "down"),
+        ],
+        deployments=[
+            (
+                "deploy",
+                HOST_A,
+                START + timedelta(minutes=20),
+                START + timedelta(minutes=25),
+                "web-app",
+            ),
+            ("rollback", HOST_A, START + timedelta(minutes=30), None, "web-app"),
+            ("rollback", HOST_A, START + timedelta(minutes=40), START + timedelta(minutes=42), ""),
+            (
+                "deploy",
+                HOST_A,
+                START + timedelta(minutes=50),
+                START + timedelta(minutes=51),
+                None,
+            ),
+        ],
+    )
+
+    rows = await sla.incidents(_FakeSession(data), start=START, stop=STOP)
+
+    assert [(row.kind, row.summary) for row in rows] == [
+        ("host_down", "web-1 went down (silence)"),
+        ("host_down", "web-1 went down"),
+        ("host_up", "web-1 came back up"),
+        ("deployment_failed", "Deployment of web-app failed on web-1"),
+        ("deployment_failed", "Rollback of web-app failed on web-1"),
+        ("deployment_failed", "Rollback failed on web-1"),
+        ("deployment_failed", "Deployment failed on web-1"),
+    ]
+    # A finished deployment is dated by its finish; one that never finished by its start.
+    assert rows[3].at == START + timedelta(minutes=25)
+    assert rows[4].at == START + timedelta(minutes=30)
+    assert all(row.alert_id is None for row in rows)
+    assert all(row.host_id == HOST_A and row.host_name == "web-1" for row in rows)
+
+
+async def test_an_up_interval_that_is_not_a_recovery_is_not_a_host_up(
+    store: _FakeStore,
+) -> None:
+    """The first up interval after enrolment is not a recovery: it stays out of the timeline.
+
+    The rule is :func:`app.services.uptime.status_transitions`'s, which the timeline shares
+    with the incident endpoint; a host whose preceding interval is not ``down`` was not
+    recovering.
+    """
+    data = _window_data(
+        status_events=[
+            (HOST_A, "up", START + timedelta(minutes=1), "report", None),
+            (HOST_A, "down", START + timedelta(minutes=10), "silence", "up"),
+            (HOST_A, "up", START + timedelta(minutes=20), "report", "down"),
+        ]
+    )
+
+    rows = await sla.incidents(_FakeSession(data), start=START, stop=STOP)
+
+    assert [(row.kind, row.summary) for row in rows] == [
+        ("host_down", "web-1 went down (silence)"),
+        ("host_up", "web-1 came back up"),
+    ]
+
+
+async def test_timeline_is_ascending_with_a_deterministic_tiebreak(store: _FakeStore) -> None:
+    moment = START + timedelta(minutes=10)
+    data = _window_data(
+        status_events=[(HOST_A, "up", moment, None, "down")],
+        alert_events=[
+            ("firing", moment, 5, HOST_A, "", "CPU above 90%"),
+            ("firing", moment, 2, HOST_A, "", "CPU above 90%"),
+        ],
+        deployments=[
+            (
+                "deploy",
+                HOST_A,
+                START + timedelta(minutes=1),
+                START + timedelta(minutes=2),
+                "web-app",
+            )
+        ],
+    )
+
+    rows = await sla.incidents(_FakeSession(data), start=START, stop=STOP)
+
+    assert [(row.at, row.kind, row.alert_id) for row in rows] == [
+        (START + timedelta(minutes=2), "deployment_failed", None),
+        (moment, "alert_firing", 2),
+        (moment, "alert_firing", 5),
+        (moment, "host_up", None),
+    ]
+
+    shuffled = _window_data(
+        status_events=list(reversed(data.status_events)),
+        alert_events=list(reversed(data.alert_events)),
+        deployments=list(reversed(data.deployments)),
+    )
+    assert await sla.incidents(_FakeSession(shuffled), start=START, stop=STOP) == rows
+
+
+def test_incident_sort_key_orders_none_alert_id_last() -> None:
+    without_alert = IncidentRead(
+        at=START, kind="alert_firing", host_id=HOST_A, host_name="web-1", summary="same"
+    )
+    with_alert = IncidentRead(
+        at=START,
+        kind="alert_firing",
+        host_id=HOST_A,
+        host_name="web-1",
+        summary="same",
+        alert_id=3,
+    )
+
+    assert sorted([without_alert, with_alert], key=sla._incident_sort_key) == [
+        with_alert,
+        without_alert,
+    ]
+
+
+# --------------------------------------------------------------------------- public API
+
+
+async def test_incidents_returns_the_same_timeline_the_report_carries(store: _FakeStore) -> None:
+    data = _window_data(
+        status_events=[(HOST_A, "down", START + timedelta(minutes=1), "silence", None)],
+        alert_events=[("firing", START + timedelta(minutes=2), 4, HOST_A, "", "CPU above 90%")],
+        deployments=[
+            (
+                "deploy",
+                HOST_A,
+                START + timedelta(minutes=3),
+                START + timedelta(minutes=4),
+                "web-app",
+            )
+        ],
+    )
+
+    report = await sla.report(_FakeSession(data), start=START, stop=STOP)
+    timeline = await sla.incidents(_FakeSession(data), start=START, stop=STOP)
+    unfiltered = await sla.incidents(_FakeSession(data), start=START, stop=STOP, host_ids=[])
+
+    assert timeline == report.incidents
+    assert unfiltered == timeline
+    assert [row.kind for row in timeline] == ["host_down", "alert_firing", "deployment_failed"]
+
+
+async def test_incidents_refuses_the_same_bad_requests_as_the_report(store: _FakeStore) -> None:
+    data = _Data(hosts=[(HOST_A, "web-1", ENROLLED)])
+
+    with pytest.raises(AppError) as inverted:
+        await sla.incidents(_FakeSession(data), start=STOP, stop=START)
+    assert _error(inverted).code is ErrorCode.invalid_range
+
+    with pytest.raises(AppError) as wide:
+        await sla.incidents(_FakeSession(data), start=STOP - timedelta(days=401), stop=STOP)
+    assert _error(wide).code is ErrorCode.invalid_range
+    assert _error(wide).details == {"max_days": 400}
+
+    with pytest.raises(AppError) as malformed:
+        await sla.incidents(_FakeSession(data), start=START, stop=STOP, host_ids=["nope"])
+    assert _error(malformed).code is ErrorCode.invalid_host_id
+
+    with pytest.raises(AppError) as unknown:
+        await sla.incidents(_FakeSession(data), start=START, stop=STOP, host_ids=[UNKNOWN_A])
+    assert _error(unknown).code is ErrorCode.not_found
+
+    assert await sla.incidents(_FakeSession(_Data()), start=START, stop=STOP) == []
+
+
+async def test_report_serialises_the_window_under_from_and_to(store: _FakeStore) -> None:
+    data = _window_data(intervals=[(HOST_A, "up", START, STOP)])
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP, target=99.5)
+
+    body = result.model_dump(mode="json", by_alias=True)
+    assert set(body) == {"per_host", "fleet", "incidents", "window", "target"}
+    assert set(body["window"]) == {"from", "to"}
+    assert datetime.fromisoformat(body["window"]["from"]) == START
+    assert datetime.fromisoformat(body["window"]["to"]) == STOP
+    assert body["target"] == 99.5
+    assert math.isclose(body["fleet"]["availability_percent"], 100.0)

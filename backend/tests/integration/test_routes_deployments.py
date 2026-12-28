@@ -43,6 +43,7 @@ unit-only run needs no database.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -67,14 +68,16 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+import app.api.deps as deps_module
 import app.settings as settings_module
 from app.agent_hub.protocol import Frame, FrameType
-from app.api import routes_deployments
+from app.api import routes_deployments, routes_hosts
 from app.db.models import Base, Deployment, DeploymentTarget, Host, JobRun, User
 from app.db.session import get_session
 from app.schemas.common import AppError, ErrorCode, new_ulid
 from app.security import jwt as jwt_module
 from app.security.jwt import create_access_token
+from app.security.ratelimit import Limiter
 from app.services import deployments, realtime
 
 pytestmark = pytest.mark.integration
@@ -213,6 +216,18 @@ def _process_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(jwt_module, "get_settings", lambda: stub)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every test its own token buckets, so no test spends another's host actions.
+
+    ``app.api.deps.rate_limit`` reads the module-level ``limiter`` of ``app.api.deps`` at
+    call time, so replacing that name is what resets the budget for the routes under test.
+    It matters here because each test's private schema restarts user ids at 1: a shared
+    limiter would let one test's operator spend a later test's thirty host actions.
+    """
+    monkeypatch.setattr(deps_module, "limiter", Limiter())
+
+
 @pytest.fixture
 async def database() -> AsyncIterator[_Database]:
     """Yield a session in a private schema holding the whole ORM metadata."""
@@ -335,10 +350,16 @@ def fake_registry() -> _FakeRegistry:
 
 
 async def _app_error_response(_request: Request, error: AppError) -> JSONResponse:
-    """Render an ``AppError`` as the uniform envelope at its status code, as ``app.main`` does."""
+    """Render an ``AppError`` as ``app.main`` does: the envelope plus any error headers.
+
+    Both halves come from :meth:`AppError.http_response`, so a ``429``'s ``Retry-After``
+    reaches the test client exactly as the application's own handler sends it.
+    """
+    rendered = error.http_response()
     return JSONResponse(
-        status_code=error.status_code,
-        content=error.envelope().model_dump(mode="json"),
+        status_code=rendered.status_code,
+        content=rendered.body,
+        headers=rendered.headers,
     )
 
 
@@ -1126,3 +1147,204 @@ async def test_openapi_lists_the_deployment_routes_and_the_socket(database: _Dat
     ]
     assert [route.path for route in sockets] == ["/deployments/{id}/stream"]
     assert app.url_path_for("stream_deployment", id=7) == "/api/v1/deployments/7/stream"
+
+
+# ------------------------------------------------- push failures never fail a store
+
+
+class _RefusingRegistry:
+    """A registry whose agent refuses a ``config.sync`` push or never answers it."""
+
+    def __init__(self) -> None:
+        self.pushed: list[tuple[str, Frame]] = []
+
+    async def request(
+        self,
+        host_id: str,
+        frame: Frame,
+        # The per-call deadline is part of the registry's contract, so the fake takes it
+        # too: the push passes one and a fake that refused the argument would not stand
+        # in for the real registry.
+        timeout: float = 10.0,  # noqa: ASYNC109
+    ) -> Frame:
+        """Raise the ``agent_error`` a push timeout or an agent refusal produces."""
+        self.pushed.append((host_id, frame))
+        raise AppError(
+            code=ErrorCode.agent_error,
+            message="agent did not answer within 5.0s",
+            status_code=502,
+            details={"host_id": host_id},
+        )
+
+
+async def _stored_deployment_targets(database: _Database, host_id: str) -> list[DeploymentTarget]:
+    """Read one host's deployment targets through a fresh session, ordered by id."""
+    async with database.factory() as check:
+        result = await check.execute(
+            select(DeploymentTarget)
+            .where(DeploymentTarget.host_id == host_id)
+            .order_by(DeploymentTarget.id)
+        )
+        return list(result.scalars())
+
+
+async def test_a_config_sync_push_failure_still_stores_the_target_once(
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A push the agent refuses or never answers leaves ``201`` and exactly one row.
+
+    The real ``app.api.routes_hosts.push_config_sync`` runs here; only the registry it
+    pushes through is replaced, with one whose ``request`` raises the ``agent_error`` a
+    push timeout or an agent refusal produces. The row is committed before the push, so
+    the request answers ``201`` with the stored target: a caller is never handed a failed
+    write for a target that exists, and a retry cannot insert a second identical row. The
+    failure reaches the log as one warning naming the host and the code, carrying neither
+    the pushed payload nor a token (plan 0.14.1, 0.4.2).
+    """
+    refusing = _RefusingRegistry()
+    monkeypatch.setattr(routes_hosts, "registry", refusing)
+    app = _build_app(database.session)
+
+    with caplog.at_level(logging.WARNING):
+        created = await _request(
+            app,
+            "POST",
+            f"/api/v1/hosts/{database.host_id}/deployment-targets",
+            payload={
+                "repo_path": "/srv/app-release",
+                "remote": "origin",
+                "branch": "main",
+                "service_kind": "systemd",
+                "service_name": "fleetview-demo.service",
+            },
+            headers=_admin(database),
+        )
+
+    assert created.status_code == 201
+    body = created.json()
+    assert list(body) == ["target"]
+    target = body["target"]
+    assert list(target) == [
+        "id",
+        "repo_path",
+        "remote",
+        "branch",
+        "service_kind",
+        "service_name",
+        "compose_file",
+    ]
+    assert {key: value for key, value in target.items() if key != "id"} == {
+        "repo_path": "/srv/app-release",
+        "remote": "origin",
+        "branch": "main",
+        "service_kind": "systemd",
+        "service_name": "fleetview-demo.service",
+        "compose_file": None,
+    }
+    assert [host_id for host_id, _frame in refusing.pushed] == [database.host_id]
+    assert [frame.type for _host_id, frame in refusing.pushed] == [FrameType.CONFIG_SYNC]
+
+    stored = await _stored_deployment_targets(database, database.host_id)
+    assert [row.id for row in stored] == [database.target_id, target["id"]]
+    assert len([row for row in stored if row.id != database.target_id]) == 1
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and record.name == routes_hosts.logger.name
+    ]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert database.host_id in message
+    assert "agent_error" in message
+    for pushed_value in ("/srv/app-release", "fleetview-demo.service", "repo_path"):
+        assert pushed_value not in message
+    assert "token" not in message.lower()
+    assert SECRET not in message
+
+
+# ------------------------------------------------- rollback host-action rate limit
+
+
+async def test_a_rollback_under_the_host_action_limit_is_accepted(
+    database: _Database, fake_registry: _FakeRegistry
+) -> None:
+    """An operator inside their 30-a-minute budget still rolls back and gets ``202``.
+
+    The host-action limit plan 0.7.3 publishes is a dependency of the rollback route
+    rather than a check in its body, so the rollback the contract describes — a new
+    ``kind='rollback'`` row whose id is the answer — is unchanged for a caller who has
+    spent none of their budget.
+    """
+    app = _build_app(database.session)
+    row = _deployment(database, started_at=NOW - timedelta(minutes=1))
+    database.session.add(row)
+    await database.session.commit()
+    reversed_id = int(row.id)
+    fake_registry.connected.add(database.host_id)
+    fake_registry.stream = _FakeStream(
+        _result_frame("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)
+    )
+
+    response = await _request(
+        app, "POST", f"/api/v1/deployments/{reversed_id}/rollback", headers=_operator(database)
+    )
+    await _drain_deployment_tasks()
+
+    assert response.status_code == 202
+    rollback_id = response.json()["deployment_id"]
+    stored = {int(stored_row.id): stored_row for stored_row in await _stored_deployments(database)}
+    assert set(stored) == {reversed_id, rollback_id}
+    assert stored[rollback_id].kind == "rollback"
+    assert (stored[rollback_id].from_sha, stored[rollback_id].to_sha) == (COMMIT_TWO, COMMIT_ONE)
+    assert stored[reversed_id].kind == "deploy"
+    assert len(fake_registry.streams_opened) == 1
+
+
+async def test_a_rollback_past_the_host_action_limit_is_rate_limited_before_any_row_is_read(
+    database: _Database, fake_registry: _FakeRegistry
+) -> None:
+    """The thirty-first host action in a minute is ``429``; nothing is read or written.
+
+    ``app.api.deps.rate_limit(key='user')`` spends ``user:<operator id>``, so thirty calls
+    on that key are exactly the operator's own allowance. The refusal is the uniform
+    envelope with ``rate_limited``, the whole-second wait in ``details['retry_after']``
+    and the same number in the ``Retry-After`` header; no rollback row is written and an
+    id that names no row is refused the same way, which is what "before any row is read"
+    means.
+    """
+    app = _build_app(database.session)
+    row = _deployment(database, started_at=NOW - timedelta(minutes=1))
+    database.session.add(row)
+    await database.session.commit()
+    reversed_id = int(row.id)
+    fake_registry.connected.add(database.host_id)
+    fake_registry.stream = _FakeStream(
+        _result_frame("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)
+    )
+    limit, window = deps_module.HOST_ACTION_LIMIT
+    for _ in range(limit):
+        deps_module.limiter.check(f"user:{database.operator_id}", limit, window)
+
+    response = await _request(
+        app, "POST", f"/api/v1/deployments/{reversed_id}/rollback", headers=_operator(database)
+    )
+    await _drain_deployment_tasks()
+
+    assert response.status_code == 429
+    error = response.json()["error"]
+    assert error["code"] == "rate_limited"
+    retry_after = error["details"]["retry_after"]
+    assert isinstance(retry_after, int)
+    assert retry_after >= 1
+    assert response.headers["Retry-After"] == str(retry_after)
+    assert [stored_row.id for stored_row in await _stored_deployments(database)] == [reversed_id]
+    assert fake_registry.streams_opened == []
+
+    unknown = await _request(
+        app, "POST", "/api/v1/deployments/999999/rollback", headers=_operator(database)
+    )
+    assert unknown.status_code == 429
+    assert unknown.json()["error"]["code"] == "rate_limited"

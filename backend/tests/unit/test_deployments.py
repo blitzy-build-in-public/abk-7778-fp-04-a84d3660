@@ -154,6 +154,14 @@ class _FakeSession:
     async def commit(self) -> None:
         self.store.commits += 1
 
+    async def close(self) -> None:
+        """Release the connection a real session hands back to the pool.
+
+        ``stream()`` closes the session right after its one row read so a subscriber
+        waiting on a live run pins no pooled connection; the fake has no connection to
+        release and, unlike a commit, closing records nothing in the store.
+        """
+
     async def get(self, model: Any, ident: Any) -> Any:
         if model is Deployment:
             return self.store.deployments.get(int(ident))

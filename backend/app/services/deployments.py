@@ -1613,33 +1613,46 @@ async def stream(
     oldest frames and is told how many with an output frame of its own, rather than
     making this process hold however much the run printed. A deployment id that names
     no row raises ``AppError(not_found)`` on the first frame read.
+
+    The session is used for that one row read and closed immediately after it: a
+    subscriber waiting on a live run must not pin a pooled connection, because a
+    dashboard socket lives until it is closed (plan 0.4.5).
     """
     moment = _now(now)
-    row = await session.get(Deployment, deployment_id)
-    if row is None:
-        raise AppError(
-            code=ErrorCode.not_found,
-            message=_NOT_FOUND_RULE,
-            status_code=404,
-            details={"deployment_id": deployment_id},
-        )
-    excerpt_text = row.output_excerpt
+    # The read's values are copied into locals and the session is closed before anything
+    # below waits: a connection held open across the subscriber's wait would be one of
+    # the process's thirty (app.db.session) pinned for the life of a dashboard socket.
+    try:
+        row = await session.get(Deployment, deployment_id)
+        if row is None:
+            raise AppError(
+                code=ErrorCode.not_found,
+                message=_NOT_FOUND_RULE,
+                status_code=404,
+                details={"deployment_id": deployment_id},
+            )
+        excerpt_text = row.output_excerpt
+        host_id = row.host_id
+        status = row.status
+        to_sha = row.to_sha
+    finally:
+        await session.close()
     # Whether a runner exists is settled before this call creates the broadcast: an
     # open channel is itself one of the things _runner_present counts, so asking after
     # creating it would always answer yes.
-    orphan = row.status == DeploymentStatus.running.value and not _runner_present(deployment_id)
+    orphan = status == DeploymentStatus.running.value and not _runner_present(deployment_id)
     if orphan:
         excerpt_text, outcome = await _close_orphan(deployment_id, moment)
         channel = _channel_for(deployment_id)
-        _publish_terminal(deployment_id, row.host_id, outcome)
+        _publish_terminal(deployment_id, host_id, outcome)
     else:
         channel = _channel_for(deployment_id)
-        if row.status != DeploymentStatus.running.value and not channel.closed:
+        if status != DeploymentStatus.running.value and not channel.closed:
             channel.publish(
                 DeploymentStreamFrame(
                     type="status",
-                    status=_status_text(row.status),
-                    to_sha=row.to_sha,
+                    status=_status_text(status),
+                    to_sha=to_sha,
                 )
             )
     queue = None if channel.closed else channel.subscribe()

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, NoReturn
@@ -650,24 +651,28 @@ async def status_transitions(
     stop: datetime,
     *,
     host_id: str | None = None,
+    host_ids: Sequence[str] | None = None,
     limit: int | None = None,
 ) -> list[StatusTransition]:
     """Return the availability boundaries inside ``[start, stop)``, newest first.
 
-    ``GET /api/v1/incidents`` merges these boundaries with the alert transitions into the
-    incident timeline (plan 0.4.6). A boundary is the start of an interval: a ``down``
-    interval opens a downtime event, and an ``up`` interval opens a recovery only when the
-    host's preceding interval was ``down`` — the first ``up`` interval after enrolment is
-    not a recovery and is left out of the timeline. The preceding status is read with
-    ``lag()`` over the host's intervals ordered ``started_at, id``, including the intervals
-    that began before the window, so a recovery inside the window from an outage that
-    began before it is still read as a recovery.
+    The one rule both incident surfaces read: the incident timeline
+    (``GET /api/v1/incidents``) and the SLA report's timeline
+    (``SlaReportResponse.incidents``) both take their host boundaries from here, so the
+    two can never disagree about what a host did (plan 0.4.6). A boundary is the start of
+    an interval: a ``down`` interval opens a downtime event, and an ``up`` interval opens a
+    recovery only when the host's preceding interval was ``down`` — the first ``up``
+    interval after enrolment is not a recovery and is left out of the timeline. The
+    preceding status is read with ``lag()`` over the host's intervals ordered
+    ``started_at, id``, including the intervals that began before the window, so a
+    recovery inside the window from an outage that began before it is still read as a
+    recovery.
 
-    ``host_id`` scopes the read to one host (``None`` reads the whole fleet). ``limit``
-    caps the answer at the newest ``limit`` boundaries, which is the bound the incident
-    route applies; the window itself already bounds the scan, and a window that is empty,
-    inverted or wider than :data:`MAX_WINDOW` raises ``invalid_range`` exactly as the
-    interval reads do.
+    ``host_id`` scopes the read to one host and ``host_ids`` to a selection of hosts
+    (``None`` reads the whole fleet). ``limit`` caps the answer at the newest ``limit``
+    boundaries, which is the bound the incident route applies; the window itself already
+    bounds the scan, and a window that is empty, inverted or wider than :data:`MAX_WINDOW`
+    raises ``invalid_range`` exactly as the interval reads do.
     """
     begin, end = _check_window(start, stop)
     inner = select(
@@ -685,6 +690,8 @@ async def status_transitions(
     ).where(HostStatusEvent.started_at < end)
     if host_id is not None:
         inner = inner.where(HostStatusEvent.host_id == host_id)
+    if host_ids is not None:
+        inner = inner.where(HostStatusEvent.host_id.in_(list(host_ids)))
     boundaries = inner.subquery()
     statement = (
         select(

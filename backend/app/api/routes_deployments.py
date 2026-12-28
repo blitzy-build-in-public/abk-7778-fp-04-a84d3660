@@ -27,9 +27,15 @@ Adding a target is the one write this router owns, because plan 0.7.1 defines no
 configuration service for it. The row is inserted, committed and then pushed to the
 host's agent as one ``config.sync`` frame through ``app.api.routes_hosts.push_config_sync``
 — the path a log source and a service check already take — and the push follows the
-commit so the configuration the agent receives already carries the new target. A host
-whose agent is offline is not an error: the push answers ``False`` and the agent applies
-the change on reconnect (plan 0.4.2).
+commit so the configuration the agent receives already carries the new target. The push
+is best-effort for every push failure, not only an offline host: an offline agent, a
+frame the agent refuses and a push that times out each answer ``False``, so the stored
+target stands and the request answers ``201`` with it — a stored target is never
+reported as a failed write, and a retry of the request cannot find the write
+half-applied. A refusal or a timeout is logged as a warning naming the host and the
+error code and never the frame's payload or a token (plan 0.14.1); an offline agent is
+answered ``False`` without a warning and applies the configuration on reconnect or its
+next sync (plan 0.4.2).
 
 The progress socket
 -------------------
@@ -85,10 +91,10 @@ deployment id that names no row, ``validation_error`` at ``422`` for a ``status`
 outside the vocabulary, ``invalid_range`` at ``422`` for an unparseable or inverted
 window, and whatever ``app.services.deployments`` raises — ``conflict`` at ``409`` for a
 rollback with no previous revision, ``agent_offline`` at ``503`` for a host whose agent
-has no control channel — passes through unchanged. ``POST /api/v1/deployments`` carries
-the plan's 30-host-actions-per-minute limit per user and answers ``429`` before any row
-is read. Roles are enforced only by the dependencies of ``app.api.deps``; no handler
-inspects a role.
+has no control channel — passes through unchanged. ``POST /api/v1/deployments`` and
+``POST /api/v1/deployments/{id}/rollback`` carry the plan's 30-host-actions-per-minute
+limit per user and answer ``429`` before any row is read. Roles are enforced only by the
+dependencies of ``app.api.deps``; no handler inspects a role.
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -370,11 +376,15 @@ async def create_deployment_target(
     (plan 0.4.3).
 
     The row is committed before the push, and the push through
-    ``app.api.routes_hosts.push_config_sync`` is best-effort for an offline host: the
-    target is stored either way and the agent applies it when it next connects (plan
-    0.4.2). The created target is answered under ``target``, the wrapper plan 0.7.3
-    publishes for this create and the API's other single-object write responses use, at
-    ``201``.
+    ``app.api.routes_hosts.push_config_sync`` is best-effort for every push failure: an
+    offline agent, a refusal and a timeout each answer ``False`` and leave the committed
+    target standing, so a stored target is never reported as a failed write and a retry
+    of the request cannot find the write half-applied. A refusal or a timeout is logged
+    as a warning naming the host and the error code, never the frame's payload or a
+    token (plan 0.14.1); an offline agent is answered ``False`` without a warning and
+    applies the configuration when it next connects (plan 0.4.2). The created target is
+    answered under ``target``, the wrapper plan 0.7.3 publishes for this create and the
+    API's other single-object write responses use, at ``201``.
     """
     host = await _get_host(session, id)
     target = DeploymentTarget(
@@ -495,13 +505,14 @@ async def create_deployment(
     response_model=RollbackResponse,
     status_code=202,
     summary="Roll one deployment back to the commit it replaced",
-    responses=_error_responses(404, 409, 422, 503),
+    responses=_error_responses(404, 409, 422, 429, 503),
 )
 async def rollback_deployment(
     id: int,
     session: SessionDep,
     user: OperatorDep,
     body: RollbackRequest | None = None,
+    _rate_limit: None = Depends(rate_limit(*HOST_ACTION_LIMIT, key="user")),
 ) -> RollbackResponse:
     """Roll one deployment back and answer ``202`` with the new rollback row's id.
 
@@ -516,6 +527,10 @@ async def rollback_deployment(
     reverses is never rewritten, and the id answered is the new row's (plan 0.7.2). A
     deployment that has no recorded previous revision is the service's ``409 conflict``,
     and an offline agent its ``503 agent_offline``.
+
+    The rate limit is the dependency and not a check in this body: thirty host actions a
+    minute per user (plan 0.7.3), refused ``429`` with ``Retry-After`` before any row is
+    read.
     """
     deployment = await session.get(Deployment, id)
     if deployment is None:
@@ -556,15 +571,18 @@ async def stream_deployment(
     resolved after the accept instead, and one that names no deployment closes the accepted
     socket with ``4404``.
 
-    Frames come from ``app.services.deployments.stream`` read over a session of the
-    stream's own — the handshake's session belongs to the dependency and must not be held
-    open for the length of a run. The service replays a stored excerpt to a late
-    subscriber, closes a ``running`` deployment nothing is driving as ``failed`` with its
-    terminal frame, and bounds this reader's queue; the router adds no buffering. The
-    socket stops after the terminal ``status`` frame and closes ``1000``. There is no
-    application-level heartbeat: uvicorn sends the protocol-level ping every 20 s, and the
-    published frame union is ``output`` and ``status`` only. A client that disconnects
-    raises ``WebSocketDisconnect``, which ends the handler quietly.
+    Frames come from ``app.services.deployments.stream`` over the session opened around
+    this relay, and that session carries only the deployment lookup and the service's
+    single row read: the service closes it as soon as the read completes, and the ticket
+    dependency releases its own handshake lookup session as soon as that lookup returns,
+    so the connected socket pins no pooled connection while it waits on a live run — a
+    dashboard socket lives until it is closed (plan 0.4.5). The service replays a stored
+    excerpt to a late subscriber, closes a ``running`` deployment nothing is driving as
+    ``failed`` with its terminal frame, and bounds this reader's queue; the router adds no
+    buffering. The socket stops after the terminal ``status`` frame and closes ``1000``.
+    There is no application-level heartbeat: uvicorn sends the protocol-level ping every
+    20 s, and the published frame union is ``output`` and ``status`` only. A client that
+    disconnects raises ``WebSocketDisconnect``, which ends the handler quietly.
     """
     await websocket.accept()
     close_code = _CLOSE_NORMAL

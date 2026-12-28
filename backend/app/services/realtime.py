@@ -200,7 +200,7 @@ _ULID_ADAPTER: Final[TypeAdapter[str]] = TypeAdapter(ULID)
 class WebSocketLike(Protocol):
     """The slice of a WebSocket the hub needs, so it depends on no server framework.
 
-    Starlette's ``WebSocket`` satisfies it and ``routes_stream.py`` passes one
+    Starlette's ``WebSocket`` satisfies it and ``routes_system.py`` passes one
     straight in; a unit test passes a recording fake with no socket and no event loop
     behind it. The two methods are the whole contract: the hub never reads from the
     socket, so a router owns its receive loop and its writer drains

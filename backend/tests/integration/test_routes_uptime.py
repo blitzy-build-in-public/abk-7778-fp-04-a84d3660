@@ -82,6 +82,7 @@ from app.db.session import get_session
 from app.schemas.common import AppError
 from app.security import jwt as jwt_module
 from app.security.jwt import create_access_token
+from app.services import sla
 
 pytestmark = pytest.mark.integration
 
@@ -684,17 +685,20 @@ async def test_incidents_merge_status_alerts_and_failed_deployments(
         cpu_instance,
         cpu_instance,
     ]
+    # The timeline is app.services.sla.timeline's projection, shared with the SLA report:
+    # one sentence per row naming the host, the rule and its target where the rule has one,
+    # and the target's service for a failed deployment.
     assert [row["summary"] for row in rows] == [
-        "Host sim-host-a stopped reporting.",
-        "Alert CPU above 90% fired on sim-host-a.",
-        "Alert CPU above 90% was silenced on sim-host-a.",
-        "Alert Disk above 85% (/var) fired on sim-host-b.",
-        "Deployment failed on sim-host-b.",
-        "Host sim-host-a recovered.",
-        "Alert CPU above 90% was acknowledged on sim-host-a.",
-        "Rollback failed on sim-host-b.",
-        "Alert CPU above 90% was resolved on sim-host-a.",
-        "Alert CPU above 90% changed on sim-host-a.",
+        "sim-host-a went down (silence)",
+        "CPU above 90% fired on sim-host-a",
+        "CPU above 90% silenced on sim-host-a",
+        "Disk above 85% fired on sim-host-b (/var)",
+        "Deployment of app.service failed on sim-host-b",
+        "sim-host-a came back up",
+        "CPU above 90% acknowledged on sim-host-a",
+        "Rollback of app.service failed on sim-host-b",
+        "CPU above 90% resolved on sim-host-a",
+        "CPU above 90% suppressed on sim-host-a",
     ]
 
 
@@ -719,7 +723,7 @@ async def test_a_recovery_of_an_outage_that_began_before_the_window_is_a_host_up
     assert [(datetime.fromisoformat(row["at"]), row["kind"]) for row in rows] == [
         (_at(60), "host_up"),
     ]
-    assert rows[0]["summary"] == "Host sim-host-a recovered."
+    assert rows[0]["summary"] == "sim-host-a came back up"
     assert rows[0]["alert_id"] is None
 
 
@@ -747,7 +751,7 @@ async def test_the_timeline_filters_by_host_and_a_blank_filter_reads_the_fleet(
     )
     assert host_a.status_code == 200
     assert [row["kind"] for row in host_a.json()] == ["host_down"]
-    assert host_a.json()[0]["summary"] == "Host sim-host-a lost its agent connection."
+    assert host_a.json()[0]["summary"] == "sim-host-a went down (agent_disconnected)"
 
     host_b = await _get(
         app, "/api/v1/incidents", params={"host_id": HOST_B, **window}, headers=_bearer(database)
@@ -806,7 +810,7 @@ async def test_the_timeline_window_is_half_open(database: _Database) -> None:
     assert [(row["kind"], datetime.fromisoformat(row["at"])) for row in rows] == [
         ("host_down", _at(60)),
     ]
-    assert rows[0]["summary"] == "Host sim-host-a failed agent authentication."
+    assert rows[0]["summary"] == "sim-host-a went down (auth_failed)"
 
 
 INCIDENT_BAD_WINDOWS = [
@@ -838,12 +842,12 @@ async def test_an_unusable_incident_window_is_refused(
 async def test_the_timeline_is_bounded_to_its_newest_rows(
     database: _Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """At most ``MAX_INCIDENTS`` rows come back: the newest of the window, oldest first."""
+    """At most ``sla.MAX_INCIDENTS`` rows come back: the newest of the window, oldest first."""
     instance = await _alert_instance(database, host_id=HOST_A, rule_id=database.rule_id)
     for second in (10, 20, 30, 40, 50):
         _alert_event(database, instance, "firing", _at(second))
     await database.session.commit()
-    monkeypatch.setattr(routes_uptime, "MAX_INCIDENTS", 3)
+    monkeypatch.setattr(sla, "MAX_INCIDENTS", 3)
     app = _build_app(database.session)
 
     response = await _get(

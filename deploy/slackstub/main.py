@@ -67,7 +67,8 @@ Every answer is JSON with ``Content-Type: application/json; charset=utf-8`` and
 an accurate ``Content-Length``; no HTML error page is ever sent.  Error bodies
 are ``{"ok": false, "error": "<code>"}`` with an optional ``"detail"``; the
 codes are ``not_found``, ``method_not_allowed``, ``invalid_mode``,
-``payload_too_large``, ``forced_failure`` and ``ratelimited``.
+``payload_too_large``, ``request_timeout``, ``forced_failure`` and
+``ratelimited``.
 
 Request framing is repaired before any answer goes out, whichever route answers
 it: a route that does not read the request body - a 404, a 405, the control
@@ -82,6 +83,15 @@ framing at all on a method that carries a body (``POST``, ``PUT``, ``PATCH``) -
 the last of which a webhook POST and ``POST /_mode`` read as empty.  Body bytes
 therefore never sit in a kept-alive connection's read buffer to be parsed as the
 next request, and a body-less ``GET`` or ``HEAD`` keeps its connection alive.
+
+A declared body must also arrive within ``BODY_READ_TIMEOUT_SECONDS``, a total
+deadline for the whole body rather than an idle wait between reads: a client
+that declares a length and then withholds the bytes, or trickles them too
+slowly, cannot hold a handler thread.  The routes that read a body answer
+``408`` with ``error: request_timeout`` when the deadline expires, a route that
+only drains one answers with its own status, and the connection closes in both
+cases.  A client that closes the connection with its body incomplete is
+answered at once rather than at the deadline, exactly as before.
 
 The fail switch (``POST /_mode``)
 ---------------------------------
@@ -138,6 +148,18 @@ MAX_REQUEST_BYTES = 1 * 1024 * 1024
 # The only place an unparsed body is kept, and only when JSON parsing failed: a
 # malformed webhook POST stays observable without keeping its whole length.
 MAX_RAW_BODY_CHARS = 16384
+
+# How long a declared request body has to arrive, as a total deadline for the
+# whole body rather than an idle timeout between reads: a client that sends a
+# Content-Length and then withholds the bytes, or trickles them too slowly,
+# would otherwise hold this handler thread and its connection for as long as it
+# liked.  The window is shorter than the backend's 10 s per-attempt delivery
+# timeout (0.4.6), so a stalled sender reads this answer instead of timing out
+# first, and long enough to move a MAX_REQUEST_BYTES body over the compose
+# network.  Connections stay blocking between requests on purpose: the backend
+# pools keep-alive connections to this receiver, and an idle timeout here would
+# close one between two alerts that are minutes apart.
+BODY_READ_TIMEOUT_SECONDS = 5.0
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8099
@@ -649,6 +671,11 @@ class StubHandler(BaseHTTPRequestHandler):
         The request's framing is accounted for from here on - its body is read or
         the connection is closing - so the answer that follows does not drain it
         again.
+
+        The body itself must arrive within BODY_READ_TIMEOUT_SECONDS of the
+        framing being settled: a body read that hits the deadline answers 408
+        and closes the connection rather than holding this handler thread until
+        the client decides to send or to close.
         """
         self._body_consumed = True
         declared_lengths = self.headers.get_all("Content-Length") or []
@@ -674,6 +701,7 @@ class StubHandler(BaseHTTPRequestHandler):
                 },
             )
 
+        deadline = time.monotonic() + BODY_READ_TIMEOUT_SECONDS
         if "chunked" in transfer_encoding:
             if raw_length is not None:
                 # Both headers present is a request-smuggling shape: refuse and close.
@@ -686,7 +714,10 @@ class StubHandler(BaseHTTPRequestHandler):
                         "detail": "both Content-Length and Transfer-Encoding given",
                     },
                 )
-            return self._read_chunked()
+            try:
+                return self._read_chunked(deadline)
+            except TimeoutError:
+                return self._body_timed_out()
 
         if transfer_encoding:
             # A Transfer-Encoding this receiver cannot frame a body with leaves it
@@ -737,26 +768,114 @@ class StubHandler(BaseHTTPRequestHandler):
             # request: answer 413 with Connection: close and stop reading.
             self.close_connection = True
             return b"", (413, {"ok": False, "error": "payload_too_large"})
-        return self._read_exact(length), None
+        try:
+            return self._read_exact(length, deadline), None
+        except TimeoutError:
+            return self._body_timed_out()
 
-    def _read_exact(self, length: int) -> bytes:
-        """Read length bytes, or what the client sent before it closed."""
+    def _body_timed_out(self) -> tuple[bytes, tuple[int, dict[str, Any]] | None]:
+        """Refuse a body that missed the deadline: answer 408 and close.
+
+        The connection cannot carry another request either way: whatever is left
+        of the body would be parsed as one, and a read that was interrupted by
+        the deadline leaves the buffered reader's own position in doubt.
+        """
+        self.close_connection = True
+        return b"", (
+            408,
+            {
+                "ok": False,
+                "error": "request_timeout",
+                "detail": "request body did not arrive in time",
+            },
+        )
+
+    def _arm_body_deadline(self, deadline: float) -> float | None:
+        """Arm the socket for one blocking body read; return the timeout it had.
+
+        ``rfile`` sits on a blocking socket, so a read waits for the bytes a
+        client declared and never returns while the client withholds them.
+        Arming the socket with the time left before ``deadline`` makes that read
+        raise ``TimeoutError`` instead; the previous timeout goes back afterwards,
+        so only the body read is bounded and the connection keeps blocking
+        between requests, as the pooled keep-alive connections expect.
+        """
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("request body read deadline expired")
+        previous = self.connection.gettimeout()
+        self.connection.settimeout(left)
+        return previous
+
+    def _read_body_chunk(self, size: int, deadline: float) -> bytes:
+        """Read up to size bytes, bounded by what is left of the body's deadline.
+
+        ``rfile.read1`` returns after one raw read at most, so the caller's loop
+        re-arms the deadline for every read it takes: the deadline bounds the
+        whole body, not one blocking call.  ``rfile.read`` would keep waiting
+        for as long as the client trickled bytes within the socket timeout.
+        """
+        previous = self._arm_body_deadline(deadline)
+        try:
+            return self.rfile.read1(size)
+        finally:
+            self.connection.settimeout(previous)
+
+    def _read_body_line(self, limit: int, deadline: float) -> bytes:
+        """Read one line, bounded by what is left of the body's deadline.
+
+        The line is cut out of what ``rfile.peek`` shows is buffered, one raw
+        read at a time instead of ``rfile.readline``, whose socket wait would be
+        re-armed for as long as a client trickled bytes towards a newline.  Only
+        the bytes up to the newline are consumed, so anything a raw read took in
+        past it stays in the buffer for the reads that follow - including the
+        first line of a pipelined next request.
+        """
+        parts: list[bytes] = []
+        total = 0
+        while total < limit:
+            previous = self._arm_body_deadline(deadline)
+            try:
+                buffered = self.rfile.peek(1)
+            finally:
+                self.connection.settimeout(previous)
+            if not buffered:
+                break
+            newline = buffered.find(b"\n")
+            if 0 <= newline < limit - total:
+                take = newline + 1
+                parts.append(self.rfile.read(take))
+                break
+            take = min(len(buffered), limit - total)
+            parts.append(self.rfile.read(take))
+            total += take
+        return b"".join(parts)
+
+    def _read_exact(self, length: int, deadline: float) -> bytes:
+        """Read length bytes, or what the client sent before it closed.
+
+        Each read is bounded by what is left of the body's deadline, so a client
+        that declares a length and then withholds the bytes raises TimeoutError
+        instead of holding this handler thread.
+        """
         remaining = length
         parts: list[bytes] = []
         while remaining > 0:
-            chunk = self.rfile.read(remaining)
+            chunk = self._read_body_chunk(remaining, deadline)
             if not chunk:
                 break
             parts.append(chunk)
             remaining -= len(chunk)
         return b"".join(parts)
 
-    def _read_chunked(self) -> tuple[bytes, tuple[int, dict[str, Any]] | None]:
+    def _read_chunked(
+        self, deadline: float
+    ) -> tuple[bytes, tuple[int, dict[str, Any]] | None]:
         """Read an HTTP/1.1 chunked body, still capped at MAX_REQUEST_BYTES."""
         chunks: list[bytes] = []
         total = 0
         while True:
-            line = self.rfile.readline(1024)
+            line = self._read_body_line(1024, deadline)
             if not line:
                 self.close_connection = True
                 return b"", (
@@ -782,7 +901,7 @@ class StubHandler(BaseHTTPRequestHandler):
             if size == 0:
                 # Consume the optional trailers up to the terminating blank line.
                 while True:
-                    trailer = self.rfile.readline(1024)
+                    trailer = self._read_body_line(1024, deadline)
                     if trailer in (b"", b"\r\n", b"\n"):
                         break
                 return b"".join(chunks), None
@@ -790,8 +909,8 @@ class StubHandler(BaseHTTPRequestHandler):
             if total > MAX_REQUEST_BYTES:
                 self.close_connection = True
                 return b"", (413, {"ok": False, "error": "payload_too_large"})
-            chunks.append(self.rfile.read(size))
-            self.rfile.read(2)  # the CRLF that ends the chunk
+            chunks.append(self._read_exact(size, deadline))
+            self._read_exact(2, deadline)  # the CRLF that ends the chunk
 
     # -- responses ---------------------------------------------------------
 

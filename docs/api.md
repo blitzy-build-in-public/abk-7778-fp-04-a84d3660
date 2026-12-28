@@ -711,8 +711,11 @@ state, pid?, process?}`), `processes[]` (`ProcessInfo`), `units[]` (`SystemdUnit
 on a host without systemd, whose unit list is then empty).
 
 `ServiceSignalIn` is `{signature, unit?, state, ports[], checks[]}` where each check is a
-`ServiceCheckResult` `{name, status, latency_ms, detail?}` and `status` is `ok`,
-`degraded`, `down` or `unknown`.
+`ServiceCheckResult` `{name, status?, latency_ms?, detail?}`: `status` is `ok`,
+`degraded`, `down` or `unknown`, defaulting to `unknown` so a check that did not run is
+never read as `ok`; `latency_ms` is whole milliseconds (`integer | null`, `null` when no
+attempt produced a measurement), the unit the agent's probe publishes and
+`services_health_events.latency_ms` stores, so a fractional value is refused.
 
 ### `POST /api/v1/agent/logs`
 

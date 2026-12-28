@@ -1,0 +1,32 @@
+<!doctype html>
+<!--
+  Fleetview entry document: the entry module `vite build` resolves for the dashboard, and
+  the shell the backend serves at the site root with an index.html fallback.
+
+  `#root` is the mount point src/main.tsx renders into (createRoot on that element);
+  nothing else in this document is React-owned.
+
+  The `color-scheme` meta mirrors `html { color-scheme: dark }` in src/styles/tokens.css so
+  the browser paints form controls, scrollbars and the canvas behind the document dark
+  before any stylesheet applies. tokens.css is the single source of colour values (plan
+  0.6.5), so no colour value is written here.
+
+  That stylesheet is imported once by src/main.tsx rather than linked from this document,
+  and nothing is inlined — no script, no style — so the SPA responses stay CSP-clean
+  (plan 0.14.2).
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Fleetview</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>
+      Fleetview is a live dashboard and needs JavaScript enabled in this browser.
+    </noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

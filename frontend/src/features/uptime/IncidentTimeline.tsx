@@ -1,0 +1,511 @@
+/**
+ * Incident timeline — the merged, day-grouped event list of the Uptime & SLA
+ * screen (AAP 0.7.3, 0.7.5, 0.4.6).
+ *
+ * `GET /api/v1/incidents` returns host status changes interleaved with alert
+ * transitions, acknowledgements, resolutions and failed deployments in one
+ * flat array. This component is presentational: the page owns the query and
+ * passes the rows, the loading flag, the failure message and the resolved
+ * window down, so nothing here polls, subscribes or re-derives the range (AAP
+ * 0.4.5 — uptime, SLA and incidents are per-query by design).
+ *
+ * The rules the rendering keeps:
+ *
+ * - Newest first, from a sorted copy. The prop is never mutated, and equal
+ *   instants fall back to kind, then host, then summary, then alert id so the
+ *   list cannot reshuffle between renders (AAP 0.14.2 — deterministic tests).
+ * - Grouped by local calendar day. One module-level `Intl.DateTimeFormat`
+ *   renders the day heading and one renders the row time; the timeline is
+ *   absolute time, never "3 minutes ago".
+ * - A row is the time, the host, a kind label, the summary and — only when
+ *   the row came from an alert — a link to it. The host name links to
+ *   `/hosts/{host_id}`, the route that exists; a row with no `alert_id` shows
+ *   no link rather than a dead one (AAP 0.7.5 — the panel states its own gaps).
+ * - A kind is a vocabulary label, not a status: colour means host or alert
+ *   status (AAP 0.7.5), so no kind is tinted. `Incident['kind']` is a plain
+ *   string on the wire so a new backend event cannot break an older bundle
+ *   (see `frontend/src/api/types.ts`), which is why the label map is total over
+ *   today's kinds and `kindLabel` humanises anything else.
+ * - `undefined` rows is the loading surface, `[]` is the complete answer "no
+ *   incidents in this window", and a non-empty error replaces the list. Rows
+ *   already on screen stay while a new window loads.
+ *
+ * Every colour, spacing, radius, shadow, font size and line height comes from
+ * `frontend/src/theme.ts` (AAP 0.6.5); this file writes no literal for any of
+ * them. The card title renders as the card's `<h2>` and each day heading is an
+ * `<h3>`, so the panel stays navigable by heading.
+ */
+import type { CSSProperties, ReactElement } from 'react';
+import { Link } from 'react-router';
+
+import type { Incident, SlaWindow } from '../../api/types';
+import { Card } from '../../components/ui/Card';
+import { StateMessage } from '../../components/ui/StateMessage';
+import {
+  borderWidth,
+  colors,
+  fonts,
+  fontSizes,
+  lineHeight,
+  space,
+} from '../../theme';
+
+/** Props of {@link IncidentTimeline}. */
+export interface IncidentTimelineProps {
+  /** Timeline rows as the page's query returned them; `undefined` until a response arrives. */
+  incidents: Incident[] | undefined;
+  /** True while the page's query is in flight, including a refetch of the visible rows. */
+  loading?: boolean;
+  /** Failure sentence from the page's query; an empty string counts as no failure. */
+  error?: string | null;
+  /** Re-runs the page's query from the error surface's retry action. */
+  onRetry?: () => void;
+  /**
+   * The window the rows cover, exactly as the server resolved it. The page owns
+   * the range control, so the component only names the window in its header
+   * line and never recomputes a range of its own.
+   */
+  window?: SlaWindow | null;
+}
+
+/**
+ * Full-date formatter for the day headings. Module-level because constructing
+ * an `Intl.DateTimeFormat` is the expensive part of formatting a timestamp.
+ */
+const DAY_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  weekday: 'long',
+  year: 'numeric',
+  month: 'long',
+  day: 'numeric',
+});
+
+/** Time-of-day formatter for each entry, in 24-hour form so rows align. */
+const TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+});
+
+/** Compact date-and-time formatter for the muted resolved-window line. */
+const WINDOW_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+/**
+ * Human labels for the kinds the backend emits today (`IncidentKind` in
+ * `backend/app/schemas/reports.py`). `Incident['kind']` is deliberately a plain
+ * string on the wire, so this map is not a closed `Record<Incident['kind'], …>`
+ * — a kind added later must render, not fail to compile.
+ */
+const KIND_LABELS: Readonly<Record<string, string>> = {
+  host_down: 'Host down',
+  host_up: 'Host up',
+  alert_firing: 'Alert firing',
+  alert_acknowledged: 'Alert acknowledged',
+  alert_resolved: 'Alert resolved',
+  alert_silenced: 'Alert silenced',
+  deployment_failed: 'Deployment failed',
+};
+
+/**
+ * The label for a kind: the known wording when there is one, otherwise the raw
+ * value humanised (`some_new_kind` → `Some new kind`) so an unrecognised event
+ * still reads sensibly.
+ */
+function kindLabel(kind: string): string {
+  const known = KIND_LABELS[kind];
+  if (known !== undefined) {
+    return known;
+  }
+  const words = kind.replaceAll('_', ' ').trim();
+  if (words === '') {
+    return 'Event';
+  }
+  return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+}
+
+/** Milliseconds for an ISO-8601 timestamp, or `null` when it names no instant. */
+function parseInstant(value: string): number | null {
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * The host name a row names. The backend stores one value and sends it as both
+ * `host_name` and its computed `host` mirror, so either spelling carries it.
+ */
+function hostNameOf(incident: Incident): string | null {
+  return incident.host_name ?? incident.host;
+}
+
+/** Local calendar day of an instant, as a key that groups a sorted list. */
+function dayKeyOf(ms: number): string {
+  const date = new Date(ms);
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${String(date.getFullYear()).padStart(4, '0')}-${month}-${day}`;
+}
+
+/** Locale-independent ordering of two strings, so the sort never varies with the host. */
+function compareText(a: string, b: string): number {
+  if (a === b) {
+    return 0;
+  }
+  return a < b ? -1 : 1;
+}
+
+/** Ascending order of alert ids, with a missing id ranked after a present one. */
+function compareAlertIds(a: number | null, b: number | null): number {
+  if (a === b) {
+    return 0;
+  }
+  if (a === null) {
+    return 1;
+  }
+  if (b === null) {
+    return -1;
+  }
+  return a - b;
+}
+
+/**
+ * Total order for the timeline: newest instant first, then kind, host, summary
+ * and alert id, so rows sharing an instant keep one fixed order. An unreadable
+ * timestamp sorts last instead of jumping around.
+ */
+function compareIncidents(a: Incident, b: Incident): number {
+  const aMs = parseInstant(a.at);
+  const bMs = parseInstant(b.at);
+  if (aMs !== null && bMs !== null) {
+    if (aMs !== bMs) {
+      return bMs - aMs;
+    }
+  } else if (aMs !== bMs) {
+    return aMs === null ? 1 : -1;
+  }
+
+  const byKind = compareText(a.kind, b.kind);
+  if (byKind !== 0) {
+    return byKind;
+  }
+  const byHost = compareText(hostNameOf(a) ?? '', hostNameOf(b) ?? '');
+  if (byHost !== 0) {
+    return byHost;
+  }
+  const bySummary = compareText(a.summary, b.summary);
+  if (bySummary !== 0) {
+    return bySummary;
+  }
+  const byAlert = compareAlertIds(a.alert_id, b.alert_id);
+  if (byAlert !== 0) {
+    return byAlert;
+  }
+  return compareText(a.host_id ?? '', b.host_id ?? '');
+}
+
+/** One day's entries: the key that identifies the group, its heading and its rows. */
+interface DayGroup {
+  readonly key: string;
+  readonly heading: string;
+  readonly items: Incident[];
+}
+
+/**
+ * Sorts a copy of `incidents` newest first and folds it into day groups. The
+ * input array is never mutated.
+ */
+function groupByDay(incidents: readonly Incident[]): DayGroup[] {
+  const sorted = [...incidents].sort(compareIncidents);
+  const groups: DayGroup[] = [];
+
+  for (const incident of sorted) {
+    const ms = parseInstant(incident.at);
+    const key = ms === null ? 'unknown' : dayKeyOf(ms);
+    const heading = ms === null ? 'Unknown date' : DAY_FORMATTER.format(new Date(ms));
+    const last = groups[groups.length - 1];
+    if (last !== undefined && last.key === key) {
+      last.items.push(incident);
+    } else {
+      groups.push({ key, heading, items: [incident] });
+    }
+  }
+
+  return groups;
+}
+
+/**
+ * The muted `from → to` line naming the resolved window. Falls back to the raw
+ * timestamps when a value is not a readable instant, so the line never renders
+ * an invalid date or throws.
+ */
+function formatWindow(window: SlaWindow): string {
+  const fromMs = parseInstant(window.from);
+  const toMs = parseInstant(window.to);
+  if (fromMs === null || toMs === null) {
+    return `${window.from} → ${window.to}`;
+  }
+  return `${WINDOW_FORMATTER.format(new Date(fromMs))} → ${WINDOW_FORMATTER.format(new Date(toMs))}`;
+}
+
+/* ============================================================================
+ * Styles — every value from theme.ts (AAP 0.6.5)
+ * ========================================================================== */
+
+/** All day groups in one column, separated by the largest panel gap. */
+const BODY_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[5],
+  minWidth: 0,
+};
+
+const GROUP_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[2],
+  minWidth: 0,
+};
+
+const DAY_HEADING_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.tight,
+  overflowWrap: 'break-word',
+};
+
+const LIST_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[2],
+  margin: 0,
+  padding: 0,
+  listStyleType: 'none',
+  minWidth: 0,
+};
+
+/**
+ * One entry. The inline rule marks the timeline; the time and host stay muted
+ * so the eye runs down the summaries. Values wrap rather than truncate — a
+ * clipped summary would hide the reason for the incident.
+ */
+const ROW_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'baseline',
+  columnGap: space[3],
+  rowGap: space[1],
+  borderInlineStart: `${borderWidth} solid ${colors.border}`,
+  paddingInlineStart: space[3],
+  minWidth: 0,
+};
+
+const TIME_STYLE: CSSProperties = {
+  flex: 'none',
+  color: colors.textMuted,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  fontVariantNumeric: 'tabular-nums',
+  whiteSpace: 'nowrap',
+};
+
+/**
+ * Shared by the host link and its plain-text fallback, so both read the same:
+ * the time and the host stay muted beside each other so the summaries carry
+ * the vertical scan.
+ */
+const HOST_STYLE: CSSProperties = {
+  flex: 'none',
+  color: colors.textMuted,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+};
+
+/**
+ * The host link keeps the muted tone above, so it also carries a resting
+ * underline: with `tokens.css` painting links and muted text in the same
+ * colour here, an underlined anchor is what keeps it distinguishable from the
+ * time and kind beside it without a colour of its own.
+ */
+const HOST_LINK_STYLE: CSSProperties = {
+  ...HOST_STYLE,
+  textDecoration: 'underline',
+};
+
+const KIND_STYLE: CSSProperties = {
+  flex: 'none',
+  color: colors.textMuted,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+};
+
+/** The widest element of the row: it grows into whatever space the row leaves. */
+const SUMMARY_STYLE: CSSProperties = {
+  flex: '1 1 auto',
+  minWidth: 0,
+  color: colors.text,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+};
+
+/*
+ * The alert link keeps the global anchor tone — it is an action, not a status.
+ *
+ * A11Y: the anchor's `colors.primary` tone measures 2.83:1 on
+ * `colors.surface`, below the 4.5:1 WCAG AA minimum for text at
+ * `fontSizes.xs`. The anchor colour belongs to `tokens.css` and the palette
+ * carries no lighter link token, so the design layer's value is rendered
+ * exactly as specified rather than substituted here; clearing AA needs a
+ * designer change to the token file.
+ */
+const ALERT_LINK_STYLE: CSSProperties = {
+  flex: 'none',
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+};
+
+const WINDOW_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  fontVariantNumeric: 'tabular-nums',
+};
+
+/* ============================================================================
+ * Rendering
+ * ========================================================================== */
+
+/** Props of the private row component. */
+interface IncidentRowProps {
+  readonly incident: Incident;
+}
+
+/** One timeline entry: time, host, kind label, summary and its alert link. */
+function IncidentRow({ incident }: IncidentRowProps): ReactElement {
+  const ms = parseInstant(incident.at);
+  // A timestamp the browser cannot parse still shows the value the server sent
+  // instead of "Invalid Date".
+  const timeText = ms === null ? incident.at : TIME_FORMATTER.format(new Date(ms));
+  const hostName = hostNameOf(incident);
+  const hostId = incident.host_id;
+  const hostLabel = hostName !== null && hostName !== '' ? hostName : hostId;
+
+  return (
+    <li style={ROW_STYLE}>
+      <time dateTime={incident.at} style={TIME_STYLE}>
+        {timeText}
+      </time>
+      {hostId !== null && hostId !== '' ? (
+        <Link to={`/hosts/${encodeURIComponent(hostId)}`} style={HOST_LINK_STYLE}>
+          {hostLabel}
+        </Link>
+      ) : hostLabel !== null && hostLabel !== '' ? (
+        <span style={HOST_STYLE}>{hostLabel}</span>
+      ) : null}
+      <span style={KIND_STYLE}>{kindLabel(incident.kind)}</span>
+      <span style={SUMMARY_STYLE}>{incident.summary}</span>
+      {incident.alert_id === null ? null : (
+        <Link
+          to={`/alerts?alert=${encodeURIComponent(String(incident.alert_id))}`}
+          style={ALERT_LINK_STYLE}
+        >
+          {`View alert #${incident.alert_id}`}
+        </Link>
+      )}
+    </li>
+  );
+}
+
+/** Props of the private grouping component. */
+interface TimelineProps {
+  readonly groups: readonly DayGroup[];
+  readonly windowLabel: string | null;
+  /** True while a newer window is loading over the rows already on screen. */
+  readonly busy: boolean;
+}
+
+/**
+ * The day-grouped list itself: an `<h3>` per day and one `<ol>` of entries
+ * under it. Each list's accessible name carries the day and the resolved
+ * window, so a screen reader hears the scope of every group.
+ */
+function Timeline({ groups, windowLabel, busy }: TimelineProps): ReactElement {
+  const windowSuffix = windowLabel === null ? '' : `, ${windowLabel}`;
+
+  return (
+    <div aria-busy={busy ? true : undefined} style={BODY_STYLE}>
+      {groups.map((group) => (
+        <div key={group.key} style={GROUP_STYLE}>
+          <h3 style={DAY_HEADING_STYLE}>{group.heading}</h3>
+          <ol
+            aria-label={`Incident timeline — ${group.heading}${windowSuffix}`}
+            style={LIST_STYLE}
+          >
+            {group.items.map((incident, index) => (
+              <IncidentRow
+                key={`${incident.at}|${incident.kind}|${incident.host_id ?? ''}|${index}`}
+                incident={incident}
+              />
+            ))}
+          </ol>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * The incident timeline panel: a `Card` titled "Incident timeline" holding one
+ * day-grouped list, or the loading, empty or error surface the page's query
+ * put it in.
+ */
+export function IncidentTimeline({
+  incidents,
+  loading = false,
+  error = null,
+  onRetry,
+  window: resolvedWindow = null,
+}: IncidentTimelineProps): ReactElement {
+  const windowLabel = resolvedWindow === null ? null : formatWindow(resolvedWindow);
+  const actions =
+    windowLabel === null ? undefined : <span style={WINDOW_STYLE}>{windowLabel}</span>;
+
+  let body: ReactElement;
+  if (error !== null && error !== '') {
+    body = <StateMessage kind="error" message={error} onRetry={onRetry} />;
+  } else if (incidents === undefined) {
+    // No response yet. An empty array is the server answering that the window
+    // holds no incidents, so only `undefined` is the loading surface.
+    body = <StateMessage kind="loading" message="Loading the incident timeline…" />;
+  } else if (incidents.length === 0) {
+    body = <StateMessage kind="empty" message="No incidents in this window." />;
+  } else {
+    body = (
+      <Timeline groups={groupByDay(incidents)} windowLabel={windowLabel} busy={loading} />
+    );
+  }
+
+  return (
+    <Card title="Incident timeline" actions={actions}>
+      {body}
+    </Card>
+  );
+}
+
+/**
+ * Default export alongside the named one: feature components are imported by
+ * name in this tree, and the alias keeps a default import resolving to the same
+ * component.
+ */
+export default IncidentTimeline;

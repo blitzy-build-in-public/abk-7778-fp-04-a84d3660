@@ -1,0 +1,565 @@
+/**
+ * HostTable — the fleet overview's table of hosts (plan 0.6.2, 0.7.1, 0.7.5).
+ *
+ * One row per `GET /api/v1/hosts` entry: the host's name and labels, the status
+ * the backend reports, a `Sparkline` of its headline trend, the age of its last
+ * report, its open alert count and its clock skew. Four rules shape everything
+ * below.
+ *
+ * - The fleet table shows a sparkline per host row, and a host that stopped
+ *   reporting shows Sparkline's `no data` state rather than a flat line (plan
+ *   0.6.2, 0.6.4, 0.7.5). The column therefore has a definite percentage width:
+ *   a cell sized only by its content would give a 100%-wide responsive chart
+ *   zero width, which would hide the very trend the column exists for.
+ * - A host that stopped reporting is named, not inferred from a colour: the
+ *   status word is always the backend's `status`, and a host past 1.5 report
+ *   intervals gains a visible `not reporting` badge beside the age of its last
+ *   report (plan 0.4.6, 0.7.5). A `down` host keeps its age too — the pairing of
+ *   state and age is what an operator needs.
+ * - The component is presentational. Hosts and series arrive as props from the
+ *   query the screen owns (plan 0.4.5, 0.14.1); nothing here fetches, subscribes
+ *   or polls. The one timer is `useNow`, a display clock tick that redraws the
+ *   age labels between reports.
+ * - Every colour, length, font and radius comes from `theme.ts` (plan 0.6.5).
+ *   The table itself is the `Table` primitive and every state is a badge or a
+ *   state message, so no raw `<table>` or control exists in this file.
+ */
+import { useEffect, useState } from 'react';
+import type { CSSProperties, ReactElement, ReactNode } from 'react';
+import { useNavigate } from 'react-router';
+
+import type { HostSummary, HostLabels, SeriesPoint } from '../../api/types';
+import { Sparkline } from '../../components/charts/Sparkline';
+import type { SparklineTone } from '../../components/charts/Sparkline';
+import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
+import type { StatusTone } from '../../components/ui/Badge';
+import { Table } from '../../components/ui/Table';
+import type { TableColumn } from '../../components/ui/Table';
+import { colors, fonts, fontSizes, lineHeight, space, spacePx } from '../../theme';
+
+/* ============================================================================
+ * Public constants
+ * ========================================================================== */
+
+/**
+ * Report interval a host is assumed to keep when its own has not been read yet
+ * (plan 0.7.2: `hosts.report_interval_seconds` defaults to 30).
+ */
+export const DEFAULT_REPORT_INTERVAL_SECONDS = 30;
+
+/**
+ * How many report intervals of silence a host may accumulate before the table
+ * marks it `not reporting`. Plan 0.4.6 uses the same 1.5 intervals for the
+ * liveness sweep that moves a host to `degraded`, so the mark and the backend
+ * agree on where silence begins.
+ */
+export const NOT_REPORTING_INTERVAL_FACTOR = 1.5;
+
+/**
+ * Clock offset above which the table warns (plan 0.4.2: an offset beyond 60
+ * seconds drives the `clock_skew` warning, derived at read time from
+ * `clock_offset_ms` alone).
+ */
+export const CLOCK_SKEW_WARNING_MS = 60_000;
+
+/* ============================================================================
+ * Internal constants — values that are not design tokens
+ * ========================================================================== */
+
+/**
+ * How often the age labels are redrawn. A display tick, not a poll: the rows
+ * themselves come from the screen's query and its pushed invalidations (plan
+ * 0.4.5).
+ */
+const NOW_TICK_MS = 15_000;
+
+/** Milliseconds in a second: a unit conversion, not a design value. */
+const MS_PER_SECOND = 1_000;
+
+/** Unit conversions for the age label: seconds in a minute, an hour and a day. */
+const SECONDS_PER_MINUTE = 60;
+const SECONDS_PER_HOUR = 3_600;
+const SECONDS_PER_DAY = 86_400;
+const HOURS_PER_DAY = 24;
+
+/** Sparkline height: one `spacePx[5]` step (24px), the default the chart takes. */
+const SPARKLINE_HEIGHT = spacePx[5];
+
+/** Accessible name of the table, rendered as its `<caption>`. */
+const CAPTION = 'Fleet hosts';
+
+/** Accessible name given to a row's sparkline when the caller names none. */
+const DEFAULT_SERIES_LABEL = 'CPU last hour';
+
+/**
+ * Empty-state sentence: it names the action that fixes an empty fleet rather
+ * than stating the obvious (plan 0.7.5).
+ */
+const EMPTY_MESSAGE = 'No hosts enrolled yet — create a host in Settings and install its agent.';
+
+/** Tooltip of the open-alert count. */
+const OPEN_ALERTS_TITLE = 'open alert instances';
+
+/** Tooltip of the clock-skew badge: the one field the warning is derived from. */
+const CLOCK_SKEW_TITLE = 'derived from clock_offset_ms';
+
+/** Visible label of the stale-host marker (plan 0.7.5). */
+const NOT_REPORTING_LABEL = 'not reporting';
+
+/** Age label of a host that has never reported. */
+const NEVER_REPORTED_LABEL = 'never reported';
+
+/** Placeholder in the clock column for a host whose offset is within tolerance. */
+const NO_CLOCK_SKEW = '—';
+
+/** Most labels shown on a row before the rest are counted. */
+const MAX_VISIBLE_LABELS = 2;
+
+/**
+ * One series array for every host with no samples yet. A fresh `[]` per render
+ * would defeat Sparkline's `useMemo`, so the empty array is a module constant.
+ */
+const EMPTY_SERIES: SeriesPoint[] = [];
+
+/**
+ * Column widths, as percentages of the table: the caller's own geometry,
+ * forwarded verbatim by `Table` to the header and body cells. Widths are layout
+ * rather than design values, and the trend column needs a definite one so its
+ * responsive chart has a width to fill.
+ */
+const COLUMN_WIDTHS = {
+  name: '26%',
+  status: '12%',
+  trend: '24%',
+  lastReport: '16%',
+  openAlerts: '11%',
+  clock: '11%',
+} as const;
+
+/* ============================================================================
+ * Styles — theme.ts tokens only (plan 0.6.5)
+ * ========================================================================== */
+
+/** Name and labels stack in one cell, `space[1]` apart. */
+const NAME_CELL_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  minWidth: 0,
+};
+
+const NAME_STYLE: CSSProperties = {
+  color: colors.text,
+};
+
+/** The label line under the name: small and muted so the name leads. */
+const LABELS_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+};
+
+/** The age and its stale marker share one line and wrap on a narrow column. */
+const AGE_CELL_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: space[2],
+  minWidth: 0,
+};
+
+/** Monospace age: digits that do not shift the layout as the seconds tick. */
+const AGE_STYLE: CSSProperties = {
+  fontFamily: fonts.mono,
+};
+
+/** Muted placeholder in the clock column. */
+const MUTED_STYLE: CSSProperties = {
+  color: colors.textMuted,
+};
+
+/** Alert counts are right-aligned, so the column of digits reads as a column. */
+const ALERT_COUNT_BASE_STYLE: CSSProperties = {
+  fontFamily: fonts.mono,
+};
+
+/* ============================================================================
+ * Report age, staleness and clock skew
+ * ========================================================================== */
+
+/**
+ * The interval one host reports at, in milliseconds.
+ *
+ * A configured interval that is not a finite positive number — an unset,
+ * zeroed, negative or corrupted value — falls back to
+ * `DEFAULT_REPORT_INTERVAL_SECONDS`, so the staleness arithmetic below can
+ * never produce `NaN` and quietly mark every host as reporting.
+ */
+export function reportIntervalMs(host: HostSummary): number {
+  const configured = host.report_interval_seconds;
+  const seconds =
+    Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_REPORT_INTERVAL_SECONDS;
+  return seconds * MS_PER_SECOND;
+}
+
+/**
+ * How long ago the host last reported, in milliseconds, or `null` when it never
+ * has.
+ *
+ * `last_report_at` is the backend's receipt time (`HostSummary`), an ISO-8601
+ * string; a null, empty or unparseable value means the host has never had a
+ * report accepted and has no age to state. A negative age means the host's
+ * clock is ahead of the browser's, which is skew rather than silence, so it is
+ * clamped to `0` and the host is not treated as stale.
+ */
+export function reportAgeMs(host: HostSummary, now: number): number | null {
+  const lastReportAt = host.last_report_at;
+  if (typeof lastReportAt !== 'string' || lastReportAt === '') {
+    return null;
+  }
+  const reportedAt = Date.parse(lastReportAt);
+  if (!Number.isFinite(reportedAt)) {
+    return null;
+  }
+  const age = now - reportedAt;
+  if (!Number.isFinite(age)) {
+    return null;
+  }
+  return age < 0 ? 0 : age;
+}
+
+/**
+ * True when the host has been silent for longer than
+ * `NOT_REPORTING_INTERVAL_FACTOR` report intervals — or has never reported.
+ *
+ * `pending`, `auth_failed` and `disabled` are excluded: they are states the
+ * backend has already named, not silent hosts. A host that has not finished
+ * enrolling, an agent whose token no longer authenticates and an
+ * administratively disabled host each have a status of their own, and a second
+ * "not reporting" mark beside it would claim a silence that is not what
+ * happened.
+ */
+export function isNotReporting(host: HostSummary, now: number): boolean {
+  if (host.status === 'pending' || host.status === 'auth_failed' || host.status === 'disabled') {
+    return false;
+  }
+  const age = reportAgeMs(host, now);
+  if (age === null) {
+    return true;
+  }
+  return age > NOT_REPORTING_INTERVAL_FACTOR * reportIntervalMs(host);
+}
+
+/**
+ * A compact duration: the two largest units that apply, so `12s`, `4m 12s`,
+ * `2h 5m` or `3d 2h`. No date library is installed and no locale may change
+ * what a row reads, so the arithmetic and the wording are inline.
+ */
+function formatDuration(ms: number): string {
+  const totalSeconds = Math.floor(ms / MS_PER_SECOND);
+  if (totalSeconds < SECONDS_PER_MINUTE) {
+    return `${totalSeconds}s`;
+  }
+  const totalMinutes = Math.floor(totalSeconds / SECONDS_PER_MINUTE);
+  if (totalMinutes < SECONDS_PER_MINUTE) {
+    return `${totalMinutes}m ${totalSeconds % SECONDS_PER_MINUTE}s`;
+  }
+  const totalHours = Math.floor(totalSeconds / SECONDS_PER_HOUR);
+  if (totalHours < HOURS_PER_DAY) {
+    return `${totalHours}h ${totalMinutes % SECONDS_PER_MINUTE}m`;
+  }
+  const totalDays = Math.floor(totalSeconds / SECONDS_PER_DAY);
+  return `${totalDays}d ${totalHours % HOURS_PER_DAY}h`;
+}
+
+/**
+ * The age of the host's last report as the table shows it: `never reported`
+ * for a host that has none, otherwise a compact duration ending in ` ago`.
+ */
+export function reportAgeLabel(host: HostSummary, now: number): string {
+  const age = reportAgeMs(host, now);
+  if (age === null) {
+    return NEVER_REPORTED_LABEL;
+  }
+  return `${formatDuration(age)} ago`;
+}
+
+/**
+ * True when the host's reported clock offset is beyond
+ * `CLOCK_SKEW_WARNING_MS` in either direction (plan 0.4.2). A host that has
+ * reported no offset has no skew.
+ */
+export function hasClockSkew(host: HostSummary): boolean {
+  return Math.abs(host.clock_offset_ms ?? 0) > CLOCK_SKEW_WARNING_MS;
+}
+
+/**
+ * The skew as the badge words it: signed whole seconds of the same
+ * `clock_offset_ms` the warning is derived from, e.g. `clock skew +72s`.
+ */
+export function clockSkewLabel(host: HostSummary): string {
+  const wholeSeconds = Math.trunc((host.clock_offset_ms ?? 0) / MS_PER_SECOND);
+  const sign = wholeSeconds < 0 ? '-' : '+';
+  return `clock skew ${sign}${Math.abs(wholeSeconds)}s`;
+}
+
+/**
+ * Tooltip of the stale marker: the rule the predicate applies, in the host's
+ * own terms — its configured interval rather than the default.
+ */
+function notReportingTitle(host: HostSummary): string {
+  const intervalSeconds = reportIntervalMs(host) / MS_PER_SECOND;
+  return `no report for more than ${NOT_REPORTING_INTERVAL_FACTOR} × ${intervalSeconds} s`;
+}
+
+/* ============================================================================
+ * Client clock
+ * ========================================================================== */
+
+/**
+ * The browser's clock, redrawn every `intervalMs` (15 s by default).
+ *
+ * A display tick, not server state: it exists so an age label keeps counting
+ * between two reports and a host becomes visibly stale without a refetch. The
+ * one interval is cleared on unmount, and the initial value is read once
+ * through `useState`'s initialiser so a re-render never re-reads the clock.
+ */
+export function useNow(intervalMs: number = NOW_TICK_MS): number {
+  const [now, setNow] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const handle = setInterval(() => {
+      setNow(Date.now());
+    }, intervalMs);
+    return () => {
+      clearInterval(handle);
+    };
+  }, [intervalMs]);
+
+  return now;
+}
+
+/* ============================================================================
+ * Tone mapping
+ * ========================================================================== */
+
+/**
+ * The sparkline tone a status tone narrows to. `SparklineTone` is
+ * `StatusTone` without `down`, and `hostStatusTone` never returns `down`
+ * (a silent host is `critical`), so the branch maps `down` to `critical`
+ * explicitly instead of casting the tone across.
+ *
+ * The `switch` is exhaustive over `StatusTone`, so a tone added to the union is
+ * a compile error until it is given a sparkline tone.
+ */
+function sparklineTone(tone: StatusTone): SparklineTone {
+  switch (tone) {
+    case 'up':
+      return 'up';
+    case 'warning':
+      return 'warning';
+    case 'critical':
+      return 'critical';
+    case 'down':
+      return 'critical';
+    case 'neutral':
+      return 'neutral';
+    default: {
+      // `tone` is `never` here: a value outside the union can only reach the
+      // bundle from a backend newer than this build, and Sparkline's own
+      // `toneStroke` keeps its muted neutral stroke for an unknown tone rather
+      // than letting the row claim a status it has not earned.
+      const exhaustiveCheck: never = tone;
+      return exhaustiveCheck;
+    }
+  }
+}
+
+/* ============================================================================
+ * Cell contents
+ * ========================================================================== */
+
+/**
+ * The label line under a host's name: up to `MAX_VISIBLE_LABELS` labels as
+ * `key=value`, then `+N more` when the host carries more.
+ *
+ * Keys are sorted so the two labels a row shows do not change from one refetch
+ * to the next. A host with no labels — the field is a record the wire may send
+ * empty or omit — has no label line at all.
+ */
+function labelSummary(labels: HostLabels | null | undefined): string | null {
+  if (labels === null || labels === undefined) {
+    return null;
+  }
+  const entries = Object.entries(labels).sort(([left], [right]) => {
+    if (left === right) {
+      return 0;
+    }
+    return left < right ? -1 : 1;
+  });
+  if (entries.length === 0) {
+    return null;
+  }
+  const shown = entries
+    .slice(0, MAX_VISIBLE_LABELS)
+    .map(([key, value]) => `${key}=${value}`)
+    .join(' ');
+  const hidden = entries.length - MAX_VISIBLE_LABELS;
+  return hidden > 0 ? `${shown} +${hidden} more` : shown;
+}
+
+/* ============================================================================
+ * Props
+ * ========================================================================== */
+
+/** Props of {@link HostTable}. */
+export interface HostTableProps {
+  /** Rows of `GET /api/v1/hosts`, exactly as the fleet query returned them. */
+  hosts: HostSummary[];
+  /** True while the fleet query is fetching; forwarded to `Table` as its loading state. */
+  loading?: boolean;
+  /** Empty-state content; omitted, the table names the action that enrols a host. */
+  empty?: ReactNode;
+  /** Headline trend per host id, e.g. CPU samples for the visible window. */
+  series?: Readonly<Record<string, SeriesPoint[] | undefined>>;
+  /** Accessible name given to each row's sparkline. Defaults to 'CPU last hour'. */
+  seriesLabel?: string;
+}
+
+/* ============================================================================
+ * Component
+ * ========================================================================== */
+
+/**
+ * The fleet host table. `useNow` is called once per render of the table and the
+ * resulting clock is passed into the column renderers, so a fleet of 200 hosts
+ * runs one interval rather than 200.
+ */
+export function HostTable({
+  hosts,
+  loading,
+  empty,
+  series,
+  seriesLabel,
+}: HostTableProps): ReactElement {
+  const navigate = useNavigate();
+  const now = useNow();
+  const accessibleSeriesLabel = seriesLabel ?? DEFAULT_SERIES_LABEL;
+
+  const columns: TableColumn<HostSummary>[] = [
+    {
+      key: 'name',
+      header: 'Name',
+      width: COLUMN_WIDTHS.name,
+      render: (host) => {
+        const labels = labelSummary(host.labels);
+        return (
+          <span style={NAME_CELL_STYLE}>
+            <span style={NAME_STYLE}>{host.name}</span>
+            {labels === null ? null : <span style={LABELS_STYLE}>{labels}</span>}
+          </span>
+        );
+      },
+    },
+    {
+      key: 'status',
+      header: 'Status',
+      width: COLUMN_WIDTHS.status,
+      render: (host) => (
+        // The status word is always the backend's own `status`; the age column
+        // beside it says how fresh it is and never re-derives the state.
+        <StatusBadge tone={hostStatusTone(host.status)} label={host.status} />
+      ),
+    },
+    {
+      key: 'trend',
+      header: 'Trend',
+      width: COLUMN_WIDTHS.trend,
+      render: (host) => (
+        // A host with no samples gets the shared empty array, so Sparkline
+        // renders its `no data` state instead of a flat line through nothing.
+        <Sparkline
+          data={series?.[host.id] ?? EMPTY_SERIES}
+          tone={sparklineTone(hostStatusTone(host.status))}
+          height={SPARKLINE_HEIGHT}
+          label={accessibleSeriesLabel}
+        />
+      ),
+    },
+    {
+      key: 'last-report',
+      header: 'Last report',
+      width: COLUMN_WIDTHS.lastReport,
+      render: (host) => (
+        <span style={AGE_CELL_STYLE}>
+          <time dateTime={host.last_report_at ?? undefined} style={AGE_STYLE}>
+            {reportAgeLabel(host, now)}
+          </time>
+          {isNotReporting(host, now) ? (
+            <StatusBadge
+              tone="warning"
+              label={NOT_REPORTING_LABEL}
+              title={notReportingTitle(host)}
+            />
+          ) : null}
+        </span>
+      ),
+    },
+    {
+      key: 'open-alerts',
+      header: 'Open alerts',
+      align: 'right',
+      width: COLUMN_WIDTHS.openAlerts,
+      render: (host) => (
+        <span
+          title={OPEN_ALERTS_TITLE}
+          style={{
+            ...ALERT_COUNT_BASE_STYLE,
+            color: host.open_alerts > 0 ? colors.critical : colors.textMuted,
+          }}
+        >
+          {host.open_alerts}
+        </span>
+      ),
+    },
+    {
+      key: 'clock',
+      header: 'Clock',
+      width: COLUMN_WIDTHS.clock,
+      render: (host) =>
+        hasClockSkew(host) ? (
+          <StatusBadge tone="warning" label={clockSkewLabel(host)} title={CLOCK_SKEW_TITLE} />
+        ) : (
+          // A decorative placeholder for "nothing to report here": the column
+          // would otherwise be a run of blank cells that read as missing data.
+          <span aria-hidden="true" style={MUTED_STYLE}>
+            {NO_CLOCK_SKEW}
+          </span>
+        ),
+    },
+  ];
+
+  return (
+    <Table
+      columns={columns}
+      rows={hosts}
+      rowKey={(host) => host.id}
+      empty={empty ?? EMPTY_MESSAGE}
+      loading={loading}
+      onRowClick={(host) => {
+        // `NavigateFunction` returns a promise under the data router and nothing
+        // under the declarative one; a row click has no result to await, so the
+        // value is deliberately discarded rather than left floating.
+        void navigate(`/hosts/${host.id}`);
+      }}
+      caption={CAPTION}
+    />
+  );
+}
+
+/**
+ * Default export alongside the named one: the folder's modules are named
+ * exports, and a default import resolves to the same component.
+ */
+export default HostTable;

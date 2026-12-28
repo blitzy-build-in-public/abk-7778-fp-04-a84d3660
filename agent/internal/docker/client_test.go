@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,6 +107,7 @@ func TestHostForNormalisesSocketPaths(t *testing.T) {
 		"/var/run/docker.sock":        "unix:///var/run/docker.sock",
 		"  /run/docker.sock  ":        "unix:///run/docker.sock",
 		"/tmp/fleetview/docker.sock":  "unix:///tmp/fleetview/docker.sock",
+		"/tmp/fleet view/docker.sock": "unix:///tmp/fleet view/docker.sock",
 		"unix:///var/run/docker.sock": "unix:///var/run/docker.sock",
 		"tcp://127.0.0.1:2375":        "tcp://127.0.0.1:2375",
 		"":                            "unix://" + config.DefaultDockerSocketPath,
@@ -215,6 +217,24 @@ func TestNewRefusesAnUnparsableDaemonHost(t *testing.T) {
 	}
 }
 
+// TestNewRefusesAnUncompilableImageAllowlist covers the other construction
+// failure: the host's image allowlist does not compile, so the policy cannot be
+// built and the client is refused at construction rather than at the first pull.
+func TestNewRefusesAnUncompilableImageAllowlist(t *testing.T) {
+	t.Parallel()
+
+	client, err := New(config.Docker{ImageAllowlist: []string{"([a-z"}})
+	if err == nil {
+		t.Fatalf("New with an uncompilable image allowlist = %+v, want an error", client)
+	}
+	if client != nil {
+		t.Errorf("New returned %+v beside the error, want nil", client)
+	}
+	if !strings.Contains(err.Error(), "docker: building the pull policy") {
+		t.Errorf("error = %q, want it to name what was being built", err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // A daemon that is not there
 // ---------------------------------------------------------------------------
@@ -230,6 +250,14 @@ func TestEveryOperationAnswersRuntimeUnavailableWithoutASocket(t *testing.T) {
 	client := testClient(t, socketPath)
 	ctx := context.Background()
 
+	// A container id and an image reference no error may quote back: plan 0.4.3
+	// keeps a request payload out of every message this package builds, so the
+	// assertions below look for them by name.
+	const (
+		containerID = "fixture-container-id-2f4c"
+		reference   = "nginx:1.27"
+	)
+
 	operations := map[string]struct {
 		verb Verb
 		call func() error
@@ -240,27 +268,27 @@ func TestEveryOperationAnswersRuntimeUnavailableWithoutASocket(t *testing.T) {
 		},
 		"Inspect": {
 			verb: VerbContainerInspect,
-			call: func() error { _, err := client.Inspect(ctx, "web-1"); return err },
+			call: func() error { _, err := client.Inspect(ctx, containerID); return err },
 		},
 		"Logs": {
 			verb: VerbContainerInspect, // the inspect step is what finds the socket
-			call: func() error { _, err := client.Logs(ctx, "web-1", LogOptions{Follow: true}); return err },
+			call: func() error { _, err := client.Logs(ctx, containerID, LogOptions{Follow: true}); return err },
 		},
 		"Start": {
 			verb: VerbContainerInspect,
-			call: func() error { _, err := client.Start(ctx, "web-1"); return err },
+			call: func() error { _, err := client.Start(ctx, containerID); return err },
 		},
 		"Stop": {
 			verb: VerbContainerInspect,
-			call: func() error { _, err := client.Stop(ctx, "web-1"); return err },
+			call: func() error { _, err := client.Stop(ctx, containerID); return err },
 		},
 		"Restart": {
 			verb: VerbContainerInspect,
-			call: func() error { _, err := client.Restart(ctx, "web-1"); return err },
+			call: func() error { _, err := client.Restart(ctx, containerID); return err },
 		},
 		"Pull": {
 			verb: VerbImagePull,
-			call: func() error { _, err := client.Pull(ctx, "nginx:1.27", nil); return err },
+			call: func() error { _, err := client.Pull(ctx, reference, nil); return err },
 		},
 	}
 	for name, operation := range operations {
@@ -277,6 +305,9 @@ func TestEveryOperationAnswersRuntimeUnavailableWithoutASocket(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "no such file or directory") {
 				t.Errorf("error = %q, want the missing-socket cause", err)
+			}
+			if strings.Contains(err.Error(), containerID) || strings.Contains(err.Error(), reference) {
+				t.Errorf("error = %q, want no part of the request echoed into it", err)
 			}
 		})
 	}
@@ -410,7 +441,12 @@ func TestPullValidatesTheReferenceBeforeTouchingTheDaemon(t *testing.T) {
 			t.Errorf("Pull(%q) error = %v, want the policy refusal rather than unavailability", reference, err)
 		}
 		if !strings.Contains(dockerErr.Error(), "docker: ImagePull: invalid_reference") {
-			t.Errorf("Pull(%q) error = %q, want the reference and code in the message", reference, dockerErr)
+			t.Errorf("Pull(%q) error = %q, want the verb and code in the message", reference, dockerErr)
+		}
+		// Plan 0.4.3: a refused reference is named by reason and never echoed, so
+		// a rejection cannot be mistaken for a command a reader could copy.
+		if trimmed := strings.TrimSpace(reference); trimmed != "" && strings.Contains(dockerErr.Error(), trimmed) {
+			t.Errorf("Pull(%q) error = %q, want the refused reference left out of it", reference, dockerErr)
 		}
 	}
 }
@@ -472,6 +508,28 @@ func TestEveryDaemonCallIsGatedByItsVerb(t *testing.T) {
 	}
 }
 
+// TestRemovingTheInspectVerbDisablesEveryInspect pins the belt-and-braces half of
+// the gate: the inspect that Logs and the lifecycle calls make before they act is
+// itself gated, so taking ContainerInspect out of the verb set disables every
+// inspect and not only the exported one. Like the test above it mutates package
+// state and so must not run in parallel.
+func TestRemovingTheInspectVerbDisablesEveryInspect(t *testing.T) {
+	ctx := context.Background()
+	client := testClient(t, absentSocketPath(t))
+
+	removeVerb(t, VerbContainerInspect)
+	for name, call := range map[string]func() error{
+		"Logs":    func() error { _, err := client.Logs(ctx, "web-1", LogOptions{}); return err },
+		"Start":   func() error { _, err := client.Start(ctx, "web-1"); return err },
+		"Stop":    func() error { _, err := client.Stop(ctx, "web-1"); return err },
+		"Restart": func() error { _, err := client.Restart(ctx, "web-1"); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertDockerError(t, call(), CodeVerbNotAllowed, VerbContainerInspect)
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // The closure of the daemon surface, checked against the source
 // ---------------------------------------------------------------------------
@@ -491,15 +549,38 @@ func parseClientSource(t *testing.T) *ast.File {
 	return file
 }
 
+// daemonCalls is the closed set of daemon calls client.go may make, written out
+// here rather than read from allowlist.go: the closure test has to fail when the
+// set grows even if the verb table grew with it, so the expectation cannot come
+// from the code under test.
+var daemonCalls = []string{
+	"ContainerInspect",
+	"ContainerList",
+	"ContainerLogs",
+	"ContainerRestart",
+	"ContainerStart",
+	"ContainerStop",
+	"ImagePull",
+}
+
 // TestClientFileMakesOnlyTheSevenDaemonCalls is the permanent form of the grep
-// proof: the Container*/Image* calls in client.go must be exactly the seven verbs
-// allowlist.go enumerates, each with a call site. An eighth call fails here.
+// proof: the Container*/Image* calls in client.go must be exactly the seven the
+// plan enumerates, each with one call site, and the verb table must name the same
+// seven. An eighth call fails here.
 func TestClientFileMakesOnlyTheSevenDaemonCalls(t *testing.T) {
 	t.Parallel()
 
-	allowed := make(map[string]struct{})
+	allowed := make(map[string]struct{}, len(daemonCalls))
+	for _, name := range daemonCalls {
+		allowed[name] = struct{}{}
+	}
 	for _, verb := range Verbs() {
-		allowed[string(verb)] = struct{}{}
+		if _, ok := allowed[string(verb)]; !ok {
+			t.Errorf("allowlist.go lists the verb %q, which is not one of the seven daemon calls this test pins", verb)
+		}
+	}
+	if got := len(Verbs()); got != len(daemonCalls) {
+		t.Errorf("allowlist.go lists %d verbs, want the closed set of %d", got, len(daemonCalls))
 	}
 
 	found := make(map[string]int)
@@ -523,17 +604,95 @@ func TestClientFileMakesOnlyTheSevenDaemonCalls(t *testing.T) {
 		return true
 	})
 
-	for _, verb := range Verbs() {
-		switch found[string(verb)] {
+	for _, name := range daemonCalls {
+		switch found[name] {
 		case 0:
-			t.Errorf("client.go never calls %s, want one call site for every allowed verb", verb)
+			t.Errorf("client.go never calls %s, want one call site for every allowed call", name)
 		case 1:
 		default:
-			t.Errorf("client.go calls %s %d times, want one call site per verb", verb, found[string(verb)])
+			t.Errorf("client.go calls %s %d times, want one call site per call", name, found[name])
 		}
 	}
-	if len(found) != len(allowed) {
-		t.Errorf("client.go makes %d distinct daemon calls, want the closed set of %d", len(found), len(allowed))
+	if len(found) != len(daemonCalls) {
+		t.Errorf("client.go makes %d distinct daemon calls, want the closed set of %d", len(found), len(daemonCalls))
+	}
+}
+
+// gatedMethods maps each of client.go's seven daemon-call methods to the verb
+// constant its gate must consult. A method that stopped calling AllowedVerb would
+// be a call site reachable after its verb had been taken out of allowlist.go's
+// closed set.
+var gatedMethods = map[string]string{
+	"List":    "VerbContainerList",
+	"Inspect": "VerbContainerInspect",
+	"Logs":    "VerbContainerLogs",
+	"Start":   "VerbContainerStart",
+	"Stop":    "VerbContainerStop",
+	"Restart": "VerbContainerRestart",
+	"Pull":    "VerbImagePull",
+}
+
+// gateArgument names the verb constant an AllowedVerb call is given, which
+// client.go writes as string(VerbContainerList) and the like.
+func gateArgument(call *ast.CallExpr) string {
+	if len(call.Args) != 1 {
+		return ""
+	}
+	conversion, ok := call.Args[0].(*ast.CallExpr)
+	if !ok || len(conversion.Args) != 1 {
+		return ""
+	}
+	ident, ok := conversion.Args[0].(*ast.Ident)
+	if !ok {
+		return ""
+	}
+	return ident.Name
+}
+
+// TestEveryDaemonMethodConsultsTheVerbGate walks each of the seven methods in
+// client.go and proves it calls AllowedVerb for its own verb, so the call site is
+// reachable only while allowlist.go still lists it. Removing a verb there
+// disables the call rather than leaving it reachable.
+func TestEveryDaemonMethodConsultsTheVerbGate(t *testing.T) {
+	t.Parallel()
+
+	file := parseClientSource(t)
+	found := make(map[string][]string)
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv == nil || fn.Body == nil {
+			continue
+		}
+		wantVerb, gated := gatedMethods[fn.Name.Name]
+		if !gated {
+			continue
+		}
+		var gates []string
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			ident, ok := call.Fun.(*ast.Ident)
+			if !ok || ident.Name != "AllowedVerb" {
+				return true
+			}
+			gates = append(gates, gateArgument(call))
+			return true
+		})
+		if len(gates) == 0 {
+			t.Errorf("Client.%s never calls AllowedVerb, want its verb gate in front of the daemon call", fn.Name.Name)
+			continue
+		}
+		found[fn.Name.Name] = gates
+		if !slices.Contains(gates, wantVerb) {
+			t.Errorf("Client.%s gates on %v, want %s", fn.Name.Name, gates, wantVerb)
+		}
+	}
+	for method := range gatedMethods {
+		if _, ok := found[method]; !ok {
+			t.Errorf("client.go has no gated Client.%s method, want all seven daemon calls", method)
+		}
 	}
 }
 
@@ -790,6 +949,18 @@ func TestClassifyErrorSeparatesUnavailabilityFromRefusals(t *testing.T) {
 		{name: "closed connection", err: net.ErrClosed, want: CodeRuntimeUnavailable},
 		{name: "missing file", err: os.ErrNotExist, want: CodeRuntimeUnavailable},
 		{
+			name: "an error already marked unavailable",
+			err:  fmt.Errorf("%w: the socket went away", ErrRuntimeUnavailable),
+			want: CodeRuntimeUnavailable,
+		},
+		{
+			// A network operation failure whose cause names no sentinel of its
+			// own is still a daemon that could not be reached.
+			name: "a network operation failure",
+			err:  &net.OpError{Op: "dial", Net: "unix", Err: errors.New("the connection was torn down")},
+			want: CodeRuntimeUnavailable,
+		},
+		{
 			name: "transport failure",
 			err:  &url.Error{Op: transport.Op, URL: transport.URL, Err: errors.New("broken pipe")},
 			want: CodeRuntimeUnavailable,
@@ -965,12 +1136,14 @@ func TestInspectFromResponse(t *testing.T) {
 	t.Parallel()
 
 	imageID := "sha256:" + strings.Repeat("a", 64)
+	manifestDigest := "sha256:" + strings.Repeat("f", 64)
 	response := container.InspectResponse{
-		ID:           strings.Repeat("b", 64),
-		Name:         "/api",
-		Image:        imageID,
-		RestartCount: 2,
-		Created:      "2026-05-04T10:15:30.123456789Z",
+		ID:                      strings.Repeat("b", 64),
+		Name:                    "/api",
+		Image:                   imageID,
+		ImageManifestDescriptor: &ocispec.Descriptor{Digest: digest.Digest(manifestDigest)},
+		RestartCount:            2,
+		Created:                 "2026-05-04T10:15:30.123456789Z",
 		State: &container.State{
 			Status:     container.StateRunning,
 			Pid:        4242,
@@ -1004,8 +1177,8 @@ func TestInspectFromResponse(t *testing.T) {
 	if detail.Image != "fleetview/demo:latest" {
 		t.Errorf("Image = %q, want the reference Config carries", detail.Image)
 	}
-	if detail.ImageDigest != imageID {
-		t.Errorf("ImageDigest = %q, want the image id %q", detail.ImageDigest, imageID)
+	if detail.ImageDigest != manifestDigest {
+		t.Errorf("ImageDigest = %q, want the manifest digest %q", detail.ImageDigest, manifestDigest)
 	}
 	if detail.ComposeProject != "demo" {
 		t.Errorf("ComposeProject = %q, want %q", detail.ComposeProject, "demo")
@@ -1190,6 +1363,7 @@ func TestLogDemuxerRebuildsWholeLinesAcrossFrames(t *testing.T) {
 		logFrame(frameStreamStdout, "world\nsecond line\npar"),
 		logFrame(frameStreamStderr, "boom\n"),
 		logFrame(frameStreamStdout, "tial"),
+		logFrame(frameStreamStderr, "error tail"),
 	}, nil)
 
 	lines, err := drainLogDemuxer(t, newLogDemuxer(false, false), data, len(data))
@@ -1201,7 +1375,52 @@ func TestLogDemuxerRebuildsWholeLinesAcrossFrames(t *testing.T) {
 		{Stream: StreamStdout, Text: "second line"},
 		{Stream: StreamStderr, Text: "boom"},
 		{Stream: StreamStdout, Text: "partial"},
+		{Stream: StreamStderr, Text: "error tail"},
 	})
+}
+
+// TestLogDemuxerCarriesOneLineAcrossThreeFrames is the carry buffer at its
+// longest: a line the daemon delivered as three separate frames comes out once,
+// whole, and the line after it is not merged into it.
+func TestLogDemuxerCarriesOneLineAcrossThreeFrames(t *testing.T) {
+	t.Parallel()
+
+	data := bytes.Join([][]byte{
+		logFrame(frameStreamStdout, "part one "),
+		logFrame(frameStreamStdout, "part two "),
+		logFrame(frameStreamStdout, "part three\n"),
+		logFrame(frameStreamStdout, "next\n"),
+	}, nil)
+
+	lines, err := drainLogDemuxer(t, newLogDemuxer(false, false), data, len(data))
+	if err != nil {
+		t.Fatalf("demultiplexing: %v", err)
+	}
+	assertLogLines(t, lines, []LogLine{
+		{Stream: StreamStdout, Text: "part one part two part three"},
+		{Stream: StreamStdout, Text: "next"},
+	})
+}
+
+// TestLogDemuxerIgnoresAnEmptyChunk covers the read that returned nothing: an
+// empty chunk completes no frame, emits no line and leaves a half-read header
+// where it was, so the next chunk still finishes it.
+func TestLogDemuxerIgnoresAnEmptyChunk(t *testing.T) {
+	t.Parallel()
+
+	demux := newLogDemuxer(false, false)
+	frame := logFrame(frameStreamStdout, "hello\n")
+	if lines, err := demux.feed(frame[:4]); lines != nil || err != nil {
+		t.Fatalf("feed of half a header = (%v, %v), want nothing yet", lines, err)
+	}
+	if lines, err := demux.feed(nil); lines != nil || err != nil {
+		t.Fatalf("feed of an empty chunk = (%v, %v), want nothing", lines, err)
+	}
+	lines, err := demux.feed(frame[4:])
+	if err != nil {
+		t.Fatalf("feed of the rest of the frame: %v", err)
+	}
+	assertLogLines(t, lines, []LogLine{{Stream: StreamStdout, Text: "hello"}})
 }
 
 // TestLogDemuxerIgnoresReadBoundaries proves the framing is rebuilt from the byte
@@ -1252,6 +1471,34 @@ func TestLogDemuxerPassesATTIStreamThroughAsStdout(t *testing.T) {
 		{Stream: StreamStdout, Text: "first"},
 		{Stream: StreamStdout, Text: "sec\x01\x00\x00\x00\x00\x00\x00\x05ond"},
 		{Stream: StreamStdout, Text: "last"},
+	})
+}
+
+// TestLogStreamPassesATTIStreamThrough proves the TTY branch holds for the whole
+// stream and not only for the demultiplexer: a TTY container's output carries no
+// frame headers, so its bytes arrive as stdout lines with nothing stripped and
+// the trailing fragment is emitted at the end.
+func TestLogStreamPassesATTIStreamThrough(t *testing.T) {
+	t.Parallel()
+
+	stream := newLogStream(io.NopCloser(strings.NewReader("first\nsecond\nthird")), true, false)
+	defer func() { _ = stream.Close() }()
+
+	var got []LogLine
+	for {
+		line, err := stream.Next(context.Background())
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		got = append(got, line)
+	}
+	assertLogLines(t, got, []LogLine{
+		{Stream: StreamStdout, Text: "first"},
+		{Stream: StreamStdout, Text: "second"},
+		{Stream: StreamStdout, Text: "third"},
 	})
 }
 
@@ -1369,6 +1616,8 @@ func TestLogDemuxerReadsDaemonTimestamps(t *testing.T) {
 		logFrame(frameStreamStdout, "2026-05-04T10:15:30.123456789Z hello\r\n"),
 		logFrame(frameStreamStdout, "plain line\n"),
 		logFrame(frameStreamStderr, "2026-05-04T10:15:31Z \n"),
+		logFrame(frameStreamStdout, "not a timestamp here\n"),
+		logFrame(frameStreamStdout, "no-space-at-all\n"),
 	}, nil)
 
 	withTimestamps, err := drainLogDemuxer(t, newLogDemuxer(false, true), data, len(data))
@@ -1387,6 +1636,10 @@ func TestLogDemuxerReadsDaemonTimestamps(t *testing.T) {
 			At:     time.Date(2026, 5, 4, 10, 15, 31, 0, time.UTC),
 			Text:   "",
 		},
+		// A line whose first word is not a timestamp keeps its text whole, so a
+		// container printing dates of its own is not misread as the daemon's.
+		{Stream: StreamStdout, Text: "not a timestamp here"},
+		{Stream: StreamStdout, Text: "no-space-at-all"},
 	})
 
 	plain, err := drainLogDemuxer(t, newLogDemuxer(false, false), data, len(data))
@@ -1670,6 +1923,13 @@ func TestDecodePullStreamDerivesTheDigest(t *testing.T) {
 			want: "",
 		},
 		{
+			// A stream that stops mid-message says nothing about the pull having
+			// failed: the line is skipped and what came before it stands.
+			name: "a truncated final line is ignored",
+			body: `{"status":"Digest: ` + digestA + `"}` + "\n" + `{"status":"Pulling from library/ngin`,
+			want: digestA,
+		},
+		{
 			name: "an aux value that is not a digest is not reported",
 			body: `{"aux":{"ID":"sha256:short"}}` + "\n",
 			want: "",
@@ -1702,14 +1962,18 @@ func TestDecodePullStreamReportsProgress(t *testing.T) {
 	t.Parallel()
 
 	digest := "sha256:" + strings.Repeat("c", 64)
+	// The final line is a message the stream stopped part way through, with no
+	// terminator: it is skipped like the malformed line above it rather than
+	// reported as progress or as a failure.
 	body := strings.Join([]string{
 		`{"status":"Pulling fs layer","id":"aaa111"}`,
 		`{"status":"Downloading","id":"aaa111","progress":"[==>   ] 1MB/5MB","progressDetail":{"current":1,"total":5}}`,
 		`{"status":"Pulling from library/nginx","id":"latest"}`,
 		`{}`,
 		`not json at all`,
+		``,
 		`{"aux":{"ID":"` + digest + `"}}`,
-	}, "\n") + "\n"
+	}, "\n") + "\n" + `{"status":"Trunca`
 
 	var got []PullProgress
 	decoded, err := decodePullStream(strings.NewReader(body), func(progress PullProgress) {
@@ -1829,8 +2093,9 @@ func TestDecodePullStreamSurfacesAReadFailure(t *testing.T) {
 
 // fakeDaemon is a minimal stand-in for the Docker Engine API: enough of its HTTP
 // surface for each of the seven calls to go through the real SDK, request
-// building, response parsing, error handling and all. It is an httptest server on
-// loopback rather than a Docker daemon, so these tests still need no daemon.
+// building, response parsing, error handling and all. It answers on a unix socket
+// inside the test's own temporary directory rather than on a port, so the suite
+// needs no Docker daemon, binds nothing on the network and leaves nothing behind.
 type fakeDaemon struct {
 	address string
 
@@ -1852,12 +2117,19 @@ type fakeRequest struct {
 // versioned path, so a handler can switch on the route itself.
 var versionPrefixPattern = regexp.MustCompile(`^/v\d+\.\d+(?:\.\d+)?`)
 
-// newFakeDaemon starts a fake daemon, answers the SDK's API-version ping itself
-// and routes every other request to handler.
+// newFakeDaemon starts a fake daemon on a unix socket in the test's temporary
+// directory, answers the SDK's API-version ping itself and routes every other
+// request to handler.
 func newFakeDaemon(t *testing.T, handler func(w http.ResponseWriter, r *http.Request, route string)) *fakeDaemon {
 	t.Helper()
 	daemon := &fakeDaemon{handler: handler}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+	socketPath := filepath.Join(t.TempDir(), "fake-docker.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Skipf("cannot bind a unix socket on this host: %v", err)
+	}
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		route := versionPrefixPattern.ReplaceAllString(r.URL.Path, "")
 		daemon.mu.Lock()
 		daemon.requests = append(daemon.requests, fakeRequest{method: r.Method, route: route, query: r.URL.Query()})
@@ -1871,8 +2143,11 @@ func newFakeDaemon(t *testing.T, handler func(w http.ResponseWriter, r *http.Req
 		}
 		handler(w, r, route)
 	}))
+	server.Listener = listener
+	server.Start()
 	t.Cleanup(server.Close)
-	daemon.address = "tcp://" + server.Listener.Addr().String()
+
+	daemon.address = "unix://" + socketPath
 	return daemon
 }
 
@@ -1987,6 +2262,79 @@ func TestListAgainstAFakeDaemonAsksForEveryContainerAndFiltersByLabel(t *testing
 	}
 	if containers[0].State != "exited" || containers[1].State != "running" {
 		t.Errorf("states = %q, %q, want stopped containers beside running ones", containers[0].State, containers[1].State)
+	}
+}
+
+// TestListWithNoLabelFilterKeepsEveryContainer covers the host configured with no
+// label filter: the whole daemon is its inventory, so a container carrying no
+// label at all is returned beside the labelled ones, still ordered by name.
+func TestListWithNoLabelFilterKeepsEveryContainer(t *testing.T) {
+	t.Parallel()
+
+	summaries := []container.Summary{
+		{
+			ID:     strings.Repeat("a", 64),
+			Names:  []string{"/zeta"},
+			State:  container.StateRunning,
+			Labels: map[string]string{"fleetview.host": "sim-a"},
+		},
+		{
+			ID:     strings.Repeat("b", 64),
+			Names:  []string{"/alpha"},
+			State:  container.StateExited,
+			Labels: map[string]string{"fleetview.host": "sim-b"},
+		},
+		{
+			ID:    strings.Repeat("c", 64),
+			Names: []string{"/no-labels"},
+			State: container.StateRunning,
+		},
+		{
+			// Two containers sharing a name, so the search for a stable order
+			// reaches the id tie-break.
+			ID:    strings.Repeat("9", 64),
+			Names: []string{"/dup"},
+			State: container.StateExited,
+		},
+		{
+			ID:    strings.Repeat("0", 64),
+			Names: []string{"/dup"},
+			State: container.StateRunning,
+		},
+	}
+
+	daemon := newFakeDaemon(t, func(w http.ResponseWriter, r *http.Request, route string) {
+		if r.Method != http.MethodGet || route != "/containers/json" {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(t, w, summaries)
+	})
+	client := daemon.clientFor(t, "")
+
+	containers, err := client.List(context.Background())
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(containers) != len(summaries) {
+		t.Fatalf("List returned %d containers %+v, want all %d", len(containers), containers, len(summaries))
+	}
+	for index, want := range []string{"alpha", "dup", "dup", "no-labels", "zeta"} {
+		if containers[index].Name != want {
+			t.Errorf("containers[%d].Name = %q, want %q in name order", index, containers[index].Name, want)
+		}
+	}
+	if containers[1].ID != strings.Repeat("0", 64) || containers[2].ID != strings.Repeat("9", 64) {
+		t.Errorf("the two containers named dup came back as %q and %q, want them ordered by id",
+			containers[1].ID, containers[2].ID)
+	}
+
+	requests := daemon.requestsFor("/containers/json")
+	if len(requests) != 1 {
+		t.Fatalf("the daemon saw %d list requests, want 1", len(requests))
+	}
+	if got := requests[0].query.Get("filters"); strings.Contains(got, "label") {
+		t.Errorf("filters = %q, want no label filter on the query when none is configured", got)
 	}
 }
 
@@ -2253,9 +2601,119 @@ func TestLifecycleActionsAgainstAFakeDaemon(t *testing.T) {
 	}
 }
 
-// TestLifecycleRefusalIsADaemonError covers a daemon that refuses an action: the
-// answer is passed through as the daemon's own refusal rather than pre-judged.
+// TestLifecycleRefusalIsADaemonError covers a daemon that refuses each of the
+// three lifecycle actions: the answer is passed through as the daemon's own
+// refusal rather than pre-judged, and it names the verb that was refused.
 func TestLifecycleRefusalIsADaemonError(t *testing.T) {
+	t.Parallel()
+
+	id := strings.Repeat("a", 64)
+	actions := []struct {
+		name string
+		verb Verb
+		call func(ctx context.Context, client *Client) error
+	}{
+		{
+			name: "start",
+			verb: VerbContainerStart,
+			call: func(ctx context.Context, client *Client) error { _, err := client.Start(ctx, id); return err },
+		},
+		{
+			name: "stop",
+			verb: VerbContainerStop,
+			call: func(ctx context.Context, client *Client) error { _, err := client.Stop(ctx, id); return err },
+		},
+		{
+			name: "restart",
+			verb: VerbContainerRestart,
+			call: func(ctx context.Context, client *Client) error { _, err := client.Restart(ctx, id); return err },
+		},
+	}
+	for _, action := range actions {
+		t.Run(action.name, func(t *testing.T) {
+			t.Parallel()
+
+			daemon := newFakeDaemon(t, func(w http.ResponseWriter, r *http.Request, route string) {
+				switch {
+				case r.Method == http.MethodGet && route == "/containers/"+id+"/json":
+					writeJSON(t, w, container.InspectResponse{
+						ID:     id,
+						Name:   "/api",
+						State:  &container.State{Status: container.StateRunning},
+						Config: &container.Config{Labels: map[string]string{"fleetview.host": "sim-a"}},
+					})
+				case r.Method == http.MethodPost && route == "/containers/"+id+"/"+action.name:
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					writeJSON(t, w, map[string]string{"message": "container is not running"})
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			client := daemon.clientFor(t, "fleetview.host=sim-a")
+
+			err := action.call(context.Background(), client)
+			dockerErr := assertDockerError(t, err, CodeDaemonError, action.verb)
+			if !strings.Contains(dockerErr.Error(), "container is not running") {
+				t.Errorf("error = %q, want the daemon's refusal carried through", dockerErr)
+			}
+		})
+	}
+}
+
+// TestReInspectAfterAnActionNamesTheInspectVerb covers the half-failure: the
+// container action itself succeeded and the re-read that reports the resulting
+// state failed, which must name ContainerInspect so an operator is told which of
+// the two calls actually broke.
+func TestReInspectAfterAnActionNamesTheInspectVerb(t *testing.T) {
+	t.Parallel()
+
+	id := strings.Repeat("a", 64)
+	var (
+		mu    sync.Mutex
+		reads int
+	)
+	daemon := newFakeDaemon(t, func(w http.ResponseWriter, r *http.Request, route string) {
+		switch {
+		case r.Method == http.MethodGet && route == "/containers/"+id+"/json":
+			mu.Lock()
+			reads++
+			read := reads
+			mu.Unlock()
+			if read > 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				writeJSON(t, w, map[string]string{"message": "the daemon is unwell"})
+				return
+			}
+			writeJSON(t, w, container.InspectResponse{
+				ID:     id,
+				Name:   "/api",
+				State:  &container.State{Status: container.StateExited},
+				Config: &container.Config{Labels: map[string]string{"fleetview.host": "sim-a"}},
+			})
+		case r.Method == http.MethodPost && route == "/containers/"+id+"/start":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	client := daemon.clientFor(t, "fleetview.host=sim-a")
+
+	_, err := client.Start(context.Background(), id)
+	dockerErr := assertDockerError(t, err, CodeDaemonError, VerbContainerInspect)
+	if !strings.Contains(dockerErr.Error(), "the daemon is unwell") {
+		t.Errorf("error = %q, want the re-read's own failure carried through", dockerErr)
+	}
+	if requests := daemon.requestsFor("/containers/" + id + "/start"); len(requests) != 1 {
+		t.Errorf("start was called %d times, want the action to run before the re-read failed", len(requests))
+	}
+}
+
+// TestLogsRefusalIsADaemonError covers a daemon that will not hand over a
+// container's logs: the failure names ContainerLogs rather than the inspect that
+// preceded it, so the channel can say which surface is broken.
+func TestLogsRefusalIsADaemonError(t *testing.T) {
 	t.Parallel()
 
 	id := strings.Repeat("a", 64)
@@ -2265,22 +2723,45 @@ func TestLifecycleRefusalIsADaemonError(t *testing.T) {
 			writeJSON(t, w, container.InspectResponse{
 				ID:     id,
 				Name:   "/api",
-				State:  &container.State{Status: container.StateRunning},
 				Config: &container.Config{Labels: map[string]string{"fleetview.host": "sim-a"}},
 			})
-		case r.Method == http.MethodPost && route == "/containers/"+id+"/stop":
+		case r.Method == http.MethodGet && route == "/containers/"+id+"/logs":
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusConflict)
-			writeJSON(t, w, map[string]string{"message": "container is not running"})
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(t, w, map[string]string{"message": "log driver does not support reading"})
 		default:
 			http.NotFound(w, r)
 		}
 	})
 	client := daemon.clientFor(t, "fleetview.host=sim-a")
 
-	_, err := client.Stop(context.Background(), id)
-	dockerErr := assertDockerError(t, err, CodeDaemonError, VerbContainerStop)
-	if !strings.Contains(dockerErr.Error(), "container is not running") {
+	_, err := client.Logs(context.Background(), id, LogOptions{Follow: true})
+	dockerErr := assertDockerError(t, err, CodeDaemonError, VerbContainerLogs)
+	if !strings.Contains(dockerErr.Error(), "log driver does not support reading") {
+		t.Errorf("error = %q, want the daemon's refusal carried through", dockerErr)
+	}
+}
+
+// TestPullRequestRefusalIsADaemonError covers a pull the daemon refuses before
+// any progress stream exists, which is how a registry it cannot reach answers:
+// the failure names ImagePull and keeps the daemon's own message.
+func TestPullRequestRefusalIsADaemonError(t *testing.T) {
+	t.Parallel()
+
+	daemon := newFakeDaemon(t, func(w http.ResponseWriter, r *http.Request, route string) {
+		if r.Method != http.MethodPost || route != "/images/create" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(t, w, map[string]string{"message": "registry is unreachable"})
+	})
+	client := daemon.clientFor(t, "")
+
+	_, err := client.Pull(context.Background(), "nginx:1.27", nil)
+	dockerErr := assertDockerError(t, err, CodeDaemonError, VerbImagePull)
+	if !strings.Contains(dockerErr.Error(), "registry is unreachable") {
 		t.Errorf("error = %q, want the daemon's refusal carried through", dockerErr)
 	}
 }
@@ -2400,6 +2881,29 @@ func TestSortPortsOrdersByEveryField(t *testing.T) {
 	}
 	if !reflect.DeepEqual(ports, want) {
 		t.Errorf("sortPorts left\n%+v\nwant\n%+v", ports, want)
+	}
+}
+
+// TestLogStreamReportsCorruptFraming covers the pump's feed error path: a frame
+// header that cannot be trusted ends the stream with a daemon error, after the
+// lines that preceded it have been delivered.
+func TestLogStreamReportsCorruptFraming(t *testing.T) {
+	t.Parallel()
+
+	body := append(logFrame(frameStreamStdout, "good\n"), []byte{frameStreamStderr, 0, 0, 1, 0, 0, 0, 4}...)
+	stream := newLogStream(io.NopCloser(bytes.NewReader(body)), false, false)
+	defer func() { _ = stream.Close() }()
+
+	line, err := stream.Next(context.Background())
+	if err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	if line.Text != "good" {
+		t.Errorf("line = %+v, want the line decoded before the corrupt header", line)
+	}
+	dockerErr := assertDockerError(t, mustNextError(t, stream), CodeDaemonError, VerbContainerLogs)
+	if !strings.Contains(dockerErr.Error(), "reserved") {
+		t.Errorf("error = %q, want it to name the reserved bytes", dockerErr)
 	}
 }
 

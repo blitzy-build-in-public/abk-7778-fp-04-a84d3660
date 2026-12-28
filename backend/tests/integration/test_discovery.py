@@ -534,6 +534,74 @@ async def test_list_services_reports_status_last_check_and_ports(database: _Data
     assert [item.service.signature for item in filtered] == ["redis"]
 
 
+async def test_list_services_reads_one_event_per_service_in_two_statements(
+    database: _Database,
+) -> None:
+    """The list reads one row per service — its newest event — in a fixed two statements.
+
+    ``services_health_events`` is a transition log kept for 30 days, so a service
+    that flaps accumulates an event per change: a list read that fetched every
+    transition would grow with that table while the fleet stayed the same size.
+    The page therefore costs one statement for the services and one for their
+    newest events, and the health-event read returns one row per service on the
+    page however many events those services recorded.
+    """
+    inventories = [
+        _sim_inventory(redis=True),
+        _sim_inventory(redis=False),
+        _sim_inventory(redis=True),
+        _sim_inventory(redis=False),
+        _sim_inventory(redis=True),
+    ]
+    for step, inventory in enumerate(inventories):
+        await _report(database, inventory, now=NOW + timedelta(seconds=30 * step))
+    newest = NOW + timedelta(seconds=30 * (len(inventories) - 1))
+
+    stored = 0
+    for service in await _services(database.session):
+        stored += len(await _events(database.session, service.id))
+    assert stored == 6
+
+    rows_returned: list[int] = []
+
+    def _record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        rows_returned.append(int(cursor.rowcount))
+
+    event.listen(database.engine.sync_engine, "after_cursor_execute", _record)
+    try:
+        listed = await discovery.list_services(database.session, host_id=database.host.id)
+    finally:
+        event.remove(database.engine.sync_engine, "after_cursor_execute", _record)
+
+    # Two statements, and the second one answers two rows for six stored events:
+    # nginx's single ``ok`` and redis's newest, not redis's five transitions.
+    assert rows_returned == [2, 2]
+    assert [(item.service.signature, item.status, item.last_check) for item in listed] == [
+        ("nginx", "ok", NOW),
+        ("redis", "ok", newest),
+    ]
+
+
+async def test_list_services_reads_the_later_event_when_two_share_an_instant(
+    database: _Database,
+) -> None:
+    """Two transitions at one instant still resolve to the newest event, by identity.
+
+    ``created_at`` alone cannot order two transitions recorded with the same
+    injected clock, so the read breaks the tie on the identity — the rule
+    ``_latest_event`` applies to a single service — and reports the later row.
+    """
+    await _report(database, _sim_inventory(redis=True), now=NOW)
+    await _report(database, _sim_inventory(redis=False), now=NOW)
+
+    listed = await discovery.list_services(database.session, host_id=database.host.id)
+
+    redis = next(item for item in listed if item.service.signature == "redis")
+    assert redis.status == "down"
+    assert redis.service.status == "down"
+    assert redis.last_check == NOW
+
+
 async def test_list_services_orders_by_host_name_then_signature(database: _Database) -> None:
     other = Host(name="sim-host-b")
     database.session.add(other)

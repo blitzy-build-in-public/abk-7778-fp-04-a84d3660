@@ -167,9 +167,14 @@ function scheduleRefresh(expiresInSeconds: number): void {
   }, delayMs);
 }
 
-/** Whether a failure is a refused credential, as opposed to a real fault. */
-function isUnauthorized(error: unknown): boolean {
-  return error instanceof ApiRequestError && error.status === 401;
+/**
+ * Whether a failure is a refused credential — the refresh cookie absent,
+ * expired or revoked, which the API answers with `401`/`403` — as opposed to a
+ * genuine fault such as a network failure or a `5xx`. Only a refusal means the
+ * session is over; a fault says nothing about the cookie and keeps it alive.
+ */
+function isSessionRefusal(error: unknown): boolean {
+  return error instanceof ApiRequestError && (error.status === 401 || error.status === 403);
 }
 
 /**
@@ -211,7 +216,10 @@ function applyToken(response: LoginResponse): void {
   // that outranks `getAccessToken()`. Reinstalling the bridge drops it, so the
   // token a request carries is always the one this module holds.
   installBridge();
-  setState({ expiresAt });
+  // A token means the session is healthy again, so a fault an earlier failed
+  // refresh recorded does not outlive it: the client's own transparent refresh
+  // after a transient failure arrives here, and the banner it raised must clear.
+  setState({ expiresAt, lastError: null });
   scheduleRefresh(response.expires_in);
 }
 
@@ -310,10 +318,10 @@ async function runBootstrap(): Promise<void> {
       status: 'anonymous',
       user: null,
       expiresAt: null,
-      // A 401 here is the normal cold start — no session cookie yet — so it is
-      // neither an error nor something to retry. Only a genuine fault (network,
-      // 5xx) is worth a banner.
-      lastError: isUnauthorized(error) ? null : errorMessage(error),
+      // A refused credential here is the normal cold start — no session cookie
+      // yet — so it is neither an error nor something to retry. Only a genuine
+      // fault (network, 5xx) is worth a banner.
+      lastError: isSessionRefusal(error) ? null : errorMessage(error),
     });
   }
 }
@@ -340,7 +348,12 @@ export function bootstrapAuth(): Promise<void> {
   return pending;
 }
 
-/** Refresh the access token and make sure the session is fully populated. */
+/**
+ * Refresh the access token and make sure the session is fully populated. A
+ * refused credential ends the session; a genuine fault (network, 5xx) keeps it
+ * alive and only records the readable message, because the cookie it presented
+ * may still be valid.
+ */
 async function runRefresh(): Promise<void> {
   let epoch = sessionEpoch;
   try {
@@ -364,8 +377,17 @@ async function runRefresh(): Promise<void> {
       }
     }
     setState({ status: 'authenticated', user, expiresAt: state.expiresAt, lastError: null });
-  } catch {
+  } catch (error) {
     if (sessionEpoch !== epoch) {
+      return;
+    }
+    if (!isSessionRefusal(error)) {
+      // A network failure or a 5xx says nothing about the refresh cookie: the
+      // session stays signed in on the token it already holds, and the banner
+      // names the real fault instead of claiming the session expired. What
+      // happens past the token's life is the next timer's decision or the API
+      // client's own 401 refresh path's, so no retry is scheduled here.
+      setState({ lastError: errorMessage(error) });
       return;
     }
     forgetToken();
@@ -379,9 +401,11 @@ async function runRefresh(): Promise<void> {
 }
 
 /**
- * Replace the access token now. Never rejects: a failure ends the session and
- * reports it through state, so a caller inside a timer callback cannot leave
- * an unhandled rejection behind.
+ * Replace the access token now. Never rejects: a failure is reported through
+ * state, so a caller inside a timer callback cannot leave an unhandled
+ * rejection behind. A refused credential ends the session and says why; a
+ * network failure or a 5xx keeps the session and records the fault in
+ * `lastError`.
  */
 export function refreshNow(): Promise<void> {
   if (refreshPromise !== null) {

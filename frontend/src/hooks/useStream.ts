@@ -6,7 +6,9 @@
  *
  * - It never stores a payload. An envelope is parsed, turned into the query-key
  *   prefixes it invalidates, and dropped: server state lives in TanStack Query
- *   and is only ever invalidated from here (plan 0.14.1).
+ *   and is only ever invalidated from here (plan 0.14.1). The one thing that
+ *   outlives an envelope is a count of what the server reported dropped, so a
+ *   screen can say its view may be stale (plan 0.4.5, plan 0.7.5).
  * - The connection is one per app, not one per screen, so the store is
  *   module-scoped and read through `useSyncExternalStore` — no provider, no
  *   context and no state-management library (plan 0.9.2).
@@ -30,8 +32,24 @@ import type { AuthStatus } from './useAuth';
 export type StreamStatus = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'error' | 'closed';
 
 /**
- * What a screen sees of the stream. `status`, `lastEventAt` and `lastError` are
- * the only state this hook exposes; the payloads themselves never appear here.
+ * What the server reported dropped for this subscriber (plan 0.4.5): how many
+ * times its bounded queue overflowed, how many envelopes were lost in total and
+ * when that last happened. A screen uses it to tell the operator the view may
+ * be stale rather than presenting lagged data as live (plan 0.7.5).
+ */
+export interface StreamLagState {
+  /** `stream.lagged` envelopes received since the snapshot was last idle. */
+  count: number;
+  /** Envelopes the server reported dropped across those overflows. */
+  dropped: number;
+  /** ms epoch of the most recent `stream.lagged` envelope, or `null` before one. */
+  lastAt: number | null;
+}
+
+/**
+ * What a screen sees of the stream. `status`, `lastEventAt`, `lastError` and
+ * `lagged` are the only state this hook exposes; the payloads themselves never
+ * appear here.
  */
 export interface UseStreamResult {
   status: StreamStatus;
@@ -39,7 +57,14 @@ export interface UseStreamResult {
   lastEventAt: number | null;
   /** Human-readable: topic cap, refused ticket, expired session. Never a secret. */
   lastError: string | null;
-  /** Hold topics for a screen's lifetime; the returned disposer is idempotent. */
+  /** Aggregate of the server's `stream.lagged` reports; never a payload copy. */
+  lagged: StreamLagState;
+  /**
+   * Hold topics for a screen's lifetime; the returned disposer is idempotent.
+   * A request that would exceed the 50-topic cap adds nothing, records the
+   * limit in `lastError` and returns a no-op disposer — it never throws, so it
+   * is safe to call from a screen's effect.
+   */
   subscribe: (topics: readonly string[]) => () => void;
   /** Release topics held without a disposer. */
   unsubscribe: (topics: readonly string[]) => void;
@@ -91,11 +116,17 @@ interface StreamSnapshot {
   status: StreamStatus;
   lastEventAt: number | null;
   lastError: string | null;
+  lagged: StreamLagState;
 }
 
 /** A fresh idle snapshot; a new object every time so identity comparisons see a change. */
 function idleSnapshot(): StreamSnapshot {
-  return { status: 'idle', lastEventAt: null, lastError: null };
+  return {
+    status: 'idle',
+    lastEventAt: null,
+    lastError: null,
+    lagged: { count: 0, dropped: 0, lastAt: null },
+  };
 }
 
 let snapshot: StreamSnapshot = idleSnapshot();
@@ -138,13 +169,6 @@ let connectionEpoch = 0;
  * until both let go, which is the shared topic model plan 0.4.5 relies on.
  */
 const topicCounts = new Map<string, number>();
-
-/**
- * What the server reported dropped for this subscriber. Kept off the public
- * snapshot — the hook exposes three fields only — and never rendered as
- * invented UI; the count is a record for diagnosis.
- */
-const lagState = { count: 0, dropped: 0, lastAt: null as number | null };
 
 /**
  * Clock, randomness and timers sit behind these helpers so a test can drive
@@ -556,13 +580,12 @@ function invalidate(queryKey: readonly unknown[]): void {
 /**
  * The subscriber's bounded queue overflowed and the server dropped envelopes:
  * the view may be wrong, so everything the listed or currently held topics
- * cover is refetched. The event is recorded off the public snapshot and any
- * stale error is cleared, because the link is up and only the data lagged.
+ * cover is refetched. The aggregate record rides the snapshot as a fresh object
+ * — `useSyncExternalStore` compares snapshots by identity, so a record mutated
+ * in place would never reach a screen — and any stale error clears in the same
+ * write, because the link is up and only the data lagged (plan 0.4.5).
  */
 function handleLagged(payload: StreamLaggedPayload): void {
-  lagState.count += 1;
-  lagState.dropped += payload.dropped;
-  lagState.lastAt = nowMs();
   const topics = new Set<string>();
   if (Array.isArray(payload.topics)) {
     for (const topic of payload.topics) {
@@ -575,9 +598,21 @@ function handleLagged(payload: StreamLaggedPayload): void {
   for (const topic of topics) {
     invalidateTopic(topic);
   }
-  if (snapshot.lastError !== null) {
-    setSnapshot({ lastError: null });
-  }
+  // A payload whose `dropped` is missing or not a finite count still records the
+  // overflow: the operator must be told the view may be stale, and a NaN in the
+  // count a screen renders would say nothing at all.
+  const dropped =
+    typeof payload.dropped === 'number' && Number.isFinite(payload.dropped) && payload.dropped > 0
+      ? payload.dropped
+      : 0;
+  setSnapshot({
+    lagged: {
+      count: snapshot.lagged.count + 1,
+      dropped: snapshot.lagged.dropped + dropped,
+      lastAt: nowMs(),
+    },
+    lastError: null,
+  });
 }
 
 /** Expand one topic name into the query prefixes it covers (plan 0.4.5). */
@@ -619,9 +654,13 @@ function invalidateTopic(topic: string): void {
 /**
  * Add topics and return a disposer that releases exactly what this call added.
  * Each topic is reference counted, so two screens holding `host:<id>` keep it
- * registered until both let go. Throws when the request would exceed the
- * connection's 50-topic cap, adding none of them: a screen that believes it
- * subscribes but does not would show stale data as live (plan 0.4.5).
+ * registered until both let go.
+ *
+ * A request that would exceed the connection's 50-topic cap adds none of the
+ * topics, records the limit in `lastError` and returns a no-op disposer. It
+ * never throws: the call belongs in a screen's effect, where an uncaught throw
+ * reaches the nearest error boundary and could unmount a working screen, while
+ * a silent partial subscribe would show stale data as live (plan 0.4.5).
  */
 function subscribeToTopics(topics: readonly string[]): () => void {
   const unique = [...new Set(topics)];
@@ -631,7 +670,7 @@ function subscribeToTopics(topics: readonly string[]): () => void {
   const added = unique.filter((topic) => !topicCounts.has(topic));
   if (topicCounts.size + added.length > MAX_TOPICS) {
     setSnapshot({ lastError: TOPIC_LIMIT_MESSAGE });
-    throw new Error(TOPIC_LIMIT_MESSAGE);
+    return () => {};
   }
   for (const topic of unique) {
     topicCounts.set(topic, (topicCounts.get(topic) ?? 0) + 1);
@@ -704,6 +743,7 @@ export function useStream(): UseStreamResult {
       status: state.status,
       lastEventAt: state.lastEventAt,
       lastError: state.lastError,
+      lagged: state.lagged,
       subscribe: subscribeToTopics,
       unsubscribe: unsubscribeFromTopics,
     }),
@@ -721,9 +761,6 @@ export function resetStreamForTests(): void {
   teardown();
   topicCounts.clear();
   attachedClient = null;
-  lagState.count = 0;
-  lagState.dropped = 0;
-  lagState.lastAt = null;
   setSnapshot(idleSnapshot());
 }
 

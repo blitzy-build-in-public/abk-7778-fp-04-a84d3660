@@ -215,6 +215,9 @@ export interface ServiceCheckResponse {
  *    host's whole subtree, which is what the `host.status` and `action.result`
  *    stream envelopes need, and invalidating `['hosts']` reaches every
  *    filtered fleet list.
+ *    The container list has one key per `all` flag, so `hostContainersRoot(id)`
+ *    is the prefix that covers both and is what the container mutations
+ *    invalidate.
  * 2. `['deployment', id]` is a distinct root, not `['deployments', id]`,
  *    because `useStream.ts` invalidates that literal for a `deployment.status`
  *    envelope while `['deployments']` covers the list. Both are produced
@@ -230,6 +233,9 @@ export const queryKeys = {
   hostMetrics: (hostId: string, family: MetricFamily, rangeKey: string) =>
     ['host', hostId, 'metrics', family, rangeKey] as const,
   hostContainers: (hostId: string, all: boolean) => ['host', hostId, 'containers', all] as const,
+  // Root prefix of the container list: covers both the `all=true` and the
+  // `all=false` keys, which the leaf `hostContainers(id, all)` cannot.
+  hostContainersRoot: (hostId: string) => ['host', hostId, 'containers'] as const,
   hostLogSources: (hostId: string) => ['host', hostId, 'log-sources'] as const,
   hostServiceChecks: (hostId: string) => ['host', hostId, 'service-checks'] as const,
   hostDeploymentTargets: (hostId: string) => ['host', hostId, 'deployment-targets'] as const,
@@ -866,7 +872,7 @@ export function useContainerAction(): UseMutationResult<
         { method: 'POST', body: { action } },
       ),
     onSuccess: (_data, { hostId }) =>
-      invalidate(queryClient, [queryKeys.hostContainers(hostId, true), queryKeys.host(hostId)]),
+      invalidate(queryClient, [queryKeys.hostContainersRoot(hostId), queryKeys.host(hostId)]),
   });
 }
 
@@ -899,7 +905,7 @@ export function usePullImage(): UseMutationResult<void, ApiRequestError, PullIma
         onFrame,
       ),
     onSuccess: (_data, { hostId }) =>
-      invalidate(queryClient, [queryKeys.hostContainers(hostId, true), queryKeys.host(hostId)]),
+      invalidate(queryClient, [queryKeys.hostContainersRoot(hostId), queryKeys.host(hostId)]),
   });
 }
 

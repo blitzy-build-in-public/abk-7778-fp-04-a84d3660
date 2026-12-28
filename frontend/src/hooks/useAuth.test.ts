@@ -94,6 +94,12 @@ const UNAUTHORIZED: StubResponse = {
   body: { error: { code: 'unauthorized', message: 'Not authenticated', details: {} } },
 };
 
+/** The `403` a refused refresh credential can also be answered with. */
+const FORBIDDEN: StubResponse = {
+  status: 403,
+  body: { error: { code: 'forbidden', message: 'Forbidden', details: {} } },
+};
+
 /** A `500` carrying the uniform error envelope (AAP 0.7.3). */
 const SERVER_ERROR: StubResponse = {
   status: 500,
@@ -647,25 +653,25 @@ describe('token refresh', () => {
     });
   });
 
-  /** One refresh failure at the timer that must end the session. */
-  interface RefreshFailureCase {
+  /** One refused refresh credential at the timer that must end the session. */
+  interface RefreshRefusalCase {
     name: string;
-    failure: StubResponse;
+    refusal: StubResponse;
   }
 
-  const REFRESH_FAILURES: readonly RefreshFailureCase[] = [
-    { name: 'a 401', failure: UNAUTHORIZED },
-    { name: 'a 500', failure: SERVER_ERROR },
+  const REFRESH_REFUSALS: readonly RefreshRefusalCase[] = [
+    { name: 'a 401', refusal: UNAUTHORIZED },
+    { name: 'a 403', refusal: FORBIDDEN },
   ];
 
-  it.each(REFRESH_FAILURES)(
+  it.each(REFRESH_REFUSALS)(
     'ends the session when the timed refresh answers $name',
-    async ({ failure }) => {
+    async ({ refusal }) => {
       let refreshes = 0;
       const stub = createFetchStub({
         'POST /api/v1/auth/refresh': () => {
           refreshes += 1;
-          return refreshes === 1 ? UNAUTHORIZED : failure;
+          return refreshes === 1 ? UNAUTHORIZED : refusal;
         },
         'POST /api/v1/auth/login': () => tokenBody('expiring-token'),
         'GET /api/v1/auth/me': () => ({ body: ADMIN }),
@@ -690,6 +696,179 @@ describe('token refresh', () => {
       expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(1);
     },
   );
+
+  /** One transient refresh failure at the timer that must leave the session live. */
+  interface RefreshFaultCase {
+    name: string;
+    failure: () => StubResponse;
+    lastError: string;
+  }
+
+  const REFRESH_FAULTS: readonly RefreshFaultCase[] = [
+    {
+      name: 'a 500 carrying the error envelope',
+      failure: () => SERVER_ERROR,
+      lastError: 'Database is unavailable',
+    },
+    {
+      name: 'a network failure',
+      failure: () => {
+        throw new Error('socket hang up');
+      },
+      lastError: 'Network request failed',
+    },
+  ];
+
+  it.each(REFRESH_FAULTS)(
+    'keeps the session live and records the fault when the timed refresh answers $name',
+    async ({ failure, lastError }) => {
+      let refreshes = 0;
+      const stub = createFetchStub({
+        'POST /api/v1/auth/refresh': () => {
+          refreshes += 1;
+          return refreshes === 1 ? UNAUTHORIZED : failure();
+        },
+        'POST /api/v1/auth/login': () => tokenBody('kept-token'),
+        'GET /api/v1/auth/me': () => ({ body: ADMIN }),
+        'GET /api/v1/hosts': () => ({ body: [] }),
+      });
+      stub.install();
+      const { result } = await mountAnonymous(stub);
+      await act(async () => {
+        await result.current.login(EMAIL, PASSWORD);
+      });
+
+      await advance(REFRESH_DELAY_MS);
+
+      // A fault while the refresh cookie may still be valid is not an expired
+      // session: the user, the expiry and the status stay as they were, and the
+      // banner names the fault (AAP 0.14.1).
+      expect(authState(result.current)).toEqual({
+        status: 'authenticated',
+        user: ADMIN,
+        expiresAt: NOW + ACCESS_TTL_SECONDS * 1000,
+        lastError,
+      });
+      expect(result.current.lastError).not.toMatch(/https?:\/\//);
+
+      // The access token the session already holds still authenticates requests.
+      await request<unknown[]>('/hosts');
+      const [hostsCall] = stub.callsFor('GET', '/api/v1/hosts');
+      expect(hostsCall?.headers['Authorization']).toBe('Bearer kept-token');
+
+      // No retry is scheduled: the timer stays spent until the next token arms it.
+      await advance(REFRESH_DELAY_MS);
+      expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(1);
+    },
+  );
+
+  it('recovers on an explicit refresh after a transient failure, clearing the fault', async () => {
+    let refreshes = 0;
+    const stub = createFetchStub({
+      'POST /api/v1/auth/refresh': () => {
+        refreshes += 1;
+        if (refreshes === 1) {
+          return UNAUTHORIZED;
+        }
+        if (refreshes === 2) {
+          return SERVER_ERROR;
+        }
+        return tokenBody('recovered-token', 600);
+      },
+      'POST /api/v1/auth/login': () => tokenBody('transient-token'),
+      'GET /api/v1/auth/me': () => ({ body: ADMIN }),
+      'GET /api/v1/hosts': () => ({ body: [] }),
+    });
+    stub.install();
+    const { result } = await mountAnonymous(stub);
+    await act(async () => {
+      await result.current.login(EMAIL, PASSWORD);
+    });
+
+    // The timed refresh meets a 5xx: the session survives with the fault shown.
+    await advance(REFRESH_DELAY_MS);
+    expect(authState(result.current)).toEqual({
+      status: 'authenticated',
+      user: ADMIN,
+      expiresAt: NOW + ACCESS_TTL_SECONDS * 1000,
+      lastError: 'Database is unavailable',
+    });
+
+    // An explicit refresh that succeeds adopts the new token and clears the fault.
+    await act(async () => {
+      await refreshNow();
+    });
+    expect(authState(result.current)).toEqual({
+      status: 'authenticated',
+      user: ADMIN,
+      expiresAt: NOW + REFRESH_DELAY_MS + 600_000,
+      lastError: null,
+    });
+
+    await request<unknown[]>('/hosts');
+    const [hostsCall] = stub.callsFor('GET', '/api/v1/hosts');
+    expect(hostsCall?.headers['Authorization']).toBe('Bearer recovered-token');
+
+    // Adopting the token re-arms the timer at 80% of its 600 s lifetime (480 s).
+    await advance(480_000 - 1);
+    expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(2);
+    await advance(1);
+    expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(3);
+  });
+
+  it('clears the recorded fault when the API client refreshes by itself after a transient failure', async () => {
+    let refreshes = 0;
+    let hostCalls = 0;
+    const stub = createFetchStub({
+      'POST /api/v1/auth/refresh': () => {
+        refreshes += 1;
+        if (refreshes === 1) {
+          return UNAUTHORIZED;
+        }
+        if (refreshes === 2) {
+          return SERVER_ERROR;
+        }
+        return tokenBody('client-refreshed-token', 600);
+      },
+      'POST /api/v1/auth/login': () => tokenBody('initial-token'),
+      'GET /api/v1/auth/me': () => ({ body: ADMIN }),
+      'GET /api/v1/hosts': () => {
+        hostCalls += 1;
+        return hostCalls === 1 ? UNAUTHORIZED : { body: [] };
+      },
+    });
+    stub.install();
+    const { result } = await mountAnonymous(stub);
+    await act(async () => {
+      await result.current.login(EMAIL, PASSWORD);
+    });
+
+    // The timed refresh meets a 5xx: the session survives with the fault shown.
+    await advance(REFRESH_DELAY_MS);
+    expect(result.current.lastError).toBe('Database is unavailable');
+
+    // A request refused with 401 is the cue the client's own transparent refresh
+    // answers. It succeeds, so the session is healthy again and the fault clears.
+    await act(async () => {
+      await request<unknown[]>('/hosts');
+    });
+
+    expect(refreshes).toBe(3);
+    expect(authState(result.current)).toEqual({
+      status: 'authenticated',
+      user: ADMIN,
+      expiresAt: NOW + REFRESH_DELAY_MS + 600_000,
+      lastError: null,
+    });
+    const hosts = stub.callsFor('GET', '/api/v1/hosts');
+    expect(hosts).toHaveLength(2);
+    expect(hosts[1]?.headers['Authorization']).toBe('Bearer client-refreshed-token');
+
+    // The token the client's refresh produced arms the timer for its own lifetime.
+    await advance(480_000);
+    expect(refreshes).toBe(4);
+  });
+
 
   it('shares one explicit refresh between concurrent callers and re-reads no known user', async () => {
     const gate = deferred();

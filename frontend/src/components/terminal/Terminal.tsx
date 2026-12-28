@@ -74,7 +74,7 @@ export type TerminalCloseReason =
   | 'host_restarted' // close code 1001, or a server `closed` frame with that reason
   | 'session_expired' // close code 4408, or the local idle watchdog
   | 'auth_error' // close codes 4401 / 4403 - missing, expired, used or foreign ticket
-  | 'connection_lost' // transient drop, retry budget exhausted
+  | 'connection_lost' // transient drop with no way back: spent ticket or exhausted retry budget
   | 'closed'; // any other server `closed` frame reason, rendered verbatim
 
 /**
@@ -105,9 +105,12 @@ export const DEFAULT_IDLE_TIMEOUT_MS = 900_000;
 const RESIZE_DEBOUNCE_MS = 120;
 
 /**
- * Reconnect budget after a transient drop: at most three attempts, 500 ms then
- * 1 s then 2 s (capped). A single-use ticket makes more attempts pointless,
- * and the budget is what turns a dead socket into a visible closed state.
+ * Reconnect budget for a socket that never opened: at most three attempts,
+ * 500 ms then 1 s then 2 s (capped). Only a socket that never completed its
+ * handshake may still hold an unused ticket, so only it is retried; a socket
+ * that opened has spent the single-use ticket and its drop closes the session
+ * at once, letting the parent open a new session. The budget is what turns a
+ * dead socket into a visible closed state.
  */
 const MAX_RECONNECT_ATTEMPTS = 3;
 const RECONNECT_BASE_MS = 500;
@@ -230,6 +233,14 @@ interface Session {
   closed: boolean;
   /** `onClose` has fired for this session. */
   closeNotified: boolean;
+  /**
+   * The server consumed the single-use ticket because this session's socket
+   * completed its handshake. Only a new session can supply a fresh ticket:
+   * plan 0.4.5 makes the ticket single-use on connect and plan 0.7.3's
+   * `POST /stream/tickets` mints for the dashboard stream, log tail and
+   * container log only, never for an existing terminal session.
+   */
+  ticketSpent: boolean;
   state: TerminalState;
   term: XtermTerminal | null;
   fitAddon: FitAddon | null;
@@ -837,8 +848,18 @@ export function Terminal({
         default:
           break;
       }
-      // Anything else is a transient drop: retry with capped exponential backoff
-      // while the budget lasts, then give up visibly.
+      // Anything else is a transient drop. A session whose socket completed its
+      // handshake has spent the single-use ticket (plan 0.4.5) and no endpoint
+      // mints a fresh one for an existing terminal session (plan 0.7.3), so a
+      // retry would only present the consumed ticket and be refused 4401: end
+      // the session as `connection_lost` and let the parent open a new one.
+      // Only a socket that never opened may still hold an unused ticket, and
+      // that one is retried with capped exponential backoff while the budget
+      // lasts, then given up visibly.
+      if (session.ticketSpent) {
+        resolveClosed(session, 'connection_lost');
+        return;
+      }
       if (session.reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
         const attemptNumber = session.reconnectAttempt + 1;
         const delay = Math.min(RECONNECT_BASE_MS * 2 ** session.reconnectAttempt, RECONNECT_MAX_MS);
@@ -863,8 +884,11 @@ export function Terminal({
       }
       // The address comes only from wsUrl(): its scheme, host and API prefix
       // are the client's, and the single-use ticket is the only credential on
-      // the socket (plan 0.4.5). A reconnect reuses the same address and
-      // ticket; a consumed ticket answers 4401, which resolves to `auth_error`.
+      // the socket (plan 0.4.5). A reconnect reuses the same address and ticket
+      // only while the ticket is unspent — a socket that never opened — because
+      // the server consumes it on the first completed handshake and no endpoint
+      // mints another for this session (plan 0.7.3); a refusal still answers
+      // 4401, which the close handler resolves to `auth_error`.
       let socket: WebSocket;
       try {
         socket = new WebSocket(buildSocketUrl(wsUrl, ticket));
@@ -883,6 +907,10 @@ export function Terminal({
         if (session.disposed || session.socket !== socket) {
           return;
         }
+        // A completed handshake is the server having consumed the single-use
+        // ticket bound to this session: any later drop has nothing valid left
+        // to reconnect with.
+        session.ticketSpent = true;
         session.reconnectAttempt = 0;
         // A new socket is a new stream: the agent's per-stream flow state starts
         // unpaused and the PTY starts unsized.
@@ -1022,6 +1050,7 @@ export function Terminal({
         disposed: false,
         closed: false,
         closeNotified: false,
+        ticketSpent: false,
         state: 'connecting',
         term: null,
         fitAddon: null,

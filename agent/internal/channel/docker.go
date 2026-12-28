@@ -53,6 +53,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/fleetview/fleetview/agent/internal/config"
 	"github.com/fleetview/fleetview/agent/internal/docker"
@@ -88,6 +89,19 @@ const (
 // costs an operator one more character instead of an action taken against the
 // wrong container.
 const minContainerIDPrefix = 12
+
+// maxLogErrorBytes is the longest error text a record from this file carries, in
+// bytes. The cause inside a daemon error is the one field on these records whose
+// length the daemon decides, so it is bounded here rather than left to the
+// handler: a container reporting a megabyte-long failure would otherwise bury
+// the verb, the container id and the line count the record exists to carry. A
+// host-side log is read by an operator, not parsed, and 256 bytes hold a
+// daemon's stated reason in full (plan 0.14.1: a limit states what it protects).
+const maxLogErrorBytes = 256
+
+// logErrorEllipsis ends an error text that errString cut at maxLogErrorBytes, so
+// a clipped cause reads as clipped rather than as the daemon's whole sentence.
+const logErrorEllipsis = "…"
 
 // DockerError is a container-operation failure the channel itself produced,
 // carrying the stable error code the router answers a failed docker.* frame
@@ -362,6 +376,55 @@ func (o *DockerOperator) logger() *slog.Logger {
 		return o.log
 	}
 	return slog.Default()
+}
+
+// errString renders err for a log record: empty for a nil error, one line for
+// any other, and never longer than maxLogErrorBytes bytes.
+//
+// The empty answer for nil keeps a record honest: an absent cause logs an empty
+// attribute rather than the "<nil>" fmt prints, which would read as a cause
+// spelled that way. Carriage returns and newlines become a single space, so a
+// cause the daemon wrote over several lines cannot split one record in two.
+// The cap is applied after that folding, on a UTF-8 rune boundary and followed
+// by logErrorEllipsis, so the result is valid text for the handler and never
+// exceeds the bound: cutting mid-rune would reach the log as a replacement
+// character, and a bound that the mark pushed past its own value would protect
+// nothing.
+//
+// The text is the error's own Error() and nothing else — no token, no request
+// payload (plan 0.14.1: agent logs are always safe to paste). A *docker.Error
+// names the verb, the code and the daemon's cause; the resolved container id is
+// already a field of the record, so it is not repeated here.
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+
+	var b strings.Builder
+	raw := err.Error()
+	b.Grow(len(raw))
+	space := false
+	for _, r := range raw {
+		if r == '\r' || r == '\n' {
+			space = b.Len() > 0
+			continue
+		}
+		if space {
+			b.WriteByte(' ')
+			space = false
+		}
+		b.WriteRune(r)
+	}
+
+	oneLine := b.String()
+	if len(oneLine) <= maxLogErrorBytes {
+		return oneLine
+	}
+	cut := maxLogErrorBytes - len(logErrorEllipsis)
+	for cut > 0 && !utf8.RuneStart(oneLine[cut]) {
+		cut--
+	}
+	return oneLine[:cut] + logErrorEllipsis
 }
 
 // nonNilContext substitutes an empty context for a nil one, so a caller that
@@ -654,7 +717,9 @@ func (o *DockerOperator) Restart(ctx context.Context, id string) (docker.Contain
 // against a fresh list, act on the resolved full id, then log the outcome.
 //
 // Each action is logged with the verb, the resolved id and the resulting state —
-// never with the caller's string, and never with a payload. The audit row an
+// never with the caller's string, and never with a payload. A failure logs the
+// error's own text in place of the state, so the host-side record answers why
+// the action did not happen rather than only that it did not. The audit row an
 // operator's action needs is the control plane's, written from the result this
 // returns (plan 0.4.3); this log line is the host-side record that the action
 // happened at all.
@@ -675,6 +740,7 @@ func (o *DockerOperator) lifecycle(
 		o.logger().Warn("container action failed",
 			slog.String("verb", string(verb)),
 			slog.String("container", resolved),
+			slog.String("error", errString(wrapped)),
 		)
 		return docker.Container{}, wrapped
 	}
@@ -784,6 +850,7 @@ func (o *DockerOperator) Logs(
 					slog.String("verb", string(docker.VerbContainerLogs)),
 					slog.String("container", resolved),
 					slog.Int("lines", lines),
+					slog.String("error", errString(err)),
 				)
 				return err
 			}

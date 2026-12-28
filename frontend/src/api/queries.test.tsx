@@ -470,6 +470,7 @@ describe('queryKeys', () => {
   it.each([
     ['hostMetrics', queryKeys.hostMetrics(HOST_ID, 'cpu', '1h')],
     ['hostContainers', queryKeys.hostContainers(HOST_ID, true)],
+    ['hostContainersRoot', queryKeys.hostContainersRoot(HOST_ID)],
     ['hostLogSources', queryKeys.hostLogSources(HOST_ID)],
     ['hostServiceChecks', queryKeys.hostServiceChecks(HOST_ID)],
     ['hostDeploymentTargets', queryKeys.hostDeploymentTargets(HOST_ID)],
@@ -481,6 +482,7 @@ describe('queryKeys', () => {
     expect(queryKeys.host('h1')).toEqual(['host', 'h1']);
     expect(queryKeys.hostMetrics('h1', 'cpu', '1h')).toEqual(['host', 'h1', 'metrics', 'cpu', '1h']);
     expect(queryKeys.hostContainers('h1', true)).toEqual(['host', 'h1', 'containers', true]);
+    expect(queryKeys.hostContainersRoot('h1')).toEqual(['host', 'h1', 'containers']);
     expect(queryKeys.hostLogSources('h1')).toEqual(['host', 'h1', 'log-sources']);
     expect(queryKeys.hostServiceChecks('h1')).toEqual(['host', 'h1', 'service-checks']);
     expect(queryKeys.hostDeploymentTargets('h1')).toEqual([
@@ -1317,7 +1319,9 @@ describe('mutations', () => {
   }
 
   const HOST_TARGETS = [
-    ['host', HOST_ID, 'containers', true],
+    // The container list root, not one `all` leaf: the prefix is what reaches
+    // both `all=true` and `all=false` screens.
+    ['host', HOST_ID, 'containers'],
     ['host', HOST_ID],
   ];
 
@@ -1743,6 +1747,89 @@ describe('mutations', () => {
 
     unmount();
   });
+
+  /* ------------------------------------------------------------------------
+   * The container list root covers both `all` variants
+   *
+   * The container list key is ['host', hostId, 'containers', all], so a
+   * mutation that invalidated the all=true leaf alone would refresh the
+   * default screen and leave a caller passing all: false stale. Both container
+   * mutations invalidate the root prefix, which reaches either variant.
+   * ---------------------------------------------------------------------- */
+
+  const CONTAINER_LIST_CASES: ReadonlyArray<{
+    name: string;
+    response: StubResponse;
+    start: (queryClient: QueryClient) => { promise: Promise<unknown>; unmount: () => void };
+  }> = [
+    {
+      name: 'useContainerAction',
+      response: { body: { container: CONTAINER, audit_id: 42 } },
+      start: (queryClient) => {
+        const { result, unmount } = renderQueryHook(() => useContainerAction(), queryClient);
+        return {
+          promise: result.current.mutateAsync({
+            hostId: HOST_ID,
+            containerId: 'c1',
+            action: 'restart',
+          }),
+          unmount,
+        };
+      },
+    },
+    {
+      name: 'usePullImage',
+      response: {
+        ndjson: [
+          {
+            type: 'done',
+            digest: 'sha256:6f1c2b9a4e7d8c0f3b5a6172de04c8a9f7e2d1b0c3a465879a0b1c2d3e4f5a6b',
+          },
+        ],
+      },
+      start: (queryClient) => {
+        const { result, unmount } = renderQueryHook(() => usePullImage(), queryClient);
+        return {
+          promise: result.current.mutateAsync({
+            hostId: HOST_ID,
+            reference: 'nginx:1.27',
+            onFrame: () => undefined,
+          }),
+          unmount,
+        };
+      },
+    },
+  ];
+
+  it.each(CONTAINER_LIST_CASES)(
+    '$name invalidates the container list root, reaching the all=false entry too',
+    async (spec) => {
+      const stub = createFetchStub({ '*': () => spec.response });
+      stub.install();
+      const queryClient = createTestQueryClient({ gcTime: Infinity });
+      const everyContainer = queryKeys.hostContainers(HOST_ID, true);
+      const runningOnly = queryKeys.hostContainers(HOST_ID, false);
+      queryClient.setQueryData(everyContainer, SEEDED);
+      queryClient.setQueryData(runningOnly, SEEDED);
+      const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+      const { promise, unmount } = spec.start(queryClient);
+      await act(async () => {
+        await promise;
+      });
+
+      // The invalidation names the containers root prefix, never one `all` leaf.
+      expect(invalidateSpy.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([
+        queryKeys.hostContainersRoot(HOST_ID),
+        queryKeys.host(HOST_ID),
+      ]);
+      // Both variants a screen can hold are marked stale by that prefix.
+      expect(queryClient.getQueryState(everyContainer)?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(runningOnly)?.isInvalidated).toBe(true);
+
+      unmount();
+    },
+  );
 
   /* ------------------------------------------------------------------------
    * One-time credentials and the cache

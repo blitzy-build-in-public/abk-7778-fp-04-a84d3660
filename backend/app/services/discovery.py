@@ -70,6 +70,7 @@ from functools import lru_cache
 from typing import Final
 
 from sqlalchemy import insert, select
+from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Host, Service, ServiceHealthEvent
@@ -885,10 +886,15 @@ async def _latest_events(
 ) -> dict[int, ServiceHealthEvent]:
     """Return the newest health event of every service id that has one.
 
-    One query for the whole page, ordered newest-first per service so the first
-    row seen for an id is its latest event. Distinct on is avoided deliberately:
-    SQLAlchemy 2.1 deprecates the ``DISTINCT ON`` spelling, and health events are
-    a transition log, so the row count per service is small.
+    One query for the whole page, and PostgreSQL returns one row per service — its
+    newest event — instead of every transition the service recorded inside the
+    30-day window ``services_health_events`` is kept for (plan 0.4.4): a page holds
+    up to ``MAX_LIST_LIMIT`` services and a flapping one accumulates thousands of
+    events, so fetching them all would make ``GET /api/v1/services`` grow with the
+    table rather than with the fleet. ``DISTINCT ON`` is what moves that reduction
+    into the database; the order inside each service is newest-first with the
+    identity as tie-break, the same one :func:`_latest_event` uses, so the newest
+    event is one definite row even when two transitions share an instant.
     """
     statement = (
         select(ServiceHealthEvent)
@@ -898,11 +904,10 @@ async def _latest_events(
             ServiceHealthEvent.created_at.desc(),
             ServiceHealthEvent.id.desc(),
         )
+        .ext(distinct_on(ServiceHealthEvent.service_id))
     )
-    latest: dict[int, ServiceHealthEvent] = {}
-    for event in (await session.execute(statement)).scalars().all():
-        latest.setdefault(int(event.service_id), event)
-    return latest
+    events = (await session.execute(statement)).scalars().all()
+    return {int(event.service_id): event for event in events}
 
 
 async def list_services(

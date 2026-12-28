@@ -1,0 +1,164 @@
+"""Unit tests for the discovered-service contracts in ``app.schemas.services``.
+
+The module is the wire contract of ``GET /api/v1/services`` and
+``GET /api/v1/services/{id}/health``: a never-probed service reads as ``unknown`` with no
+ports, every model refuses keys it does not declare and a status outside the four-value
+vocabulary, and every timestamp is timezone-aware and normalised to UTC.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta, timezone
+
+import pytest
+from pydantic import ValidationError
+
+from app.schemas.services import (
+    ServiceHealthEventRead,
+    ServiceHealthResponse,
+    ServiceRead,
+    ServiceWithStatus,
+)
+
+FIRST_SEEN = datetime(2026, 3, 1, 9, 30, tzinfo=UTC)
+LAST_SEEN = datetime(2026, 3, 1, 10, 0, tzinfo=UTC)
+CHECKED_AT = datetime(2026, 3, 1, 10, 0, 30, tzinfo=UTC)
+
+
+def _service_row(**overrides: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "id": 7,
+        "signature": "redis",
+        "display_name": "redis",
+        "unit": None,
+        "first_seen_at": FIRST_SEEN,
+        "last_seen_at": LAST_SEEN,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_null_unit_row_reads_unknown_with_no_ports() -> None:
+    service = ServiceRead.model_validate(_service_row())
+
+    assert service.unit is None
+    assert service.status == "unknown"
+    assert service.ports == []
+    assert service.model_dump()["status"] == "unknown"
+
+
+def test_a_discovered_service_carries_its_ports_and_status() -> None:
+    service = ServiceRead.model_validate(
+        _service_row(unit="redis-server.service", status="ok", ports=[6379])
+    )
+
+    assert service.unit == "redis-server.service"
+    assert service.status == "ok"
+    assert service.ports == [6379]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [ServiceRead, ServiceWithStatus, ServiceHealthEventRead],
+)
+def test_models_refuse_unknown_keys(model: type[ServiceRead | ServiceWithStatus]) -> None:
+    payloads: dict[type[object], dict[str, object]] = {
+        ServiceRead: _service_row(),
+        ServiceWithStatus: {
+            "service": _service_row(),
+            "status": "down",
+            "last_check": CHECKED_AT,
+        },
+        ServiceHealthEventRead: {
+            "status": "down",
+            "latency_ms": 12.5,
+            "detail": "connect timed out",
+            "created_at": CHECKED_AT,
+        },
+    }
+    payload = dict(payloads[model])
+    payload["unexpected"] = "value"
+
+    with pytest.raises(ValidationError):
+        model.model_validate(payload)
+
+
+@pytest.mark.parametrize("status", ["healthy", "up", "", "OK"])
+def test_models_refuse_a_status_outside_the_vocabulary(status: str) -> None:
+    with pytest.raises(ValidationError):
+        ServiceRead.model_validate(_service_row(status=status))
+    with pytest.raises(ValidationError):
+        ServiceWithStatus.model_validate({"service": _service_row(), "status": status})
+    with pytest.raises(ValidationError):
+        ServiceHealthEventRead.model_validate({"status": status, "created_at": CHECKED_AT})
+
+
+@pytest.mark.parametrize("field", ["first_seen_at", "last_seen_at"])
+def test_service_read_rejects_a_naive_timestamp(field: str) -> None:
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        ServiceRead.model_validate(_service_row(**{field: datetime(2026, 3, 1, 9, 30)}))
+
+
+def test_service_with_status_rejects_a_naive_last_check() -> None:
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        ServiceWithStatus.model_validate(
+            {"service": _service_row(), "status": "ok", "last_check": datetime(2026, 3, 1, 10, 0)}
+        )
+
+
+def test_health_event_rejects_a_naive_created_at() -> None:
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        ServiceHealthEventRead.model_validate(
+            {"status": "ok", "created_at": datetime(2026, 3, 1, 10, 0)}
+        )
+
+
+def test_aware_offsets_normalise_to_utc() -> None:
+    plus_two = timezone(timedelta(hours=2))
+    service = ServiceRead.model_validate(
+        _service_row(
+            first_seen_at=datetime(2026, 3, 1, 11, 30, tzinfo=plus_two),
+            last_seen_at=datetime(2026, 3, 1, 12, 0, tzinfo=plus_two),
+        )
+    )
+    assert service.first_seen_at == FIRST_SEEN
+    assert service.first_seen_at.tzinfo is UTC
+    assert service.last_seen_at == LAST_SEEN
+    assert service.last_seen_at.tzinfo is UTC
+
+    health = ServiceWithStatus.model_validate(
+        {
+            "service": _service_row(),
+            "status": "ok",
+            "last_check": datetime(2026, 3, 1, 12, 0, 30, tzinfo=plus_two),
+        }
+    )
+    assert health.last_check == CHECKED_AT
+    assert health.last_check is not None
+    assert health.last_check.tzinfo is UTC
+
+    event = ServiceHealthEventRead.model_validate(
+        {"status": "ok", "created_at": datetime(2026, 3, 1, 12, 0, 30, tzinfo=plus_two)}
+    )
+    assert event.created_at == CHECKED_AT
+    assert event.created_at.tzinfo is UTC
+
+
+def test_service_health_response_defaults_to_an_empty_event_list() -> None:
+    assert ServiceHealthResponse().model_dump() == {"events": []}
+
+    response = ServiceHealthResponse(
+        events=[
+            ServiceHealthEventRead.model_validate(
+                {
+                    "status": "down",
+                    "latency_ms": None,
+                    "detail": "connection refused",
+                    "created_at": CHECKED_AT,
+                }
+            )
+        ]
+    )
+    assert len(response.events) == 1
+    assert response.events[0].latency_ms is None
+    assert response.events[0].detail == "connection refused"

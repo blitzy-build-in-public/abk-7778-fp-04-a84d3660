@@ -1,0 +1,102 @@
+"""Chart-read contracts for ``GET /api/v1/hosts/{id}/metrics``.
+
+The endpoint answers one metric family for one host over a window the caller
+names and returns ``{resolution, series: [{tag, points}]}`` (plan 0.7.3). Two
+decisions belong to the server: which bucket answers the range — the
+``MetricResolution`` boundaries below — and which tag set identifies each
+series. Both are echoed rather than requested. The caller sends ``family``,
+``from`` and ``to`` and nothing else; ``app.api.routes_metrics`` declares those
+three as query parameters and accepts no ``step``, so no client can pull 30
+days of raw 30-second samples.
+
+This module owns ``MetricFamily`` because ``app.influx.queries`` takes it as a
+parameter: the dependency runs from the stores toward the contracts, never the
+other way, so nothing here imports the Influx, database, service or router
+layers.
+"""
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.schemas.common import UtcDatetime
+
+__all__ = [
+    "MetricFamily",
+    "MetricResolution",
+    "MetricResponse",
+    "MetricSeries",
+    "SeriesPoint",
+]
+
+# The four metric families the agent reports every 30 seconds (plan 0.4.2),
+# spelled exactly as the agent and the dashboard spell them: "cpu_total" and
+# "network" are not aliases, they are invalid input.
+MetricFamily = Literal["cpu", "mem", "disk", "net"]
+
+# The bucket a chart read was served from, chosen by the server from the width
+# of the requested window (plan 0.4.4): "raw" reads fleetview_raw (30-second
+# samples as reported, retained 30 days) for a window of at most 6 hours; "5m"
+# reads fleetview_5m (5-minute means from the raw_to_5m Flux task, retained 180
+# days) for a window of at most 30 days; "1h" reads fleetview_1h (hourly means
+# from the 5m_to_1h task, retained 730 days) for anything longer.
+MetricResolution = Literal["raw", "5m", "1h"]
+
+# One sample of a series. A plain two-element tuple rather than a model because
+# the wire shape is ``points: [[ts, value]]``: the timestamp serialises as an
+# ISO-8601 UTC string and the value as a JSON number, which keeps a 24-hour
+# range of 5-minute points small and lets a chart index the pair directly.
+#
+# The timestamp is UTC-normalised on the way in, so a point cannot carry a
+# local offset the frontend would have to guess at. The value is a float
+# because every InfluxDB metric field is a float (plan 0.4.4) and an integral
+# value is coerced rather than rejected; a gap the store returns as null is
+# dropped by the query layer instead of travelling as a non-finite number,
+# which would serialise to JSON no browser can parse.
+SeriesPoint = tuple[UtcDatetime, float]
+
+
+class MetricSeries(BaseModel):
+    """One time series of a metric response: its identifying tags and samples.
+
+    ``tag`` maps an InfluxDB tag name to its tag value. The tag sets are fixed
+    by what the agent reports (plan 0.4.4): ``host_id`` on every family,
+    ``{"cpu": "cpu-total"}`` for cpu, ``{"device", "path", "fstype"}`` per
+    filesystem for disk and ``{"interface"}`` per interface for net. Memory is
+    a single whole-host series with no tag of its own, so its ``tag`` is ``{}``
+    unless the query projects ``host_id`` into it.
+
+    Tag values are strings the host chose — an interface name, a mount path —
+    so they are labels and nothing more. The client renders them as legend
+    entries and never interpolates one into a Flux query or an expression: a
+    compromised host must not be able to steer a query by naming its interface.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tag: dict[str, str] = Field(default_factory=dict)
+    points: list[SeriesPoint] = Field(default_factory=list)
+
+
+class MetricResponse(BaseModel):
+    """The body of ``GET /api/v1/hosts/{id}/metrics`` for one family and window.
+
+    ``resolution`` is an echo of the bucket the server chose for the window,
+    never an input: the rule lives in one place so every screen gets the same
+    resolution for the same range (plan 0.4.4). A window of at most 6 hours
+    answers from ``raw``, at most 30 days from ``5m`` and anything longer from
+    ``1h``; the frontend labels the chart from this field instead of
+    duplicating the rule.
+
+    ``series == []`` is a legitimate answer: the host reported nothing in this
+    window, and a chart must say so rather than draw an empty axis. A read that
+    failed because InfluxDB was unreachable is not this shape at all — it is an
+    error envelope with ``code`` ``storage_unavailable`` (plan 0.3.3, 0.7.5).
+    The two must never be confused: an outage reported as an empty series would
+    read as a quiet host.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    resolution: MetricResolution
+    series: list[MetricSeries] = Field(default_factory=list)

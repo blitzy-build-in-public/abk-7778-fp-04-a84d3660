@@ -1,0 +1,164 @@
+"""Unit tests for the Flux rollup task definitions in ``app.influx.tasks``.
+
+The seven assertions of the module docstring are mirrored here one test each, in the
+same order: the pure-import contract, the two definitions and their schedule values,
+the exact rendered body, the absence of any baked-in bucket name, the body's shape
+guards, the validation errors for missing buckets, and the brace balance.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from app.influx.tasks import (
+    FIVE_MINUTES_TO_1H,
+    MEASUREMENTS,
+    RAW_TO_5M,
+    TASK_DEFINITIONS,
+    TaskDefinition,
+)
+from app.schemas.common import AppError, ErrorCode
+
+BUCKETS = {"raw": "fleetview_raw", "5m": "fleetview_5m", "1h": "fleetview_1h"}
+OTHER_BUCKETS = {"raw": "site_raw", "5m": "site_rollup_5m", "1h": "site_rollup_1h"}
+ORG = "fleetview"
+
+# The rendered bodies byte for byte, spelled out rather than rebuilt from the module's
+# own constants, so a change to the template fails here instead of agreeing with itself.
+EXPECTED_RAW_TO_5M = (
+    'option task = {name: "raw_to_5m", every: 5m, offset: 1m}\n'
+    "\n"
+    'from(bucket: "fleetview_raw")\n'
+    "    |> range(start: -task.every - 1m)\n"
+    '    |> filter(fn: (r) => r._measurement == "cpu" or r._measurement == "mem" or '
+    'r._measurement == "disk" or r._measurement == "net")\n'
+    "    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n"
+    '    |> to(bucket: "fleetview_5m", org: "fleetview")'
+)
+EXPECTED_5M_TO_1H = (
+    'option task = {name: "5m_to_1h", every: 1h, offset: 5m}\n'
+    "\n"
+    'from(bucket: "fleetview_5m")\n'
+    "    |> range(start: -task.every - 5m)\n"
+    '    |> filter(fn: (r) => r._measurement == "cpu" or r._measurement == "mem" or '
+    'r._measurement == "disk" or r._measurement == "net")\n'
+    "    |> aggregateWindow(every: 1h, fn: mean, createEmpty: false)\n"
+    '    |> to(bucket: "fleetview_1h", org: "fleetview")'
+)
+EXPECTED_BODIES = (EXPECTED_RAW_TO_5M, EXPECTED_5M_TO_1H)
+
+
+def test_import_needs_no_environment_and_pulls_in_no_client_or_settings() -> None:
+    """Assertion 1: importing the module needs no configuration and stays pure."""
+    backend_root = Path(__file__).resolve().parents[2]
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("FLEETVIEW_")
+    }
+    script = (
+        "import sys\n"
+        "import app.influx.tasks as tasks\n"
+        "assert 'influxdb_client' not in sys.modules, 'imported influxdb_client'\n"
+        "assert 'app.settings' not in sys.modules, 'imported app.settings'\n"
+        "print(len(tasks.TASK_DEFINITIONS))\n"
+    )
+    result = subprocess.run(  # noqa: S603 - fixed argv against this interpreter, no shell
+        [sys.executable, "-c", script],
+        cwd=backend_root,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "2"
+
+
+def test_definitions_hold_the_two_tasks_in_rollup_order() -> None:
+    """Assertion 2: two definitions, raw_to_5m first, with the plan's schedule values."""
+    assert all(isinstance(definition, TaskDefinition) for definition in TASK_DEFINITIONS)
+    assert [definition.name for definition in TASK_DEFINITIONS] == [RAW_TO_5M, FIVE_MINUTES_TO_1H]
+    assert TASK_DEFINITIONS[0].name == "raw_to_5m"
+    assert TASK_DEFINITIONS[1].name == "5m_to_1h"
+
+    first, second = TASK_DEFINITIONS
+    assert (first.every, first.offset, first.window) == ("5m", "1m", "5m")
+    assert (first.source_key, first.target_key) == ("raw", "5m")
+    assert (second.every, second.offset, second.window) == ("1h", "5m", "1h")
+    assert (second.source_key, second.target_key) == ("5m", "1h")
+    assert MEASUREMENTS == ("cpu", "mem", "disk", "net")
+
+
+def test_render_produces_the_exact_flux_body() -> None:
+    """Assertion 3: each definition renders its exact Flux task body."""
+    rendered = tuple(definition.render(BUCKETS, org=ORG) for definition in TASK_DEFINITIONS)
+    assert rendered == EXPECTED_BODIES
+
+
+def test_render_bakes_in_no_bucket_name() -> None:
+    """Assertion 4: other bucket names render verbatim, with no fleetview_ left."""
+    for definition, expected in zip(TASK_DEFINITIONS, EXPECTED_BODIES, strict=True):
+        body = definition.render(OTHER_BUCKETS, org="acme")
+        assert "fleetview_" not in body
+        assert body == (
+            expected.replace("fleetview_raw", "site_raw")
+            .replace("fleetview_5m", "site_rollup_5m")
+            .replace("fleetview_1h", "site_rollup_1h")
+            .replace('org: "fleetview"', 'org: "acme"')
+        )
+        assert OTHER_BUCKETS[definition.source_key] in body
+        assert OTHER_BUCKETS[definition.target_key] in body
+
+
+def test_rendered_bodies_keep_the_single_to_and_no_empty_windows() -> None:
+    """Assertion 5: one ``to(``, one option record, no empty windows, four measurements."""
+    for definition in TASK_DEFINITIONS:
+        body = definition.render(BUCKETS, org=ORG)
+        assert body.count("to(") == 1
+        assert body.count("option task = {") == 1
+        assert "createEmpty: false" in body
+        assert "createEmpty: true" not in body
+        assert "true" not in body
+        assert ", true" not in body
+        assert body.count("aggregateWindow(") == 1
+        for measurement in ("cpu", "mem", "disk", "net"):
+            assert f'r._measurement == "{measurement}"' in body
+
+
+def test_render_rejects_a_missing_or_blank_bucket_naming_the_key() -> None:
+    """Assertion 6: an unusable bucket mapping raises validation_error naming the key."""
+    for definition in TASK_DEFINITIONS:
+        with pytest.raises(AppError) as missing:
+            definition.render({}, org="o")
+        assert missing.value.code is ErrorCode.validation_error
+        assert definition.source_key in missing.value.message
+        assert missing.value.details["bucket_key"] == definition.source_key
+
+        blank = dict(BUCKETS)
+        blank[definition.target_key] = "   "
+        with pytest.raises(AppError) as blank_error:
+            definition.render(blank, org="o")
+        assert blank_error.value.code is ErrorCode.validation_error
+        assert definition.target_key in blank_error.value.message
+        assert blank_error.value.details["bucket_key"] == definition.target_key
+
+        empty_source = dict(BUCKETS)
+        empty_source[definition.source_key] = ""
+        with pytest.raises(AppError) as blank_source:
+            definition.render(empty_source, org="o")
+        assert blank_source.value.code is ErrorCode.validation_error
+        assert blank_source.value.details["bucket_key"] == definition.source_key
+
+
+def test_rendered_bodies_have_balanced_braces_and_open_with_the_option_record() -> None:
+    """Assertion 7: the brace guard — balanced braces, option record first."""
+    for definition, expected in zip(TASK_DEFINITIONS, EXPECTED_BODIES, strict=True):
+        body = definition.render(BUCKETS, org=ORG)
+        assert body.startswith("option task = {")
+        assert body.count("{") == body.count("}")
+        assert body.count("(") == body.count(")")
+        assert body == expected

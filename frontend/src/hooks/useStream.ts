@@ -517,8 +517,10 @@ function dispatch(envelope: StreamEnvelope): void {
       invalidate(ALERTS_PREFIX);
       return;
     case 'service.health':
-      invalidate(SERVICES_PREFIX);
-      invalidate(queryKeys.host(envelope.data.host_id));
+      // The payload names the service and never the host (plan 0.4.5): the
+      // changed host is the envelope's `host:<host_id>` topic, which expands
+      // into the services root and that host's query subtree.
+      invalidateTopic(envelope.topic);
       return;
     case 'deployment.status':
       invalidate(DEPLOYMENTS_PREFIX);

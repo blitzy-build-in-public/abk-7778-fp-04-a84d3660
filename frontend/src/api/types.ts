@@ -187,20 +187,34 @@ export interface AlertEventPayload {
   at: string;
 }
 
-/** `service.health` payload: a discovered service's health changed. */
+/**
+ * `service.health` payload: a discovered service's health changed. The envelope
+ * carries the service's `service_id`, the catalogue `signature` it was matched
+ * to, the new `status` and the probe `latency_ms` (`null` on the paths that
+ * probe no latency) — and nothing else: no `host_id` and no timestamp, because
+ * the changed host is the envelope topic `host:<host_id>` and the instant is
+ * the envelope's `ts` (plan 0.4.5).
+ */
 export interface ServiceHealthPayload {
   service_id: number;
-  host_id: string;
+  signature: string;
   status: ServiceStatus;
-  at: string;
+  latency_ms: number | null;
 }
 
-/** `deployment.status` payload: a deployment or rollback changed status. */
+/**
+ * `deployment.status` payload: a deployment or rollback changed status. The
+ * envelope carries the `deployment_id`, the `host_id` and the new `status`, and
+ * `to_sha` only when a commit was resolved: the producer omits the key when
+ * there is none rather than sending null, which is the same optional member the
+ * `status` frame of `WS /api/v1/deployments/{id}/stream` declares for that
+ * event (`DeploymentStreamFrame`, plan 0.7.3).
+ */
 export interface DeploymentStatusPayload {
   deployment_id: number;
   host_id: string;
   status: DeploymentStatus;
-  to_sha: string | null;
+  to_sha?: string | null;
 }
 
 /** `action.result` payload: an operator action against a host finished. */

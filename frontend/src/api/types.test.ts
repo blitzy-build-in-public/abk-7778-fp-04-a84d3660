@@ -1,6 +1,6 @@
 /**
  * Contract tests for the dashboard wire contract in `src/api/types.ts`,
- * guarding eight field sets against the backend models and payloads they
+ * guarding ten field sets against the backend models and payloads they
  * mirror (AAP §0.7.2/§0.7.3): `ApiErrorBody.details` is always an object,
  * `Incident` carries both spellings of the display host, `HostAction` keeps the
  * two NOT NULL argument columns non-null while `host_name` and `duration_ms`
@@ -10,9 +10,15 @@
  * states the pull stream's `progress`, `done` and `error` frames with the
  * resolved digest on `done` (`backend/app/schemas/containers.py`),
  * `AlertInstance` carries the observed `value` the control plane fills from
- * `alert_rule_state.last_value` (`backend/app/schemas/alerts.py`), and
+ * `alert_rule_state.last_value` (`backend/app/schemas/alerts.py`),
  * `HostStatusPayload` carries only the `host_id`, `status` and `since` the
- * `host.status` producer publishes (`backend/app/services/uptime.py`).
+ * `host.status` producer publishes (`backend/app/services/uptime.py`),
+ * `ServiceHealthPayload` carries only the `service_id`, `signature`, `status`
+ * and `latency_ms` the `service.health` producer publishes on topic
+ * `host:<host_id>` (`backend/app/services/discovery.py`), and
+ * `DeploymentStatusPayload` leaves `to_sha` optional because its producer
+ * omits the key when no commit was resolved
+ * (`backend/app/services/deployments.py`).
  *
  * The assertions are type-level only, so `npm run typecheck` (`tsc --noEmit`)
  * is what checks them; the test runner executes each as a no-op.
@@ -22,12 +28,14 @@ import { describe, expectTypeOf, it } from 'vitest';
 import type {
   AlertInstance,
   ApiErrorBody,
+  DeploymentStatusPayload,
   HostAction,
   HostStatus,
   HostStatusPayload,
   ImagePullFrame,
   Incident,
   LogSourceUpdateRequest,
+  ServiceHealthPayload,
   ServiceProbeResult,
   ServiceStatus,
 } from './types';
@@ -77,5 +85,20 @@ describe('dashboard wire contract', () => {
     expectTypeOf<keyof HostStatusPayload>().toEqualTypeOf<'host_id' | 'status' | 'since'>();
     expectTypeOf<HostStatusPayload['status']>().toEqualTypeOf<HostStatus>();
     expectTypeOf<HostStatusPayload['since']>().toEqualTypeOf<string>();
+  });
+
+  it('pins the service.health payload to service_id, signature, status and latency_ms', () => {
+    expectTypeOf<keyof ServiceHealthPayload>().toEqualTypeOf<
+      'service_id' | 'signature' | 'status' | 'latency_ms'
+    >();
+    expectTypeOf<ServiceHealthPayload['status']>().toEqualTypeOf<ServiceStatus>();
+    expectTypeOf<ServiceHealthPayload['latency_ms']>().toEqualTypeOf<number | null>();
+  });
+
+  it('leaves deployment.status to_sha optional, as the producer omits the key', () => {
+    expectTypeOf<keyof DeploymentStatusPayload>().toEqualTypeOf<
+      'deployment_id' | 'host_id' | 'status' | 'to_sha'
+    >();
+    expectTypeOf<DeploymentStatusPayload['to_sha']>().toEqualTypeOf<string | null | undefined>();
   });
 });

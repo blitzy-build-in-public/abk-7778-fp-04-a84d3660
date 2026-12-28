@@ -235,7 +235,9 @@ func Decode(raw []byte) (Frame, error) {
 // peer, which may add fields, so unknown payload fields are accepted here — the
 // same policy Decode applies to the envelope's unknown keys. An empty or null
 // payload is not an error: a request that takes no arguments decodes cleanly
-// and leaves v untouched.
+// and leaves v untouched. A payload with its own closed shape is the exception:
+// a config.sync push is decoded by config.Config.ApplySync, which refuses
+// unknown fields so a reshaped push cannot silently clear the managed lists.
 func DecodePayload(f Frame, v any) error {
 	payload := bytes.TrimSpace(f.Payload)
 	if len(payload) == 0 || bytes.Equal(payload, []byte("null")) {

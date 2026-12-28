@@ -625,11 +625,11 @@ def config_sync_frame(config: Mapping[str, Any]) -> Frame:
     sources, service checks or deployment targets (plan 0.4.2, 0.4.3). The
     configuration is the frame payload itself — top-level ``log_sources``,
     ``deployment_targets`` and ``service_checks``, the shape the agent's
-    ``Config.ApplySync`` decodes into ``SyncPayload`` and persists to
+    ``Config.ApplySync`` decodes strictly into ``SyncPayload`` and persists to
     ``<state_dir>/config.effective.json`` — and is never wrapped under a
-    ``config`` key: the agent ignores unknown JSON fields, so a wrapped object
-    would decode to a zero-value payload and clear all three managed lists
-    instead of failing. Validating every path in it against the host's local
+    ``config`` key: the agent refuses any key it does not declare, so a wrapped
+    object fails the push and leaves the host's configuration untouched.
+    Validating every path in it against the host's local
     ``allowed_roots`` is the agent's job and is deliberately not duplicated
     here: the agent's copy of those roots is the one that binds, and a control
     plane that could widen them would be the escalation the plan forbids.

@@ -125,6 +125,18 @@ export interface StreamNdjsonOptions {
 let authBridge: AuthBridge | null = null;
 
 /**
+ * The installed session's generation: `setAuthBridge` bumps it on every
+ * bootstrap, login and logout, and a refresh captures it when it starts. The
+ * token a refresh mints belongs to the session that asked for it, so a refresh
+ * that settles after the generation moved is discarded instead of writing its
+ * token into `refreshedToken` or reporting it through `onTokenRefreshed`. A
+ * counter is what makes that decision: `useAuth` may reinstall the *same*
+ * bridge object across a logout and the next login, so comparing objects would
+ * read the previous session's refresh as the current session's.
+ */
+let authGeneration = 0;
+
+/**
  * The token from the most recent transparent refresh performed here. It
  * outranks `authBridge.getAccessToken()` because `useAuth` owns the token but
  * a refresh minted here produces a newer one than the hook has seen yet, and
@@ -138,18 +150,24 @@ let refreshedToken: string | null = null;
 
 /**
  * Single-flight refresh: ten parallel requests that all receive `401` share
- * this one promise and produce exactly one refresh call.
+ * this one promise and produce exactly one refresh call. `setAuthBridge`
+ * clears the slot when the session is replaced, so a request refused in the
+ * new session starts its own refresh rather than joining one that answers for
+ * the previous session.
  */
 let refreshPromise: Promise<string | null> | null = null;
 
 /**
  * Install the session callbacks. `useAuth` calls this on bootstrap, login and
- * logout; each call discards the module-scoped refreshed token so the new
- * session, not the previous one, decides which token a request carries.
+ * logout; each call discards the module-scoped refreshed token and any refresh
+ * still in flight for the previous session, so the new session, not the
+ * previous one, decides which token a request carries.
  */
 export function setAuthBridge(bridge: AuthBridge): void {
   authBridge = bridge;
+  authGeneration += 1;
   refreshedToken = null;
+  refreshPromise = null;
 }
 
 /**
@@ -197,7 +215,10 @@ function resolveAccessToken(): string | null {
  * or `null` when the refresh failed or the session was replaced while it was
  * in flight.
  */
-async function runRefresh(activeBridge: AuthBridge | null): Promise<string | null> {
+async function runRefresh(): Promise<string | null> {
+  // Captured before the call so the comparison below is against the session
+  // that asked for this refresh, not whatever session exists when it settles.
+  const generation = authGeneration;
   try {
     // `skipAuth` keeps the refresh from trying to refresh itself; the route
     // check in `request` also refuses to refresh a 401 from this endpoint.
@@ -205,13 +226,15 @@ async function runRefresh(activeBridge: AuthBridge | null): Promise<string | nul
       method: 'POST',
       skipAuth: true,
     });
-    if (authBridge !== activeBridge) {
-      // The bridge was replaced (logout or a new login) while the refresh was
-      // in flight; the token belongs to a session that no longer exists.
+    if (authGeneration !== generation) {
+      // The session was replaced (logout or a new login) while the refresh was
+      // in flight; the token belongs to a session that no longer exists, so it
+      // must neither override the current session's token nor be handed to the
+      // current session's bridge.
       return null;
     }
     refreshedToken = response.access_token;
-    activeBridge?.onTokenRefreshed?.(response.access_token, response.expires_in);
+    authBridge?.onTokenRefreshed?.(response.access_token, response.expires_in);
     return response.access_token;
   } catch {
     // A failed refresh resolves null: the original request is replayed once
@@ -223,14 +246,17 @@ async function runRefresh(activeBridge: AuthBridge | null): Promise<string | nul
 /**
  * One refresh at a time across the whole module. Every caller that arrives
  * while a refresh is in flight awaits the same promise, and the slot is always
- * cleared when the attempt settles, so a failed refresh cannot wedge every
- * later request.
+ * cleared when the attempt settles — or by `setAuthBridge` when the session is
+ * replaced — so a failed or superseded refresh cannot wedge every later
+ * request. Comparing the slot against `pending` keeps an attempt that settled
+ * after `setAuthBridge` had already cleared its slot from clearing the next
+ * session's attempt.
  */
 function refreshAccessToken(): Promise<string | null> {
   if (refreshPromise !== null) {
     return refreshPromise;
   }
-  const pending = runRefresh(authBridge).finally(() => {
+  const pending = runRefresh().finally(() => {
     if (refreshPromise === pending) {
       refreshPromise = null;
     }

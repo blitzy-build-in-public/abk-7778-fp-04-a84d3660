@@ -15,6 +15,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -871,8 +872,9 @@ func EffectivePath(stateDir string) string {
 }
 
 // LoadEffective reads the effective configuration persisted by a previous
-// config.sync push. Unknown fields are ignored, because the control plane may
-// add fields this agent does not know.
+// config.sync push. Unknown fields are ignored here, where ApplySync refuses
+// them on a push: the file is local state a later agent version may have
+// written, and an unknown field in it must never stop this agent from starting.
 //
 // A missing file is reported as ErrNoEffectiveConfig wrapping fs.ErrNotExist;
 // a corrupt or unreadable file is reported with its path. The caller must log
@@ -926,15 +928,18 @@ func (c *Config) ApplyManaged(p SyncPayload) (*Config, error) {
 
 // ApplySync decodes a config.sync payload, applies it through ApplyManaged, and
 // only when that succeeds persists the accepted payload to
-// <state_dir>/config.effective.json so a restart resumes from it. Unknown JSON
-// fields are ignored: the control plane may add fields this agent does not
-// know. On any error the receiver and the effective file are left untouched.
+// <state_dir>/config.effective.json so a restart resumes from it. The decode is
+// strict — see decodeSyncPayload — because the payload is the managed
+// configuration object itself: an unknown JSON field, such as the wrapper a
+// reshaped push would add, would otherwise be ignored and leave a zero-value
+// payload that clears all three managed lists. On any error the receiver and
+// the effective file are left untouched.
 func (c *Config) ApplySync(payload []byte) (*Config, error) {
 	if c == nil {
 		return nil, invalidf("config must not be nil")
 	}
-	var p SyncPayload
-	if err := json.Unmarshal(payload, &p); err != nil {
+	p, err := decodeSyncPayload(payload)
+	if err != nil {
 		return nil, fmt.Errorf("%w: decode config.sync payload: %w", ErrInvalidConfig, err)
 	}
 	next, err := c.ApplyManaged(p)
@@ -945,6 +950,42 @@ func (c *Config) ApplySync(payload []byte) (*Config, error) {
 		return nil, err
 	}
 	return next, nil
+}
+
+// decodeSyncPayload decodes a config.sync payload into the managed subset. The
+// payload must be exactly one JSON object whose keys are the ones SyncPayload
+// declares, at the top level and inside every log source, deployment target and
+// service check: an unrecognised key is refused, naming it, rather than
+// dropped, because a payload wrapped in an envelope object ({"config": {...}})
+// or carrying a renamed list would otherwise decode to whatever part of it
+// still matched. A key the control plane adds later is therefore a visible
+// rejection until this agent learns it, which is the safe direction: the push
+// leaves the host's configuration alone instead of resending an empty one.
+func decodeSyncPayload(payload []byte) (SyncPayload, error) {
+	trimmed := bytes.TrimSpace(payload)
+	// An array, a string, a number, a boolean or a bare null is not the
+	// configuration object. encoding/json decodes null into a struct without
+	// error and leaves it zero-valued, which would clear every list.
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return SyncPayload{}, errors.New("payload must be a JSON object")
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+
+	var p SyncPayload
+	if err := dec.Decode(&p); err != nil {
+		return SyncPayload{}, err
+	}
+	// A second value or any trailing byte means the payload is not the one
+	// object the frame contract states, so it is refused rather than applied.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected trailing value")
+		}
+		return SyncPayload{}, fmt.Errorf("trailing data after payload: %w", err)
+	}
+	return p, nil
 }
 
 // validateManagedLogSources enforces the anchor rule on a pushed configuration.

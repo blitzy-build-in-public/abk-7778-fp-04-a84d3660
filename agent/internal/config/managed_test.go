@@ -454,10 +454,13 @@ func TestApplySyncReportsAPersistFailure(t *testing.T) {
 	}
 }
 
-// TestApplySyncAcceptsUnknownPayloadFields proves the push decoder is forward
-// compatible like the envelope decoder: a field a later control plane adds is
-// ignored rather than failing the push.
-func TestApplySyncAcceptsUnknownPayloadFields(t *testing.T) {
+// TestApplySyncRejectsUnknownPayloadFields proves the push decode is strict:
+// the payload is the managed configuration object itself, so a key the agent
+// does not declare — at the top level, inside a managed entry, or as the
+// wrapper of a reshaped push — fails the push instead of being ignored, and the
+// receiver and the effective file keep the configuration they already hold. A
+// payload decoded to its zero value would clear all three managed lists.
+func TestApplySyncRejectsUnknownPayloadFields(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
@@ -466,21 +469,84 @@ func TestApplySyncAcceptsUnknownPayloadFields(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 
-	body := `{"log_sources": [{"id": "access", "path": "` + filepath.Join(root, "access.log") +
-		`", "allowed_roots": ["` + root + `"]}], "field_from_a_later_control_plane": 7}`
-	next, err := cfg.ApplySync([]byte(body))
+	access := `{"id": "access", "path": "` + filepath.Join(root, "access.log") +
+		`", "allowed_roots": ["` + root + `"]}`
+
+	// One accepted push first, so the effective file exists and every rejected
+	// push below is measured against a configuration already persisted.
+	if _, err := cfg.ApplySync([]byte(`{"log_sources": [` + access + `]}`)); err != nil {
+		t.Fatalf("ApplySync of the accepted payload: %v", err)
+	}
+	before, err := os.ReadFile(EffectivePath(cfg.StateDir))
 	if err != nil {
-		t.Fatalf("ApplySync: %v", err)
+		t.Fatalf("read effective file: %v", err)
 	}
-	if len(next.LogSources) != 1 || next.LogSources[0].ID != "access" {
-		t.Errorf("next.LogSources = %+v, want the pushed access source", next.LogSources)
+
+	cases := map[string]struct {
+		payload string
+		want    string
+	}{
+		"unknown top-level field": {
+			payload: `{"log_sources": [` + access + `], "field_from_a_later_control_plane": 7}`,
+			want:    "field_from_a_later_control_plane",
+		},
+		"wrapped under config": {
+			payload: `{"config": {"log_sources": [` + access + `]}}`,
+			want:    `unknown field "config"`,
+		},
+		"unknown field inside a managed entry": {
+			payload: `{"log_sources": [{"id": "access", "path": "` + filepath.Join(root, "access.log") +
+				`", "allowed_roots": ["` + root + `"], "rotation": "daily"}]}`,
+			want: "rotation",
+		},
+		"trailing data after the object": {
+			payload: `{"log_sources": [` + access + `]} {"log_management": true}`,
+			want:    "trailing data after payload",
+		},
+		"second empty object after the payload": {
+			payload: `{"log_sources": [` + access + `]} {}`,
+			want:    "unexpected trailing value",
+		},
+		"bare null": {
+			payload: `null`,
+			want:    "payload must be a JSON object",
+		},
 	}
-	stored, err := LoadEffective(next.StateDir)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			next, err := cfg.ApplySync([]byte(tc.payload))
+			if next != nil {
+				t.Errorf("ApplySync(%s) returned %+v beside the error, want nil", tc.payload, next)
+			}
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("ApplySync(%s) error = %v, want one wrapping ErrInvalidConfig", tc.payload, err)
+			}
+			for _, want := range []string{"decode config.sync payload", tc.want} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("ApplySync(%s) error = %q, want it to contain %q", tc.payload, err, want)
+				}
+			}
+			if len(cfg.LogSources) != 1 || cfg.LogSources[0].ID != "app" {
+				t.Errorf("receiver LogSources = %+v, want the original app source", cfg.LogSources)
+			}
+			after, readErr := os.ReadFile(EffectivePath(cfg.StateDir))
+			if readErr != nil {
+				t.Fatalf("re-read effective file: %v", readErr)
+			}
+			if string(after) != string(before) {
+				t.Errorf("effective file changed after a rejected push:\nbefore: %s\nafter:  %s", before, after)
+			}
+		})
+	}
+
+	// Strictness refuses keys the agent does not know, not an explicitly emptied
+	// configuration: a payload naming all three lists as empty still clears them.
+	cleared, err := cfg.ApplySync([]byte(`{"log_sources": [], "deployment_targets": [], "service_checks": []}`))
 	if err != nil {
-		t.Fatalf("LoadEffective: %v", err)
+		t.Fatalf("ApplySync of an explicitly emptied payload: %v", err)
 	}
-	if len(stored.LogSources) != 1 || stored.LogSources[0].ID != "access" {
-		t.Errorf("persisted log sources = %+v, want the pushed access source", stored.LogSources)
+	if len(cleared.LogSources) != 0 || len(cleared.DeploymentTargets) != 0 || len(cleared.ServiceChecks) != 0 {
+		t.Errorf("cleared = %+v, want every managed list emptied", cleared)
 	}
 }
 

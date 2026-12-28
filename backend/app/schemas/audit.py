@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from app.schemas.common import ULID, UtcDatetime
 
@@ -25,7 +25,11 @@ __all__ = ["ActionResult", "HostActionRead"]
 # The cap on the human-readable argument rendering: long enough for the detail
 # that identifies what an action touched (a container name and its short id, a
 # deployment target and a revision), short enough that the column cannot turn
-# into a transcript of the request it describes.
+# into a transcript of the request it describes. It is the CHECK constraint
+# ``ck_host_actions_args_summary_length`` on ``host_actions.args_summary`` that
+# enforces it on write; the response model deliberately does not re-assert it,
+# because a row that is already stored must always render instead of failing
+# response validation with a 500.
 _ARGS_SUMMARY_MAX_LENGTH = 500
 
 # The three values ``host_actions.result`` records. ``denied`` is the outcome
@@ -46,14 +50,16 @@ class HostActionRead(BaseModel):
     an older version of this contract.
 
     ``args_summary`` and ``args_digest`` are the entire record of the
-    arguments. The summary is a bounded, human-readable rendering — for
-    instance ``container=web-1 (a1b2c3d4)`` — capped at 500 characters, and the
-    digest is the SHA-256 of the canonical JSON of the arguments, so two
-    executions of the same action correlate with one another while the payload
-    itself is neither stored nor shown. No raw payload, no command line and no
-    keystroke content is ever present in any field: an interactive session is
-    audited by its actor, host, duration and exit outcome, never by what was
-    typed (plan 0.4.3).
+    arguments, and both are always present: the columns are NOT NULL and the
+    only writer is the audit service. The summary is a bounded, human-readable
+    rendering — for instance ``container=web-1 (a1b2c3d4)`` — capped at 500
+    characters by the column's CHECK constraint, which is where the bound
+    belongs; the digest is the SHA-256 of the canonical JSON of the arguments,
+    so two executions of the same action correlate with one another while the
+    payload itself is neither stored nor shown. No raw payload, no command line
+    and no keystroke content is ever present in any field: an interactive
+    session is audited by its actor, host, duration and exit outcome, never by
+    what was typed (plan 0.4.3).
 
     ``host_name`` and ``user_email`` are joined by the service for display
     beside the identifiers the row already holds. ``user_id`` is nullable
@@ -77,10 +83,11 @@ class HostActionRead(BaseModel):
     user_email: str | None = None
     # The verb, e.g. "container.restart" — see the class docstring for the set.
     action: str
-    # Bounded rendering such as "container=web-1 (a1b2c3d4)", never the payload.
-    args_summary: str | None = Field(default=None, max_length=_ARGS_SUMMARY_MAX_LENGTH)
+    # Bounded rendering such as "container=web-1 (a1b2c3d4)", never the payload. The bound
+    # is ``ck_host_actions_args_summary_length`` on the column, not a check on read.
+    args_summary: str
     # SHA-256 of the canonical JSON of the arguments, for correlating repeats.
-    args_digest: str | None = None
+    args_digest: str
     result: ActionResult
     # Failure text as stored, with credentials already redacted by the service.
     error: str | None = None

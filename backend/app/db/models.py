@@ -83,7 +83,9 @@ __all__ = [
     "HostToken",
     "JobRun",
     "LogEntry",
+    "LogLevel",
     "LogSource",
+    "Metric",
     "NotificationChannel",
     "NotificationDelivery",
     "NotificationState",
@@ -144,6 +146,15 @@ class HostStatus(StrEnum):
     down = "down"
     auth_failed = "auth_failed"
     disabled = "disabled"
+
+
+class Metric(StrEnum):
+    """The closed set of metrics an alert rule evaluates (``alert_rules.metric``, plan 0.4.6)."""
+
+    cpu_usage_total = "cpu.usage_total"
+    mem_used_percent = "mem.used_percent"
+    disk_used_percent = "disk.used_percent"
+    process_present = "process.present"
 
 
 class Comparison(StrEnum):
@@ -237,6 +248,15 @@ class ActionResult(StrEnum):
     ok = "ok"
     error = "error"
     denied = "denied"
+
+
+class LogLevel(StrEnum):
+    """Level of a stored log line (``log_entries.level``), in its one canonical spelling."""
+
+    debug = "debug"
+    info = "info"
+    warn = "warn"
+    error = "error"
 
 
 class User(Base):
@@ -356,9 +376,11 @@ class Host(Base):
 class HostToken(Base):
     """The current agent token of one host, stored only as an argon2id digest.
 
-    ``host_id`` is unique because a host has exactly one active row: rotation rewrites this row
-    with the new digest and sets ``revoked_at`` on the material it replaces instead of inserting
-    a second row.
+    ``host_id`` is unique because a host has exactly one row: rotation overwrites this row's
+    ``token_hash``, ``last_four`` and ``created_at`` with the new material and clears
+    ``revoked_at``, and revocation sets ``revoked_at`` on that same row. The schema keeps no
+    history of earlier tokens, so a replaced digest is gone rather than retained as a revoked
+    row.
     """
 
     __tablename__ = "host_tokens"
@@ -471,7 +493,21 @@ class AlertRule(Base):
 
     __tablename__ = "alert_rules"
     __table_args__ = (
+        # The closed metric vocabulary of plan 0.4.6: a stored value outside it would fail
+        # AlertRule response validation and turn GET /alert-rules into a 500.
+        sa.CheckConstraint(
+            "metric IN ('cpu.usage_total', 'mem.used_percent', 'disk.used_percent', "
+            "'process.present')",
+            name="metric_allowed",
+        ),
         sa.CheckConstraint("comparison IN ('gt', 'lt', 'absent')", name="comparison_allowed"),
+        # Only an ``absent`` rule compares presence and has no numeric threshold (plan 0.4.6);
+        # every other comparison needs a number to compare against. The OR mirrors the
+        # vocabulary rather than testing ``threshold IS NOT NULL`` alone, which NULL satisfies.
+        sa.CheckConstraint(
+            "comparison = 'absent' OR threshold IS NOT NULL",
+            name="threshold_required_unless_absent",
+        ),
         sa.CheckConstraint(
             "consecutive_breaches BETWEEN 1 AND 10", name="consecutive_breaches_range"
         ),
@@ -488,8 +524,11 @@ class AlertRule(Base):
     comparison: Mapped[str] = mapped_column(sa.String(8))
     # The plan writes "numeric"; double precision (``sa.Float``, rendered FLOAT) is the reading
     # taken here because the evaluator compares floats and the API carries a float, and double
-    # precision holds every integer a percent or byte threshold can name without loss.
-    threshold: Mapped[float] = mapped_column(sa.Float)
+    # precision holds every integer a percent or byte threshold can name without loss. It is
+    # nullable because an ``absent`` rule (``process.present``, plan 0.4.6) compares presence
+    # and has no numeric threshold; ``ck_alert_rules_threshold_required_unless_absent`` keeps
+    # the null confined to that comparison, so a missing threshold is never coerced to zero.
+    threshold: Mapped[float | None] = mapped_column(sa.Float)
     unit: Mapped[str] = mapped_column(sa.String(16))
     # Rule-level default target: the process name or systemd unit for an ``absent`` rule, the
     # empty string for a metric rule. A per-host override may replace it.
@@ -816,8 +855,13 @@ class Deployment(Base):
     host_id: Mapped[str] = mapped_column(
         sa.String(26), sa.ForeignKey("hosts.id", ondelete="CASCADE")
     )
+    # RESTRICT, not CASCADE: the deployment record is append-only and outlives the target it
+    # named, because the latest successful deployment per host is the rollback target and is
+    # retained regardless of the 180-day window (plan 0.4.4). Deleting a target while any
+    # deployment references it must fail rather than silently delete that history; a host
+    # deletion still removes both rows, since deployments cascade from hosts.id.
     target_id: Mapped[int] = mapped_column(
-        sa.BigInteger, sa.ForeignKey("deployment_targets.id", ondelete="CASCADE")
+        sa.BigInteger, sa.ForeignKey("deployment_targets.id", ondelete="RESTRICT")
     )
     # Nullable and SET NULL: a deployment record outlives the user who requested it.
     requested_by: Mapped[int | None] = mapped_column(
@@ -850,6 +894,11 @@ class LogEntry(Base):
 
     __tablename__ = "log_entries"
     __table_args__ = (
+        # The dashboard contract closes the level vocabulary to these four lowercase spellings
+        # and the parser normalises INFO/WARN/ERROR to them, so a stored value outside the set
+        # would fail LogEntry validation on GET /logs. Declared on the partitioned parent, as
+        # every partition inherits its constraints from it.
+        sa.CheckConstraint("level IN ('debug', 'info', 'warn', 'error')", name="level_allowed"),
         sa.Index("ix_log_entries_ts_search", "ts_search", postgresql_using="gin"),
         # Search ordering and the opaque (ts, id) cursor page on this index.
         sa.Index(
@@ -865,6 +914,7 @@ class LogEntry(Base):
     ts: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), primary_key=True)
     host_id: Mapped[str] = mapped_column(sa.String(26))
     source_id: Mapped[int] = mapped_column(sa.BigInteger)
+    # The closed vocabulary of LogLevel; the parser lowercases the source's spelling first.
     level: Mapped[str] = mapped_column(sa.String(8))
     message: Mapped[str] = mapped_column(sa.Text)
     message_size: Mapped[int] = mapped_column(sa.Integer)
@@ -877,6 +927,9 @@ class HostAction(Base):
     __tablename__ = "host_actions"
     __table_args__ = (
         sa.CheckConstraint("result IN ('ok', 'error', 'denied')", name="result_allowed"),
+        # The audit summary is bounded where it is written: the check protects the row,
+        # not the response, so an over-long value can never reach the read contract.
+        sa.CheckConstraint("char_length(args_summary) <= 500", name="args_summary_length"),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)
@@ -889,7 +942,9 @@ class HostAction(Base):
     )
     action: Mapped[str] = mapped_column(sa.String(64))
     args_digest: Mapped[str] = mapped_column(sa.String(64))
-    # Bounded and human-readable: never the raw request payload.
+    # Bounded and human-readable: never the raw request payload. The
+    # ``ck_host_actions_args_summary_length`` check holds it to 500 characters, the cap the read
+    # contract documents but does not re-check.
     args_summary: Mapped[str] = mapped_column(sa.Text)
     result: Mapped[str] = mapped_column(sa.String(16))
     error: Mapped[str | None] = mapped_column(sa.Text)

@@ -44,7 +44,9 @@ from app.db.models import (
     HostStatusEvent,
     HostToken,
     LogEntry,
+    LogLevel,
     LogSource,
+    Metric,
     Service,
     ServiceCheck,
     ServiceHealthEvent,
@@ -148,7 +150,7 @@ async def _rule(session: AsyncSession, name: str = "cpu-high") -> int:
         sa.insert(AlertRule)
         .values(
             name=name,
-            metric="cpu_percent",
+            metric="cpu.usage_total",
             comparison="gt",
             threshold=90.0,
             unit="percent",
@@ -301,7 +303,7 @@ async def test_alert_rule_channels_breach_count_and_repeat_interval_are_constrai
     rule = sa.insert(AlertRule).values
     base = {
         "name": "cpu-high",
-        "metric": "cpu_percent",
+        "metric": "cpu.usage_total",
         "comparison": "gt",
         "threshold": 90.0,
         "unit": "percent",
@@ -332,6 +334,86 @@ async def test_alert_rule_channels_breach_count_and_repeat_interval_are_constrai
         ),
     )
     assert await _count(db, AlertRule) == 1
+
+
+async def test_alert_rule_metric_is_limited_to_the_closed_vocabulary(db: AsyncSession) -> None:
+    """``ck_alert_rules_metric_allowed`` refuses every metric outside the four of plan 0.4.6."""
+    rule = sa.insert(AlertRule).values
+    allowed = ("cpu.usage_total", "mem.used_percent", "disk.used_percent", "process.present")
+
+    def values(name: str, metric: str) -> dict[str, object]:
+        return {
+            "name": name,
+            "metric": metric,
+            "comparison": "gt",
+            "threshold": 90.0,
+            "unit": "%",
+            "severity": "critical",
+        }
+
+    # A stored metric outside the vocabulary would fail AlertRule response validation and turn
+    # GET /alert-rules into a 500, so the database refuses to store one.
+    for metric in ("cpu_percent", "cpu.usage", "process.absent"):
+        error = await _refused(db, rule(**values(f"refused-{metric}", metric)))
+        assert "ck_alert_rules_metric_allowed" in str(error)
+
+    # The four checks of plan 0.4.6 are the whole vocabulary and each is accepted.
+    assert {member.value for member in Metric} == set(allowed)
+    for index, metric in enumerate(allowed):
+        await _accepted(db, rule(**values(f"allowed-{index}", metric)))
+    assert await _count(db, AlertRule) == 4
+
+
+async def test_alert_rule_threshold_is_required_unless_the_rule_is_absent(
+    db: AsyncSession,
+) -> None:
+    """``ck_alert_rules_threshold_required_unless_absent`` binds a threshold to non-absent rules."""
+    rule = sa.insert(AlertRule).values
+    base = {"severity": "critical"}
+
+    # An ``absent`` rule compares presence, so it stores no threshold and is accepted as is.
+    await _accepted(
+        db,
+        rule(
+            **base,
+            name="process-present",
+            metric="process.present",
+            comparison="absent",
+            threshold=None,
+            unit="",
+            target="nginx.service",
+        ),
+    )
+
+    # Every other comparison needs a number to compare against: a NULL there is refused rather
+    # than coerced to zero, which would silently turn "no threshold" into "breach below 0".
+    for comparison in ("gt", "lt"):
+        error = await _refused(
+            db,
+            rule(
+                **base,
+                name=f"{comparison}-without-threshold",
+                metric="cpu.usage_total",
+                comparison=comparison,
+                threshold=None,
+                unit="%",
+            ),
+        )
+        assert "ck_alert_rules_threshold_required_unless_absent" in str(error)
+
+    # A threshold with a comparison that uses it is accepted alongside the absent rule.
+    await _accepted(
+        db,
+        rule(
+            **base,
+            name="cpu-high",
+            metric="cpu.usage_total",
+            comparison="gt",
+            threshold=90.0,
+            unit="%",
+        ),
+    )
+    assert await _count(db, AlertRule) == 2
 
 
 async def test_hosts_without_an_id_get_distinct_ulids(db: AsyncSession) -> None:
@@ -451,6 +533,32 @@ async def test_deleting_a_host_cascades_its_child_rows(db: AsyncSession) -> None
     assert await _count(db, LogSource, LogSource.host_id == host_id, LogSource.id == source_id) == 0
 
 
+async def test_deleting_a_deployment_target_with_history_is_refused(db: AsyncSession) -> None:
+    """``fk_deployments_target_id_deployment_targets`` RESTRICTs: history outlives its target."""
+    host_id = await _host(db, "deploy-host")
+    target_id = await _deployment_target(db, host_id)
+    await _accepted(
+        db,
+        sa.insert(Deployment).values(
+            host_id=host_id, target_id=target_id, kind="deploy", status="succeeded"
+        ),
+    )
+
+    # The latest successful deployment per host is the rollback target and is retained
+    # regardless of the retention window (plan 0.4.4), so removing the target it ran against
+    # may not take that record with it.
+    error = await _refused(db, sa.delete(DeploymentTarget).where(DeploymentTarget.id == target_id))
+    assert "fk_deployments_target_id_deployment_targets" in str(error)
+    assert await _count(db, Deployment) == 1
+    assert await _count(db, DeploymentTarget) == 1
+
+    # Deleting the host still removes the target and its deployment history together through
+    # the cascade from hosts.id.
+    await db.execute(sa.delete(Host).where(Host.id == host_id))
+    assert await _count(db, Deployment) == 0
+    assert await _count(db, DeploymentTarget) == 0
+
+
 async def test_dropping_a_log_entries_day_partition_leaves_configuration_intact(
     db: AsyncSession,
 ) -> None:
@@ -497,6 +605,36 @@ async def test_dropping_a_log_entries_day_partition_leaves_configuration_intact(
             )
         )
     ) == 1
+
+
+async def test_log_entries_level_is_limited_to_the_closed_vocabulary(db: AsyncSession) -> None:
+    """``ck_log_entries_level_allowed`` holds the four canonical lowercase log levels."""
+    host_id = await _host(db)
+    source_id = await _log_source(db, host_id)
+    await _add_day_partition(db)
+
+    def line(level: str, hour: int) -> sa.Executable:
+        return sa.insert(LogEntry).values(
+            host_id=host_id,
+            source_id=source_id,
+            level=level,
+            message="line",
+            message_size=len("line"),
+            ts=datetime(2026, 3, 1, hour, 0, tzinfo=UTC),
+        )
+
+    # The parser normalises the source's spelling to lowercase and the dashboard contract
+    # closes the set, so an uppercase or unknown level is refused at the parent table instead
+    # of being stored and later failing LogEntry validation on GET /logs.
+    for level in ("ERROR", "trace", "warning"):
+        error = await _refused(db, line(level, 1))
+        assert "ck_log_entries_level_allowed" in str(error)
+
+    # Every canonical level is accepted and lands in the attached day partition.
+    assert {member.value for member in LogLevel} == {"debug", "info", "warn", "error"}
+    for hour, level in enumerate(("debug", "info", "warn", "error"), start=2):
+        await _accepted(db, line(level, hour))
+    assert await _count(db, LogEntry) == 4
 
 
 async def test_log_entries_rejects_an_explicit_id(db: AsyncSession) -> None:

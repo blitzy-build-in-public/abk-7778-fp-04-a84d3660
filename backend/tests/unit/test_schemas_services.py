@@ -6,6 +6,11 @@ ports, every model refuses keys it does not declare and a status outside the fou
 vocabulary, every timestamp is timezone-aware and normalised to UTC, and a health event's
 latency stays whole milliseconds — the unit the agent reports and the INTEGER column
 stores — so a fractional value is refused.
+
+``ServiceProbeResult`` is the result contract of the on-demand probe the host Services
+screen triggers (plan 0.4.3, 0.7.5), so it is held to the same rules: the agent's
+``probe.Result`` shape validates, a missing or out-of-vocabulary status is refused, and
+its latency stays whole milliseconds.
 """
 
 from __future__ import annotations
@@ -13,11 +18,12 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from app.schemas.services import (
     ServiceHealthEventRead,
     ServiceHealthResponse,
+    ServiceProbeResult,
     ServiceRead,
     ServiceWithStatus,
 )
@@ -61,10 +67,10 @@ def test_a_discovered_service_carries_its_ports_and_status() -> None:
 
 @pytest.mark.parametrize(
     "model",
-    [ServiceRead, ServiceWithStatus, ServiceHealthEventRead],
+    [ServiceRead, ServiceWithStatus, ServiceHealthEventRead, ServiceProbeResult],
 )
-def test_models_refuse_unknown_keys(model: type[ServiceRead | ServiceWithStatus]) -> None:
-    payloads: dict[type[object], dict[str, object]] = {
+def test_models_refuse_unknown_keys(model: type[BaseModel]) -> None:
+    payloads: dict[type[BaseModel], dict[str, object]] = {
         ServiceRead: _service_row(),
         ServiceWithStatus: {
             "service": _service_row(),
@@ -77,6 +83,7 @@ def test_models_refuse_unknown_keys(model: type[ServiceRead | ServiceWithStatus]
             "detail": "connect timed out",
             "created_at": CHECKED_AT,
         },
+        ServiceProbeResult: {"name": "http", "status": "ok", "latency_ms": 4},
     }
     payload = dict(payloads[model])
     payload["unexpected"] = "value"
@@ -93,6 +100,8 @@ def test_models_refuse_a_status_outside_the_vocabulary(status: str) -> None:
         ServiceWithStatus.model_validate({"service": _service_row(), "status": status})
     with pytest.raises(ValidationError):
         ServiceHealthEventRead.model_validate({"status": status, "created_at": CHECKED_AT})
+    with pytest.raises(ValidationError):
+        ServiceProbeResult.model_validate({"name": "http", "status": status})
 
 
 @pytest.mark.parametrize("field", ["first_seen_at", "last_seen_at"])
@@ -177,9 +186,63 @@ def test_a_stored_latency_round_trips_as_whole_milliseconds() -> None:
     assert '"latency_ms":4' in event.model_dump_json()
 
 
-@pytest.mark.parametrize("latency_ms", [12.5, 0.5])
-def test_a_health_event_refuses_a_fractional_latency(latency_ms: float) -> None:
+@pytest.mark.parametrize(
+    ("model", "payload"),
+    [
+        (ServiceHealthEventRead, {"status": "ok", "latency_ms": 12.5, "created_at": CHECKED_AT}),
+        (ServiceProbeResult, {"name": "http", "status": "ok", "latency_ms": 12.5}),
+    ],
+    ids=["health_event", "probe_result"],
+)
+def test_a_latency_that_is_not_a_whole_millisecond_is_refused(
+    model: type[BaseModel], payload: dict[str, object]
+) -> None:
     with pytest.raises(ValidationError):
-        ServiceHealthEventRead.model_validate(
-            {"status": "ok", "latency_ms": latency_ms, "created_at": CHECKED_AT}
-        )
+        model.model_validate(payload)
+
+
+def test_a_probe_result_round_trips_the_agent_result() -> None:
+    result = ServiceProbeResult.model_validate({"name": "http", "status": "ok", "latency_ms": 4})
+
+    assert result.name == "http"
+    assert result.status == "ok"
+    assert result.latency_ms == 4
+    assert isinstance(result.latency_ms, int)
+    # The agent leaves Detail empty for a healthy check, so the field is absent there.
+    assert result.detail is None
+    assert result.model_dump() == {
+        "name": "http",
+        "status": "ok",
+        "latency_ms": 4,
+        "detail": None,
+    }
+    assert '"latency_ms":4' in result.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [("degraded", "http_404"), ("down", "connect timed out")],
+    ids=["degraded", "down"],
+)
+def test_a_probe_result_carries_the_failure_code_of_an_unhealthy_check(
+    status: str, detail: str
+) -> None:
+    result = ServiceProbeResult.model_validate(
+        {"name": "tcp", "status": status, "latency_ms": 0, "detail": detail}
+    )
+
+    assert result.status == status
+    assert result.latency_ms == 0
+    assert result.detail == detail
+
+
+def test_a_probe_result_without_a_status_is_refused() -> None:
+    with pytest.raises(ValidationError):
+        ServiceProbeResult.model_validate({"name": "http", "latency_ms": 4})
+
+
+def test_a_probe_result_may_report_no_measurement() -> None:
+    result = ServiceProbeResult.model_validate({"name": "process", "status": "down"})
+
+    assert result.latency_ms is None
+    assert result.detail is None

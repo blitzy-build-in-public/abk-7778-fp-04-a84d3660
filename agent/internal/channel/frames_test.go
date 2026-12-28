@@ -509,3 +509,306 @@ func TestOpConstantsMatchTheBackendVocabulary(t *testing.T) {
 		t.Errorf("op vocabulary carries %q, want configuration sync identified by the frame type alone", TypeConfigSync)
 	}
 }
+
+// TestFrameTypeVocabulariesAreDisjoint pins the two halves of the frame type
+// vocabulary: each type belongs to exactly one direction, and a name in neither
+// is refused by both so an unknown frame type is never mistaken for a known one.
+func TestFrameTypeVocabulariesAreDisjoint(t *testing.T) {
+	t.Parallel()
+
+	inbound := []string{TypeHello, TypePing, TypeResponse, TypeStreamData, TypeStreamEnd, TypeStreamError}
+	outbound := []string{TypeRequest, TypeStreamOpen, TypeStreamAck, TypeConfigSync, TypePong}
+
+	for _, typ := range inbound {
+		if !IsInbound(typ) {
+			t.Errorf("IsInbound(%q) = false, want true", typ)
+		}
+		if IsOutbound(typ) {
+			t.Errorf("IsOutbound(%q) = true, want false: an inbound type is not an outbound one", typ)
+		}
+	}
+	for _, typ := range outbound {
+		if !IsOutbound(typ) {
+			t.Errorf("IsOutbound(%q) = false, want true", typ)
+		}
+		if IsInbound(typ) {
+			t.Errorf("IsInbound(%q) = true, want false: an outbound type is not an inbound one", typ)
+		}
+	}
+	for _, typ := range []string{"", "unknown", "Request", "stream.data ", "stream"} {
+		if IsInbound(typ) || IsOutbound(typ) {
+			t.Errorf("%q is classified in the frame vocabulary, want it refused by both directions", typ)
+		}
+	}
+}
+
+// TestEncodeReportsAnUnmarshallableFrame proves Encode surfaces the encoding
+// failure with the frame type named rather than writing a partial frame: a
+// payload that is not valid JSON cannot be sent, and the sender must know.
+func TestEncodeReportsAnUnmarshallableFrame(t *testing.T) {
+	t.Parallel()
+
+	raw, err := Encode(Frame{Type: TypeResponse, Payload: json.RawMessage(`{not json`)})
+	if err == nil {
+		t.Fatalf("Encode = %s, want an error for an invalid payload", raw)
+	}
+	if raw != nil {
+		t.Errorf("Encode returned %s beside the error, want nil", raw)
+	}
+	if !strings.Contains(err.Error(), "encode frame "+TypeResponse) {
+		t.Errorf("error = %q, want it to name the frame type", err)
+	}
+}
+
+// TestDecodePayloadCoversThePayloadContract holds DecodePayload to the payload
+// policy: an absent, empty or null payload is not an error and leaves the target
+// untouched, unknown fields are accepted so a newer peer can add them, and a
+// payload of the wrong shape is refused with the frame identified.
+func TestDecodePayloadCoversThePayloadContract(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty payloads leave the target untouched", func(t *testing.T) {
+		t.Parallel()
+
+		for _, raw := range []string{"", "   ", "null", " null "} {
+			target := struct {
+				Op string `json:"op"`
+			}{Op: "unchanged"}
+			frame := Frame{ID: "f-1", Type: TypeRequest, Payload: json.RawMessage(raw)}
+			if err := DecodePayload(frame, &target); err != nil {
+				t.Errorf("DecodePayload(%q) = %v, want nil", raw, err)
+			}
+			if target.Op != "unchanged" {
+				t.Errorf("DecodePayload(%q) set Op = %q, want the target untouched", raw, target.Op)
+			}
+		}
+	})
+
+	t.Run("unknown payload fields are ignored", func(t *testing.T) {
+		t.Parallel()
+
+		var target struct {
+			Op      string `json:"op"`
+			Payload struct {
+				ContainerID string `json:"container_id"`
+			} `json:"payload"`
+		}
+		frame := Frame{
+			ID:      "f-2",
+			Type:    TypeRequest,
+			Payload: json.RawMessage(`{"op":"docker.stop","payload":{"container_id":"c-1"},"added_by_a_newer_peer":7}`),
+		}
+		if err := DecodePayload(frame, &target); err != nil {
+			t.Fatalf("DecodePayload = %v, want nil", err)
+		}
+		if target.Op != OpDockerStop {
+			t.Errorf("decoded op = %q, want %q", target.Op, OpDockerStop)
+		}
+		if target.Payload.ContainerID != "c-1" {
+			t.Errorf("decoded container id = %q, want %q", target.Payload.ContainerID, "c-1")
+		}
+	})
+
+	t.Run("a payload of the wrong shape is refused", func(t *testing.T) {
+		t.Parallel()
+
+		var target struct {
+			Port int `json:"port"`
+		}
+		frame := Frame{ID: "f-3", Type: TypeRequest, Payload: json.RawMessage(`{"port":"eighty"}`)}
+		err := DecodePayload(frame, &target)
+		if err == nil {
+			t.Fatalf("DecodePayload into an int field = %v, want an error", target)
+		}
+		for _, want := range []string{"decode payload of " + TypeRequest, "frame f-3"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %q, want it to name %q", err, want)
+			}
+		}
+	})
+}
+
+// TestErrorFrameEchoesTheRequestAndCarriesTheCode covers the error frames a
+// handler answers with: a one-shot request is answered with a response frame, a
+// streamed request with a stream.error carrying the stream id, both echo the
+// frame id so the control plane can correlate the failure, and only the code
+// travels on the wire.
+func TestErrorFrameEchoesTheRequestAndCarriesTheCode(t *testing.T) {
+	t.Parallel()
+
+	request := Frame{ID: "req-1", Type: TypeRequest}
+	answered := ErrorFrame(request, CodeUnsupported, "no such operation")
+	if answered.Type != TypeResponse {
+		t.Errorf("error frame for a request has Type = %q, want %q", answered.Type, TypeResponse)
+	}
+	if answered.ID != request.ID {
+		t.Errorf("error frame ID = %q, want the request's %q", answered.ID, request.ID)
+	}
+	if answered.StreamID != "" {
+		t.Errorf("error frame StreamID = %q, want empty for a one-shot request", answered.StreamID)
+	}
+	if answered.Error == nil || answered.Error.Code != CodeUnsupported {
+		t.Fatalf("error frame Error = %+v, want code %q", answered.Error, CodeUnsupported)
+	}
+	if answered.Error.Message != "no such operation" {
+		t.Errorf("error frame Message = %q, want the handler's explanation kept on the host", answered.Error.Message)
+	}
+
+	streamed := Frame{ID: "req-2", Type: TypeStreamOpen, StreamID: "stream-9"}
+	streamErr := ErrorFrame(streamed, CodeBusy, "two sessions are already open")
+	if streamErr.Type != TypeStreamError {
+		t.Errorf("error frame for a stream has Type = %q, want %q", streamErr.Type, TypeStreamError)
+	}
+	if streamErr.StreamID != streamed.StreamID {
+		t.Errorf("error frame StreamID = %q, want the request's %q", streamErr.StreamID, streamed.StreamID)
+	}
+	if streamErr.ID != streamed.ID {
+		t.Errorf("error frame ID = %q, want the request's %q", streamErr.ID, streamed.ID)
+	}
+
+	raw, err := Encode(streamErr)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if !strings.Contains(string(raw), `"error":"`+CodeBusy+`"`) {
+		t.Errorf("encoded error frame = %s, want the code string in the error field", raw)
+	}
+	if strings.Contains(string(raw), "two sessions") {
+		t.Errorf("encoded error frame = %s, want the handler's message left off the wire", raw)
+	}
+}
+
+// TestResponseFrameAnswersTheRequest covers the success counterpart: the
+// response is a response type carrying the payload, the request's id and the
+// request's stream id, a nil payload omits the payload field, and a payload that
+// cannot be marshalled is reported rather than sent truncated.
+func TestResponseFrameAnswersTheRequest(t *testing.T) {
+	t.Parallel()
+
+	request := Frame{ID: "req-3", Type: TypeRequest, StreamID: "stream-4"}
+	answered, err := ResponseFrame(request, map[string]string{"status": "running"})
+	if err != nil {
+		t.Fatalf("ResponseFrame: %v", err)
+	}
+	if answered.Type != TypeResponse {
+		t.Errorf("Type = %q, want %q", answered.Type, TypeResponse)
+	}
+	if answered.ID != request.ID || answered.StreamID != request.StreamID {
+		t.Errorf("response ids = (%q, %q), want the request's (%q, %q)",
+			answered.ID, answered.StreamID, request.ID, request.StreamID)
+	}
+	if got, want := string(answered.Payload), `{"status":"running"}`; got != want {
+		t.Errorf("Payload = %s, want %s", got, want)
+	}
+
+	empty, err := ResponseFrame(request, nil)
+	if err != nil {
+		t.Fatalf("ResponseFrame(nil payload): %v", err)
+	}
+	if empty.Payload != nil {
+		t.Errorf("Payload = %s, want nil for a nil payload", empty.Payload)
+	}
+	raw, err := Encode(empty)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if strings.Contains(string(raw), `"payload"`) {
+		t.Errorf("encoded empty response = %s, want the payload field omitted", raw)
+	}
+
+	if bad, err := ResponseFrame(request, make(chan int)); err == nil {
+		t.Fatalf("ResponseFrame of a channel = %+v, want an error", bad)
+	} else if !strings.Contains(err.Error(), "encode response frame "+request.ID) {
+		t.Errorf("error = %q, want it to name the request id", err)
+	}
+}
+
+// TestStreamDataFrameReportsAnUnmarshallablePayload covers the third frame
+// builder: a payload json cannot encode is refused with the stream and sequence
+// named, so the stream writer can report which frame failed.
+func TestStreamDataFrameReportsAnUnmarshallablePayload(t *testing.T) {
+	t.Parallel()
+
+	frame, err := StreamDataFrame("stream-5", 3, make(chan int))
+	if err == nil {
+		t.Fatalf("StreamDataFrame with a channel payload = %+v, want an error", frame)
+	}
+	for _, want := range []string{"stream-5", "seq 3"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to name %q", err, want)
+		}
+	}
+}
+
+// TestMarshalFramePayloadKeepsANilPayloadAbsent covers the shared payload
+// helper directly: a nil payload stays absent, a value becomes its JSON, and an
+// unmarshallable value is an error.
+func TestMarshalFramePayloadKeepsANilPayloadAbsent(t *testing.T) {
+	t.Parallel()
+
+	raw, err := marshalFramePayload(nil)
+	if err != nil || raw != nil {
+		t.Errorf("marshalFramePayload(nil) = (%s, %v), want (nil, nil)", raw, err)
+	}
+	raw, err = marshalFramePayload(struct {
+		OK bool `json:"ok"`
+	}{OK: true})
+	if err != nil || string(raw) != `{"ok":true}` {
+		t.Errorf("marshalFramePayload = (%s, %v), want ({\"ok\":true}, nil)", raw, err)
+	}
+	if raw, err := marshalFramePayload(make(chan int)); err == nil || raw != nil {
+		t.Errorf("marshalFramePayload(chan) = (%s, %v), want (nil, error)", raw, err)
+	}
+}
+
+// TestSeqTrackerZeroValueIsUsable proves a SeqTracker that was never passed to
+// NewSeqTracker still tracks: its map is created on the first Observe and its
+// ceiling is clamped, so a zero value cannot grow without bound.
+func TestSeqTrackerZeroValueIsUsable(t *testing.T) {
+	t.Parallel()
+
+	var tracker SeqTracker
+	if gap, missing := tracker.Observe("stream-1", 1); gap || missing != 0 {
+		t.Errorf("first Observe on a zero tracker = (%v, %d), want (false, 0)", gap, missing)
+	}
+	if gap, missing := tracker.Observe("stream-1", 4); !gap || missing != 2 {
+		t.Errorf("gapped Observe on a zero tracker = (%v, %d), want (true, 2)", gap, missing)
+	}
+	if tracker.maxStreams != maxTrackedStreams {
+		t.Errorf("zero tracker maxStreams = %d, want the clamped ceiling %d", tracker.maxStreams, maxTrackedStreams)
+	}
+	if len(tracker.streams) != 1 {
+		t.Errorf("zero tracker holds %d streams, want the one observed", len(tracker.streams))
+	}
+}
+
+// TestSeqTrackerEvictsTheLeastRecentlySeenStream proves the eviction picks by
+// recency of observation, not by insertion order: a stream still receiving
+// frames keeps its slot while an idle one is dropped.
+func TestSeqTrackerEvictsTheLeastRecentlySeenStream(t *testing.T) {
+	t.Parallel()
+
+	tracker := NewSeqTracker(2)
+	tracker.Observe("stream-1", 1)
+	tracker.Observe("stream-2", 1)
+	// stream-1 is observed again, so stream-2 is now the least recently seen.
+	tracker.Observe("stream-1", 2)
+	tracker.Observe("stream-3", 1)
+
+	tracker.mu.Lock()
+	_, keptOne := tracker.streams["stream-1"]
+	_, keptTwo := tracker.streams["stream-2"]
+	_, keptThree := tracker.streams["stream-3"]
+	tracked := len(tracker.streams)
+	tracker.mu.Unlock()
+
+	if tracked != 2 {
+		t.Errorf("tracked streams = %d, want the ceiling of 2", tracked)
+	}
+	if !keptOne || !keptThree {
+		t.Errorf("tracked streams = [stream-1:%v stream-3:%v], want both kept", keptOne, keptThree)
+	}
+	if keptTwo {
+		t.Error("stream-2 is still tracked, want the least recently seen stream evicted")
+	}
+}

@@ -189,8 +189,12 @@ COUNT_METRICS: Final[frozenset[str]] = frozenset(
 )
 
 # Bytes, counts and the presence flag share one bound — never negative.
-# `process.present` carries a threshold only because the column is numeric; the
-# rule that uses it compares absence, not a number.
+# `process.present` is the presence metric: an alert rule for it compares
+# `absent` and stores no threshold at all, because `alert_rules.threshold` is
+# nullable and `ck_alert_rules_threshold_required_unless_absent` confines the
+# NULL to that comparison. A threshold therefore reaches this gate for it only
+# when a caller supplies one, and then it bounds a flag or a count, which can
+# never be negative.
 _NON_NEGATIVE_METRICS: Final[frozenset[str]] = (
     BYTE_METRICS | COUNT_METRICS | {PROCESS_PRESENT_METRIC}
 )
@@ -212,6 +216,9 @@ _IMAGE_REFERENCE_RULE: Final[str] = (
 )
 _IMAGE_REFERENCE_SEGMENT_RULE: Final[str] = (
     "image reference must not contain '.' or '..' or an empty path segment"
+)
+_IMAGE_REFERENCE_REPOSITORY_RULE: Final[str] = (
+    "image reference must name a repository after the registry host"
 )
 _REGISTRY_RULE: Final[str] = "image registry must be on the allowed registry list"
 _REVISION_RULE: Final[str] = (
@@ -349,6 +356,14 @@ def validate_image_reference(reference: str) -> str:
     ``:`` of what remains — and that cut is positional because the grammar
     admits ``:`` only as the tag separator and no ``/`` may follow it.
 
+    A reference may also not stop at the registry host: the name must go on to
+    a repository. The agent takes the first path segment as a registry host
+    when it carries a ``.`` or a ``:`` or equals ``localhost``, leaving an
+    empty repository, and refuses that reference as ``registry host without a
+    repository`` (``internal/docker/allowlist.go``). So ``docker.io`` and
+    ``docker.io:1.23`` are refused here too, mirroring that refusal, so nothing
+    passes this gate only to fail on every host.
+
     Note what this grammar does **not** admit: a registry carrying a port
     (``localhost:5000/app``), because ``:`` may appear only in the tag position
     after the name. Such a reference is rejected here rather than in
@@ -369,6 +384,9 @@ def validate_image_reference(reference: str) -> str:
     name = reference.split("@", 1)[0].partition(":")[0]
     if any(segment in ("", ".", "..") for segment in name.split("/")):
         _fail(ErrorCode.validation_error, _IMAGE_REFERENCE_SEGMENT_RULE)
+    head, separator, _ = name.partition("/")
+    if separator == "" and ("." in head or ":" in head or head == "localhost"):
+        _fail(ErrorCode.validation_error, _IMAGE_REFERENCE_REPOSITORY_RULE)
     return reference
 
 
@@ -487,16 +505,24 @@ def validate_threshold(metric: str, value: float) -> float:
     is any other non-numeric value, with that same validation error: a value
     that is not an ``int`` or a ``float`` would otherwise reach
     :func:`math.isfinite` and escape as a ``TypeError``, surfacing as a 500
-    instead of a 400. A non-finite value (``nan``, ``inf``) is refused because no
-    comparison against it can ever be false and the rule would fire forever. The
-    bound then follows the metric's unit: :data:`PERCENT_METRICS` must be within
-    0-100, :data:`BYTE_METRICS`, :data:`COUNT_METRICS` and
+    instead of a 400. An integer outside the float range (``10**400``) is
+    refused with that same validation error rather than escaping the conversion
+    as an ``OverflowError`` and surfacing as a 500 just the same. A non-finite
+    value (``nan``, ``inf``) is refused because no comparison against it can
+    ever be false and the rule would fire forever. The bound then follows the
+    metric's unit: :data:`PERCENT_METRICS` must be within 0-100,
+    :data:`BYTE_METRICS`, :data:`COUNT_METRICS` and
     :data:`PROCESS_PRESENT_METRIC` must be zero or greater. A metric outside
     those families is refused rather than given a bound nobody defined.
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         _fail(ErrorCode.validation_error, _FINITE_NUMBER_RULE)
-    threshold = float(value)
+    try:
+        threshold = float(value)
+    except OverflowError:
+        _fail(ErrorCode.validation_error, _FINITE_NUMBER_RULE)
+    if not math.isfinite(threshold):
+        _fail(ErrorCode.validation_error, _FINITE_NUMBER_RULE)
     if metric in PERCENT_METRICS:
         if not _MIN_PERCENT_THRESHOLD <= threshold <= _MAX_PERCENT_THRESHOLD:
             _fail(ErrorCode.validation_error, _PERCENT_THRESHOLD_RULE)

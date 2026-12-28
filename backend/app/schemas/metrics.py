@@ -15,7 +15,7 @@ other way, so nothing here imports the Influx, database, service or router
 layers.
 """
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -50,10 +50,17 @@ MetricResolution = Literal["raw", "5m", "1h"]
 # The timestamp is UTC-normalised on the way in, so a point cannot carry a
 # local offset the frontend would have to guess at. The value is a float
 # because every InfluxDB metric field is a float (plan 0.4.4) and an integral
-# value is coerced rather than rejected; a gap the store returns as null is
-# dropped by the query layer instead of travelling as a non-finite number,
-# which would serialise to JSON no browser can parse.
-SeriesPoint = tuple[UtcDatetime, float]
+# value is coerced rather than rejected.
+#
+# A non-finite float (NaN, Infinity) is refused at validation, on the value
+# element itself so a bare ``TypeAdapter(SeriesPoint)`` refuses it too: JSON
+# has no representation for a non-finite number, so pydantic would serialise
+# it as ``null`` in the value slot — a point the dashboard types as a number
+# and a browser reads as data the host never reported. A real gap is absent
+# from ``points`` instead, dropped where the series is read.
+_FiniteValue = Annotated[float, Field(allow_inf_nan=False)]
+
+SeriesPoint = tuple[UtcDatetime, _FiniteValue]
 
 
 class MetricSeries(BaseModel):
@@ -72,7 +79,7 @@ class MetricSeries(BaseModel):
     compromised host must not be able to steer a query by naming its interface.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     tag: dict[str, str] = Field(default_factory=dict)
     points: list[SeriesPoint] = Field(default_factory=list)
@@ -96,7 +103,7 @@ class MetricResponse(BaseModel):
     read as a quiet host.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     resolution: MetricResolution
     series: list[MetricSeries] = Field(default_factory=list)

@@ -1173,12 +1173,23 @@ def test_inventory_block_requires_a_hostname() -> None:
 @pytest.mark.parametrize("status", ["ok", "degraded", "down", "unknown"])
 def test_service_check_result_accepts_the_four_statuses(status: str) -> None:
     check = ServiceCheckResult.model_validate(
-        {"name": "http", "status": status, "latency_ms": 4.5, "detail": "connection_refused"}
+        {"name": "http", "status": status, "latency_ms": 4, "detail": "connection_refused"}
     )
 
     assert check.status == status
-    assert check.latency_ms == 4.5
+    assert check.latency_ms == 4
+    assert isinstance(check.latency_ms, int)
     assert check.detail == "connection_refused"
+
+
+@pytest.mark.parametrize("latency_ms", [12.5, 0.5])
+def test_service_check_result_refuses_a_fractional_latency(latency_ms: float) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ServiceCheckResult.model_validate({"name": "http", "latency_ms": latency_ms})
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [
+        ("int_from_float", ("latency_ms",))
+    ]
 
 
 @pytest.mark.parametrize("status", ["healthy", "OK", ""])

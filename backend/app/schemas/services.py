@@ -5,8 +5,19 @@
 (plan 0.7.3). The signature catalogue that names a discovered service is code
 rather than data (plan 0.4.4), so this module carries no create or edit model:
 administrator-defined checks belong to the host configuration contract as
-``ServiceCheckCreate``, and plan 0.7.3 exposes no probe trigger endpoint, so
-there is no probe-request model either.
+``ServiceCheckCreate``.
+
+The on-demand probe beside the periodic report's ``services[]`` is additive to
+plan 0.7.3's endpoint table rather than a row of it: plan 0.4.3 gives the agent
+an on-demand ``probe.run``, plan 0.7.5 gives the host Services screen "run an
+on-demand probe" as an action, and the op already travels as a one-shot
+``request`` in ``app.agent_hub.protocol.REQUEST_OPS``. What this module holds of
+that action is the result contract its trigger answers with,
+:class:`ServiceProbeResult`; the HTTP route that puts the probe on the host's
+control channel belongs to ``app.api.routes_services`` and lands with the router
+layer. No probe-request model is declared here, because what a probe carries —
+the check definition or the discovered service it addresses — is
+``app.services.discovery``'s to settle when that module exists.
 """
 
 from __future__ import annotations
@@ -20,6 +31,7 @@ from app.schemas.common import UtcDatetime
 __all__ = [
     "ServiceHealthEventRead",
     "ServiceHealthResponse",
+    "ServiceProbeResult",
     "ServiceRead",
     "ServiceStatus",
     "ServiceWithStatus",
@@ -122,3 +134,34 @@ class ServiceHealthResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     events: list[ServiceHealthEventRead] = Field(default_factory=list)
+
+
+class ServiceProbeResult(BaseModel):
+    """One check the agent's on-demand ``probe.run`` answered.
+
+    This is the result contract the probe trigger (plan 0.4.3, 0.7.5) answers
+    with, and it mirrors the agent's ``probe.Result`` field for field
+    (``agent/internal/probe/health.go``): ``name`` is the check's name, falling
+    back to its id, so a result is never anonymous in the dashboard; ``status``
+    is what the probe found; ``latency_ms`` is whole milliseconds from the start
+    of the attempt to its answer or its failure, sub-millisecond attempts
+    reporting 0 — the same integer contract as
+    :class:`ServiceHealthEventRead`, and absent only where the agent sent none —
+    a check it ran always carries a number, 0 for a sub-millisecond attempt;
+    ``detail`` is the probe's stable reason code and is empty whenever the
+    status is ``ok``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    # Required, not defaulted: the agent's probe never emits an empty status, so
+    # a result that carries none is malformed rather than an unprobed service. A
+    # probe emits ``ok``, ``degraded`` or ``down``; ``unknown`` is accepted for
+    # vocabulary parity with the rest of this module.
+    status: ServiceStatus
+    latency_ms: int | None = None
+    # The probe's own short text, held to the same rule as a health event's: it
+    # must never carry a credential or a full URL that embeds one, because it is
+    # rendered in the dashboard verbatim.
+    detail: str | None = None

@@ -67,11 +67,21 @@ Every answer is JSON with ``Content-Type: application/json; charset=utf-8`` and
 an accurate ``Content-Length``; no HTML error page is ever sent.  Error bodies
 are ``{"ok": false, "error": "<code>"}`` with an optional ``"detail"``; the
 codes are ``not_found``, ``method_not_allowed``, ``invalid_mode``,
-``payload_too_large``, ``forced_failure`` and ``ratelimited``.  A webhook POST
-or ``POST /_mode`` whose body is not framed by either ``Content-Length`` or a
-chunked ``Transfer-Encoding`` is read as empty, and its connection is closed
-after the answer, so bytes the client still sends can never be parsed as the
-next request on it.
+``payload_too_large``, ``forced_failure`` and ``ratelimited``.
+
+Request framing is repaired before any answer goes out, whichever route answers
+it: a route that does not read the request body - a 404, a 405, the control
+reads and the delete, ``GET /_mode`` - drains that body first when a
+``Content-Length`` within ``MAX_REQUEST_BYTES`` or a chunked
+``Transfer-Encoding`` frames it, so the connection can carry the next request.
+Where the body cannot be drained, the connection is closed after the answer with
+``Connection: close``: a body larger than the cap, a ``Content-Length`` that is
+not a plain digit count, two ``Content-Length`` headers, a ``Transfer-Encoding``
+this receiver cannot frame (anything but chunked), both framings at once, or no
+framing at all on a method that carries a body (``POST``, ``PUT``, ``PATCH``) -
+the last of which a webhook POST and ``POST /_mode`` read as empty.  Body bytes
+therefore never sit in a kept-alive connection's read buffer to be parsed as the
+next request, and a body-less ``GET`` or ``HEAD`` keeps its connection alive.
 
 The fail switch (``POST /_mode``)
 ---------------------------------
@@ -143,6 +153,12 @@ CONTROL_METHODS: dict[str, tuple[str, ...]] = {
     "/_recorded": ("GET", "DELETE"),
     "/_mode": ("GET", "POST"),
 }
+
+# Methods whose request carries a body as a matter of course.  One of these sent
+# with neither Content-Length nor a chunked Transfer-Encoding cannot be shown to
+# be empty, so a route that answers without reading it closes the connection
+# rather than leave bytes the client still sends to be parsed as a new request.
+BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 
 
 def _iso_millis(moment: datetime) -> str:
@@ -389,6 +405,11 @@ class StubHandler(BaseHTTPRequestHandler):
     # Lets an error path tell whether a response has already gone out.
     _response_started = False
 
+    # Whether the body of the request in hand has been consumed or its removal
+    # arranged: the routes that read a body set it through _read_body, and the
+    # rest are drained by _discard_body before their answer goes out.
+    _body_consumed = False
+
     @property
     def _state(self) -> StubState:
         return self.server.state
@@ -424,6 +445,7 @@ class StubHandler(BaseHTTPRequestHandler):
         raw_path = self.path
         path = raw_path.split("?", 1)[0]
         self._response_started = False
+        self._body_consumed = False
         result = _Result(500, 0)
 
         try:
@@ -578,6 +600,38 @@ class StubHandler(BaseHTTPRequestHandler):
 
     # -- request bodies ----------------------------------------------------
 
+    def _discard_body(self) -> None:
+        """Leave the connection framed when a route answers without reading its body.
+
+        Only two routes read a body (a webhook POST and ``POST /_mode``); every
+        other answer - 404, 405, the control reads, ``GET /_mode`` - goes out
+        with the request's body still in ``rfile``.  On an HTTP/1.1 keep-alive
+        connection those bytes would be parsed as the next request, so the body
+        is drained before the answer when its framing allows it, and the
+        connection is closed when it does not.
+
+        A connection already closing needs neither: the client gets no second
+        request on it, and ``send_error``'s answers (a malformed request line,
+        say) arrive here without a parsed header block to inspect.
+        """
+        if self.close_connection:
+            return
+        transfer_encoding = self.headers.get("Transfer-Encoding", "").lower()
+        if (
+            "chunked" in transfer_encoding
+            or self.headers.get("Content-Length") is not None
+        ):
+            # A framed body is drained within MAX_REQUEST_BYTES - a length of zero
+            # reads nothing - and _read_body closes the connection for every
+            # framing it cannot read or bound.  The drained bytes are dropped.
+            self._read_body()
+            return
+        if self.command in BODY_METHODS:
+            # Nothing frames a body, and this method carries one: the framing is
+            # missing rather than the body - close, because a client that did send
+            # one leaves it where the next request line is read from.
+            self.close_connection = True
+
     def _read_body(self) -> tuple[bytes, tuple[int, dict[str, Any]] | None]:
         """Read the request body, bounded by MAX_REQUEST_BYTES.
 
@@ -589,10 +643,36 @@ class StubHandler(BaseHTTPRequestHandler):
         unframed case included: a body with neither Content-Length nor a chunked
         Transfer-Encoding is empty, and anything a client still sends after the
         header block would otherwise be parsed as the next request on a kept-alive
-        connection.
+        connection.  Two Content-Length headers are refused as the smuggling
+        shape they are: which of them frames this message is in dispute.
+
+        The request's framing is accounted for from here on - its body is read or
+        the connection is closing - so the answer that follows does not drain it
+        again.
         """
-        raw_length = self.headers.get("Content-Length")
-        transfer_encoding = self.headers.get("Transfer-Encoding", "").lower()
+        self._body_consumed = True
+        declared_lengths = self.headers.get_all("Content-Length") or []
+        raw_length = declared_lengths[0] if declared_lengths else None
+        # Every Transfer-Encoding field counts, not just the first: which coding
+        # frames the body is the peers' shared assumption about this message, and
+        # reading only the first header could disagree with the sender's proxy.
+        transfer_encoding = ", ".join(
+            self.headers.get_all("Transfer-Encoding") or []
+        ).lower()
+
+        if len(declared_lengths) > 1:
+            # Two Content-Length headers are the same smuggling shape as
+            # Content-Length together with Transfer-Encoding: the two ends can
+            # disagree about where this message ends.  Refuse it and close.
+            self.close_connection = True
+            return b"", (
+                400,
+                {
+                    "ok": False,
+                    "error": "bad_request",
+                    "detail": "more than one Content-Length given",
+                },
+            )
 
         if "chunked" in transfer_encoding:
             if raw_length is not None:
@@ -608,6 +688,19 @@ class StubHandler(BaseHTTPRequestHandler):
                 )
             return self._read_chunked()
 
+        if transfer_encoding:
+            # A Transfer-Encoding this receiver cannot frame a body with leaves it
+            # unable to say where the message ends: refuse and close.
+            self.close_connection = True
+            return b"", (
+                400,
+                {
+                    "ok": False,
+                    "error": "bad_request",
+                    "detail": "unsupported Transfer-Encoding",
+                },
+            )
+
         if raw_length is None:
             # Nothing frames this body, so it is empty - but closing after the
             # answer keeps any bytes the client still sends from being parsed as
@@ -615,19 +708,8 @@ class StubHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return b"", None
 
-        try:
-            length = int(raw_length)
-        except ValueError:
-            self.close_connection = True
-            return b"", (
-                400,
-                {
-                    "ok": False,
-                    "error": "bad_request",
-                    "detail": f"invalid Content-Length {raw_length!r}",
-                },
-            )
-        if length < 0:
+        stripped_length = raw_length.strip()
+        if stripped_length.startswith("-"):
             self.close_connection = True
             return b"", (
                 400,
@@ -637,6 +719,19 @@ class StubHandler(BaseHTTPRequestHandler):
                     "detail": "negative Content-Length",
                 },
             )
+        # Content-Length is 1*DIGIT: "+5", "5_0" or a non-ASCII digit may read as a
+        # number to int() while another peer reads the message differently.
+        if not (stripped_length.isascii() and stripped_length.isdigit()):
+            self.close_connection = True
+            return b"", (
+                400,
+                {
+                    "ok": False,
+                    "error": "bad_request",
+                    "detail": f"invalid Content-Length {raw_length!r}",
+                },
+            )
+        length = int(stripped_length)
         if length > MAX_REQUEST_BYTES:
             # The body is left unread, so the connection cannot carry a second
             # request: answer 413 with Connection: close and stop reading.
@@ -713,7 +808,13 @@ class StubHandler(BaseHTTPRequestHandler):
         client pools keep-alive connections, and a response without a length
         leaves it waiting for a body that never comes.  A HEAD answer sends the
         GET headers and no body.
+
+        A request whose body no route read is drained or its connection closed
+        here, before the headers are written, so the decision reaches the
+        Connection header this method emits.
         """
+        if not self._body_consumed:
+            self._discard_body()
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         include_body = getattr(self, "command", None) != "HEAD"
         self._response_started = True

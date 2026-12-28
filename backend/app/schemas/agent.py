@@ -298,16 +298,20 @@ class InventoryBlock(BaseModel):
 class ServiceCheckResult(BaseModel):
     """The outcome of one health check the agent ran against a service.
 
-    ``latency_ms`` is ``None`` when no attempt produced a measurement, and
-    ``detail`` carries a stable reason code rather than prose. ``status``
-    defaults to ``unknown`` so a check that did not run is never read as ``ok``.
+    ``latency_ms`` is whole milliseconds, the unit the agent's probe publishes
+    (``int64`` ms, sub-millisecond attempts report 0 — plan 0.4.2) and the one
+    ``services_health_events.latency_ms`` stores as an INTEGER column (plan
+    0.7.2), so a fractional value is refused rather than losing its fraction.
+    It is ``None`` when no attempt produced a measurement. ``detail`` carries a
+    stable reason code rather than prose. ``status`` defaults to ``unknown`` so
+    a check that did not run is never read as ``ok``.
     """
 
     model_config = ConfigDict(extra="ignore")
 
     name: str
     status: Literal["ok", "degraded", "down", "unknown"] = "unknown"
-    latency_ms: float | None = None
+    latency_ms: int | None = None
     detail: str | None = None
 
 

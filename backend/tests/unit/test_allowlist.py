@@ -245,6 +245,28 @@ def test_image_reference_refuses_a_defective_path_segment(reference: str) -> Non
 @pytest.mark.parametrize(
     "reference",
     [
+        "docker.io",
+        "docker.io:1.23",
+        "index.docker.io",
+        "registry-1.docker.io",
+        "localhost",
+        "localhost:5000",
+        "ghcr.io",
+        "my.registry:5000",
+    ],
+)
+def test_image_reference_refuses_a_reference_that_names_only_a_registry(reference: str) -> None:
+    for validator in (validate_image_reference, validate_registry):
+        error = _rejection(validator, reference)
+        assert error.code is ErrorCode.validation_error
+        assert error.status_code == 400
+        assert error.message == "image reference must name a repository after the registry host"
+        assert reference not in error.message
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
         "nginx;rm",
         "nginx rm",
         "nginx$HOME",
@@ -411,6 +433,8 @@ def test_unit_name_refuses_anything_else(unit: str) -> None:
         float("nan"),
         float("inf"),
         float("-inf"),
+        10**400,
+        -(10**400),
     ],
 )
 def test_threshold_refuses_a_non_numeric_boolean_or_non_finite_value(value: object) -> None:

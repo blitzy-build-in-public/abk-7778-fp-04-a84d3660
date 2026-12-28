@@ -5,8 +5,9 @@
 width (plan 0.4.4 — ``raw`` up to 6 hours, ``5m`` up to 30 days, ``1h`` beyond) and
 echoes it, and the caller supplies no ``step``. Both literal vocabularies are closed
 — ``cpu_total`` and ``network`` are invalid input, not aliases — the response and
-series models are closed (``extra="forbid"``), and every point is a two-element pair
-whose timestamp is timezone-aware and normalised to UTC and whose value is a float.
+series models are closed (``extra="forbid"``) and refuse non-finite values
+(``allow_inf_nan=False``), and every point is a two-element pair whose timestamp is
+timezone-aware and normalised to UTC and whose value is a finite float.
 """
 
 from __future__ import annotations
@@ -134,6 +135,21 @@ def test_series_point_refuses_a_malformed_wire_array(payload: str) -> None:
         POINT_ADAPTER.validate_json(payload)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="inf"),
+        pytest.param(float("-inf"), id="-inf"),
+    ],
+)
+def test_series_point_refuses_a_non_finite_value(value: float) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        POINT_ADAPTER.validate_python((FIRST_AT, value))
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [("finite_number", (1,))]
+
+
 def test_metric_series_defaults_to_no_tags_and_no_points() -> None:
     first = MetricSeries()
     second = MetricSeries()
@@ -212,6 +228,31 @@ def test_metric_series_refuses_a_malformed_point_in_its_list() -> None:
     errors = excinfo.value.errors()
     assert errors[0]["type"] == "float_parsing"
     assert errors[0]["loc"] == ("points", 0, 1)
+
+
+def test_metric_models_refuse_a_non_finite_value() -> None:
+    assert MetricSeries.model_config["allow_inf_nan"] is False
+    assert MetricResponse.model_config["allow_inf_nan"] is False
+
+    for value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValidationError) as series_excinfo:
+            MetricSeries.model_validate({"points": [[FIRST_AT, value]]})
+
+        assert [(e["type"], e["loc"]) for e in series_excinfo.value.errors()] == [
+            ("finite_number", ("points", 0, 1))
+        ]
+
+        with pytest.raises(ValidationError) as response_excinfo:
+            MetricResponse.model_validate(
+                {"resolution": "raw", "series": [{"points": [[FIRST_AT, value]]}]}
+            )
+
+        assert [(e["type"], e["loc"]) for e in response_excinfo.value.errors()] == [
+            ("finite_number", ("series", 0, "points", 0, 1))
+        ]
+
+    finite = MetricSeries(points=[(FIRST_AT, 41.2)])
+    assert json.loads(finite.model_dump_json())["points"] == [["2026-05-04T10:15:30Z", 41.2]]
 
 
 @pytest.mark.parametrize("resolution", ["raw", "5m", "1h"])

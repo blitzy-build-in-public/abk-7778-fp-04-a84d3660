@@ -13,10 +13,12 @@ seconds).
 How the graph is derived
 ------------------------
 Ingest hands every accepted report's inventory to :func:`record_inventory`, which
-keeps it in memory. :func:`refresh` reads the ``hosts`` table and builds the
-snapshot from the two together. Every address a host reports on one of its
-interfaces becomes a key that resolves a connection's remote address back to a
-host id; loopback and link-local addresses stay out of that map, and an address
+keeps it in memory, and :func:`latest_inventory` is the public read of that cache
+for a caller that needs an agent-reported fact carrying no column — the size of a
+configured log source, for one. :func:`refresh` reads the ``hosts`` table and
+builds the snapshot from the two together. Every address a host reports on one of
+its interfaces becomes a key that resolves a connection's remote address back to
+a host id; loopback and link-local addresses stay out of that map, and an address
 two hosts both claim is dropped rather than guessed at, so a connection is never
 drawn to the wrong host. A connection whose remote address matches no host
 becomes an external leaf — a node carrying the address and port only, with no
@@ -74,6 +76,7 @@ __all__ = [
     "STALE_AFTER_INTERVALS",
     "STALE_AFTER_REFRESHES",
     "forget_host",
+    "latest_inventory",
     "record_inventory",
     "refresh",
     "reset_topology",
@@ -196,6 +199,26 @@ def record_inventory(
             _meta.pop(evicted, None)
     except Exception as error:  # ingest must survive any cache failure
         logger.debug("topology inventory skipped (%s)", type(error).__name__)
+
+
+def latest_inventory(host_id: str) -> InventoryBlock | None:
+    """Return the latest inventory :func:`record_inventory` stored for a host.
+
+    This is the read a caller that needs an agent-reported fact carrying no column
+    — the size of a configured log source, for one — uses instead of reaching into
+    the cache. It returns ``None`` for a host that has not reported since the
+    process started, and for an empty or non-string id, exactly as
+    :func:`record_inventory` refuses those: it never raises, and it does not
+    change the cache's recency ordering, so reading one host cannot make another
+    the next eviction candidate.
+
+    Process-local, like the rest of the cache: what it holds is the last accepted
+    report ingest handed to :func:`record_inventory` in this process, and
+    :func:`forget_host` and :func:`reset_topology` clear it.
+    """
+    if not isinstance(host_id, str) or not host_id:
+        return None
+    return _inventories.get(host_id)
 
 
 def forget_host(host_id: str) -> None:

@@ -13,7 +13,10 @@ closed (``extra="forbid"``), so a member the contract does not declare is refuse
 dropped — including ``registered_at`` on a host row and any token-digest field on the two models
 that carry a secret. ``HostRead.labels`` has no NULL: an absent key defaults to ``{}``, an explicit
 null is refused, and the ORM's label rows are folded into that same mapping. And a rejected value
-is never echoed in the message, which is what every rule constant in the module promises.
+is never echoed in the message, which is what every rule constant in the module promises. The two
+write responses of the log-source and service-check routes nest the same read row their list
+routes return under plan 0.7.3's ``{source}`` and ``{check}`` keys — the shape the dashboard
+client reads — and refuse a flat row.
 
 The host-name validator re-raises the allowlist's rule text as a ``ValueError`` for FastAPI to
 render, and it is the only judge: both request models publish the rule on the JSON schema as a
@@ -46,9 +49,11 @@ from app.schemas.hosts import (
     HostUpdate,
     LogSourceCreate,
     LogSourceRead,
+    LogSourceResponse,
     LogSourceUpdate,
     ServiceCheckCreate,
     ServiceCheckRead,
+    ServiceCheckResponse,
     ServiceCheckUpdate,
 )
 from app.security import allowlist as security_allowlist
@@ -1304,6 +1309,79 @@ def test_a_service_check_row_requires_every_non_nullable_column(member: str) -> 
     assert _locations(excinfo) == [("missing", (member,))]
 
 
+# ------------------------------------------------- log-source and service-check write responses
+
+# The two write-response wrappers of plan 0.7.3, each with the key it nests the read row under
+# and a row carrying every member the read model declares, so the round trip is exact.
+_WRITE_WRAPPERS: list[tuple[type[BaseModel], str, dict[str, object]]] = [
+    (LogSourceResponse, "source", _log_source_row(last_seen_size=48_213)),
+    (ServiceCheckResponse, "check", _service_check_row()),
+]
+
+
+@pytest.mark.parametrize(
+    ("model", "key", "row"),
+    _WRITE_WRAPPERS,
+    ids=[model.__name__ for model, _, _ in _WRITE_WRAPPERS],
+)
+def test_a_write_response_nests_the_read_row_under_its_wrapper_key(
+    model: type[BaseModel], key: str, row: dict[str, object]
+) -> None:
+    """The wrapper is the same read row one level down, under the key the client reads."""
+    response = model.model_validate({key: row})
+
+    assert list(model.model_fields) == [key]
+    assert response.model_dump() == {key: row}
+
+
+@pytest.mark.parametrize(
+    ("model", "key", "row"),
+    _WRITE_WRAPPERS,
+    ids=[model.__name__ for model, _, _ in _WRITE_WRAPPERS],
+)
+def test_a_write_response_requires_its_wrapper_key(
+    model: type[BaseModel], key: str, row: dict[str, object]
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        model.model_validate({})
+
+    assert _locations(excinfo) == [("missing", (key,))]
+
+
+@pytest.mark.parametrize(
+    ("model", "key", "row"),
+    _WRITE_WRAPPERS,
+    ids=[model.__name__ for model, _, _ in _WRITE_WRAPPERS],
+)
+def test_a_write_response_refuses_the_flat_read_row(
+    model: type[BaseModel], key: str, row: dict[str, object]
+) -> None:
+    """Closed at both levels: a flat row is a missing wrapper key plus forbidden members."""
+    with pytest.raises(ValidationError) as excinfo:
+        model.model_validate(row)
+
+    assert set(_locations(excinfo)) == {("missing", (key,))} | {
+        ("extra_forbidden", (member,)) for member in row
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "key", "row"),
+    _WRITE_WRAPPERS,
+    ids=[model.__name__ for model, _, _ in _WRITE_WRAPPERS],
+)
+def test_a_write_response_refuses_a_top_level_member_it_does_not_declare(
+    model: type[BaseModel], key: str, row: dict[str, object]
+) -> None:
+    """The sibling wrapper's key is refused too: ``{source}`` is not a ``{check}`` body."""
+    sibling_key = "check" if key == "source" else "source"
+
+    with pytest.raises(ValidationError) as excinfo:
+        model.model_validate({key: row, sibling_key: row})
+
+    assert _locations(excinfo) == [("extra_forbidden", (sibling_key,))]
+
+
 # ------------------------------------------------------------------------- the module surface
 
 # One valid payload per declared model. The table is the suite's coverage ledger: every model the
@@ -1323,9 +1401,11 @@ _MODEL_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
     ),
     (LogSourceUpdate, {"enabled": False}),
     (LogSourceRead, _log_source_row()),
+    (LogSourceResponse, {"source": _log_source_row()}),
     (ServiceCheckCreate, {"kind": "tcp", "target": "10.0.0.5", "port": 5432}),
     (ServiceCheckUpdate, {"interval_seconds": 30}),
     (ServiceCheckRead, _service_check_row()),
+    (ServiceCheckResponse, {"check": _service_check_row()}),
 ]
 
 

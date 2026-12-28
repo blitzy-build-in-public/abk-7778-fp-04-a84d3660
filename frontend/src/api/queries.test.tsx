@@ -170,7 +170,7 @@ const RAW_SERIES: MetricResponse = {
   resolution: 'raw',
   series: [
     {
-      tag: { host_id: HOST_ID, cpu: 'cpu-total' },
+      tag: { cpu: 'cpu-total' },
       points: [
         ['2026-05-04T10:15:00.000Z', 12.5],
         ['2026-05-04T10:15:30.000Z', 42.5],
@@ -182,7 +182,7 @@ const RAW_SERIES: MetricResponse = {
 /** A second series, so a range change is visible in the assertion. */
 const ROLLED_SERIES: MetricResponse = {
   resolution: '5m',
-  series: [{ tag: { host_id: HOST_ID, cpu: 'cpu-total' }, points: [['2026-05-04T10:15:00.000Z', 61]] }],
+  series: [{ tag: { cpu: 'cpu-total' }, points: [['2026-05-04T10:15:00.000Z', 61]] }],
 };
 
 /** The stub answer of a metric read. */

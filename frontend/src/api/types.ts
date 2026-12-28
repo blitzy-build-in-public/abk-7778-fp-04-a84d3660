@@ -148,12 +148,16 @@ export interface StreamEnvelopeBase {
   seq: number;
 }
 
-/** `host.status` payload: a host's liveness or lifecycle state changed. */
+/**
+ * `host.status` payload: a host's liveness or lifecycle state changed. The
+ * envelope carries `host_id`, the host's new `status` and `since` — the
+ * instant the new state began — and nothing else: no `name`, no metric, no
+ * `last_report_at` (plan 0.4.5).
+ */
 export interface HostStatusPayload {
   host_id: string;
-  name: string;
   status: HostStatus;
-  last_report_at: string | null;
+  since: string;
 }
 
 /** `host.metric_summary` payload: the four families' headline values for one host. */
@@ -410,9 +414,14 @@ export type MetricResolution = 'raw' | '5m' | '1h';
 export type SeriesPoint = [string, number];
 
 /**
- * One time series of `GET /api/v1/hosts/{id}/metrics`. `tag` carries the
- * InfluxDB tags that identify it (plan 0.4.2): `host_id` on every family, plus
- * `cpu=cpu-total` on cpu, `device`/`path`/`fstype` on disk and `interface` on net.
+ * One time series of `GET /api/v1/hosts/{id}/metrics`. `tag` echoes only the
+ * family's tag columns (plan 0.4.2): `{"cpu": "cpu-total"}` for cpu,
+ * `device`/`path`/`fstype` per filesystem for disk, `interface` per interface
+ * for net, and `{}` for mem, the whole-host series. `host_id` is absent
+ * because the read is already scoped to one host. Records are grouped per
+ * `_field`, so a cpu read answers one series per field under the single
+ * `cpu=cpu-total` tag, and the response carries no field name to tell them
+ * apart (plan 0.7.3).
  */
 export interface MetricSeries {
   tag: Record<string, string>;

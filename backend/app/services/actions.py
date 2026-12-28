@@ -30,14 +30,17 @@ NULL and completed here when it ends. ``app.services.audit`` has no completion
 entry point, and the end of a session happens long after the request that started
 it has committed, so the update is issued from here against ``host_actions``
 directly, in the caller's transaction when one is supplied and in a transaction of
-its own otherwise. A refusal writes ``denied`` and raises: the router renders the
-uniform error envelope from the same ``AppError``. What an operator types into a
-terminal is never recorded — its row carries the session, the geometry, the
-duration and the reason it ended (plan 0.4.3).
+its own otherwise. A refusal writes ``denied`` and raises: the row is committed
+before the error propagates — ``get_session`` rolls the request's transaction back
+on it — and the router renders the uniform error envelope from the same
+``AppError``. What an operator types into a terminal is never recorded — its row
+carries the session, the geometry, the duration and the reason it ended (plan
+0.4.3).
 
 **A missing agent is an answer, not an error page.** ``agent_offline`` (503)
 propagates untouched, so a container surface reports "runtime unavailable" while
-the rest of the host keeps working (plan 0.3.3), and the failure is audited.
+the rest of the host keeps working (plan 0.3.3), and the failure is audited and
+committed before it propagates.
 
 The session map and the container-listing cache are module state, single-process by
 design (plan 0.9.2): the agent control channel, the realtime hub and this map are
@@ -557,6 +560,73 @@ async def _finish_audit(
         logger.warning("audit row %s could not be completed (%s)", audit_id, type(failure).__name__)
 
 
+async def _deny(
+    session: AsyncSession,
+    *,
+    actor: User,
+    host: Host,
+    action: str,
+    args: Mapping[str, Any],
+    reason: str,
+    moment: datetime,
+) -> None:
+    """Record a refusal as ``denied`` and commit it before the refusal is raised.
+
+    The commit is deliberate: ``app.db.session.get_session`` rolls the request's
+    transaction back on the way out, so a denial left uncommitted would vanish and
+    the audit trail would show no evidence the gate held. Nothing else is pending
+    in the request's transaction on a refusal path — the refusal is the whole of
+    what the request did — so the commit preserves exactly the row that records the
+    refusal the operator experienced.
+    """
+    await record_denied(
+        session,
+        actor=actor,
+        host=host,
+        action=action,
+        args=args,
+        reason=reason,
+        now=moment,
+    )
+    await session.commit()
+
+
+async def _record_failure(
+    session: AsyncSession,
+    *,
+    actor: User,
+    host: Host,
+    action: str,
+    args: Mapping[str, Any],
+    error: str,
+    moment: datetime,
+    started_monotonic: float,
+) -> None:
+    """Record a failed action as ``error`` and commit it before the error is raised.
+
+    The commit is here for the same reason as on the refusal path:
+    ``app.db.session.get_session`` rolls the request's transaction back on any
+    exception, so an ``error`` row written before the raise would otherwise vanish
+    and the audit trail would show no evidence the action was attempted. Nothing
+    else is pending in the request's transaction when an action fails before it
+    starts — the failure row is the whole of what the request did — so the commit
+    preserves exactly the row that records the failure the operator experienced.
+    """
+    await record(
+        session,
+        actor=actor,
+        host=host,
+        action=action,
+        args=args,
+        result=ActionResult.error.value,
+        error=error,
+        started_at=moment,
+        duration_ms=_elapsed_ms(started_monotonic),
+        now=moment,
+    )
+    await session.commit()
+
+
 # --------------------------------------------------------------------- containers
 
 
@@ -625,19 +695,19 @@ async def container_action(
        anything else — ``exec``, ``create``, ``remove`` — is refused before an
        audit row, a listing or a frame exists.
     2. The id must have Docker's own alphabet and length; the refusal is recorded
-       as ``denied`` and raises.
+       as ``denied``, committed and raises.
     3. The id must name a container *that host* just listed. A miss is recorded as
-       ``denied`` and answers ``not_found``, and no frame is sent, so an operator
-       cannot reach a container on another host by guessing its id.
+       ``denied``, committed and answers ``not_found``, and no frame is sent, so an
+       operator cannot reach a container on another host by guessing its id.
     4. Only then is the verb sent, carrying the full id the listing returned rather
        than the operator's spelling of it.
 
     An agent that is offline, refuses, or does not answer within
-    ``CONTAINER_REQUEST_TIMEOUT`` is audited as ``error`` with the redacted message
-    and the failure is re-raised unchanged, so the router answers exactly what a
-    listing on that host would answer. The response carries the container as the
-    agent now reports it plus the id of the ``host_actions`` row that records the
-    action.
+    ``CONTAINER_REQUEST_TIMEOUT`` is audited as ``error`` with the redacted
+    message, and the row is committed; the failure is re-raised unchanged, so the
+    router answers exactly what a listing on that host would answer. The response
+    carries the container as the agent now reports it plus the id of the
+    ``host_actions`` row that records the action.
     """
     verb = ACTION_VERBS.get(action) if isinstance(action, str) else None
     if verb is None:
@@ -654,14 +724,14 @@ async def container_action(
     try:
         validated_id = validate_container_id(candidate)
     except AppError:
-        await record_denied(
+        await _deny(
             session,
             actor=actor,
             host=host,
             action=audit_action,
             args={"container_id": _clip(candidate)},
             reason="invalid_container_id",
-            now=moment,
+            moment=moment,
         )
         raise
 
@@ -671,28 +741,26 @@ async def container_action(
         # The listing itself could not be read — the agent is gone or its runtime
         # is unavailable. The action never reached the host, and the operator learns
         # why from the same error a listing would have raised.
-        await record(
+        await _record_failure(
             session,
             actor=actor,
             host=host,
             action=audit_action,
             args={"action": action, "container_id": validated_id},
-            result=ActionResult.error.value,
             error=failure.message,
-            started_at=moment,
-            duration_ms=_elapsed_ms(started_monotonic),
-            now=moment,
+            moment=moment,
+            started_monotonic=started_monotonic,
         )
         raise
     if container is None:
-        await record_denied(
+        await _deny(
             session,
             actor=actor,
             host=host,
             action=audit_action,
             args={"action": action, "container_id": validated_id},
             reason="container_not_on_host",
-            now=moment,
+            moment=moment,
         )
         raise AppError(
             code=ErrorCode.not_found,
@@ -709,17 +777,15 @@ async def container_action(
             timeout=CONTAINER_REQUEST_TIMEOUT,
         )
     except AppError as failure:
-        await record(
+        await _record_failure(
             session,
             actor=actor,
             host=host,
             action=audit_action,
             args=args,
-            result=ActionResult.error.value,
             error=failure.message,
-            started_at=moment,
-            duration_ms=_elapsed_ms(started_monotonic),
-            now=moment,
+            moment=moment,
+            started_monotonic=started_monotonic,
         )
         raise
 
@@ -920,41 +986,42 @@ async def pull_image(
     grammar (:func:`app.security.allowlist.validate_image_reference`, which also
     refuses whitespace, ``;``, ``$`` and a backtick) and the registry it names must
     be on the allowlist (:func:`app.security.allowlist.validate_registry`). Either
-    refusal is recorded as ``denied`` and raises, so an image reference carrying
-    shell text is refused here *and* audited as denied rather than reaching the
-    host (plan 0.4.8 feature 3). The agent's own allowlist re-checks both.
+    refusal is recorded as ``denied``, committed and raises, so an image reference
+    carrying shell text is refused here *and* audited as denied rather than
+    reaching the host (plan 0.4.8 feature 3). The agent's own allowlist re-checks
+    both.
 
     The audit row is opened here, with ``duration_ms`` NULL, and completed by the
     returned session when the pull ends: one row per pull, ending with the digest
-    the daemon resolved the reference to (plan 0.4.3). An agent that is offline
-    is recorded as ``error`` and answers ``agent_offline``.
+    the daemon resolved the reference to (plan 0.4.3). An agent that is offline is
+    recorded as ``error``, committed, and answers ``agent_offline``.
     """
     moment = _now(now)
     candidate = reference if isinstance(reference, str) else ""
     try:
         validated = validate_image_reference(candidate)
     except AppError:
-        await record_denied(
+        await _deny(
             session,
             actor=actor,
             host=host,
             action="image.pull",
             args={"reference": _clip(candidate)},
             reason="invalid_image_reference",
-            now=moment,
+            moment=moment,
         )
         raise
     try:
         validate_registry(validated, _registry_allowlist())
     except AppError:
-        await record_denied(
+        await _deny(
             session,
             actor=actor,
             host=host,
             action="image.pull",
             args={"reference": validated},
             reason="registry_not_allowed",
-            now=moment,
+            moment=moment,
         )
         raise
 
@@ -965,17 +1032,15 @@ async def pull_image(
             host.id, stream_open_frame(OP_DOCKER_PULL, {"reference": validated})
         )
     except AppError as failure:
-        await record(
+        await _record_failure(
             session,
             actor=actor,
             host=host,
             action="image.pull",
             args=args,
-            result=ActionResult.error.value,
             error=failure.message,
-            started_at=moment,
-            duration_ms=_elapsed_ms(started_monotonic),
-            now=moment,
+            moment=moment,
+            started_monotonic=started_monotonic,
         )
         raise
 
@@ -1067,10 +1132,12 @@ async def open_container_logs(
 
     The container id goes through the same two gates a lifecycle action does — the
     allowlist's alphabet and length, then presence in *that host's* listing — before
-    the ``docker.logs`` frame exists. ``tail`` is bounded to
+    the ``docker.logs`` frame exists, and a refusal at either gate is recorded as
+    ``denied`` and committed before it is raised. ``tail`` is bounded to
     ``CONTAINER_LOG_TAIL_DEFAULT``-``CONTAINER_LOG_TAIL_MAX`` lines so a drawer
     cannot ask the agent to serialise a whole log file, and ``follow`` is a plain
-    boolean.
+    boolean. A listing or a stream the host cannot answer is recorded as ``error``
+    and committed before the error propagates.
 
     The audit row is opened here, with ``duration_ms`` NULL and the container id,
     tail and follow arguments, and completed by :meth:`ContainerLogSession.aclose`
@@ -1084,14 +1151,14 @@ async def open_container_logs(
     try:
         validated_id = validate_container_id(candidate)
     except AppError:
-        await record_denied(
+        await _deny(
             session,
             actor=actor,
             host=host,
             action="container.logs",
             args={"container_id": _clip(candidate)},
             reason="invalid_container_id",
-            now=moment,
+            moment=moment,
         )
         raise
     bounded_tail = _bounded_tail(tail)
@@ -1100,28 +1167,26 @@ async def open_container_logs(
     try:
         container = await _listed_container(session, host, validated_id, now=moment)
     except AppError as failure:
-        await record(
+        await _record_failure(
             session,
             actor=actor,
             host=host,
             action="container.logs",
             args={"container_id": validated_id, "follow": following, "tail": bounded_tail},
-            result=ActionResult.error.value,
             error=failure.message,
-            started_at=moment,
-            duration_ms=_elapsed_ms(started_monotonic),
-            now=moment,
+            moment=moment,
+            started_monotonic=started_monotonic,
         )
         raise
     if container is None:
-        await record_denied(
+        await _deny(
             session,
             actor=actor,
             host=host,
             action="container.logs",
             args={"container_id": validated_id, "follow": following, "tail": bounded_tail},
             reason="container_not_on_host",
-            now=moment,
+            moment=moment,
         )
         raise AppError(
             code=ErrorCode.not_found,
@@ -1140,17 +1205,15 @@ async def open_container_logs(
             ),
         )
     except AppError as failure:
-        await record(
+        await _record_failure(
             session,
             actor=actor,
             host=host,
             action="container.logs",
             args=args,
-            result=ActionResult.error.value,
             error=failure.message,
-            started_at=moment,
-            duration_ms=_elapsed_ms(started_monotonic),
-            now=moment,
+            moment=moment,
+            started_monotonic=started_monotonic,
         )
         raise
 
@@ -1230,7 +1293,10 @@ async def open_terminal(
     enforced by the route that calls in (plan 0.4.3 makes a shell an operator
     action) and again here, because this is the module that builds the frame; the
     per-host ceiling is enforced here alone, and the third concurrent session on
-    one host is refused with ``conflict`` carrying ``max_sessions``.
+    one host is refused with ``conflict`` carrying ``max_sessions``. Each of those
+    refusals is recorded as ``denied`` and committed before it is raised, and an
+    offline agent or a shell that cannot open is recorded as ``error`` and
+    committed the same way.
 
     The ticket minted for the session is bound to the session id (plan 0.4.5), so
     ``/api/v1/terminals/{session_id}`` cannot be joined by another user who holds
@@ -1248,14 +1314,14 @@ async def open_terminal(
     moment = _now(now)
     started_monotonic = _monotonic()
     if not _may_open_terminal(actor):
-        await record_denied(
+        await _deny(
             session,
             actor=actor,
             host=host,
             action="terminal.session",
             args={"cols": cols, "rows": rows},
             reason="insufficient_role",
-            now=moment,
+            moment=moment,
         )
         raise AppError(code=ErrorCode.forbidden, message=_OPERATOR_RULE, status_code=403)
     cols_value = _geometry(cols, low=PTY_MIN_COLS, high=PTY_MAX_COLS)
@@ -1263,14 +1329,14 @@ async def open_terminal(
 
     async with _sessions_lock():
         if _host_session_count(host.id) >= PTY_MAX_SESSIONS_PER_HOST:
-            await record_denied(
+            await _deny(
                 session,
                 actor=actor,
                 host=host,
                 action="terminal.session",
                 args={"cols": cols_value, "rows": rows_value},
                 reason="session_limit_reached",
-                now=moment,
+                moment=moment,
             )
             raise AppError(
                 code=ErrorCode.conflict,
@@ -1279,17 +1345,15 @@ async def open_terminal(
                 details={"max_sessions": PTY_MAX_SESSIONS_PER_HOST},
             )
         if not registry.is_connected(host.id):
-            await record(
+            await _record_failure(
                 session,
                 actor=actor,
                 host=host,
                 action="terminal.session",
                 args={"cols": cols_value, "rows": rows_value},
-                result=ActionResult.error.value,
                 error=_AGENT_OFFLINE_RULE,
-                started_at=moment,
-                duration_ms=_elapsed_ms(started_monotonic),
-                now=moment,
+                moment=moment,
+                started_monotonic=started_monotonic,
             )
             raise AppError(
                 code=ErrorCode.agent_offline,
@@ -1326,17 +1390,15 @@ async def open_terminal(
             # The ticket is worth nothing once the shell it was minted for never
             # opened, so it is dropped rather than left to expire on its own.
             await tickets.revoke_for_session(session_id)
-            await record(
+            await _record_failure(
                 session,
                 actor=actor,
                 host=host,
                 action="terminal.session",
                 args=args,
-                result=ActionResult.error.value,
                 error=failure.message,
-                started_at=moment,
-                duration_ms=_elapsed_ms(started_monotonic),
-                now=moment,
+                moment=moment,
+                started_monotonic=started_monotonic,
             )
             raise
 

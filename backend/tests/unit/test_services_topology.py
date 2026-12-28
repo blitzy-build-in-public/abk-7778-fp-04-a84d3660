@@ -12,6 +12,11 @@ a network or a socket:
   ``InventoryBlock`` are skipped at debug level, a repeat report replaces the entry
   and refreshes its recency, and the cache is bounded at ``MAX_TRACKED_HOSTS`` with
   the oldest host evicted from both the inventories and the metadata;
+* ``latest_inventory`` is the public read of that cache: it answers the
+  inventory recorded for a host, a later report replaces it, an id that never
+  reported and an empty or non-string id are ``None``, it raises nothing and
+  leaves the cache's recency ordering untouched, and ``forget_host`` and
+  ``reset_topology`` clear it;
 * ``forget_host`` drops a deleted host from the cache and from the snapshot being
   served, taking with it the external leaves only that host's links referenced, and
   is a no-op with no snapshot or when nothing changed;
@@ -226,6 +231,7 @@ def test_the_module_exports_the_documented_surface() -> None:
         "STALE_AFTER_INTERVALS",
         "STALE_AFTER_REFRESHES",
         "forget_host",
+        "latest_inventory",
         "record_inventory",
         "refresh",
         "reset_topology",
@@ -369,6 +375,77 @@ async def test_record_inventory_records_a_host_status_as_its_wire_spelling(
     response = await topology.snapshot(_FakeSession(), now=NOW)
 
     assert _only_node(response).status == wire
+
+
+# --------------------------------------------------------------------- latest_inventory
+
+
+def test_latest_inventory_returns_the_inventory_a_host_reported() -> None:
+    inventory = _inventory(listeners=[_listener(443)])
+    _record(HOST_A, inventory, host_name="sim-a")
+
+    assert topology.latest_inventory(HOST_A) is inventory
+
+
+async def test_latest_inventory_answers_the_inventory_of_a_later_report() -> None:
+    _record(HOST_A, _inventory(listeners=[_listener(80)]))
+    _record(HOST_A, _inventory(listeners=[_listener(8080)]))
+
+    latest = topology.latest_inventory(HOST_A)
+
+    assert latest is not None
+    assert [port.port for port in latest.listening_ports] == [8080]
+
+
+@pytest.mark.parametrize(
+    "host_id",
+    [
+        pytest.param(HOST_B, id="never-reported"),
+        pytest.param("", id="empty"),
+        pytest.param(7, id="integer"),
+        pytest.param(None, id="none"),
+        pytest.param(b"host", id="bytes"),
+    ],
+)
+def test_latest_inventory_is_none_for_an_id_the_cache_holds_nothing_for(host_id: object) -> None:
+    _record(HOST_A)
+
+    assert topology.latest_inventory(host_id) is None
+
+
+def test_reading_an_inventory_leaves_the_cache_recency_order_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(topology, "MAX_TRACKED_HOSTS", 2)
+    _record(HOST_A)
+
+    assert topology.latest_inventory(HOST_A) is not None
+
+    _record(HOST_B)
+    _record(HOST_C)
+
+    # The read did not move A to the end, so A is still the oldest and the one evicted.
+    assert topology.latest_inventory(HOST_A) is None
+    assert topology.latest_inventory(HOST_B) is not None
+    assert topology.latest_inventory(HOST_C) is not None
+
+
+def test_forget_host_clears_the_inventory_it_drops() -> None:
+    _record(HOST_A)
+    _record(HOST_B)
+
+    topology.forget_host(HOST_A)
+
+    assert topology.latest_inventory(HOST_A) is None
+    assert topology.latest_inventory(HOST_B) is not None
+
+
+def test_reset_topology_clears_the_held_inventories() -> None:
+    _record(HOST_A)
+
+    topology.reset_topology()
+
+    assert topology.latest_inventory(HOST_A) is None
 
 
 # ------------------------------------------------------------------------- forget_host

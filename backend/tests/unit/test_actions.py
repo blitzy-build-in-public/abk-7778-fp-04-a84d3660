@@ -29,8 +29,9 @@ socket:
 
 The agent registry is a fake that records every frame it is handed, so "no frame
 was sent" is an assertion about a list rather than about the absence of a side
-effect. The session is a fake that records the audit rows ``audit.record`` adds and
-the update statements this module issues to complete a deferred row.
+effect. The session is a fake that records the audit rows ``audit.record`` adds,
+the update statements this module issues to complete a deferred row, and the
+commits it makes before raising a refusal or a failure.
 """
 
 from __future__ import annotations
@@ -69,6 +70,7 @@ class _FakeSession:
     def __init__(self) -> None:
         self.rows: list[Any] = []
         self.updates: list[Any] = []
+        self.commits: int = 0
 
     def add(self, row: Any) -> None:
         row.id = len(self.rows) + 1
@@ -76,6 +78,9 @@ class _FakeSession:
 
     async def flush(self) -> None:
         return None
+
+    async def commit(self) -> None:
+        self.commits += 1
 
     async def execute(self, statement: Any) -> None:
         self.updates.append(statement)
@@ -456,6 +461,8 @@ async def test_container_action_refuses_a_container_that_is_not_on_that_host(
     assert row.result == "denied"
     assert row.error == "container_not_on_host"
     assert row.duration_ms == 0
+    # The refusal is committed before the raise: get_session rolls the rest back.
+    assert fake_session.commits == 1
 
 
 async def test_container_action_consults_only_the_named_hosts_listing(
@@ -511,6 +518,7 @@ async def test_container_action_refuses_a_malformed_container_id(
     assert row.result == "denied"
     assert row.error == "invalid_container_id"
     assert row.duration_ms == 0
+    assert fake_session.commits == 1
 
 
 @pytest.mark.parametrize("action", ["exec", "create", "remove", "pause", "START", ""])
@@ -572,6 +580,7 @@ async def test_agent_offline_is_audited_as_an_error_and_another_host_still_answe
     assert row.result == "error"
     assert row.error == "agent offline"
     assert row.error is not None and "***" not in row.error
+    assert fake_session.commits == 1
 
     fake_registry.connected.add(OTHER_HOST_ID)
     fake_registry.answers = [_answer({"containers": []})]
@@ -612,6 +621,7 @@ async def test_pull_image_refuses_an_unacceptable_reference(
     assert row.result == "denied"
     assert row.error == reason
     assert row.duration_ms == 0
+    assert fake_session.commits == 1
 
 
 async def test_pull_image_streams_progress_and_completes_its_audit_row(
@@ -728,6 +738,7 @@ async def test_pull_image_audits_an_offline_host_as_an_error(
     assert raised.value.code is ErrorCode.agent_offline
     assert fake_session.rows[0].result == "error"
     assert fake_session.rows[0].error == "agent offline"
+    assert fake_session.commits == 1
 
 
 async def test_registry_allowlist_falls_back_to_the_default_when_no_setting_exists(
@@ -864,6 +875,7 @@ async def test_open_container_logs_refuses_an_id_on_another_host(
     assert fake_registry.streams_opened == []
     assert fake_session.rows[0].result == "denied"
     assert fake_session.rows[0].error == "container_not_on_host"
+    assert fake_session.commits == 1
 
 
 # ----------------------------------------------------------------------- terminal
@@ -949,6 +961,7 @@ async def test_open_terminal_refuses_a_third_session_on_the_same_host(
     denied = fake_session.rows[-1]
     assert denied.result == "denied"
     assert denied.error == "session_limit_reached"
+    assert fake_session.commits == 1
 
     # The ceiling is per host: another host still gets its first shell.
     elsewhere = await actions.open_terminal(fake_session, other_host, actor, 80, 24, now=NOW)
@@ -972,6 +985,7 @@ async def test_open_terminal_refuses_a_viewer_and_bad_geometry(
     assert fake_registry.streams_opened == []
     assert fake_session.rows[0].result == "denied"
     assert fake_session.rows[0].error == "insufficient_role"
+    assert fake_session.commits == 1
 
     for cols, rows in ((10, 24), (501, 24), (80, 4), (80, 201)):
         with pytest.raises(AppError) as invalid:
@@ -979,6 +993,8 @@ async def test_open_terminal_refuses_a_viewer_and_bad_geometry(
         assert invalid.value.code is ErrorCode.validation_error
     assert fake_registry.streams_opened == []
     assert len(fake_session.rows) == 1
+    # Bad geometry is refused before any audit row exists, so nothing was committed.
+    assert fake_session.commits == 1
 
 
 async def test_open_terminal_audits_an_offline_host_as_an_error(
@@ -994,6 +1010,7 @@ async def test_open_terminal_audits_an_offline_host_as_an_error(
     assert row.action == "terminal.session"
     assert row.result == "error"
     assert row.error == "agent offline"
+    assert fake_session.commits == 1
     # The channel is checked before the ticket is minted, so nothing is left behind.
     assert len(tickets) == 0
 
@@ -1019,6 +1036,7 @@ async def test_open_terminal_revokes_its_ticket_when_the_pty_cannot_open(
     assert raised.value.code is ErrorCode.agent_offline
     assert len(tickets) == 0
     assert fake_session.rows[0].result == "error"
+    assert fake_session.commits == 1
     assert actions.sessions_for_host(HOST_ID) == []
 
 
@@ -1196,6 +1214,7 @@ async def test_container_action_audits_an_agent_refusal_and_re_raises(
     row = fake_session.rows[0]
     assert row.result == "error"
     assert row.error == "daemon error: verb not allowed"
+    assert fake_session.commits == 1
 
 
 async def test_container_action_accepts_a_full_id_and_an_answer_that_is_the_container(
@@ -1244,6 +1263,7 @@ async def test_open_container_logs_refuses_a_malformed_id_and_an_offline_host(
     assert fake_registry.requests == []
     assert fake_session.rows[0].result == "denied"
     assert fake_session.rows[0].error == "invalid_container_id"
+    assert fake_session.commits == 1
 
     fake_registry.connected.discard(HOST_ID)
     with pytest.raises(AppError) as offline:
@@ -1254,6 +1274,7 @@ async def test_open_container_logs_refuses_a_malformed_id_and_an_offline_host(
     assert offline.value.code is ErrorCode.agent_offline
     assert fake_session.rows[1].result == "error"
     assert fake_session.rows[1].error == "agent offline"
+    assert fake_session.commits == 2
 
 
 async def test_open_container_logs_audits_a_stream_that_cannot_open(
@@ -1281,6 +1302,7 @@ async def test_open_container_logs_audits_a_stream_that_cannot_open(
     assert raised.value.code is ErrorCode.agent_offline
     assert fake_session.rows[0].result == "error"
     assert fake_session.rows[0].action == "container.logs"
+    assert fake_session.commits == 1
 
 
 async def test_a_failing_audit_completion_never_stops_a_shell_from_closing(

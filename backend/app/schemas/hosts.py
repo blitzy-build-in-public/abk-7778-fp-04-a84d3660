@@ -4,8 +4,12 @@ These models are the whole body surface of the host endpoints of plan 0.7.3:
 ``POST /hosts`` takes :class:`HostCreate` and answers :class:`HostCreated`,
 ``PATCH /hosts/{id}`` takes :class:`HostUpdate`, ``GET /hosts`` and the host
 member of ``GET /hosts/{id}`` answer :class:`HostRead`, rotation answers
-:class:`AgentTokenResponse`, and the log-source and service-check routes of one
-host take and answer the ``LogSource*`` and ``ServiceCheck*`` models below.
+:class:`AgentTokenResponse`, the log-source and service-check routes of one host
+take and answer the ``LogSource*`` and ``ServiceCheck*`` models below — the two
+write endpoints answer :class:`LogSourceResponse` and
+:class:`ServiceCheckResponse`, plan 0.7.3's ``{source}`` and ``{check}`` wrappers
+the dashboard client reads, while the list endpoints answer a plain list of
+:class:`LogSourceRead` or :class:`ServiceCheckRead`.
 
 ``agent_token`` is the one field in this package that carries a secret, and it
 exists on :class:`HostCreated` and :class:`AgentTokenResponse` alone: the token
@@ -61,10 +65,12 @@ __all__ = [
     "HostUpdate",
     "LogSourceCreate",
     "LogSourceRead",
+    "LogSourceResponse",
     "LogSourceUpdate",
     "ServiceCheckCreate",
     "ServiceCheckKind",
     "ServiceCheckRead",
+    "ServiceCheckResponse",
     "ServiceCheckUpdate",
 ]
 
@@ -442,6 +448,22 @@ class LogSourceRead(BaseModel):
     last_seen_size: int | None = None
 
 
+class LogSourceResponse(BaseModel):
+    """Response of ``POST /hosts/{id}/log-sources`` and
+    ``PATCH /hosts/{id}/log-sources/{sid}``: the affected source under ``source``.
+
+    Plan 0.7.3 publishes both mutations as ``{source}`` — the wrapper its other
+    single-object responses use — and the dashboard client reads ``body.source``,
+    so the source is nested under that key instead of returned flat. The wrapper
+    adds no field: ``source`` is the same :class:`LogSourceRead` the list route
+    returns, so ``last_seen_size`` reaches the wire exactly as it does there.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: LogSourceRead
+
+
 # The kind of an administrator-defined health check (``service_checks.kind``,
 # plan 0.7.2): a TCP connect, an HTTP GET or the presence of a process.
 ServiceCheckKind = Literal["tcp", "http", "process"]
@@ -550,3 +572,19 @@ class ServiceCheckRead(BaseModel):
     port: int | None = None
     path: str | None = None
     interval_seconds: int
+
+
+class ServiceCheckResponse(BaseModel):
+    """Response of ``POST /hosts/{id}/service-checks`` and
+    ``PATCH /hosts/{id}/service-checks/{cid}``: the affected check under ``check``.
+
+    Plan 0.7.3 publishes both mutations as ``{check}`` — the wrapper its other
+    single-object responses use — and the dashboard client reads ``body.check``,
+    so the check is nested under that key instead of returned flat. The wrapper
+    adds no field: ``check`` is the same :class:`ServiceCheckRead` the list route
+    returns.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    check: ServiceCheckRead

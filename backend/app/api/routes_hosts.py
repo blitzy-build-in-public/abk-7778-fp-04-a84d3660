@@ -102,9 +102,11 @@ from app.schemas.hosts import (
     HostUpdate,
     LogSourceCreate,
     LogSourceRead,
+    LogSourceResponse,
     LogSourceUpdate,
     ServiceCheckCreate,
     ServiceCheckRead,
+    ServiceCheckResponse,
     ServiceCheckUpdate,
 )
 from app.security.allowlist import validate_log_path
@@ -572,12 +574,12 @@ def _log_source_sizes(host_id: str) -> dict[int, int]:
 
     The size has no column (plan 0.7.2): it is a file fact the agent reports in
     its inventory, and the inventory cache ``app.services.topology`` holds for
-    each host's latest report is the only place it lives — the module exports the
-    snapshot, not the per-host inventories, so the cache is read directly here.
-    A source the host has not reported since it was configured has no entry and
+    each host's latest report is the only place it lives — read through the
+    module's public ``latest_inventory`` accessor rather than its private map. A
+    source the host has not reported since it was configured has no entry and
     renders ``last_seen_size`` as null.
     """
-    inventory = topology._inventories.get(host_id)
+    inventory = topology.latest_inventory(host_id)
     if inventory is None:
         return {}
     sizes: dict[int, int] = {}
@@ -981,13 +983,13 @@ async def list_log_sources(
     )
 
 
-@router.post("/{id}/log-sources", response_model=LogSourceRead, status_code=201)
+@router.post("/{id}/log-sources", response_model=LogSourceResponse, status_code=201)
 async def create_log_source(
     id: str,
     body: LogSourceCreate,
     session: deps.SessionDep,
     _actor: deps.AdminDep,
-) -> LogSourceRead:
+) -> LogSourceResponse:
     """Add a log source to a host and push the host's configuration to its agent.
 
     ``LogSourceCreate`` has already judged the path against ``allowed_root``
@@ -995,6 +997,7 @@ async def create_log_source(
     stored value is the normalised path and never the raw request text (plan
     0.7.2). The push is best-effort for an offline host: the row is committed
     first, and the agent applies the change when it next connects (plan 0.4.2).
+    The stored source is answered under ``source``, as plan 0.7.3 publishes it.
     """
     host = await _get_host(session, id)
     clash = (
@@ -1023,23 +1026,24 @@ async def create_log_source(
         raise _conflict(_LOG_SOURCE_NAME_CONFLICT, host_id=host.id, name=body.name) from error
 
     await push_config_sync(session, host)
-    return _log_source_read(source, _log_source_sizes(host.id))
+    return LogSourceResponse(source=_log_source_read(source, _log_source_sizes(host.id)))
 
 
-@router.patch("/{id}/log-sources/{sid}", response_model=LogSourceRead)
+@router.patch("/{id}/log-sources/{sid}", response_model=LogSourceResponse)
 async def update_log_source(
     id: str,
     sid: int,
     body: LogSourceUpdate,
     session: deps.SessionDep,
     _actor: deps.AdminDep,
-) -> LogSourceRead:
+) -> LogSourceResponse:
     """Enable, disable or repoint one log source, then push the configuration.
 
     The request carries no ``allowed_root``, so a new path is judged against the
     root the source is already confined to: repointing a source cannot walk it
     out of the root the administrator granted (plan 0.4.3). A source that does
-    not belong to this host is ``404``, never another host's source.
+    not belong to this host is ``404``, never another host's source. The updated
+    source is answered under ``source``, as plan 0.7.3 publishes it.
     """
     host = await _get_host(session, id)
     source = (
@@ -1065,7 +1069,7 @@ async def update_log_source(
     await session.commit()
 
     await push_config_sync(session, host)
-    return _log_source_read(source, _log_source_sizes(host.id))
+    return LogSourceResponse(source=_log_source_read(source, _log_source_sizes(host.id)))
 
 
 # --------------------------------------------------------- host service-check routes
@@ -1087,14 +1091,17 @@ async def list_service_checks(
     return [ServiceCheckRead.model_validate(row) for row in rows]
 
 
-@router.post("/{id}/service-checks", response_model=ServiceCheckRead, status_code=201)
+@router.post("/{id}/service-checks", response_model=ServiceCheckResponse, status_code=201)
 async def create_service_check(
     id: str,
     body: ServiceCheckCreate,
     session: deps.SessionDep,
     _actor: deps.AdminDep,
-) -> ServiceCheckRead:
-    """Add an administrator-defined health check and push the host's configuration."""
+) -> ServiceCheckResponse:
+    """Add an administrator-defined health check and push the host's configuration.
+
+    The stored check is answered under ``check``, as plan 0.7.3 publishes it.
+    """
     host = await _get_host(session, id)
     check = ServiceCheck(
         host_id=host.id,
@@ -1108,23 +1115,24 @@ async def create_service_check(
     await session.commit()
 
     await push_config_sync(session, host)
-    return ServiceCheckRead.model_validate(check)
+    return ServiceCheckResponse(check=ServiceCheckRead.model_validate(check))
 
 
-@router.patch("/{id}/service-checks/{cid}", response_model=ServiceCheckRead)
+@router.patch("/{id}/service-checks/{cid}", response_model=ServiceCheckResponse)
 async def update_service_check(
     id: str,
     cid: int,
     body: ServiceCheckUpdate,
     session: deps.SessionDep,
     _actor: deps.AdminDep,
-) -> ServiceCheckRead:
+) -> ServiceCheckResponse:
     """Edit one health check, re-judging the merged result before writing it.
 
     A partial body names only what it changes, so the kind-dependent rules cannot
     be judged from the request alone: the request is merged onto the stored row
     and the result is re-validated through ``ServiceCheckCreate``, which is why a
     check can never end up ``tcp`` without a port (the rule its schema states).
+    The edited check is answered under ``check``, as plan 0.7.3 publishes it.
     """
     host = await _get_host(session, id)
     check = (
@@ -1165,7 +1173,7 @@ async def update_service_check(
     await session.commit()
 
     await push_config_sync(session, host)
-    return ServiceCheckRead.model_validate(check)
+    return ServiceCheckResponse(check=ServiceCheckRead.model_validate(check))
 
 
 @router.delete("/{id}/service-checks/{cid}", status_code=204, response_class=Response)

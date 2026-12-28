@@ -1,16 +1,18 @@
 /**
  * Contract tests for the dashboard wire contract in `src/api/types.ts`,
- * guarding seven field sets against the backend schemas they mirror (AAP
- * §0.7.2/§0.7.3): `ApiErrorBody.details` is always an object, `Incident`
- * carries both spellings of the display host, `HostAction` keeps the two
- * NOT NULL argument columns non-null while `host_name` and `duration_ms` may be
- * null, `ServiceProbeResult` keeps `name` and `status` required while
+ * guarding eight field sets against the backend models and payloads they
+ * mirror (AAP §0.7.2/§0.7.3): `ApiErrorBody.details` is always an object,
+ * `Incident` carries both spellings of the display host, `HostAction` keeps the
+ * two NOT NULL argument columns non-null while `host_name` and `duration_ms`
+ * may be null, `ServiceProbeResult` keeps `name` and `status` required while
  * `latency_ms` and `detail` may be null, `LogSourceUpdateRequest` carries
  * exactly the two members the closed PATCH body accepts, `ImagePullFrame`
  * states the pull stream's `progress`, `done` and `error` frames with the
- * resolved digest on `done` (`backend/app/schemas/containers.py`), and
+ * resolved digest on `done` (`backend/app/schemas/containers.py`),
  * `AlertInstance` carries the observed `value` the control plane fills from
- * `alert_rule_state.last_value` (`backend/app/schemas/alerts.py`).
+ * `alert_rule_state.last_value` (`backend/app/schemas/alerts.py`), and
+ * `HostStatusPayload` carries only the `host_id`, `status` and `since` the
+ * `host.status` producer publishes (`backend/app/services/uptime.py`).
  *
  * The assertions are type-level only, so `npm run typecheck` (`tsc --noEmit`)
  * is what checks them; the test runner executes each as a no-op.
@@ -21,6 +23,8 @@ import type {
   AlertInstance,
   ApiErrorBody,
   HostAction,
+  HostStatus,
+  HostStatusPayload,
   ImagePullFrame,
   Incident,
   LogSourceUpdateRequest,
@@ -67,5 +71,11 @@ describe('dashboard wire contract', () => {
     >();
     expectTypeOf<ImagePullFrame['digest']>().toEqualTypeOf<string | null | undefined>();
     expectTypeOf<ImagePullFrame['error']>().toEqualTypeOf<string | null | undefined>();
+  });
+
+  it('pins the host.status payload to host_id, status and since', () => {
+    expectTypeOf<keyof HostStatusPayload>().toEqualTypeOf<'host_id' | 'status' | 'since'>();
+    expectTypeOf<HostStatusPayload['status']>().toEqualTypeOf<HostStatus>();
+    expectTypeOf<HostStatusPayload['since']>().toEqualTypeOf<string>();
   });
 });

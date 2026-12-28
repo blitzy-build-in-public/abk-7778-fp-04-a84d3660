@@ -1,85 +1,70 @@
-"""Alert evaluation: breach counting, the instance state machine and delivery enqueue (plan 0.4.6).
+"""Alert evaluation, the instance state machine and the per-host rule state.
 
-This module is the single place a threshold decision is made (plan 0.7.1). Two
-callers reach it:
+Plan 0.4.6 fixes the whole policy this module implements, and each part of it
+exists because a simpler rule would page wrongly:
 
-* :func:`evaluate_report` — every agent report that is not a duplicate. Ingest calls
-  it on the same loop as the report, inside that report's own savepoint;
-* :func:`sweep` — the 15-second loop :mod:`app.workers.evaluation` runs, which
-  re-evaluates the presence rules of the hosts whose reports have gone stale.
+* **Breaches are counted in the database, never in memory.** A rule fires only
+  after ``consecutive_breaches`` consecutive evaluations breach it, so one
+  spurious sample between two 30-second reports never wakes anybody. The count
+  lives in ``alert_rule_state`` keyed by ``(host_id, rule_id, target)``, which is
+  what lets a deploy, a crash or a restart neither reset a half-counted breach
+  nor re-page an alert that already fired (plan 0.7.4).
+* **One open instance per ``(host, rule, target)``.** The partial unique index
+  ``uq_alert_instances_open`` holds the claim: a repeat breach updates the one
+  open instance and a recovery closes it, so a flapping host cannot fill the
+  table with duplicates and the dashboard shows one row per incident (plan
+  0.7.2). The target is the mount path for a disk rule, the process name or
+  systemd unit for an ``absent`` rule and ``''`` for the host-level CPU and
+  memory rules, so the key is stable for the life of an instance.
+* **The state machine has one writer.** :func:`transition` is the only code that
+  changes ``alert_instances.state`` on an existing row: it writes the single
+  ``alert_events`` row the incident timeline reads and publishes ``alert.state``
+  and ``alert.event`` on the ``alerts`` topic. Evaluation and the operator
+  actions all go through it, so no path can change a state without leaving the
+  record behind (plan 0.4.6).
+* **Silence is an overlay, never a state.** ``silenced_until`` suppresses
+  delivery while the alert stays visible, stays open and stays in the SLA
+  arithmetic (plan 0.4.6), so :func:`silence` writes an event and never touches
+  ``state``.
+* **Deduplication lives in exactly one place.** ``notifications.enqueue``
+  decides whether a repeat is suppressed, from ``notification_state``; this
+  module calls it on every firing evaluation and keeps no dedup decision of its
+  own (plan 0.4.6). An acknowledged alert is the one case evaluation itself
+  skips, because an acknowledged alert must not re-page at all.
+* **The sweep is the safety net, not a second evaluator.** Ingest calls
+  :func:`evaluate_report` with the report in hand; :func:`sweep` runs every 15 s
+  (plan 0.7.4) over the stored ``alert_rule_state`` rows so a rule edit lands on
+  values already stored, and counts no breach of its own: re-evaluating the same
+  values produces no transition. A host whose last report is older than three
+  report intervals is skipped rather than evaluated, because its metric alerts
+  are left intact but not re-evaluated — the liveness sweep owns the
+  ``host_down`` path (plan 0.4.6).
 
-The four rule types of plan 0.4.6
----------------------------------
-``cpu.usage_total`` — derived as ``100 - usage_idle``, because the report carries no
-``usage_total`` field and the series is never stored a second time — ``mem.used_percent``,
-``disk.used_percent``, and ``process.present``, an ``absent`` rule whose ``target`` is
-the process name or systemd unit the host must be running. A disk rule is evaluated
-per mounted filesystem with ``target`` set to the mount path, so each breaching mount
-gets its own instance and its own breach count: a second mount breaching opens a
-second alert rather than moving the first. ``tmpfs`` filesystems are excluded from
-evaluation (plan 0.4.4) — a memory-backed mount has no meaningful "disk full"
-threshold. The host-level rules (CPU and memory) carry the empty-string target that
-completes the instance key ``(host_id, rule_id, target)``.
+Who commits
+-----------
+Nothing here commits and nothing here opens a session: every function takes the
+session its caller owns and **flushes, never commits**. The caller — the alerts
+routes, the ingest path, or ``session_scope`` in ``app.workers.evaluation`` —
+owns the transaction boundary. That ordering is not incidental:
+``notifications.enqueue`` only hands a job to its channel queue once the
+transaction that wrote the delivery rows commits, so a rolled-back evaluation
+delivers nothing.
 
-What one observation does
--------------------------
-Every breaching observation advances the breach count in ``alert_rule_state`` for its
-``(host_id, rule_id, target)`` key; a non-breaching one resets it to zero. That table
-is why a restart neither resets a count nor re-pages: the count lives in the database,
-keyed exactly as the instance it leads to.
-
-* first breach -> the instance opens in ``pending`` and a ``pending`` event is
-  appended; nothing is delivered;
-* the breach count reaching the rule's ``consecutive_breaches`` -> the instance moves
-  to ``firing``, a ``firing`` event is appended and the rule's channels are enqueued;
-* a further breach while the instance is ``firing`` -> the channels are enqueued
-  again, and :mod:`app.services.notifications` suppresses the repeat inside the rule's
-  ``repeat_interval_seconds`` from its own ``notification_state`` row, so a sustained
-  breach pages once per interval rather than once per report;
-* an instance the operator has ``acknowledged`` stays acknowledged and is not enqueued
-  again while it keeps breaching;
-* a recovery -> the instance is ``resolved`` with ``resolved_at`` set, a ``resolved``
-  event is appended and the resolution is enqueued.
-
-At most one non-resolved instance exists per ``(host_id, rule_id, target)`` — the
-partial unique index ``uq_alert_instances_open`` enforces it — so a repeated breach
-updates the instance instead of opening another.
-
-Per-host overrides
-------------------
-An ``alert_rule_overrides`` row for the host replaces ``threshold``,
-``consecutive_breaches``, ``target`` or ``enabled`` for that host alone; a null column
-inherits the rule's value. A rule disabled for the host — or disabled outright — is
-not evaluated, and its open instances are left as they stand.
-
-Targets a later report no longer carries
-----------------------------------------
-A ``disk.used_percent`` rule opens one instance per mount path. A mount that a later
-report no longer carries cannot still be over its threshold, so an open instance for
-a target this evaluation did not observe is resolved. That is what makes an unmounted
-filesystem's alert clear instead of sitting open forever.
-
-Sessions, transactions and failures
------------------------------------
-Nothing here commits: every function takes the caller's session and the caller owns
-the transaction. Ingest wraps the call in a savepoint and catches a failure outside
-it, so a defect here costs that report's evaluation and never the accepted report
-(plan 0.4.6), while :func:`sweep` lets its exceptions propagate so the scheduler
-records the tick against the ``evaluation`` job (plan 0.7.4). Delivery is enqueued
-through :func:`app.services.notifications.enqueue` inside the same transaction, which
-hands its jobs to the channel queues only once that transaction commits — a rolled
-back evaluation sends nothing.
+A report is the only source of observations. No function here reads a host clock:
+every timestamp is the ``now`` the caller supplies (defaulting to the receipt
+time, ``datetime.now(tz=UTC)``), because evaluation runs on the same loop as
+ingest and the backend's own clock is what orders breaches (plan 0.4.6).
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
-from sqlalchemy import and_, select
+from pydantic import ValidationError
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload
 
@@ -89,141 +74,153 @@ from app.db.models import (
     AlertRule,
     AlertRuleOverride,
     AlertRuleState,
-    AlertState,
+    Comparison,
     Host,
-    HostStatus,
+    Metric,
 )
 from app.schemas.agent import AgentReport
+from app.schemas.alerts import (
+    AlertInstanceRead,
+    AlertRuleCreate,
+    AlertRuleOverridePut,
+    AlertRuleOverrideRead,
+    AlertRuleRead,
+    AlertRuleUpdate,
+    AlertRuleWithOverrides,
+    AlertWithContext,
+)
 from app.schemas.common import AppError, ErrorCode
-from app.services import notifications
+from app.schemas.hosts import HostRead
+from app.services import notifications, realtime
 
 __all__ = [
-    "CPU_USAGE_TOTAL",
-    "DISK_USED_PERCENT",
-    "MEM_USED_PERCENT",
-    "PROCESS_PRESENT",
-    "STALE_AFTER_INTERVALS",
-    "EvaluationSummary",
-    "SweepReport",
-    "TargetOutcome",
+    "ACKNOWLEDGED",
+    "EVENT_ACKNOWLEDGED",
+    "EVENT_FIRING",
+    "EVENT_RESOLVED",
+    "EVENT_SILENCED",
+    "FIRING",
+    "PENDING",
+    "RESOLVED",
+    "SWEEP_SILENT_INTERVALS",
+    "EffectiveRule",
+    "Transition",
+    "acknowledge",
+    "create_rule",
+    "effective_rule",
     "evaluate_report",
+    "list_alerts",
+    "list_rules",
+    "put_override",
+    "reset_alerting",
+    "resolve",
+    "silence",
     "sweep",
     "transition",
+    "update_rule",
 ]
 
 logger = logging.getLogger(__name__)
 
-#: The closed metric vocabulary of plan 0.4.6, as ``alert_rules.metric`` stores it.
-CPU_USAGE_TOTAL: Final[str] = "cpu.usage_total"
-MEM_USED_PERCENT: Final[str] = "mem.used_percent"
-DISK_USED_PERCENT: Final[str] = "disk.used_percent"
-PROCESS_PRESENT: Final[str] = "process.present"
+# The four instance states, spelled as ``alert_instances.state`` stores them and
+# as ``app.db.models.AlertState`` declares them.
+PENDING: Final[str] = "pending"
+FIRING: Final[str] = "firing"
+ACKNOWLEDGED: Final[str] = "acknowledged"
+RESOLVED: Final[str] = "resolved"
 
-#: The filesystem type excluded from disk evaluation (plan 0.4.4).
+# The incident-kind spellings ``alert_events.event_type`` carries, the same
+# vocabulary ``docs/api.md`` and ``app.schemas.reports.IncidentKind`` name: the
+# incident timeline reads these rows directly.
+EVENT_FIRING: Final[str] = "alert_firing"
+EVENT_ACKNOWLEDGED: Final[str] = "alert_acknowledged"
+EVENT_RESOLVED: Final[str] = "alert_resolved"
+EVENT_SILENCED: Final[str] = "alert_silenced"
+
+# The two event names the notification dispatcher renders; its own vocabulary
+# (plan 0.4.6: ``[FIRING] ...`` and ``[RESOLVED] ...``), not the incident kinds.
+_NOTIFY_FIRING: Final[str] = "firing"
+_NOTIFY_RESOLVED: Final[str] = "resolved"
+
+# The state a state row holds before any breach: nothing is open, so a fresh row
+# and a row whose incident closed are indistinguishable to the next evaluation.
+_IDLE_STATE: Final[str] = RESOLVED
+
+# How many report intervals a host may stay silent before the sweep stops
+# re-evaluating it (plan 0.4.6, three intervals — 90 s at the 30 s default). The
+# liveness sweep owns the ``host_down`` path from that point on, and evaluating a
+# dead host's last stored value would keep firing alerts for a host nobody can
+# measure.
+SWEEP_SILENT_INTERVALS: Final[int] = 3
+
+# The bound on one ``GET /alerts`` page. The table has no cursor (plan 0.7.3),
+# and 2,000 sits in the same order of magnitude as
+# ``app.services.discovery.MAX_LIST_LIMIT``: above a fleet's complete open-alert
+# set, still far below an unbounded scan of a 400-day incident history.
+MAX_ALERTS: Final[int] = 2_000
+
+# ``alert_events`` and ``alert_rule_state`` carry no note column: a note on an
+# acknowledge, resolve or silence is validated for shape and then dropped, and
+# the transition itself — its event row, actor and timestamp — is the record.
+# The bound is the one ``AlertAckRequest`` and ``AlertResolveRequest`` declare.
+NOTE_MAX_LENGTH: Final[int] = 1_000
+
+# ``alert_instances.silence_reason`` is VARCHAR(512); the request model bounds
+# the reason at 500 characters, which is the bound applied here.
+SILENCE_REASON_MAX_LENGTH: Final[int] = 500
+
+# The realtime vocabulary: the four realtime topics carry alert traffic on the
+# ``alerts`` topic under these two envelope types (plan 0.4.5).
+_ALERTS_TOPIC: Final[str] = realtime.TOPIC_ALERTS
+_ALERT_STATE_TYPE: Final[str] = "alert.state"
+_ALERT_EVENT_TYPE: Final[str] = "alert.event"
+
+# Filesystems the plan excludes from alert evaluation: a memory-backed mount has
+# no meaningful "disk full" threshold and would fire on every host that uses one
+# (plan 0.4.4, 0.7.2). The report still stores it.
 _TMPFS_FSTYPE: Final[str] = "tmpfs"
 
-#: Plan 0.4.6: a host whose last accepted report is older than 1.5 report intervals
-#: has gone stale — the same threshold :mod:`app.workers.liveness` marks ``degraded``
-#: at — and its presence rules can no longer be confirmed by a report.
-STALE_AFTER_INTERVALS: Final[float] = 1.5
+# The one ``systemd`` active state that means the watched unit is running; a unit
+# that is ``inactive``, ``failed`` or ``activating`` is not a present service.
+_ACTIVE_UNIT_STATE: Final[str] = "active"
 
-#: The 30 s report interval when a host row carries none. The column is NOT NULL with
-#: a ``> 0`` check constraint; this fallback matches the schema default and the plan's
-#: default cadence (plan 0.4.2).
-_DEFAULT_REPORT_INTERVAL_SECONDS: Final[float] = 30.0
-
-# The ``alert_rule_state.state`` vocabulary: whether the rule is breaching for that
-# target, and at which point of the state machine the evaluation left it. ``ok`` means
-# the last evaluation did not breach. The column carries no CHECK constraint, so the
-# set is fixed here for every writer.
-_RULE_OK: Final[str] = "ok"
-
-# The ``alert_events.event_type`` tokens this module writes: the five tokens the
-# incident timeline documents (plan 0.7.3) — ``pending``, ``firing``,
-# ``acknowledged``, ``resolved`` and ``silenced`` — of which the evaluation path writes
-# the first, second and fourth, and :func:`transition` writes the operator's two
-# (``acknowledged`` and a manual ``resolved``). ``silenced`` is the orthogonal overlay
-# the alert routes record, not a state move.
-EVENT_PENDING: Final[str] = AlertState.pending.value
-EVENT_FIRING: Final[str] = AlertState.firing.value
-EVENT_RESOLVED: Final[str] = AlertState.resolved.value
-_EVENT_ACKNOWLEDGED: Final[str] = AlertState.acknowledged.value
-
-#: The states an instance can hold, the closed set of ``alert_instances.state``.
-_STATES: Final[frozenset[str]] = frozenset(
-    {
-        AlertState.pending.value,
-        AlertState.firing.value,
-        AlertState.acknowledged.value,
-        AlertState.resolved.value,
-    }
+# Error wording shared with the request models of ``app.schemas.alerts`` and
+# ``app.main``'s validation envelope. None of these echoes a supplied value.
+_VALIDATION_ERROR_MESSAGE: Final[str] = "the request failed validation"
+_UNNAMED_FIELD: Final[str] = "body"
+_LOCATION_PREFIXES: Final[frozenset[str]] = frozenset({"body", "query", "path", "header", "cookie"})
+_DUPLICATE_NAME_MESSAGE: Final[str] = "an alert rule with this name already exists"
+_RULE_NOT_FOUND_MESSAGE: Final[str] = "alert rule not found"
+_HOST_NOT_FOUND_MESSAGE: Final[str] = "host not found"
+_ALERT_NOT_FOUND_MESSAGE: Final[str] = "alert instance not found"
+_ALERT_RESOLVED_MESSAGE: Final[str] = "alert instance is already resolved"
+_UNTIL_MUST_BE_FUTURE_MESSAGE: Final[str] = "until must be in the future"
+_REASON_BLANK_MESSAGE: Final[str] = "reason must not be blank"
+_NOTE_TOO_LONG_MESSAGE: Final[str] = f"note must be at most {NOTE_MAX_LENGTH} characters"
+_REASON_TOO_LONG_MESSAGE: Final[str] = (
+    f"reason must be at most {SILENCE_REASON_MAX_LENGTH} characters"
+)
+_BLANK_TARGET_MESSAGE: Final[str] = (
+    "alert rule %d skipped for host %s: process.present rule has a blank target"
 )
 
-#: The transitions that page a rule's channels: opening a firing alert and resolving it.
-_PAGING_STATES: Final[frozenset[str]] = frozenset({EVENT_FIRING, EVENT_RESOLVED})
-
-
-# ----------------------------------------------------------------------- results
+# Host ids whose evaluation is in flight in this process. AAP 0.4.6: an
+# evaluation that arrives while the previous one for the same host is still
+# running is skipped for that host rather than queued, so a slow evaluation can
+# never build an alert backlog and one host's breaches are always counted in
+# report order. The check-and-add runs before the first await, so two
+# evaluations of one host cannot both pass it on a single event loop.
+_in_flight: set[str] = set()
 
 
 @dataclass(frozen=True, slots=True)
-class TargetOutcome:
-    """What one evaluation did for one ``(rule, target)`` key.
+class EffectiveRule:
+    """One rule as a single host is evaluated against it (plan 0.4.6).
 
-    ``state`` is the instance's state after the evaluation, or ``None`` when no
-    instance is open for the key; ``breaching`` is whether the observation breached
-    the rule; ``transitioned`` is whether an instance changed state, which includes
-    opening one in ``pending``.
+    The rule row travels with the four values a per-host override can replace:
+    an override with a NULL column inherits the rule's own value, so the
+    evaluator never reads an override column directly.
     """
-
-    rule_id: int
-    target: str
-    value: float | None
-    breaching: bool
-    instance_id: int | None
-    state: str | None
-    transitioned: bool
-
-
-@dataclass(frozen=True, slots=True)
-class EvaluationSummary:
-    """The outcomes of one :func:`evaluate_report` call, in rule then target order."""
-
-    outcomes: tuple[TargetOutcome, ...] = ()
-
-    @property
-    def firing(self) -> tuple[int, ...]:
-        """Instance ids this evaluation left ``firing``."""
-        return tuple(
-            outcome.instance_id
-            for outcome in self.outcomes
-            if outcome.transitioned and outcome.state == EVENT_FIRING and outcome.instance_id
-        )
-
-    @property
-    def resolved(self) -> tuple[int, ...]:
-        """Instance ids this evaluation resolved."""
-        return tuple(
-            outcome.instance_id
-            for outcome in self.outcomes
-            if outcome.transitioned and outcome.state == EVENT_RESOLVED and outcome.instance_id
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class SweepReport:
-    """What one :func:`sweep` tick found: the stale hosts and its outcomes."""
-
-    stale_hosts: tuple[str, ...] = ()
-    outcomes: tuple[TargetOutcome, ...] = ()
-
-
-# ------------------------------------------------------------------ rule resolution
-
-
-@dataclass(frozen=True, slots=True)
-class _EffectiveRule:
-    """One rule as it applies to one host, with the override already applied."""
 
     rule: AlertRule
     threshold: float | None
@@ -233,262 +230,306 @@ class _EffectiveRule:
 
 
 @dataclass(frozen=True, slots=True)
-class _Observation:
-    """One measured value a rule compares, and whether it breaches.
+class Transition:
+    """One state change this module decided on, as the caller and tests read it.
 
-    ``value`` is ``None`` for a target the evaluation did not observe — an open
-    instance whose mount a later report no longer carries — which resolves that
-    instance without inventing a reading for it.
+    ``from_state`` is ``None`` when the transition opened the instance, and
+    ``event_type`` is ``None`` when no ``alert_events`` row was written — a
+    ``pending`` instance is visible on breach one but has not fired, so it is
+    announced but not recorded as an incident (plan 0.10.2 #4).
     """
 
+    instance_id: int
+    host_id: str
+    rule_id: int
     target: str
+    from_state: str | None
+    to_state: str
+    event_type: str | None
     value: float | None
-    breaching: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _NotificationRule:
+    """The rule facts handed to :func:`app.services.notifications.enqueue`.
+
+    It carries the **effective** threshold and the instance's own target rather
+    than the rule row's, so a message for a host override reads "CPU above 80%"
+    and a disk rule names the mount that breached. ``channel_config`` and
+    ``comparison`` are read through ``getattr`` by the dispatcher, which is why
+    they are declared here beside the ``RuleLike`` members.
+    """
+
+    name: str
+    metric: str
+    comparison: str
+    threshold: float | None
+    unit: str
+    target: str
+    severity: str
+    repeat_interval_seconds: int
+    channel_config: dict[str, list[str]] | None
+
+
+# --------------------------------------------------------------------------- time
 
 
 def _as_utc(moment: datetime) -> datetime:
-    """Return ``moment`` as an aware UTC datetime, reading a naive value as UTC."""
+    """Return ``moment`` as an aware UTC datetime, reading a naive one as UTC."""
     if moment.tzinfo is None or moment.utcoffset() is None:
         return moment.replace(tzinfo=UTC)
     return moment.astimezone(UTC)
 
 
-def _reference_now(now: datetime | None) -> datetime:
-    """Return the clock an evaluation is stamped with, in UTC."""
-    return datetime.now(UTC) if now is None else _as_utc(now)
+def _moment(now: datetime | None) -> datetime:
+    """Return the instant one call acts on: ``now``, or the current UTC time."""
+    return datetime.now(tz=UTC) if now is None else _as_utc(now)
 
 
-def _effective_rule(rule: AlertRule, override: AlertRuleOverride | None) -> _EffectiveRule:
-    """Fold the host's override row over the rule, column by column (plan 0.4.6).
+def _now_iso(moment: datetime) -> str:
+    """Render an instant for a realtime payload."""
+    return moment.isoformat()
 
-    A null override column inherits the rule's value, so an override that changes
-    only the threshold leaves the breach count and the target as the rule states
-    them.
+
+# ------------------------------------------------------------------- rule resolution
+
+
+def effective_rule(rule: AlertRule, override: AlertRuleOverride | None) -> EffectiveRule:
+    """Resolve the rule one host is evaluated against.
+
+    An override replaces only the members it sets — a NULL column means "inherit
+    the rule" (plan 0.7.2) — so a host override that names only a threshold still
+    takes the rule's breach count and target. ``enabled`` is replaced the same
+    way (plan 0.4.6): an override that sets it decides the host on its own, which
+    is what lets a rule created disabled be switched on host by host.
     """
-    if override is None:
-        return _EffectiveRule(
-            rule=rule,
-            threshold=None if rule.threshold is None else float(rule.threshold),
-            consecutive_breaches=int(rule.consecutive_breaches),
-            target=str(rule.target or ""),
-            enabled=bool(rule.enabled),
-        )
-    threshold = override.threshold if override.threshold is not None else rule.threshold
-    breaches = (
-        override.consecutive_breaches
-        if override.consecutive_breaches is not None
-        else rule.consecutive_breaches
-    )
-    target = override.target if override.target is not None else rule.target
-    enabled = override.enabled if override.enabled is not None else rule.enabled
-    return _EffectiveRule(
+    threshold: float | None = rule.threshold
+    if override is not None and override.threshold is not None:
+        threshold = override.threshold
+    consecutive = int(rule.consecutive_breaches)
+    if override is not None and override.consecutive_breaches is not None:
+        consecutive = int(override.consecutive_breaches)
+    target = str(rule.target or "")
+    if override is not None and override.target is not None:
+        target = str(override.target)
+    enabled = bool(rule.enabled)
+    if override is not None and override.enabled is not None:
+        enabled = bool(override.enabled)
+    return EffectiveRule(
         rule=rule,
         threshold=None if threshold is None else float(threshold),
-        consecutive_breaches=int(breaches),
-        target=str(target or ""),
-        enabled=bool(enabled),
+        consecutive_breaches=consecutive,
+        target=target,
+        enabled=enabled,
     )
 
 
-def _breaches(comparison: str, threshold: float | None, value: float) -> bool:
-    """Return whether ``value`` breaches ``comparison`` against ``threshold``.
+def _override_for(rule: AlertRule, host_id: str) -> AlertRuleOverride | None:
+    """Return the override ``rule`` carries for ``host_id``, if any.
 
-    The comparison vocabulary is the column's CHECK constraint: ``gt`` and ``lt``
-    compare the reading against a threshold the CHECK guarantees is present, and
-    ``absent`` compares presence — a presence reading of ``0`` is the absence the
-    rule fires on.
+    ``AlertRule.overrides`` is loaded with ``selectin`` by every query that reads
+    a rule, so this walks a list already in memory rather than issuing a query
+    per host.
     """
-    rule_comparison = str(comparison or "").strip().lower()
-    if rule_comparison == "absent":
+    for override in rule.overrides:
+        if str(override.host_id) == host_id:
+            return override
+    return None
+
+
+# -------------------------------------------------------------------- observations
+
+
+def _disk_observations(report: AgentReport) -> dict[str, float]:
+    """Return one value per mount path, ``tmpfs`` excluded, duplicates by max.
+
+    Each filesystem is its own target because plan 0.4.6 gives each breaching
+    mount its own instance and its own breach count. Two entries naming one path
+    (a bind mount reported twice) keep the highest value: the most severe
+    reading is the one the mount should be judged on, and keeping it is
+    deterministic rather than depending on report order.
+    """
+    observed: dict[str, float] = {}
+    for disk in report.metrics.disk:
+        if str(disk.fstype).strip().lower() == _TMPFS_FSTYPE:
+            continue
+        path = str(disk.path)
+        value = float(disk.used_percent)
+        current = observed.get(path)
+        if current is None or value > current:
+            observed[path] = value
+    return observed
+
+
+def _process_present(report: AgentReport, target: str) -> bool:
+    """Whether the watched process, or an active systemd unit, named ``target`` runs.
+
+    A process is present by name in the process table, or as a systemd unit whose
+    ``active_state`` is ``active``: a unit that exists but is ``inactive`` or
+    ``failed`` is a service that is not running, which is exactly what an
+    ``absent`` rule watches for (plan 0.4.6).
+    """
+    for process in report.inventory.processes:
+        if str(process.name) == target:
+            return True
+    for unit in report.inventory.units:
+        if str(unit.name) == target and str(unit.active_state) == _ACTIVE_UNIT_STATE:
+            return True
+    return False
+
+
+def _observe(effective: EffectiveRule, report: AgentReport) -> dict[str, float]:
+    """Return the observed value per target for one effective rule.
+
+    Targets with no observation are simply absent from the mapping: a mount that
+    disappeared, or a process rule whose override moved the watched name, makes
+    the previous target unobserved, which :func:`_breaches` treats as recovery.
+    """
+    metric = str(effective.rule.metric)
+    if metric == Metric.cpu_usage_total.value:
+        # ``usage_total`` is derived at evaluation and never stored (plan 0.7.2).
+        return {"": 100.0 - float(report.metrics.cpu.usage_idle)}
+    if metric == Metric.mem_used_percent.value:
+        return {"": float(report.metrics.mem.used_percent)}
+    if metric == Metric.disk_used_percent.value:
+        return _disk_observations(report)
+    if metric == Metric.process_present.value:
+        target = effective.target
+        if not target.strip():
+            return {}
+        return {target: 1.0 if _process_present(report, target) else 0.0}
+    return {}
+
+
+def _breaches(comparison: str, value: float | None, threshold: float | None) -> bool:
+    """Whether one observation breaches a rule's comparison and threshold.
+
+    A target not observed in this evaluation (``value is None``) is not a breach:
+    the mount is gone or an override moved the watched process, and an instance
+    open for that target recovers rather than firing. Equality is never a breach
+    — ``gt`` fires above the threshold and ``lt`` below it, which is what makes
+    "Disk > 85%" accept a disk at exactly 85% — and ``absent`` compares presence
+    where ``1.0`` is present and ``0.0`` is gone (plan 0.4.6).
+    """
+    if value is None:
+        return False
+    if comparison == Comparison.absent.value:
         return value <= 0.0
     if threshold is None:
         return False
-    if rule_comparison == "lt":
+    if comparison == Comparison.gt.value:
+        return value > threshold
+    if comparison == Comparison.lt.value:
         return value < threshold
-    return value > threshold
+    return False
 
 
-def _present(report: AgentReport, target: str) -> bool:
-    """Return whether ``target`` — a process name or a systemd unit — is running.
+# ---------------------------------------------------------------------- realtime
 
-    A unit counts as running when its ``active_state`` is ``active``; a process
-    counts when a process table row carries exactly that name. The target is
-    matched against the unit name it names, with and without the ``.service``
-    suffix, so either spelling an operator types watches the same unit; a process
-    still counts when the unit wrapping it is not reported active, and the other
-    way round, so a host without systemd reports on its process table alone
-    (plan 0.4.2).
+
+def _publish_state(instance: AlertInstance, moment: datetime) -> None:
+    """Publish ``alert.state`` for ``instance`` on the ``alerts`` topic.
+
+    The payload carries ids, the state and the severity only — no host name, no
+    metric value, nothing a browser could leak (plan 0.4.5, 0.4.7). Publishing is
+    synchronous and never raises into its caller.
     """
-    wanted = str(target or "").strip()
-    if wanted == "":
-        return False
-    unit_names = {wanted}
-    if wanted.endswith(".service"):
-        unit_names.add(wanted.removesuffix(".service"))
-    else:
-        unit_names.add(f"{wanted}.service")
-    for unit in report.inventory.units:
-        if unit.name in unit_names and unit.active_state == "active":
-            return True
-    return any(process.name == wanted for process in report.inventory.processes)
-
-
-def _observations(effective: _EffectiveRule, report: AgentReport | None) -> list[_Observation]:
-    """Return every observation ``effective`` compares for ``report``.
-
-    An empty list means the rule had nothing to measure on this report (a disk rule
-    on a host reporting no filesystem) or could not be evaluated at all (an
-    ``absent`` rule with no target configured). A rule this module does not know a
-    metric for is not evaluable either; the column's CHECK constraint keeps such a
-    row out of the table, so the branch exists to fail closed rather than raise.
-    """
-    if report is None:
-        return []
-    rule = effective.rule
-    metric = str(rule.metric)
-    comparison = str(rule.comparison)
-    observations: list[_Observation] = []
-
-    if metric == CPU_USAGE_TOTAL:
-        # usage_total is derived, never stored (plan 0.4.6): the series is cpu-total's
-        # idle share subtracted from a full core.
-        value = 100.0 - float(report.metrics.cpu.usage_idle)
-        observations.append(
-            _Observation("", value, _breaches(comparison, effective.threshold, value))
-        )
-    elif metric == MEM_USED_PERCENT:
-        value = float(report.metrics.mem.used_percent)
-        observations.append(
-            _Observation("", value, _breaches(comparison, effective.threshold, value))
-        )
-    elif metric == DISK_USED_PERCENT:
-        for disk in report.metrics.disk:
-            if disk.fstype.strip().lower() == _TMPFS_FSTYPE:
-                continue
-            value = float(disk.used_percent)
-            observations.append(
-                _Observation(
-                    str(disk.path), value, _breaches(comparison, effective.threshold, value)
-                )
-            )
-    elif metric == PROCESS_PRESENT:
-        target = effective.target.strip()
-        if target != "":
-            value = 1.0 if _present(report, target) else 0.0
-            observations.append(
-                _Observation(target, value, _breaches(comparison, effective.threshold, value))
-            )
-    return observations
-
-
-# ------------------------------------------------------------------- database reads
-
-
-async def _load_rules(
-    session: AsyncSession, host_id: str
-) -> list[tuple[AlertRule, AlertRuleOverride | None]]:
-    """Return every rule with this host's override row when one exists.
-
-    ``AlertRule.overrides`` is ``lazy="selectin"``, so the join is paired with a
-    ``lazyload`` option: the override row arrives with the rule and no second query
-    loads the collection this module never reads.
-    """
-    result = await session.execute(
-        select(AlertRule, AlertRuleOverride)
-        .options(lazyload(AlertRule.overrides))
-        .outerjoin(
-            AlertRuleOverride,
-            and_(
-                AlertRuleOverride.rule_id == AlertRule.id,
-                AlertRuleOverride.host_id == host_id,
-            ),
-        )
-        .order_by(AlertRule.id)
-    )
-    return [(row[0], row[1]) for row in result.all()]
-
-
-async def _load_open_instances(
-    session: AsyncSession, host_id: str
-) -> dict[tuple[int, str], AlertInstance]:
-    """Return ``host_id``'s open instances keyed by ``(rule_id, target)``."""
-    result = await session.execute(
-        select(AlertInstance).where(
-            AlertInstance.host_id == host_id,
-            AlertInstance.state != AlertState.resolved.value,
-        )
-    )
-    return {(instance.rule_id, str(instance.target)): instance for instance in result.scalars()}
-
-
-async def _load_states(
-    session: AsyncSession, host_id: str
-) -> dict[tuple[int, str], AlertRuleState]:
-    """Return ``host_id``'s breach counters keyed by ``(rule_id, target)``."""
-    result = await session.execute(select(AlertRuleState).where(AlertRuleState.host_id == host_id))
-    return {(state.rule_id, str(state.target)): state for state in result.scalars()}
-
-
-def _state_row(host_id: str, rule_id: int, target: str) -> AlertRuleState:
-    """Return a new breach counter for a ``(host_id, rule_id, target)`` never seen.
-
-    ``state`` is NOT NULL with no server default, so the fresh row starts ``ok`` and
-    the evaluation that created it overwrites the column with what it found.
-    """
-    return AlertRuleState(
-        host_id=host_id,
-        rule_id=rule_id,
-        target=target,
-        breach_count=0,
-        state=_RULE_OK,
+    realtime.publish(
+        _ALERTS_TOPIC,
+        _ALERT_STATE_TYPE,
+        {
+            "instance_id": int(instance.id),
+            "host_id": str(instance.host_id),
+            "rule_id": int(instance.rule_id),
+            "state": str(instance.state),
+            "severity": str(instance.severity),
+        },
+        now=moment,
     )
 
 
-def _state_for(
-    session: AsyncSession,
-    states: dict[tuple[int, str], AlertRuleState],
-    host_id: str,
-    rule_id: int,
-    target: str,
-) -> AlertRuleState:
-    """Return the ``(rule_id, target)`` breach counter, creating and adding one if absent.
-
-    A counter this host has never had is added to the session here rather than
-    returned loose, so the row the evaluation writes is the row the next evaluation —
-    and a restart — reads back.
-    """
-    key = (rule_id, target)
-    state = states.get(key)
-    if state is None:
-        state = _state_row(host_id, rule_id, target)
-        session.add(state)
-        states[key] = state
-    return state
+def _publish_event(instance: AlertInstance, event_type: str, moment: datetime) -> None:
+    """Publish ``alert.event`` for one transition of ``instance``."""
+    realtime.publish(
+        _ALERTS_TOPIC,
+        _ALERT_EVENT_TYPE,
+        {
+            "instance_id": int(instance.id),
+            "host_id": str(instance.host_id),
+            "event_type": event_type,
+            "at": _now_iso(moment),
+        },
+        now=moment,
+    )
 
 
-# ------------------------------------------------------------------ the state machine
+def _announce(instance: AlertInstance, event_type: str, moment: datetime) -> None:
+    """Publish the state and the event of a recorded transition, in that order."""
+    _publish_state(instance, moment)
+    _publish_event(instance, event_type, moment)
 
 
-async def _append_event(
+# ------------------------------------------------------------------ transition writes
+
+
+def _add_event(
     session: AsyncSession,
     instance: AlertInstance,
     event_type: str,
     value: float | None,
+    actor: int | None,
     moment: datetime,
-    *,
-    actor: int | None = None,
 ) -> AlertEvent:
-    """Append one ``alert_events`` row: the transition the incident timeline reads."""
+    """Add the one ``alert_events`` row of a transition and return the row."""
     event = AlertEvent(
-        instance_id=instance.id,
+        instance_id=int(instance.id),
         event_type=event_type,
         value=value,
         actor=actor,
         created_at=moment,
     )
     session.add(event)
-    await session.flush()
     return event
+
+
+def _transition(
+    instance: AlertInstance,
+    *,
+    from_state: str | None,
+    to_state: str,
+    event_type: str | None,
+    value: float | None,
+) -> Transition:
+    """Describe one state change of ``instance`` for the caller that asked for it."""
+    return Transition(
+        instance_id=int(instance.id),
+        host_id=str(instance.host_id),
+        rule_id=int(instance.rule_id),
+        target=str(instance.target),
+        from_state=from_state,
+        to_state=to_state,
+        event_type=event_type,
+        value=value,
+    )
+
+
+def _check_note(note: str | None) -> None:
+    """Refuse a note longer than the request model allows, echoing nothing.
+
+    No table holds a note, so a valid one is not persisted: the transition's own
+    ``alert_events`` row with its actor and timestamp is the record. A note over
+    the bound is refused here as well as by the request model, so a service
+    caller cannot bypass the bound the API publishes.
+    """
+    if note is None:
+        return
+    if len(note) > NOTE_MAX_LENGTH:
+        raise AppError(
+            ErrorCode.validation_error,
+            _VALIDATION_ERROR_MESSAGE,
+            422,
+            {"fields": {"note": _NOTE_TOO_LONG_MESSAGE}},
+        )
 
 
 async def transition(
@@ -498,251 +539,341 @@ async def transition(
     *,
     actor: int | None = None,
     value: float | None = None,
+    note: str | None = None,
     now: datetime | None = None,
-    rule: AlertRule | None = None,
-    host: Host | None = None,
 ) -> AlertInstance:
-    """Move ``instance`` to ``to_state``, append its event and page on the paging moves.
+    """Move ``instance`` to ``to_state``, record the event and announce it.
 
-    The one writer of ``alert_instances.state`` (plan 0.7.1): evaluation's
-    ``pending`` -> ``firing`` and ``resolved`` moves and the operator's
-    ``acknowledged`` and manual ``resolved`` moves all land here, so every transition
-    writes exactly one ``alert_events`` row and every paging transition enqueues
-    through :func:`app.services.notifications.enqueue`.
+    The single writer of a state change on an existing instance. It flushes and
+    **does not commit**: the caller owns the transaction.
 
-    ``actor`` is the acting user's id for an operator move and ``None`` when
-    evaluation made the move. ``rule`` and ``host`` are what a notification message
-    needs: a caller that passes both gets the delivery enqueued, and one that passes
-    neither records the transition without paging. :func:`app.services.notifications.enqueue`
-    decides per channel whether the delivery is sent, suppressed as a repeat inside
-    the rule's ``repeat_interval_seconds``, or skipped for a silenced instance.
+    Legal moves are the state machine of plan 0.4.6:
 
-    Silencing is not a state move — ``silenced_until`` and ``silence_reason`` are an
-    orthogonal overlay that keeps an alert visible while it sends nothing (plan
-    0.4.6) — so it has no case here.
+    * ``acknowledged`` from ``pending``, ``firing`` or ``acknowledged``; sets
+      ``acknowledged_at`` and ``acknowledged_by``, and is idempotent — a second
+      acknowledgement writes no event and leaves the first actor and instant in
+      place.
+    * ``resolved`` from ``pending``, ``firing`` or ``acknowledged``; sets
+      ``resolved_at``.
+    * ``firing`` from ``pending`` only, which is how evaluation promotes an
+      instance that reached its breach count. Acknowledged and resolved
+      instances are refused: an acknowledgement is a human decision that a
+      re-evaluation must not silently undo.
+
+    A transition out of ``resolved`` is a conflict, as is returning an
+    acknowledged instance to ``firing``. ``note`` is validated and not stored —
+    no alert table has a note column, and the transition itself is the record.
+    The event row carries the incident-kind spelling the timeline reads
+    (``alert_firing``, ``alert_acknowledged``, ``alert_resolved``), then
+    ``alert.state`` and ``alert.event`` are published on the ``alerts`` topic.
     """
-    target = str(to_state).strip().lower()
-    if target not in _STATES:
+    moment = _moment(now)
+    _check_note(note)
+    current = str(instance.state)
+    if to_state not in {PENDING, FIRING, ACKNOWLEDGED, RESOLVED}:
         raise AppError(
-            code=ErrorCode.validation_error,
-            message=f"unknown alert state {to_state!r}",
-            status_code=400,
+            ErrorCode.validation_error,
+            "alert state must be one of pending, firing, acknowledged or resolved",
+            422,
+            {"fields": {"state": "unknown alert state"}},
         )
-    moment = _reference_now(now)
-    previous = str(instance.state)
-    instance.state = target
-    if target == _EVENT_ACKNOWLEDGED:
+    if current == RESOLVED:
+        raise AppError(
+            ErrorCode.conflict,
+            _ALERT_RESOLVED_MESSAGE,
+            409,
+            {"alert_id": int(instance.id)},
+        )
+    if to_state == current:
+        # Already there: writing a second event would put a duplicate in the
+        # incident timeline for something that did not happen.
+        return instance
+    if to_state == PENDING:
+        raise AppError(
+            ErrorCode.conflict,
+            "an alert instance cannot transition to pending",
+            409,
+            {"alert_id": int(instance.id)},
+        )
+    if to_state == FIRING:
+        if current != PENDING:
+            raise AppError(
+                ErrorCode.conflict,
+                "only a pending alert instance can return to firing",
+                409,
+                {"alert_id": int(instance.id)},
+            )
+        instance.state = FIRING
+        event_type = EVENT_FIRING
+    elif to_state == ACKNOWLEDGED:
+        instance.state = ACKNOWLEDGED
         instance.acknowledged_at = moment
         instance.acknowledged_by = actor
-    elif target == EVENT_RESOLVED:
+        event_type = EVENT_ACKNOWLEDGED
+    else:
+        instance.state = RESOLVED
         instance.resolved_at = moment
+        event_type = EVENT_RESOLVED
+    _add_event(session, instance, event_type, value, actor, moment)
     await session.flush()
-    await _append_event(session, instance, target, value, moment, actor=actor)
-    # Opening a firing alert pages; so does a resolution, but only of an alert that had
-    # reached an operator: a ``pending`` instance that receded before its breach count
-    # was met never fired, so there is no resolution to announce.
-    pages = target == EVENT_FIRING or (
-        target == EVENT_RESOLVED and previous in {EVENT_FIRING, _EVENT_ACKNOWLEDGED}
-    )
-    if pages and rule is not None and host is not None:
-        await notifications.enqueue(
-            session,
-            instance=instance,
-            rule=rule,
-            host=host,
-            channels=rule.channels,
-            event_type=target,
-            value=value,
-            now=moment,
-        )
-    logger.info(
-        "alert transition: instance_id=%s state=%s previous=%s actor=%s",
-        instance.id,
-        target,
-        previous,
-        actor,
-    )
+    _announce(instance, event_type, moment)
     return instance
 
 
-async def _apply(
+# ------------------------------------------------------------------ notifications
+
+
+async def _notify(
     session: AsyncSession,
+    instance: AlertInstance,
+    rule: AlertRule,
+    effective: EffectiveRule,
     host: Host,
-    effective: _EffectiveRule,
-    observation: _Observation,
-    *,
-    instance: AlertInstance | None,
-    state: AlertRuleState,
+    event_type: str,
+    value: float | None,
     moment: datetime,
-) -> TargetOutcome:
-    """Apply one observation to its breach counter and its instance, and report what moved."""
-    rule = effective.rule
-    state.last_evaluated_at = moment
-    if observation.value is not None:
-        state.last_value = observation.value
+) -> None:
+    """Queue one delivery per configured channel for a transition of ``instance``.
 
-    transitioned = False
-    rule_state = _RULE_OK
-
-    if observation.breaching:
-        count = int(state.breach_count or 0) + 1
-        state.breach_count = count
-        if instance is None:
-            # The first breach opens the instance in ``pending``: visible to the
-            # operator, silent to the channels until the breach count reaches the
-            # rule's threshold (plan 0.4.6).
-            instance = AlertInstance(
-                host_id=host.id,
-                rule_id=rule.id,
-                target=observation.target,
-                state=EVENT_PENDING,
-                severity=rule.severity,
-                started_at=moment,
-            )
-            session.add(instance)
-            await session.flush()
-            await _append_event(session, instance, EVENT_PENDING, observation.value, moment)
-            transitioned = True
-            logger.info(
-                "alert opened: host_id=%s rule=%s target=%s instance_id=%s",
-                host.id,
-                rule.name,
-                observation.target or "-",
-                instance.id,
-            )
-        if instance.state == EVENT_PENDING and count >= effective.consecutive_breaches:
-            await transition(
-                session,
-                instance,
-                EVENT_FIRING,
-                value=observation.value,
-                now=moment,
-                rule=rule,
-                host=host,
-            )
-            rule_state = EVENT_FIRING
-            transitioned = True
-        elif instance.state == EVENT_FIRING:
-            # Still breaching: enqueue again so the rule's repeat interval, not the
-            # report cadence, paces the delivery. notifications.enqueue suppresses the
-            # repeat inside that interval.
-            rule_state = EVENT_FIRING
-            await notifications.enqueue(
-                session,
-                instance=instance,
-                rule=rule,
-                host=host,
-                channels=rule.channels,
-                event_type=EVENT_FIRING,
-                value=observation.value,
-                now=moment,
-            )
-        elif instance.state == _EVENT_ACKNOWLEDGED:
-            # An acknowledged alert keeps breaching without paging again.
-            rule_state = _EVENT_ACKNOWLEDGED
-        else:
-            # Breaching, still under the threshold count.
-            rule_state = EVENT_PENDING
-    else:
-        state.breach_count = 0
-        if instance is not None:
-            await transition(
-                session,
-                instance,
-                EVENT_RESOLVED,
-                value=observation.value,
-                now=moment,
-                rule=rule,
-                host=host,
-            )
-            transitioned = True
-            logger.info(
-                "alert resolved: host_id=%s rule=%s target=%s instance_id=%s",
-                host.id,
-                rule.name,
-                observation.target or "-",
-                instance.id,
-            )
-
-    state.state = rule_state
-    await session.flush()
-    return TargetOutcome(
-        rule_id=rule.id,
-        target=observation.target,
-        value=observation.value,
-        breaching=observation.breaching,
-        instance_id=None if instance is None else instance.id,
-        state=None if instance is None else str(instance.state),
-        transitioned=transitioned,
+    Called after the transition has been flushed inside the caller's transaction:
+    :func:`app.services.notifications.enqueue` writes the delivery rows and hands
+    the job to its channel queue only once that transaction commits, so a
+    rollback delivers nothing. Whether a repeat actually sends is the
+    dispatcher's decision, read from ``notification_state`` — never a decision
+    made here (plan 0.4.6).
+    """
+    view = _NotificationRule(
+        name=str(rule.name),
+        metric=str(rule.metric),
+        comparison=str(rule.comparison),
+        threshold=effective.threshold,
+        unit=str(rule.unit),
+        target=str(instance.target),
+        severity=str(rule.severity),
+        repeat_interval_seconds=int(rule.repeat_interval_seconds),
+        channel_config=rule.channel_config,
+    )
+    await notifications.enqueue(
+        session,
+        instance=instance,
+        rule=view,
+        host=host,
+        channels=list(rule.channels or []),
+        event_type=event_type,
+        value=value,
+        now=moment,
     )
 
 
-async def _evaluate_rules(
+# ----------------------------------------------------------------------- evaluation
+
+
+async def _advance(
     session: AsyncSession,
-    host: Host,
     *,
+    host: Host,
+    rule: AlertRule,
+    effective: EffectiveRule,
+    target: str,
+    value: float | None,
+    state_row: AlertRuleState,
+    instance: AlertInstance | None,
     moment: datetime,
-    report: AgentReport | None,
-    applies: Callable[[_EffectiveRule], bool],
-    observe: Callable[[_EffectiveRule, AgentReport | None], list[_Observation]],
-    resolve_unobserved: bool,
-) -> list[TargetOutcome]:
-    """Evaluate every rule of ``host`` that ``applies`` accepts and return their outcomes.
+    advance: bool,
+) -> Transition | None:
+    """Judge one ``(rule, target)`` of one host by one evaluation.
 
-    ``observe`` measures one rule; ``resolve_unobserved`` is what makes a target the
-    evaluation no longer sees (a mount a later report dropped) resolve instead of
-    keeping its alert open forever. The sweeps pass ``False`` for a rule they do not
-    measure at all.
+    ``advance`` counts a breach on the state row, which is what ingest's
+    evaluation does; the 15-second sweep passes ``False`` because it re-judges a
+    value that was already counted, against the rule's current definition.
+
+    Returns the transition taken, or ``None`` when the state did not change.
     """
-    rules = await _load_rules(session, host.id)
-    if not rules:
-        return []
-    instances = await _load_open_instances(session, host.id)
-    states = await _load_states(session, host.id)
-
-    outcomes: list[TargetOutcome] = []
-    for rule, override in rules:
-        effective = _effective_rule(rule, override)
-        if not effective.enabled or not applies(effective):
-            continue
-        observations = observe(effective, report)
-        observed: set[str] = set()
-        for observation in observations:
-            key = (rule.id, observation.target)
-            observed.add(observation.target)
-            instance = instances.get(key)
-            state = _state_for(session, states, host.id, rule.id, observation.target)
-            outcomes.append(
-                await _apply(
-                    session,
-                    host,
-                    effective,
-                    observation,
-                    instance=instance,
-                    state=state,
-                    moment=moment,
+    host_id = str(host.id)
+    rule_id = int(rule.id)
+    if _breaches(str(rule.comparison), value, effective.threshold):
+        count = int(state_row.breach_count or 0)
+        if advance:
+            count += 1
+            state_row.breach_count = count
+        state_row.last_value = value
+        state_row.last_evaluated_at = moment
+        needed = int(effective.consecutive_breaches)
+        if instance is None:
+            if count >= needed:
+                opened = AlertInstance(
+                    host_id=host_id,
+                    rule_id=rule_id,
+                    target=target,
+                    state=FIRING,
+                    severity=str(rule.severity),
+                    started_at=moment,
                 )
+                session.add(opened)
+                state_row.state = FIRING
+                await session.flush()
+                _add_event(session, opened, EVENT_FIRING, value, None, moment)
+                await session.flush()
+                _announce(opened, EVENT_FIRING, moment)
+                await _notify(session, opened, rule, effective, host, _NOTIFY_FIRING, value, moment)
+                return _transition(
+                    opened,
+                    from_state=None,
+                    to_state=FIRING,
+                    event_type=EVENT_FIRING,
+                    value=value,
+                )
+            # Breaching under the count: the instance is visible as ``pending``
+            # on breach one (plan 0.10.2 #4) but nothing is recorded as an
+            # incident and nothing is sent, because the alert has not fired.
+            opened = AlertInstance(
+                host_id=host_id,
+                rule_id=rule_id,
+                target=target,
+                state=PENDING,
+                severity=str(rule.severity),
+                started_at=moment,
             )
-        if resolve_unobserved:
-            for (rule_id, target), instance in instances.items():
-                if rule_id != rule.id or target in observed:
-                    continue
-                state = _state_for(session, states, host.id, rule_id, target)
-                outcomes.append(
-                    await _apply(
-                        session,
-                        host,
-                        effective,
-                        _Observation(target=target, value=None, breaching=False),
-                        instance=instance,
-                        state=state,
-                        moment=moment,
-                    )
+            session.add(opened)
+            state_row.state = PENDING
+            await session.flush()
+            _publish_state(opened, moment)
+            return _transition(
+                opened, from_state=None, to_state=PENDING, event_type=None, value=value
+            )
+        current = str(instance.state)
+        if current == PENDING:
+            if count >= needed:
+                await transition(session, instance, FIRING, value=value, now=moment)
+                state_row.state = FIRING
+                await session.flush()
+                await _notify(
+                    session, instance, rule, effective, host, _NOTIFY_FIRING, value, moment
                 )
-    return outcomes
+                return _transition(
+                    instance,
+                    from_state=PENDING,
+                    to_state=FIRING,
+                    event_type=EVENT_FIRING,
+                    value=value,
+                )
+            state_row.state = PENDING
+            await session.flush()
+            return None
+        if current == FIRING:
+            # Already firing: re-enqueue so the dispatcher's own
+            # ``notification_state`` suppression decides whether the repeat
+            # interval has elapsed. Dedup lives in exactly one place.
+            state_row.state = FIRING
+            await session.flush()
+            await _notify(session, instance, rule, effective, host, _NOTIFY_FIRING, value, moment)
+            return None
+        # The three open states are pending, firing and acknowledged: a resolved
+        # row is never loaded as open and the CHECK constraint closes the set.
+        # An acknowledged alert must not re-page, so nothing is enqueued.
+        state_row.state = ACKNOWLEDGED
+        await session.flush()
+        return None
+    state_row.last_value = value
+    state_row.last_evaluated_at = moment
+    if instance is not None:
+        previous = str(instance.state)
+        await transition(session, instance, RESOLVED, value=value, now=moment)
+        state_row.breach_count = 0
+        state_row.state = RESOLVED
+        await session.flush()
+        if previous in (FIRING, ACKNOWLEDGED):
+            # Only a state the channels were told about has a resolution to
+            # announce: a pending instance never sent a firing, so closing it is
+            # recorded in the event log alone — the same rule the manual resolve
+            # in :func:`resolve` follows.
+            await _notify(session, instance, rule, effective, host, _NOTIFY_RESOLVED, value, moment)
+        return _transition(
+            instance,
+            from_state=previous,
+            to_state=RESOLVED,
+            event_type=EVENT_RESOLVED,
+            value=value,
+        )
+    state_row.breach_count = 0
+    state_row.state = RESOLVED
+    await session.flush()
+    return None
 
 
-# ------------------------------------------------------------------------- the API
+def _group_states(
+    rows: list[AlertRuleState],
+) -> dict[str, dict[int, dict[str, AlertRuleState]]]:
+    """Index state rows by host, then rule, then target."""
+    grouped: dict[str, dict[int, dict[str, AlertRuleState]]] = {}
+    for row in rows:
+        grouped.setdefault(str(row.host_id), {}).setdefault(int(row.rule_id), {})[
+            str(row.target)
+        ] = row
+    return grouped
+
+
+def _group_instances(
+    rows: list[AlertInstance],
+) -> dict[str, dict[int, dict[str, AlertInstance]]]:
+    """Index open instances by host, then rule, then target."""
+    grouped: dict[str, dict[int, dict[str, AlertInstance]]] = {}
+    for row in rows:
+        grouped.setdefault(str(row.host_id), {}).setdefault(int(row.rule_id), {})[
+            str(row.target)
+        ] = row
+    return grouped
+
+
+async def _state_rows_for(
+    session: AsyncSession, host_ids: list[str]
+) -> dict[str, dict[int, dict[str, AlertRuleState]]]:
+    """Load the state rows of ``host_ids`` in one statement."""
+    if not host_ids:
+        return {}
+    rows = (
+        (await session.execute(select(AlertRuleState).where(AlertRuleState.host_id.in_(host_ids))))
+        .scalars()
+        .all()
+    )
+    return _group_states(list(rows))
+
+
+async def _open_instances_for(
+    session: AsyncSession, host_ids: list[str]
+) -> dict[str, dict[int, dict[str, AlertInstance]]]:
+    """Load the non-resolved instances of ``host_ids`` in one statement."""
+    if not host_ids:
+        return {}
+    rows = (
+        (
+            await session.execute(
+                select(AlertInstance)
+                .where(
+                    AlertInstance.host_id.in_(host_ids),
+                    AlertInstance.state != RESOLVED,
+                )
+                .order_by(AlertInstance.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return _group_instances(list(rows))
+
+
+async def _load_rules(session: AsyncSession) -> dict[int, AlertRule]:
+    """Load every rule with its overrides, keyed by id.
+
+    ``AlertRule.overrides`` is loaded with ``selectin``, so one statement plus
+    its selectin companion covers every override; nothing here issues a query per
+    rule or per host. Disabled rules are loaded too: whether a rule applies to a
+    host is decided by :func:`effective_rule`, because a host override may switch
+    a rule that is off globally on for that one host (plan 0.4.6).
+    """
+    stmt = select(AlertRule).order_by(AlertRule.id)
+    rows = (await session.execute(stmt)).scalars().all()
+    return {int(rule.id): rule for rule in rows}
 
 
 async def evaluate_report(
@@ -751,119 +882,680 @@ async def evaluate_report(
     *,
     session: AsyncSession,
     now: datetime | None = None,
-) -> EvaluationSummary:
-    """Evaluate one accepted report against every rule that applies to ``host``.
+) -> list[Transition]:
+    """Evaluate one accepted report against every rule and return the transitions.
 
-    The contract :class:`app.services.ingest.Evaluator` declares: a coroutine taking
-    the host row, the report in hand, the caller's session and the receipt instant.
-    ``now`` is the backend receipt time the breach counters and events are stamped
-    with, never the host's own clock (plan 0.4.2, "Clock handling").
+    Called by the ingest path with the report in hand, inside the transaction
+    that will commit the report: this function flushes and **does not commit**.
+    The call shape — host and report positionally, ``session`` and ``now`` by
+    keyword — is the one ``app.services.ingest`` declares for its evaluator
+    hook, so the two sides agree without either importing the other.
 
-    Every enabled rule is evaluated against the report in hand — the four metric
-    families and the presence rules against the inventory's process table and systemd
-    units — and an open instance for a disk mount this report no longer carries is
-    resolved. Nothing is committed here: ingest owns the transaction and the
-    savepoint around this call (plan 0.4.6).
+    Evaluation is guarded per host: an evaluation that arrives while the previous
+    one for the same host is still running is skipped for that host and returns
+    no transitions, so a slow evaluation cannot build an alert backlog and a
+    host's breaches are always counted in report order (plan 0.4.6). Every
+    timestamp is ``now`` — the backend receipt time — never a host clock.
     """
-    moment = _reference_now(now)
-    outcomes = await _evaluate_rules(
-        session,
-        host,
-        moment=moment,
-        report=report,
-        applies=lambda effective: True,
-        observe=lambda effective, in_hand: _observations(effective, in_hand),
-        resolve_unobserved=True,
-    )
-    if outcomes:
-        logger.debug(
-            "alert evaluation: host_id=%s sequence=%s outcomes=%d",
-            host.id,
-            report.sequence,
-            len(outcomes),
+    host_id = str(host.id)
+    if host_id in _in_flight:
+        logger.info(
+            "alert evaluation for host %s skipped: the previous evaluation is still running",
+            host_id,
         )
-    return EvaluationSummary(outcomes=tuple(outcomes))
+        return []
+    _in_flight.add(host_id)
+    try:
+        return await _evaluate(session, host, report, _moment(now))
+    finally:
+        _in_flight.discard(host_id)
 
 
-async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepReport:
-    """Re-evaluate the presence rules of the hosts whose reports have gone stale.
-
-    Plan 0.4.6 runs this from the 15-second ``evaluation`` loop: ingest evaluates the
-    report in hand, and a host that has stopped reporting offers no report to
-    evaluate. A host silent past 1.5 report intervals (:data:`STALE_AFTER_INTERVALS`,
-    the threshold :mod:`app.workers.liveness` marks ``degraded`` at) can no longer
-    confirm the process or unit its ``process.present`` rules watch, so each such
-    rule is evaluated as absent — a rule whose target is a process name or systemd
-    unit fires when the agent stops reporting it (plan 0.1.2).
-
-    Only ``process.present`` rules are re-evaluated. The host's metric alerts are left
-    intact and not re-evaluated (plan 0.4.6), and a host :mod:`app.workers.liveness`
-    has already marked ``down`` — or whose status is ``pending``, ``auth_failed`` or
-    ``disabled`` — is not a candidate at all: a host that never reported has no
-    baseline to have lost.
-
-    ``session`` is the caller's transaction and nothing is committed here; ``now`` is
-    the reference clock, defaulting to the wall clock in UTC. Exceptions are not
-    caught, so the scheduler records the tick's ``last_error`` against the
-    ``evaluation`` job and retries on the next tick (plan 0.7.4).
-    """
-    moment = _reference_now(now)
-    result = await session.execute(
-        select(Host)
-        .options(lazyload(Host.labels))
-        .where(
-            Host.status.in_((HostStatus.up.value, HostStatus.degraded.value)),
-            Host.last_report_at.is_not(None),
-        )
-        .order_by(Host.id)
-    )
-    candidates = result.scalars().all()
-
-    stale: list[str] = []
-    outcomes: list[TargetOutcome] = []
-    for host in candidates:
-        last_report = host.last_report_at
-        if last_report is None:
+async def _evaluate(
+    session: AsyncSession, host: Host, report: AgentReport, moment: datetime
+) -> list[Transition]:
+    """Evaluate every rule that applies to this host against one report at ``moment``."""
+    host_id = str(host.id)
+    rules = await _load_rules(session)
+    states = await _state_rows_for(session, [host_id])
+    instances = await _open_instances_for(session, [host_id])
+    host_states = states.get(host_id, {})
+    host_instances = instances.get(host_id, {})
+    transitions: list[Transition] = []
+    for rule_id, rule in rules.items():
+        effective = effective_rule(rule, _override_for(rule, host_id))
+        if not effective.enabled:
+            # A rule switched off for this host is not evaluated and any open
+            # instance it left behind stays exactly as it is.
             continue
-        interval_seconds = float(host.report_interval_seconds or _DEFAULT_REPORT_INTERVAL_SECONDS)
-        age = moment - _as_utc(last_report)
-        if age <= timedelta(seconds=STALE_AFTER_INTERVALS * interval_seconds):
+        if str(rule.metric) == Metric.process_present.value and not effective.target.strip():
+            logger.warning(_BLANK_TARGET_MESSAGE, rule_id, host_id)
             continue
-        stale.append(host.id)
-        outcomes.extend(
-            await _evaluate_rules(
+        observations = _observe(effective, report)
+        rule_states = host_states.get(rule_id, {})
+        rule_instances = host_instances.get(rule_id, {})
+        # Observed targets, stored targets and open instances together: a target
+        # that vanished from the report still has to be re-judged so its
+        # instance can recover, and a target only ever seen before must too.
+        targets = sorted(set(observations) | set(rule_states) | set(rule_instances))
+        for target in targets:
+            state_row = rule_states.get(target)
+            if state_row is None:
+                state_row = AlertRuleState(
+                    host_id=host_id,
+                    rule_id=rule_id,
+                    target=target,
+                    breach_count=0,
+                    state=_IDLE_STATE,
+                    last_value=None,
+                    last_evaluated_at=None,
+                )
+                session.add(state_row)
+            transition = await _advance(
                 session,
-                host,
+                host=host,
+                rule=rule,
+                effective=effective,
+                target=target,
+                value=observations.get(target),
+                state_row=state_row,
+                instance=rule_instances.get(target),
                 moment=moment,
-                report=None,
-                applies=lambda effective: effective.rule.metric == PROCESS_PRESENT,
-                observe=_unconfirmed_presence,
-                resolve_unobserved=False,
+                advance=True,
+            )
+            if transition is not None:
+                transitions.append(transition)
+    return transitions
+
+
+async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[Transition]:
+    """Re-evaluate stored rule state for the hosts the sweep still owns.
+
+    The 15-second safety net of plan 0.4.6 and 0.7.4. It judges the value already
+    stored in ``alert_rule_state.last_value`` against the rule's **current**
+    effective definition and takes every transition that still applies — a
+    lowered threshold promotes a pending instance to firing, a raised threshold
+    or a vanished value resolves an open one — without counting a breach of its
+    own, so re-evaluating an unchanged value produces no transition. It then
+    touches nothing but ``last_evaluated_at``, except that a firing instance
+    re-enqueues its repeat firing just as ingest does, which
+    :func:`app.services.notifications.enqueue` turns into a suppressed delivery
+    row per channel until ``repeat_interval_seconds`` elapses.
+
+    A host is skipped when it has never reported (there is nothing to judge) and
+    when its last report is more than :data:`SWEEP_SILENT_INTERVALS` report
+    intervals old: from that point the liveness sweep owns the host and its
+    metric alerts are left intact but not re-evaluated (plan 0.4.6). A host
+    whose evaluation is in flight is skipped for the same reason ingest skips
+    one.
+
+    Flushes and **does not commit**: the caller — ``app.workers.evaluation``
+    through ``session_scope`` — owns the transaction.
+    """
+    moment = _moment(now)
+    host_ids_with_state = select(AlertRuleState.host_id).distinct()
+    hosts = (
+        (
+            await session.execute(
+                select(Host).where(Host.id.in_(host_ids_with_state)).order_by(Host.id)
             )
         )
-
-    if not stale:
-        logger.debug("alert sweep: no stale host among %d reporting host(s)", len(candidates))
-    return SweepReport(stale_hosts=tuple(stale), outcomes=tuple(outcomes))
-
-
-def _unconfirmed_presence(
-    effective: _EffectiveRule, report: AgentReport | None
-) -> list[_Observation]:
-    """Return the absent reading a stale host's presence rule is evaluated against.
-
-    ``report`` is always ``None`` here: the host has stopped reporting, so nothing
-    confirms the process is still running. The presence reading is therefore ``0``
-    for the rule's target, and the rule's own comparison decides whether that
-    breaches — which for an ``absent`` rule it does.
-    """
-    del report
-    target = effective.target.strip()
-    if target == "":
+        .scalars()
+        .all()
+    )
+    due: list[Host] = []
+    for host in hosts:
+        last_report_at = host.last_report_at
+        if last_report_at is None:
+            # Never reported, so no value was ever observed for it.
+            continue
+        interval = int(host.report_interval_seconds)
+        silence = moment - _as_utc(last_report_at)
+        if silence > timedelta(seconds=SWEEP_SILENT_INTERVALS * interval):
+            logger.debug(
+                "alert sweep skipped host %s: last report is %d s old",
+                host.id,
+                int(silence.total_seconds()),
+            )
+            continue
+        due.append(host)
+    if not due:
         return []
-    value = 0.0
-    return [
-        _Observation(
-            target, value, _breaches(str(effective.rule.comparison), effective.threshold, value)
+    due_ids = [str(host.id) for host in due]
+    rules = await _load_rules(session)
+    states = await _state_rows_for(session, due_ids)
+    instances = await _open_instances_for(session, due_ids)
+    transitions: list[Transition] = []
+    for host in due:
+        host_id = str(host.id)
+        if host_id in _in_flight:
+            logger.info(
+                "alert sweep skipped host %s: an evaluation for it is still running",
+                host_id,
+            )
+            continue
+        _in_flight.add(host_id)
+        try:
+            host_states = states.get(host_id, {})
+            host_instances = instances.get(host_id, {})
+            for rule_id in sorted(host_states):
+                rule = rules.get(rule_id)
+                if rule is None:
+                    continue
+                effective = effective_rule(rule, _override_for(rule, host_id))
+                if not effective.enabled:
+                    continue
+                if (
+                    str(rule.metric) == Metric.process_present.value
+                    and not effective.target.strip()
+                ):
+                    logger.warning(_BLANK_TARGET_MESSAGE, rule_id, host_id)
+                    continue
+                rule_instances = host_instances.get(rule_id, {})
+                for target in sorted(host_states[rule_id]):
+                    state_row = host_states[rule_id][target]
+                    transition = await _advance(
+                        session,
+                        host=host,
+                        rule=rule,
+                        effective=effective,
+                        target=target,
+                        value=state_row.last_value,
+                        state_row=state_row,
+                        instance=rule_instances.get(target),
+                        moment=moment,
+                        advance=False,
+                    )
+                    if transition is not None:
+                        transitions.append(transition)
+        finally:
+            _in_flight.discard(host_id)
+    return transitions
+
+
+# ------------------------------------------------------------------- operator actions
+
+
+async def _load_instance(session: AsyncSession, alert_id: int) -> AlertInstance:
+    """Return the alert instance ``alert_id``, or raise the 404 the API publishes."""
+    instance = await session.get(AlertInstance, alert_id)
+    if instance is None:
+        raise AppError(
+            ErrorCode.not_found,
+            _ALERT_NOT_FOUND_MESSAGE,
+            404,
+            {"alert_id": alert_id},
         )
+    return instance
+
+
+async def _stored_value(session: AsyncSession, instance: AlertInstance) -> float | None:
+    """Return ``alert_rule_state.last_value`` for the instance's triple, if any.
+
+    ``AlertInstanceRead.value`` is not a column: the sample that mattered lives
+    in the state row, which is why an operator action reports it while the
+    instance is open and reports ``None`` once it is resolved.
+    """
+    result = await session.execute(
+        select(AlertRuleState.last_value).where(
+            AlertRuleState.host_id == instance.host_id,
+            AlertRuleState.rule_id == instance.rule_id,
+            AlertRuleState.target == instance.target,
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def _instance_read(session: AsyncSession, instance: AlertInstance) -> AlertInstanceRead:
+    """Build the wire read model of ``instance`` with its observed value filled in."""
+    read = AlertInstanceRead.model_validate(instance)
+    if str(instance.state) == RESOLVED:
+        return read
+    value = await _stored_value(session, instance)
+    if value is None:
+        return read
+    return read.model_copy(update={"value": value})
+
+
+async def acknowledge(
+    session: AsyncSession,
+    alert_id: int,
+    actor_id: int,
+    *,
+    note: str | None = None,
+    now: datetime | None = None,
+) -> AlertInstanceRead:
+    """Acknowledge an alert on behalf of ``actor_id`` and return it.
+
+    An unknown id is a 404 and an instance already resolved is a 409 conflict.
+    Acknowledging an already-acknowledged instance is idempotent. Flushes and
+    **does not commit**: the route owns the transaction. The note is validated
+    and not stored — the transition event is the record.
+    """
+    moment = _moment(now)
+    _check_note(note)
+    instance = await _load_instance(session, alert_id)
+    await transition(
+        session,
+        instance,
+        ACKNOWLEDGED,
+        actor=actor_id,
+        value=await _stored_value(session, instance),
+        note=note,
+        now=moment,
+    )
+    return await _instance_read(session, instance)
+
+
+async def resolve(
+    session: AsyncSession,
+    alert_id: int,
+    actor_id: int,
+    *,
+    note: str | None = None,
+    now: datetime | None = None,
+) -> AlertInstanceRead:
+    """Resolve an alert on behalf of ``actor_id`` and return it.
+
+    An unknown id is a 404 and an instance already resolved is a 409 conflict.
+    The transition records ``alert_resolved`` with the acting user, sets
+    ``resolved_at`` and announces the change; it sends nothing, because the
+    evaluation path is the only caller that enqueues notifications. Flushes and
+    **does not commit**: the route owns the transaction.
+    """
+    moment = _moment(now)
+    _check_note(note)
+    instance = await _load_instance(session, alert_id)
+    await transition(
+        session,
+        instance,
+        RESOLVED,
+        actor=actor_id,
+        value=await _stored_value(session, instance),
+        note=note,
+        now=moment,
+    )
+    return await _instance_read(session, instance)
+
+
+async def silence(
+    session: AsyncSession,
+    alert_id: int,
+    until: datetime,
+    reason: str,
+    actor_id: int,
+    *,
+    now: datetime | None = None,
+) -> AlertInstanceRead:
+    """Suppress delivery for an alert until ``until`` and return the unchanged instance.
+
+    Silencing is an overlay, not a state: ``state`` is untouched, the instance
+    stays visible and open, it still counts in the SLA arithmetic, and only
+    notification delivery stops until ``until`` passes (plan 0.4.6). The
+    ``alert_silenced`` event records who silenced it and when.
+
+    An unknown id is a 404, an instance already resolved is a 409 conflict, and
+    an ``until`` that is not in the future — re-checked on this service's own
+    clock rather than trusted from the request validator — is a 422. Flushes and
+    **does not commit**: the route owns the transaction.
+    """
+    moment = _moment(now)
+    instance = await _load_instance(session, alert_id)
+    if str(instance.state) == RESOLVED:
+        raise AppError(
+            ErrorCode.conflict,
+            _ALERT_RESOLVED_MESSAGE,
+            409,
+            {"alert_id": alert_id},
+        )
+    until_utc = _as_utc(until)
+    if until_utc <= moment:
+        raise AppError(
+            ErrorCode.validation_error,
+            _VALIDATION_ERROR_MESSAGE,
+            422,
+            {"fields": {"until": _UNTIL_MUST_BE_FUTURE_MESSAGE}},
+        )
+    if not reason.strip():
+        raise AppError(
+            ErrorCode.validation_error,
+            _VALIDATION_ERROR_MESSAGE,
+            422,
+            {"fields": {"reason": _REASON_BLANK_MESSAGE}},
+        )
+    if len(reason) > SILENCE_REASON_MAX_LENGTH:
+        raise AppError(
+            ErrorCode.validation_error,
+            _VALIDATION_ERROR_MESSAGE,
+            422,
+            {"fields": {"reason": _REASON_TOO_LONG_MESSAGE}},
+        )
+    instance.silenced_until = until_utc
+    instance.silence_reason = reason
+    _add_event(session, instance, EVENT_SILENCED, None, actor_id, moment)
+    await session.flush()
+    _announce(instance, EVENT_SILENCED, moment)
+    return await _instance_read(session, instance)
+
+
+# ---------------------------------------------------------------------- rule reads
+
+
+async def list_rules(session: AsyncSession) -> list[AlertRuleWithOverrides]:
+    """Return every rule with its per-host overrides, ordered by rule id.
+
+    One statement plus the ``selectin`` load of the overrides — no query per rule
+    — because the rules screen reads every rule and its overrides in one load.
+    Overrides are ordered by ``host_id`` so the response is stable.
+    """
+    rules = (await session.execute(select(AlertRule).order_by(AlertRule.id))).scalars().all()
+    return [
+        AlertRuleWithOverrides(
+            rule=AlertRuleRead.model_validate(rule),
+            overrides=[
+                AlertRuleOverrideRead.model_validate(override)
+                for override in sorted(rule.overrides, key=lambda row: str(row.host_id))
+            ],
+        )
+        for rule in rules
     ]
+
+
+async def _load_rule(session: AsyncSession, rule_id: int) -> AlertRule:
+    """Return the rule ``rule_id``, or raise the 404 the API publishes."""
+    rule = await session.get(AlertRule, rule_id)
+    if rule is None:
+        raise AppError(
+            ErrorCode.not_found,
+            _RULE_NOT_FOUND_MESSAGE,
+            404,
+            {"rule_id": rule_id},
+        )
+    return rule
+
+
+async def _claim_name(session: AsyncSession, name: str, *, exclude_id: int | None = None) -> None:
+    """Refuse ``name`` when another rule already holds it.
+
+    The pre-check is what answers 409 with a useful body; the table's UNIQUE
+    constraint on ``alert_rules.name`` still holds the claim, so nothing here
+    can store a duplicate.
+    """
+    stmt = select(AlertRule.id).where(AlertRule.name == name)
+    if exclude_id is not None:
+        stmt = stmt.where(AlertRule.id != exclude_id)
+    if (await session.execute(stmt)).first() is not None:
+        raise AppError(ErrorCode.conflict, _DUPLICATE_NAME_MESSAGE, 409, {"name": name})
+
+
+async def create_rule(session: AsyncSession, payload: AlertRuleCreate) -> AlertRuleRead:
+    """Insert one rule from an already-validated create body and return it.
+
+    A name another rule already holds is a 409 conflict. Flushes and **does not
+    commit**: the route owns the transaction.
+    """
+    await _claim_name(session, payload.name)
+    rule = AlertRule(
+        name=payload.name,
+        metric=payload.metric,
+        comparison=payload.comparison,
+        threshold=payload.threshold,
+        unit=payload.unit,
+        target=payload.target,
+        consecutive_breaches=payload.consecutive_breaches,
+        severity=payload.severity,
+        channels=list(payload.channels),
+        channel_config=(
+            payload.channel_config.model_dump() if payload.channel_config is not None else None
+        ),
+        repeat_interval_seconds=payload.repeat_interval_seconds,
+        enabled=payload.enabled,
+    )
+    session.add(rule)
+    await session.flush()
+    return AlertRuleRead.model_validate(rule)
+
+
+def _field_messages(error: ValidationError) -> dict[str, str]:
+    """Map a pydantic error list to the API's ``{"fields": {name: message}}`` shape.
+
+    The field name is the last string element of pydantic's ``loc`` after the
+    body/query/path/header/cookie prefix, which is the shape
+    ``app.main.handle_validation_error`` produces so the dashboard parses both
+    the same way. Only pydantic's message is kept: it never echoes what the
+    client sent.
+    """
+    fields: dict[str, str] = {}
+    for entry in error.errors():
+        parts = [part for part in entry.get("loc", ()) if isinstance(part, (str, int))]
+        if parts and isinstance(parts[0], str) and parts[0] in _LOCATION_PREFIXES:
+            parts = parts[1:]
+        name = next((part for part in reversed(parts) if isinstance(part, str)), _UNNAMED_FIELD)
+        fields.setdefault(name, str(entry.get("msg", "invalid value")))
+    return fields
+
+
+def _validate_merged_rule(merged: dict[str, object]) -> None:
+    """Validate the stored rule overlaid with a patch, as a whole create body.
+
+    A patch that is legal alone can be illegal on the stored rule — setting
+    ``comparison = "absent"`` on a rule with no target, or clearing the
+    recipients of a rule that still uses email — so the merged rule is judged by
+    the same checks a create body is (plan 0.7.2). A failure is a 422 with one
+    message per field.
+    """
+    try:
+        AlertRuleCreate.model_validate(merged)
+    except ValidationError as error:
+        raise AppError(
+            ErrorCode.validation_error,
+            _VALIDATION_ERROR_MESSAGE,
+            422,
+            {"fields": _field_messages(error)},
+        ) from error
+
+
+async def update_rule(
+    session: AsyncSession, rule_id: int, payload: AlertRuleUpdate
+) -> AlertRuleRead:
+    """Apply a partial edit to a rule and return the stored result.
+
+    An unknown id is a 404. Only the members the request supplied are written —
+    an explicit ``null`` clears ``threshold`` or ``channel_config``, whose columns
+    are nullable, and an omitted member leaves its column alone. The merged rule
+    is validated before anything is written, so a rejected patch stores nothing,
+    and a name another rule holds is a 409. Flushes and **does not commit**: the
+    route owns the transaction.
+    """
+    rule = await _load_rule(session, rule_id)
+    supplied = payload.model_dump(exclude_unset=True)
+    merged: dict[str, object] = {
+        "name": rule.name,
+        "metric": rule.metric,
+        "comparison": rule.comparison,
+        "threshold": rule.threshold,
+        "unit": rule.unit,
+        "target": rule.target,
+        "consecutive_breaches": int(rule.consecutive_breaches),
+        "severity": rule.severity,
+        "channels": list(rule.channels or []),
+        "channel_config": dict(rule.channel_config) if rule.channel_config is not None else None,
+        "repeat_interval_seconds": int(rule.repeat_interval_seconds),
+        "enabled": bool(rule.enabled),
+    }
+    merged.update(supplied)
+    _validate_merged_rule(merged)
+    if "name" in payload.model_fields_set:
+        await _claim_name(session, str(payload.name), exclude_id=rule_id)
+    for field in payload.model_fields_set:
+        value = getattr(payload, field)
+        if field == "channel_config":
+            rule.channel_config = None if value is None else value.model_dump()
+        elif field == "channels":
+            rule.channels = list(value)
+        else:
+            setattr(rule, field, value)
+    await session.flush()
+    return AlertRuleRead.model_validate(rule)
+
+
+async def put_override(
+    session: AsyncSession, rule_id: int, host_id: str, payload: AlertRuleOverridePut
+) -> AlertRuleOverrideRead:
+    """Upsert one per-host override of a rule and return it.
+
+    An unknown rule id or host id is a 404. Only the members the request supplied
+    are written, so a partial override leaves the rest of an existing row as it
+    stands and an explicit ``null`` clears a member back to "inherit the rule".
+    A new row leaves every member it was not given NULL, which inherits.
+    ``threshold`` is bounded only by the schema here: the metric's own bound
+    belongs to the caller that knows the rule's metric. Flushes and **does not
+    commit**: the route owns the transaction.
+    """
+    await _load_rule(session, rule_id)
+    host = await session.get(Host, host_id)
+    if host is None:
+        raise AppError(
+            ErrorCode.not_found,
+            _HOST_NOT_FOUND_MESSAGE,
+            404,
+            {"host_id": host_id},
+        )
+    override = await session.get(AlertRuleOverride, {"rule_id": rule_id, "host_id": host_id})
+    if override is None:
+        override = AlertRuleOverride(rule_id=rule_id, host_id=host_id)
+        session.add(override)
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(override, field, value)
+    await session.flush()
+    return AlertRuleOverrideRead.model_validate(override)
+
+
+# ------------------------------------------------------------------- alert reads
+
+
+async def list_alerts(
+    session: AsyncSession,
+    *,
+    state: str | None = None,
+    host_id: str | None = None,
+    start: datetime | None = None,
+    stop: datetime | None = None,
+) -> list[AlertWithContext]:
+    """Return alert instances with their rule and host, newest first.
+
+    The filters are plan 0.7.3's: ``state`` and ``host_id`` match exactly, and
+    ``start``/``stop`` select the instances whose lifetime **overlaps** the
+    window — an instance that opened before the window and is still open is part
+    of it, which is why the test is ``started_at < stop`` and ``resolved_at IS
+    NULL OR resolved_at >= start``. An omitted ``stop`` leaves no upper bound and
+    an omitted ``start`` no lower one.
+
+    Ordering is ``started_at DESC, id DESC``: newest first, with the id making
+    the order total so a page cannot drop or repeat a row whose timestamps tie.
+    At most :data:`MAX_ALERTS` rows are returned.
+
+    Each row carries the rule, and a :class:`HostRead` built with its labels and
+    its count of open alerts, so the alert screen renders one row without a
+    second request. The queries are batched — instances, then their rules, then
+    their hosts with that count, then their state rows — so a page of alerts
+    costs the same statements whatever its size.
+    """
+    stmt = select(AlertInstance)
+    if state is not None:
+        stmt = stmt.where(AlertInstance.state == state)
+    if host_id is not None:
+        stmt = stmt.where(AlertInstance.host_id == host_id)
+    if stop is not None:
+        stmt = stmt.where(AlertInstance.started_at < _as_utc(stop))
+    if start is not None:
+        stmt = stmt.where(
+            or_(AlertInstance.resolved_at.is_(None), AlertInstance.resolved_at >= _as_utc(start))
+        )
+    stmt = stmt.order_by(AlertInstance.started_at.desc(), AlertInstance.id.desc()).limit(MAX_ALERTS)
+    instances = (await session.execute(stmt)).scalars().all()
+    if not instances:
+        return []
+
+    rule_ids = {int(instance.rule_id) for instance in instances}
+    host_ids = {str(instance.host_id) for instance in instances}
+
+    rule_rows = (
+        (
+            await session.execute(
+                # The overrides are not loaded: no alert row shows them, and a
+                # selectin load would cost a statement for nothing.
+                select(AlertRule)
+                .options(lazyload(AlertRule.overrides))
+                .where(AlertRule.id.in_(rule_ids))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    rules = {int(rule.id): AlertRuleRead.model_validate(rule) for rule in rule_rows}
+
+    open_count = (
+        select(func.count())
+        .select_from(AlertInstance)
+        .where(AlertInstance.host_id == Host.id, AlertInstance.state != RESOLVED)
+        .correlate(Host)
+        .scalar_subquery()
+    )
+    host_rows = (
+        await session.execute(
+            select(Host, open_count.label("open_alerts")).where(Host.id.in_(host_ids))
+        )
+    ).all()
+    hosts: dict[str, HostRead] = {}
+    for host, open_alerts in host_rows:
+        hosts[str(host.id)] = HostRead.model_validate(host).model_copy(
+            update={"open_alerts": int(open_alerts)}
+        )
+
+    state_rows = (
+        (
+            await session.execute(
+                select(AlertRuleState).where(
+                    AlertRuleState.host_id.in_(host_ids),
+                    AlertRuleState.rule_id.in_(rule_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    values: dict[tuple[str, int, str], float | None] = {
+        (str(row.host_id), int(row.rule_id), str(row.target)): row.last_value for row in state_rows
+    }
+
+    alerts: list[AlertWithContext] = []
+    for instance in instances:
+        rule_read = rules.get(int(instance.rule_id))
+        host_read = hosts.get(str(instance.host_id))
+        if rule_read is None or host_read is None:
+            # A host or rule deleted between the statements cascaded the
+            # instance away underneath this read; it is no longer an alert.
+            logger.debug(
+                "alert instance %s skipped: its host or rule was removed during the read",
+                instance.id,
+            )
+            continue
+        read = AlertInstanceRead.model_validate(instance)
+        if str(instance.state) != RESOLVED:
+            key = (str(instance.host_id), int(instance.rule_id), str(instance.target))
+            value = values.get(key)
+            if value is not None:
+                read = read.model_copy(update={"value": value})
+        alerts.append(AlertWithContext(instance=read, rule=rule_read, host=host_read))
+    return alerts
+
+
+def reset_alerting() -> None:
+    """Clear the per-host in-flight set, for tests that need a cold service.
+
+    Never a production operation: the set empties itself in the ``finally`` of
+    every evaluation, so this exists only for tests that need a cold start after
+    an interrupted one.
+    """
+    _in_flight.clear()

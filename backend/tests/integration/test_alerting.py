@@ -1,35 +1,48 @@
-"""Integration tests for alert evaluation in ``app.services.alerting`` (plan 0.4.6).
+"""Integration tests for ``app.services.alerting`` against a real PostgreSQL 17.
 
-What is asserted here is the database side of the state machine, which no double can
-show: a first breach opens one ``pending`` instance and appends a ``pending`` event
-without enqueueing anything; the breach count reaching the rule's
-``consecutive_breaches`` moves that same instance to ``firing``, appends a ``firing``
-event and enqueues the rule's channels; a sustained breach keeps enqueueing so the
-notification layer's repeat interval paces delivery; an acknowledged instance keeps
-breaching without paging again; a recovery resolves it with ``resolved_at`` set,
-appends a ``resolved`` event and enqueues the resolution; a disk rule opens one
-instance per non-``tmpfs`` mount under its own target and resolves the instance of a
-mount a later report no longer carries; a per-host override replaces the rule's
-threshold, breach count, target and enablement for that host alone; and the sweep
-evaluates only the presence rules of the hosts whose reports have gone stale,
-leaving their metric alerts intact and a host already marked ``down`` untouched.
+What is asserted here is what a fake session cannot show: the rows the alert
+state machine writes and the rows it deliberately does not write. A breaching
+report opens a ``pending`` instance with no ``alert_events`` row and no
+``notification_deliveries`` row; the next breaching report promotes it to
+``firing`` with one ``alert_firing`` event, one ``queued`` delivery per
+configured channel and the ``alert.state``/``alert.event`` envelopes on the hub.
+Recovery resolves the instance, resets the breach count and opens a fresh
+instance on the next breach. Repeat firing re-enqueues and is suppressed through
+``notification_state``; an acknowledged instance does not re-page at all; a
+silenced one stays visible and sends nothing. The 15-second sweep re-judges the
+stored value against the rule's current definition without counting a breach,
+skips a host silent for more than three report intervals, and otherwise takes
+the transitions a rule edit made due. The rule and override services are checked
+for their commit-free write semantics and their error contract, and
+``list_alerts`` for its filters, ordering, window overlap and host context.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is
-unset, so a unit-only run needs no database. Every test works in its own throwaway
-schema holding the whole ORM metadata, dropped on the way out.
+The transports are never started: the notification workers do not run in this
+suite, so ``enqueue`` writes its delivery rows and hands its jobs to the channel
+queues at commit, where the tests read them back off the queue. Repeat
+suppression is driven the way the channel worker drives it, by writing the
+``notification_state`` row a successful send leaves behind — no SMTP or HTTP is
+involved and nothing sleeps.
+
+The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it
+is unset, so a unit-only run needs no database. Every test works in its own
+throwaway schema holding the whole ORM metadata, dropped on the way out.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
-import uuid
+import secrets
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-import sqlalchemy as sa
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
@@ -39,41 +52,48 @@ from sqlalchemy.pool import NullPool
 from app.db.models import (
     AlertEvent,
     AlertInstance,
-    AlertRule,
-    AlertRuleOverride,
     AlertRuleState,
     Base,
     Host,
-    HostStatus,
+    HostLabel,
+    NotificationDelivery,
+    NotificationState,
     User,
 )
-from app.schemas.agent import AgentReport
-from app.schemas.common import AppError
-from app.services import alerting, notifications
+from app.schemas.agent import (
+    AgentReport,
+    CpuMetrics,
+    DiskMetrics,
+    InventoryBlock,
+    MemMetrics,
+    MetricsBlock,
+    ProcessInfo,
+    SystemdUnit,
+)
+from app.schemas.alerts import AlertRuleCreate, AlertRuleOverridePut, AlertRuleUpdate
+from app.schemas.common import AppError, ErrorCode
+from app.services import alerting, notifications, realtime
+from app.services.alerting import (
+    ACKNOWLEDGED,
+    EVENT_ACKNOWLEDGED,
+    EVENT_FIRING,
+    EVENT_RESOLVED,
+    EVENT_SILENCED,
+    FIRING,
+    PENDING,
+    RESOLVED,
+    Transition,
+)
 
 pytestmark = pytest.mark.integration
 
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
 DSN_ENV = "FLEETVIEW_DATABASE_URL"
 
-NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
-INTERVAL = 30
-
-_CPU: dict[str, float] = {
-    "usage_user": 41.2,
-    "usage_system": 12.7,
-    "usage_idle": 44.9,
-    "usage_iowait": 1.1,
-    "usage_steal": 0.0,
-}
-_MEM: dict[str, Any] = {
-    "used_percent": 63.4,
-    "used_bytes": 4257218560,
-    "available_bytes": 2458353664,
-    "total_bytes": 8323203072,
-    "cached_bytes": 1752207360,
-    "swap_used_percent": 2.0,
-}
+NOW = datetime(2026, 5, 4, 10, 15, 0, tzinfo=UTC)
+RECIPIENT = "ops@example.com"
+PUBLIC_URL = "http://127.0.0.1:20000"
+# A host id in the canonical 26-character ULID shape that names no row.
+UNKNOWN_HOST_ID = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
 
 
 def _database_url() -> str:
@@ -91,705 +111,1432 @@ def _database_url() -> str:
     pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
 
 
+# --------------------------------------------------------------------------- fixtures
+
+
+@dataclass
+class _Db:
+    """One test's schema: its sessionmaker, the host it monitors and the actor."""
+
+    factory: async_sessionmaker[AsyncSession]
+    host_id: str
+    user_id: int
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start and end every test from clean process-wide service state."""
+    stub = SimpleNamespace(
+        email_channel_enabled=True,
+        slack_channel_enabled=True,
+        public_url=PUBLIC_URL,
+    )
+    monkeypatch.setattr(notifications, "get_settings", lambda: stub)
+    alerting.reset_alerting()
+    notifications.reset_notifications()
+    realtime.reset_hub()
+
+
 @pytest.fixture
-async def session() -> AsyncIterator[AsyncSession]:
-    """Yield a session in a private schema holding the whole ORM metadata."""
+async def db() -> AsyncIterator[_Db]:
+    """Yield a session factory in a private schema with one labelled host and user."""
     dsn = _database_url()
-    schema_name = f"alerting_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
+    schema = f"alerting_it_{secrets.token_hex(6)}"
+    admin: AsyncEngine = create_async_engine(dsn, poolclass=NullPool)
+    engine: AsyncEngine | None = None
+    realtime.reset_hub()
+    async with admin.begin() as connection:
+        await connection.exec_driver_sql(f"CREATE SCHEMA {schema}")
     try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
         engine = create_async_engine(
             dsn,
             poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
+            connect_args={"server_settings": {"search_path": schema}},
         )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as open_session:
-                yield open_session
-        finally:
-            await engine.dispose()
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+        async with factory() as session:
+            host = Host(
+                name="web-1",
+                status="up",
+                last_report_at=NOW,
+                report_interval_seconds=30,
+            )
+            actor = User(
+                email="operator@fleetview.test",
+                password_hash="not-a-password-digest",
+                role="operator",
+            )
+            session.add_all([host, actor])
+            await session.flush()
+            session.add(HostLabel(host_id=host.id, key="role", value="web"))
+            await session.commit()
+            yield _Db(factory=factory, host_id=host.id, user_id=actor.id)
     finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
+        alerting.reset_alerting()
+        notifications.reset_notifications()
+        realtime.reset_hub()
+        if engine is not None:
+            await engine.dispose()
+        async with admin.begin() as connection:
+            await connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await admin.dispose()
 
 
-@pytest.fixture
-def enqueued(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    """Record every ``notifications.enqueue`` call instead of running the dispatcher."""
-    calls: list[dict[str, Any]] = []
-
-    async def fake_enqueue(
-        session: AsyncSession,
-        *,
-        instance: Any,
-        rule: Any,
-        host: Any,
-        channels: Sequence[str],
-        event_type: str = "firing",
-        value: float | None = None,
-        now: datetime | None = None,
-    ) -> list[int]:
-        calls.append(
-            {
-                "instance_id": instance.id,
-                "state": str(instance.state),
-                "event_type": event_type,
-                "value": value,
-                "channels": tuple(channels),
-                "rule": str(rule.name),
-                "host": host.name,
-                "now": now,
-            }
-        )
-        return []
-
-    monkeypatch.setattr(notifications, "enqueue", fake_enqueue)
-    return calls
+# ---------------------------------------------------------------------------- builders
 
 
-# --------------------------------------------------------------------------- helpers
-
-
-async def _host(
-    session: AsyncSession,
-    name: str = "web-1",
-    *,
-    status: str = HostStatus.up.value,
-    last_report_at: datetime | None = NOW,
-    interval: int = INTERVAL,
-) -> Host:
-    """Insert one host row with explicit liveness columns and return it."""
-    host = Host(
-        name=name,
-        status=status,
-        last_report_at=last_report_at,
-        report_interval_seconds=interval,
+def _disk(path: str, used_percent: float, *, fstype: str = "ext4") -> DiskMetrics:
+    return DiskMetrics(
+        device="/dev/sda1",
+        path=path,
+        fstype=fstype,
+        used_percent=used_percent,
+        used_bytes=1_000,
+        free_bytes=1_000,
+        total_bytes=2_000,
+        inodes_free=100,
     )
-    session.add(host)
-    await session.flush()
-    return host
 
 
-async def _user(session: AsyncSession, email: str = "ops@example.com") -> User:
-    """Insert one dashboard user row to acknowledge an alert as, and return it."""
-    user = User(email=email, password_hash="not-a-real-digest", role="operator")
-    session.add(user)
-    await session.flush()
-    return user
+def _report(
+    *,
+    usage_idle: float = 50.0,
+    used_percent: float = 40.0,
+    disks: list[DiskMetrics] | None = None,
+    processes: list[ProcessInfo] | None = None,
+    units: list[SystemdUnit] | None = None,
+    sequence: int = 0,
+) -> AgentReport:
+    """One valid report: ``usage_idle`` 5 is 95 % CPU, ``used_percent`` is memory."""
+    return AgentReport(
+        schema_version=1,
+        host_id=UNKNOWN_HOST_ID,
+        sequence=sequence,
+        collected_at=NOW,
+        metrics=MetricsBlock(
+            cpu=CpuMetrics(
+                usage_user=10.0,
+                usage_system=5.0,
+                usage_idle=usage_idle,
+                usage_iowait=0.0,
+                usage_steal=0.0,
+            ),
+            mem=MemMetrics(
+                used_percent=used_percent,
+                used_bytes=4_000,
+                available_bytes=6_000,
+                total_bytes=10_000,
+                cached_bytes=1_000,
+                swap_used_percent=0.0,
+            ),
+            disk=disks or [],
+        ),
+        inventory=InventoryBlock(
+            hostname="web-1",
+            processes=processes or [],
+            units=units or [],
+        ),
+    )
 
 
-async def _rule(session: AsyncSession, **overrides: Any) -> AlertRule:
-    """Insert one alert rule carrying the plan's CPU default and ``overrides``."""
+class _RecordingSocket:
+    """The two methods the hub calls on a connection; nothing is written anywhere."""
+
+    async def send_text(self, data: str) -> None:
+        del data
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        del code, reason
+
+
+# ------------------------------------------------------------------------ db helpers
+
+
+async def _add_rule(db: _Db, **overrides: Any) -> Any:
+    """Insert one rule through the service and return its wire read model."""
     values: dict[str, Any] = {
-        "name": "cpu-high",
-        "metric": alerting.CPU_USAGE_TOTAL,
+        "name": "High CPU",
+        "metric": "cpu.usage_total",
         "comparison": "gt",
         "threshold": 90.0,
         "unit": "%",
         "target": "",
         "consecutive_breaches": 2,
         "severity": "critical",
-        "channels": [],
-        "channel_config": None,
+        "channels": ["email", "slack"],
+        "channel_config": {"recipients": [RECIPIENT]},
         "repeat_interval_seconds": 3600,
         "enabled": True,
-    } | overrides
-    rule = AlertRule(**values)
-    session.add(rule)
-    await session.flush()
+    }
+    values.update(overrides)
+    async with db.factory() as session:
+        rule = await alerting.create_rule(session, AlertRuleCreate(**values))
+        await session.commit()
     return rule
 
 
-async def _override(session: AsyncSession, rule: AlertRule, host: Host, **values: Any) -> None:
-    """Insert one per-host override row for ``rule`` on ``host``."""
-    session.add(AlertRuleOverride(rule_id=rule.id, host_id=host.id, **values))
-    await session.flush()
+async def _evaluate(
+    db: _Db, report: AgentReport, now: datetime, *, host_id: str | None = None
+) -> list[Transition]:
+    """Evaluate one report inside its own transaction and commit it, as ingest does."""
+    async with db.factory() as session:
+        host = await session.get(Host, host_id or db.host_id)
+        assert host is not None
+        transitions = await alerting.evaluate_report(host, report, session=session, now=now)
+        await session.commit()
+    return transitions
 
 
-def _disk(path: str, used_percent: float, *, fstype: str = "ext4") -> dict[str, Any]:
-    """Return one valid disk reading for ``path`` at ``used_percent``."""
-    return {
-        "device": "/dev/vda1",
-        "path": path,
-        "fstype": fstype,
-        "used_percent": used_percent,
-        "used_bytes": 26843545600,
-        "free_bytes": 10737418240,
-        "total_bytes": 40265318400,
-        "inodes_free": 1183422,
+async def _sweep(db: _Db, now: datetime) -> list[Transition]:
+    """Run one sweep inside its own transaction and commit it, as the worker does."""
+    async with db.factory() as session:
+        transitions = await alerting.sweep(session, now=now)
+        await session.commit()
+    return transitions
+
+
+async def _rows(db: _Db, model: Any) -> list[Any]:
+    async with db.factory() as session:
+        return list((await session.execute(select(model))).scalars().all())
+
+
+async def _count(db: _Db, model: Any) -> int:
+    async with db.factory() as session:
+        return int((await session.execute(select(func.count()).select_from(model))).scalar_one())
+
+
+async def _state_row(db: _Db, host_id: str | None = None) -> AlertRuleState:
+    """Return the single rule-state row a one-rule test produced for one host."""
+    rows = await _rows(db, AlertRuleState)
+    if host_id is not None:
+        rows = [row for row in rows if row.host_id == host_id]
+    assert len(rows) == 1, f"expected one alert_rule_state row, found {len(rows)}"
+    return rows[0]
+
+
+async def _only_instance(db: _Db) -> AlertInstance:
+    rows = await _rows(db, AlertInstance)
+    assert len(rows) == 1, f"expected one alert instance, found {len(rows)}"
+    return rows[0]
+
+
+async def _set_last_report(db: _Db, moment: datetime | None, *, host_id: str | None = None) -> None:
+    async with db.factory() as session:
+        host = await session.get(Host, host_id or db.host_id)
+        assert host is not None
+        host.last_report_at = moment
+        await session.commit()
+
+
+async def _add_host(db: _Db, name: str, *, last_report_at: datetime | None = NOW) -> str:
+    async with db.factory() as session:
+        host = Host(
+            name=name,
+            status="up",
+            last_report_at=last_report_at,
+            report_interval_seconds=30,
+        )
+        session.add(host)
+        await session.commit()
+        return str(host.id)
+
+
+async def _alerts_subscriber(db: _Db) -> Any:
+    """Register a dashboard connection subscribed to the ``alerts`` topic."""
+    subscriber = realtime.hub.register(_RecordingSocket(), db.user_id, "viewer")
+    accepted = await realtime.hub.subscribe(subscriber, ["alerts"])
+    assert accepted == ["alerts"]
+    return subscriber
+
+
+def _envelopes(subscriber: Any) -> list[Any]:
+    """Take every envelope the hub queued for ``subscriber``, oldest first."""
+    return list(subscriber.drain())
+
+
+def _drain_jobs() -> list[Any]:
+    """Take every notification job the commit hooks queued, email before slack."""
+    jobs: list[Any] = []
+    for channel in notifications.CHANNELS:
+        queue = notifications._queues[channel]
+        while True:
+            try:
+                job = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            queue.task_done()
+            jobs.append(job)
+    return jobs
+
+
+def _channels(rows: Sequence[NotificationDelivery]) -> list[tuple[str, str]]:
+    """The ``(channel, status)`` pairs of a set of delivery rows, ordered."""
+    return sorted((str(row.channel), str(row.status)) for row in rows)
+
+
+# ------------------------------------------------------------- state machine, firing
+
+
+async def test_breach_one_opens_pending_and_breach_two_fires(db: _Db) -> None:
+    rule = await _add_rule(db)
+    subscriber = await _alerts_subscriber(db)
+    t0 = NOW
+
+    first = await _evaluate(db, _report(usage_idle=5.0, sequence=1), t0)
+    assert len(first) == 1
+    pending = first[0]
+    assert (pending.from_state, pending.to_state, pending.event_type) == (None, PENDING, None)
+    assert pending.value == 95.0
+    assert pending.target == ""
+    assert (pending.host_id, pending.rule_id) == (db.host_id, rule.id)
+
+    instance = await _only_instance(db)
+    assert instance.id == pending.instance_id
+    assert instance.state == PENDING
+    assert instance.severity == "critical"
+    assert instance.started_at == t0
+    assert instance.resolved_at is None
+    assert await _count(db, AlertEvent) == 0
+    assert await _count(db, NotificationDelivery) == 0
+    state = await _state_row(db)
+    assert (state.state, state.breach_count, state.last_value) == (PENDING, 1, 95.0)
+    assert state.last_evaluated_at == t0
+    envelopes = _envelopes(subscriber)
+    assert [envelope.type for envelope in envelopes] == ["alert.state"]
+    assert envelopes[0].topic == "alerts"
+    assert envelopes[0].data == {
+        "instance_id": instance.id,
+        "host_id": db.host_id,
+        "rule_id": rule.id,
+        "state": PENDING,
+        "severity": "critical",
+    }
+
+    t1 = t0 + timedelta(seconds=30)
+    second = await _evaluate(db, _report(usage_idle=4.0, sequence=2), t1)
+    assert len(second) == 1
+    firing = second[0]
+    assert firing.instance_id == instance.id
+    assert (firing.from_state, firing.to_state, firing.event_type) == (
+        PENDING,
+        FIRING,
+        EVENT_FIRING,
+    )
+    assert firing.value == 96.0
+
+    instance = await _only_instance(db)
+    assert instance.state == FIRING
+    assert instance.started_at == t0
+    events = await _rows(db, AlertEvent)
+    assert [(e.event_type, e.value, e.actor, e.created_at) for e in events] == [
+        (EVENT_FIRING, 96.0, None, t1)
+    ]
+    deliveries = await _rows(db, NotificationDelivery)
+    assert _channels(deliveries) == [("email", "queued"), ("slack", "queued")]
+    assert all(row.instance_id == instance.id for row in deliveries)
+    assert {row.recipient for row in deliveries} == {RECIPIENT, "slack"}
+    jobs = _drain_jobs()
+    assert sorted(job.channel for job in jobs) == ["email", "slack"]
+    assert all(job.event_type == "firing" and job.value == 96.0 for job in jobs)
+    state = await _state_row(db)
+    assert (state.state, state.breach_count, state.last_value) == (FIRING, 2, 96.0)
+    envelopes = _envelopes(subscriber)
+    assert [envelope.type for envelope in envelopes] == ["alert.state", "alert.event"]
+    assert envelopes[0].data["state"] == FIRING
+    assert envelopes[1].data == {
+        "instance_id": instance.id,
+        "host_id": db.host_id,
+        "event_type": EVENT_FIRING,
+        "at": t1.isoformat(),
     }
 
 
-def _report(
-    host: Host,
-    *,
-    sequence: int,
-    cpu_idle: float = 44.9,
-    mem_used_percent: float = 63.4,
-    disks: Sequence[dict[str, Any]] = (),
-    processes: Sequence[str] = ("nginx",),
-) -> AgentReport:
-    """Build one valid report for ``host`` with the readings a test needs."""
-    return AgentReport.model_validate(
-        {
-            "schema_version": 1,
-            "host_id": host.id,
-            "sequence": sequence,
-            "collected_at": NOW,
-            "metrics": {
-                "cpu": dict(_CPU) | {"usage_idle": cpu_idle},
-                "mem": dict(_MEM) | {"used_percent": mem_used_percent},
-                "disk": list(disks),
-                "net": [],
-            },
-            "inventory": {
-                "hostname": host.name,
-                "processes": [
-                    {"pid": index + 1, "name": name} for index, name in enumerate(processes)
-                ],
-            },
-        }
+async def test_single_breach_then_recovery_resets_the_count_and_resolves_pending(db: _Db) -> None:
+    await _add_rule(db)
+    t0 = NOW
+
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), t0)
+    assert await _count(db, NotificationDelivery) == 0
+    assert _drain_jobs() == []
+
+    t1 = t0 + timedelta(seconds=30)
+    transitions = await _evaluate(db, _report(usage_idle=90.0, sequence=2), t1)
+    assert len(transitions) == 1
+    resolved = transitions[0]
+    assert (resolved.from_state, resolved.to_state, resolved.event_type) == (
+        PENDING,
+        RESOLVED,
+        EVENT_RESOLVED,
     )
+    assert resolved.value == 10.0
+
+    instance = await _only_instance(db)
+    assert instance.state == RESOLVED
+    assert instance.resolved_at == t1
+    state = await _state_row(db)
+    assert (state.state, state.breach_count, state.last_value) == (RESOLVED, 0, 10.0)
+    events = await _rows(db, AlertEvent)
+    assert [(e.event_type, e.value) for e in events] == [(EVENT_RESOLVED, 10.0)]
+    # The pending instance never fired, so nothing the channels were told about
+    # has resolved: recipients are not paged about an alert they never saw fire.
+    assert _drain_jobs() == []
+    assert await _count(db, NotificationDelivery) == 0
 
 
-async def _instances(session: AsyncSession, host_id: str) -> list[AlertInstance]:
-    """Return ``host_id``'s alert instances, oldest first."""
-    result = await session.execute(
-        sa.select(AlertInstance).where(AlertInstance.host_id == host_id).order_by(AlertInstance.id)
-    )
-    return list(result.scalars().all())
+async def test_recovery_from_firing_resolves_and_a_later_breach_opens_a_new_instance(
+    db: _Db,
+) -> None:
+    await _add_rule(db)
+    t0 = NOW
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), t0)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=2), t0 + timedelta(seconds=30))
+    first = await _only_instance(db)
+    assert first.state == FIRING
+    _drain_jobs()
+
+    t2 = t0 + timedelta(minutes=2)
+    transitions = await _evaluate(db, _report(usage_idle=90.0, sequence=3), t2)
+    assert (transitions[0].from_state, transitions[0].to_state) == (FIRING, RESOLVED)
+    assert transitions[0].event_type == EVENT_RESOLVED
+    jobs = _drain_jobs()
+    assert sorted(job.event_type for job in jobs) == ["resolved", "resolved"]
+    assert sorted(job.channel for job in jobs) == ["email", "slack"]
+    resolved = await _only_instance(db)
+    assert resolved.state == RESOLVED
+    assert resolved.resolved_at == t2
+    assert await _count(db, AlertEvent) == 2
+
+    t3 = t2 + timedelta(seconds=30)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=4), t3)
+    t4 = t3 + timedelta(seconds=30)
+    transitions = await _evaluate(db, _report(usage_idle=5.0, sequence=5), t4)
+    assert (transitions[0].from_state, transitions[0].to_state) == (PENDING, FIRING)
+    instances = await _rows(db, AlertInstance)
+    assert len(instances) == 2
+    reopened = next(row for row in instances if row.id != first.id)
+    assert reopened.state == FIRING
+    assert reopened.started_at == t3
+    assert reopened.resolved_at is None
+    events = await _rows(db, AlertEvent)
+    assert sorted(e.event_type for e in events) == [
+        EVENT_FIRING,
+        EVENT_FIRING,
+        EVENT_RESOLVED,
+    ]
 
 
-async def _events(session: AsyncSession, instance_id: int) -> list[AlertEvent]:
-    """Return ``instance_id``'s events, oldest first."""
-    result = await session.execute(
-        sa.select(AlertEvent).where(AlertEvent.instance_id == instance_id).order_by(AlertEvent.id)
-    )
-    return list(result.scalars().all())
+async def test_repeat_firing_is_suppressed_through_notification_state(db: _Db) -> None:
+    await _add_rule(db)
+    t0 = NOW
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), t0)
+    t1 = t0 + timedelta(seconds=30)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=2), t1)
+    instance = await _only_instance(db)
+    assert _channels(await _rows(db, NotificationDelivery)) == [
+        ("email", "queued"),
+        ("slack", "queued"),
+    ]
+    assert len(_drain_jobs()) == 2
+
+    # The channel worker's own write after a successful send: this is what the
+    # dispatcher reads to decide a repeat is still inside the repeat interval.
+    async with db.factory() as session:
+        for channel in ("email", "slack"):
+            session.add(
+                NotificationState(
+                    instance_id=instance.id,
+                    channel=channel,
+                    last_sent_at=t1,
+                    last_status=FIRING,
+                    suppressed_count=0,
+                )
+            )
+        await session.commit()
+
+    t2 = t1 + timedelta(seconds=30)
+    transitions = await _evaluate(db, _report(usage_idle=4.0, sequence=3), t2)
+    assert transitions == []
+    deliveries = await _rows(db, NotificationDelivery)
+    assert _channels(deliveries) == [
+        ("email", "queued"),
+        ("email", "suppressed"),
+        ("slack", "queued"),
+        ("slack", "suppressed"),
+    ]
+    assert _drain_jobs() == []
+    states = await _rows(db, NotificationState)
+    assert sorted(row.suppressed_count for row in states) == [1, 1]
+    assert sorted(row.last_status or "" for row in states) == [FIRING, FIRING]
+    instance = await _only_instance(db)
+    assert instance.state == FIRING
+    assert (await _state_row(db)).last_value == 96.0
 
 
-async def _rule_state(
-    session: AsyncSession, host_id: str, rule_id: int, target: str
-) -> AlertRuleState | None:
-    """Return the breach counter for one ``(host, rule, target)`` key, or ``None``."""
-    return await session.scalar(
-        sa.select(AlertRuleState).where(
-            AlertRuleState.host_id == host_id,
-            AlertRuleState.rule_id == rule_id,
-            AlertRuleState.target == target,
+async def test_acknowledged_instance_keeps_its_state_and_does_not_repage(db: _Db) -> None:
+    await _add_rule(db)
+    t0 = NOW
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), t0)
+    t1 = t0 + timedelta(seconds=30)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=2), t1)
+    instance = await _only_instance(db)
+    _drain_jobs()
+    deliveries_before = await _count(db, NotificationDelivery)
+
+    t2 = t1 + timedelta(seconds=30)
+    async with db.factory() as session:
+        read = await alerting.acknowledge(
+            session, instance.id, db.user_id, note="looking into it", now=t2
         )
-    )
-
-
-async def _count(session: AsyncSession, model: type[Base]) -> int:
-    """Return the number of rows of ``model``."""
-    return await session.scalar(sa.select(sa.func.count()).select_from(model)) or 0
-
-
-# --------------------------------------------------------------- the state machine
-
-
-async def test_the_first_breach_opens_pending_and_the_second_breach_fires(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    rule = await _rule(session, channels=["email"], channel_config={"recipients": ["ops@x"]})
-
-    first = await alerting.evaluate_report(
-        host, _report(host, sequence=1, cpu_idle=5.0), session=session, now=NOW
-    )
-
-    instances = await _instances(session, host.id)
-    assert [(row.state, row.target, row.severity) for row in instances] == [
-        ("pending", "", "critical")
+        await session.commit()
+    assert read.state == ACKNOWLEDGED
+    assert read.acknowledged_at == t2
+    assert read.acknowledged_by == db.user_id
+    assert read.value == 95.0
+    events = await _rows(db, AlertEvent)
+    assert [(e.event_type, e.actor, e.value) for e in events] == [
+        (EVENT_FIRING, None, 95.0),
+        (EVENT_ACKNOWLEDGED, db.user_id, 95.0),
     ]
-    assert [event.event_type for event in await _events(session, instances[0].id)] == ["pending"]
-    assert enqueued == []
-    assert first.outcomes[0].breaching is True
-    state = await _rule_state(session, host.id, rule.id, "")
-    assert state is not None
-    assert (state.breach_count, state.state) == (1, "pending")
-    assert state.last_value == pytest.approx(95.0)
 
-    second = await alerting.evaluate_report(
-        host, _report(host, sequence=2, cpu_idle=5.0), session=session, now=NOW
-    )
+    # A second acknowledgement changes nothing and adds no event.
+    t3 = t2 + timedelta(seconds=5)
+    async with db.factory() as session:
+        again = await alerting.acknowledge(session, instance.id, db.user_id, now=t3)
+        await session.commit()
+    assert again.acknowledged_at == t2
+    assert await _count(db, AlertEvent) == 2
 
-    instances = await _instances(session, host.id)
-    assert [row.state for row in instances] == ["firing"]
-    events = await _events(session, instances[0].id)
-    assert [event.event_type for event in events] == ["pending", "firing"]
-    assert events[-1].value == pytest.approx(95.0)
-    assert second.firing == (instances[0].id,)
-    assert [(call["event_type"], call["state"], call["channels"]) for call in enqueued] == [
-        ("firing", "firing", ("email",))
-    ]
-    assert enqueued[0]["value"] == pytest.approx(95.0)
-    state = await _rule_state(session, host.id, rule.id, "")
-    assert state is not None
-    assert (state.breach_count, state.state) == (2, "firing")
+    # Breaching again must not re-page an acknowledged alert.
+    t4 = t2 + timedelta(seconds=30)
+    transitions = await _evaluate(db, _report(usage_idle=1.0, sequence=3), t4)
+    assert transitions == []
+    instance = await _only_instance(db)
+    assert instance.state == ACKNOWLEDGED
+    assert await _count(db, NotificationDelivery) == deliveries_before
+    assert _drain_jobs() == []
+    assert await _count(db, AlertEvent) == 2
+    assert (await _state_row(db)).state == ACKNOWLEDGED
 
 
-async def test_a_rule_needing_one_breach_fires_on_the_first_breaching_report(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    await _rule(session, consecutive_breaches=1, channels=["slack"])
+async def test_silenced_instance_stays_visible_and_sends_nothing(db: _Db) -> None:
+    await _add_rule(db)
+    subscriber = await _alerts_subscriber(db)
+    t0 = NOW
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), t0)
+    t1 = t0 + timedelta(seconds=30)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=2), t1)
+    instance = await _only_instance(db)
+    _drain_jobs()
+    _envelopes(subscriber)
+    deliveries_before = await _count(db, NotificationDelivery)
 
-    await alerting.evaluate_report(
-        host, _report(host, sequence=1, cpu_idle=5.0), session=session, now=NOW
-    )
-
-    instances = await _instances(session, host.id)
-    assert [row.state for row in instances] == ["firing"]
-    assert [event.event_type for event in await _events(session, instances[0].id)] == [
-        "pending",
-        "firing",
-    ]
-    assert [call["event_type"] for call in enqueued] == ["firing"]
-
-
-async def test_a_sustained_breach_keeps_enqueueing_so_the_repeat_interval_paces_delivery(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    await _rule(session, consecutive_breaches=1, channels=["email"])
-
-    for sequence in (1, 2, 3):
-        await alerting.evaluate_report(
-            host, _report(host, sequence=sequence, cpu_idle=5.0), session=session, now=NOW
+    t2 = t1 + timedelta(seconds=30)
+    until = t2 + timedelta(hours=1)
+    async with db.factory() as session:
+        read = await alerting.silence(
+            session,
+            instance.id,
+            until,
+            "maintenance window",
+            db.user_id,
+            now=t2,
         )
+        await session.commit()
+    assert read.state == FIRING
+    assert read.silenced_until == until
+    assert read.silence_reason == "maintenance window"
+    assert read.value == 95.0
+    events = await _rows(db, AlertEvent)
+    assert events[-1].event_type == EVENT_SILENCED
+    assert events[-1].actor == db.user_id
+    assert events[-1].value is None
+    envelopes = _envelopes(subscriber)
+    assert [envelope.type for envelope in envelopes] == ["alert.state", "alert.event"]
+    assert envelopes[1].data["event_type"] == EVENT_SILENCED
 
-    instances = await _instances(session, host.id)
-    assert [row.state for row in instances] == ["firing"]
-    assert [call["event_type"] for call in enqueued] == ["firing", "firing", "firing"]
-    assert [event.event_type for event in await _events(session, instances[0].id)] == [
-        "pending",
-        "firing",
-    ]
+    t3 = t2 + timedelta(seconds=30)
+    transitions = await _evaluate(db, _report(usage_idle=1.0, sequence=3), t3)
+    assert transitions == []
+    assert await _count(db, NotificationDelivery) == deliveries_before
+    assert _drain_jobs() == []
+    silenced = await _only_instance(db)
+    assert silenced.state == FIRING
+    assert silenced.silenced_until == until
+
+    async with db.factory() as session:
+        listed = await alerting.list_alerts(session)
+    assert [row.instance.id for row in listed] == [instance.id]
+    assert listed[0].instance.silenced_until == until
 
 
-async def test_a_recovery_resolves_the_instance_and_enqueues_the_resolution(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    rule = await _rule(session, consecutive_breaches=1, channels=["email"])
-    await alerting.evaluate_report(
-        host, _report(host, sequence=1, cpu_idle=5.0), session=session, now=NOW
+async def test_a_rule_without_channels_produces_no_delivery_row(db: _Db) -> None:
+    await _add_rule(db, name="Silent CPU", channels=[], channel_config=None)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=2), NOW + timedelta(seconds=30))
+    instance = await _only_instance(db)
+    assert instance.state == FIRING
+    assert [(e.event_type) for e in await _rows(db, AlertEvent)] == [EVENT_FIRING]
+    assert await _count(db, NotificationDelivery) == 0
+    assert _drain_jobs() == []
+
+
+# ------------------------------------------------------------------- operator errors
+
+
+async def test_operator_actions_follow_the_error_contract(db: _Db) -> None:
+    rule = await _add_rule(db)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=2), NOW + timedelta(seconds=30))
+    instance = await _only_instance(db)
+
+    async with db.factory() as session:
+        for action in ("acknowledge", "resolve", "silence"):
+            with pytest.raises(AppError) as excinfo:
+                if action == "acknowledge":
+                    await alerting.acknowledge(session, 987_654, db.user_id)
+                elif action == "resolve":
+                    await alerting.resolve(session, 987_654, db.user_id)
+                else:
+                    await alerting.silence(
+                        session, 987_654, NOW + timedelta(hours=1), "why", db.user_id
+                    )
+            error = excinfo.value
+            assert error.code == ErrorCode.not_found
+            assert error.status_code == 404
+            assert error.details == {"alert_id": 987_654}
+
+        with pytest.raises(AppError) as excinfo:
+            await alerting.silence(
+                session,
+                instance.id,
+                NOW - timedelta(seconds=1),
+                "too late",
+                db.user_id,
+                now=NOW,
+            )
+        error = excinfo.value
+        assert error.code == ErrorCode.validation_error
+        assert error.status_code == 422
+        assert error.details == {"fields": {"until": "until must be in the future"}}
+
+        with pytest.raises(AppError) as excinfo:
+            await alerting.silence(
+                session, instance.id, NOW + timedelta(hours=1), "   ", db.user_id, now=NOW
+            )
+        assert excinfo.value.details == {"fields": {"reason": "reason must not be blank"}}
+
+        with pytest.raises(AppError) as excinfo:
+            await alerting.silence(
+                session,
+                instance.id,
+                NOW + timedelta(hours=1),
+                "r" * 501,
+                db.user_id,
+                now=NOW,
+            )
+        assert "reason" in excinfo.value.details["fields"]
+
+        with pytest.raises(AppError) as excinfo:
+            await alerting.acknowledge(session, instance.id, db.user_id, note="n" * 1_001)
+        assert excinfo.value.code == ErrorCode.validation_error
+        assert "note" in excinfo.value.details["fields"]
+
+        resolved = await alerting.resolve(session, instance.id, db.user_id, now=NOW)
+        await session.commit()
+    assert resolved.state == RESOLVED
+    assert resolved.value is None
+    assert resolved.resolved_at == NOW
+
+    async with db.factory() as session:
+        for action in ("acknowledge", "resolve"):
+            with pytest.raises(AppError) as excinfo:
+                if action == "acknowledge":
+                    await alerting.acknowledge(session, instance.id, db.user_id)
+                else:
+                    await alerting.resolve(session, instance.id, db.user_id)
+            assert excinfo.value.code == ErrorCode.conflict
+            assert excinfo.value.status_code == 409
+        with pytest.raises(AppError) as excinfo:
+            await alerting.silence(
+                session, instance.id, NOW + timedelta(hours=1), "why", db.user_id, now=NOW
+            )
+        assert excinfo.value.code == ErrorCode.conflict
+        assert excinfo.value.status_code == 409
+
+        with pytest.raises(AppError) as excinfo:
+            await alerting.update_rule(session, 424_242, AlertRuleUpdate(threshold=50.0))
+        assert excinfo.value.code == ErrorCode.not_found
+        assert excinfo.value.details == {"rule_id": 424_242}
+        with pytest.raises(AppError) as excinfo:
+            await alerting.put_override(
+                session, 424_242, db.host_id, AlertRuleOverridePut(threshold=50.0)
+            )
+        assert excinfo.value.details == {"rule_id": 424_242}
+        with pytest.raises(AppError) as excinfo:
+            await alerting.put_override(
+                session, rule.id, UNKNOWN_HOST_ID, AlertRuleOverridePut(threshold=50.0)
+            )
+        assert excinfo.value.code == ErrorCode.not_found
+        assert excinfo.value.status_code == 404
+        assert excinfo.value.details == {"host_id": UNKNOWN_HOST_ID}
+
+
+async def test_transition_refuses_illegal_moves_and_is_idempotent(db: _Db) -> None:
+    await _add_rule(db)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    instance = await _only_instance(db)
+    assert instance.state == PENDING
+
+    async with db.factory() as session:
+        row = await session.get(AlertInstance, instance.id)
+        assert row is not None
+
+        with pytest.raises(AppError) as excinfo:
+            await alerting.transition(session, row, "bogus")
+        assert excinfo.value.code == ErrorCode.validation_error
+        assert excinfo.value.status_code == 422
+
+        # pending -> firing is the one promotion evaluation may make.
+        promoted = await alerting.transition(session, row, FIRING, value=95.0, now=NOW)
+        await session.commit()
+    assert promoted.state == FIRING
+    assert [(e.event_type, e.value) for e in await _rows(db, AlertEvent)] == [(EVENT_FIRING, 95.0)]
+
+    # firing -> firing is a no-op: no second event and no timestamp moved.
+    async with db.factory() as session:
+        row = await session.get(AlertInstance, instance.id)
+        assert row is not None
+        again = await alerting.transition(session, row, FIRING, now=NOW + timedelta(seconds=5))
+        with pytest.raises(AppError) as excinfo:
+            await alerting.transition(session, row, PENDING, now=NOW + timedelta(seconds=5))
+        assert excinfo.value.code == ErrorCode.conflict
+        assert excinfo.value.status_code == 409
+        await session.commit()
+    assert again.state == FIRING
+    assert await _count(db, AlertEvent) == 1
+
+    # An acknowledged alert cannot be pushed back to firing by a re-evaluation.
+    async with db.factory() as session:
+        row = await session.get(AlertInstance, instance.id)
+        assert row is not None
+        await alerting.transition(
+            session,
+            row,
+            ACKNOWLEDGED,
+            actor=db.user_id,
+            value=95.0,
+            now=NOW + timedelta(seconds=10),
+        )
+        await session.commit()
+    async with db.factory() as session:
+        row = await session.get(AlertInstance, instance.id)
+        assert row is not None
+        with pytest.raises(AppError) as excinfo:
+            await alerting.transition(session, row, FIRING, now=NOW + timedelta(seconds=15))
+        assert excinfo.value.code == ErrorCode.conflict
+        assert excinfo.value.status_code == 409
+
+
+# ------------------------------------------------------------------------- overrides
+
+
+async def test_override_enabled_false_skips_the_host_and_leaves_open_instances(db: _Db) -> None:
+    rule = await _add_rule(db)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=2), NOW + timedelta(seconds=30))
+    state = await _state_row(db)
+    evaluated_at = state.last_evaluated_at
+    assert evaluated_at == NOW + timedelta(seconds=30)
+
+    async with db.factory() as session:
+        override = await alerting.put_override(
+            session, rule.id, db.host_id, AlertRuleOverridePut(enabled=False)
+        )
+        await session.commit()
+    assert override.enabled is False
+
+    transitions = await _evaluate(
+        db, _report(usage_idle=95.0, sequence=3), NOW + timedelta(minutes=1)
     )
-    enqueued.clear()
-    recovered_at = NOW + timedelta(seconds=30)
-
-    summary = await alerting.evaluate_report(
-        host,
-        _report(host, sequence=2, cpu_idle=90.0),
-        session=session,
-        now=recovered_at,
-    )
-
-    instances = await _instances(session, host.id)
-    assert [row.state for row in instances] == ["resolved"]
-    assert instances[0].resolved_at == recovered_at
-    assert [event.event_type for event in await _events(session, instances[0].id)] == [
-        "pending",
-        "firing",
-        "resolved",
-    ]
-    assert summary.resolved == (instances[0].id,)
-    state = await _rule_state(session, host.id, rule.id, "")
-    assert state is not None
-    assert (state.breach_count, state.state) == (0, "ok")
-    assert state.last_value == pytest.approx(10.0)
-    assert [(call["event_type"], call["state"]) for call in enqueued] == [("resolved", "resolved")]
+    assert transitions == []
+    instance = await _only_instance(db)
+    assert instance.state == FIRING
+    assert instance.resolved_at is None
+    assert (await _state_row(db)).last_evaluated_at == evaluated_at
+    assert await _count(db, AlertEvent) == 1
 
 
-async def test_an_acknowledged_instance_keeps_breaching_without_paging_again(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    rule = await _rule(session, consecutive_breaches=1, channels=["email"])
-    await alerting.evaluate_report(
-        host, _report(host, sequence=1, cpu_idle=5.0), session=session, now=NOW
-    )
-    instance = (await _instances(session, host.id))[0]
-    operator = await _user(session)
+async def test_override_enabled_true_runs_a_rule_that_is_off_globally(db: _Db) -> None:
+    rule = await _add_rule(db, enabled=False)
+    # Off for every host that does not override it: a breaching report is not
+    # even scored for this host.
+    assert await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW) == []
+    assert await _count(db, AlertRuleState) == 0
 
-    await alerting.transition(
-        session,
-        instance,
-        "acknowledged",
-        actor=operator.id,
-        rule=rule,
-        host=host,
-        now=NOW + timedelta(seconds=30),
-    )
-    enqueued.clear()
+    async with db.factory() as session:
+        override = await alerting.put_override(
+            session, rule.id, db.host_id, AlertRuleOverridePut(enabled=True)
+        )
+        await session.commit()
+    assert override.enabled is True
 
-    await alerting.evaluate_report(
-        host,
-        _report(host, sequence=2, cpu_idle=5.0),
-        session=session,
-        now=NOW + timedelta(seconds=60),
-    )
-
-    instances = await _instances(session, host.id)
-    assert [(row.state, row.acknowledged_by) for row in instances] == [
-        ("acknowledged", operator.id)
-    ]
-    assert enqueued == []
-    state = await _rule_state(session, host.id, rule.id, "")
-    assert state is not None
-    assert state.state == "acknowledged"
+    # The override replaces the rule's own flag for this host (plan 0.4.6), so
+    # the next two breaching reports count and fire.
+    first = await _evaluate(db, _report(usage_idle=5.0, sequence=2), NOW + timedelta(seconds=30))
+    assert [(t.from_state, t.to_state) for t in first] == [(None, PENDING)]
+    second = await _evaluate(db, _report(usage_idle=5.0, sequence=3), NOW + timedelta(seconds=60))
+    assert [(t.from_state, t.to_state) for t in second] == [(PENDING, FIRING)]
+    instance = await _only_instance(db)
+    assert instance.state == FIRING
+    assert instance.severity == "critical"
+    state = await _state_row(db)
+    assert (state.state, state.breach_count, state.last_value) == (FIRING, 2, 95.0)
 
 
-async def test_a_breach_that_recedes_before_the_threshold_count_resets_without_resolving(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    rule = await _rule(session, consecutive_breaches=2)
-    await alerting.evaluate_report(
-        host, _report(host, sequence=1, cpu_idle=5.0), session=session, now=NOW
-    )
+async def test_override_threshold_and_breach_count_are_used(db: _Db) -> None:
+    rule = await _add_rule(db)
+    async with db.factory() as session:
+        await alerting.put_override(
+            session,
+            rule.id,
+            db.host_id,
+            AlertRuleOverridePut(threshold=50.0, consecutive_breaches=1),
+        )
+        await session.commit()
 
-    await alerting.evaluate_report(
-        host, _report(host, sequence=2, cpu_idle=90.0), session=session, now=NOW
-    )
-
-    instances = await _instances(session, host.id)
-    assert [row.state for row in instances] == ["resolved"]
-    state = await _rule_state(session, host.id, rule.id, "")
-    assert state is not None
-    assert (state.breach_count, state.state) == (0, "ok")
-    assert enqueued == []
-
-
-async def test_nothing_is_written_when_no_rule_applies(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-
-    summary = await alerting.evaluate_report(
-        host, _report(host, sequence=1, cpu_idle=5.0), session=session, now=NOW
-    )
-
-    assert summary.outcomes == ()
-    assert await _count(session, AlertInstance) == 0
-    assert await _count(session, AlertEvent) == 0
-    assert await _count(session, AlertRuleState) == 0
-    assert enqueued == []
+    transitions = await _evaluate(db, _report(usage_idle=40.0, sequence=1), NOW)
+    assert len(transitions) == 1
+    # 60 % CPU breaches the override's 50 % threshold and its single-breach
+    # count, where the rule's own 90 % and 2 breaches would not have fired.
+    assert (transitions[0].from_state, transitions[0].to_state) == (None, FIRING)
+    assert transitions[0].value == 60.0
+    state = await _state_row(db)
+    assert (state.state, state.breach_count, state.last_value) == (FIRING, 1, 60.0)
+    instance = await _only_instance(db)
+    assert instance.state == FIRING
+    assert instance.started_at == NOW
+    jobs = _drain_jobs()
+    assert sorted(job.event_type for job in jobs) == ["firing", "firing"]
 
 
-async def test_transition_refuses_a_state_the_instance_cannot_hold(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    await _rule(session, consecutive_breaches=1)
-    await alerting.evaluate_report(
-        host, _report(host, sequence=1, cpu_idle=5.0), session=session, now=NOW
-    )
-    instance = (await _instances(session, host.id))[0]
-
-    with pytest.raises(AppError) as caught:
-        await alerting.transition(session, instance, "exploded", now=NOW)
-
-    assert caught.value.code.value == "validation_error"
-    assert (await _instances(session, host.id))[0].state == "firing"
-
-
-# ------------------------------------------------------------------------ disk rules
-
-
-async def test_a_disk_rule_opens_one_instance_per_breaching_mount(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    await _rule(
-        session,
-        name="disk-high",
-        metric=alerting.DISK_USED_PERCENT,
-        threshold=85.0,
-        consecutive_breaches=1,
-    )
-
-    await alerting.evaluate_report(
-        host,
-        _report(
-            host,
-            sequence=1,
-            disks=[
-                _disk("/", 91.0),
-                _disk("/var", 84.0),
-                _disk("/run", 99.0, fstype="tmpfs"),
-            ],
-        ),
-        session=session,
-        now=NOW,
-    )
-
-    instances = await _instances(session, host.id)
-    assert [(row.target, row.state) for row in instances] == [("/", "firing")]
-    assert [call["value"] for call in enqueued] == [pytest.approx(91.0)]
-
-
-async def test_a_breaching_second_mount_opens_a_second_instance(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    await _rule(
-        session,
-        name="disk-high",
-        metric=alerting.DISK_USED_PERCENT,
-        threshold=85.0,
-        consecutive_breaches=1,
-    )
-
-    await alerting.evaluate_report(
-        host,
-        _report(host, sequence=1, disks=[_disk("/", 91.0), _disk("/var", 80.0)]),
-        session=session,
-        now=NOW,
-    )
-    await alerting.evaluate_report(
-        host,
-        _report(host, sequence=2, disks=[_disk("/", 91.0), _disk("/var", 90.0)]),
-        session=session,
-        now=NOW,
-    )
-
-    instances = await _instances(session, host.id)
-    assert sorted((row.target, row.state) for row in instances) == [
-        ("/", "firing"),
-        ("/var", "firing"),
-    ]
-
-
-async def test_a_mount_a_later_report_no_longer_carries_resolves(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    await _rule(
-        session,
-        name="disk-high",
-        metric=alerting.DISK_USED_PERCENT,
-        threshold=85.0,
-        consecutive_breaches=1,
-    )
-    await alerting.evaluate_report(
-        host,
-        _report(host, sequence=1, disks=[_disk("/", 91.0), _disk("/var", 90.0)]),
-        session=session,
-        now=NOW,
-    )
-    enqueued.clear()
-
-    await alerting.evaluate_report(
-        host,
-        _report(host, sequence=2, disks=[_disk("/", 91.0)]),
-        session=session,
-        now=NOW + timedelta(seconds=30),
-    )
-
-    instances = await _instances(session, host.id)
-    assert sorted((row.target, row.state) for row in instances) == [
-        ("/", "firing"),
-        ("/var", "resolved"),
-    ]
-    assert [(call["event_type"], call["value"]) for call in enqueued] == [
-        ("firing", pytest.approx(91.0)),
-        ("resolved", None),
-    ]
-
-
-# -------------------------------------------------------------------- presence rules
-
-
-async def test_a_presence_rule_fires_when_the_process_stops_and_resolves_when_it_returns(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    await _rule(
-        session,
-        name="nginx-running",
-        metric=alerting.PROCESS_PRESENT,
+async def test_process_rule_override_selects_the_watched_unit(db: _Db) -> None:
+    rule = await _add_rule(
+        db,
+        name="Nginx running",
+        metric="process.present",
         comparison="absent",
         threshold=None,
         target="nginx",
-        consecutive_breaches=1,
-        channels=["email"],
+        consecutive_breaches=2,
     )
+    async with db.factory() as session:
+        await alerting.put_override(
+            session, rule.id, db.host_id, AlertRuleOverridePut(target="nginx.service")
+        )
+        await session.commit()
 
-    await alerting.evaluate_report(
-        host, _report(host, sequence=1, processes=("nginx",)), session=session, now=NOW
+    # The rule's own target is running, but the override watches the unit.
+    down = _report(
+        sequence=1,
+        processes=[ProcessInfo(pid=21, name="nginx")],
+        units=[SystemdUnit(name="nginx.service", active_state="inactive")],
     )
-    assert await _instances(session, host.id) == []
-
-    await alerting.evaluate_report(
-        host, _report(host, sequence=2, processes=("sshd",)), session=session, now=NOW
+    transitions = await _evaluate(db, down, NOW)
+    assert (transitions[0].to_state, transitions[0].target, transitions[0].value) == (
+        PENDING,
+        "nginx.service",
+        0.0,
     )
-    instances = await _instances(session, host.id)
-    assert [(row.target, row.state) for row in instances] == [("nginx", "firing")]
-    assert [call["event_type"] for call in enqueued] == ["firing"]
+    assert [row.target for row in await _rows(db, AlertRuleState)] == ["nginx.service"]
 
-    await alerting.evaluate_report(
-        host, _report(host, sequence=3, processes=("nginx",)), session=session, now=NOW
+    transitions = await _evaluate(db, down, NOW + timedelta(seconds=30))
+    assert (transitions[0].from_state, transitions[0].to_state, transitions[0].event_type) == (
+        PENDING,
+        FIRING,
+        EVENT_FIRING,
     )
-    instances = await _instances(session, host.id)
-    assert [(row.target, row.state) for row in instances] == [("nginx", "resolved")]
-    assert [call["event_type"] for call in enqueued] == ["firing", "resolved"]
+    instance = await _only_instance(db)
+    assert (instance.target, instance.state) == ("nginx.service", FIRING)
+    jobs = _drain_jobs()
+    assert all(job.rule.target == "nginx.service" for job in jobs)
+
+    up = _report(
+        sequence=2,
+        processes=[ProcessInfo(pid=21, name="nginx")],
+        units=[SystemdUnit(name="nginx.service", active_state="active")],
+    )
+    transitions = await _evaluate(db, up, NOW + timedelta(minutes=1))
+    assert (transitions[0].from_state, transitions[0].to_state) == (FIRING, RESOLVED)
+    assert (await _only_instance(db)).state == RESOLVED
+    evaluated_at = (await _state_row(db)).last_evaluated_at
+    assert (await _state_row(db)).breach_count == 0
+
+    # An override with a blank target leaves the rule unevaluable: it is skipped
+    # and nothing it left behind is touched.
+    async with db.factory() as session:
+        await alerting.put_override(session, rule.id, db.host_id, AlertRuleOverridePut(target=""))
+        await session.commit()
+    assert await _evaluate(db, down, NOW + timedelta(minutes=2)) == []
+    assert (await _state_row(db)).last_evaluated_at == evaluated_at
+    assert await _count(db, AlertInstance) == 1
 
 
-# -------------------------------------------------------------------------- overrides
+# ----------------------------------------------------------------------------- disks
 
 
-async def test_an_override_replaces_the_threshold_and_breach_count_for_its_host(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
+async def test_disk_rule_opens_one_instance_per_mount_and_resolves_a_vanished_mount(
+    db: _Db,
 ) -> None:
-    host = await _host(session)
-    other = await _host(session, "web-2")
-    rule = await _rule(session, threshold=90.0, consecutive_breaches=2)
-    await _override(session, rule, host, threshold=50.0, consecutive_breaches=1)
-
-    await alerting.evaluate_report(
-        host, _report(host, sequence=1, cpu_idle=5.0), session=session, now=NOW
-    )
-    await alerting.evaluate_report(
-        other, _report(other, sequence=1, cpu_idle=5.0), session=session, now=NOW
+    await _add_rule(
+        db,
+        name="Disk full",
+        metric="disk.used_percent",
+        threshold=85.0,
+        consecutive_breaches=2,
+        target="",
     )
 
-    overridden = await _instances(session, host.id)
-    inherited = await _instances(session, other.id)
-    assert [row.state for row in overridden] == ["firing"]
-    assert [row.state for row in inherited] == ["pending"]
-
-
-async def test_an_override_disabling_the_rule_for_a_host_leaves_that_host_unevaluated(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    other = await _host(session, "web-2")
-    rule = await _rule(session, consecutive_breaches=1)
-    await _override(session, rule, host, enabled=False)
-
-    await alerting.evaluate_report(
-        host, _report(host, sequence=1, cpu_idle=5.0), session=session, now=NOW
+    first = _report(
+        sequence=1,
+        disks=[
+            _disk("/data", 90.0),
+            _disk("/var", 95.0),
+            _disk("/run", 99.0, fstype="tmpfs"),
+        ],
     )
-    await alerting.evaluate_report(
-        other, _report(other, sequence=1, cpu_idle=5.0), session=session, now=NOW
+    transitions = await _evaluate(db, first, NOW)
+    assert sorted((t.target, t.to_state, t.value) for t in transitions) == [
+        ("/data", PENDING, 90.0),
+        ("/var", PENDING, 95.0),
+    ]
+    states = await _rows(db, AlertRuleState)
+    assert sorted(row.target for row in states) == ["/data", "/var"]
+    assert await _count(db, AlertInstance) == 2
+
+    second = _report(
+        sequence=2,
+        disks=[
+            _disk("/data", 90.0),
+            _disk("/var", 96.0),
+            _disk("/run", 99.0, fstype="tmpfs"),
+        ],
     )
+    transitions = await _evaluate(db, second, NOW + timedelta(seconds=30))
+    assert sorted((t.target, t.from_state, t.to_state, t.value) for t in transitions) == [
+        ("/data", PENDING, FIRING, 90.0),
+        ("/var", PENDING, FIRING, 96.0),
+    ]
+    instances = await _rows(db, AlertInstance)
+    assert sorted(row.target for row in instances) == ["/data", "/var"]
+    assert all(row.state == FIRING for row in instances)
+    _drain_jobs()
 
-    assert await _instances(session, host.id) == []
-    assert [row.state for row in await _instances(session, other.id)] == ["firing"]
-
-
-async def test_an_override_target_names_the_unit_a_presence_rule_watches(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    host = await _host(session)
-    rule = await _rule(
-        session,
-        name="worker-running",
-        metric=alerting.PROCESS_PRESENT,
-        comparison="absent",
-        threshold=None,
-        target="worker",
-        consecutive_breaches=1,
-    )
-    await _override(session, rule, host, target="worker.service")
-
-    await alerting.evaluate_report(
-        host,
-        _report(host, sequence=1, processes=("worker",)),
-        session=session,
-        now=NOW,
-    )
-
-    instances = await _instances(session, host.id)
-    assert [(row.target, row.state) for row in instances] == [("worker.service", "firing")]
+    # /var is no longer mounted: its target is unobserved, which is a recovery.
+    third = _report(sequence=3, disks=[_disk("/data", 91.0)])
+    transitions = await _evaluate(db, third, NOW + timedelta(minutes=1))
+    assert [(t.target, t.from_state, t.to_state, t.event_type) for t in transitions] == [
+        ("/var", FIRING, RESOLVED, EVENT_RESOLVED)
+    ]
+    by_target = {row.target: row for row in await _rows(db, AlertInstance)}
+    assert by_target["/data"].state == FIRING
+    assert by_target["/var"].state == RESOLVED
+    assert by_target["/var"].resolved_at == NOW + timedelta(minutes=1)
+    _drain_jobs()
 
 
 # ----------------------------------------------------------------------------- sweep
 
 
-async def test_the_sweep_evaluates_only_the_presence_rules_of_stale_hosts(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
+async def test_sweep_is_idempotent_for_unchanged_values(db: _Db) -> None:
+    await _add_rule(db, name="Slow burn", threshold=90.0, consecutive_breaches=3)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    state = await _state_row(db)
+    assert (state.state, state.breach_count, state.last_value) == (PENDING, 1, 95.0)
+
+    later = NOW + timedelta(seconds=15)
+    assert await _sweep(db, later) == []
+    state = await _state_row(db)
+    assert (state.state, state.breach_count, state.last_value) == (PENDING, 1, 95.0)
+    assert state.last_evaluated_at == later
+    assert await _count(db, AlertEvent) == 0
+    assert await _count(db, NotificationDelivery) == 0
+    assert _drain_jobs() == []
+    instance = await _only_instance(db)
+    assert instance.state == PENDING
+
+
+async def test_sweep_promotes_a_pending_instance_when_the_rule_needs_fewer_breaches(
+    db: _Db,
 ) -> None:
-    stale = await _host(session, "web-stale", last_report_at=NOW - timedelta(seconds=60))
-    fresh = await _host(session, "web-fresh", last_report_at=NOW - timedelta(seconds=10))
-    await _rule(
-        session,
-        name="nginx-running",
-        metric=alerting.PROCESS_PRESENT,
-        comparison="absent",
-        threshold=None,
-        target="nginx",
-        consecutive_breaches=1,
-        channels=["email"],
-    )
-    cpu_rule = await _rule(session, name="cpu-high", consecutive_breaches=1, channels=["slack"])
+    rule = await _add_rule(db, name="Slow burn", threshold=90.0, consecutive_breaches=3)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=2), NOW + timedelta(seconds=30))
+    state = await _state_row(db)
+    assert (state.state, state.breach_count) == (PENDING, 2)
+    instance = await _only_instance(db)
+    assert instance.state == PENDING
 
-    report = await alerting.sweep(session, now=NOW)
+    async with db.factory() as session:
+        await alerting.update_rule(session, rule.id, AlertRuleUpdate(consecutive_breaches=2))
+        await session.commit()
 
-    assert report.stale_hosts == (stale.id,)
-    assert [(outcome.rule_id, outcome.state) for outcome in report.outcomes] == [(1, "firing")]
-    instances = await _instances(session, stale.id)
-    assert [(row.host_id, row.target, row.state) for row in instances] == [
-        (stale.id, "nginx", "firing")
+    taken = await _sweep(db, NOW + timedelta(seconds=45))
+    assert [(t.from_state, t.to_state, t.event_type, t.value) for t in taken] == [
+        (PENDING, FIRING, EVENT_FIRING, 95.0)
     ]
-    assert await _instances(session, fresh.id) == []
-    assert await _rule_state(session, stale.id, cpu_rule.id, "") is None
-    assert [call["event_type"] for call in enqueued] == ["firing"]
+    assert (await _only_instance(db)).state == FIRING
+    state = await _state_row(db)
+    assert (state.state, state.breach_count) == (FIRING, 2)
+    events = await _rows(db, AlertEvent)
+    assert [(e.event_type, e.value) for e in events] == [(EVENT_FIRING, 95.0)]
+    jobs = _drain_jobs()
+    assert sorted(job.event_type for job in jobs) == ["firing", "firing"]
 
 
-async def test_a_host_already_marked_down_is_outside_the_sweep(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
+async def test_sweep_resolves_an_open_instance_when_the_threshold_rises(db: _Db) -> None:
+    rule = await _add_rule(db, threshold=90.0, consecutive_breaches=1)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    assert (await _only_instance(db)).state == FIRING
+    _drain_jobs()
+
+    async with db.factory() as session:
+        await alerting.update_rule(session, rule.id, AlertRuleUpdate(threshold=99.0))
+        await session.commit()
+
+    later = NOW + timedelta(seconds=15)
+    taken = await _sweep(db, later)
+    assert [(t.from_state, t.to_state, t.event_type, t.value) for t in taken] == [
+        (FIRING, RESOLVED, EVENT_RESOLVED, 95.0)
+    ]
+    instance = await _only_instance(db)
+    assert instance.state == RESOLVED
+    assert instance.resolved_at == later
+    state = await _state_row(db)
+    assert (state.state, state.breach_count, state.last_value) == (RESOLVED, 0, 95.0)
+    jobs = _drain_jobs()
+    assert sorted(job.event_type for job in jobs) == ["resolved", "resolved"]
+
+
+async def test_sweep_opens_a_pending_instance_when_a_lowered_threshold_now_breaches(
+    db: _Db,
 ) -> None:
-    down = await _host(
-        session,
-        "web-down",
-        status=HostStatus.down.value,
-        last_report_at=NOW - timedelta(seconds=200),
-    )
-    await _rule(
-        session,
-        name="nginx-running",
-        metric=alerting.PROCESS_PRESENT,
+    rule = await _add_rule(db, threshold=99.0, consecutive_breaches=2)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    assert await _count(db, AlertInstance) == 0
+    state = await _state_row(db)
+    assert (state.state, state.breach_count, state.last_value) == (RESOLVED, 0, 95.0)
+
+    async with db.factory() as session:
+        await alerting.update_rule(session, rule.id, AlertRuleUpdate(threshold=90.0))
+        await session.commit()
+
+    later = NOW + timedelta(seconds=15)
+    taken = await _sweep(db, later)
+    assert [(t.from_state, t.to_state, t.event_type, t.value) for t in taken] == [
+        (None, PENDING, None, 95.0)
+    ]
+    instance = await _only_instance(db)
+    assert instance.state == PENDING
+    assert instance.started_at == later
+    state = await _state_row(db)
+    # The sweep counts no breach of its own.
+    assert (state.state, state.breach_count) == (PENDING, 0)
+    assert state.last_evaluated_at == later
+    assert await _count(db, AlertEvent) == 0
+    assert _drain_jobs() == []
+
+
+async def test_sweep_skips_a_host_silent_for_more_than_three_report_intervals(db: _Db) -> None:
+    rule = await _add_rule(db, threshold=90.0, consecutive_breaches=1)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    assert (await _only_instance(db)).state == FIRING
+    _drain_jobs()
+    await _set_last_report(db, NOW)
+    async with db.factory() as session:
+        await alerting.update_rule(session, rule.id, AlertRuleUpdate(threshold=99.0))
+        await session.commit()
+
+    # Never-reported host with a breaching stored value must be skipped too.
+    silent_host = await _add_host(db, "quiet-host", last_report_at=None)
+    async with db.factory() as session:
+        session.add(
+            AlertRuleState(
+                host_id=silent_host,
+                rule_id=rule.id,
+                target="",
+                breach_count=1,
+                state=PENDING,
+                last_value=95.0,
+                last_evaluated_at=NOW,
+            )
+        )
+        await session.commit()
+
+    # 91 s at a 30 s interval is past three intervals; 90 s or less is swept.
+    assert await _sweep(db, NOW + timedelta(seconds=91)) == []
+    instance = await _only_instance(db)
+    assert instance.state == FIRING
+    state = await _state_row(db, db.host_id)
+    assert state.last_evaluated_at == NOW
+    assert (state.state, state.breach_count) == (FIRING, 1)
+    quiet = next(row for row in await _rows(db, AlertRuleState) if row.host_id == silent_host)
+    assert (quiet.state, quiet.last_evaluated_at) == (PENDING, NOW)
+    assert await _count(db, AlertInstance) == 1
+
+
+async def test_sweep_covers_a_host_within_three_report_intervals(db: _Db) -> None:
+    rule = await _add_rule(db, threshold=90.0, consecutive_breaches=1)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    _drain_jobs()
+    await _set_last_report(db, NOW)
+    async with db.factory() as session:
+        await alerting.update_rule(session, rule.id, AlertRuleUpdate(threshold=99.0))
+        await session.commit()
+
+    taken = await _sweep(db, NOW + timedelta(seconds=89))
+    assert [(t.from_state, t.to_state) for t in taken] == [(FIRING, RESOLVED)]
+    assert (await _only_instance(db)).state == RESOLVED
+    assert (await _state_row(db)).last_evaluated_at == NOW + timedelta(seconds=89)
+
+
+async def test_sweep_skips_a_host_whose_evaluation_is_in_flight(db: _Db) -> None:
+    rule = await _add_rule(db, threshold=90.0, consecutive_breaches=1)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    _drain_jobs()
+    await _set_last_report(db, NOW)
+    async with db.factory() as session:
+        await alerting.update_rule(session, rule.id, AlertRuleUpdate(threshold=99.0))
+        await session.commit()
+
+    alerting._in_flight.add(db.host_id)
+    later = NOW + timedelta(seconds=15)
+    try:
+        assert await _sweep(db, later) == []
+        assert (await _only_instance(db)).state == FIRING
+        assert (await _state_row(db)).last_evaluated_at == NOW
+    finally:
+        alerting.reset_alerting()
+
+    taken = await _sweep(db, later)
+    assert [(t.from_state, t.to_state) for t in taken] == [(FIRING, RESOLVED)]
+    assert (await _only_instance(db)).state == RESOLVED
+
+
+async def test_sweep_leaves_a_disabled_rules_instances_alone(db: _Db) -> None:
+    rule = await _add_rule(db, threshold=90.0, consecutive_breaches=1)
+    await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    _drain_jobs()
+    await _set_last_report(db, NOW)
+    async with db.factory() as session:
+        await alerting.update_rule(session, rule.id, AlertRuleUpdate(threshold=99.0, enabled=False))
+        await session.commit()
+
+    assert await _sweep(db, NOW + timedelta(seconds=15)) == []
+    instance = await _only_instance(db)
+    assert instance.state == FIRING
+    assert instance.resolved_at is None
+    assert (await _state_row(db)).last_evaluated_at == NOW
+
+
+# ------------------------------------------------------------------------- rule CRUD
+
+
+async def test_rule_create_list_and_update(db: _Db) -> None:
+    async with db.factory() as session:
+        created = await alerting.create_rule(
+            session,
+            AlertRuleCreate(
+                name="High CPU",
+                metric="cpu.usage_total",
+                comparison="gt",
+                threshold=90.0,
+                unit="%",
+                channels=["email"],
+                channel_config={"recipients": [RECIPIENT]},
+            ),
+        )
+        await session.commit()
+    assert created.name == "High CPU"
+    assert created.metric == "cpu.usage_total"
+    assert created.comparison == "gt"
+    assert created.threshold == 90.0
+    assert created.unit == "%"
+    assert created.target == ""
+    assert created.consecutive_breaches == 2
+    assert created.severity == "critical"
+    assert created.channels == ["email"]
+    assert created.channel_config is not None
+    assert created.channel_config.recipients == [RECIPIENT]
+    assert created.repeat_interval_seconds == 3600
+    assert created.enabled is True
+
+    async with db.factory() as session:
+        with pytest.raises(AppError) as excinfo:
+            await alerting.create_rule(
+                session,
+                AlertRuleCreate(
+                    name="High CPU",
+                    metric="cpu.usage_total",
+                    comparison="gt",
+                    threshold=50.0,
+                ),
+            )
+        assert excinfo.value.code == ErrorCode.conflict
+        assert excinfo.value.status_code == 409
+        assert excinfo.value.details == {"name": "High CPU"}
+
+    async with db.factory() as session:
+        listed = await alerting.list_rules(session)
+    assert [row.rule.id for row in listed] == [created.id]
+    assert listed[0].overrides == []
+
+    async with db.factory() as session:
+        updated = await alerting.update_rule(session, created.id, AlertRuleUpdate(threshold=85.0))
+        await session.commit()
+    assert updated.threshold == 85.0
+    assert updated.name == "High CPU"
+    assert updated.consecutive_breaches == 2
+    assert updated.channels == ["email"]
+
+    # A patch that is legal alone but illegal on the stored rule is refused with
+    # the merged rule's message and leaves the row untouched.
+    async with db.factory() as session:
+        with pytest.raises(AppError) as excinfo:
+            await alerting.update_rule(session, created.id, AlertRuleUpdate(comparison="absent"))
+        error = excinfo.value
+        assert error.code == ErrorCode.validation_error
+        assert error.status_code == 422
+        assert set(error.details) == {"fields"}
+        fields = error.details["fields"]
+        assert set(fields) == {"body"}
+        assert "comparison 'absent' applies only to the process.present metric" in fields["body"]
+
+        with pytest.raises(AppError) as excinfo:
+            await alerting.update_rule(session, created.id, AlertRuleUpdate(channel_config=None))
+        fields = excinfo.value.details["fields"]
+        assert set(fields) == {"body"}
+        assert "channel_config.recipients is required" in fields["body"]
+    async with db.factory() as session:
+        stored = await alerting.list_rules(session)
+    assert stored[0].rule.comparison == "gt"
+    assert stored[0].rule.threshold == 85.0
+    assert stored[0].rule.channels == ["email"]
+    assert stored[0].rule.channel_config is not None
+    assert stored[0].rule.channel_config.recipients == [RECIPIENT]
+
+    # Supplying the channel list and clearing channel_config together is legal
+    # once no channel needs the configuration any more.
+    async with db.factory() as session:
+        retargeted = await alerting.update_rule(
+            session,
+            created.id,
+            AlertRuleUpdate(channels=["slack"], channel_config=None),
+        )
+        await session.commit()
+    assert retargeted.channels == ["slack"]
+    assert retargeted.channel_config is None
+    assert retargeted.threshold == 85.0
+
+    # A process rule cannot lose the target its comparison needs.
+    process_rule = await _add_rule(
+        db,
+        name="Nginx running",
+        metric="process.present",
         comparison="absent",
         threshold=None,
         target="nginx",
+    )
+    async with db.factory() as session:
+        with pytest.raises(AppError) as excinfo:
+            await alerting.update_rule(session, process_rule.id, AlertRuleUpdate(target=""))
+        fields = excinfo.value.details["fields"]
+        assert set(fields) == {"body"}
+        assert "target is required when comparison is 'absent'" in fields["body"]
+
+    # A name another rule holds is a conflict, and the rule keeps its own name.
+    async with db.factory() as session:
+        await alerting.create_rule(
+            session,
+            AlertRuleCreate(
+                name="High Memory",
+                metric="mem.used_percent",
+                comparison="gt",
+                threshold=95.0,
+            ),
+        )
+        await session.commit()
+        with pytest.raises(AppError) as excinfo:
+            await alerting.update_rule(session, created.id, AlertRuleUpdate(name="High Memory"))
+        assert excinfo.value.code == ErrorCode.conflict
+        assert excinfo.value.status_code == 409
+        assert excinfo.value.details == {"name": "High Memory"}
+    async with db.factory() as session:
+        unchanged = await alerting.list_rules(session)
+    assert [row.rule.name for row in unchanged] == ["High CPU", "Nginx running", "High Memory"]
+    assert next(row for row in unchanged if row.rule.id == process_rule.id).rule.target == "nginx"
+
+
+async def test_override_upsert_writes_only_the_supplied_members(db: _Db) -> None:
+    rule = await _add_rule(db)
+    other_host = await _add_host(db, "web-2")
+
+    async with db.factory() as session:
+        first = await alerting.put_override(
+            session,
+            rule.id,
+            db.host_id,
+            AlertRuleOverridePut(threshold=80.0, consecutive_breaches=3),
+        )
+        await session.commit()
+    assert first.rule_id == rule.id
+    assert first.host_id == db.host_id
+    assert (first.threshold, first.consecutive_breaches) == (80.0, 3)
+    assert first.target is None
+    assert first.enabled is None
+
+    async with db.factory() as session:
+        partial = await alerting.put_override(
+            session, rule.id, db.host_id, AlertRuleOverridePut(threshold=70.0)
+        )
+        await session.commit()
+    assert (partial.threshold, partial.consecutive_breaches) == (70.0, 3)
+    assert partial.enabled is None
+
+    async with db.factory() as session:
+        cleared = await alerting.put_override(
+            session,
+            rule.id,
+            db.host_id,
+            AlertRuleOverridePut(threshold=None, enabled=False),
+        )
+        await session.commit()
+    assert cleared.threshold is None
+    assert cleared.enabled is False
+    assert cleared.consecutive_breaches == 3
+    assert cleared.target is None
+
+    async with db.factory() as session:
+        await alerting.put_override(
+            session,
+            rule.id,
+            other_host,
+            AlertRuleOverridePut(target="nginx.service"),
+        )
+        await session.commit()
+        listed = await alerting.list_rules(session)
+    overrides = listed[0].overrides
+    assert [row.host_id for row in overrides] == sorted([db.host_id, other_host])
+    by_host = {row.host_id: row for row in overrides}
+    assert by_host[other_host].target == "nginx.service"
+    assert by_host[other_host].threshold is None
+    assert by_host[db.host_id].enabled is False
+
+
+# ----------------------------------------------------------------------- alert reads
+
+
+async def test_list_alerts_filters_window_order_and_host_context(db: _Db) -> None:
+    cpu_rule = await _add_rule(db, name="High CPU", consecutive_breaches=1)
+    mem_rule = await _add_rule(
+        db,
+        name="High Memory",
+        metric="mem.used_percent",
+        threshold=95.0,
         consecutive_breaches=1,
     )
+    t0 = NOW
 
-    report = await alerting.sweep(session, now=NOW)
+    # One report breaching both rules opens two firing instances at the same
+    # instant: the id is what makes their order total.
+    await _evaluate(db, _report(usage_idle=5.0, used_percent=99.0, sequence=1), t0)
+    # CPU recovers, memory keeps breaching.
+    t1 = t0 + timedelta(minutes=5)
+    await _evaluate(db, _report(usage_idle=90.0, used_percent=99.0, sequence=2), t1)
+    # CPU breaches again as memory recovers: a third instance opens, started later.
+    t2 = t0 + timedelta(minutes=20)
+    await _evaluate(db, _report(usage_idle=5.0, used_percent=40.0, sequence=3), t2)
 
-    assert report.stale_hosts == ()
-    assert report.outcomes == ()
-    assert await _instances(session, down.id) == []
-    assert enqueued == []
-
-
-async def test_a_sweep_tick_on_fresh_hosts_writes_nothing(
-    session: AsyncSession, enqueued: list[dict[str, Any]]
-) -> None:
-    await _host(session, "web-1", last_report_at=NOW - timedelta(seconds=5))
-    await _rule(
-        session,
-        name="nginx-running",
-        metric=alerting.PROCESS_PRESENT,
-        comparison="absent",
-        threshold=None,
-        target="nginx",
-        consecutive_breaches=1,
+    instances = await _rows(db, AlertInstance)
+    by_rule_and_time = {(row.rule_id, row.started_at): row for row in instances}
+    cpu_first = by_rule_and_time[(cpu_rule.id, t0)]
+    mem_instance = by_rule_and_time[(mem_rule.id, t0)]
+    cpu_latest = by_rule_and_time[(cpu_rule.id, t2)]
+    assert cpu_first.id < mem_instance.id
+    assert (cpu_first.state, mem_instance.state, cpu_latest.state) == (
+        RESOLVED,
+        RESOLVED,
+        FIRING,
     )
+    assert cpu_first.resolved_at == t1
+    assert mem_instance.resolved_at == t2
+    _drain_jobs()
 
-    report = await alerting.sweep(session, now=NOW)
+    async with db.factory() as session:
+        everything = await alerting.list_alerts(session)
+        firing_only = await alerting.list_alerts(session, state=FIRING)
+        resolved_only = await alerting.list_alerts(session, state=RESOLVED)
+        pending_only = await alerting.list_alerts(session, state=PENDING)
+        other_host = await alerting.list_alerts(session, host_id=UNKNOWN_HOST_ID)
+        before_window = await alerting.list_alerts(
+            session,
+            start=t0 - timedelta(hours=2),
+            stop=t0 - timedelta(hours=1),
+        )
+        early_window = await alerting.list_alerts(
+            session,
+            start=t0 - timedelta(minutes=1),
+            stop=t0 + timedelta(minutes=1),
+        )
+        up_to_early = await alerting.list_alerts(session, stop=t0 + timedelta(minutes=1))
+        from_later = await alerting.list_alerts(session, start=t0 + timedelta(minutes=10))
 
-    assert report.stale_hosts == ()
-    assert await _count(session, AlertInstance) == 0
-    assert await _count(session, AlertRuleState) == 0
-    assert enqueued == []
+    # Newest first, and the id breaks the tie between the two instances opened at t0.
+    assert [row.instance.id for row in everything] == [
+        cpu_latest.id,
+        mem_instance.id,
+        cpu_first.id,
+    ]
+    assert [row.instance.id for row in firing_only] == [cpu_latest.id]
+    assert [row.instance.id for row in resolved_only] == [mem_instance.id, cpu_first.id]
+    assert pending_only == []
+    assert other_host == []
+    assert before_window == []
+    # Both t0 instances overlapped this window; the newest had not started yet.
+    assert [row.instance.id for row in early_window] == [mem_instance.id, cpu_first.id]
+    assert [row.instance.id for row in up_to_early] == [mem_instance.id, cpu_first.id]
+    # An instance that opened before the window and was still open inside it.
+    assert cpu_first.id not in {row.instance.id for row in from_later}
+    assert [row.instance.id for row in from_later] == [cpu_latest.id, mem_instance.id]
+
+    by_id = {row.instance.id: row for row in everything}
+    assert by_id[cpu_latest.id].instance.value == 95.0
+    # A resolved instance has no observed value to report (plan 0.7.2).
+    assert by_id[cpu_first.id].instance.value is None
+    assert by_id[mem_instance.id].instance.value is None
+    assert by_id[cpu_first.id].instance.resolved_at == t1
+    for row in everything:
+        assert row.rule.id in {cpu_rule.id, mem_rule.id}
+        assert row.host.id == db.host_id
+        assert row.host.name == "web-1"
+        assert row.host.labels == {"role": "web"}
+        assert row.host.open_alerts == 1
+    assert by_id[mem_instance.id].rule.name == "High Memory"
+    assert by_id[cpu_first.id].rule.name == "High CPU"
+
+
+# -------------------------------------------------------------------- in-flight guard
+
+
+async def test_evaluation_is_skipped_while_the_host_is_in_flight(db: _Db) -> None:
+    await _add_rule(db)
+    alerting._in_flight.add(db.host_id)
+    assert await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW) == []
+    assert await _count(db, AlertInstance) == 0
+    assert await _count(db, AlertRuleState) == 0
+
+    alerting.reset_alerting()
+    transitions = await _evaluate(db, _report(usage_idle=5.0, sequence=1), NOW)
+    assert [t.to_state for t in transitions] == [PENDING]
+    assert await _count(db, AlertInstance) == 1

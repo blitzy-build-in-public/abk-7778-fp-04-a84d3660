@@ -61,12 +61,14 @@ __all__ = [
     "AlertChannel",
     "AlertComparison",
     "AlertInstanceRead",
+    "AlertInstanceResponse",
     "AlertMetric",
     "AlertRecipient",
     "AlertResolveRequest",
     "AlertRuleCreate",
     "AlertRuleOverridePut",
     "AlertRuleOverrideRead",
+    "AlertRuleOverrideResponse",
     "AlertRuleRead",
     "AlertRuleResponse",
     "AlertRuleUpdate",
@@ -354,10 +356,11 @@ class AlertRuleUpdate(BaseModel):
 
     **Where the cross-field rules land.** This model sees only the fields the
     patch supplies, so it can judge a rule whose two halves are both in the patch
-    and nothing more. The router merges the patch onto the stored rule first and
-    validates the merged rule through the checks :class:`AlertRuleCreate`
-    enforces, which is where a patch that sets ``comparison = "absent"`` without a
-    target, or ``channels = ["email"]`` without recipients, is rejected. What is
+    and nothing more. The update path (:func:`app.services.alerting.update_rule`)
+    merges the patch onto the stored rule first and validates the merged rule
+    through the checks :class:`AlertRuleCreate` enforces, which is where a patch
+    that sets ``comparison = "absent"`` without a target, or
+    ``channels = ["email"]`` without recipients, is rejected. What is
     checked here is what the patch decides by itself: no repeated channel, a
     supplied channel set that still addresses email when it also supplies the
     channel configuration, a supplied metric and comparison that belong together,
@@ -517,6 +520,23 @@ class AlertRuleOverrideRead(BaseModel):
     enabled: bool | None = None
 
 
+class AlertRuleOverrideResponse(BaseModel):
+    """Response of ``PUT /alert-rules/{id}/overrides/{host_id}``: the override under ``override``.
+
+    Plan 0.7.3 publishes the override write as ``{override}`` — the same
+    single-object wrapper every other write of this API answers with — and the
+    dashboard client reads ``body.override``, so the affected row travels nested
+    under that key instead of flat. The wrapper adds no field and validates
+    nothing of its own: ``override`` is the same :class:`AlertRuleOverrideRead`
+    the ``GET /alert-rules`` rows carry, whose only members are the four
+    override columns, so no credential can reach a response through it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    override: AlertRuleOverrideRead
+
+
 class AlertRuleWithOverrides(BaseModel):
     """Element type of ``GET /alert-rules``: a rule and its per-host overrides.
 
@@ -569,6 +589,24 @@ class AlertInstanceRead(BaseModel):
     silenced_until: UtcDatetime | None = None
     silence_reason: str | None = None
     value: float | None = None
+
+
+class AlertInstanceResponse(BaseModel):
+    """Response of the three ``POST /alerts/{id}`` actions: the instance under ``instance``.
+
+    Plan 0.7.3 names ``{instance}`` as the answer of all three operator actions
+    and the dashboard client reads ``body.instance``, so the instance after the
+    transition is nested under that key rather than returned flat. The three
+    actions accept and answer the same shape — the silence request's own body is
+    the only difference — so one client form handles them all. The wrapper adds
+    no field: ``instance`` is the same :class:`AlertInstanceRead` the
+    ``GET /alerts`` rows carry, with the acting user recorded as
+    ``acknowledged_by`` and no credential of any kind among its members.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    instance: AlertInstanceRead
 
 
 class AlertWithContext(BaseModel):

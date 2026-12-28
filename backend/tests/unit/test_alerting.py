@@ -1,94 +1,67 @@
-"""Unit tests for the threshold decisions in ``app.services.alerting``.
+"""Unit tests for ``app.services.alerting`` and ``app.workers.evaluation``.
 
-What is asserted here is the decision each rule type makes over the report in hand —
-the comparison vocabulary, the derived ``cpu.usage_total`` reading, the per-mount disk
-observations with ``tmpfs`` excluded, the presence reading of an ``absent`` rule
-against the process table and the systemd units, and how a per-host override folds
-over its rule. The database side of the state machine is covered by
-``tests/integration/test_alerting.py``; this file needs no PostgreSQL.
+These pin the pure logic of plan 0.4.6 without a database, a network or a real
+clock: the fixed public surface the alerts routes import, the override resolution
+of :func:`app.services.alerting.effective_rule`, the breach comparison matrix,
+the observations one report produces for each of the four rule metrics, the
+per-host in-flight guard, and the 15-second sweep worker's delegation to the
+service. Persistence, the state machine's writes and everything transactional
+belong to ``backend/tests/integration/test_alerting.py``.
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any, get_args
 
 import pytest
 
-from app.db.models import AlertRule, AlertRuleOverride
-from app.schemas.agent import AgentReport, InventoryBlock, ProcessInfo, SystemdUnit
+from app.db.models import AlertRule, AlertRuleOverride, AlertState, Host
+from app.schemas.agent import (
+    AgentReport,
+    CpuMetrics,
+    DiskMetrics,
+    InventoryBlock,
+    MemMetrics,
+    MetricsBlock,
+    ProcessInfo,
+    SystemdUnit,
+)
+from app.schemas.reports import IncidentKind
 from app.services import alerting
+from app.services.alerting import (
+    ACKNOWLEDGED,
+    EVENT_ACKNOWLEDGED,
+    EVENT_FIRING,
+    EVENT_RESOLVED,
+    EVENT_SILENCED,
+    FIRING,
+    PENDING,
+    RESOLVED,
+    SWEEP_SILENT_INTERVALS,
+    EffectiveRule,
+    Transition,
+    effective_rule,
+    reset_alerting,
+)
+from app.workers import evaluation
 
-COLLECTED_AT = datetime(2026, 5, 4, 10, 15, 0, tzinfo=UTC)
-HOST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
-
-_CPU = {
-    "usage_user": 41.2,
-    "usage_system": 12.7,
-    "usage_idle": 44.9,
-    "usage_iowait": 1.1,
-    "usage_steal": 0.0,
-}
-_MEM = {
-    "used_percent": 63.4,
-    "used_bytes": 4257218560,
-    "available_bytes": 2458353664,
-    "total_bytes": 8323203072,
-    "cached_bytes": 1752207360,
-    "swap_used_percent": 2.0,
-}
-
-
-def _disk(path: str, used_percent: float, *, fstype: str = "ext4") -> dict[str, object]:
-    """Return one valid disk reading for ``path`` at ``used_percent``."""
-    return {
-        "device": "/dev/vda1",
-        "path": path,
-        "fstype": fstype,
-        "used_percent": used_percent,
-        "used_bytes": 26843545600,
-        "free_bytes": 10737418240,
-        "total_bytes": 40265318400,
-        "inodes_free": 1183422,
-    }
+HOST_ID = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
+NOW = datetime(2026, 5, 4, 10, 15, 0, tzinfo=UTC)
 
 
-def _report(
-    *,
-    cpu_idle: float = 44.9,
-    mem_used_percent: float = 63.4,
-    disks: list[dict[str, object]] | None = None,
-    processes: tuple[str, ...] = ("nginx",),
-    units: tuple[tuple[str, str], ...] = (),
-) -> AgentReport:
-    """Build one valid report with the readings a test needs."""
-    return AgentReport.model_validate(
-        {
-            "schema_version": 1,
-            "host_id": HOST_ID,
-            "sequence": 1,
-            "collected_at": COLLECTED_AT,
-            "metrics": {
-                "cpu": dict(_CPU) | {"usage_idle": cpu_idle},
-                "mem": dict(_MEM) | {"used_percent": mem_used_percent},
-                "disk": list(disks if disks is not None else [_disk("/", 71.8)]),
-                "net": [],
-            },
-            "inventory": InventoryBlock(
-                hostname="web-1",
-                processes=[
-                    ProcessInfo(pid=index + 1, name=name) for index, name in enumerate(processes)
-                ],
-                units=[SystemdUnit(name=name, active_state=state) for name, state in units],
-            ).model_dump(),
-        }
-    )
+# --------------------------------------------------------------------------- builders
 
 
-def _rule(**overrides: object) -> AlertRule:
-    """Return an unsaved rule row carrying the plan's CPU default and ``overrides``."""
-    values: dict[str, object] = {
-        "name": "cpu-high",
-        "metric": alerting.CPU_USAGE_TOTAL,
+def _rule(**overrides: Any) -> AlertRule:
+    """An unsaved ``alert_rules`` row carrying the defaults plan 0.4.6 names."""
+    values: dict[str, Any] = {
+        "name": "High CPU",
+        "metric": "cpu.usage_total",
         "comparison": "gt",
         "threshold": 90.0,
         "unit": "%",
@@ -99,235 +72,430 @@ def _rule(**overrides: object) -> AlertRule:
         "channel_config": None,
         "repeat_interval_seconds": 3600,
         "enabled": True,
-    } | overrides
+    }
+    values.update(overrides)
     return AlertRule(**values)
 
 
-def _override(**overrides: object) -> AlertRuleOverride:
-    """Return an unsaved override row whose unset columns inherit the rule."""
-    values: dict[str, object] = {
+def _override(**overrides: Any) -> AlertRuleOverride:
+    """An unsaved ``alert_rule_overrides`` row for the test host."""
+    values: dict[str, Any] = {
         "rule_id": 1,
         "host_id": HOST_ID,
         "threshold": None,
         "consecutive_breaches": None,
         "target": None,
         "enabled": None,
-    } | overrides
+    }
+    values.update(overrides)
     return AlertRuleOverride(**values)
 
 
-def _effective(rule: AlertRule, override: AlertRuleOverride | None = None) -> object:
-    """Fold ``override`` over ``rule`` the way evaluation does."""
-    return alerting._effective_rule(rule, override)
-
-
-# ------------------------------------------------------------------- the comparisons
-
-
-def test_gt_breaches_only_above_the_threshold() -> None:
-    assert alerting._breaches("gt", 90.0, 95.0) is True
-    assert alerting._breaches("gt", 90.0, 90.0) is False
-
-
-def test_lt_breaches_only_below_the_threshold() -> None:
-    assert alerting._breaches("lt", 10.0, 9.9) is True
-    assert alerting._breaches("lt", 10.0, 10.0) is False
-
-
-def test_absent_breaches_only_on_an_absent_reading() -> None:
-    assert alerting._breaches("absent", None, 0.0) is True
-    assert alerting._breaches("absent", None, 1.0) is False
-
-
-def test_a_comparison_without_a_threshold_never_breaches() -> None:
-    assert alerting._breaches("gt", None, 99.0) is False
-
-
-# --------------------------------------------------------------------- the readings
-
-
-def test_cpu_usage_total_is_derived_as_one_hundred_minus_idle() -> None:
-    effective = _effective(_rule())
-    observations = alerting._observations(effective, _report(cpu_idle=44.9))
-
-    assert len(observations) == 1
-    assert observations[0].target == ""
-    assert observations[0].value == pytest.approx(55.1)
-    assert observations[0].breaching is False
-
-
-def test_a_breaching_cpu_report_is_marked_breaching() -> None:
-    effective = _effective(_rule())
-    observations = alerting._observations(effective, _report(cpu_idle=4.0))
-
-    assert observations[0].value == pytest.approx(96.0)
-    assert observations[0].breaching is True
-
-
-def test_memory_compares_the_stored_percent_field() -> None:
-    effective = _effective(_rule(name="mem-high", metric=alerting.MEM_USED_PERCENT, threshold=95.0))
-    observations = alerting._observations(effective, _report(mem_used_percent=96.5))
-
-    assert [(item.target, item.value, item.breaching) for item in observations] == [
-        ("", pytest.approx(96.5), True)
-    ]
-
-
-def test_a_disk_rule_observes_each_mount_under_its_path_and_skips_tmpfs() -> None:
-    effective = _effective(
-        _rule(name="disk-high", metric=alerting.DISK_USED_PERCENT, threshold=85.0)
+def _disk(
+    path: str, used_percent: float, *, fstype: str = "ext4", device: str = "/dev/sda1"
+) -> DiskMetrics:
+    return DiskMetrics(
+        device=device,
+        path=path,
+        fstype=fstype,
+        used_percent=used_percent,
+        used_bytes=1_000,
+        free_bytes=1_000,
+        total_bytes=2_000,
+        inodes_free=100,
     )
+
+
+def _report(
+    *,
+    usage_idle: float = 50.0,
+    used_percent: float = 40.0,
+    disks: list[DiskMetrics] | None = None,
+    processes: list[ProcessInfo] | None = None,
+    units: list[SystemdUnit] | None = None,
+    sequence: int = 0,
+) -> AgentReport:
+    """One valid report for the test host, with only the families a case needs."""
+    return AgentReport(
+        schema_version=1,
+        host_id=HOST_ID,
+        sequence=sequence,
+        collected_at=NOW,
+        metrics=MetricsBlock(
+            cpu=CpuMetrics(
+                usage_user=10.0,
+                usage_system=5.0,
+                usage_idle=usage_idle,
+                usage_iowait=0.0,
+                usage_steal=0.0,
+            ),
+            mem=MemMetrics(
+                used_percent=used_percent,
+                used_bytes=4_000,
+                available_bytes=6_000,
+                total_bytes=10_000,
+                cached_bytes=1_000,
+                swap_used_percent=0.0,
+            ),
+            disk=disks or [],
+        ),
+        inventory=InventoryBlock(
+            hostname="sim-host-a",
+            processes=processes or [],
+            units=units or [],
+        ),
+    )
+
+
+def _effective(rule: AlertRule, *, target: str = "") -> EffectiveRule:
+    """The effective view of ``rule`` for observation tests that name no override."""
+    return EffectiveRule(
+        rule=rule,
+        threshold=rule.threshold,
+        consecutive_breaches=int(rule.consecutive_breaches),
+        target=target if target else str(rule.target or ""),
+        enabled=bool(rule.enabled),
+    )
+
+
+class _ExplodingSession:
+    """A session double that fails the test if anything touches it."""
+
+    async def execute(self, *args: object, **kwargs: object) -> object:
+        raise AssertionError("the in-flight guard must return before touching the session")
+
+
+# ------------------------------------------------------------------- public surface
+
+
+def test_public_surface_exposes_the_names_the_routes_import() -> None:
+    required = {
+        "ACKNOWLEDGED",
+        "EVENT_ACKNOWLEDGED",
+        "EVENT_FIRING",
+        "EVENT_RESOLVED",
+        "EVENT_SILENCED",
+        "FIRING",
+        "PENDING",
+        "RESOLVED",
+        "SWEEP_SILENT_INTERVALS",
+        "EffectiveRule",
+        "Transition",
+        "acknowledge",
+        "create_rule",
+        "effective_rule",
+        "evaluate_report",
+        "list_alerts",
+        "list_rules",
+        "put_override",
+        "reset_alerting",
+        "resolve",
+        "silence",
+        "sweep",
+        "transition",
+        "update_rule",
+    }
+    assert set(alerting.__all__) == required
+    for name in required:
+        assert hasattr(alerting, name), name
+
+
+def test_state_and_event_constants_match_the_declared_vocabularies() -> None:
+    assert (PENDING, FIRING, ACKNOWLEDGED, RESOLVED) == (
+        "pending",
+        "firing",
+        "acknowledged",
+        "resolved",
+    )
+    assert {state.value for state in AlertState} == {PENDING, FIRING, ACKNOWLEDGED, RESOLVED}
+    assert (EVENT_FIRING, EVENT_ACKNOWLEDGED, EVENT_RESOLVED, EVENT_SILENCED) == (
+        "alert_firing",
+        "alert_acknowledged",
+        "alert_resolved",
+        "alert_silenced",
+    )
+    assert {EVENT_FIRING, EVENT_ACKNOWLEDGED, EVENT_RESOLVED, EVENT_SILENCED} <= set(
+        get_args(IncidentKind)
+    )
+    assert SWEEP_SILENT_INTERVALS == 3
+
+
+def test_transition_carries_the_state_machine_shape() -> None:
+    transition = Transition(
+        instance_id=7,
+        host_id=HOST_ID,
+        rule_id=3,
+        target="",
+        from_state=PENDING,
+        to_state=FIRING,
+        event_type=EVENT_FIRING,
+        value=95.0,
+    )
+    assert transition.from_state == PENDING
+    assert transition.to_state == FIRING
+    assert transition.event_type == EVENT_FIRING
+    assert transition.value == 95.0
+
+
+# ------------------------------------------------------------------- effective rule
+
+
+def test_effective_rule_without_an_override_is_the_rule_itself() -> None:
+    rule = _rule()
+    effective = effective_rule(rule, None)
+    assert effective.rule is rule
+    assert effective.threshold == 90.0
+    assert effective.consecutive_breaches == 2
+    assert effective.target == ""
+    assert effective.enabled is True
+
+
+def test_effective_rule_override_replaces_only_the_members_it_sets() -> None:
+    rule = _rule()
+
+    threshold_only = effective_rule(rule, _override(threshold=80.0))
+    assert threshold_only.threshold == 80.0
+    assert threshold_only.consecutive_breaches == 2
+    assert threshold_only.target == ""
+    assert threshold_only.enabled is True
+
+    count_only = effective_rule(rule, _override(consecutive_breaches=5))
+    assert count_only.threshold == 90.0
+    assert count_only.consecutive_breaches == 5
+
+    target_only = effective_rule(rule, _override(target="nginx.service"))
+    assert target_only.target == "nginx.service"
+    assert target_only.threshold == 90.0
+
+
+def test_effective_rule_override_enabled_replaces_the_rules_own_flag() -> None:
+    rule = _rule()
+    assert effective_rule(rule, _override(enabled=False)).enabled is False
+    assert effective_rule(rule, _override(enabled=None)).enabled is True
+    assert effective_rule(rule, _override(enabled=True)).enabled is True
+    # An override that sets enabled decides the host on its own (plan 0.4.6), so
+    # a rule created disabled can be switched on for one host at a time; an
+    # override that leaves it NULL still inherits the rule's flag.
+    disabled_rule = _rule(enabled=False)
+    assert effective_rule(disabled_rule, None).enabled is False
+    assert effective_rule(disabled_rule, _override(enabled=None)).enabled is False
+    assert effective_rule(disabled_rule, _override(enabled=True)).enabled is True
+
+
+def test_effective_rule_keeps_an_absent_rules_null_threshold() -> None:
+    rule = _rule(metric="process.present", comparison="absent", threshold=None, target="nginx")
+    effective = effective_rule(rule, _override(target="nginx.service"))
+    assert effective.threshold is None
+    assert effective.target == "nginx.service"
+
+
+# -------------------------------------------------------------------- breach matrix
+
+
+@pytest.mark.parametrize(
+    ("comparison", "value", "threshold", "expected"),
+    [
+        ("gt", 90.1, 90.0, True),
+        ("gt", 90.0, 90.0, False),
+        ("gt", 89.9, 90.0, False),
+        ("gt", None, 90.0, False),
+        ("gt", 5.0, None, False),
+        ("lt", 9.9, 10.0, True),
+        ("lt", 10.0, 10.0, False),
+        ("lt", 10.1, 10.0, False),
+        ("lt", None, 10.0, False),
+        ("lt", 5.0, None, False),
+        ("absent", 0.0, None, True),
+        ("absent", 1.0, None, False),
+        ("absent", None, None, False),
+        ("neq", 5.0, 1.0, False),
+    ],
+)
+def test_breach_comparison_matrix(
+    comparison: str, value: float | None, threshold: float | None, expected: bool
+) -> None:
+    assert alerting._breaches(comparison, value, threshold) is expected
+
+
+# --------------------------------------------------------------------- observations
+
+
+def test_cpu_observation_is_one_minus_idle_as_usage_total() -> None:
+    rule = _rule(metric="cpu.usage_total")
+    observed = alerting._observe(_effective(rule), _report(usage_idle=12.5))
+    assert observed == {"": 87.5}
+
+
+def test_memory_observation_is_used_percent() -> None:
+    rule = _rule(metric="mem.used_percent", threshold=95.0)
+    observed = alerting._observe(_effective(rule), _report(used_percent=96.5))
+    assert observed == {"": 96.5}
+
+
+def test_disk_observations_are_per_path_with_tmpfs_excluded_and_max_on_duplicates() -> None:
+    rule = _rule(metric="disk.used_percent", threshold=85.0)
     report = _report(
         disks=[
-            _disk("/", 91.0),
-            _disk("/var", 80.0),
-            _disk("/run", 99.0, fstype="tmpfs"),
+            _disk("/data", 40.0),
+            _disk("/data", 70.0),
+            _disk("/data", 55.0),
+            _disk("/boot", 55.0, fstype="vfat", device="/dev/sda2"),
+            _disk("/run", 99.0, fstype="tmpfs", device="tmpfs"),
+            _disk("/mnt/ram", 99.0, fstype=" TMPFS ", device="tmpfs"),
         ]
     )
-
-    observations = alerting._observations(effective, report)
-
-    assert [(item.target, item.breaching) for item in observations] == [
-        ("/", True),
-        ("/var", False),
-    ]
+    assert alerting._observe(_effective(rule), report) == {"/data": 70.0, "/boot": 55.0}
 
 
-def test_a_host_reporting_no_filesystem_yields_no_disk_observation() -> None:
-    effective = _effective(
-        _rule(name="disk-high", metric=alerting.DISK_USED_PERCENT, threshold=85.0)
+def test_process_observation_reads_a_process_by_name() -> None:
+    rule = _rule(metric="process.present", comparison="absent", threshold=None, target="nginx")
+    report = _report(processes=[ProcessInfo(pid=21, name="nginx")])
+    assert alerting._observe(_effective(rule), report) == {"nginx": 1.0}
+
+
+def test_process_observation_reads_an_active_systemd_unit() -> None:
+    rule = _rule(
+        metric="process.present", comparison="absent", threshold=None, target="nginx.service"
     )
+    report = _report(units=[SystemdUnit(name="nginx.service", active_state="active")])
+    assert alerting._observe(_effective(rule), report) == {"nginx.service": 1.0}
 
-    assert alerting._observations(effective, _report(disks=[])) == []
 
-
-def test_a_presence_rule_reads_one_when_the_process_is_running() -> None:
-    effective = _effective(
-        _rule(
-            name="nginx-running",
-            metric=alerting.PROCESS_PRESENT,
-            comparison="absent",
-            threshold=None,
-            target="nginx",
-        )
+@pytest.mark.parametrize("active_state", ["inactive", "failed", "activating"])
+def test_process_observation_counts_an_inactive_unit_as_absent(active_state: str) -> None:
+    rule = _rule(
+        metric="process.present", comparison="absent", threshold=None, target="nginx.service"
     )
-    observations = alerting._observations(effective, _report(processes=("nginx",)))
-
-    assert [(item.target, item.value, item.breaching) for item in observations] == [
-        ("nginx", 1.0, False)
-    ]
+    report = _report(units=[SystemdUnit(name="nginx.service", active_state=active_state)])
+    assert alerting._observe(_effective(rule), report) == {"nginx.service": 0.0}
 
 
-def test_an_absent_rule_breaches_when_the_process_stopped() -> None:
-    effective = _effective(
-        _rule(
-            name="nginx-running",
-            metric=alerting.PROCESS_PRESENT,
-            comparison="absent",
-            threshold=None,
-            target="nginx",
-        )
+def test_process_observation_is_zero_when_the_watched_name_is_gone() -> None:
+    rule = _rule(metric="process.present", comparison="absent", threshold=None, target="redis")
+    report = _report(
+        processes=[ProcessInfo(pid=21, name="nginx")],
+        units=[SystemdUnit(name="nginx.service", active_state="active")],
     )
-    observations = alerting._observations(effective, _report(processes=("sshd",)))
-
-    assert [(item.target, item.value, item.breaching) for item in observations] == [
-        ("nginx", 0.0, True)
-    ]
+    assert alerting._observe(_effective(rule), report) == {"redis": 0.0}
 
 
-def test_an_active_unit_satisfies_a_presence_rule() -> None:
-    effective = _effective(
-        _rule(
-            name="nginx-unit",
-            metric=alerting.PROCESS_PRESENT,
-            comparison="absent",
-            threshold=None,
-            target="nginx.service",
-        )
-    )
-    observations = alerting._observations(
-        effective,
-        _report(processes=(), units=(("nginx.service", "active"),)),
-    )
-
-    assert observations[0].breaching is False
-
-
-def test_an_inactive_unit_does_not_satisfy_a_presence_rule() -> None:
-    effective = _effective(
-        _rule(
-            name="nginx-unit",
-            metric=alerting.PROCESS_PRESENT,
-            comparison="absent",
-            threshold=None,
-            target="nginx",
-        )
-    )
-    observations = alerting._observations(
-        effective,
-        _report(processes=(), units=(("nginx.service", "failed"),)),
-    )
-
-    assert observations[0].breaching is True
-
-
-def test_a_presence_rule_without_a_target_observes_nothing() -> None:
-    effective = _effective(
-        _rule(
-            name="process",
-            metric=alerting.PROCESS_PRESENT,
-            comparison="absent",
-            threshold=None,
-            target="",
-        )
-    )
-
-    assert alerting._observations(effective, _report()) == []
+def test_process_observation_of_a_blank_target_is_empty() -> None:
+    rule = _rule(metric="process.present", comparison="absent", threshold=None, target="")
+    assert alerting._observe(_effective(rule), _report()) == {}
 
 
 def test_an_unknown_metric_observes_nothing() -> None:
-    effective = _effective(_rule(name="odd", metric="net.errors_total"))
-
-    assert alerting._observations(effective, _report()) == []
-
-
-# ---------------------------------------------------------------- override folding
+    # The two CHECK constraints on alert_rules close the metric vocabulary, so a
+    # row outside it cannot be stored; the evaluator still refuses to guess.
+    rule = _rule(metric="net.recv_bps", threshold=1.0)
+    assert alerting._observe(_effective(rule), _report()) == {}
 
 
-def test_a_rule_without_an_override_keeps_its_own_values() -> None:
-    effective = _effective(_rule(target="/var", consecutive_breaches=3))
-
-    assert effective.threshold == 90.0  # type: ignore[attr-defined]
-    assert effective.consecutive_breaches == 3  # type: ignore[attr-defined]
-    assert effective.target == "/var"  # type: ignore[attr-defined]
-    assert effective.enabled is True  # type: ignore[attr-defined]
+def test_a_naive_injected_instant_is_read_as_utc() -> None:
+    naive = datetime(2026, 5, 4, 10, 15, 0)
+    assert alerting._moment(naive) == NOW
+    assert alerting._moment(naive).tzinfo is UTC
 
 
-def test_an_override_with_null_columns_inherits_the_rule() -> None:
-    effective = _effective(_rule(), _override(threshold=50.0))
-
-    assert effective.threshold == 50.0  # type: ignore[attr-defined]
-    assert effective.consecutive_breaches == 2  # type: ignore[attr-defined]
-    assert effective.target == ""  # type: ignore[attr-defined]
-    assert effective.enabled is True  # type: ignore[attr-defined]
+# ---------------------------------------------------------------- in-flight guard
 
 
-def test_an_override_can_replace_the_threshold_breaches_target_and_enablement() -> None:
-    effective = _effective(
-        _rule(
-            metric=alerting.PROCESS_PRESENT,
-            comparison="absent",
-            threshold=None,
-            target="nginx",
-        ),
-        _override(threshold=None, consecutive_breaches=1, target="nginx.service", enabled=False),
-    )
+@pytest.mark.asyncio
+async def test_evaluation_is_skipped_while_one_for_the_host_is_in_flight() -> None:
+    host = Host(id=HOST_ID, name="web-1")
+    alerting._in_flight.add(HOST_ID)
+    try:
+        transitions = await alerting.evaluate_report(
+            host,
+            _report(usage_idle=1.0),
+            session=_ExplodingSession(),  # type: ignore[arg-type]
+            now=NOW,
+        )
+    finally:
+        alerting._in_flight.discard(HOST_ID)
+    assert transitions == []
 
-    assert effective.threshold is None  # type: ignore[attr-defined]
-    assert effective.consecutive_breaches == 1  # type: ignore[attr-defined]
-    assert effective.target == "nginx.service"  # type: ignore[attr-defined]
-    assert effective.enabled is False  # type: ignore[attr-defined]
+
+def test_reset_alerting_clears_the_in_flight_set() -> None:
+    alerting._in_flight.add(HOST_ID)
+    reset_alerting()
+    assert HOST_ID not in alerting._in_flight
 
 
-def test_the_stale_threshold_matches_the_liveness_degraded_rule() -> None:
-    assert alerting.STALE_AFTER_INTERVALS == 1.5
+# ------------------------------------------------------------------ evaluation worker
+
+
+def test_evaluation_worker_declares_the_plan_cadence() -> None:
+    assert evaluation.EVALUATION_INTERVAL_SECONDS == 15.0
+    # The scheduler registers the loop through the house ``INTERVAL_SECONDS`` name.
+    assert evaluation.INTERVAL_SECONDS == 15.0
+    assert set(evaluation.__all__) == {
+        "EVALUATION_INTERVAL_SECONDS",
+        "INTERVAL_SECONDS",
+        "run",
+        "sweep_once",
+    }
+
+
+@pytest.mark.asyncio
+async def test_sweep_once_returns_the_transitions_the_service_took(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    taken = [
+        Transition(1, HOST_ID, 2, "", None, FIRING, EVENT_FIRING, 95.0),
+        Transition(2, HOST_ID, 2, "/data", PENDING, RESOLVED, EVENT_RESOLVED, 10.0),
+    ]
+    seen: list[datetime | None] = []
+
+    async def _sweep(session: object, *, now: datetime | None = None) -> list[Transition]:
+        seen.append(now)
+        return taken
+
+    monkeypatch.setattr(alerting, "sweep", _sweep)
+    sentinel = object()
+    assert await evaluation.sweep_once(sentinel, now=NOW) == 2  # type: ignore[arg-type]
+    assert seen == [NOW]
+
+
+@dataclass
+class _ScopeProbe:
+    """Records how many sessions the tick opened and whether it committed one."""
+
+    sessions: int = 0
+    committed: int = 0
+
+
+@pytest.mark.asyncio
+async def test_run_opens_one_session_commits_it_and_propagates_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = _ScopeProbe()
+    errors: list[BaseException] = []
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[SimpleNamespace]:
+        probe.sessions += 1
+        try:
+            yield SimpleNamespace()
+            probe.committed += 1
+        except BaseException as error:  # the probe records what crossed it
+            errors.append(error)
+            raise
+
+    async def _sweep(session: object, *, now: datetime | None = None) -> list[Transition]:
+        return []
+
+    monkeypatch.setattr(evaluation, "session_scope", _scope)
+    monkeypatch.setattr(alerting, "sweep", _sweep)
+    await evaluation.run(now=NOW)
+    assert (probe.sessions, probe.committed) == (1, 1)
+
+    async def _failing(session: object, *, now: datetime | None = None) -> list[Transition]:
+        raise RuntimeError("sweep failed")
+
+    monkeypatch.setattr(alerting, "sweep", _failing)
+    with pytest.raises(RuntimeError, match="sweep failed"):
+        await evaluation.run(now=NOW + timedelta(seconds=15))
+    assert probe.sessions == 2
+    assert probe.committed == 1
+    assert len(errors) == 1

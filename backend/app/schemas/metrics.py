@@ -66,12 +66,24 @@ SeriesPoint = tuple[UtcDatetime, _FiniteValue]
 class MetricSeries(BaseModel):
     """One time series of a metric response: its identifying tags and samples.
 
-    ``tag`` maps an InfluxDB tag name to its tag value. The tag sets are fixed
-    by what the agent reports (plan 0.4.4): ``host_id`` on every family,
-    ``{"cpu": "cpu-total"}`` for cpu, ``{"device", "path", "fstype"}`` per
-    filesystem for disk and ``{"interface"}`` per interface for net. Memory is
-    a single whole-host series with no tag of its own, so its ``tag`` is ``{}``
-    unless the query projects ``host_id`` into it.
+    ``tag`` maps an InfluxDB tag name to its tag value and holds the family's
+    own tag columns only (plan 0.4.4): ``{"cpu": "cpu-total"}`` for cpu,
+    ``device``, ``path`` and ``fstype`` for each filesystem of disk,
+    ``interface`` for each interface of net, and ``{}`` for mem — memory is one
+    whole-host series with no tag column of its own.
+
+    ``host_id`` — which the agent tags every sample with — is deliberately not
+    in ``tag``: the response is already scoped to one host by the path
+    parameter and the Flux filter, so echoing the same value in every series
+    would repeat it on every line. ``_field`` is not in ``tag`` either, because
+    ``tag`` is the family's InfluxDB tag set and the published series shape is
+    ``{tag, points}`` (plan 0.7.3).
+
+    Records are grouped per ``_field`` as well as by the tag columns, so one
+    tag tuple answers one series per field: a cpu report carries several
+    fields under the single ``cpu=cpu-total`` tag, and each becomes its own
+    series with that same tag. Series are ordered by field name and then tag
+    values, and the points within a series by time.
 
     Tag values are strings the host chose — an interface name, a mount path —
     so they are labels and nothing more. The client renders them as legend

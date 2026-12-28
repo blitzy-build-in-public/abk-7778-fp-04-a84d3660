@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,6 +70,37 @@ func TestFrameRoundTrip(t *testing.T) {
 	}
 	if decoded.Error.Message != "" {
 		t.Errorf("decoded Error.Message = %q, want empty: only the code travels", decoded.Error.Message)
+	}
+}
+
+// TestMinimalFrameOmitsOptionalFieldsAndRoundTrips holds the smallest frame the
+// channel sends — an id and a type, nothing else — to the shape the control
+// plane expects: the four optional keys are absent rather than sent as empty
+// values, and decoding the result leaves their Go fields at zero.
+func TestMinimalFrameOmitsOptionalFieldsAndRoundTrips(t *testing.T) {
+	t.Parallel()
+
+	minimal := Frame{ID: "frame-1", Type: TypeHello}
+	raw, err := Encode(minimal)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	if got, want := envelopeKeys(t, raw), []string{"id", "type"}; !slices.Equal(got, want) {
+		t.Errorf("envelope keys = %v, want %v: a minimal frame carries no optional key", got, want)
+	}
+
+	decoded, err := Decode(raw)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if decoded.ID != minimal.ID || decoded.Type != minimal.Type {
+		t.Errorf("decoded frame = (%q, %q), want (%q, %q)",
+			decoded.ID, decoded.Type, minimal.ID, minimal.Type)
+	}
+	if decoded.StreamID != "" || decoded.Seq != 0 || decoded.Payload != nil || decoded.Error != nil {
+		t.Errorf("decoded optional fields = (%q, %d, %s, %+v), want their zero values",
+			decoded.StreamID, decoded.Seq, decoded.Payload, decoded.Error)
 	}
 }
 
@@ -300,7 +332,7 @@ func TestDecodeAcceptsTrailingWhitespaceAndANullError(t *testing.T) {
 
 // TestDecodeRefusesMalformedInput covers the envelope a peer must not be able to
 // smuggle past the parser: a second value or trailing bytes, a truncated frame,
-// an empty read, and a known field carrying the wrong type.
+// an empty read, a non-object body, and a known field carrying the wrong type.
 func TestDecodeRefusesMalformedInput(t *testing.T) {
 	t.Parallel()
 
@@ -339,6 +371,36 @@ func TestDecodeRefusesMalformedInput(t *testing.T) {
 			raw:      `{"type":"stream.error","error":{"code":"x","message":"y"}}`,
 			wantText: "frame error must be the error code string",
 		},
+		{
+			name:     "array body",
+			raw:      `[]`,
+			wantText: "decode frame",
+		},
+		{
+			name:     "number body",
+			raw:      `7`,
+			wantText: "decode frame",
+		},
+		{
+			name:     "string body",
+			raw:      `"ping"`,
+			wantText: "decode frame",
+		},
+		{
+			name:     "boolean body",
+			raw:      `true`,
+			wantText: "decode frame",
+		},
+		{
+			name:     "negative seq",
+			raw:      `{"type":"stream.data","stream_id":"s","seq":-1}`,
+			wantText: "decode frame",
+		},
+		{
+			name:     "fractional seq",
+			raw:      `{"type":"stream.data","stream_id":"s","seq":1.5}`,
+			wantText: "decode frame",
+		},
 	}
 
 	for _, tc := range tests {
@@ -351,6 +413,72 @@ func TestDecodeRefusesMalformedInput(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantText) {
 				t.Errorf("Decode(%s) error = %q, want it to name %q", tc.raw, err, tc.wantText)
+			}
+		})
+	}
+
+	// A nil slice is the read a broken socket delivers: an empty read, refused
+	// for the same reason as the empty string.
+	if frame, err := Decode(nil); err == nil {
+		t.Errorf("Decode(nil) = %+v, want an error for an empty read", frame)
+	}
+}
+
+// TestDecodeNeverPanicsOnHostileInput drives the parser with the shapes a
+// hostile or broken peer can put on the wire: truncated and over-nested JSON, a
+// non-object body, wrong-typed known fields and a JSON null. Two things must
+// hold for every one of them: Decode returns rather than panicking — a panic on
+// the channel reader would take the host's control channel down — and an input
+// that does not error never decodes into a frame type either direction
+// classifies, so a malformed envelope can never reach a handler looking valid.
+//
+// The JSON null case is the one that does not error: encoding/json treats it as
+// a no-op and leaves the zero Frame, whose empty type neither IsInbound nor
+// IsOutbound accepts. That is why the invariant asserted here is about the
+// decoded type rather than about every malformed input erroring.
+func TestDecodeNeverPanicsOnHostileInput(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "truncated object", raw: []byte(`{`)},
+		{name: "array body", raw: []byte(`[]`)},
+		{name: "empty", raw: []byte("")},
+		{name: "nil slice", raw: nil},
+		{name: "json null", raw: []byte("null")},
+		{name: "empty object", raw: []byte(`{}`)},
+		{name: "number body", raw: []byte(`42`)},
+		{name: "string body", raw: []byte(`"hello"`)},
+		{name: "boolean body", raw: []byte(`true`)},
+		{name: "object id", raw: []byte(`{"type":"ping","id":{"nested":true}}`)},
+		{name: "negative seq", raw: []byte(`{"type":"stream.data","stream_id":"s","seq":-1}`)},
+		{name: "fractional seq", raw: []byte(`{"type":"stream.data","stream_id":"s","seq":1.5}`)},
+		{name: "numeric error", raw: []byte(`{"type":"stream.error","error":7}`)},
+		{name: "object error", raw: []byte(`{"type":"stream.error","error":{"code":"busy"}}`)},
+		{name: "over-nested json", raw: bytes.Repeat([]byte("["), 20000)},
+		{name: "two frames in one message", raw: []byte(`{"type":"ping"}{"type":"pong"}`)},
+		{name: "raw control byte in a string", raw: []byte("{\"type\":\"pi\nng\"}")},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("Decode panicked on %q: %v", tc.raw, r)
+				}
+			}()
+
+			frame, err := Decode(tc.raw)
+			if err != nil {
+				return
+			}
+			if IsInbound(frame.Type) || IsOutbound(frame.Type) {
+				t.Errorf("Decode(%q) = frame type %q with no error, want an error or an undispatched frame",
+					tc.raw, frame.Type)
 			}
 		})
 	}
@@ -423,14 +551,16 @@ func TestSeqTrackerEvictionKeepsTheMapBounded(t *testing.T) {
 	}
 
 	tracker := NewSeqTracker(maxTrackedStreams)
-	total := maxTrackedStreams + 10
+	const total = 1000
 	for i := 0; i < total; i++ {
 		tracker.Observe(fmt.Sprintf("stream-%d", i), 1)
 	}
 
+	newest := fmt.Sprintf("stream-%d", total-1)
 	tracker.mu.Lock()
 	tracked := len(tracker.streams)
 	_, oldestKept := tracker.streams["stream-0"]
+	_, newestKept := tracker.streams[newest]
 	tracker.mu.Unlock()
 
 	if tracked != maxTrackedStreams {
@@ -439,6 +569,9 @@ func TestSeqTrackerEvictionKeepsTheMapBounded(t *testing.T) {
 	}
 	if oldestKept {
 		t.Error("stream-0 is still tracked, want the least-recently-seen stream evicted")
+	}
+	if !newestKept {
+		t.Errorf("%s was evicted, want only the least-recently-seen streams dropped", newest)
 	}
 }
 
@@ -540,6 +673,98 @@ func TestFrameTypeVocabulariesAreDisjoint(t *testing.T) {
 			t.Errorf("%q is classified in the frame vocabulary, want it refused by both directions", typ)
 		}
 	}
+
+	// Operation names are payload vocabulary, not frame types: an op name that
+	// either predicate accepted would be routed as though a frame had arrived.
+	// docker.list is the one the prompt names, and the rest of the closed op
+	// surface is checked beside it.
+	for _, op := range []string{
+		OpDockerList, OpDockerInspect, OpDockerLogs, OpDockerStart, OpDockerStop,
+		OpDockerRestart, OpDockerPull, OpPtyOpen, OpPtyInput, OpPtyResize, OpPtyClose,
+		OpDeployRun, OpDeployRollback, OpLogsRead, OpProbeRun, OpStreamClose,
+	} {
+		if IsInbound(op) || IsOutbound(op) {
+			t.Errorf("op %q is classified as a frame type, want both directions to refuse it", op)
+		}
+	}
+}
+
+// TestFrameTypeConstantsMatchTheBackendVocabulary pins the eleven frame types to
+// their literal wire spellings. Nothing in the package derives a wire string
+// from a constant, so a typo in one would leave every test written against the
+// constant green while the control plane silently stopped recognising the frame
+// (backend/app/agent_hub/protocol.py FrameType spells the same eleven values).
+func TestFrameTypeConstantsMatchTheBackendVocabulary(t *testing.T) {
+	t.Parallel()
+
+	pairs := []struct {
+		name    string
+		got     string
+		literal string
+	}{
+		{"TypeHello", TypeHello, "hello"},
+		{"TypePing", TypePing, "ping"},
+		{"TypeResponse", TypeResponse, "response"},
+		{"TypeStreamData", TypeStreamData, "stream.data"},
+		{"TypeStreamEnd", TypeStreamEnd, "stream.end"},
+		{"TypeStreamError", TypeStreamError, "stream.error"},
+		{"TypeRequest", TypeRequest, "request"},
+		{"TypeStreamOpen", TypeStreamOpen, "stream.open"},
+		{"TypeStreamAck", TypeStreamAck, "stream.ack"},
+		{"TypeConfigSync", TypeConfigSync, "config.sync"},
+		{"TypePong", TypePong, "pong"},
+	}
+	if len(pairs) != 11 {
+		t.Fatalf("frame type vocabulary = %d entries, want the 11 the protocol declares", len(pairs))
+	}
+
+	seen := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		if pair.got != pair.literal {
+			t.Errorf("%s = %q, want the wire value %q", pair.name, pair.got, pair.literal)
+		}
+		if other, duplicate := seen[pair.got]; duplicate {
+			t.Errorf("%s and %s both spell %q, want every frame type distinct", other, pair.name, pair.got)
+		}
+		seen[pair.got] = pair.name
+	}
+}
+
+// TestErrorCodeConstantsAreStableWireValues pins the seven stable error codes.
+// FrameError.Code is the only part of a failure that reaches the control plane
+// and the dashboard, and the contract says a code keeps its value across
+// releases, so the spellings are asserted literally rather than through the
+// constants the assertions are about.
+func TestErrorCodeConstantsAreStableWireValues(t *testing.T) {
+	t.Parallel()
+
+	pairs := []struct {
+		name    string
+		got     string
+		literal string
+	}{
+		{"CodeUnsupported", CodeUnsupported, "unsupported"},
+		{"CodeBusy", CodeBusy, "busy"},
+		{"CodeInvalidPayload", CodeInvalidPayload, "invalid_payload"},
+		{"CodeMalformedFrame", CodeMalformedFrame, "malformed_frame"},
+		{"CodeTimeout", CodeTimeout, "timeout"},
+		{"CodeCancelled", CodeCancelled, "cancelled"},
+		{"CodeInternal", CodeInternal, "internal"},
+	}
+	if len(pairs) != 7 {
+		t.Fatalf("error code vocabulary = %d entries, want the 7 this package declares", len(pairs))
+	}
+
+	seen := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		if pair.got != pair.literal {
+			t.Errorf("%s = %q, want %q", pair.name, pair.got, pair.literal)
+		}
+		if other, duplicate := seen[pair.got]; duplicate {
+			t.Errorf("%s and %s both spell %q, want every error code distinct", other, pair.name, pair.got)
+		}
+		seen[pair.got] = pair.name
+	}
 }
 
 // TestEncodeReportsAnUnmarshallableFrame proves Encode surfaces the encoding
@@ -557,6 +782,53 @@ func TestEncodeReportsAnUnmarshallableFrame(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "encode frame "+TypeResponse) {
 		t.Errorf("error = %q, want it to name the frame type", err)
+	}
+}
+
+// TestNewIDMintsDistinctUUIDs proves every identifier the channel mints is
+// usable as a correlation key: non-empty, in the canonical 8-4-4-4-12 UUID
+// form the backend indexes, and distinct across a thousand calls, since two
+// frames sharing an id would let a response be attributed to the wrong request
+// or a stream's frames merged with another's.
+func TestNewIDMintsDistinctUUIDs(t *testing.T) {
+	t.Parallel()
+
+	const calls = 1000
+
+	isCanonicalUUID := func(id string) bool {
+		if len(id) != 36 {
+			return false
+		}
+		for i, r := range id {
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				if r != '-' {
+					return false
+				}
+				continue
+			}
+			if !strings.ContainsRune("0123456789abcdef", r) {
+				return false
+			}
+		}
+		return true
+	}
+
+	seen := make(map[string]struct{}, calls)
+	for i := 0; i < calls; i++ {
+		id := NewID()
+		if id == "" {
+			t.Fatal("NewID returned an empty id")
+		}
+		if !isCanonicalUUID(id) {
+			t.Fatalf("NewID returned %q, want the canonical UUID form 8-4-4-4-12", id)
+		}
+		if _, duplicate := seen[id]; duplicate {
+			t.Fatalf("NewID returned %q twice within %d calls", id, calls)
+		}
+		seen[id] = struct{}{}
+	}
+	if len(seen) != calls {
+		t.Errorf("distinct ids = %d, want %d", len(seen), calls)
 	}
 }
 

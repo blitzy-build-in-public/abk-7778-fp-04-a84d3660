@@ -1,0 +1,510 @@
+"""Flux builders and the server-side resolution rule for chart and SLA reads.
+
+``GET /api/v1/hosts/{id}/metrics`` answers one metric family for one host over a
+window the caller names, and picks the bucket that answers that window itself
+(plan 0.4.4): a window of at most six hours reads the raw bucket, at most 30
+days the five-minute rollup, and anything longer the hourly one. The rule lives
+here and nowhere else, so every screen gets the same resolution for the same
+range and no client can ask for 30 days of 30-second samples. Neither this
+module nor the route that calls it accepts a step, a bucket or a window
+override: :func:`choose_resolution` takes a window and returns the bucket, and
+:func:`metric_query` takes that bucket as the resolution it renders.
+
+The module is pure: it performs no I/O, opens no client, starts no query and
+touches no session. ``app.influx.client`` runs the strings built here. It
+imports ``app.settings`` inside :func:`bucket_for` only, so importing this
+module succeeds with no ``FLEETVIEW_*`` variable set and constructs no
+configuration.
+
+Two rules bound what may be interpolated into a Flux string. Flux has no bind
+parameters, so every value in a rendered query arrives as text. ``host_id`` is
+the only value that varies, and it is validated against the shared ULID type
+before it reaches a string; the measurement, the aggregate tag value and every
+column name come from constants in this module. No tag value a host reports — a
+device name, a mount path, a filesystem type, an interface name — is ever
+interpolated: those appear only as filter results and as kept columns. A later
+edit that interpolates a tag or field name taken from a report must not be
+accepted.
+
+The failures raised here are the caller's mistakes and nothing else:
+``invalid_range`` for a window that is inverted, empty or wider than the hourly
+bucket's 730-day retention, ``invalid_host_id`` for an id that is not a ULID,
+and ``validation_error`` for a family, a resolution or a bucket mapping outside
+the closed sets. A store that cannot be reached is ``storage_unavailable`` from
+``app.influx.client``, and is never converted here into an empty series: an
+empty series reads as a quiet host (plan 0.3.3).
+
+An empty answer and an empty series are different statements, and the reader of
+a response keeps them apart. The queries here are rendered for the window the
+caller named whether or not the host reported in it, so a window with no samples
+comes back as no series at all and the chart says so; a store that cannot be
+reached is an error, not that shape. A consumer turning records into chart
+points drops a record whose value is null or non-finite rather than emitting a
+point for it, because a point's value is a finite float and a NaN would
+serialise to JSON no browser can parse. ``createEmpty: false`` on every
+aggregate here is what stops a rollup from producing such a point in the first
+place.
+
+The unit suite in ``backend/tests/unit`` mirrors the module surface against this
+contract: the resolution boundaries at exactly six hours and exactly 30 days,
+the injected clock on every window calculation, the rendered pipelines byte for
+byte, the injection refusal on ``host_id``, and the absence of any bucket name,
+derived field name or empty-window aggregate in this file.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Final
+
+from pydantic import TypeAdapter, ValidationError
+
+from app.schemas.common import ULID, AppError, ErrorCode
+from app.schemas.metrics import MetricFamily
+
+__all__ = [
+    "FAMILY_TAGS",
+    "FIVE_MINUTES_MAX_WINDOW",
+    "MAX_WINDOW",
+    "RAW_MAX_WINDOW",
+    "Resolution",
+    "availability_query",
+    "bucket_for",
+    "choose_resolution",
+    "metric_query",
+    "parse_window",
+]
+
+# The window widths of plan 0.4.4, each tied to the retention of the bucket that
+# answers it: the raw bucket keeps 30-second samples for 30 days, the
+# five-minute rollup for 180 days and the hourly rollup for 730. A read of at
+# most six hours is answered from raw samples, one of at most 30 days from the
+# five-minute bucket, and anything wider from the hourly bucket — which is the
+# longest retention the store has, so a wider request is refused rather than
+# answered with a silently truncated series.
+RAW_MAX_WINDOW: Final[timedelta] = timedelta(hours=6)
+FIVE_MINUTES_MAX_WINDOW: Final[timedelta] = timedelta(days=30)
+MAX_WINDOW: Final[timedelta] = timedelta(days=730)
+
+# The tag columns that identify one series of each family, in the order the
+# caller groups records by (plan 0.4.4). Memory is a single whole-host series
+# and has no tag of its own; cpu carries the one aggregate tag, which
+# `metric_query` also filters on so a per-core series can never reach a chart;
+# disk carries one series per filesystem and net one per interface. These are
+# column *names* only — the values a host reports stay in the data.
+FAMILY_TAGS: Final[dict[str, tuple[str, ...]]] = {
+    "cpu": ("cpu",),
+    "mem": (),
+    "disk": ("device", "path", "fstype"),
+    "net": ("interface",),
+}
+
+_CPU_FAMILY: Final[str] = "cpu"
+_CPU_TAG_COLUMN: Final[str] = "cpu"
+_CPU_TOTAL: Final[str] = "cpu-total"
+_CPU_SAMPLE_FIELD: Final[str] = "usage_idle"
+_HOST_ID_COLUMN: Final[str] = "host_id"
+_TIME_COLUMN: Final[str] = "_time"
+_VALUE_COLUMN: Final[str] = "_value"
+_FIELD_COLUMN: Final[str] = "_field"
+_BASE_COLUMNS: Final[tuple[str, ...]] = (_TIME_COLUMN, _VALUE_COLUMN, _FIELD_COLUMN)
+
+# One hour of cpu samples counted for the availability reconciliation, in both
+# buckets: on the raw bucket the count is the number of samples in the hour, on
+# the hourly bucket each point is itself an hourly mean.
+_AVAILABILITY_WINDOW: Final[str] = "1h"
+
+# The relative forms a caller may send as `from` (plan 0.7.3): a negative offset
+# in minutes, hours or days. Case-insensitive so `-1H` is the same request.
+_RELATIVE_WINDOW = re.compile(r"^-(?P<count>\d+)(?P<unit>[mhd])$", re.IGNORECASE)
+_UNIT_SECONDS: Final[dict[str, int]] = {"m": 60, "h": 3600, "d": 86_400}
+_MAX_LOOKBACK_SECONDS: Final[int] = int(MAX_WINDOW.total_seconds())
+
+# The RFC3339 spelling Flux reads as a time literal, at whole seconds: samples
+# arrive at a 30-second cadence, so a sub-second bound would widen a range
+# predicate for nothing.
+_FLUX_TIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
+
+# One adapter for the whole module: building it per call would re-compile the
+# ULID pattern on every chart read.
+_ULID_ADAPTER: TypeAdapter[str] = TypeAdapter(ULID)
+
+
+class Resolution(StrEnum):
+    """The bucket a chart or an SLA read is answered from.
+
+    The values are the resolution spellings the API echoes back and the
+    dashboard types (``"raw"``, ``"5m"``, ``"1h"``) — exactly the three strings
+    ``MetricResolution`` in ``app.schemas.metrics`` validates against, so a
+    response built with a member serialises without translation. The member
+    names read as durations in Python while the wire stays short. The values are
+    also the keys of ``app.settings.Settings.influx_buckets``, which is what
+    :func:`bucket_for` looks a bucket name up by.
+    """
+
+    raw = "raw"
+    five_minutes = "5m"
+    one_hour = "1h"
+
+
+# The aggregateWindow period of each rollup bucket, keyed by resolution. The raw
+# bucket is absent on purpose: it already holds one point per report interval,
+# so a raw read is never windowed, and the missing entry is the switch that
+# leaves `aggregateWindow` out of the pipeline.
+_ROLLUP_EVERY: Final[dict[Resolution, str]] = {
+    Resolution.five_minutes: "5m",
+    Resolution.one_hour: "1h",
+}
+
+
+def _as_utc(moment: datetime) -> datetime:
+    """Return ``moment`` in UTC, reading a naive value as UTC.
+
+    ``UtcDatetime`` refuses a naive timestamp on the wire, but a value that
+    reached this module from a query parameter can still be naive, and reading
+    it as the server's local time would shift the window by an operator's
+    timezone offset.
+    """
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
+def _reference_now(now: datetime | None) -> datetime:
+    """Return the UTC instant a window is measured against."""
+    return datetime.now(tz=UTC) if now is None else _as_utc(now)
+
+
+def _rfc3339(moment: datetime) -> str:
+    """Render ``moment`` as the unquoted RFC3339 UTC literal Flux reads."""
+    return _as_utc(moment).strftime(_FLUX_TIME_FORMAT)
+
+
+def _validated_host_id(host_id: str) -> str:
+    """Return ``host_id`` when it is a canonical ULID, or raise ``invalid_host_id``.
+
+    The Flux counterpart of the no-free-text rule (plan 0.4.3): Flux has no bind
+    parameters, so the only way a value reaches a rendered query is
+    interpolation, and ``host_id`` is the one interpolated value in this module.
+    Checking it against the shared ULID pattern is what makes that safe — a
+    quote, a pipe, a backslash or an expression cannot survive the character
+    class. An edit that interpolates a tag value or a field name has no such
+    guard and must not be made.
+
+    The rejected value is never echoed into the message: it is attacker-supplied
+    text and the message would carry it into a log line or an error body.
+    """
+    try:
+        return _ULID_ADAPTER.validate_python(host_id)
+    except ValidationError as error:
+        raise AppError(
+            code=ErrorCode.invalid_host_id,
+            message="host_id must be a 26-character uppercase ULID",
+            status_code=422,
+        ) from error
+
+
+def _validated_resolution(resolution: Resolution) -> Resolution:
+    """Return ``resolution`` as a member of :class:`Resolution`, or refuse it.
+
+    A ``StrEnum`` is a string, so a caller may hand this module the bare
+    spelling the API echoes (``"5m"``); it compares and hashes equal to the
+    member, which is why the lookup tables here answer for either. The check
+    keeps anything outside the closed set away from a bucket lookup and from an
+    ``aggregateWindow`` period.
+    """
+    try:
+        return Resolution(resolution)
+    except ValueError as error:
+        raise AppError(
+            code=ErrorCode.validation_error,
+            message="resolution must be one of raw, 5m, 1h",
+            status_code=422,
+            details={"allowed": [member.value for member in Resolution]},
+        ) from error
+
+
+def _flux_string_list(values: tuple[str, ...]) -> str:
+    """Render ``values`` as a Flux array of string literals."""
+    return "[" + ", ".join(f'"{value}"' for value in values) + "]"
+
+
+def _check_window(begin: datetime, end: datetime) -> timedelta:
+    """Return the width of a UTC window, refusing an empty, inverted or too wide one.
+
+    A window the store cannot answer is an ``invalid_range`` failure rather than
+    an empty series: the dashboard shows an empty series as "the host reported
+    nothing", which is a different claim from "the request was impossible"
+    (plan 0.7.5).
+    """
+    if end <= begin:
+        raise AppError(
+            code=ErrorCode.invalid_range,
+            message="the requested window ends before it starts",
+            status_code=422,
+        )
+    span = end - begin
+    if span > MAX_WINDOW:
+        raise AppError(
+            code=ErrorCode.invalid_range,
+            message="the requested window is wider than the 730-day retention of the hourly bucket",
+            status_code=422,
+            details={"max_days": MAX_WINDOW.days},
+        )
+    return span
+
+
+def bucket_for(resolution: Resolution) -> str:
+    """Return the configured bucket name that answers ``resolution``.
+
+    The names come from ``Settings.influx_buckets`` and are never spelled in
+    this module: the local stack, a deployment and an operator renaming a bucket
+    all configure them through the ``FLEETVIEW_INFLUX_BUCKET_*`` variables (plan
+    0.4.7), so a literal here would silently diverge from the store the backend
+    writes to.
+
+    ``get_settings`` is imported inside the function on purpose: importing this
+    module must not pull in the configuration layer, and a test that patches the
+    settings provider sees the patch take effect at the call.
+    """
+    from app.settings import get_settings
+
+    resolved = _validated_resolution(resolution)
+    buckets = get_settings().influx_buckets
+    name = buckets.get(resolved.value, "")
+    if not name.strip():
+        raise AppError(
+            code=ErrorCode.validation_error,
+            message=(
+                f"settings have no usable InfluxDB bucket for the {resolved.value!r} resolution"
+            ),
+            details={"bucket_key": resolved.value},
+        )
+    return name
+
+
+def choose_resolution(
+    start: datetime,
+    stop: datetime,
+    *,
+    now: datetime | None = None,
+) -> Resolution:
+    """Pick the bucket that answers a read of ``start`` to ``stop`` (plan 0.4.4).
+
+    The rule, in order: both ends are normalised to UTC; a ``stop`` later than
+    ``now`` is clamped to ``now``, so a client asking for "until tomorrow"
+    cannot stretch its window into a coarser bucket; a window that is empty,
+    inverted or wider than 730 days raises ``invalid_range``. Then a window of
+    at most six hours is answered from the raw bucket, one of at most 30 days
+    from the five-minute rollup and anything wider from the hourly rollup.
+
+    The lower bucket owns each boundary: exactly six hours is raw and six hours
+    plus a second is five-minute; exactly 30 days is five-minute and 30 days
+    plus a second is hourly. ``now`` is keyword-only and injectable so no test
+    depends on the wall clock.
+    """
+    begin = _as_utc(start)
+    end = _as_utc(stop)
+    reference = _reference_now(now)
+    if end > reference:
+        end = reference
+    span = _check_window(begin, end)
+    if span <= RAW_MAX_WINDOW:
+        return Resolution.raw
+    if span <= FIVE_MINUTES_MAX_WINDOW:
+        return Resolution.five_minutes
+    return Resolution.one_hour
+
+
+def metric_query(
+    family: MetricFamily,
+    host_id: str,
+    start: datetime,
+    stop: datetime,
+    resolution: Resolution,
+) -> str:
+    """Return the Flux query for one metric family of one host over a window.
+
+    ``resolution`` is the one :func:`choose_resolution` chose. This function
+    never chooses it, and there is no parameter through which a caller could
+    name a step or a bucket instead.
+
+    The pipeline reads ``bucket_for(resolution)``, ranges over ``start`` to
+    ``stop``, and filters to the measurement and the host — plus, for cpu only,
+    to the ``cpu-total`` aggregate tag, which is what keeps per-core series out
+    of a chart (plan 0.4.4 excludes them deliberately). A five-minute or hourly
+    read adds ``aggregateWindow`` with a ``mean`` over the resolution's period
+    and no empty windows; a raw read has no aggregate at all, because the raw
+    bucket already holds one point per report interval.
+
+    ``keep`` names ``_time``, ``_value``, ``_field``, ``host_id`` and the
+    family's tag columns, because the caller groups records into series by
+    ``_field`` and tag value. No field is enumerated: a chart wants every field
+    of a family and the record's ``_field`` names it. The derived CPU total an
+    alert rule evaluates is computed at evaluation time and is not a stored
+    field, so no family query could ask for it. The closing ``sort`` is
+    unconditional, so a chart never receives out-of-order points.
+    """
+    if family not in FAMILY_TAGS:
+        raise AppError(
+            code=ErrorCode.validation_error,
+            message="family must be one of cpu, mem, disk, net",
+            status_code=422,
+            details={"allowed": sorted(FAMILY_TAGS)},
+        )
+    # Flux has no bind parameters, so every value in this query is text. host_id
+    # is the only value that varies and it is validated here, before it reaches
+    # the string; the measurement, the aggregate tag value and every column name
+    # below are constants of this module. A tag value a host reports is a filter
+    # result and a kept column, never query text.
+    validated_host = _validated_host_id(host_id)
+    resolved = _validated_resolution(resolution)
+    begin = _as_utc(start)
+    end = _as_utc(stop)
+    _check_window(begin, end)
+
+    columns = (*_BASE_COLUMNS, _HOST_ID_COLUMN, *FAMILY_TAGS[family])
+    lines = [
+        f'from(bucket: "{bucket_for(resolved)}")',
+        f"    |> range(start: {_rfc3339(begin)}, stop: {_rfc3339(end)})",
+        f'    |> filter(fn: (r) => r._measurement == "{family}")',
+        f'    |> filter(fn: (r) => r.{_HOST_ID_COLUMN} == "{validated_host}")',
+    ]
+    if family == _CPU_FAMILY:
+        lines.append(f'    |> filter(fn: (r) => r.{_CPU_TAG_COLUMN} == "{_CPU_TOTAL}")')
+    every = _ROLLUP_EVERY.get(resolved)
+    if every is not None:
+        lines.append(f"    |> aggregateWindow(every: {every}, fn: mean, createEmpty: false)")
+    lines.append(f"    |> keep(columns: {_flux_string_list(columns)})")
+    lines.append(f'    |> sort(columns: ["{_TIME_COLUMN}"])')
+    return "\n".join(lines)
+
+
+def availability_query(host_id: str, start: datetime, stop: datetime) -> str:
+    """Return the availability reconciliation series for one host over a window.
+
+    The figure reconciles the contractual uptime the SLA report computes from
+    ``host_status_events``: it is displayed beside that figure and never
+    reported in its place (plan 0.4.6). The query is an hourly ``count()`` of
+    the host's cpu samples. A window of at most 30 days is counted on the raw
+    bucket, where raw samples are still retained; a wider window is counted on
+    the hourly bucket, which is where those samples still exist. On the raw
+    bucket each point is the number of samples in that hour — about 120 at a
+    30-second cadence — and on the hourly bucket each point is itself an hourly
+    mean, so a count of 1 means the hour has data.
+
+    ``count()`` rather than ``mean()`` is the point of the query: an hour the
+    host was silent produces a missing point, never a zero, so a gap in
+    availability cannot be mistaken for a quiet host. The ``createEmpty: false``
+    window is what leaves the silent hour out instead of writing a zero into it.
+
+    The host id is validated exactly as :func:`metric_query` validates it, and
+    the window as :func:`choose_resolution` does, including the 730-day ceiling
+    of the hourly bucket.
+    """
+    validated_host = _validated_host_id(host_id)
+    begin = _as_utc(start)
+    end = _as_utc(stop)
+    span = _check_window(begin, end)
+    resolution = Resolution.raw if span <= FIVE_MINUTES_MAX_WINDOW else Resolution.one_hour
+    condition = (
+        f'r._measurement == "{_CPU_FAMILY}"'
+        f' and r.{_HOST_ID_COLUMN} == "{validated_host}"'
+        f' and r.{_FIELD_COLUMN} == "{_CPU_SAMPLE_FIELD}"'
+    )
+    return "\n".join(
+        [
+            f'from(bucket: "{bucket_for(resolution)}")',
+            f"    |> range(start: {_rfc3339(begin)}, stop: {_rfc3339(end)})",
+            f"    |> filter(fn: (r) => {condition})",
+            (
+                f"    |> aggregateWindow(every: {_AVAILABILITY_WINDOW}, "
+                "fn: count, createEmpty: false)"
+            ),
+            f"    |> keep(columns: {_flux_string_list((_TIME_COLUMN, _VALUE_COLUMN))})",
+            f'    |> sort(columns: ["{_TIME_COLUMN}"])',
+        ]
+    )
+
+
+def parse_window(
+    frm: str | None,
+    to: str | None,
+    *,
+    now: datetime | None = None,
+) -> tuple[datetime, datetime]:
+    """Resolve the ``from`` and ``to`` query parameters into an aware UTC pair.
+
+    ``frm`` accepts an ISO-8601 timestamp or the plan's relative forms
+    (``-30m``, ``-1h``, ``-6h``, ``-24h``, ``-7d``, ``-30d``), which are
+    subtracted from ``now``; a zero look-back or one wider than 730 days is
+    refused. ``to`` is an ISO-8601 timestamp only: a relative offset there would
+    anchor a window at neither end an operator could predict.
+
+    Both ends are parsed with ``datetime.fromisoformat``, which reads the
+    trailing ``Z`` of the timestamps this API emits. A naive value is read as
+    UTC rather than as the server's local time, because a browser may send a
+    bare local string while every stored and recorded timestamp is UTC (plan
+    0.7.2); an aware value carrying an offset is converted rather than refused.
+
+    Both parameters absent is the default window: six hours wide and ending at
+    ``now``, the widest window the raw bucket answers. ``to`` alone anchors the
+    same width at the caller's end. Unparseable input, or a window that turns
+    out empty or inverted, raises ``invalid_range``. ``now`` is keyword-only and
+    injectable so no test depends on the wall clock.
+    """
+    reference = _reference_now(now)
+    stop = reference if to is None else _parse_timestamp(to, parameter="to")
+    start = stop - RAW_MAX_WINDOW if frm is None else _parse_from_parameter(frm, reference)
+    if stop <= start:
+        raise AppError(
+            code=ErrorCode.invalid_range,
+            message="the requested window ends before it starts",
+            status_code=422,
+        )
+    return start, stop
+
+
+def _parse_from_parameter(value: str, reference: datetime) -> datetime:
+    """Resolve the ``from`` parameter: a relative look-back or an ISO timestamp."""
+    match = _RELATIVE_WINDOW.match(value.strip())
+    if match is None:
+        return _parse_timestamp(value, parameter="from")
+    seconds = int(match.group("count")) * _UNIT_SECONDS[match.group("unit").lower()]
+    if seconds <= 0 or seconds > _MAX_LOOKBACK_SECONDS:
+        raise AppError(
+            code=ErrorCode.invalid_range,
+            message="the from look-back must be greater than zero and at most 730 days",
+            status_code=422,
+            details={"parameter": "from", "max_days": MAX_WINDOW.days},
+        )
+    return reference - timedelta(seconds=seconds)
+
+
+def _parse_timestamp(value: str, *, parameter: str) -> datetime:
+    """Parse one ISO-8601 window parameter into UTC, or raise ``invalid_range``.
+
+    ``parameter`` names the refused end in the error details so a client can
+    tell which half of its window was rejected. The rejected text is not echoed:
+    it is attacker-supplied and its only fate here would be a log line.
+    """
+    text = value.strip()
+    if not text:
+        raise AppError(
+            code=ErrorCode.invalid_range,
+            message=f"the {parameter} parameter is empty",
+            status_code=422,
+            details={"parameter": parameter},
+        )
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as error:
+        raise AppError(
+            code=ErrorCode.invalid_range,
+            message=f"the {parameter} parameter is not an ISO-8601 timestamp",
+            status_code=422,
+            details={"parameter": parameter},
+        ) from error
+    return _as_utc(parsed)

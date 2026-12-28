@@ -1,0 +1,498 @@
+/**
+ * The dashboard's session state machine (plan 0.4.5, 0.4.7, 0.7.1).
+ *
+ * This module owns three things every other screen asks for: which user is
+ * signed in, what that user may do, and when the access token is replaced. The
+ * store is module-scoped — a plain state object plus a listener set, read
+ * through React's own `useSyncExternalStore` — because the session outlives
+ * every screen and plan 0.9.2 rules out a state-management library, a context
+ * and a provider.
+ *
+ * The access token is a module-scoped `let` and nothing else: it is never
+ * written to `localStorage`, `sessionStorage`, a cookie, `window`, a URL or
+ * the exported state (plan 0.4.5, 0.4.7). `api/client.ts` borrows it through
+ * the bridge installed below, and the refresh credential is an HttpOnly cookie
+ * this module never reads.
+ */
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
+
+import { ApiRequestError, request, setAuthBridge } from '../api/client';
+import type { AuthBridge } from '../api/client';
+import type { AuthUser, LoginResponse, Role } from '../api/types';
+
+/** Where the session stands: not yet resolved, no session, or signed in. */
+export type AuthStatus = 'unknown' | 'anonymous' | 'authenticated';
+
+/**
+ * The session as screens see it. It carries no token and no refresh token: the
+ * access token never leaves module scope, and `expiresAt` is only the moment
+ * the client expects the token to be replaced.
+ */
+export interface AuthState {
+  status: AuthStatus;
+  user: AuthUser | null;
+  /** Absolute ms epoch of the access token's expiry, or `null` with no token. */
+  expiresAt: number | null;
+  /** Human-readable, for a banner; never a token, a payload or a URL. */
+  lastError: string | null;
+}
+
+/** The session state plus the actions and role helpers a screen uses. */
+export interface UseAuthResult extends AuthState {
+  login: (email: string, password: string) => Promise<AuthUser>;
+  logout: () => Promise<void>;
+  isAdmin: boolean;
+  isOperator: boolean;
+  canAct: (required: Role) => boolean;
+}
+
+/**
+ * How much of the access token's lifetime passes before the timed refresh.
+ * Refreshing at ~80% leaves headroom for a request that is already in flight
+ * when the timer fires, so it still carries a valid bearer and never sees 401.
+ */
+const REFRESH_AT_FRACTION = 0.8;
+
+/** Floor on the refresh delay, so a very short token lifetime cannot spin. */
+const MIN_REFRESH_DELAY_MS = 5_000;
+
+/** Shown when a live session ends without the operator ending it. */
+const SESSION_EXPIRED_MESSAGE = 'Your session has expired. Sign in again.';
+
+/** Shown for a failure that brings no readable message of its own. */
+const UNEXPECTED_ERROR_MESSAGE = 'The control plane could not be reached. Try again.';
+
+/** Role ranks: admin ≥ operator ≥ viewer (plan 0.7.3). */
+const ROLE_RANK: Record<Role, number> = {
+  viewer: 1,
+  operator: 2,
+  admin: 3,
+};
+
+/** A fresh initial state; never shared, so every reset gets its own object. */
+function initialState(): AuthState {
+  return { status: 'unknown', user: null, expiresAt: null, lastError: null };
+}
+
+let state: AuthState = initialState();
+
+const listeners = new Set<() => void>();
+
+/**
+ * Replace the snapshot and tell every subscriber. The state is always a new
+ * object: `useSyncExternalStore` compares snapshots by identity, so a
+ * mutated-in-place state would never re-render a consumer.
+ */
+function setState(patch: Partial<AuthState>): void {
+  state = { ...state, ...patch };
+  // A copy of the set, because a listener that unsubscribes during delivery
+  // would otherwise shorten the loop that is still running.
+  for (const listener of [...listeners]) {
+    listener();
+  }
+}
+
+/**
+ * The snapshot `useSyncExternalStore` reads during render. It returns the
+ * stored object itself rather than a copy: React compares snapshots by
+ * identity, and a freshly built object on every call would re-render forever.
+ */
+function getSnapshot(): AuthState {
+  return state;
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/**
+ * The access token, in module scope and nowhere else. Written only by
+ * `applyToken`, cleared only by `forgetToken`, so a request always carries the
+ * token of the session that is current.
+ */
+let accessToken: string | null = null;
+
+/**
+ * The timed refresh. There is one timer at a time — scheduling clears the
+ * previous one — and every path that ends a session clears it too, so a timer
+ * that outlived its session can never resurrect it.
+ */
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** The in-flight `bootstrapAuth()`, shared by every concurrent caller. */
+let bootstrapPromise: Promise<void> | null = null;
+
+/** The in-flight `refreshNow()`, shared by the timer and any explicit caller. */
+let refreshPromise: Promise<void> | null = null;
+
+/**
+ * Session epoch. Every write that replaces the session's token — `applyToken`,
+ * `forgetToken` and the test reset — advances it, and an attempt that started
+ * under an older epoch discards its result instead of writing a token into a
+ * session that has moved on. Two races need it: a logout (or a test reset)
+ * while a refresh is in flight, and a timer refresh racing the API client's
+ * transparent refresh over a refresh cookie the backend rotates on use.
+ */
+let sessionEpoch = 0;
+
+/** Cancel the pending refresh, if any. */
+function clearRefreshTimer(): void {
+  if (refreshTimer !== null) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+}
+
+/**
+ * Arm the single refresh timer for a token that lives `expiresInSeconds`.
+ * `Date.now()` and `setTimeout` are the only clock either: tests drive them
+ * with `vi.useFakeTimers()` and `vi.setSystemTime()`.
+ */
+function scheduleRefresh(expiresInSeconds: number): void {
+  clearRefreshTimer();
+  const delayMs = Math.max(
+    MIN_REFRESH_DELAY_MS,
+    Math.floor(expiresInSeconds * 1000 * REFRESH_AT_FRACTION),
+  );
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    // A one-shot timer: it refreshes only while a session is live.
+    if (state.status !== 'authenticated') {
+      return;
+    }
+    void refreshNow();
+  }, delayMs);
+}
+
+/** Whether a failure is a refused credential, as opposed to a real fault. */
+function isUnauthorized(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.status === 401;
+}
+
+/**
+ * A short sentence for `lastError`. It uses the error the API client already
+ * normalised — its `message`, or its stable `code` when the message is blank —
+ * so a raw response body, a token or a URL never reaches a banner.
+ */
+function errorMessage(error: unknown): string {
+  if (error instanceof ApiRequestError) {
+    const message = error.message.trim();
+    return message === '' ? error.code : message;
+  }
+  return UNEXPECTED_ERROR_MESSAGE;
+}
+
+/**
+ * Whether the signed-in user holds `required` or better. Pure and side-effect
+ * free, so a screen can render *why* an action is unavailable rather than a
+ * control that looks dead (plan 0.7.5).
+ */
+function canAct(required: Role): boolean {
+  const user = state.user;
+  if (user === null) {
+    return false;
+  }
+  return ROLE_RANK[user.role] >= ROLE_RANK[required];
+}
+
+/**
+ * Adopt a token this module just received — from login, from bootstrap, from
+ * the timer, or from the API client's own transparent refresh — and arm the
+ * timer that replaces it.
+ */
+function applyToken(response: LoginResponse): void {
+  accessToken = response.access_token;
+  const expiresAt = Date.now() + response.expires_in * 1000;
+  sessionEpoch += 1;
+  // The client keeps the token from its own transparent refresh in an override
+  // that outranks `getAccessToken()`. Reinstalling the bridge drops it, so the
+  // token a request carries is always the one this module holds.
+  installBridge();
+  setState({ expiresAt });
+  scheduleRefresh(response.expires_in);
+}
+
+/**
+ * Retire everything the current session left running: the refresh timer, any
+ * refresh or bootstrap still in flight (through the epoch) and the client's
+ * refreshed-token override. The token itself is left to the caller, because a
+ * login retires the old session's timer without being a logout.
+ */
+function beginSession(): void {
+  clearRefreshTimer();
+  sessionEpoch += 1;
+  installBridge();
+}
+
+/** Drop the session's token as well as everything `beginSession` retires. */
+function forgetToken(): void {
+  accessToken = null;
+  beginSession();
+}
+
+/**
+ * Called by `api/client.ts` when a request was refused even after its own
+ * single transparent refresh, so the session really is over.
+ */
+function onUnauthorized(): void {
+  const wasAuthenticated = state.status === 'authenticated';
+  forgetToken();
+  setState({
+    status: 'anonymous',
+    user: null,
+    expiresAt: null,
+    // A cold start has no session to lose, so it stays silent and a fresh page
+    // load with no cookie shows no banner; a session that was live is told why
+    // it went back to the login screen, and a second failure while already
+    // anonymous does not erase that message.
+    lastError: wasAuthenticated ? SESSION_EXPIRED_MESSAGE : state.lastError,
+  });
+}
+
+/**
+ * The callbacks `api/client.ts` borrows. The bridge object itself never
+ * changes: it reads this module's state through closures, so it stays correct
+ * across logins, logouts and resets.
+ */
+const authBridge: AuthBridge = {
+  getAccessToken: () => accessToken,
+  onUnauthorized,
+  // The client refreshed by itself; adopt that token so the schedule and
+  // `expiresAt` stay right without a second refresh call.
+  onTokenRefreshed: (token, expiresInSeconds) => {
+    applyToken({ access_token: token, expires_in: expiresInSeconds });
+  },
+};
+
+/**
+ * Install the bridge. Called once at module load — before any request can run
+ * — and again at every session boundary, because `setAuthBridge` is also what
+ * clears the client's own refreshed-token override.
+ */
+function installBridge(): void {
+  setAuthBridge(authBridge);
+}
+
+installBridge();
+
+/** Resolve the session once: refresh with the cookie, then read who it is. */
+async function runBootstrap(): Promise<void> {
+  let epoch = sessionEpoch;
+  // A page load begins with a token this module has not seen; reinstalling the
+  // bridge keeps any override from a previous session off the request.
+  installBridge();
+  try {
+    // The refresh credential is the HttpOnly cookie, which the client sends on
+    // every same-origin request; `skipAuth` keeps a stale bearer off the call.
+    const response = await request<LoginResponse>('/auth/refresh', {
+      method: 'POST',
+      skipAuth: true,
+    });
+    if (sessionEpoch !== epoch) {
+      return;
+    }
+    applyToken(response);
+    epoch = sessionEpoch;
+    const user = await request<AuthUser>('/auth/me');
+    if (sessionEpoch !== epoch) {
+      return;
+    }
+    setState({ status: 'authenticated', user, expiresAt: state.expiresAt, lastError: null });
+  } catch (error) {
+    if (sessionEpoch !== epoch) {
+      return;
+    }
+    forgetToken();
+    setState({
+      status: 'anonymous',
+      user: null,
+      expiresAt: null,
+      // A 401 here is the normal cold start — no session cookie yet — so it is
+      // neither an error nor something to retry. Only a genuine fault (network,
+      // 5xx) is worth a banner.
+      lastError: isUnauthorized(error) ? null : errorMessage(error),
+    });
+  }
+}
+
+/**
+ * Resolve the session for this page load. Idempotent: every concurrent and
+ * repeated caller shares one promise, so React StrictMode's double-invoked
+ * effect, `App.tsx`'s own call and a route guard mounting later produce exactly
+ * one `POST /auth/refresh`.
+ */
+export function bootstrapAuth(): Promise<void> {
+  if (state.status === 'authenticated') {
+    return Promise.resolve();
+  }
+  if (bootstrapPromise !== null) {
+    return bootstrapPromise;
+  }
+  const pending = runBootstrap().finally(() => {
+    if (bootstrapPromise === pending) {
+      bootstrapPromise = null;
+    }
+  });
+  bootstrapPromise = pending;
+  return pending;
+}
+
+/** Refresh the access token and make sure the session is fully populated. */
+async function runRefresh(): Promise<void> {
+  let epoch = sessionEpoch;
+  try {
+    const response = await request<LoginResponse>('/auth/refresh', {
+      method: 'POST',
+      skipAuth: true,
+    });
+    if (sessionEpoch !== epoch) {
+      // Another path — a login, the client's transparent refresh, a logout —
+      // replaced the session while this attempt was in flight. Its cookie was
+      // rotated by that winner (or revoked), so this answer is stale.
+      return;
+    }
+    applyToken(response);
+    epoch = sessionEpoch;
+    let user = state.user;
+    if (user === null) {
+      user = await request<AuthUser>('/auth/me');
+      if (sessionEpoch !== epoch) {
+        return;
+      }
+    }
+    setState({ status: 'authenticated', user, expiresAt: state.expiresAt, lastError: null });
+  } catch {
+    if (sessionEpoch !== epoch) {
+      return;
+    }
+    forgetToken();
+    setState({
+      status: 'anonymous',
+      user: null,
+      expiresAt: null,
+      lastError: SESSION_EXPIRED_MESSAGE,
+    });
+  }
+}
+
+/**
+ * Replace the access token now. Never rejects: a failure ends the session and
+ * reports it through state, so a caller inside a timer callback cannot leave
+ * an unhandled rejection behind.
+ */
+export function refreshNow(): Promise<void> {
+  if (refreshPromise !== null) {
+    return refreshPromise;
+  }
+  const pending = runRefresh().finally(() => {
+    if (refreshPromise === pending) {
+      refreshPromise = null;
+    }
+  });
+  refreshPromise = pending;
+  return pending;
+}
+
+/** Sign in with email and password, then pin down who the session belongs to. */
+async function login(email: string, password: string): Promise<AuthUser> {
+  // A login replaces whatever session was there: the previous session's timer,
+  // in-flight refresh and the client's token override are retired before the
+  // credentials are sent, so nothing from it rides on this request or fires
+  // behind the new session.
+  beginSession();
+  try {
+    const response = await request<LoginResponse>('/auth/login', {
+      method: 'POST',
+      body: { email, password },
+      skipAuth: true,
+    });
+    applyToken(response);
+    const user = await request<AuthUser>('/auth/me');
+    setState({ status: 'authenticated', user, expiresAt: state.expiresAt, lastError: null });
+    return user;
+  } catch (error) {
+    forgetToken();
+    setState({
+      status: 'anonymous',
+      user: null,
+      expiresAt: null,
+      lastError: errorMessage(error),
+    });
+    // Re-thrown as it arrived: the login screen renders the 429 wait from the
+    // error's `status` and `retryAfterSeconds` (plan 0.7.3), which a flattened
+    // message would lose.
+    throw error instanceof Error ? error : new Error(UNEXPECTED_ERROR_MESSAGE);
+  }
+}
+
+/**
+ * End the session. The local session is always cleared — a network failure or
+ * an already-dead session is still a logout — and nothing is re-thrown.
+ */
+async function logout(): Promise<void> {
+  try {
+    // The backend revokes the refresh session and clears the cookie; `request`
+    // answers `undefined` for the 204 it sends.
+    await request<void>('/auth/logout', { method: 'POST' });
+  } catch {
+    // The local session is cleared below whatever the backend answered; a
+    // failed call must not leave the operator holding a live dashboard.
+  } finally {
+    // No socket is touched here. Logout revokes the outstanding tickets and
+    // closes the user's WebSockets server-side, and `useStream` stops its own
+    // socket when it sees the status change (plan 0.4.5).
+    forgetToken();
+    setState({ status: 'anonymous', user: null, expiresAt: null, lastError: null });
+  }
+}
+
+/**
+ * Put the module back to its initial state for a test. The token, the timer,
+ * the memoised promises and the client's override are all cleared, so nothing
+ * one test did can reach the next (plan 0.14.2).
+ */
+export function resetAuthForTests(): void {
+  accessToken = null;
+  clearRefreshTimer();
+  bootstrapPromise = null;
+  refreshPromise = null;
+  sessionEpoch += 1;
+  // The bridge stays installed — it holds only closures over this module's
+  // state — and reinstalling it clears any refreshed-token override the client
+  // still had from the test that just ended.
+  installBridge();
+  setState(initialState());
+}
+
+/**
+ * The session as a screen reads it. Every action is a module-level function, so
+ * its identity is stable across renders and a consumer's effect can list it as
+ * a dependency without re-running on every render.
+ */
+export function useAuth(): UseAuthResult {
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot);
+
+  // The session may be resolved by this hook or by `App.tsx`; either may run
+  // first. `bootstrapAuth` memoises its promise, so asking here is free.
+  useEffect(() => {
+    if (snapshot.status === 'unknown') {
+      void bootstrapAuth();
+    }
+  }, [snapshot.status]);
+
+  return useMemo(
+    () => ({
+      ...snapshot,
+      login,
+      logout,
+      isAdmin: snapshot.user?.role === 'admin',
+      isOperator: canAct('operator'),
+      canAct,
+    }),
+    [snapshot],
+  );
+}
+

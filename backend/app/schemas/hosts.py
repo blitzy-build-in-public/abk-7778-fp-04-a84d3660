@@ -1,0 +1,533 @@
+"""Host enrolment, inventory and host-scoped configuration contracts.
+
+These models are the whole body surface of the host endpoints of plan 0.7.3:
+``POST /hosts`` takes :class:`HostCreate` and answers :class:`HostCreated`,
+``PATCH /hosts/{id}`` takes :class:`HostUpdate`, ``GET /hosts`` and the host
+member of ``GET /hosts/{id}`` answer :class:`HostRead`, rotation answers
+:class:`AgentTokenResponse`, and the log-source and service-check routes of one
+host take and answer the ``LogSource*`` and ``ServiceCheck*`` models below.
+
+``agent_token`` is the one field in this package that carries a secret, and it
+exists on :class:`HostCreated` and :class:`AgentTokenResponse` alone: the token
+is returned exactly once, on creation or on rotation, because the backend keeps
+only its argon2id digest and its last four characters (plan 0.4.2, 0.4.7). No
+read model declares a field that could carry it, so a stored digest has no path
+back to a client.
+
+Every model here is closed (``extra="forbid"``): a request member this contract
+does not name is a validation error rather than a silently dropped field, and a
+response assembled with a member the contract does not declare fails loudly
+instead of losing it on the wire.
+
+The host-name, log-path and label rules are judged by
+``app.security.allowlist`` — the one implementation of AAP 0.4.3's "validated
+value, not text" — which every validator below imports **inside its own body**
+rather than at module level. ``app.security.allowlist`` imports
+:class:`AppError` from ``app.schemas.common``, so a module-level import here
+would make ``app.schemas`` depend on a module that depends on ``app.schemas``;
+the deferred import keeps ``app.schemas`` importable on its own (importing this
+module reads no environment and builds no security primitive) and cannot form a
+cycle. A rejected allowlist value arrives as :class:`AppError`, whose message
+names the rule that failed and never echoes the input; each validator re-raises
+that message as a :class:`ValueError` so FastAPI renders it as this API's
+``validation_error`` envelope rather than letting a service-layer exception
+escape the request body's validation.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.schemas.common import ULID, AppError, UtcDatetime
+
+__all__ = [
+    "AgentTokenResponse",
+    "HostCreate",
+    "HostCreated",
+    "HostDetail",
+    "HostLatestMetrics",
+    "HostRead",
+    "HostStatus",
+    "HostUpdate",
+    "LogSourceCreate",
+    "LogSourceRead",
+    "LogSourceUpdate",
+    "ServiceCheckCreate",
+    "ServiceCheckKind",
+    "ServiceCheckRead",
+    "ServiceCheckUpdate",
+]
+
+# The closed set of ``hosts.status`` values (plan 0.7.2). ``degraded`` is a
+# display state the liveness sweep writes to ``hosts.status`` once a host is
+# past 1.5 report intervals; it is never a ``host_status_events`` row — those
+# exist only as ``up`` and ``down`` — so contractual uptime and the SLA report
+# are untouched by it (plan 0.4.6).
+HostStatus = Literal["pending", "up", "degraded", "down", "auth_failed", "disabled"]
+
+# Host labels are filter inputs (``GET /hosts?label=``, the host scope selector),
+# so they are bounded the way every other privileged value is (plan 0.4.3): a
+# key from one closed character set, a value of at most 256 characters — the
+# width of ``host_labels.value`` — and at most 32 labels per host, which keeps a
+# label set inside one indexed query rather than a scan.
+_LABEL_KEY_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
+_MAX_LABELS = 32
+_MAX_LABEL_VALUE_LENGTH = 256
+
+# Rule messages. None of them interpolates the rejected value: a label, a path
+# or a target can itself carry a secret-shaped string, and the message reaches
+# both the response body and the log (the rule app.security.allowlist states).
+_LABEL_KEY_RULE = "label key must match ^[a-z0-9._-]{1,64}$"
+_LABEL_VALUE_RULE = "label value must be at most 256 characters"
+_LABEL_COUNT_RULE = "a host may carry at most 32 labels"
+_LOG_PATH_ABSOLUTE_RULE = "log path must be an absolute path"
+_ALLOWED_ROOT_ABSOLUTE_RULE = "allowed_root must be an absolute path"
+_TARGET_RULE = "target must not contain whitespace or control characters"
+_HTTP_PATH_RULE = (
+    "an http check path must start with '/' and contain no whitespace or control character"
+)
+_TCP_PORT_RULE = "a tcp check requires a port"
+_TCP_PATH_RULE = "a tcp check takes no path"
+_PROCESS_PORT_RULE = "a process check takes no port"
+_PROCESS_PATH_RULE = "a process check takes no path"
+
+# Targets reach the agent's probes and its process table, and an http path
+# becomes the request target of ``GET http://<target>:<port><path>``. Neither is
+# ever a shell string, but a whitespace, NUL or control character in either is
+# never legitimate — it would split a request line on the host.
+_FORBIDDEN_TARGET_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_HTTP_PATH_RE = re.compile(r"^/[^\s\x00-\x1f\x7f]*$")
+
+# The length bound on a check path is the width of ``service_checks.path``
+# (plan 0.7.2), so a request can never be accepted here only to fail on insert.
+_MAX_CHECK_PATH_LENGTH = 2048
+
+
+def _validate_host_name(name: str) -> str:
+    """Validate ``name`` through the allowlist, so the rule has one implementation.
+
+    ``app.security.allowlist`` is imported inside the body: see the module
+    docstring for why this module cannot import it at module level.
+    """
+    from app.security.allowlist import validate_host_name
+
+    try:
+        return validate_host_name(name)
+    except AppError as error:
+        raise ValueError(error.message) from error
+
+
+def _validate_log_path(path: str, allowed_root: str) -> str:
+    """Validate ``path`` against ``allowed_root`` through the allowlist.
+
+    Returns the path as the allowlist normalises it, which is the value the
+    handler stores and pushes to the agent — never the raw request text.
+    ``app.security.allowlist`` is imported inside the body for the reason the
+    module docstring gives.
+    """
+    from app.security.allowlist import validate_log_path
+
+    try:
+        return validate_log_path(path, allowed_root)
+    except AppError as error:
+        raise ValueError(error.message) from error
+
+
+def _validate_labels(labels: Mapping[str, str]) -> dict[str, str]:
+    """Return ``labels`` as a plain dict once every key and value is bounded."""
+    if len(labels) > _MAX_LABELS:
+        raise ValueError(_LABEL_COUNT_RULE)
+    for key, value in labels.items():
+        if not _LABEL_KEY_RE.fullmatch(key):
+            raise ValueError(_LABEL_KEY_RULE)
+        if len(value) > _MAX_LABEL_VALUE_LENGTH:
+            raise ValueError(_LABEL_VALUE_RULE)
+    return dict(labels)
+
+
+class HostCreate(BaseModel):
+    """Body of ``POST /hosts``: the administrator enrols one monitored server.
+
+    The name rule has two implementations on purpose: the ``pattern`` makes the
+    published OpenAPI schema truthful about the accepted shape, and the
+    validator makes ``app.security.allowlist`` the authority on the rule itself,
+    so a future change to the bound reaches the request body and every other
+    caller of the allowlist together.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9-]{1,64}$")
+    labels: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        return _validate_host_name(value)
+
+    @field_validator("labels")
+    @classmethod
+    def _check_labels(cls, value: dict[str, str]) -> dict[str, str]:
+        return _validate_labels(value)
+
+
+class HostUpdate(BaseModel):
+    """Body of ``PATCH /hosts/{id}``: a partial edit of the host's own identity.
+
+    Every member is optional and ``None`` is the "leave this column alone"
+    value, so the handler passes only the fields the request actually set
+    (``model_dump(exclude_unset=True)``): renaming a host must not thereby
+    rewrite its labels.
+
+    ``disabled: true`` maps to ``hosts.status = "disabled"`` in the handler and
+    stops the agent's reports and its control channel from being accepted, so a
+    host can be taken out of service without deleting its history; ``false``
+    returns it to ``pending``, where the next accepted report makes it ``up``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=r"^[a-z0-9-]{1,64}$"
+    )
+    labels: dict[str, str] | None = None
+    disabled: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_host_name(value)
+
+    @field_validator("labels")
+    @classmethod
+    def _check_labels(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        return _validate_labels(value)
+
+
+class HostRead(BaseModel):
+    """One host as ``GET /hosts``, the host member of ``GET /hosts/{id}`` and the
+    ``host`` member of any response that names a host (an alert instance, for
+    example) return it.
+
+    ``from_attributes=True`` lets ``HostRead.model_validate(host_row)`` read a
+    SQLAlchemy ``hosts`` row directly. Two members are not columns of that row:
+    ``open_alerts`` is counted by the service from the host's non-resolved alert
+    instances, and ``labels`` is a mapping assembled from the row's
+    ``host_labels`` relationship (the ``_labels_from_rows`` validator converts
+    the relationship's rows when a row is validated directly, so both paths
+    build the same mapping). ``registered_at`` exists on the row and is
+    deliberately not part of this contract: nothing on the dashboard shows it,
+    and an undeclared column has no path into a response.
+    """
+
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    id: ULID
+    name: str
+    status: HostStatus
+    # Backend receipt time of the latest accepted report, never the host's own
+    # clock; ``None`` until the host's first accepted report.
+    last_report_at: UtcDatetime | None = None
+    # The interval the agent reported it actually used (plan 0.4.2), so the
+    # dashboard shows measured cadence rather than the configured promise.
+    report_interval_seconds: int = 30
+    # ``backend_time - host_time`` in milliseconds as the agent last reported it;
+    # nullable because ``hosts.clock_offset_ms`` is, and an offset beyond 60 000
+    # drives the ``clock_skew`` warning at read time. No second flag column is
+    # stored, so the warning can never disagree with the number it describes.
+    clock_offset_ms: int | None = None
+    agent_version: str | None = None
+    open_alerts: int = 0
+    labels: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("labels", mode="before")
+    @classmethod
+    def _labels_from_rows(cls, value: Any) -> Any:
+        """Accept the ORM's ``list[HostLabel]`` wherever a mapping is declared.
+
+        A row validated straight from the database carries ``labels`` as the
+        ``host_labels`` relationship, whose members hold ``key`` and ``value``
+        columns. A mapping — what a service assembling labels itself passes —
+        is returned untouched, and anything that is neither a mapping nor a
+        sequence of label rows is handed on so pydantic reports the shape.
+        """
+        if isinstance(value, Mapping) or value is None or isinstance(value, (str, bytes)):
+            return value
+        if not isinstance(value, Iterable):
+            return value
+        labels: dict[str, str] = {}
+        for row in value:
+            key = getattr(row, "key", None)
+            label_value = getattr(row, "value", None)
+            if not isinstance(key, str) or not isinstance(label_value, str):
+                return value
+            labels[key] = label_value
+        return labels
+
+
+class HostLatestMetrics(BaseModel):
+    """The newest sample per metric family, as ``GET /hosts/{id}`` reports them.
+
+    A typed record rather than a mapping of floats: the newest sample also has a
+    collection time — ``collected_at`` is a timestamp, not a number — and every
+    metric is ``None`` until the host's first accepted report, which a mapping
+    of floats could not carry. The members are the report's headline values
+    (plan 0.4.2): ``cpu_percent`` is ``100 - usage_idle``, ``mem_percent`` is
+    ``mem.used_percent``, ``disk_percent`` is the fullest filesystem's
+    ``used_percent``, and the two rates are the sums over interfaces.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    collected_at: UtcDatetime | None = None
+    cpu_percent: float | None = None
+    mem_percent: float | None = None
+    disk_percent: float | None = None
+    net_recv_bps: float | None = None
+    net_sent_bps: float | None = None
+
+
+class HostDetail(BaseModel):
+    """Body of ``GET /hosts/{id}``: the host, its counts and its newest metrics.
+
+    ``counts`` is assembled by the handler and carries the keys the host header
+    shows — ``open_alerts``, ``services``, ``deployments`` and ``log_sources``.
+    Container count is deliberately absent: containers are read live from the
+    agent and never stored (plan 0.4.4), so a stored count would be stale by the
+    time it rendered.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: HostRead
+    counts: dict[str, int] = Field(default_factory=dict)
+    latest_metrics: HostLatestMetrics = Field(default_factory=HostLatestMetrics)
+
+
+class HostCreated(BaseModel):
+    """Body of ``POST /hosts``: the new host and its agent token.
+
+    The only response in the API that ever carries an agent token; it is
+    returned exactly once and cannot be recovered — rotation is the only way to
+    obtain another.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: HostRead
+    agent_token: str
+
+
+class AgentTokenResponse(BaseModel):
+    """Body of ``POST /hosts/{id}/token``: the rotated agent token, shown once.
+
+    Rotation replaces the host's token digest, so the previous token stops being
+    accepted at the next request; the new token is returned here and nowhere
+    else, exactly as on creation (plan 0.4.2).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_token: str
+
+
+class LogSourceCreate(BaseModel):
+    """Body of ``POST /hosts/{id}/log-sources``: a file the host's agent may follow.
+
+    ``path`` must be absolute and inside ``allowed_root`` (plan 0.7.2). The
+    containment test is ``app.security.allowlist.validate_log_path``, which
+    judges it on a path boundary and again on the resolved paths, so neither a
+    shared prefix (``/var/log-evil`` for a root of ``/var/log``) nor a symlink
+    leaving the root passes. The stored value is the path that function
+    normalises, never the raw request text.
+
+    This is the first gate. The source is pushed to the agent as a
+    ``config.sync`` frame (plan 0.4.2), and the agent re-validates the path
+    against its local ``allowed_roots`` before it opens anything.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=64)
+    path: str
+    allowed_root: str
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def _check_path(self) -> LogSourceCreate:
+        if not self.allowed_root.startswith("/"):
+            raise ValueError(_ALLOWED_ROOT_ABSOLUTE_RULE)
+        if not self.path.startswith("/"):
+            raise ValueError(_LOG_PATH_ABSOLUTE_RULE)
+        self.path = _validate_log_path(self.path, self.allowed_root)
+        return self
+
+
+class LogSourceUpdate(BaseModel):
+    """Body of ``PATCH /hosts/{id}/log-sources/{sid}``: enable, disable or repath.
+
+    The request carries no ``allowed_root`` (plan 0.7.3), so this model can judge
+    the path's shape alone: absolute, and no ``..`` segment once normalised. The
+    handler keeps the source's stored ``allowed_root`` and re-validates the
+    normalised path against it with the same allowlist function before it
+    writes, so repointing a source cannot walk it out of the root the
+    administrator granted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    path: str | None = None
+
+    @model_validator(mode="after")
+    def _check_path(self) -> LogSourceUpdate:
+        if self.path is None:
+            return self
+        if not self.path.startswith("/"):
+            raise ValueError(_LOG_PATH_ABSOLUTE_RULE)
+        # The stored root is not in the request, so containment stays the
+        # handler's check. The shape rules still run through the allowlist, with
+        # "/" as the root — every absolute path lies inside it — which keeps one
+        # implementation of absolute, no-'..' and no-NUL and normalises the path.
+        self.path = _validate_log_path(self.path, "/")
+        return self
+
+
+class LogSourceRead(BaseModel):
+    """One configured log source as the log-source endpoints return it.
+
+    ``allowed_root`` is the ``log_sources.allowed_root`` column the agent
+    re-checks before opening ``path``, echoed so the dashboard's edit form can
+    show the root a source is confined to.
+
+    ``last_seen_size`` has no database column: the handler fills it from the
+    size the agent reported for the source in its latest inventory, and it is
+    ``None`` for a host that has not reported since the source was configured.
+    """
+
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    id: int
+    name: str
+    path: str
+    allowed_root: str
+    enabled: bool
+    last_seen_size: int | None = None
+
+
+# The kind of an administrator-defined health check (``service_checks.kind``,
+# plan 0.7.2): a TCP connect, an HTTP GET or the presence of a process.
+ServiceCheckKind = Literal["tcp", "http", "process"]
+
+
+class ServiceCheckCreate(BaseModel):
+    """Body of ``POST /hosts/{id}/service-checks``: one administrator-defined check.
+
+    The kind fixes which of the remaining members are meaningful, so the
+    cross-field rules of plan 0.7.2's contract are enforced together: a ``tcp``
+    check needs a ``port`` and takes no ``path``; an ``http`` check takes an
+    optional ``path`` (which must start with ``/``) and an optional ``port``,
+    defaulting to the scheme's when absent; a ``process`` check names a process
+    and takes neither a ``port`` nor a ``path``.
+
+    These objects are pushed to the agent as a ``config.sync`` frame (plan
+    0.4.2) and the agent re-validates them before probing. Every member is a
+    bounded value — a port range, a length, a path shape with no whitespace or
+    control character — and never a command line, so a check can only ever ask
+    the agent to open a socket or an HTTP request to a name it was given.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: ServiceCheckKind
+    target: str = Field(min_length=1, max_length=255)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    path: str | None = Field(default=None, max_length=_MAX_CHECK_PATH_LENGTH)
+    interval_seconds: int = Field(default=60, ge=10, le=3600)
+
+    @field_validator("target")
+    @classmethod
+    def _check_target(cls, value: str) -> str:
+        if _FORBIDDEN_TARGET_RE.search(value):
+            raise ValueError(_TARGET_RULE)
+        return value
+
+    @model_validator(mode="after")
+    def _check_kind_members(self) -> ServiceCheckCreate:
+        if self.kind == "tcp":
+            if self.port is None:
+                raise ValueError(_TCP_PORT_RULE)
+            if self.path is not None:
+                raise ValueError(_TCP_PATH_RULE)
+        elif self.kind == "http":
+            if self.path is not None and not _HTTP_PATH_RE.fullmatch(self.path):
+                raise ValueError(_HTTP_PATH_RULE)
+        else:
+            if self.port is not None:
+                raise ValueError(_PROCESS_PORT_RULE)
+            if self.path is not None:
+                raise ValueError(_PROCESS_PATH_RULE)
+        return self
+
+
+class ServiceCheckUpdate(BaseModel):
+    """Body of ``PATCH /hosts/{id}/service-checks/{cid}``: a partial edit of one check.
+
+    Every member is optional, and a ``null`` member is told apart from an absent
+    one by ``model_dump(exclude_unset=True)``: ``{"port": null}`` clears a
+    nullable column while a body that does not mention ``port`` leaves it alone.
+    The cross-field rules cannot be judged here, because a partial body names
+    only the members it changes — the handler merges the request onto the stored
+    row and re-validates the result through :class:`ServiceCheckCreate` before
+    it writes, so a check can never end up ``tcp`` without a port.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: ServiceCheckKind | None = None
+    target: str | None = Field(default=None, min_length=1, max_length=255)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    path: str | None = Field(default=None, max_length=_MAX_CHECK_PATH_LENGTH)
+    interval_seconds: int | None = Field(default=None, ge=10, le=3600)
+
+    @field_validator("target")
+    @classmethod
+    def _check_target(cls, value: str | None) -> str | None:
+        if value is not None and _FORBIDDEN_TARGET_RE.search(value):
+            raise ValueError(_TARGET_RULE)
+        return value
+
+    @field_validator("path")
+    @classmethod
+    def _check_path(cls, value: str | None) -> str | None:
+        if value is not None and not _HTTP_PATH_RE.fullmatch(value):
+            raise ValueError(_HTTP_PATH_RULE)
+        return value
+
+
+class ServiceCheckRead(BaseModel):
+    """One administrator-defined check as the service-check endpoints return it.
+
+    The stored row maps one-for-one onto these members: ``kind`` is one of the
+    three check kinds, ``port`` and ``path`` are nullable because a ``process``
+    check has neither and an ``http`` check may name no port. The agent
+    re-validates the same object when the check is pushed to it in a
+    ``config.sync`` frame (plan 0.4.2).
+    """
+
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    id: int
+    kind: ServiceCheckKind
+    target: str
+    port: int | None = None
+    path: str | None = None
+    interval_seconds: int

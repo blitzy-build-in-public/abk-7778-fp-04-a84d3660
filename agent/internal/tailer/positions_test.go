@@ -124,14 +124,15 @@ func TestOpenPositionStoreRequiresAStateDirectory(t *testing.T) {
 	}
 }
 
-// TestOpenPositionStoreCreatesAPrivateStateDirectory covers a first run: the
-// state directory is created with the agent-only mode, no positions file is
-// written before a position moves, and the store starts empty and non-nil.
-func TestOpenPositionStoreCreatesAPrivateStateDirectory(t *testing.T) {
+// TestMissingStateDirIsCreated covers a first run whose state directory does
+// not exist yet: opening the store creates it with the agent-only mode, writes
+// no positions file until a position moves, starts empty and non-nil, and the
+// advance that follows reaches disk.
+func TestMissingStateDirIsCreated(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	dir := filepath.Join(root, "state")
+	dir := filepath.Join(root, "nested", "state")
 	clock := &positionsTestClock{now: positionsTestStart}
 
 	store := positionsNewStore(t, dir, clock)
@@ -158,6 +159,50 @@ func TestOpenPositionStoreCreatesAPrivateStateDirectory(t *testing.T) {
 	}
 	if got := store.snapshot(); got == nil || len(got) != 0 {
 		t.Errorf("snapshot() = %v, want an empty non-nil map", got)
+	}
+
+	clock.Advance(positionFlushInterval)
+	store.set("/var/log/app.log", Position{Device: 1, Inode: 2, Offset: 3})
+	if err := store.close(); err != nil {
+		t.Fatalf("close() on a store whose state dir it created: %v", err)
+	}
+	if got := positionsReadFile(t, store.path); got["/var/log/app.log"].Offset != 3 {
+		t.Errorf("persisted positions = %v, want the advance recorded", got)
+	}
+}
+
+// TestFileAndDirectoryModes pins the privacy of the position store: the state
+// directory the store creates is 0o700 and the positions file it writes is
+// 0o600, because between them they name every log path this host made readable
+// to the agent.
+func TestFileAndDirectoryModes(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "state")
+	clock := &positionsTestClock{now: positionsTestStart}
+	store := positionsNewStore(t, dir, clock)
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat state dir %s: %v", dir, err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != positionDirMode {
+		t.Errorf("state dir mode = %04o, want %04o", perm, positionDirMode)
+	}
+
+	store.set("/var/log/app.log", Position{Device: 1, Inode: 2, Offset: 3})
+	if err := store.close(); err != nil {
+		t.Fatalf("close(): %v", err)
+	}
+	fileInfo, err := os.Stat(store.path)
+	if err != nil {
+		t.Fatalf("stat positions file %s: %v", store.path, err)
+	}
+	if fileInfo.IsDir() {
+		t.Fatalf("%s is a directory, want a regular file", store.path)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != positionFileMode {
+		t.Errorf("positions file mode = %04o, want %04o", perm, positionFileMode)
 	}
 }
 
@@ -279,20 +324,16 @@ func TestOpenPositionStoreSurvivesAStaleTempItCannotRemove(t *testing.T) {
 	}
 }
 
-// TestLoadStartsEmptyOnEveryUnusablePositionsFile walks the failures load()
-// absorbs rather than returning: an absent file, an empty or blank file, JSON
-// that is not the documented object, an empty object and an unreadable file. In
-// every case the store opens empty and the next flush replaces the file with a
-// readable one.
+// TestLoadStartsEmptyOnEveryUnusablePositionsFile walks the shapes load()
+// absorbs rather than returning: an absent file, an empty or blank file and
+// JSON that is not the documented object. In every case the store opens empty
+// and the next flush replaces whatever was there with a readable file.
 func TestLoadStartsEmptyOnEveryUnusablePositionsFile(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name string
-		// obstructed marks a fixture whose unusable path is a directory, which
-		// has to be cleared before the store can write over it.
-		obstructed bool
-		setup      func(t *testing.T, path string)
+		name  string
+		setup func(t *testing.T, path string)
 	}{
 		{
 			name:  "absent",
@@ -308,12 +349,6 @@ func TestLoadStartsEmptyOnEveryUnusablePositionsFile(t *testing.T) {
 			name: "whitespace only",
 			setup: func(t *testing.T, path string) {
 				positionsWriteFile(t, path, " \n\t\n")
-			},
-		},
-		{
-			name: "corrupt JSON",
-			setup: func(t *testing.T, path string) {
-				positionsWriteFile(t, path, "{not json\n")
 			},
 		},
 		{
@@ -334,15 +369,6 @@ func TestLoadStartsEmptyOnEveryUnusablePositionsFile(t *testing.T) {
 				positionsWriteFile(t, path, "null\n")
 			},
 		},
-		{
-			name:       "unreadable",
-			obstructed: true,
-			setup: func(t *testing.T, path string) {
-				if err := os.MkdirAll(path, 0o700); err != nil {
-					t.Fatalf("create directory at %s: %v", path, err)
-				}
-			},
-		},
 	}
 
 	for _, tc := range cases {
@@ -359,12 +385,6 @@ func TestLoadStartsEmptyOnEveryUnusablePositionsFile(t *testing.T) {
 				t.Fatalf("snapshot() = %v, want an empty store after an unusable positions file", got)
 			}
 
-			if tc.obstructed {
-				if err := os.RemoveAll(path); err != nil {
-					t.Fatalf("clear the blocking directory %s: %v", path, err)
-				}
-			}
-
 			// The store is usable: the next advance is persisted over whatever
 			// was there.
 			clock.Advance(positionFlushInterval)
@@ -379,11 +399,128 @@ func TestLoadStartsEmptyOnEveryUnusablePositionsFile(t *testing.T) {
 	}
 }
 
-// TestLoadReadsStoredPositionsAndIgnoresUnknownFields proves a positions file
-// written by a later agent version stays readable: unknown fields inside a
-// record are ignored, keys are cleaned the same way set cleans them, and an
-// entry with no path is dropped.
-func TestLoadReadsStoredPositionsAndIgnoresUnknownFields(t *testing.T) {
+// TestCorruptFileRecoversEmpty covers the positions file a kill or a full disk
+// can leave behind: bytes that are not JSON at all and a JSON object cut off
+// mid-record. Neither is returned as an error — a bad offsets file must never
+// stop the agent shipping logs — so the store opens empty and the next flush
+// replaces the file atomically with a readable one.
+func TestCorruptFileRecoversEmpty(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]string{
+		"not json at all":     "not json at all\n",
+		"truncated object":    "{\n  \"/var/log/app.log\": {\"device\": 1, \"offset\": 8192",
+		"truncated mid-value": "{\"/var/log/app.log\": {\"offset\": ",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			path := positionsPath(dir)
+			positionsWriteFile(t, path, content)
+
+			clock := &positionsTestClock{now: positionsTestStart}
+			store, err := openPositionStore(dir, clock.Now, positionsDiscardLogger())
+			if err != nil {
+				t.Fatalf("openPositionStore over a corrupt positions file: %v", err)
+			}
+			if store == nil {
+				t.Fatal("openPositionStore returned a nil store beside a nil error")
+			}
+			if got := store.snapshot(); len(got) != 0 {
+				t.Fatalf("snapshot() = %v, want an empty store after a corrupt positions file", got)
+			}
+			if got, found := store.get("/var/log/app.log"); found {
+				t.Errorf("get(/var/log/app.log) = (%+v, true), want no entry recovered from a corrupt file", got)
+			}
+
+			clock.Advance(positionFlushInterval)
+			store.set("/var/log/app.log", Position{Device: 1, Inode: 2, Offset: 3})
+			if err := store.flush(true); err != nil {
+				t.Fatalf("flush(true) over a corrupt positions file: %v", err)
+			}
+			want := Position{Device: 1, Inode: 2, Offset: 3}
+			if got := positionsReadFile(t, path); got["/var/log/app.log"] != want {
+				t.Errorf("persisted positions = %v, want %+v written over the corrupt file", got, want)
+			}
+			if got := positionsTempFiles(t, dir); len(got) != 0 {
+				t.Errorf("temp files left behind after the recovery flush: %v", got)
+			}
+		})
+	}
+}
+
+// TestUnreadablePathRecoversEmpty covers a positions path that cannot be read
+// for a reason other than being absent. A directory standing where the file
+// goes fails the read however the process runs, root included, so this path is
+// covered inside a container as well as on a workstation; the mode-0000
+// sub-test covers the permission failure itself and is skipped as root, which
+// can read such a file regardless.
+func TestUnreadablePathRecoversEmpty(t *testing.T) {
+	t.Parallel()
+
+	t.Run("directory at the positions path", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		path := positionsPath(dir)
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatalf("create directory at %s: %v", path, err)
+		}
+
+		clock := &positionsTestClock{now: positionsTestStart}
+		store, err := openPositionStore(dir, clock.Now, positionsDiscardLogger())
+		if err != nil {
+			t.Fatalf("openPositionStore with a directory at the positions path: %v", err)
+		}
+		if store == nil {
+			t.Fatal("openPositionStore returned a nil store beside a nil error")
+		}
+		if got := store.snapshot(); len(got) != 0 {
+			t.Fatalf("snapshot() = %v, want an empty store when the positions path is unreadable", got)
+		}
+
+		// Clearing the obstruction lets the next flush replace it with a file.
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatalf("clear the blocking directory %s: %v", path, err)
+		}
+		clock.Advance(positionFlushInterval)
+		store.set("/var/log/app.log", Position{Offset: 5})
+		if err := store.close(); err != nil {
+			t.Fatalf("close() after clearing the obstruction: %v", err)
+		}
+		if got := positionsReadFile(t, path); got["/var/log/app.log"].Offset != 5 {
+			t.Errorf("persisted positions = %v, want the advance recorded", got)
+		}
+	})
+
+	t.Run("mode 0000 file", func(t *testing.T) {
+		t.Parallel()
+
+		if os.Geteuid() == 0 {
+			t.Skip("running as root: a mode-0000 file is readable")
+		}
+		dir := t.TempDir()
+		path := positionsPath(dir)
+		positionsWriteFile(t, path, "{\"/var/log/app.log\": {\"offset\": 8}}\n")
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatalf("chmod %s: %v", path, err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, positionFileMode) })
+
+		store := positionsNewStore(t, dir, &positionsTestClock{now: positionsTestStart})
+		if got := store.snapshot(); len(got) != 0 {
+			t.Fatalf("snapshot() = %v, want an empty store for an unreadable positions file", got)
+		}
+	})
+}
+
+// TestForwardCompatibleDecode proves a positions file written by a later agent
+// version stays readable: an unknown field inside a record is ignored, a field
+// this version knows but the file omits decodes to its zero value, keys are
+// cleaned the same way set cleans them, and an entry with no path is dropped.
+func TestForwardCompatibleDecode(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -411,8 +548,11 @@ func TestLoadReadsStoredPositionsAndIgnoresUnknownFields(t *testing.T) {
 	if got, found := store.get("/var/log//app.log"); !found || got != want {
 		t.Errorf("get(/var/log//app.log) = (%+v, %v), want the cleaned entry (%+v, true)", got, found, want)
 	}
-	if got, found := store.get("/var/log/other.log"); !found || got.Offset != 4 {
-		t.Errorf("get(/var/log/other.log) = (%+v, %v), want the second stored position", got, found)
+	// The second record names neither a fingerprint nor a size: a field the
+	// file omits has to decode to its zero value rather than reject the file.
+	wantOther := Position{Offset: 4}
+	if got, found := store.get("/var/log/other.log"); !found || got != wantOther {
+		t.Errorf("get(/var/log/other.log) = (%+v, %v), want (%+v, true)", got, found, wantOther)
 	}
 	if snap := store.snapshot(); len(snap) != 2 {
 		t.Errorf("snapshot() = %v, want exactly the two entries with a path", snap)
@@ -437,11 +577,10 @@ func TestLoadReadsStoredPositionsAndIgnoresUnknownFields(t *testing.T) {
 	}
 }
 
-// TestSetAndGetCleanPathsAndCopySnapshots covers the in-memory contract: paths
-// are cleaned to one key, an empty path is refused, a record is returned as it
-// was stored including a zero identity, and a snapshot is a copy the caller
-// cannot use to mutate the live map.
-func TestSetAndGetCleanPathsAndCopySnapshots(t *testing.T) {
+// TestSetAndGetCleanPathKeys covers the in-memory key contract: paths are
+// cleaned to one key, an empty path is refused, and a record is returned as it
+// was stored including a zero identity.
+func TestSetAndGetCleanPathKeys(t *testing.T) {
 	t.Parallel()
 
 	clock := &positionsTestClock{now: positionsTestStart}
@@ -475,32 +614,70 @@ func TestSetAndGetCleanPathsAndCopySnapshots(t *testing.T) {
 	if got := store.snapshot(); len(got) != 2 {
 		t.Errorf("snapshot() = %v, want the two named entries only", got)
 	}
+}
+
+// TestSnapshotIsACopy proves the map snapshot hands out is a copy: mutating it
+// — deleting a key, changing a value, adding one — leaves the live store
+// untouched for the next snapshot and for get, which is what lets the tailer
+// show an operator a positions view without risking the stored offsets.
+func TestSnapshotIsACopy(t *testing.T) {
+	t.Parallel()
+
+	clock := &positionsTestClock{now: positionsTestStart}
+	store := positionsNewStore(t, t.TempDir(), clock)
+
+	app := Position{Device: 3, Inode: 4, Offset: 5, Fingerprint: "fp", Size: 6}
+	other := Position{Device: 7, Inode: 8, Offset: 9, Fingerprint: "gp", Size: 10}
+	store.set("/var/log/app.log", app)
+	store.set("/var/log/other.log", other)
 
 	snap := store.snapshot()
+	if snap == nil {
+		t.Fatal("snapshot() = nil, want a map")
+	}
 	delete(snap, "/var/log/app.log")
+	snap["/var/log/other.log"] = Position{Offset: 999}
 	snap["/injected"] = Position{Offset: 1}
+
 	again := store.snapshot()
 	if len(again) != 2 {
 		t.Errorf("snapshot() after mutating a previous copy = %v, want the two stored entries", again)
 	}
-	if _, found := again["/var/log/app.log"]; !found {
-		t.Error("snapshot() lost /var/log/app.log: a snapshot must be a copy, not the live map")
+	if got := again["/var/log/app.log"]; got != app {
+		t.Errorf("snapshot()[/var/log/app.log] = %+v, want the stored %+v", got, app)
+	}
+	if got := again["/var/log/other.log"]; got != other {
+		t.Errorf("snapshot()[/var/log/other.log] = %+v, want the stored %+v", got, other)
 	}
 	if _, found := again["/injected"]; found {
 		t.Error("snapshot() carries /injected: a snapshot must be a copy, not the live map")
 	}
+	if got, found := store.get("/var/log/app.log"); !found || got != app {
+		t.Errorf("get(/var/log/app.log) = (%+v, %v) after mutating a snapshot, want (%+v, true)", got, found, app)
+	}
+	if got, found := store.get("/var/log/other.log"); !found || got != other {
+		t.Errorf("get(/var/log/other.log) = (%+v, %v) after mutating a snapshot, want (%+v, true)", got, found, other)
+	}
+	if got, found := store.get("/injected"); found || got != (Position{}) {
+		t.Errorf("get(/injected) = (%+v, %v), want (zero, false): a snapshot must not reach the live map", got, found)
+	}
 }
 
-// TestSetWritesNoMoreOftenThanTheFlushCadence proves the write amplification
-// guard: an advance inside the cadence updates the store without touching the
-// file, and the first advance past the cadence writes the whole map once.
-func TestSetWritesNoMoreOftenThanTheFlushCadence(t *testing.T) {
+// TestFlushCadenceDebounces proves the write amplification guard: an advance
+// inside the cadence updates the store without touching the file, and the
+// first advance past the cadence writes the whole map once. Rewrites are
+// detected by comparing the file's bytes against the ones the last write left,
+// which the advances would have changed, rather than by modification time,
+// which cannot tell a rewrite from a no-op on a coarse filesystem.
+func TestFlushCadenceDebounces(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	clock := &positionsTestClock{now: positionsTestStart}
 	store := positionsNewStore(t, dir, clock)
 
+	// Inside the cadence measured from opening: the first advance stays in
+	// memory and writes nothing at all.
 	store.set("/var/log/app.log", Position{Device: 1, Inode: 2, Offset: 10})
 	if _, err := os.Stat(store.path); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("positions file stat error = %v, want %v: a set inside the cadence must not write", err, fs.ErrNotExist)
@@ -515,6 +692,7 @@ func TestSetWritesNoMoreOftenThanTheFlushCadence(t *testing.T) {
 		t.Fatalf("positions file stat error = %v, want %v: the cadence has not elapsed yet", err, fs.ErrNotExist)
 	}
 
+	// The cadence elapses: this advance is the one that writes the file.
 	clock.Advance(time.Millisecond)
 	store.set("/var/log/app.log", Position{Device: 1, Inode: 2, Offset: 30})
 	info, err := os.Stat(store.path)
@@ -533,6 +711,33 @@ func TestSetWritesNoMoreOftenThanTheFlushCadence(t *testing.T) {
 	}
 	if got := positionsTempFiles(t, dir); len(got) != 0 {
 		t.Errorf("temp files left behind after a flush: %v", got)
+	}
+
+	// Two advances inside the next cadence must leave the file byte for byte as
+	// the last write left it. Both advances differ from what is on disk, so a
+	// rewrite would be visible here.
+	written, err := os.ReadFile(store.path)
+	if err != nil {
+		t.Fatalf("read positions file after the cadence write: %v", err)
+	}
+	clock.Advance(positionFlushInterval - time.Millisecond)
+	store.set("/var/log/app.log", Position{Device: 1, Inode: 2, Offset: 40})
+	store.set("/var/log/other.log", Position{Device: 3, Inode: 4, Offset: 50})
+	if got, err := os.ReadFile(store.path); err != nil {
+		t.Fatalf("read positions file inside the cadence: %v", err)
+	} else if string(got) != string(written) {
+		t.Errorf("positions file was rewritten inside the cadence:\ngot:\n%s\nwant:\n%s", got, written)
+	}
+
+	// Past the cadence the next advance persists both advances.
+	clock.Advance(time.Millisecond)
+	store.set("/var/log/app.log", Position{Device: 1, Inode: 2, Offset: 60})
+	decoded = positionsReadFile(t, store.path)
+	if got := decoded["/var/log/app.log"]; got.Offset != 60 {
+		t.Errorf("stored position past the cadence = %+v, want offset 60", got)
+	}
+	if _, found := decoded["/var/log/other.log"]; !found {
+		t.Errorf("stored positions past the cadence = %v, want the path the throttled set added", decoded)
 	}
 }
 
@@ -561,16 +766,21 @@ func TestSetOnAZeroStoreInitialisesItsMap(t *testing.T) {
 	}
 }
 
-// TestRemoveForgetsOnlyTheNamedPath covers removal: one key goes, the rest
-// stay, an absent path and an empty path change nothing, and the removal
-// reaches disk at the next flush because it is subject to the same cadence as a
-// set.
-func TestRemoveForgetsOnlyTheNamedPath(t *testing.T) {
+// TestRemoveAndUnknownPaths covers removal and the paths that were never
+// stored: an unset path reads as no position, one removed key goes while the
+// rest stay, the removal reaches disk at the next flush because it is subject
+// to the same cadence as a set, and removing an absent or empty path changes
+// nothing.
+func TestRemoveAndUnknownPaths(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	clock := &positionsTestClock{now: positionsTestStart}
 	store := positionsNewStore(t, dir, clock)
+
+	if got, found := store.get("/var/log/never-stored.log"); found || got != (Position{}) {
+		t.Errorf("get(/var/log/never-stored.log) = (%+v, %v), want (zero, false) for an unset path", got, found)
+	}
 
 	clock.Advance(positionFlushInterval)
 	store.set("/var/log/app.log", Position{Offset: 1})
@@ -593,8 +803,26 @@ func TestRemoveForgetsOnlyTheNamedPath(t *testing.T) {
 		t.Errorf("positions file after a throttled remove = %v, want the previous content", got)
 	}
 
+	// The first flush past the cadence persists the absence.
+	clock.Advance(positionFlushInterval)
+	if err := store.flush(false); err != nil {
+		t.Fatalf("flush(false) after the cadence: %v", err)
+	}
+	decoded := positionsReadFile(t, store.path)
+	if len(decoded) != 1 {
+		t.Fatalf("positions file after the flush = %v, want the removed entry gone", decoded)
+	}
+	if _, found := decoded["/var/log/other.log"]; !found {
+		t.Error("positions file lost /var/log/other.log across the removal of another path")
+	}
+
+	// Removing a path that was never stored, and removing the empty path that
+	// names no file, are no-ops: nothing is deleted and the store stays clean.
 	store.remove("/var/log/absent.log")
 	store.remove("")
+	if store.dirty {
+		t.Error("store is dirty after removing paths it never held, so a write would follow for nothing")
+	}
 	if got := store.snapshot(); len(got) != 1 {
 		t.Errorf("snapshot() = %v, want only the surviving entry", got)
 	}
@@ -602,12 +830,8 @@ func TestRemoveForgetsOnlyTheNamedPath(t *testing.T) {
 	if err := store.close(); err != nil {
 		t.Fatalf("close(): %v", err)
 	}
-	decoded := positionsReadFile(t, store.path)
-	if len(decoded) != 1 {
-		t.Errorf("positions file after close = %v, want the removed entry gone", decoded)
-	}
-	if _, found := decoded["/var/log/other.log"]; !found {
-		t.Error("positions file lost /var/log/other.log across the removal of another path")
+	if got := positionsReadFile(t, store.path); len(got) != 1 {
+		t.Errorf("positions file after close = %v, want the removed entry gone", got)
 	}
 }
 
@@ -681,12 +905,104 @@ func TestCloseForcesThePendingWrite(t *testing.T) {
 	}
 }
 
-// TestCloseReportsAFailedWriteAndKeepsTheStoreDirty covers the failure path of
-// the atomic write: with a directory standing where the positions file goes the
-// rename cannot land, so close reports the error, nothing is left behind, the
-// in-memory position still stands and a second close tries again because the
-// store stays dirty.
-func TestCloseReportsAFailedWriteAndKeepsTheStoreDirty(t *testing.T) {
+// TestFlushLeavesNoTempFileBehind pins the shape of the whole-file write: one
+// forced flush over three positions leaves the state directory holding exactly
+// the positions file — never a temporary sibling from the atomic write — and
+// every field of every record survives the flat path to Position object the
+// file is documented to be.
+func TestFlushLeavesNoTempFileBehind(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clock := &positionsTestClock{now: positionsTestStart}
+	store := positionsNewStore(t, dir, clock)
+
+	want := map[string]Position{
+		"/var/log/app.log":         {Device: 2049, Inode: 11, Offset: 128, Fingerprint: "aaaa", Size: 256},
+		"/var/log/access.log":      {Device: 2049, Inode: 12, Offset: 4096, Fingerprint: "bbbb", Size: 8192},
+		"/var/log/nginx/error.log": {Device: 2049, Inode: 13, Offset: 7, Fingerprint: "cccc", Size: 64},
+	}
+	for path, p := range want {
+		store.set(path, p)
+	}
+	if err := store.flush(true); err != nil {
+		t.Fatalf("flush(true): %v", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("list state dir %s: %v", dir, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{positionsFileName}) {
+		t.Errorf("state dir holds %v, want exactly [%s]", names, positionsFileName)
+	}
+	if got := positionsTempFiles(t, dir); len(got) != 0 {
+		t.Errorf("temp files left behind after the flush: %v", got)
+	}
+
+	decoded := positionsReadFile(t, positionsPath(dir))
+	if len(decoded) != len(want) {
+		t.Fatalf("positions file holds %d entries, want %d: %v", len(decoded), len(want), decoded)
+	}
+	for path, p := range want {
+		got, found := decoded[path]
+		if !found {
+			t.Errorf("positions file is missing %s", path)
+			continue
+		}
+		if got != p {
+			t.Errorf("positions file entry %s = %+v, want %+v", path, got, p)
+		}
+	}
+}
+
+// TestResumeAtStoredOffset proves the contract a restart depends on: once the
+// store is closed, opening it again over the same state directory returns the
+// record that was stored, field for field. Without that a restarted agent
+// cannot tell where it stopped and re-ships the whole file.
+func TestResumeAtStoredOffset(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clock := &positionsTestClock{now: positionsTestStart}
+	store := positionsNewStore(t, dir, clock)
+
+	want := Position{
+		Device:      2049,
+		Inode:       123456,
+		Offset:      8192,
+		Fingerprint: "0123456789abcdef",
+		Size:        16384,
+	}
+	store.set("/var/log/app.log", want)
+	if err := store.close(); err != nil {
+		t.Fatalf("close(): %v", err)
+	}
+
+	reopened := positionsNewStore(t, dir, clock)
+	got, found := reopened.get("/var/log/app.log")
+	if !found {
+		t.Fatalf("get(/var/log/app.log) after reopening the store found nothing, want %+v", want)
+	}
+	if got != want {
+		t.Errorf("get(/var/log/app.log) after reopening = %+v, want %+v", got, want)
+	}
+	if snap := reopened.snapshot(); len(snap) != 1 || snap["/var/log/app.log"] != want {
+		t.Errorf("snapshot() after reopening = %v, want the one stored record %+v", snap, want)
+	}
+}
+
+// TestFlushErrorIsReturnedNotPanicked covers the failure path of the atomic
+// write: with a directory standing where the positions file goes the rename
+// cannot land, so flush(true) and close hand back a wrapped error instead of
+// panicking, nothing is left behind, the in-memory position still stands and
+// the store stays dirty so a later flush after the condition clears lands it.
+func TestFlushErrorIsReturnedNotPanicked(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -712,6 +1028,17 @@ func TestCloseReportsAFailedWriteAndKeepsTheStoreDirty(t *testing.T) {
 		t.Errorf("temp files left behind after a failed write: %v", got)
 	}
 
+	// set discarded its error; flush(true) returns the same failure to a caller
+	// that can act on it, and leaves the store dirty to be retried.
+	if err := store.flush(true); err == nil {
+		t.Fatal("flush(true) over a blocking directory = nil, want the write error")
+	} else if !strings.Contains(err.Error(), positionsFileName) {
+		t.Errorf("flush(true) error = %q, want it to name %s", err, positionsFileName)
+	}
+	if !store.dirty {
+		t.Error("store became clean after a failed flush(true)")
+	}
+
 	for i := 1; i <= 2; i++ {
 		err := store.close()
 		if err == nil {
@@ -725,15 +1052,21 @@ func TestCloseReportsAFailedWriteAndKeepsTheStoreDirty(t *testing.T) {
 		}
 	}
 
-	// Once the obstruction is gone the retry lands the pending position.
+	// Once the obstruction is gone a later flush lands the pending position.
 	if err := os.Remove(store.path); err != nil {
 		t.Fatalf("remove blocking directory: %v", err)
 	}
-	if err := store.close(); err != nil {
-		t.Fatalf("close() after removing the obstruction: %v", err)
+	if err := store.flush(true); err != nil {
+		t.Fatalf("flush(true) after removing the obstruction: %v", err)
+	}
+	if store.dirty {
+		t.Error("store is still dirty after a successful flush")
 	}
 	if got := positionsReadFile(t, store.path); got["/var/log/app.log"].Offset != 21 {
 		t.Errorf("persisted positions = %v, want the pending offset 21", got)
+	}
+	if err := store.close(); err != nil {
+		t.Errorf("close() after the flush succeeded = %v, want nil", err)
 	}
 }
 

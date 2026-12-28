@@ -1,0 +1,1402 @@
+/**
+ * Fleetview dashboard data access: every read hook and every mutation the SPA
+ * uses, over TanStack Query (`@tanstack/react-query` 5.x, plan 0.5.4).
+ *
+ * Screens never call `request` themselves, never keep server data in component
+ * state and never pick a poll cadence of their own: endpoint paths come from
+ * the API table in plan 0.7.3, cadences from the per-surface delivery table in
+ * plan 0.4.5, and server state is owned by TanStack Query alone (plan 0.14.1).
+ * `hooks/useStream.ts` invalidates query keys on push; every mutation here
+ * invalidates the keys its write affects; nothing writes a server row into the
+ * cache by hand.
+ *
+ * Conventions this module keeps:
+ * - One hook per endpoint, no composite hooks: a screen that needs two reads
+ *   calls two hooks.
+ * - Paths are `/api/v1`-relative (`/hosts`), because `client.ts` adds the
+ *   prefix. Every path segment interpolated from a variable passes through
+ *   `seg()`, which URL-encodes it.
+ * - Hook arguments are camelCase; the wire is snake_case. The API's parameter
+ *   names (`host_id`, `source_id`, `user_id`, `host_ids`, `include_external`,
+ *   `all`, `level`, `q`, `limit`, `cursor`, `from`, `to`, `target`, `family`)
+ *   are written as literals at each call site — a camelCase parameter name
+ *   reaching the wire is the one silent bug this file can have.
+ * - Reads return `UseQueryResult<T, ApiRequestError>` and mutations
+ *   `UseMutationResult<T, ApiRequestError, TVariables>`. `ApiRequestError`
+ *   already carries `status`, `code`, `details` and `retryAfterSeconds`, so
+ *   nothing here wraps or re-shapes it.
+ * - Nothing here imports `react`, `hooks/*`, `components/*` or `features/*`:
+ *   this module sits below all of them, and importing upward would invert the
+ *   `api` -> `hooks` -> `features` generation order.
+ * - No secret enters a query key or a cache entry: a key holds ids and filters
+ *   only, and the two one-time agent tokens live in mutation results the
+ *   caller shows once.
+ */
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
+import type {
+  QueryClient,
+  UseMutationResult,
+  UseQueryResult,
+} from '@tanstack/react-query';
+
+import { request, streamNdjson } from './client';
+import type { ApiRequestError } from './client';
+import type {
+  AgentTokenResponse,
+  AlertAckRequest,
+  AlertInstance,
+  AlertResolveRequest,
+  AlertRule,
+  AlertRuleCreateRequest,
+  AlertRuleOverride,
+  AlertRuleOverridePutRequest,
+  AlertRuleUpdateRequest,
+  AlertRuleWithOverrides,
+  AlertSilenceRequest,
+  AlertState,
+  AlertWithContext,
+  AuditFilters,
+  ChannelStatus,
+  Container,
+  ContainerAction,
+  ContainerActionResponse,
+  Deployment,
+  DeploymentAccepted,
+  DeploymentCreateRequest,
+  DeploymentFilters,
+  DeploymentTarget,
+  HealthReport,
+  HostAction,
+  HostCreateRequest,
+  HostCreated,
+  HostDetailResponse,
+  HostStatus,
+  HostSummary,
+  HostUpdateRequest,
+  ImagePullFrame,
+  Incident,
+  LogSearchParams,
+  LogSearchResponse,
+  LogSource,
+  LogSourceCreateRequest,
+  LogSourceUpdateRequest,
+  MetricFamily,
+  MetricResponse,
+  RollbackRequest,
+  RollbackResponse,
+  ServiceCheck,
+  ServiceCheckCreateRequest,
+  ServiceCheckUpdateRequest,
+  ServiceHealthResponse,
+  ServiceQueryParams,
+  ServiceWithStatus,
+  SlaReportResponse,
+  TerminalSession,
+  TopologySnapshot,
+  UptimeResponse,
+  User,
+  UserCreateRequest,
+  UserUpdateRequest,
+} from './types';
+
+/* ============================================================================
+ * Hook argument types
+ * ========================================================================== */
+
+/** Filters of `GET /api/v1/hosts` (plan 0.7.3); the wire names are the same. */
+export interface HostFilters {
+  label?: string;
+  status?: HostStatus;
+}
+
+/**
+ * Filters of `GET /api/v1/alerts`. `host_id` and the window bounds keep the
+ * API's own names because they are sent verbatim as the query string.
+ */
+export interface AlertFilters {
+  state?: AlertState;
+  host_id?: string;
+  from?: string;
+  to?: string;
+}
+
+/** An ISO-8601 `from`/`to` window, as every range-scoped read takes it. */
+export interface TimeWindow {
+  from: string;
+  to: string;
+}
+
+/**
+ * Caller-side suppression for any read hook: `enabled: false` holds the
+ * request back on top of the hook's own id guard, for a tab or panel that is
+ * mounted while hidden. Omit it and the hook's own guard decides.
+ */
+export interface QueryOptions {
+  enabled?: boolean;
+}
+
+/**
+ * Options of `useContainers`. `all` defaults to true, because an operator has
+ * to see a stopped container — it is the state they are usually looking for.
+ */
+export interface ContainersOptions extends QueryOptions {
+  all?: boolean;
+}
+
+/**
+ * Parameters of `useHostMetrics`. `rangeKey` identifies the selected range
+ * (`hooks/useMetricRange.ts` supplies its `range`) and is the only part of the
+ * window that enters the query key, so advancing `to` with the report interval
+ * refetches the same cache entry instead of creating a new one.
+ */
+export interface HostMetricParams {
+  family: MetricFamily;
+  from: string;
+  to: string;
+  rangeKey: string;
+}
+
+/**
+ * Response of `POST /api/v1/alerts/{id}/ack`, `/resolve` and `/silence`: the
+ * alert instance after the transition (plan 0.7.3).
+ */
+export interface AlertInstanceResponse {
+  instance: AlertInstance;
+}
+
+/** Response of `POST /api/v1/alert-rules` and `PATCH /api/v1/alert-rules/{id}`. */
+export interface AlertRuleResponse {
+  rule: AlertRule;
+}
+
+/** Response of `PUT /api/v1/alert-rules/{id}/overrides/{host_id}`. */
+export interface AlertRuleOverrideResponse {
+  override: AlertRuleOverride;
+}
+
+/** Response of `POST /api/v1/users` and `PATCH /api/v1/users/{id}`. */
+export interface UserResponse {
+  user: User;
+}
+
+/** Response of `PATCH /api/v1/hosts/{id}`. */
+export interface HostResponse {
+  host: HostSummary;
+}
+
+/** Response of `POST` and `PATCH` on `/api/v1/hosts/{id}/log-sources`. */
+export interface LogSourceResponse {
+  source: LogSource;
+}
+
+/** Response of `POST` and `PATCH` on `/api/v1/hosts/{id}/service-checks`. */
+export interface ServiceCheckResponse {
+  check: ServiceCheck;
+}
+
+/* ============================================================================
+ * Query keys
+ * ========================================================================== */
+
+/**
+ * Every query key in the dashboard, produced in one place.
+ *
+ * Two properties this object guarantees, because `hooks/useStream.ts` and the
+ * mutations below rely on them:
+ *
+ * 1. `['host', hostId]` is a prefix of the metrics, containers, log-source,
+ *    service-check and deployment-target keys, and `['hosts']` is the root of
+ *    the fleet list. Invalidating `queryKeys.host(id)` therefore refreshes a
+ *    host's whole subtree, which is what the `host.status` and `action.result`
+ *    stream envelopes need, and invalidating `['hosts']` reaches every
+ *    filtered fleet list.
+ * 2. `['deployment', id]` is a distinct root, not `['deployments', id]`,
+ *    because `useStream.ts` invalidates that literal for a `deployment.status`
+ *    envelope while `['deployments']` covers the list. Both are produced
+ *    exactly as written.
+ *
+ * The prefixes `['hosts']`, `['host', id]`, `['alerts']`, `['services']`,
+ * `['deployments']` and `['deployment', id]` are the literals the stream hook
+ * invalidates by; no key here may start with anything else for those surfaces.
+ */
+export const queryKeys = {
+  hosts: (filters?: HostFilters) => ['hosts', filters ?? null] as const,
+  host: (hostId: string) => ['host', hostId] as const,
+  hostMetrics: (hostId: string, family: MetricFamily, rangeKey: string) =>
+    ['host', hostId, 'metrics', family, rangeKey] as const,
+  hostContainers: (hostId: string, all: boolean) => ['host', hostId, 'containers', all] as const,
+  hostLogSources: (hostId: string) => ['host', hostId, 'log-sources'] as const,
+  hostServiceChecks: (hostId: string) => ['host', hostId, 'service-checks'] as const,
+  hostDeploymentTargets: (hostId: string) => ['host', hostId, 'deployment-targets'] as const,
+  services: (params?: ServiceQueryParams) => ['services', params ?? null] as const,
+  // `Service.id` is a numeric row id on the wire (types.ts), so the id segment
+  // accepts either form: a number from a loaded service, a string from a URL.
+  serviceHealth: (serviceId: number | string, window: TimeWindow) =>
+    ['services', serviceId, 'health', window] as const,
+  alertRules: () => ['alertRules'] as const,
+  alerts: (filters?: AlertFilters) => ['alerts', filters ?? null] as const,
+  topology: (includeExternal: boolean) => ['topology', includeExternal] as const,
+  deployments: (filters?: DeploymentFilters) => ['deployments', filters ?? null] as const,
+  // Distinct root from `['deployments']`: the stream hook invalidates
+  // `['deployment', id]` verbatim for one deployment's status.
+  deployment: (deploymentId: number | string) => ['deployment', deploymentId] as const,
+  logs: (params: LogSearchParams) => ['logs', params] as const,
+  uptime: (params: TimeWindow & { host_id?: string }) => ['uptime', params] as const,
+  sla: (params: TimeWindow & { host_ids?: string[]; target: number }) => ['sla', params] as const,
+  incidents: (params: TimeWindow & { host_id?: string }) => ['incidents', params] as const,
+  audit: (filters?: AuditFilters) => ['audit', filters ?? null] as const,
+  users: () => ['users'] as const,
+  systemHealth: () => ['system', 'health'] as const,
+  channelStatus: () => ['settings', 'channels'] as const,
+} as const;
+
+/**
+ * Prefix roots used when a mutation invalidates a whole surface. Each equals
+ * the first segment of its `queryKeys` entry, so TanStack Query's default
+ * prefix matching reaches every filtered key beneath it.
+ */
+const HOSTS_ROOT = ['hosts'] as const;
+const ALERTS_ROOT = ['alerts'] as const;
+const ALERT_RULES_ROOT = ['alertRules'] as const;
+const DEPLOYMENTS_ROOT = ['deployments'] as const;
+const SERVICES_ROOT = ['services'] as const;
+const USERS_ROOT = ['users'] as const;
+
+/* ============================================================================
+ * Request helpers
+ * ========================================================================== */
+
+/* ============================================================================
+ * Poll cadences (plan 0.4.5)
+ *
+ * One constant per surface the delivery table names: a cadence written at two
+ * call sites is two chances to drift from the table. A surface the plan pushes
+ * at carries its interval commented as a fallback, so it is not "optimised"
+ * away.
+ * ========================================================================== */
+
+/** Fleet rows: push is primary, this is the fallback poll (plan 0.4.5). */
+const FLEET_FALLBACK_POLL_MS = 15_000;
+/** Host detail: push with the same 15 s fallback (plan 0.4.5). */
+const HOST_DETAIL_POLL_MS = 15_000;
+/** Charts: one report interval, so data is at most 30 s old (plan 0.4.5). */
+const CHART_POLL_MS = 30_000;
+/** Container list: 15 s plus immediate invalidation after an action. */
+const CONTAINER_POLL_MS = 15_000;
+/** Services: push on `host:<id>` plus a 30 s poll (plan 0.4.5). */
+const SERVICES_POLL_MS = 30_000;
+/** Alerts: push on topic `alerts` plus a 30 s poll (plan 0.4.5). */
+const ALERTS_POLL_MS = 30_000;
+/** Topology: 30 s server-side snapshot poll (plan 0.4.5). */
+const TOPOLOGY_POLL_MS = 30_000;
+/** Deployment progress: 10 s only while a row is running (plan 0.4.5). */
+const ACTIVE_DEPLOYMENT_POLL_MS = 10_000;
+
+/** A value a query string may carry; arrays repeat the key once per item. */
+type QueryParamValue = string | number | boolean | undefined | null | string[];
+
+/**
+ * Encode one interpolated path segment. Every id that reaches a path — host,
+ * container, service, alert, rule, user, deployment, log source, check — goes
+ * through here, so no value can add a path segment or a query parameter.
+ */
+function seg(value: string | number): string {
+  return encodeURIComponent(String(value));
+}
+
+/**
+ * Build the query string of a request from the API's own (snake_case)
+ * parameter names.
+ *
+ * `undefined`, `null` and the empty string are omitted, arrays repeat the key
+ * once per non-empty item (`host_ids=a&host_ids=b`), and both keys and values
+ * are URL-encoded. The result is `''` when nothing is left, otherwise it
+ * starts with `?`, so a call site appends it directly to a path.
+ */
+function toQueryString(params: Record<string, QueryParamValue>): string {
+  const pairs: string[] = [];
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null) {
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item === '') {
+          continue;
+        }
+        pairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(item)}`);
+      }
+      continue;
+    }
+    const text = typeof value === 'string' ? value : String(value);
+    if (text === '') {
+      continue;
+    }
+    pairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(text)}`);
+  }
+  return pairs.length === 0 ? '' : `?${pairs.join('&')}`;
+}
+
+/**
+ * Whether an id-scoped read may run: the id must be present, because a route
+ * transition can render a screen once before its parameter exists, and the
+ * caller must not have suppressed the hook.
+ */
+function isReadEnabled(id: string | number, options?: QueryOptions): boolean {
+  const idPresent = typeof id === 'number' ? Number.isFinite(id) : id !== '';
+  return idPresent && options?.enabled !== false;
+}
+
+/**
+ * Invalidate every listed key prefix and resolve once the refetches the
+ * invalidation triggered have settled. Mutations return this from `onSuccess`,
+ * so a caller awaiting `mutateAsync` observes the affected reads refreshed
+ * rather than merely marked stale.
+ */
+function invalidate(
+  queryClient: QueryClient,
+  keys: readonly (readonly unknown[])[],
+): Promise<void> {
+  return Promise.all(keys.map((queryKey) => queryClient.invalidateQueries({ queryKey }))).then(
+    () => undefined,
+  );
+}
+
+/* ============================================================================
+ * Read hooks — fleet and hosts
+ * ========================================================================== */
+
+/**
+ * The fleet list (`GET /api/v1/hosts`).
+ *
+ * Push on topic `fleet` is the primary update path; the 15 s poll is the
+ * fallback for a dropped stream (plan 0.4.5), so it stays even though the
+ * stream refreshes the list immediately.
+ */
+export function useHosts(
+  filters?: HostFilters,
+  options?: QueryOptions,
+): UseQueryResult<HostSummary[], ApiRequestError> {
+  return useQuery<HostSummary[], ApiRequestError>({
+    queryKey: queryKeys.hosts(filters),
+    queryFn: ({ signal }) =>
+      request<HostSummary[]>(
+        `/hosts${toQueryString({ label: filters?.label, status: filters?.status })}`,
+        { signal },
+      ),
+    enabled: options?.enabled !== false,
+    refetchInterval: FLEET_FALLBACK_POLL_MS,
+  });
+}
+
+/**
+ * One host's detail summary (`GET /api/v1/hosts/{id}`): the host row, its
+ * counts and its newest sample per metric family. 15 s poll with a pushed
+ * refresh, per the fleet row of plan 0.4.5.
+ */
+export function useHost(
+  hostId: string,
+  options?: QueryOptions,
+): UseQueryResult<HostDetailResponse, ApiRequestError> {
+  return useQuery<HostDetailResponse, ApiRequestError>({
+    queryKey: queryKeys.host(hostId),
+    queryFn: ({ signal }) =>
+      request<HostDetailResponse>(`/hosts/${seg(hostId)}`, { signal }),
+    enabled: isReadEnabled(hostId, options),
+    refetchInterval: HOST_DETAIL_POLL_MS,
+  });
+}
+
+/**
+ * Chart series for one host and metric family (`GET /api/v1/hosts/{id}/metrics`).
+ *
+ * Only `family`, `from` and `to` reach the wire: the server picks the
+ * resolution from the window (raw <= 6h, 5m <= 30d, 1h beyond, plan 0.4.4), so
+ * no `step`, `bucket` or `resolution` parameter may ever be sent from here.
+ * The 30 s poll is one report interval (plan 0.4.5, N5), and
+ * `keepPreviousData` keeps the current chart on screen while a newly chosen
+ * range loads — the only place in this file that keeps previous data, because
+ * a chart that blanks reads as an outage while a table of another host's rows
+ * would be misleading.
+ */
+export function useHostMetrics(
+  hostId: string,
+  params: HostMetricParams,
+  options?: QueryOptions,
+): UseQueryResult<MetricResponse, ApiRequestError> {
+  return useQuery<MetricResponse, ApiRequestError>({
+    queryKey: queryKeys.hostMetrics(hostId, params.family, params.rangeKey),
+    queryFn: ({ signal }) =>
+      request<MetricResponse>(
+        `/hosts/${seg(hostId)}/metrics${toQueryString({
+          family: params.family,
+          from: params.from,
+          to: params.to,
+        })}`,
+        { signal },
+      ),
+    enabled: isReadEnabled(hostId, options),
+    refetchInterval: CHART_POLL_MS,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/**
+ * Container inventory for one host (`GET /api/v1/hosts/{id}/containers`).
+ *
+ * `all` defaults to true so stopped containers are listed alongside running
+ * ones (plan 0.4.5); the 15 s poll covers drift and every container action
+ * invalidates the key immediately.
+ */
+export function useContainers(
+  hostId: string,
+  options?: ContainersOptions,
+): UseQueryResult<Container[], ApiRequestError> {
+  const all = options?.all ?? true;
+  return useQuery<Container[], ApiRequestError>({
+    queryKey: queryKeys.hostContainers(hostId, all),
+    queryFn: ({ signal }) =>
+      request<Container[]>(`/hosts/${seg(hostId)}/containers${toQueryString({ all })}`, {
+        signal,
+      }),
+    enabled: isReadEnabled(hostId, options),
+    refetchInterval: CONTAINER_POLL_MS,
+  });
+}
+
+/* ============================================================================
+ * Read hooks — host configuration (no polling: edited by an admin)
+ * ========================================================================== */
+
+/** Configured log sources of a host (`GET /api/v1/hosts/{id}/log-sources`). */
+export function useLogSources(
+  hostId: string,
+  options?: QueryOptions,
+): UseQueryResult<LogSource[], ApiRequestError> {
+  return useQuery<LogSource[], ApiRequestError>({
+    queryKey: queryKeys.hostLogSources(hostId),
+    queryFn: ({ signal }) =>
+      request<LogSource[]>(`/hosts/${seg(hostId)}/log-sources`, { signal }),
+    enabled: isReadEnabled(hostId, options),
+  });
+}
+
+/** Administrator-defined health checks of a host (`GET .../service-checks`). */
+export function useServiceChecks(
+  hostId: string,
+  options?: QueryOptions,
+): UseQueryResult<ServiceCheck[], ApiRequestError> {
+  return useQuery<ServiceCheck[], ApiRequestError>({
+    queryKey: queryKeys.hostServiceChecks(hostId),
+    queryFn: ({ signal }) =>
+      request<ServiceCheck[]>(`/hosts/${seg(hostId)}/service-checks`, { signal }),
+    enabled: isReadEnabled(hostId, options),
+  });
+}
+
+/** Deployment targets of a host (`GET .../deployment-targets`). */
+export function useDeploymentTargets(
+  hostId: string,
+  options?: QueryOptions,
+): UseQueryResult<DeploymentTarget[], ApiRequestError> {
+  return useQuery<DeploymentTarget[], ApiRequestError>({
+    queryKey: queryKeys.hostDeploymentTargets(hostId),
+    queryFn: ({ signal }) =>
+      request<DeploymentTarget[]>(`/hosts/${seg(hostId)}/deployment-targets`, { signal }),
+    enabled: isReadEnabled(hostId, options),
+  });
+}
+
+/* ============================================================================
+ * Read hooks — services, alerts, topology
+ * ========================================================================== */
+
+/**
+ * Discovered services (`GET /api/v1/services`), optionally scoped to a host or
+ * a signature. Push on `host:<id>` carries health changes; the 30 s poll is
+ * the cadence plan 0.4.5 pairs it with.
+ */
+export function useServices(
+  params?: ServiceQueryParams,
+  options?: QueryOptions,
+): UseQueryResult<ServiceWithStatus[], ApiRequestError> {
+  return useQuery<ServiceWithStatus[], ApiRequestError>({
+    queryKey: queryKeys.services(params),
+    queryFn: ({ signal }) =>
+      request<ServiceWithStatus[]>(
+        `/services${toQueryString({
+          host_id: params?.host_id,
+          signature: params?.signature,
+        })}`,
+        { signal },
+      ),
+    enabled: options?.enabled !== false,
+    refetchInterval: SERVICES_POLL_MS,
+  });
+}
+
+/**
+ * One service's health history (`GET /api/v1/services/{id}/health`). On
+ * demand: the history panel opens with a chosen window, so there is no poll.
+ */
+export function useServiceHealth(
+  serviceId: number | string,
+  window: TimeWindow,
+  options?: QueryOptions,
+): UseQueryResult<ServiceHealthResponse, ApiRequestError> {
+  return useQuery<ServiceHealthResponse, ApiRequestError>({
+    queryKey: queryKeys.serviceHealth(serviceId, window),
+    queryFn: ({ signal }) =>
+      request<ServiceHealthResponse>(
+        `/services/${seg(serviceId)}/health${toQueryString({ from: window.from, to: window.to })}`,
+        { signal },
+      ),
+    enabled: isReadEnabled(serviceId, options),
+  });
+}
+
+/** Alert rules with their per-host overrides (`GET /api/v1/alert-rules`). */
+export function useAlertRules(
+  options?: QueryOptions,
+): UseQueryResult<AlertRuleWithOverrides[], ApiRequestError> {
+  return useQuery<AlertRuleWithOverrides[], ApiRequestError>({
+    queryKey: queryKeys.alertRules(),
+    queryFn: ({ signal }) =>
+      request<AlertRuleWithOverrides[]>('/alert-rules', { signal }),
+    enabled: options?.enabled !== false,
+  });
+}
+
+/**
+ * Alert instances with their rule and host (`GET /api/v1/alerts`).
+ *
+ * Push on topic `alerts` is primary; the 30 s poll is the fallback plan 0.4.5
+ * pairs with it, so an alert transition reaches the page either way.
+ */
+export function useAlerts(
+  filters?: AlertFilters,
+  options?: QueryOptions,
+): UseQueryResult<AlertWithContext[], ApiRequestError> {
+  return useQuery<AlertWithContext[], ApiRequestError>({
+    queryKey: queryKeys.alerts(filters),
+    queryFn: ({ signal }) =>
+      request<AlertWithContext[]>(
+        `/alerts${toQueryString({
+          state: filters?.state,
+          host_id: filters?.host_id,
+          from: filters?.from,
+          to: filters?.to,
+        })}`,
+        { signal },
+      ),
+    enabled: options?.enabled !== false,
+    refetchInterval: ALERTS_POLL_MS,
+  });
+}
+
+/**
+ * The topology snapshot (`GET /api/v1/topology`): hosts, established
+ * connections and open ports, rebuilt server-side every 30 s (plan 0.4.5).
+ */
+export function useTopology(
+  includeExternal = false,
+  options?: QueryOptions,
+): UseQueryResult<TopologySnapshot, ApiRequestError> {
+  return useQuery<TopologySnapshot, ApiRequestError>({
+    queryKey: queryKeys.topology(includeExternal),
+    queryFn: ({ signal }) =>
+      request<TopologySnapshot>(
+        `/topology${toQueryString({ include_external: includeExternal })}`,
+        { signal },
+      ),
+    enabled: options?.enabled !== false,
+    refetchInterval: TOPOLOGY_POLL_MS,
+  });
+}
+
+
+/* ============================================================================
+ * Read hooks — deployments
+ * ========================================================================== */
+
+/**
+ * Deployment history (`GET /api/v1/deployments`).
+ *
+ * Plan 0.4.5 polls an active deployment every 10 s and pushes its progress on
+ * topic `deploy:<deployment_id>`; a finished history must not poll at all, so
+ * the interval is conditional on a row still being `running`.
+ */
+export function useDeployments(
+  filters?: DeploymentFilters,
+  options?: QueryOptions,
+): UseQueryResult<Deployment[], ApiRequestError> {
+  return useQuery<Deployment[], ApiRequestError>({
+    queryKey: queryKeys.deployments(filters),
+    queryFn: ({ signal }) =>
+      request<Deployment[]>(
+        `/deployments${toQueryString({
+          host_id: filters?.host_id,
+          status: filters?.status,
+          from: filters?.from,
+          to: filters?.to,
+        })}`,
+        { signal },
+      ),
+    enabled: options?.enabled !== false,
+    refetchInterval: (query) =>
+      query.state.data?.some((deployment) => deployment.status === 'running')
+        ? ACTIVE_DEPLOYMENT_POLL_MS
+        : false,
+  });
+}
+
+/* ============================================================================
+ * Read hooks — logs
+ * ========================================================================== */
+
+/**
+ * Log search (`GET /api/v1/logs`), ordered `ts DESC, id DESC` by the backend.
+ *
+ * On demand only: `params === null` holds the query back until the operator
+ * submits a search. `cursor` is opaque — the previous page's `next_cursor`
+ * passed back verbatim — and is never built or parsed here.
+ */
+export function useLogSearch(
+  params: LogSearchParams | null,
+  options?: QueryOptions,
+): UseQueryResult<LogSearchResponse, ApiRequestError> {
+  const path =
+    params === null
+      ? '/logs'
+      : `/logs${toQueryString({
+          host_id: params.host_id,
+          source_id: params.source_id,
+          q: params.q,
+          level: params.level,
+          from: params.from,
+          to: params.to,
+          limit: params.limit,
+          cursor: params.cursor,
+        })}`;
+  return useQuery<LogSearchResponse, ApiRequestError>({
+    // A suppressed search still needs a key; `{}` is the unfiltered search and
+    // sits under the `logs` prefix like every other one.
+    queryKey: queryKeys.logs(params ?? {}),
+    queryFn: ({ signal }) => request<LogSearchResponse>(path, { signal }),
+    enabled: params !== null && options?.enabled !== false,
+  });
+}
+
+/* ============================================================================
+ * Read hooks — uptime, SLA reports and incidents
+ * ========================================================================== */
+
+/** Availability intervals and window totals (`GET /api/v1/uptime`). On demand. */
+export function useUptime(
+  params: TimeWindow & { host_id?: string },
+  options?: QueryOptions,
+): UseQueryResult<UptimeResponse, ApiRequestError> {
+  return useQuery<UptimeResponse, ApiRequestError>({
+    queryKey: queryKeys.uptime(params),
+    queryFn: ({ signal }) =>
+      request<UptimeResponse>(
+        `/uptime${toQueryString({
+          host_id: params.host_id,
+          from: params.from,
+          to: params.to,
+        })}`,
+        { signal },
+      ),
+    enabled: options?.enabled !== false,
+  });
+}
+
+/**
+ * The SLA report (`GET /api/v1/reports/sla`) for a window, a host selection
+ * and a target percentage. On demand: reports are computed per request and
+ * never snapshotted (plan 0.4.6). `target` has no default here — the caller
+ * chooses it.
+ */
+export function useSlaReport(
+  params: TimeWindow & { host_ids?: string[]; target: number },
+  options?: QueryOptions,
+): UseQueryResult<SlaReportResponse, ApiRequestError> {
+  return useQuery<SlaReportResponse, ApiRequestError>({
+    queryKey: queryKeys.sla(params),
+    queryFn: ({ signal }) =>
+      request<SlaReportResponse>(
+        `/reports/sla${toQueryString({
+          from: params.from,
+          to: params.to,
+          host_ids: params.host_ids,
+          target: params.target,
+        })}`,
+        { signal },
+      ),
+    enabled: options?.enabled !== false,
+  });
+}
+
+/** The incident timeline (`GET /api/v1/incidents`). On demand. */
+export function useIncidents(
+  params: TimeWindow & { host_id?: string },
+  options?: QueryOptions,
+): UseQueryResult<Incident[], ApiRequestError> {
+  return useQuery<Incident[], ApiRequestError>({
+    queryKey: queryKeys.incidents(params),
+    queryFn: ({ signal }) =>
+      request<Incident[]>(
+        `/incidents${toQueryString({
+          host_id: params.host_id,
+          from: params.from,
+          to: params.to,
+        })}`,
+        { signal },
+      ),
+    enabled: options?.enabled !== false,
+  });
+}
+
+/* ============================================================================
+ * Read hooks — audit, users, system and channel status
+ * ========================================================================== */
+
+/**
+ * The host-action audit trail (`GET /api/v1/host-actions`), admin only behind
+ * `RoleGate`. Never polled: an audit row is read when an administrator asks
+ * for it.
+ */
+export function useAudit(
+  filters?: AuditFilters,
+  options?: QueryOptions,
+): UseQueryResult<HostAction[], ApiRequestError> {
+  return useQuery<HostAction[], ApiRequestError>({
+    queryKey: queryKeys.audit(filters),
+    queryFn: ({ signal }) =>
+      request<HostAction[]>(
+        `/host-actions${toQueryString({
+          host_id: filters?.host_id,
+          user_id: filters?.user_id,
+          action: filters?.action,
+          from: filters?.from,
+          to: filters?.to,
+        })}`,
+        { signal },
+      ),
+    enabled: options?.enabled !== false,
+  });
+}
+
+/** Dashboard users (`GET /api/v1/users`), admin only. Not polled. */
+export function useUsers(options?: QueryOptions): UseQueryResult<User[], ApiRequestError> {
+  return useQuery<User[], ApiRequestError>({
+    queryKey: queryKeys.users(),
+    queryFn: ({ signal }) => request<User[]>('/users', { signal }),
+    enabled: options?.enabled !== false,
+  });
+}
+
+/**
+ * Component health (`GET /api/v1/system/health`). This is the on-demand
+ * health read, not a monitoring loop, so it never polls.
+ */
+export function useSystemHealth(
+  options?: QueryOptions,
+): UseQueryResult<HealthReport, ApiRequestError> {
+  return useQuery<HealthReport, ApiRequestError>({
+    queryKey: queryKeys.systemHealth(),
+    queryFn: ({ signal }) => request<HealthReport>('/system/health', { signal }),
+    enabled: options?.enabled !== false,
+  });
+}
+
+/**
+ * Notification channel status (`GET /api/v1/settings/channels`): enabled flags
+ * and the email bounce address only — the response carries no webhook URL and
+ * no SMTP credential (plan 0.4.7), so nothing here can leak one.
+ */
+export function useChannelStatus(
+  options?: QueryOptions,
+): UseQueryResult<ChannelStatus, ApiRequestError> {
+  return useQuery<ChannelStatus, ApiRequestError>({
+    queryKey: queryKeys.channelStatus(),
+    queryFn: ({ signal }) => request<ChannelStatus>('/settings/channels', { signal }),
+    enabled: options?.enabled !== false,
+  });
+}
+
+
+/* ============================================================================
+ * Mutations
+ *
+ * Every mutation invalidates the keys its write affects instead of writing a
+ * server row into the cache: the backend validates container ids, revisions
+ * and thresholds, and the screens render the authoritative result after the
+ * refetch. No mutation performs an optimistic update (plan 0.14.1).
+ * ========================================================================== */
+
+/** Variables of `useContainerAction`. */
+export interface ContainerActionVariables {
+  hostId: string;
+  containerId: string;
+  /** One of the three allowlisted lifecycle verbs (plan 0.4.3). */
+  action: ContainerAction;
+}
+
+/**
+ * Start, stop or restart a container (`POST /hosts/{id}/containers/{cid}/actions`).
+ * Audited server-side as a `host_actions` row; the returned `audit_id` is the
+ * row that recorded it.
+ */
+export function useContainerAction(): UseMutationResult<
+  ContainerActionResponse,
+  ApiRequestError,
+  ContainerActionVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<ContainerActionResponse, ApiRequestError, ContainerActionVariables>({
+    mutationFn: ({ hostId, containerId, action }) =>
+      request<ContainerActionResponse>(
+        `/hosts/${seg(hostId)}/containers/${seg(containerId)}/actions`,
+        { method: 'POST', body: { action } },
+      ),
+    onSuccess: (_data, { hostId }) =>
+      invalidate(queryClient, [queryKeys.hostContainers(hostId, true), queryKeys.host(hostId)]),
+  });
+}
+
+/** Variables of `usePullImage`. */
+export interface PullImageVariables {
+  hostId: string;
+  /** Image reference; the agent's allowlist validates registry and pattern. */
+  reference: string;
+  /** Receives each progress frame as it arrives on the NDJSON body. */
+  onFrame: (frame: ImagePullFrame) => void;
+  /** Caller-owned cancellation, aborted when the operator closes the panel. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Pull an image (`POST /hosts/{id}/images/pull`).
+ *
+ * The endpoint streams newline-delimited JSON frames rather than opening a
+ * socket, so the read goes through `streamNdjson` and each frame reaches
+ * `onFrame`. The mutation resolves when the stream ends, which is when the
+ * container list and host detail are invalidated.
+ */
+export function usePullImage(): UseMutationResult<void, ApiRequestError, PullImageVariables> {
+  const queryClient = useQueryClient();
+  return useMutation<void, ApiRequestError, PullImageVariables>({
+    mutationFn: ({ hostId, reference, onFrame, signal }) =>
+      streamNdjson<ImagePullFrame>(
+        `/hosts/${seg(hostId)}/images/pull`,
+        { method: 'POST', body: { reference }, signal },
+        onFrame,
+      ),
+    onSuccess: (_data, { hostId }) =>
+      invalidate(queryClient, [queryKeys.hostContainers(hostId, true), queryKeys.host(hostId)]),
+  });
+}
+
+/** Variables of `useCreateTerminalSession`. */
+export interface CreateTerminalSessionVariables {
+  hostId: string;
+  /** Columns, bounded 20-500 by the backend. */
+  cols: number;
+  /** Rows, bounded 5-200 by the backend. */
+  rows: number;
+}
+
+/**
+ * Open a terminal session (`POST /hosts/{id}/terminal/sessions`).
+ *
+ * Nothing is invalidated and nothing is cached: the response carries a
+ * single-use ticket valid for 60 seconds and bound to the session (plan
+ * 0.4.5), so it is handed straight to the terminal component. `gcTime: 0`
+ * drops the mutation from the cache as soon as its observer unmounts, so the
+ * ticket cannot outlive the panel that opened it.
+ */
+export function useCreateTerminalSession(): UseMutationResult<
+  TerminalSession,
+  ApiRequestError,
+  CreateTerminalSessionVariables
+> {
+  return useMutation<TerminalSession, ApiRequestError, CreateTerminalSessionVariables>({
+    mutationFn: ({ hostId, cols, rows }) =>
+      request<TerminalSession>(`/hosts/${seg(hostId)}/terminal/sessions`, {
+        method: 'POST',
+        body: { cols, rows },
+      }),
+    gcTime: 0,
+  });
+}
+
+/** Variables of `useAckAlert` and `useResolveAlert`. */
+export interface AlertNoteVariables {
+  alertId: number;
+  note?: string;
+}
+
+/**
+ * Acknowledge a firing alert (`POST /alerts/{id}/ack`). The alert list is
+ * invalidated so the instance leaves the firing view through a refetch, never
+ * through a local edit of cached rows.
+ */
+export function useAckAlert(): UseMutationResult<
+  AlertInstanceResponse,
+  ApiRequestError,
+  AlertNoteVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<AlertInstanceResponse, ApiRequestError, AlertNoteVariables>({
+    mutationFn: ({ alertId, note }) => {
+      const body: AlertAckRequest = note === undefined ? {} : { note };
+      return request<AlertInstanceResponse>(`/alerts/${seg(alertId)}/ack`, {
+        method: 'POST',
+        body,
+      });
+    },
+    onSuccess: () => invalidate(queryClient, [ALERTS_ROOT]),
+  });
+}
+
+/** Resolve an alert manually (`POST /alerts/{id}/resolve`). */
+export function useResolveAlert(): UseMutationResult<
+  AlertInstanceResponse,
+  ApiRequestError,
+  AlertNoteVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<AlertInstanceResponse, ApiRequestError, AlertNoteVariables>({
+    mutationFn: ({ alertId, note }) => {
+      const body: AlertResolveRequest = note === undefined ? {} : { note };
+      return request<AlertInstanceResponse>(`/alerts/${seg(alertId)}/resolve`, {
+        method: 'POST',
+        body,
+      });
+    },
+    onSuccess: () => invalidate(queryClient, [ALERTS_ROOT]),
+  });
+}
+
+/** Variables of `useSilenceAlert`. */
+export interface SilenceAlertVariables {
+  alertId: number;
+  /** ISO-8601 instant the silence ends; the backend rejects a past value. */
+  until: string;
+  reason: string;
+}
+
+/**
+ * Silence an alert until a timestamp (`POST /alerts/{id}/silence`). A silenced
+ * instance stays visible and sends nothing (plan 0.4.6).
+ */
+export function useSilenceAlert(): UseMutationResult<
+  AlertInstanceResponse,
+  ApiRequestError,
+  SilenceAlertVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<AlertInstanceResponse, ApiRequestError, SilenceAlertVariables>({
+    mutationFn: ({ alertId, until, reason }) => {
+      const body: AlertSilenceRequest = { until, reason };
+      return request<AlertInstanceResponse>(`/alerts/${seg(alertId)}/silence`, {
+        method: 'POST',
+        body,
+      });
+    },
+    onSuccess: () => invalidate(queryClient, [ALERTS_ROOT]),
+  });
+}
+
+/**
+ * Create an alert rule (`POST /alert-rules`). Both the rules and the alert
+ * list are invalidated: a new rule changes what the evaluator produces.
+ */
+export function useCreateAlertRule(): UseMutationResult<
+  AlertRuleResponse,
+  ApiRequestError,
+  AlertRuleCreateRequest
+> {
+  const queryClient = useQueryClient();
+  return useMutation<AlertRuleResponse, ApiRequestError, AlertRuleCreateRequest>({
+    mutationFn: (body) => request<AlertRuleResponse>('/alert-rules', { method: 'POST', body }),
+    onSuccess: () => invalidate(queryClient, [ALERT_RULES_ROOT, ALERTS_ROOT]),
+  });
+}
+
+/** Variables of `useUpdateAlertRule`. */
+export interface UpdateAlertRuleVariables {
+  ruleId: number;
+  patch: AlertRuleUpdateRequest;
+}
+
+/** Edit an alert rule (`PATCH /alert-rules/{id}`). */
+export function useUpdateAlertRule(): UseMutationResult<
+  AlertRuleResponse,
+  ApiRequestError,
+  UpdateAlertRuleVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<AlertRuleResponse, ApiRequestError, UpdateAlertRuleVariables>({
+    mutationFn: ({ ruleId, patch }) =>
+      request<AlertRuleResponse>(`/alert-rules/${seg(ruleId)}`, { method: 'PATCH', body: patch }),
+    onSuccess: () => invalidate(queryClient, [ALERT_RULES_ROOT, ALERTS_ROOT]),
+  });
+}
+
+/** Variables of `useUpsertAlertRuleOverride`. */
+export interface UpsertAlertRuleOverrideVariables {
+  ruleId: number;
+  hostId: string;
+  override: AlertRuleOverridePutRequest;
+}
+
+/**
+ * Set a rule's per-host override (`PUT /alert-rules/{id}/overrides/{host_id}`).
+ * A null field in the override means "inherit the rule value" (plan 0.7.2).
+ */
+export function useUpsertAlertRuleOverride(): UseMutationResult<
+  AlertRuleOverrideResponse,
+  ApiRequestError,
+  UpsertAlertRuleOverrideVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<
+    AlertRuleOverrideResponse,
+    ApiRequestError,
+    UpsertAlertRuleOverrideVariables
+  >({
+    mutationFn: ({ ruleId, hostId, override }) =>
+      request<AlertRuleOverrideResponse>(
+        `/alert-rules/${seg(ruleId)}/overrides/${seg(hostId)}`,
+        { method: 'PUT', body: override },
+      ),
+    onSuccess: () => invalidate(queryClient, [ALERT_RULES_ROOT, ALERTS_ROOT]),
+  });
+}
+
+/** Variables of `useStartDeployment`. */
+export interface StartDeploymentVariables {
+  hostId: string;
+  targetId: number;
+  /** Commit sha, tag or branch; omitted means the target's branch head. */
+  ref?: string;
+  /**
+   * Idempotency key, mandatory on the wire. The caller generates it once per
+   * submit (`crypto.randomUUID()`) and reuses it on every retry, so a retried
+   * request cannot restart the service twice.
+   */
+  requestId: string;
+}
+
+/**
+ * Start a deployment (`POST /deployments`). A rollback is a separate mutation;
+ * this one only ever records a forward deploy.
+ */
+export function useStartDeployment(): UseMutationResult<
+  DeploymentAccepted,
+  ApiRequestError,
+  StartDeploymentVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<DeploymentAccepted, ApiRequestError, StartDeploymentVariables>({
+    mutationFn: ({ hostId, targetId, ref, requestId }) => {
+      const body: DeploymentCreateRequest = {
+        host_id: hostId,
+        target_id: targetId,
+        request_id: requestId,
+      };
+      if (ref !== undefined && ref !== '') {
+        body.ref = ref;
+      }
+      return request<DeploymentAccepted>('/deployments', { method: 'POST', body });
+    },
+    onSuccess: (accepted) =>
+      invalidate(queryClient, [DEPLOYMENTS_ROOT, queryKeys.deployment(accepted.deployment_id)]),
+  });
+}
+
+/** Variables of `useRollbackDeployment`. */
+export interface RollbackDeploymentVariables {
+  deploymentId: number;
+  /**
+   * Optional idempotency key. The backend derives `rollback:<id>` when the
+   * body is empty, so a caller that needs to retry with its own key may pass
+   * one.
+   */
+  requestId?: string;
+}
+
+/**
+ * Roll a deployment back (`POST /deployments/{id}/rollback`). The rollback is
+ * recorded as its own deployment row (`kind: 'rollback'`) and the deployment
+ * it reverses is left untouched (plan 0.7.2).
+ */
+export function useRollbackDeployment(): UseMutationResult<
+  RollbackResponse,
+  ApiRequestError,
+  RollbackDeploymentVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<RollbackResponse, ApiRequestError, RollbackDeploymentVariables>({
+    mutationFn: ({ deploymentId, requestId }) => {
+      const body: RollbackRequest = requestId === undefined ? {} : { request_id: requestId };
+      return request<RollbackResponse>(`/deployments/${seg(deploymentId)}/rollback`, {
+        method: 'POST',
+        body,
+      });
+    },
+    onSuccess: (_data, { deploymentId }) =>
+      invalidate(queryClient, [DEPLOYMENTS_ROOT, queryKeys.deployment(deploymentId)]),
+  });
+}
+
+
+/* ============================================================================
+ * Mutations — users, hosts and host configuration
+ * ========================================================================== */
+
+/** Create a dashboard user (`POST /users`), admin only. */
+export function useCreateUser(): UseMutationResult<
+  UserResponse,
+  ApiRequestError,
+  UserCreateRequest
+> {
+  const queryClient = useQueryClient();
+  return useMutation<UserResponse, ApiRequestError, UserCreateRequest>({
+    mutationFn: (body) => request<UserResponse>('/users', { method: 'POST', body }),
+    onSuccess: () => invalidate(queryClient, [USERS_ROOT]),
+  });
+}
+
+/** Variables of `useUpdateUser`. */
+export interface UpdateUserVariables {
+  userId: number;
+  patch: UserUpdateRequest;
+}
+
+/**
+ * Change a user's role, active flag or password (`PATCH /users/{id}`),
+ * admin only.
+ */
+export function useUpdateUser(): UseMutationResult<
+  UserResponse,
+  ApiRequestError,
+  UpdateUserVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<UserResponse, ApiRequestError, UpdateUserVariables>({
+    mutationFn: ({ userId, patch }) =>
+      request<UserResponse>(`/users/${seg(userId)}`, { method: 'PATCH', body: patch }),
+    onSuccess: () => invalidate(queryClient, [USERS_ROOT]),
+  });
+}
+
+/**
+ * Create a host (`POST /hosts`), admin only.
+ *
+ * Only the fleet list is invalidated: the one-time `agent_token` in the
+ * response is handed back to the caller to display once and must never reach
+ * the query cache (plan 0.4.2). `gcTime: 0` drops the mutation from the
+ * mutation cache as soon as its observer unmounts.
+ */
+export function useCreateHost(): UseMutationResult<
+  HostCreated,
+  ApiRequestError,
+  HostCreateRequest
+> {
+  const queryClient = useQueryClient();
+  return useMutation<HostCreated, ApiRequestError, HostCreateRequest>({
+    mutationFn: (body) => request<HostCreated>('/hosts', { method: 'POST', body }),
+    onSuccess: () => invalidate(queryClient, [HOSTS_ROOT]),
+    gcTime: 0,
+  });
+}
+
+/** Variables of `useUpdateHost`. */
+export interface UpdateHostVariables {
+  hostId: string;
+  patch: HostUpdateRequest;
+}
+
+/**
+ * Rename, relabel or disable a host (`PATCH /hosts/{id}`), admin only. This is
+ * the write behind the Settings screen's "disable host" action (plan 0.7.5)
+ * and the `PATCH /hosts/{id}` row of plan 0.7.3.
+ */
+export function useUpdateHost(): UseMutationResult<
+  HostResponse,
+  ApiRequestError,
+  UpdateHostVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<HostResponse, ApiRequestError, UpdateHostVariables>({
+    mutationFn: ({ hostId, patch }) =>
+      request<HostResponse>(`/hosts/${seg(hostId)}`, { method: 'PATCH', body: patch }),
+    onSuccess: (_data, { hostId }) =>
+      invalidate(queryClient, [HOSTS_ROOT, queryKeys.host(hostId)]),
+  });
+}
+
+/** Variables of `useRotateHostToken`. */
+export interface RotateHostTokenVariables {
+  hostId: string;
+}
+
+/**
+ * Rotate a host's agent token (`POST /hosts/{id}/token`), admin only.
+ *
+ * The new token is returned once and the old one is invalidated at the host's
+ * next request (plan 0.4.2), so it is returned to the caller only — the fleet
+ * list holds no token field to refresh, and `gcTime: 0` drops the response
+ * from the mutation cache on unmount.
+ */
+export function useRotateHostToken(): UseMutationResult<
+  AgentTokenResponse,
+  ApiRequestError,
+  RotateHostTokenVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<AgentTokenResponse, ApiRequestError, RotateHostTokenVariables>({
+    mutationFn: ({ hostId }) =>
+      request<AgentTokenResponse>(`/hosts/${seg(hostId)}/token`, { method: 'POST' }),
+    onSuccess: () => invalidate(queryClient, [HOSTS_ROOT]),
+    gcTime: 0,
+  });
+}
+
+/** Variables of `useCreateLogSource`. */
+export interface CreateLogSourceVariables {
+  hostId: string;
+  body: LogSourceCreateRequest;
+}
+
+/**
+ * Add a log source (`POST /hosts/{id}/log-sources`), admin only. The backend
+ * pushes the new source to the agent with a `config.sync` frame, which
+ * re-validates the path against its local `allowed_roots` (plan 0.4.3).
+ */
+export function useCreateLogSource(): UseMutationResult<
+  LogSourceResponse,
+  ApiRequestError,
+  CreateLogSourceVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<LogSourceResponse, ApiRequestError, CreateLogSourceVariables>({
+    mutationFn: ({ hostId, body }) =>
+      request<LogSourceResponse>(`/hosts/${seg(hostId)}/log-sources`, {
+        method: 'POST',
+        body,
+      }),
+    onSuccess: (_data, { hostId }) =>
+      invalidate(queryClient, [queryKeys.hostLogSources(hostId), queryKeys.host(hostId)]),
+  });
+}
+
+/** Variables of `useUpdateLogSource`. */
+export interface UpdateLogSourceVariables {
+  hostId: string;
+  sourceId: number;
+  patch: LogSourceUpdateRequest;
+}
+
+/** Enable, disable or repath a log source (`PATCH /hosts/{id}/log-sources/{sid}`). */
+export function useUpdateLogSource(): UseMutationResult<
+  LogSourceResponse,
+  ApiRequestError,
+  UpdateLogSourceVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<LogSourceResponse, ApiRequestError, UpdateLogSourceVariables>({
+    mutationFn: ({ hostId, sourceId, patch }) =>
+      request<LogSourceResponse>(`/hosts/${seg(hostId)}/log-sources/${seg(sourceId)}`, {
+        method: 'PATCH',
+        body: patch,
+      }),
+    onSuccess: (_data, { hostId }) =>
+      invalidate(queryClient, [queryKeys.hostLogSources(hostId), queryKeys.host(hostId)]),
+  });
+}
+
+/** Variables of `useCreateServiceCheck`. */
+export interface CreateServiceCheckVariables {
+  hostId: string;
+  body: ServiceCheckCreateRequest;
+}
+
+/**
+ * Add an administrator-defined health check (`POST /hosts/{id}/service-checks`).
+ * The discovered service list is invalidated with the host's check list
+ * because a new check can change a service's reported status.
+ */
+export function useCreateServiceCheck(): UseMutationResult<
+  ServiceCheckResponse,
+  ApiRequestError,
+  CreateServiceCheckVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<ServiceCheckResponse, ApiRequestError, CreateServiceCheckVariables>({
+    mutationFn: ({ hostId, body }) =>
+      request<ServiceCheckResponse>(`/hosts/${seg(hostId)}/service-checks`, {
+        method: 'POST',
+        body,
+      }),
+    onSuccess: (_data, { hostId }) =>
+      invalidate(queryClient, [queryKeys.hostServiceChecks(hostId), SERVICES_ROOT]),
+  });
+}
+
+/** Variables of `useUpdateServiceCheck`. */
+export interface UpdateServiceCheckVariables {
+  hostId: string;
+  checkId: number;
+  patch: ServiceCheckUpdateRequest;
+}
+
+/** Edit a service check (`PATCH /hosts/{id}/service-checks/{cid}`). */
+export function useUpdateServiceCheck(): UseMutationResult<
+  ServiceCheckResponse,
+  ApiRequestError,
+  UpdateServiceCheckVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<ServiceCheckResponse, ApiRequestError, UpdateServiceCheckVariables>({
+    mutationFn: ({ hostId, checkId, patch }) =>
+      request<ServiceCheckResponse>(`/hosts/${seg(hostId)}/service-checks/${seg(checkId)}`, {
+        method: 'PATCH',
+        body: patch,
+      }),
+    onSuccess: (_data, { hostId }) =>
+      invalidate(queryClient, [queryKeys.hostServiceChecks(hostId), SERVICES_ROOT]),
+  });
+}
+
+/** Variables of `useDeleteServiceCheck`. */
+export interface DeleteServiceCheckVariables {
+  hostId: string;
+  checkId: number;
+}
+
+/** Remove a service check (`DELETE /hosts/{id}/service-checks/{cid}`). */
+export function useDeleteServiceCheck(): UseMutationResult<
+  void,
+  ApiRequestError,
+  DeleteServiceCheckVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<void, ApiRequestError, DeleteServiceCheckVariables>({
+    mutationFn: ({ hostId, checkId }) =>
+      request<void>(`/hosts/${seg(hostId)}/service-checks/${seg(checkId)}`, {
+        method: 'DELETE',
+      }),
+    onSuccess: (_data, { hostId }) =>
+      invalidate(queryClient, [queryKeys.hostServiceChecks(hostId), SERVICES_ROOT]),
+  });
+}
+

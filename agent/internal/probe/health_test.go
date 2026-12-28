@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -110,30 +111,52 @@ func TestRunCoversMultipleRounds(t *testing.T) {
 
 // TestRunCancelledContextReportsEveryCheckDown covers a run whose context had
 // already ended: every check is reported down with a reason, never with an empty
-// status.
+// status, whichever kind of check the list holds.
 func TestRunCancelledContextReportsEveryCheckDown(t *testing.T) {
+	t.Parallel()
+
 	srv, _ := loadServer(t, time.Millisecond)
-	checks := httpChecks(3, srv.URL)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	results := Run(ctx, checks)
-
-	if len(results) != len(checks) {
-		t.Fatalf("got %d results for %d checks", len(results), len(checks))
+	processChecks := make([]Check, 5)
+	for i := range processChecks {
+		name := "proc-" + strconv.Itoa(i)
+		processChecks[i] = Check{ID: name, Name: name, Kind: KindProcess, Target: "fleetview-probe-absent-process"}
 	}
-	for i := range results {
-		if results[i].Status != StatusDown {
-			t.Fatalf("results[%d].Status = %q, want %q", i, results[i].Status, StatusDown)
-		}
-		if results[i].Detail == "" {
-			t.Fatalf("results[%d] carries no detail: %+v", i, results[i])
-		}
-		if results[i].Name != checks[i].Name {
-			t.Fatalf("results[%d].Name = %q, want %q", i, results[i].Name, checks[i].Name)
-		}
+	lists := []struct {
+		name   string
+		checks []Check
+	}{
+		{"http checks", httpChecks(3, srv.URL)},
+		{"process checks", processChecks},
 	}
-	t.Logf("cancelled run reported %s/%s", results[0].Status, results[0].Detail)
+	for _, list := range lists {
+		t.Run(list.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			started := time.Now()
+			results := Run(ctx, list.checks)
+			elapsed := time.Since(started)
+
+			if len(results) != len(list.checks) {
+				t.Fatalf("got %d results for %d checks", len(results), len(list.checks))
+			}
+			for i := range results {
+				if results[i].Status != StatusDown {
+					t.Errorf("results[%d] = %+v, want %s", i, results[i], StatusDown)
+				}
+				if results[i].Detail != detailContextCancelled && results[i].Detail != detailDeadlineExceeded {
+					t.Errorf("results[%d] = %+v, want detail %s or %s", i, results[i], detailContextCancelled, detailDeadlineExceeded)
+				}
+				if results[i].Name != list.checks[i].Name {
+					t.Errorf("results[%d].Name = %q, want %q", i, results[i].Name, list.checks[i].Name)
+				}
+			}
+			if elapsed > time.Second {
+				t.Errorf("cancelled run of %d checks took %s, want it inside 1s", len(list.checks), elapsed)
+			}
+			t.Logf("%s: cancelled run reported %s/%s after %s", list.name, results[0].Status, results[0].Detail, elapsed)
+		})
+	}
 }
 
 // TestRunEmptyCheckList covers the empty list: a non-nil empty slice, so the
@@ -146,6 +169,13 @@ func TestRunEmptyCheckList(t *testing.T) {
 		}
 		if len(results) != 0 {
 			t.Fatalf("Run(%v) returned %d results, want 0", checks, len(results))
+		}
+		encoded, err := json.Marshal(results)
+		if err != nil {
+			t.Fatalf("marshal empty results: %v", err)
+		}
+		if string(encoded) != "[]" {
+			t.Errorf("Run(%v) marshals as %s, want [] so the report carries an empty array", checks, encoded)
 		}
 	}
 	results := Run(nil, nil)
@@ -260,8 +290,8 @@ func TestBuildProbeURL(t *testing.T) {
 		{"path filled with a leading slash", Check{Target: "127.0.0.1", Port: 8080, Path: "/healthz"}, "http://127.0.0.1:8080/healthz"},
 		{"surrounding space ignored", Check{Target: " 127.0.0.1 ", Port: 8080}, "http://127.0.0.1:8080"},
 		{"absolute http target", Check{Target: "http://127.0.0.1:8080", Path: "status"}, "http://127.0.0.1:8080/status"},
-		{"absolute target keeps its own path", Check{Target: "https://example.com/health", Path: "ignored"}, "https://example.com/health"},
-		{"absolute target ignores the check port", Check{Target: "https://example.com", Port: 8443}, "https://example.com"},
+		{"absolute target keeps its own path", Check{Target: "https://127.0.0.1/health", Path: "ignored"}, "https://127.0.0.1/health"},
+		{"absolute target ignores the check port", Check{Target: "https://127.0.0.1", Port: 8443}, "https://127.0.0.1"},
 	}
 	for _, tc := range accepted {
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,7 +315,7 @@ func TestBuildProbeURL(t *testing.T) {
 	}{
 		{"empty", "", errEmptyTarget, "probe target is empty"},
 		{"whitespace only", "   ", errEmptyTarget, "probe target is empty"},
-		{"unsupported scheme", "ftp://example.com/health", nil, "is not http or https"},
+		{"unsupported scheme", "ftp://127.0.0.1/health", nil, "is not http or https"},
 		{"absolute target with no host", "http:///path", nil, "has no host"},
 		{"unparseable absolute target", "http://[::1", nil, "parse probe target"},
 		{"bare target with no hostname", ":8080", nil, "has no host"},
@@ -376,9 +406,16 @@ func TestProbeTCPGradesLoopback(t *testing.T) {
 		{ID: "negative port", Kind: KindTCP, Target: "127.0.0.1", Port: -1},
 	}
 	for _, check := range invalid {
+		started := time.Now()
 		result := runCheck(context.Background(), check, newHTTPClient())
+		elapsed := time.Since(started)
 		if result.Status != StatusDown || result.Detail != detailInvalidCheck {
 			t.Errorf("runCheck(%+v) = %+v, want %s/%s", check, result, StatusDown, detailInvalidCheck)
+		}
+		// An unusable target is refused before any dial: it must come back in a
+		// small fraction of the timeout a real attempt would spend.
+		if elapsed > 250*time.Millisecond {
+			t.Errorf("runCheck(%+v) took %s, want it refused without dialling", check, elapsed)
 		}
 	}
 }
@@ -395,6 +432,30 @@ func TestProbeTCPReportsACancelledContext(t *testing.T) {
 	if result.Status != StatusDown || result.Detail != detailContextCancelled {
 		t.Errorf("cancelled tcp probe = %+v, want %s/%s", result, StatusDown, detailContextCancelled)
 	}
+}
+
+// TestProbeTCPReportsATimeout proves a dial that is already out of time is
+// reported as a timeout: the check runs under a deadline that has passed, so
+// the attempt is abandoned at once instead of waiting for a handshake.
+func TestProbeTCPReportsATimeout(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	started := time.Now()
+	result := runCheck(ctx, Check{
+		ID: "timed-out", Kind: KindTCP, Target: "127.0.0.1", Port: listenerOn(t), Timeout: time.Second,
+	}, newHTTPClient())
+	elapsed := time.Since(started)
+
+	if result.Status != StatusDown || result.Detail != detailTimeout {
+		t.Errorf("tcp probe past its deadline = %+v, want %s/%s", result, StatusDown, detailTimeout)
+	}
+	if elapsed > time.Second {
+		t.Errorf("tcp probe past its deadline took %s, want it reported promptly", elapsed)
+	}
+	t.Logf("tcp probe past its deadline = %s/%s after %s", result.Status, result.Detail, elapsed)
 }
 
 // TestClassifyDialTurnsFailuresIntoStableCodes covers the detail vocabulary a
@@ -526,6 +587,15 @@ func TestProbeHTTPReportsRequestFailures(t *testing.T) {
 		}
 	})
 
+	t.Run("unparseable target", func(t *testing.T) {
+		t.Parallel()
+
+		result := runCheck(context.Background(), Check{ID: "web", Kind: KindHTTP, Target: "://bad"}, newHTTPClient())
+		if result.Status != StatusDown || result.Detail != detailInvalidTarget {
+			t.Errorf("probe of an unparseable target = %+v, want %s/%s", result, StatusDown, detailInvalidTarget)
+		}
+	})
+
 	t.Run("refused connection", func(t *testing.T) {
 		t.Parallel()
 
@@ -563,13 +633,137 @@ func TestProbeHTTPReportsRequestFailures(t *testing.T) {
 		result := runCheck(context.Background(), Check{
 			ID: "web", Kind: KindHTTP, Target: srv.URL, Timeout: 40 * time.Millisecond,
 		}, newHTTPClient())
+		elapsed := time.Since(started)
 		if result.Status != StatusDown || result.Detail != detailTimeout {
 			t.Errorf("probe of a silent service = %+v, want %s/%s", result, StatusDown, detailTimeout)
 		}
-		if elapsed := time.Since(started); elapsed > 3*time.Second {
-			t.Errorf("probe of a silent service took %s, want it bounded by its own timeout", elapsed)
+		if elapsed > 300*time.Millisecond {
+			t.Errorf("probe of a silent service took %s, want it inside its 40ms timeout plus a short guard", elapsed)
 		}
+		t.Logf("probe of a silent service = %s/%s after %s", result.Status, result.Detail, elapsed)
 	})
+}
+
+// TestProbeHTTPComposesTheRequestFromHostPortAndPath proves both shapes an http
+// check can take reach the path they name: a full URL carries its own path, and
+// a bare host is completed from the check's Port and Path, with the leading
+// slash supplied when the configured path omits it.
+func TestProbeHTTPComposesTheRequestFromHostPortAndPath(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu    sync.Mutex
+		paths []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path != "/healthz" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	host, portText, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("split %q into host and port: %v", srv.URL, err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatalf("parse port %q: %v", portText, err)
+	}
+
+	cases := []struct {
+		name  string
+		check Check
+	}{
+		{"full url with a path", Check{ID: "url", Kind: KindHTTP, Target: srv.URL + "/healthz"}},
+		{"host, port and path", Check{ID: "hostport", Kind: KindHTTP, Target: host, Port: port, Path: "/healthz"}},
+		{"path without a leading slash", Check{ID: "nolead", Kind: KindHTTP, Target: host, Port: port, Path: "healthz"}},
+	}
+	for _, tc := range cases {
+		result := runCheck(context.Background(), tc.check, newHTTPClient())
+		if result.Status != StatusOK || result.Detail != "" {
+			t.Errorf("%s: runCheck(%+v) = %+v, want %s with an empty detail", tc.name, tc.check, result, StatusOK)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) != len(cases) {
+		t.Fatalf("server saw %d requests %v, want %d", len(paths), paths, len(cases))
+	}
+	for i, got := range paths {
+		if got != "/healthz" {
+			t.Errorf("request %d reached %q, want %q", i, got, "/healthz")
+		}
+	}
+}
+
+// probeBodySecret is what the target of the retention test answers with: a
+// marker recognisable enough that any trace of it in a result would be visible.
+const probeBodySecret = "probe-body-secret-7f3a"
+
+// TestProbeHTTPNeverRetainsTheResponseBody proves a probe's answer stays a
+// verdict: the response body appears in no field of the result, and the body is
+// drained and closed so the connection returns to the pool for the next probe.
+func TestProbeHTTPNeverRetainsTheResponseBody(t *testing.T) {
+	t.Parallel()
+
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(probeBodySecret))
+	}))
+	t.Cleanup(srv.Close)
+
+	var dials atomic.Int64
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dials.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport, Timeout: MaxTimeout}
+
+	check := Check{ID: "secret", Name: "secret-check", Kind: KindHTTP, Target: srv.URL}
+	result := runCheck(context.Background(), check, client)
+	if result.Status != StatusOK {
+		t.Fatalf("probe of the secret-answering service = %+v, want %s", result, StatusOK)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("marshal %+v: %v", result, err)
+	}
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"Name", result.Name},
+		{"Detail", result.Detail},
+		{"marshalled JSON", string(encoded)},
+	} {
+		if strings.Contains(field.value, probeBodySecret) {
+			t.Errorf("%s = %q, want no trace of the response body %q", field.name, field.value, probeBodySecret)
+		}
+	}
+
+	// A second probe reuses the connection only when the first one drained and
+	// closed its body: one dial for two probes.
+	if second := runCheck(context.Background(), check, client); second.Status != StatusOK {
+		t.Fatalf("second probe = %+v, want %s", second, StatusOK)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("server handled %d requests, want 2", got)
+	}
+	if got := dials.Load(); got != 1 {
+		t.Errorf("client dialled %d times for two probes, want 1: the first response body was not drained and closed", got)
+	}
 }
 
 // TestClassifyRequestTurnsFailuresIntoStableCodes covers the detail vocabulary
@@ -629,13 +823,33 @@ func TestProbeProcessFindsThisProcessAndRefusesAbsentNames(t *testing.T) {
 		t.Errorf("found probe Name = %q, want the check's id", found.Name)
 	}
 
-	// The same lookup through a unit target: nginx.service watches for the
-	// process named nginx, and nothing here runs under that name.
+	// The same process named as a systemd unit: "name.service" watches for the
+	// process called name, so an absent rule whose target is a unit resolves
+	// without this package ever running systemctl.
+	unit := selfName + ".service"
+	started := time.Now()
+	viaUnit := runCheck(context.Background(), Check{ID: "self-unit", Kind: KindProcess, Target: unit}, newHTTPClient())
+	unitElapsed := time.Since(started)
+	if viaUnit.Status != StatusOK || viaUnit.Detail != "" {
+		t.Errorf("probe of unit %q = %+v, want %s with an empty detail", unit, viaUnit, StatusOK)
+	}
+	if unitElapsed > 2*time.Second {
+		t.Errorf("probe of unit %q took %s, want a process-table scan to finish inside 2s", unit, unitElapsed)
+	}
+	t.Logf("process probe of %q = %s after %s", unit, viaUnit.Status, unitElapsed)
+
+	// A name nothing runs under: nginx.service watches for the process named
+	// nginx, and nothing here runs under that name.
 	absent := "fleetview-probe-absent-process"
 	for _, target := range []string{absent, absent + ".service"} {
+		started := time.Now()
 		result := runCheck(context.Background(), Check{ID: "absent", Kind: KindProcess, Target: target}, newHTTPClient())
+		elapsed := time.Since(started)
 		if result.Status != StatusDown || result.Detail != detailProcessNotFound {
 			t.Errorf("probe of %q = %+v, want %s/%s", target, result, StatusDown, detailProcessNotFound)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("probe of %q took %s, want a process-table scan to finish inside 2s", target, elapsed)
 		}
 	}
 
@@ -699,19 +913,22 @@ func TestProcessMatchesReadsNameExeAndArgv(t *testing.T) {
 
 // TestRunReportsAnUnsupportedKindDown proves an unknown check kind is a
 // configuration fault that is reported down with its own detail, never as a
-// healthy check and never as an error the caller has to translate.
+// healthy check and never as an error the caller has to translate. An unset
+// kind is the same fault: nothing is probed for a check that names no probe.
 func TestRunReportsAnUnsupportedKindDown(t *testing.T) {
 	t.Parallel()
 
-	results := Run(context.Background(), []Check{{ID: "odd", Kind: "smoke", Target: "127.0.0.1"}})
-	if len(results) != 1 {
-		t.Fatalf("Run returned %d results, want 1", len(results))
-	}
-	if results[0].Status != StatusDown || results[0].Detail != detailUnsupportedKind {
-		t.Errorf("unsupported kind result = %+v, want %s/%s", results[0], StatusDown, detailUnsupportedKind)
-	}
-	if results[0].Name != "odd" {
-		t.Errorf("unsupported kind Name = %q, want the check's id", results[0].Name)
+	for _, kind := range []string{"smoke", "icmp", ""} {
+		results := Run(context.Background(), []Check{{ID: "odd", Kind: kind, Target: "127.0.0.1"}})
+		if len(results) != 1 {
+			t.Fatalf("kind %q: Run returned %d results, want 1", kind, len(results))
+		}
+		if results[0].Status != StatusDown || results[0].Detail != detailUnsupportedKind {
+			t.Errorf("kind %q: result = %+v, want %s/%s", kind, results[0], StatusDown, detailUnsupportedKind)
+		}
+		if results[0].Name != "odd" {
+			t.Errorf("kind %q: Name = %q, want the check's id", kind, results[0].Name)
+		}
 	}
 }
 
@@ -842,5 +1059,145 @@ func TestResultNameAndElapsedMS(t *testing.T) {
 	}
 	if got := elapsedMS(time.Now().Add(-2 * time.Second)); got < 1900 {
 		t.Errorf("elapsedMS(2s ago) = %d, want at least 1900", got)
+	}
+}
+
+// TestRunKeepsEveryCheckInItsOwnPosition mixes kinds and outcomes in one run and
+// proves results[i] belongs to checks[i] whatever each check produced: the
+// collector merges the results into the report positionally.
+func TestRunKeepsEveryCheckInItsOwnPosition(t *testing.T) {
+	t.Parallel()
+
+	notFound := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(notFound.Close)
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(healthy.Close)
+
+	checks := []Check{
+		{ID: "tcp-ok", Name: "tcp-ok", Kind: KindTCP, Target: "127.0.0.1", Port: listenerOn(t)},
+		{ID: "http-404", Name: "http-404", Kind: KindHTTP, Target: notFound.URL},
+		{ID: "process-absent", Name: "process-absent", Kind: KindProcess, Target: "fleetview-probe-absent-process"},
+		{ID: "unknown-kind", Name: "unknown-kind", Kind: "icmp", Target: "127.0.0.1"},
+		{ID: "http-ok", Name: "http-ok", Kind: KindHTTP, Target: healthy.URL},
+	}
+	want := []struct {
+		status string
+		detail string
+	}{
+		{StatusOK, ""},
+		{StatusDegraded, "http_404"},
+		{StatusDown, detailProcessNotFound},
+		{StatusDown, detailUnsupportedKind},
+		{StatusOK, ""},
+	}
+
+	results := Run(context.Background(), checks)
+	if len(results) != len(checks) {
+		t.Fatalf("Run returned %d results for %d checks", len(results), len(checks))
+	}
+	for i := range checks {
+		if results[i].Name != checks[i].Name {
+			t.Errorf("results[%d].Name = %q, want %q", i, results[i].Name, checks[i].Name)
+		}
+		if results[i].Status != want[i].status || results[i].Detail != want[i].detail {
+			t.Errorf("results[%d] (%s) = %+v, want %s/%q", i, checks[i].Name, results[i], want[i].status, want[i].detail)
+		}
+	}
+
+	// A nil context selects context.Background rather than panicking, and still
+	// answers one result per check.
+	if got := Run(nil, checks); len(got) != len(checks) {
+		t.Errorf("Run(nil ctx) returned %d results, want %d", len(got), len(checks))
+	}
+}
+
+// TestRunStartsEveryCheckBeforeWaiting proves a run is bounded by the largest
+// check timeout and never by the sum of them: five checks against a service
+// that answers only once all five requests are in flight at once. A run that
+// executed its checks one after another would never reach the gate, and every
+// check would be reported down.
+func TestRunStartsEveryCheckBeforeWaiting(t *testing.T) {
+	t.Parallel()
+
+	const width = 5
+	var arrived atomic.Int64
+	gate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if arrived.Add(1) == width {
+			close(gate)
+		}
+		select {
+		case <-gate:
+			w.WriteHeader(http.StatusOK)
+		case <-time.After(500 * time.Millisecond):
+			// Reached only when the probes run one after another.
+			w.WriteHeader(http.StatusGatewayTimeout)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	checks := make([]Check, width)
+	for i := range checks {
+		name := "concurrent-" + strconv.Itoa(i)
+		checks[i] = Check{ID: name, Name: name, Kind: KindHTTP, Target: srv.URL, Timeout: time.Second}
+	}
+
+	started := time.Now()
+	results := Run(context.Background(), checks)
+	elapsed := time.Since(started)
+
+	if len(results) != len(checks) {
+		t.Fatalf("Run returned %d results for %d checks", len(results), len(checks))
+	}
+	for i := range checks {
+		if results[i].Status != StatusOK || results[i].Detail != "" {
+			t.Errorf("results[%d] (%s) = %+v, want %s: the checks did not run concurrently", i, checks[i].Name, results[i], StatusOK)
+		}
+	}
+	if elapsed > time.Second {
+		t.Errorf("run of %d concurrent checks took %s, want less than the largest check timeout of 1s", width, elapsed)
+	}
+	t.Logf("%d concurrent checks took %s; serial execution would cost at least %s", width, elapsed, width*500*time.Millisecond)
+}
+
+// TestResultJSONShape pins the wire form of a result in the report: a healthy
+// check carries exactly name, status and latency_ms, and a check that is not ok
+// carries its detail code beside them.
+func TestResultJSONShape(t *testing.T) {
+	t.Parallel()
+
+	healthy := Result{Name: "nginx", Status: StatusOK, LatencyMS: 4}
+	encoded, err := json.Marshal(healthy)
+	if err != nil {
+		t.Fatalf("marshal %+v: %v", healthy, err)
+	}
+	if want := `{"name":"nginx","status":"ok","latency_ms":4}`; string(encoded) != want {
+		t.Errorf("ok result marshals as %s, want %s", encoded, want)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatalf("unmarshal %s: %v", encoded, err)
+	}
+	if len(fields) != 3 {
+		t.Errorf("ok result carries %d keys %v, want exactly name, status and latency_ms", len(fields), fields)
+	}
+	for _, key := range []string{"name", "status", "latency_ms"} {
+		if _, ok := fields[key]; !ok {
+			t.Errorf("ok result is missing the %q key: %s", key, encoded)
+		}
+	}
+	if _, ok := fields["detail"]; ok {
+		t.Errorf("ok result carries a detail key: %s", encoded)
+	}
+
+	failed := Result{Name: "nginx", Status: StatusDown, LatencyMS: 12, Detail: detailConnectionRefused}
+	encoded, err = json.Marshal(failed)
+	if err != nil {
+		t.Fatalf("marshal %+v: %v", failed, err)
+	}
+	if want := `{"name":"nginx","status":"down","latency_ms":12,"detail":"connection_refused"}`; string(encoded) != want {
+		t.Errorf("down result marshals as %s, want %s", encoded, want)
 	}
 }

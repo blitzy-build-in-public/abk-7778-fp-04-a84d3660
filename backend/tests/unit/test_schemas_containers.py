@@ -1,0 +1,595 @@
+"""Unit tests for the container, lifecycle-action and image-pull contracts in
+``app.schemas.containers``.
+
+The module is the declared wire shape of the four container endpoints (plan 0.7.3):
+``ContainerRead`` is one container of a host's live inventory, ``ContainerActionRequest``
+is restricted to the three verbs a lifecycle action may name — ``start``, ``stop`` and
+``restart`` — because creating, exec-ing into, pausing and removing a container are out
+of scope (plan 0.9.2) and the agent compiles in no daemon path to them (plan 0.4.3),
+``ImagePullRequest`` judges an image reference against plan 0.4.3's grammar before it can
+become a frame, and ``ContainerLogFrame`` and ``ImagePullFrame`` are the two streamed
+frame shapes.
+
+Three properties are pinned here because a later change could quietly reverse them. Every
+model is closed (``extra="forbid"``), so a member the contract does not declare is refused
+instead of dropped. ``ContainerRead`` judges none of the daemon's own values: its id,
+``state`` and ``status`` are plain strings, because Docker's state set grows with the
+daemon and the allowlist's container-id check guards an id an operator *sends* — the
+router applies it to the ``{cid}`` path parameter — not one a daemon answers, which
+checking here would only turn into a 500. And ``ImagePullRequest`` folds the allowlist's
+``AppError`` into a ``ValueError`` carrying the allowlist's rule text, never the rejected
+reference, so a shell-shaped reference cannot echo its payload back through the 422 body.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from app.schemas import containers
+from app.schemas.common import AppError
+from app.schemas.containers import (
+    ContainerActionRequest,
+    ContainerActionResponse,
+    ContainerLogFrame,
+    ContainerRead,
+    ImagePullFrame,
+    ImagePullRequest,
+)
+
+# The allowlist's rule texts, asserted verbatim: a reworded rule is a contract change.
+_GRAMMAR_RULE = (
+    "image reference must match ^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?"
+    "(@sha256:[a-f0-9]{64})?$ and be at most 255 characters"
+)
+_SEGMENT_RULE = "image reference must not contain '.' or '..' or an empty path segment"
+_REPOSITORY_RULE = "image reference must name a repository after the registry host"
+_DIGEST = "sha256:" + "a" * 64
+# Pydantic's own refusal wording, repeated often enough to name once.
+_STR_TYPE = "Input should be a valid string"
+_EXTRA_FORBIDDEN = "Extra inputs are not permitted"
+
+Expected = tuple[str, tuple[Any, ...], str]
+
+
+def _errors(excinfo: pytest.ExceptionInfo[ValidationError]) -> list[Expected]:
+    """Return ``(type, location, message)`` for every error pydantic reported."""
+    return [(error["type"], error["loc"], error["msg"]) for error in excinfo.value.errors()]
+
+
+def _container_payload(**overrides: object) -> dict[str, object]:
+    """A minimal valid ``ContainerRead`` payload."""
+    payload: dict[str, object] = {
+        "id": "3f4a1b2c3d4e",
+        "name": "web-1",
+        "image": "nginx:1.23",
+        "state": "running",
+        "status": "Up 3 hours",
+    }
+    payload.update(overrides)
+    return payload
+
+
+# --------------------------------------------------------------------------- ContainerRead
+
+
+def test_container_read_round_trips_a_minimal_inventory_entry() -> None:
+    payload = _container_payload()
+
+    row = ContainerRead.model_validate(payload)
+
+    expected = {**payload, "ports": [], "labels": {}}
+    assert row.model_dump() == expected
+    assert json.loads(row.model_dump_json()) == expected
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "created",
+        "running",
+        "paused",
+        "restarting",
+        "removing",
+        "exited",
+        "dead",
+        "a-state-a-newer-daemon-introduces",
+    ],
+)
+def test_container_read_accepts_any_daemon_state_and_status(state: str) -> None:
+    """``state`` stays a ``str``: a state a newer daemon introduces must still render."""
+    row = ContainerRead.model_validate(_container_payload(state=state, status="Exited (0) 5m ago"))
+
+    assert (row.state, row.status) == (state, "Exited (0) 5m ago")
+
+
+@pytest.mark.parametrize(
+    "container_id",
+    ["3f4a1b2c3d4e", "3f4a1b2c3d4e" + "0" * 52, "web-1", "3F4A1B2C3D4E", ""],
+)
+def test_container_read_accepts_the_daemon_id_whatever_its_shape(container_id: str) -> None:
+    """The allowlist guards an id an operator sends; the daemon's answer is never a 500."""
+    row = ContainerRead.model_validate(_container_payload(id=container_id))
+
+    assert row.id == container_id
+
+
+def test_container_read_passes_ports_and_labels_through_unjudged() -> None:
+    ports = [
+        {"IP": "127.0.0.1", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"},
+        {"unexpected": {"nested": [1, 2]}},
+    ]
+    labels = {"fleetview.host": "sim-a", "com.docker.compose.project": "demo"}
+
+    row = ContainerRead.model_validate(_container_payload(ports=ports, labels=labels))
+
+    assert (row.ports, row.labels) == (ports, labels)
+    assert row.model_dump()["ports"] == ports
+
+
+def test_container_read_default_ports_and_labels_are_not_shared_between_instances() -> None:
+    first = ContainerRead.model_validate(_container_payload())
+    second = ContainerRead.model_validate(_container_payload())
+
+    first.ports.append({"PrivatePort": 80})
+    first.labels["env"] = "prod"
+
+    assert (second.ports, second.labels) == ([], {})
+
+
+def test_container_read_validates_a_daemon_object_by_attribute() -> None:
+    """The service builds it from ``ContainerInfo`` or from an object of its own."""
+    row = ContainerRead.model_validate(
+        SimpleNamespace(**_container_payload(), command="nginx -g daemon off;")
+    )
+
+    assert row.model_dump() == {**_container_payload(), "ports": [], "labels": {}}
+
+
+@pytest.mark.parametrize("field", ["id", "name", "image", "state", "status"])
+def test_container_read_requires_every_scalar_field(field: str) -> None:
+    payload = _container_payload()
+    del payload[field]
+
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerRead.model_validate(payload)
+
+    assert _errors(excinfo) == [("missing", (field,), "Field required")]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("id", None, ("string_type", ("id",), _STR_TYPE)),
+        ("state", ["running"], ("string_type", ("state",), _STR_TYPE)),
+        ("ports", None, ("list_type", ("ports",), "Input should be a valid list")),
+        ("ports", [1], ("dict_type", ("ports", 0), "Input should be a valid dictionary")),
+        ("labels", ["env"], ("dict_type", ("labels",), "Input should be a valid dictionary")),
+        ("labels", {"env": 1}, ("string_type", ("labels", "env"), _STR_TYPE)),
+        ("labels", {"env": None}, ("string_type", ("labels", "env"), _STR_TYPE)),
+        ("labels", {1: "x"}, ("string_type", ("labels", 1, "[key]"), _STR_TYPE)),
+    ],
+)
+def test_container_read_refuses_a_mistyped_member(
+    field: str, value: object, expected: Expected
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerRead.model_validate(_container_payload(**{field: value}))
+
+    assert _errors(excinfo) == [expected]
+
+
+# ------------------------------------------------------------------- ContainerActionRequest
+
+
+@pytest.mark.parametrize("action", ["start", "stop", "restart"])
+def test_container_action_request_accepts_the_three_permitted_verbs(action: str) -> None:
+    request = ContainerActionRequest(action=action)
+
+    assert request.action == action
+    assert request.model_dump() == {"action": action}
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "create",
+        "exec",
+        "pause",
+        "unpause",
+        "remove",
+        "kill",
+        "attach",
+        "START",
+        "Stop",
+        " start",
+        "restart ",
+        "",
+        None,
+    ],
+)
+def test_container_action_request_refuses_every_other_verb(action: object) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerActionRequest.model_validate({"action": action})
+
+    assert _errors(excinfo) == [
+        ("literal_error", ("action",), "Input should be 'start', 'stop' or 'restart'")
+    ]
+
+
+def test_container_action_request_requires_an_action() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerActionRequest.model_validate({})
+
+    assert _errors(excinfo) == [("missing", ("action",), "Field required")]
+
+
+# ------------------------------------------------------------------ ContainerActionResponse
+
+
+def test_container_action_response_nests_a_container_and_its_audit_id() -> None:
+    response = ContainerActionResponse.model_validate(
+        {"container": _container_payload(), "audit_id": 42}
+    )
+
+    assert isinstance(response.container, ContainerRead)
+    assert response.audit_id == 42
+    dumped = json.loads(response.model_dump_json())
+    assert (dumped["audit_id"], dumped["container"]["name"]) == (42, "web-1")
+
+
+def test_container_action_response_accepts_a_built_container_model() -> None:
+    container = ContainerRead.model_validate(_container_payload())
+
+    response = ContainerActionResponse(container=container, audit_id=7)
+
+    assert response.container == container
+    assert response.model_dump() == {
+        "container": {**_container_payload(), "ports": [], "labels": {}},
+        "audit_id": 7,
+    }
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {},
+            [
+                ("missing", ("container",), "Field required"),
+                ("missing", ("audit_id",), "Field required"),
+            ],
+        ),
+        (
+            {"container": None, "audit_id": 1},
+            [
+                (
+                    "model_attributes_type",
+                    ("container",),
+                    "Input should be a valid dictionary or object to extract fields from",
+                )
+            ],
+        ),
+        (
+            {"container": _container_payload(), "audit_id": None},
+            [("int_type", ("audit_id",), "Input should be a valid integer")],
+        ),
+        (
+            {"container": _container_payload(), "audit_id": "seven"},
+            [
+                (
+                    "int_parsing",
+                    ("audit_id",),
+                    "Input should be a valid integer, unable to parse string as an integer",
+                )
+            ],
+        ),
+        (
+            {"container": _container_payload(), "audit_id": 1.5},
+            [
+                (
+                    "int_from_float",
+                    ("audit_id",),
+                    "Input should be a valid integer, got a number with a fractional part",
+                )
+            ],
+        ),
+        (
+            {"container": {**_container_payload(), "health": "healthy"}, "audit_id": 1},
+            [("extra_forbidden", ("container", "health"), _EXTRA_FORBIDDEN)],
+        ),
+    ],
+)
+def test_container_action_response_refuses_a_malformed_body(
+    payload: dict[str, object], expected: list[Expected]
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerActionResponse.model_validate(payload)
+
+    assert _errors(excinfo) == expected
+
+
+# ----------------------------------------------------------------------- ImagePullRequest
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "nginx",
+        "nginx:1.23",
+        "nginx:v1.0.2-rc1",
+        "nginx:v1.0-RC1",
+        "library/nginx",
+        "docker.io/library/nginx:1.23",
+        f"nginx@{_DIGEST}",
+        f"nginx:1.23@{_DIGEST}",
+        "my.registry/team/app:v1.0",
+        "ghcr.io/owner/img",
+        "localhost/app",
+        "team/app.v1",
+        "a" * 255,
+    ],
+)
+def test_image_pull_request_accepts_a_well_formed_reference(reference: str) -> None:
+    request = ImagePullRequest(reference=reference)
+
+    assert request.reference == reference
+    assert request.model_dump() == {"reference": reference}
+
+
+@pytest.mark.parametrize(
+    ("reference", "rule"),
+    [
+        ("nginx;rm -rf /", _GRAMMAR_RULE),
+        ("nginx rm", _GRAMMAR_RULE),
+        (" nginx", _GRAMMAR_RULE),
+        ("nginx\n", _GRAMMAR_RULE),
+        (" ", _GRAMMAR_RULE),
+        ("nginx$HOME", _GRAMMAR_RULE),
+        ("nginx`id`", _GRAMMAR_RULE),
+        ("nginx\\x", _GRAMMAR_RULE),
+        ("nginx\x00", _GRAMMAR_RULE),
+        ("Nginx", _GRAMMAR_RULE),
+        ("-nginx", _GRAMMAR_RULE),
+        ("nginx:", _GRAMMAR_RULE),
+        ("nginx@sha256:abc", _GRAMMAR_RULE),
+        (f"nginx@sha256:{'A' * 64}", _GRAMMAR_RULE),
+        ("nginx@sha512:" + "a" * 64, _GRAMMAR_RULE),
+        ("nginx:1.23/x", _GRAMMAR_RULE),
+        ("localhost:5000/app", _GRAMMAR_RULE),
+        ("registry.example.com:5000/app:1.0", _GRAMMAR_RULE),
+        ("é", _GRAMMAR_RULE),
+        ("nginx/../etc", _SEGMENT_RULE),
+        ("nginx/./x", _SEGMENT_RULE),
+        ("nginx//x", _SEGMENT_RULE),
+        ("nginx/", _SEGMENT_RULE),
+        ("nginx/..", _SEGMENT_RULE),
+        ("team/app/.", _SEGMENT_RULE),
+        (f"docker.io//library/nginx@{_DIGEST}", _SEGMENT_RULE),
+        ("docker.io", _REPOSITORY_RULE),
+        ("docker.io:1.23", _REPOSITORY_RULE),
+        ("index.docker.io", _REPOSITORY_RULE),
+        ("registry-1.docker.io", _REPOSITORY_RULE),
+        ("localhost", _REPOSITORY_RULE),
+        ("localhost:5000", _REPOSITORY_RULE),
+        ("ghcr.io", _REPOSITORY_RULE),
+        ("my.registry:5000", _REPOSITORY_RULE),
+        ("nginx.", _REPOSITORY_RULE),
+    ],
+)
+def test_image_pull_request_refuses_a_reference_outside_the_published_rules(
+    reference: str, rule: str
+) -> None:
+    """Each refusal carries the allowlist's rule text, so the reference is never echoed."""
+    with pytest.raises(ValidationError) as excinfo:
+        ImagePullRequest(reference=reference)
+
+    assert _errors(excinfo) == [("value_error", ("reference",), f"Value error, {rule}")]
+
+
+@pytest.mark.parametrize(
+    ("reference", "expected"),
+    [
+        ("", ("string_too_short", ("reference",), "String should have at least 1 character")),
+        (
+            "a" * 256,
+            ("string_too_long", ("reference",), "String should have at most 255 characters"),
+        ),
+    ],
+)
+def test_image_pull_request_enforces_the_length_bound_on_the_field(
+    reference: str, expected: Expected
+) -> None:
+    """The field's own bound is judged before the validator, so the message is pydantic's."""
+    with pytest.raises(ValidationError) as excinfo:
+        ImagePullRequest(reference=reference)
+
+    assert _errors(excinfo) == [expected]
+
+
+@pytest.mark.parametrize("reference", [None, 123, ["nginx"]])
+def test_image_pull_request_refuses_a_non_string_reference(reference: object) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ImagePullRequest.model_validate({"reference": reference})
+
+    assert _errors(excinfo) == [("string_type", ("reference",), _STR_TYPE)]
+
+
+def test_the_reference_validator_reraises_the_allowlist_rule_as_a_value_error() -> None:
+    """``app.security.allowlist`` stays the authority behind the published grammar.
+
+    The validator turns the allowlist's ``AppError`` into a ``ValueError`` whose text is
+    the rule, never the rejected reference, so the 422 body cannot echo a payload.
+    """
+    with pytest.raises(ValueError) as excinfo:
+        ImagePullRequest._validate_reference("nginx;rm -rf /")
+
+    assert str(excinfo.value) == _GRAMMAR_RULE
+    assert isinstance(excinfo.value.__cause__, AppError)
+    assert "nginx;rm" not in str(excinfo.value)
+    assert ImagePullRequest._validate_reference("nginx:1.23") == "nginx:1.23"
+
+
+# ---------------------------------------------------------------------- ContainerLogFrame
+
+
+@pytest.mark.parametrize(
+    ("payload", "line"),
+    [
+        ({"type": "log", "line": "GET / 200"}, "GET / 200"),
+        ({"type": "log", "line": ""}, ""),
+        ({"type": "log"}, None),
+        ({"type": "end"}, None),
+        ({"type": "end", "line": None}, None),
+    ],
+)
+def test_container_log_frame_accepts_the_log_and_end_shapes(
+    payload: dict[str, object], line: str | None
+) -> None:
+    frame = ContainerLogFrame.model_validate(payload)
+
+    assert frame.line == line
+    assert frame.model_dump() == {"type": payload["type"], "line": line}
+
+
+def test_container_log_frame_declares_no_cross_field_rule_on_line() -> None:
+    """The docstring's ``end`` frame carrying ``line=None`` is the emitter's contract.
+
+    Plan 0.7.3 fixes the frames the socket sends; the frame model validates no
+    cross-field rule, so a line on an end frame is not refused here.
+    """
+    frame = ContainerLogFrame.model_validate({"type": "end", "line": "trailing output"})
+
+    assert frame.line == "trailing output"
+
+
+@pytest.mark.parametrize("frame_type", ["start", "error", "LOG", "", None])
+def test_container_log_frame_refuses_an_unknown_type(frame_type: object) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerLogFrame.model_validate({"type": frame_type})
+
+    assert _errors(excinfo) == [("literal_error", ("type",), "Input should be 'log' or 'end'")]
+
+
+def test_container_log_frame_requires_a_type_and_refuses_a_non_string_line() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerLogFrame.model_validate({})
+    assert _errors(excinfo) == [("missing", ("type",), "Field required")]
+
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerLogFrame.model_validate({"type": "log", "line": ["GET /"]})
+    assert _errors(excinfo) == [("string_type", ("line",), _STR_TYPE)]
+
+
+# ------------------------------------------------------------------------- ImagePullFrame
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"type": "progress", "id": "layer-1", "status": "Downloading", "progress": "[=>  ]"},
+        {"type": "progress"},
+        {"type": "done", "digest": _DIGEST},
+        {"type": "error", "error": "pull access denied"},
+    ],
+)
+def test_image_pull_frame_accepts_each_declared_type(payload: dict[str, object]) -> None:
+    frame = ImagePullFrame.model_validate(payload)
+
+    assert frame.model_dump() == {
+        "type": payload["type"],
+        "id": payload.get("id"),
+        "status": payload.get("status"),
+        "progress": payload.get("progress"),
+        "digest": payload.get("digest"),
+        "error": payload.get("error"),
+    }
+
+
+def test_image_pull_frame_passes_every_field_through_whatever_the_type() -> None:
+    """Per-type rules ("one ``done`` or ``error`` per stream") belong to the service."""
+    payload = {
+        "type": "done",
+        "id": "layer-1",
+        "status": "Pull complete",
+        "progress": "[=====>]",
+        "digest": "not-a-sha256-digest",
+        "error": "beside a digest",
+    }
+
+    frame = ImagePullFrame.model_validate(payload)
+
+    assert frame.model_dump() == payload
+
+
+@pytest.mark.parametrize("frame_type", ["log", "start", "PROGRESS", "", None])
+def test_image_pull_frame_refuses_an_unknown_type(frame_type: object) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ImagePullFrame.model_validate({"type": frame_type})
+
+    assert _errors(excinfo) == [
+        ("literal_error", ("type",), "Input should be 'progress', 'done' or 'error'")
+    ]
+
+
+def test_image_pull_frame_requires_a_type() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ImagePullFrame.model_validate({})
+
+    assert _errors(excinfo) == [("missing", ("type",), "Field required")]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("id", 1),
+        ("status", 2),
+        ("progress", ["50%"]),
+        ("digest", {"sha256": "a" * 64}),
+        ("error", 500),
+    ],
+)
+def test_image_pull_frame_refuses_a_non_string_field(field: str, value: object) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ImagePullFrame.model_validate({"type": "progress", field: value})
+
+    assert _errors(excinfo) == [("string_type", (field,), _STR_TYPE)]
+
+
+# ------------------------------------------------------------------------------ closed set
+
+
+@pytest.mark.parametrize(
+    ("model", "payload"),
+    [
+        (ContainerRead, _container_payload()),
+        (ContainerActionRequest, {"action": "restart"}),
+        (ContainerActionResponse, {"container": _container_payload(), "audit_id": 1}),
+        (ImagePullRequest, {"reference": "nginx"}),
+        (ContainerLogFrame, {"type": "log", "line": "output"}),
+        (ImagePullFrame, {"type": "progress"}),
+    ],
+)
+def test_every_model_refuses_an_unknown_key(
+    model: type[BaseModel], payload: dict[str, object]
+) -> None:
+    """Every model in the module is closed: an undeclared member is refused, not dropped."""
+    with pytest.raises(ValidationError) as excinfo:
+        model.model_validate({**payload, "undeclared": "x"})
+
+    assert _errors(excinfo) == [("extra_forbidden", ("undeclared",), _EXTRA_FORBIDDEN)]
+
+
+def test_the_module_exports_the_six_models() -> None:
+    assert containers.__all__ == [
+        "ContainerActionRequest",
+        "ContainerActionResponse",
+        "ContainerLogFrame",
+        "ContainerRead",
+        "ImagePullFrame",
+        "ImagePullRequest",
+    ]

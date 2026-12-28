@@ -284,7 +284,15 @@ UtcDatetime = Annotated[datetime, AfterValidator(_require_aware)]
 
 
 class PageMeta(BaseModel):
-    """Cursor metadata of a paged listing."""
+    """Cursor metadata of a paged listing.
+
+    Like every other response model in this package the model is closed: an
+    unknown key is rejected rather than dropped, so cursor metadata carrying a
+    field this contract does not declare fails loudly instead of silently
+    losing it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
 
     next_cursor: str | None = None
 
@@ -294,7 +302,14 @@ class Paginated[T](BaseModel):
 
     ``next_cursor`` is opaque to the client and is absent when the page was
     the last one. Instantiate it parametrised, as ``Paginated[LogEntryRead]``.
+    Like every other response model in this package the model is closed: an
+    unknown key is rejected rather than dropped, so a page is exactly the
+    ``{"items", "next_cursor"}`` body the paged listings return (plan 0.7.3)
+    and a field this contract does not declare fails loudly instead of
+    silently losing it.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     items: list[T]
     next_cursor: str | None = None

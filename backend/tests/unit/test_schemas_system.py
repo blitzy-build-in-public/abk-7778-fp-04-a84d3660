@@ -93,6 +93,26 @@ def test_email_channel_status_accepts_the_local_relay_sender_and_rejects_junk() 
         EmailChannelStatus(enabled=True, from_="not-an-email")
 
 
+def test_health_component_refuses_unknown_keys() -> None:
+    for extra in (
+        {"dsn": "postgresql+asyncpg://postgres:5432/fleetview"},
+        {"url": "http://influxdb:8086"},
+    ):
+        with pytest.raises(ValidationError):
+            HealthComponent(ok=True, detail=None, **extra)
+        with pytest.raises(ValidationError):
+            HealthComponent.model_validate({"ok": True, "detail": None, **extra})
+
+    assert HealthComponent(ok=True, detail=None).model_dump() == {"ok": True, "detail": None}
+
+
+def test_workers_health_inherits_the_closed_configuration_of_health_component() -> None:
+    assert HealthComponent.model_config["extra"] == "forbid"
+    assert WorkersHealth.model_config["extra"] == "forbid"
+    with pytest.raises(ValidationError):
+        WorkersHealth.model_validate({"ok": True, "detail": None, "dsn": "postgres://x"})
+
+
 def test_health_report_requires_all_five_components() -> None:
     report = HealthReport.model_validate(_health_dict())
     assert report.database == HealthComponent(ok=True, detail=None)

@@ -99,9 +99,8 @@ class WorkersHealth(HealthComponent):
     0.7.4 requires every background job's failure to be visible in the same response.
     This subclass is both: ``ok`` is ``False`` whenever any job's ``last_error`` is set,
     ``detail`` says in a sentence what is wrong, and ``jobs`` names the job that failed.
+    Unknown keys are forbidden through :class:`HealthComponent`'s closed configuration.
     """
-
-    model_config = ConfigDict(extra="forbid")
 
     jobs: list[WorkerStatus] = Field(default_factory=list)
 

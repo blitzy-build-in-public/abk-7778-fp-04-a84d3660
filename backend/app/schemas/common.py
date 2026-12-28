@@ -304,8 +304,13 @@ class HealthComponent(BaseModel):
     """Reachability of one dependency, reported separately by ``/system/health``.
 
     ``detail`` is for an operator to act on (``"connection refused"``) and
-    must never carry a DSN, a credential or a token.
+    must never carry a DSN, a credential or a token. Like every other response
+    model in this package the model is closed: an unknown key is rejected rather
+    than dropped, so a component built with a field this contract does not
+    declare (a DSN, a URL) fails loudly instead of silently losing it.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     ok: bool
     detail: str | None = None

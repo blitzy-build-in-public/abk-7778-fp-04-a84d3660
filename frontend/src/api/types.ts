@@ -757,6 +757,24 @@ export interface ServiceHealthResponse {
   events: ServiceHealthEvent[];
 }
 
+/**
+ * One check an on-demand probe answered (the backend's `ServiceProbeResult`,
+ * the result contract of the `probe.run` control-channel operation). `name`
+ * is the check's name falling back to its id, so a result is never anonymous
+ * in the dashboard; `status` is what the probe found; `latency_ms` is whole
+ * milliseconds from the start of the attempt to its answer or its failure, 0
+ * for a sub-millisecond attempt and null only where the agent sent none;
+ * `detail` is the probe's short text, held to the same rule as a health
+ * event's: it never carries a credential or a URL that embeds one, because the
+ * dashboard renders it verbatim.
+ */
+export interface ServiceProbeResult {
+  name: string;
+  status: ServiceStatus;
+  latency_ms: number | null;
+  detail: string | null;
+}
+
 /** Query parameters of `GET /api/v1/services`. */
 export interface ServiceQueryParams {
   host_id?: string;

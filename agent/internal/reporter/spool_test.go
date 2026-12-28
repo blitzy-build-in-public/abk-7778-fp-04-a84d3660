@@ -817,6 +817,36 @@ func TestSpoolRecoveryDiscardsUnreadableRecords(t *testing.T) {
 			t.Errorf("persisted drop counter = %d, want 1", got)
 		}
 	})
+
+	t.Run("record past the read limit with a pending drop count", func(t *testing.T) {
+		dir := t.TempDir()
+		complete := [][]byte{reportRecord(1), reportRecord(2)}
+		huge := bytes.Repeat([]byte("x"), maxRecordBytes+1)
+		if err := os.WriteFile(filepath.Join(dir, spoolRecordsFile), joinRecords(complete[0], huge, complete[1]), spoolFileMode); err != nil {
+			t.Fatalf("write records file: %v", err)
+		}
+		// A drop count the previous process left outstanding is still owed to the control
+		// plane: the record recovery discards adds to it rather than replacing it.
+		if err := os.WriteFile(filepath.Join(dir, spoolDroppedFile), []byte("4"), spoolFileMode); err != nil {
+			t.Fatalf("write drop counter: %v", err)
+		}
+
+		buf := captureLogs(t)
+		sp, err := OpenSpool(dir, 0)
+		if err != nil {
+			t.Fatalf("OpenSpool with an oversized record and a pending drop count: %v", err)
+		}
+		if !strings.Contains(buf.String(), "per-record read limit") {
+			t.Errorf("open logged %q, want a warning naming the per-record read limit", buf.String())
+		}
+		wantRecords(t, mustPeek(t, sp, 10), complete...)
+		if got := sp.PendingDropped(); got != 5 {
+			t.Errorf("PendingDropped = %d, want 5: the oversized record adds to the %d already pending", got, 4)
+		}
+		if got := pendingDroppedOnDisk(t, dir); got != 5 {
+			t.Errorf("persisted drop counter = %d, want 5", got)
+		}
+	})
 }
 
 // TestSpoolOpenRejectsUnusableState checks that a state directory the spool cannot use is

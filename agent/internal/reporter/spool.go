@@ -102,10 +102,14 @@ func OpenSpool(dir string, maxBytes int64) (*Spool, error) {
 		maxBytes:    maxBytes,
 	}
 	s.removeStaleTemps()
-	if err := s.recoverRecords(); err != nil {
+	// The pending drop count is read before the records file is repaired: recovery adds the
+	// records it discards to that count and persists the total, so loading it afterwards would
+	// read back a value recovery had just written from zero, losing every drop the previous
+	// process had not yet reported.
+	if err := s.loadDropped(); err != nil {
 		return nil, err
 	}
-	if err := s.loadDropped(); err != nil {
+	if err := s.recoverRecords(); err != nil {
 		return nil, err
 	}
 	return s, nil

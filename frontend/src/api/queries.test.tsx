@@ -1,0 +1,1840 @@
+/**
+ * Unit tests for the dashboard's TanStack Query layer
+ * (`frontend/src/api/queries.ts`) — the one module every screen reads server
+ * state through (AAP 0.7.3 endpoint table, AAP 0.4.5 delivery cadences, AAP
+ * 0.14.2 frontend testing).
+ *
+ * Four properties are pinned here, because each one is a promise the module's
+ * own docstring makes and nothing else checks:
+ *
+ * 1. Query keys. `hooks/useStream.ts` invalidates literal prefixes on push
+ *    (`['hosts']`, `['host', id]`, `['alerts']`, `['deployment', id]`), so a
+ *    key that drifted by one segment leaves a screen silently stale. The exact
+ *    arrays and the prefix relationships are asserted, and no key may carry a
+ *    secret.
+ * 2. Wire requests. Every read hook is driven through the fetch stub from
+ *    `src/test/render.tsx`, so what is asserted is the request the backend
+ *    really receives: method, path and query string — including `seg()`
+ *    encoding of every id and the parameters the plan forbids (no
+ *    client-chosen resolution on the metrics read, AAP 0.4.4 and 0.7.3).
+ * 3. Poll cadences (AAP 0.4.5). 15 s for the fleet, host detail and container
+ *    list; 30 s for charts, services, alerts and topology; 10 s for an active
+ *    deployment only; and no poll at all for the on-demand reads. Each is
+ *    asserted as behaviour — mount the hook, let the first fetch settle,
+ *    advance fake timers and count requests — never by reading the constants,
+ *    so a hook that quietly gained or lost a `refetchInterval` fails here.
+ * 4. Mutations. All 21 assert their wire shape and the exact key prefixes they
+ *    invalidate on success, that a failed mutation invalidates nothing, and
+ *    that none of them writes a server row into the cache: the screens render
+ *    the authoritative refetch (AAP 0.14.1).
+ *
+ * Determinism (AAP 0.14.2): every case builds its own QueryClient, the fetch
+ * stub never reaches the network, the cadence cases pin the clock to one fixed
+ * instant, and no case depends on another's order.
+ */
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { UseMutationResult, UseQueryResult } from '@tanstack/react-query';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import type { ReactElement, ReactNode } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { createFetchStub } from '../test/render';
+import type { FetchCall, FetchStub, StubMethod, StubResponse } from '../test/render';
+import { ApiRequestError } from './client';
+import {
+  queryKeys,
+  useAckAlert,
+  useAlertRules,
+  useAlerts,
+  useAudit,
+  useChannelStatus,
+  useContainerAction,
+  useContainers,
+  useCreateAlertRule,
+  useCreateHost,
+  useCreateLogSource,
+  useCreateServiceCheck,
+  useCreateTerminalSession,
+  useCreateUser,
+  useDeleteServiceCheck,
+  useDeploymentTargets,
+  useDeployments,
+  useHost,
+  useHostMetrics,
+  useHosts,
+  useIncidents,
+  useLogSearch,
+  useLogSources,
+  usePullImage,
+  useResolveAlert,
+  useRollbackDeployment,
+  useRotateHostToken,
+  useServiceChecks,
+  useServiceHealth,
+  useServices,
+  useSilenceAlert,
+  useSlaReport,
+  useStartDeployment,
+  useSystemHealth,
+  useTopology,
+  useUpdateAlertRule,
+  useUpdateHost,
+  useUpdateLogSource,
+  useUpdateServiceCheck,
+  useUpdateUser,
+  useUpsertAlertRuleOverride,
+  useUptime,
+  useUsers,
+} from './queries';
+import type {
+  AlertInstanceResponse,
+  AlertRuleOverrideResponse,
+  AlertRuleResponse,
+  HostResponse,
+  LogSourceResponse,
+  ServiceCheckResponse,
+  UserResponse,
+} from './queries';
+import type {
+  AgentTokenResponse,
+  AlertInstance,
+  AlertRule,
+  AlertRuleCreateRequest,
+  AlertRuleOverride,
+  AlertRuleOverridePutRequest,
+  AlertRuleUpdateRequest,
+  Container,
+  ContainerActionResponse,
+  Deployment,
+  DeploymentAccepted,
+  DeploymentStatus,
+  HostCreated,
+  HostSummary,
+  HostUpdateRequest,
+  ImagePullFrame,
+  LogSearchParams,
+  LogSearchResponse,
+  LogSource,
+  LogSourceCreateRequest,
+  LogSourceUpdateRequest,
+  MetricResponse,
+  RollbackResponse,
+  ServiceCheck,
+  ServiceCheckCreateRequest,
+  ServiceCheckUpdateRequest,
+  TerminalSession,
+  User,
+} from './types';
+
+/* ============================================================================
+ * Fixtures and constants
+ * ========================================================================== */
+
+/** The fixed instant the cadence cases pin the clock to (AAP 0.4.2's report time). */
+const NOW = Date.parse('2026-05-04T10:15:30.000Z');
+
+/** An hour-wide window, the shape every range-scoped read takes. */
+const FROM = '2026-05-04T09:15:30.000Z';
+const TO = '2026-05-04T10:15:30.000Z';
+const WINDOW = { from: FROM, to: TO };
+
+/**
+ * The two window bounds as `toQueryString` writes them on the wire. `:` is
+ * percent-encoded and `.` is not, so these strings also pin the encoding.
+ */
+const FROM_QS = 'from=2026-05-04T09%3A15%3A30.000Z';
+const TO_QS = 'to=2026-05-04T10%3A15%3A30.000Z';
+
+/** The host id every case scopes to. */
+const HOST_ID = 'h1';
+
+/**
+ * An opaque pagination cursor in the shape the backend produces (`(ts, id)` of
+ * the previous page's last row). It is passed back verbatim, so it carries
+ * characters that would break if anything parsed or rebuilt it.
+ */
+const CURSOR = '2026-05-04T10:15:30.000Z|9001';
+
+/**
+ * A one-time agent token, assembled at run time from parts: it stands for a
+ * credential in the assertions that no cache entry may hold one, so no literal
+ * credential-shaped value is written into the repository.
+ */
+const AGENT_TOKEN = ['fv', 'agt', 'FIXTURE', 'TOKEN', '0150'].join('_');
+
+/** A single-use terminal ticket, assembled the same way for the same reason. */
+const TERMINAL_TICKET = ['fvt', 'SINGLE', 'USE', '9670'].join('_');
+
+/** The series a raw-resolution read answers with. */
+const RAW_SERIES: MetricResponse = {
+  resolution: 'raw',
+  series: [
+    {
+      tag: { host_id: HOST_ID, cpu: 'cpu-total' },
+      points: [
+        ['2026-05-04T10:15:00.000Z', 12.5],
+        ['2026-05-04T10:15:30.000Z', 42.5],
+      ],
+    },
+  ],
+};
+
+/** A second series, so a range change is visible in the assertion. */
+const ROLLED_SERIES: MetricResponse = {
+  resolution: '5m',
+  series: [{ tag: { host_id: HOST_ID, cpu: 'cpu-total' }, points: [['2026-05-04T10:15:00.000Z', 61]] }],
+};
+
+/** The stub answer of a metric read. */
+const METRIC_RESPONSE: StubResponse = { body: RAW_SERIES };
+
+/** A fixture password-shaped value, assembled at run time so it reads as data, not a credential. */
+const FIXTURE_PASSWORD = ['fixture', 'password', '0001'].join('-');
+
+/** The value seeded into the cache so a mutation's own writes are detectable. */
+const SEEDED: readonly unknown[] = ['seeded-before-the-mutation'];
+
+/** The uniform error envelope a refused request carries (AAP 0.7.3). */
+const ERROR_ENVELOPE: StubResponse = {
+  status: 500,
+  body: { error: { code: 'internal_error', message: 'the backend failed', details: {} } },
+};
+
+/** The fleet row every host-shaped response in this file reports. */
+const HOST_SUMMARY: HostSummary = {
+  id: HOST_ID,
+  name: 'web-1',
+  status: 'up',
+  last_report_at: TO,
+  report_interval_seconds: 30,
+  clock_offset_ms: 0,
+  agent_version: '1.0.0',
+  open_alerts: 0,
+  labels: { env: 'prod' },
+};
+
+/** One container row and its action response. */
+const CONTAINER: Container = {
+  id: 'c1',
+  name: 'nginx',
+  image: 'nginx:1.27',
+  state: 'running',
+  status: 'Up 3 minutes',
+  ports: [{ private_port: 80, public_port: 8080, type: 'tcp', ip: '0.0.0.0' }],
+  labels: { app: 'nginx' },
+};
+
+/** One alert instance and the rule it belongs to. */
+const ALERT_INSTANCE: AlertInstance = {
+  id: 7,
+  host_id: HOST_ID,
+  rule_id: 3,
+  target: '',
+  state: 'firing',
+  severity: 'critical',
+  started_at: FROM,
+  acknowledged_at: null,
+  acknowledged_by: null,
+  resolved_at: null,
+  silenced_until: null,
+  silence_reason: null,
+};
+
+const ALERT_RULE: AlertRule = {
+  id: 3,
+  name: 'cpu-spike',
+  metric: 'cpu.usage_total',
+  comparison: 'gt',
+  threshold: 90,
+  unit: '%',
+  target: '',
+  consecutive_breaches: 2,
+  severity: 'critical',
+  channels: ['email'],
+  channel_config: { recipients: ['ops@example.com'] },
+  repeat_interval_seconds: 3600,
+  enabled: true,
+};
+
+const ALERT_RULE_OVERRIDE: AlertRuleOverride = {
+  rule_id: 3,
+  host_id: HOST_ID,
+  threshold: 80,
+  consecutive_breaches: null,
+  target: null,
+  enabled: null,
+};
+
+/** The create, patch and override bodies the alert-rule mutations send. */
+const ALERT_RULE_CREATE: AlertRuleCreateRequest = {
+  name: 'disk-fill',
+  metric: 'disk.used_percent',
+  comparison: 'gt',
+  threshold: 85,
+  unit: '%',
+  consecutive_breaches: 2,
+  severity: 'critical',
+  channels: ['email'],
+  channel_config: { recipients: ['ops@example.com'] },
+};
+
+const ALERT_RULE_PATCH: AlertRuleUpdateRequest = { threshold: 95, target: 'nginx.service' };
+
+const ALERT_RULE_OVERRIDE_PUT: AlertRuleOverridePutRequest = {
+  threshold: 80,
+  consecutive_breaches: null,
+  target: null,
+  enabled: null,
+};
+
+/** One dashboard user. */
+const USER: User = {
+  id: 4,
+  email: 'ops@example.com',
+  role: 'operator',
+  is_active: true,
+  created_at: FROM,
+  last_login_at: null,
+};
+
+const HOST_UPDATE: HostUpdateRequest = { name: 'web-1b', labels: { env: 'prod' }, disabled: false };
+
+/** One log source and one administrator-defined service check, with their bodies. */
+const LOG_SOURCE: LogSource = {
+  id: 3,
+  name: 'nginx-access',
+  path: '/var/log/nginx/access.log',
+  allowed_root: '/var/log',
+  enabled: true,
+  last_seen_size: 1024,
+};
+
+const LOG_SOURCE_CREATE: LogSourceCreateRequest = {
+  name: 'nginx-error',
+  path: '/var/log/nginx/error.log',
+  allowed_root: '/var/log',
+};
+
+const LOG_SOURCE_UPDATE: LogSourceUpdateRequest = { enabled: false };
+
+const SERVICE_CHECK: ServiceCheck = {
+  id: 5,
+  kind: 'tcp',
+  target: '127.0.0.1',
+  port: 80,
+  path: null,
+  interval_seconds: 30,
+};
+
+const SERVICE_CHECK_CREATE: ServiceCheckCreateRequest = {
+  kind: 'tcp',
+  target: '127.0.0.1',
+  port: 80,
+  path: null,
+  interval_seconds: 30,
+};
+
+const SERVICE_CHECK_UPDATE: ServiceCheckUpdateRequest = { interval_seconds: 60 };
+
+/** One deployment row, in the status a case needs. */
+function deploymentRow(id: number, status: DeploymentStatus): Deployment {
+  return {
+    id,
+    host_id: HOST_ID,
+    target_id: 1,
+    requested_by: 4,
+    kind: 'deploy',
+    from_sha: 'a'.repeat(40),
+    to_sha: 'b'.repeat(40),
+    status,
+    started_at: FROM,
+    finished_at: status === 'running' ? null : TO,
+    output_excerpt: null,
+  };
+}
+
+/* ============================================================================
+ * Harness
+ * ========================================================================== */
+
+/**
+ * A fresh QueryClient for one test, mirroring `src/test/render.tsx`: `retry`
+ * off so a failing query fails the test instead of retrying, `gcTime: 0` so no
+ * cache entry outlives its render, `staleTime: 0` so a mount always refetches,
+ * and no focus or reconnect refetch that could race an assertion.
+ *
+ * `gcTime` is the one field a suite may override. A query seeded with
+ * `setQueryData` has no observer, and `gcTime: 0` would collect it on the next
+ * timer tick — before a mutation's invalidation could be observed. Each test
+ * builds its own client either way, so nothing outlives the test that made it.
+ */
+function createTestQueryClient(options?: { gcTime?: number }): QueryClient {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+        gcTime: options?.gcTime ?? 0,
+        staleTime: 0,
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false,
+      },
+      mutations: {
+        retry: false,
+      },
+    },
+  });
+}
+
+/** The provider wrapper for one client, so no cache is shared between tests. */
+function providerFor(queryClient: QueryClient): (props: { children: ReactNode }) => ReactElement {
+  return function Provider({ children }: { children: ReactNode }): ReactElement {
+    return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+  };
+}
+
+/** What a mounted hook hands back: its result, its cache and its unmount. */
+interface MountedHook<Result> {
+  result: { current: Result };
+  queryClient: QueryClient;
+  unmount: () => void;
+  rerender: () => void;
+}
+
+/** Renders `hook` inside a provider holding a fresh (or the given) QueryClient. */
+function renderQueryHook<Result>(
+  hook: () => Result,
+  queryClient: QueryClient = createTestQueryClient(),
+): MountedHook<Result> {
+  const { result, unmount, rerender } = renderHook(hook, { wrapper: providerFor(queryClient) });
+  return { result, queryClient, unmount, rerender };
+}
+
+/** The path and query string of a recorded request, as the backend receives it. */
+function requestTarget(call: FetchCall): string {
+  const url = new URL(call.url);
+  return `${url.pathname}${url.search}`;
+}
+
+/** Waits for the first request a hook makes and hands it back. */
+async function firstCall(stub: FetchStub): Promise<FetchCall> {
+  await waitFor(() => {
+    expect(stub.calls.length).toBeGreaterThanOrEqual(1);
+  });
+  const call = stub.calls[0];
+  if (call === undefined) {
+    throw new Error('no request was recorded by the fetch stub');
+  }
+  return call;
+}
+
+/** A promise a case settles explicitly, so it can hold a request open. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let settle: () => void = () => {
+    throw new Error('deferred() settled before its executor ran');
+  };
+  const promise = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
+  return {
+    promise,
+    resolve: () => {
+      settle();
+    },
+  };
+}
+
+/* ============================================================================
+ * Query keys
+ * ========================================================================== */
+
+describe('queryKeys', () => {
+  it('keys the fleet list on its filters, null when none are given', () => {
+    expect(queryKeys.hosts()).toEqual(['hosts', null]);
+    expect(queryKeys.hosts({ label: 'env=prod', status: 'up' })).toEqual([
+      'hosts',
+      { label: 'env=prod', status: 'up' },
+    ]);
+  });
+
+  it('keeps every fleet list key under the [\'hosts\'] root the stream hook invalidates', () => {
+    const unfiltered = queryKeys.hosts();
+    const filtered = queryKeys.hosts({ label: 'env=prod', status: 'up' });
+
+    expect(unfiltered[0]).toBe('hosts');
+    expect(filtered[0]).toBe('hosts');
+    expect(['hosts']).toEqual(unfiltered.slice(0, 1));
+    expect(['hosts']).toEqual(filtered.slice(0, 1));
+  });
+
+  it.each([
+    ['hostMetrics', queryKeys.hostMetrics(HOST_ID, 'cpu', '1h')],
+    ['hostContainers', queryKeys.hostContainers(HOST_ID, true)],
+    ['hostLogSources', queryKeys.hostLogSources(HOST_ID)],
+    ['hostServiceChecks', queryKeys.hostServiceChecks(HOST_ID)],
+    ['hostDeploymentTargets', queryKeys.hostDeploymentTargets(HOST_ID)],
+  ])('scopes the %s key under [\'host\', id] so invalidating the host reaches it', (_name, key) => {
+    expect(key.slice(0, 2)).toEqual(['host', HOST_ID]);
+  });
+
+  it('produces the host subtree keys exactly', () => {
+    expect(queryKeys.host('h1')).toEqual(['host', 'h1']);
+    expect(queryKeys.hostMetrics('h1', 'cpu', '1h')).toEqual(['host', 'h1', 'metrics', 'cpu', '1h']);
+    expect(queryKeys.hostContainers('h1', true)).toEqual(['host', 'h1', 'containers', true]);
+    expect(queryKeys.hostLogSources('h1')).toEqual(['host', 'h1', 'log-sources']);
+    expect(queryKeys.hostServiceChecks('h1')).toEqual(['host', 'h1', 'service-checks']);
+    expect(queryKeys.hostDeploymentTargets('h1')).toEqual([
+      'host',
+      'h1',
+      'deployment-targets',
+    ]);
+  });
+
+  it('produces the service, alert, topology and deployment list keys exactly', () => {
+    expect(queryKeys.services()).toEqual(['services', null]);
+    expect(queryKeys.services({ host_id: 'h1', signature: 'nginx' })).toEqual([
+      'services',
+      { host_id: 'h1', signature: 'nginx' },
+    ]);
+    expect(queryKeys.alertRules()).toEqual(['alertRules']);
+    expect(queryKeys.alerts()).toEqual(['alerts', null]);
+    expect(queryKeys.alerts({ state: 'firing', host_id: 'h1' })).toEqual([
+      'alerts',
+      { state: 'firing', host_id: 'h1' },
+    ]);
+    expect(queryKeys.topology(false)).toEqual(['topology', false]);
+    expect(queryKeys.deployments()).toEqual(['deployments', null]);
+    expect(queryKeys.deployments({ host_id: 'h1', status: 'running' })).toEqual([
+      'deployments',
+      { host_id: 'h1', status: 'running' },
+    ]);
+  });
+
+  it('keys service health under the [\'services\'] root for both id forms', () => {
+    expect(queryKeys.serviceHealth(7, WINDOW)).toEqual(['services', 7, 'health', WINDOW]);
+    expect(queryKeys.serviceHealth('7', WINDOW)).toEqual(['services', '7', 'health', WINDOW]);
+    expect(queryKeys.serviceHealth(7, WINDOW)[0]).toBe('services');
+    expect(queryKeys.serviceHealth('7', WINDOW)[0]).toBe('services');
+  });
+
+  it('keys a single deployment on its own root, distinct from the deployments list', () => {
+    expect(queryKeys.deployment(5)).toEqual(['deployment', 5]);
+    expect(queryKeys.deployment('5')).toEqual(['deployment', '5']);
+
+    // `hooks/useStream.ts` invalidates `['deployment', id]` verbatim for a
+    // `deployment.status` envelope, so the two roots must never overlap: a
+    // prefix match on one must not reach the other.
+    expect(queryKeys.deployment(5)[0]).toBe('deployment');
+    expect(queryKeys.deployments()[0]).toBe('deployments');
+    expect(queryKeys.deployment(5)[0]).not.toBe(queryKeys.deployments()[0]);
+    expect(queryKeys.deployment(5).slice(0, 1)).not.toEqual(queryKeys.deployments().slice(0, 1));
+  });
+
+  it('produces the log, report, audit and system keys exactly', () => {
+    expect(queryKeys.logs({ q: 'nginx' })).toEqual(['logs', { q: 'nginx' }]);
+    expect(queryKeys.uptime(WINDOW)).toEqual(['uptime', WINDOW]);
+    expect(queryKeys.uptime({ ...WINDOW, host_id: 'h1' })).toEqual([
+      'uptime',
+      { ...WINDOW, host_id: 'h1' },
+    ]);
+    expect(queryKeys.sla({ ...WINDOW, host_ids: ['h1', 'h2'], target: 99.9 })).toEqual([
+      'sla',
+      { ...WINDOW, host_ids: ['h1', 'h2'], target: 99.9 },
+    ]);
+    expect(queryKeys.incidents(WINDOW)).toEqual(['incidents', WINDOW]);
+    expect(queryKeys.incidents({ ...WINDOW, host_id: 'h1' })).toEqual([
+      'incidents',
+      { ...WINDOW, host_id: 'h1' },
+    ]);
+    expect(queryKeys.audit()).toEqual(['audit', null]);
+    expect(queryKeys.audit({ host_id: 'h1', action: 'container.restart' })).toEqual([
+      'audit',
+      { host_id: 'h1', action: 'container.restart' },
+    ]);
+    expect(queryKeys.users()).toEqual(['users']);
+    expect(queryKeys.systemHealth()).toEqual(['system', 'health']);
+    expect(queryKeys.channelStatus()).toEqual(['settings', 'channels']);
+  });
+
+  it('carries ids and filters only: no key holds a token or a credential field', () => {
+    // The module's own invariant: "a key holds ids and filters only". A key is
+    // serialised into the cache hash and read by devtools, so a bearer token,
+    // an agent token or an `access_token` field reaching one would leak a
+    // secret to everything that inspects the cache (AAP N7, 0.4.7).
+    const keys: readonly (readonly unknown[])[] = [
+      queryKeys.hosts({ label: 'env=prod', status: 'up' }),
+      queryKeys.host(HOST_ID),
+      queryKeys.hostMetrics(HOST_ID, 'cpu', '1h'),
+      queryKeys.services({ host_id: HOST_ID, signature: 'nginx' }),
+      queryKeys.alerts({ state: 'firing', host_id: HOST_ID, from: FROM, to: TO }),
+      queryKeys.deployments({ host_id: HOST_ID, status: 'running' }),
+      queryKeys.deployment(5),
+      queryKeys.logs({ host_id: HOST_ID, q: 'nginx', limit: 200, cursor: CURSOR }),
+      queryKeys.audit({ host_id: HOST_ID, user_id: 4 }),
+      queryKeys.sla({ ...WINDOW, host_ids: [HOST_ID], target: 99.9 }),
+    ];
+
+    for (const key of keys) {
+      const serialised = JSON.stringify(key);
+      expect(serialised).not.toMatch(/token/i);
+      expect(serialised).not.toMatch(/bearer/i);
+      expect(serialised).not.toContain(AGENT_TOKEN);
+      expect(serialised).not.toContain(TERMINAL_TICKET);
+      // Every segment is an id, a filter value or a literal key name: nothing
+      // in a key is a credential-bearing object.
+      for (const segment of key) {
+        if (typeof segment === 'object' && segment !== null) {
+          expect(Object.keys(segment)).not.toContain('access_token');
+          expect(Object.keys(segment)).not.toContain('token');
+        }
+      }
+    }
+  });
+});
+
+/* ============================================================================
+ * Read hooks: the request each one sends
+ * ========================================================================== */
+
+/** One read hook and the exact request it must put on the wire. */
+interface WireCase {
+  /** The hook and arguments, as a test name and as a call. */
+  name: string;
+  useHook: () => unknown;
+  /** Path and query string the backend must receive, `/api/v1` prefix included. */
+  target: string;
+  /** The body the stub answers with, when the shape matters to the hook. */
+  response?: StubResponse;
+}
+
+const WIRE_CASES: ReadonlyArray<WireCase> = [
+  {
+    name: 'useHosts()',
+    useHook: () => useHosts(),
+    target: '/api/v1/hosts',
+  },
+  {
+    name: 'useHosts({label, status})',
+    useHook: () => useHosts({ label: 'env=prod', status: 'up' }),
+    target: '/api/v1/hosts?label=env%3Dprod&status=up',
+  },
+  {
+    name: 'useHosts({label: \'\', status: undefined})',
+    useHook: () => useHosts({ label: '', status: undefined }),
+    target: '/api/v1/hosts',
+  },
+  {
+    name: 'useHost(\'h 1\')',
+    useHook: () => useHost('h 1'),
+    target: '/api/v1/hosts/h%201',
+  },
+  {
+    name: 'useHost(\'h1/../admin?x=1\')',
+    useHook: () => useHost('h1/../admin?x=1'),
+    target: '/api/v1/hosts/h1%2F..%2Fadmin%3Fx%3D1',
+  },
+  {
+    name: 'useHostMetrics(id, {family, from, to})',
+    useHook: () => useHostMetrics(HOST_ID, { ...WINDOW, family: 'cpu', rangeKey: '1h' }),
+    target: `/api/v1/hosts/${HOST_ID}/metrics?family=cpu&${FROM_QS}&${TO_QS}`,
+    response: METRIC_RESPONSE,
+  },
+  {
+    name: 'useContainers(id) — `all` defaults to true',
+    useHook: () => useContainers(HOST_ID),
+    target: `/api/v1/hosts/${HOST_ID}/containers?all=true`,
+  },
+  {
+    name: 'useContainers(id, {all: false})',
+    useHook: () => useContainers(HOST_ID, { all: false }),
+    target: `/api/v1/hosts/${HOST_ID}/containers?all=false`,
+  },
+  {
+    name: 'useLogSources(id)',
+    useHook: () => useLogSources(HOST_ID),
+    target: `/api/v1/hosts/${HOST_ID}/log-sources`,
+  },
+  {
+    name: 'useServiceChecks(id)',
+    useHook: () => useServiceChecks(HOST_ID),
+    target: `/api/v1/hosts/${HOST_ID}/service-checks`,
+  },
+  {
+    name: 'useDeploymentTargets(id)',
+    useHook: () => useDeploymentTargets(HOST_ID),
+    target: `/api/v1/hosts/${HOST_ID}/deployment-targets`,
+  },
+  {
+    name: 'useServices()',
+    useHook: () => useServices(),
+    target: '/api/v1/services',
+  },
+  {
+    name: 'useServices({host_id, signature})',
+    useHook: () => useServices({ host_id: HOST_ID, signature: 'nginx' }),
+    target: `/api/v1/services?host_id=${HOST_ID}&signature=nginx`,
+  },
+  {
+    name: 'useServiceHealth(7, window)',
+    useHook: () => useServiceHealth(7, WINDOW),
+    target: `/api/v1/services/7/health?${FROM_QS}&${TO_QS}`,
+  },
+  {
+    name: 'useServiceHealth(\'7\', window) — the string id form',
+    useHook: () => useServiceHealth('7', WINDOW),
+    target: `/api/v1/services/7/health?${FROM_QS}&${TO_QS}`,
+  },
+  {
+    name: 'useAlertRules()',
+    useHook: () => useAlertRules(),
+    target: '/api/v1/alert-rules',
+  },
+  {
+    name: 'useAlerts()',
+    useHook: () => useAlerts(),
+    target: '/api/v1/alerts',
+  },
+  {
+    name: 'useAlerts({state, host_id, from, to})',
+    useHook: () =>
+      useAlerts({ state: 'firing', host_id: HOST_ID, from: FROM, to: TO }),
+    target: `/api/v1/alerts?state=firing&host_id=${HOST_ID}&${FROM_QS}&${TO_QS}`,
+  },
+  {
+    name: 'useTopology() — external endpoints excluded by default',
+    useHook: () => useTopology(),
+    target: '/api/v1/topology?include_external=false',
+  },
+  {
+    name: 'useTopology(true)',
+    useHook: () => useTopology(true),
+    target: '/api/v1/topology?include_external=true',
+  },
+  {
+    name: 'useDeployments()',
+    useHook: () => useDeployments(),
+    target: '/api/v1/deployments',
+  },
+  {
+    name: 'useDeployments({host_id, status, from, to})',
+    useHook: () =>
+      useDeployments({ host_id: HOST_ID, status: 'running', from: FROM, to: TO }),
+    target: `/api/v1/deployments?host_id=${HOST_ID}&status=running&${FROM_QS}&${TO_QS}`,
+  },
+  {
+    name: 'useLogSearch({q}) — every omitted field stays off the wire',
+    useHook: () => useLogSearch({ q: 'nginx error' }),
+    target: '/api/v1/logs?q=nginx%20error',
+  },
+  {
+    name: 'useLogSearch(all eight params)',
+    useHook: () =>
+      useLogSearch({
+        host_id: HOST_ID,
+        source_id: 7,
+        q: 'timeout',
+        level: 'error',
+        from: FROM,
+        to: TO,
+        limit: 200,
+        cursor: CURSOR,
+      }),
+    target:
+      `/api/v1/logs?host_id=${HOST_ID}&source_id=7&q=timeout&level=error&${FROM_QS}&${TO_QS}` +
+      '&limit=200&cursor=2026-05-04T10%3A15%3A30.000Z%7C9001',
+  },
+  {
+    name: 'useUptime({host_id, from, to})',
+    useHook: () => useUptime({ host_id: HOST_ID, from: FROM, to: TO }),
+    target: `/api/v1/uptime?host_id=${HOST_ID}&${FROM_QS}&${TO_QS}`,
+  },
+  {
+    name: 'useSlaReport({from, to, host_ids, target}) — host_ids repeats the key',
+    useHook: () =>
+      useSlaReport({ from: FROM, to: TO, host_ids: ['h1', 'h2'], target: 99.9 }),
+    target: `/api/v1/reports/sla?${FROM_QS}&${TO_QS}&host_ids=h1&host_ids=h2&target=99.9`,
+  },
+  {
+    name: 'useIncidents({host_id, from, to})',
+    useHook: () => useIncidents({ host_id: HOST_ID, from: FROM, to: TO }),
+    target: `/api/v1/incidents?host_id=${HOST_ID}&${FROM_QS}&${TO_QS}`,
+  },
+  {
+    name: 'useAudit({host_id, user_id, action, from, to})',
+    useHook: () =>
+      useAudit({
+        host_id: HOST_ID,
+        user_id: 4,
+        action: 'container.restart',
+        from: FROM,
+        to: TO,
+      }),
+    target:
+      `/api/v1/host-actions?host_id=${HOST_ID}&user_id=4&action=container.restart` +
+      `&${FROM_QS}&${TO_QS}`,
+  },
+  {
+    name: 'useUsers()',
+    useHook: () => useUsers(),
+    target: '/api/v1/users',
+  },
+  {
+    name: 'useSystemHealth()',
+    useHook: () => useSystemHealth(),
+    target: '/api/v1/system/health',
+  },
+  {
+    name: 'useChannelStatus()',
+    useHook: () => useChannelStatus(),
+    target: '/api/v1/settings/channels',
+  },
+];
+
+describe('read hooks: the request each one sends', () => {
+  it.each(WIRE_CASES)('$name requests GET $target', async (spec) => {
+    const stub = createFetchStub({ '*': () => spec.response ?? { body: [] } });
+    stub.install();
+
+    const { unmount } = renderQueryHook(spec.useHook);
+    const call = await firstCall(stub);
+
+    expect(call.method).toBe('GET');
+    expect(requestTarget(call)).toBe(spec.target);
+
+    unmount();
+  });
+
+  it('sends no resolution parameter on the metrics read: the server chooses the bucket', async () => {
+    const stub = createFetchStub({ '*': () => METRIC_RESPONSE });
+    stub.install();
+
+    const { unmount } = renderQueryHook(() =>
+      useHostMetrics(HOST_ID, { family: 'cpu', from: FROM, to: TO, rangeKey: '1h' }),
+    );
+    const call = await firstCall(stub);
+    const url = new URL(call.url);
+
+    // AAP 0.4.4: the resolution is a function of the window the caller asked
+    // for; AAP 0.7.3: `GET /hosts/{id}/metrics` accepts no client-supplied
+    // `step`. `family`, `from` and `to` are the whole parameter set.
+    expect([...url.searchParams.keys()]).toEqual(['family', 'from', 'to']);
+    for (const forbidden of ['step', 'bucket', 'resolution', 'interval']) {
+      expect(url.searchParams.has(forbidden)).toBe(false);
+    }
+
+    unmount();
+  });
+
+  it('holds the log search back while params are null, then sends them on submit', async () => {
+    const stub = createFetchStub({ '*': () => ({ body: { items: [], next_cursor: null } }) });
+    stub.install();
+    const queryClient = createTestQueryClient();
+
+    // The two type arguments are explicit so `rerender` takes a nullable search
+    // rather than the literal `null` `initialProps` would otherwise infer.
+    const { result, rerender } = renderHook<
+      UseQueryResult<LogSearchResponse, ApiRequestError>,
+      LogSearchParams | null
+    >((params) => useLogSearch(params), {
+      wrapper: providerFor(queryClient),
+      initialProps: null,
+    });
+
+    // A mounted search screen with no submitted query sends nothing at all.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(stub.calls).toEqual([]);
+    expect(result.current.fetchStatus).toBe('idle');
+    // The suppressed search still owns a key under the `logs` root.
+    expect(queryKeys.logs({})).toEqual(['logs', {}]);
+
+    rerender({ q: 'nginx' });
+
+    const call = await firstCall(stub);
+    expect(requestTarget(call)).toBe('/api/v1/logs?q=nginx');
+  });
+
+  it('never parses or rebuilds the pagination cursor it is given', async () => {
+    const stub = createFetchStub({
+      '*': () => ({ body: { items: [], next_cursor: CURSOR } }),
+    });
+    stub.install();
+
+    const { unmount } = renderQueryHook(() => useLogSearch({ cursor: CURSOR }));
+    const call = await firstCall(stub);
+
+    expect(new URL(call.url).searchParams.get('cursor')).toBe(CURSOR);
+
+    unmount();
+  });
+});
+
+/* ============================================================================
+ * Read hooks: enabled guards
+ * ========================================================================== */
+
+describe('read hooks: the enabled guards', () => {
+  /** An id-scoped read mounted before its route parameter exists. */
+  const MISSING_ID_CASES: ReadonlyArray<{ name: string; useHook: () => unknown }> = [
+    { name: 'useHost(\'\')', useHook: () => useHost('') },
+    {
+      name: 'useHostMetrics(\'\', params)',
+      useHook: () => useHostMetrics('', { ...WINDOW, family: 'cpu', rangeKey: '1h' }),
+    },
+    { name: 'useContainers(\'\')', useHook: () => useContainers('') },
+    { name: 'useLogSources(\'\')', useHook: () => useLogSources('') },
+    { name: 'useServiceChecks(\'\')', useHook: () => useServiceChecks('') },
+    { name: 'useDeploymentTargets(\'\')', useHook: () => useDeploymentTargets('') },
+    { name: 'useServiceHealth(\'\', window)', useHook: () => useServiceHealth('', WINDOW) },
+  ];
+
+  it.each(MISSING_ID_CASES)('sends no request while $name has no id yet', async (spec) => {
+    const stub = createFetchStub({ '*': () => ({ body: [] }) });
+    stub.install();
+
+    const { unmount } = renderQueryHook(spec.useHook);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(stub.calls).toEqual([]);
+    unmount();
+  });
+
+  it('sends no request for a non-finite numeric service id', async () => {
+    const stub = createFetchStub({ '*': () => ({ body: { events: [] } }) });
+    stub.install();
+
+    const { unmount } = renderQueryHook(() => useServiceHealth(Number.NaN, WINDOW));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(stub.calls).toEqual([]);
+    unmount();
+  });
+
+  it('treats a service id of 0 as a present id', async () => {
+    const stub = createFetchStub({ '*': () => ({ body: { events: [] } }) });
+    stub.install();
+
+    const { unmount } = renderQueryHook(() => useServiceHealth(0, WINDOW));
+    const call = await firstCall(stub);
+
+    expect(requestTarget(call)).toBe(`/api/v1/services/0/health?${FROM_QS}&${TO_QS}`);
+    unmount();
+  });
+
+  /** Every read hook in the module, suppressed by a caller that hides its panel. */
+  const CALLER_DISABLED_CASES: ReadonlyArray<{
+    name: string;
+    useHook: () => UseQueryResult<unknown, ApiRequestError>;
+  }> = [
+    { name: 'useHosts', useHook: () => useHosts(undefined, { enabled: false }) },
+    { name: 'useHost', useHook: () => useHost(HOST_ID, { enabled: false }) },
+    {
+    name: 'useHostMetrics',
+    useHook: () =>
+      useHostMetrics(HOST_ID, { ...WINDOW, family: 'cpu', rangeKey: '1h' }, { enabled: false }),
+    },
+    { name: 'useContainers', useHook: () => useContainers(HOST_ID, { enabled: false }) },
+    { name: 'useLogSources', useHook: () => useLogSources(HOST_ID, { enabled: false }) },
+    { name: 'useServiceChecks', useHook: () => useServiceChecks(HOST_ID, { enabled: false }) },
+    {
+    name: 'useDeploymentTargets',
+    useHook: () => useDeploymentTargets(HOST_ID, { enabled: false }),
+    },
+    { name: 'useServices', useHook: () => useServices(undefined, { enabled: false }) },
+    { name: 'useServiceHealth', useHook: () => useServiceHealth(7, WINDOW, { enabled: false }) },
+    { name: 'useAlertRules', useHook: () => useAlertRules({ enabled: false }) },
+    { name: 'useAlerts', useHook: () => useAlerts(undefined, { enabled: false }) },
+    { name: 'useTopology', useHook: () => useTopology(false, { enabled: false }) },
+    { name: 'useDeployments', useHook: () => useDeployments(undefined, { enabled: false }) },
+    { name: 'useLogSearch', useHook: () => useLogSearch({ q: 'nginx' }, { enabled: false }) },
+    { name: 'useUptime', useHook: () => useUptime(WINDOW, { enabled: false }) },
+    {
+    name: 'useSlaReport',
+    useHook: () => useSlaReport({ ...WINDOW, target: 99.9 }, { enabled: false }),
+    },
+    { name: 'useIncidents', useHook: () => useIncidents(WINDOW, { enabled: false }) },
+    { name: 'useAudit', useHook: () => useAudit(undefined, { enabled: false }) },
+    { name: 'useUsers', useHook: () => useUsers({ enabled: false }) },
+    { name: 'useSystemHealth', useHook: () => useSystemHealth({ enabled: false }) },
+    { name: 'useChannelStatus', useHook: () => useChannelStatus({ enabled: false }) },
+  ];
+
+  it.each(CALLER_DISABLED_CASES)(
+    'sends no request when $name is given {enabled: false}',
+    async (spec) => {
+    const stub = createFetchStub({ '*': () => ({ body: [] }) });
+    stub.install();
+
+    const { result, unmount } = renderQueryHook(spec.useHook);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(stub.calls).toEqual([]);
+    expect(result.current.fetchStatus).toBe('idle');
+    unmount();
+    },
+  );
+});
+
+/* ============================================================================
+ * Read hooks: poll cadences (AAP 0.4.5)
+ *
+ * Each case mounts one hook, lets its first fetch settle, then advances the
+ * fake clock and counts requests: the cadence is asserted as behaviour, so a
+ * hook that gained or lost a `refetchInterval` fails here whatever the
+ * constant it reads is called.
+ * ========================================================================== */
+
+describe('read hooks: poll cadences (AAP 0.4.5)', () => {
+  beforeEach(() => {
+    // setup.ts resets to real timers in its own beforeEach, which runs first;
+    // this one installs the fake clock the cadence cases measure against.
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Flushes the fetch, its resolve and TanStack Query's zero-delay notify timer. */
+  async function settle(): Promise<void> {
+    await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+    });
+  }
+
+  /** Moves the fake clock forward and lets everything it triggers settle. */
+  async function advance(ms: number): Promise<void> {
+    await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  /** A hook AAP 0.4.5 gives a poll cadence, with the interval the table names. */
+  interface PollCase {
+    name: string;
+    useHook: () => unknown;
+    response: StubResponse;
+    intervalMs: number;
+  }
+
+  const POLL_CASES: ReadonlyArray<PollCase> = [
+    {
+    // Fleet overview: push is primary, 15 s is the fallback poll.
+    name: 'useHosts',
+    useHook: () => useHosts(),
+    response: { body: [] },
+    intervalMs: 15_000,
+    },
+    {
+    // Host detail: push with the same 15 s fallback.
+    name: 'useHost',
+    useHook: () => useHost(HOST_ID),
+    response: { body: {} },
+    intervalMs: 15_000,
+    },
+    {
+    // Container list and state: 15 s, plus immediate push on an action.
+    name: 'useContainers',
+    useHook: () => useContainers(HOST_ID),
+    response: { body: [] },
+    intervalMs: 15_000,
+    },
+    {
+    // Host detail charts: one report interval, so data is at most 30 s old.
+    name: 'useHostMetrics',
+    useHook: () => useHostMetrics(HOST_ID, { ...WINDOW, family: 'cpu', rangeKey: '1h' }),
+    response: METRIC_RESPONSE,
+    intervalMs: 30_000,
+    },
+    {
+    // Services and health: push on `host:<id>` plus a 30 s poll.
+    name: 'useServices',
+    useHook: () => useServices(),
+    response: { body: [] },
+    intervalMs: 30_000,
+    },
+    {
+    // Alerts page and banner: push on topic `alerts` plus a 30 s poll.
+    name: 'useAlerts',
+    useHook: () => useAlerts(),
+    response: { body: [] },
+    intervalMs: 30_000,
+    },
+    {
+    // Topology: 30 s server-side snapshot.
+    name: 'useTopology',
+    useHook: () => useTopology(),
+    response: { body: { nodes: [], links: [], generated_at: TO, stale: false } },
+    intervalMs: 30_000,
+    },
+  ];
+
+  it.each(POLL_CASES)('$name refetches every $intervalMs ms', async (spec) => {
+    const stub = createFetchStub({ '*': () => spec.response });
+    stub.install();
+
+    const { unmount } = renderQueryHook(spec.useHook);
+    await settle();
+    expect(stub.calls).toHaveLength(1);
+
+    // One millisecond short of the cadence: still nothing new.
+    await advance(spec.intervalMs - 1);
+    expect(stub.calls).toHaveLength(1);
+
+    await advance(1);
+    expect(stub.calls).toHaveLength(2);
+
+    unmount();
+  });
+
+  it('keeps the previous series on screen while a newly chosen range loads', async () => {
+    const gate = deferred();
+    let metricCalls = 0;
+    const stub = createFetchStub({
+    'GET /api/v1/hosts/:id/metrics': async () => {
+      metricCalls += 1;
+      if (metricCalls === 1) {
+        return { body: RAW_SERIES };
+      }
+      await gate.promise;
+      return { body: ROLLED_SERIES };
+    },
+    });
+    stub.install();
+
+    const queryClient = createTestQueryClient();
+    const { result, rerender, unmount } = renderHook(
+    ({ rangeKey }: { rangeKey: string }) =>
+      useHostMetrics(HOST_ID, { family: 'cpu', from: FROM, to: TO, rangeKey }),
+    { wrapper: providerFor(queryClient), initialProps: { rangeKey: '1h' } },
+    );
+    await settle();
+    expect(result.current.data).toEqual(RAW_SERIES);
+
+    // A new rangeKey is a new cache entry; its request is held open here.
+    rerender({ rangeKey: '24h' });
+    await settle();
+
+    expect(metricCalls).toBe(2);
+    // The chart keeps the series it already had instead of blanking, which
+    // would read as an outage (queries.ts: placeholderData keepPreviousData).
+    expect(result.current.data).toEqual(RAW_SERIES);
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.isFetching).toBe(true);
+
+    gate.resolve();
+    await settle();
+
+    expect(result.current.data).toEqual(ROLLED_SERIES);
+    expect(result.current.isPlaceholderData).toBe(false);
+
+    unmount();
+  });
+
+  it('polls a deployment every 10 s while a row is still running', async () => {
+    const stub = createFetchStub({ '*': () => ({ body: [deploymentRow(1, 'running')] }) });
+    stub.install();
+
+    const { unmount } = renderQueryHook(() => useDeployments());
+    await settle();
+    expect(stub.calls).toHaveLength(1);
+
+    await advance(9_999);
+    expect(stub.calls).toHaveLength(1);
+
+    await advance(1);
+    expect(stub.calls).toHaveLength(2);
+
+    unmount();
+  });
+
+  it('stops polling once the running deployment finishes', async () => {
+    let calls = 0;
+    const stub = createFetchStub({
+    'GET /api/v1/deployments': () => {
+      calls += 1;
+      return { body: [deploymentRow(1, calls === 1 ? 'running' : 'succeeded')] };
+    },
+    });
+    stub.install();
+
+    const { unmount } = renderQueryHook(() => useDeployments());
+    await settle();
+    expect(stub.calls).toHaveLength(1);
+
+    await advance(10_000);
+    expect(stub.calls).toHaveLength(2);
+
+    // The row is finished now, so the poll stops: another minute changes nothing.
+    await advance(60_000);
+    expect(stub.calls).toHaveLength(2);
+
+    unmount();
+  });
+
+  it('never polls a history whose rows are already finished', async () => {
+    const stub = createFetchStub({
+    '*': () => ({ body: [deploymentRow(1, 'succeeded'), deploymentRow(2, 'failed')] }),
+    });
+    stub.install();
+
+    const { unmount } = renderQueryHook(() => useDeployments());
+    await settle();
+    expect(stub.calls).toHaveLength(1);
+
+    await advance(60_000);
+    expect(stub.calls).toHaveLength(1);
+
+    unmount();
+  });
+
+  /** Every read AAP 0.4.5 puts on demand: log search, reports and configuration. */
+  const ON_DEMAND_CASES: ReadonlyArray<{
+    name: string;
+    useHook: () => unknown;
+    response: StubResponse;
+  }> = [
+    {
+      name: 'useLogSearch',
+      useHook: () => useLogSearch({ q: 'nginx' }),
+      response: { body: { items: [], next_cursor: null } },
+    },
+    {
+      name: 'useUptime',
+      useHook: () => useUptime(WINDOW),
+      response: { body: { intervals: [], totals: {} } },
+    },
+    {
+      name: 'useSlaReport',
+      useHook: () => useSlaReport({ ...WINDOW, target: 99.9 }),
+      response: { body: { per_host: [], fleet: {}, incidents: [], window: WINDOW, target: 99.9 } },
+    },
+    { name: 'useIncidents', useHook: () => useIncidents(WINDOW), response: { body: [] } },
+    { name: 'useAudit', useHook: () => useAudit(), response: { body: [] } },
+    { name: 'useUsers', useHook: () => useUsers(), response: { body: [] } },
+    {
+      name: 'useSystemHealth',
+      useHook: () => useSystemHealth(),
+      response: { body: {} },
+    },
+    {
+      name: 'useChannelStatus',
+      useHook: () => useChannelStatus(),
+      response: { body: { email: { enabled: false, from: null }, slack: { enabled: false } } },
+    },
+    { name: 'useAlertRules', useHook: () => useAlertRules(), response: { body: [] } },
+    { name: 'useLogSources', useHook: () => useLogSources(HOST_ID), response: { body: [] } },
+    { name: 'useServiceChecks', useHook: () => useServiceChecks(HOST_ID), response: { body: [] } },
+    {
+      name: 'useDeploymentTargets',
+      useHook: () => useDeploymentTargets(HOST_ID),
+      response: { body: [] },
+    },
+    {
+      name: 'useServiceHealth',
+      useHook: () => useServiceHealth(7, WINDOW),
+      response: { body: { events: [] } },
+    },
+  ];
+
+  it.each(ON_DEMAND_CASES)('$name never polls', async (spec) => {
+    const stub = createFetchStub({ '*': () => spec.response });
+    stub.install();
+
+    const { unmount } = renderQueryHook(spec.useHook);
+    await settle();
+    expect(stub.calls).toHaveLength(1);
+
+    await advance(60_000);
+    expect(stub.calls).toHaveLength(1);
+
+    unmount();
+  });
+});
+
+/* ============================================================================
+ * Mutations: wire shape, invalidation and cache hygiene
+ *
+ * Every mutation in the module is pinned three ways: the request it puts on
+ * the wire, the exact key prefixes its `onSuccess` invalidates, and the fact
+ * that it writes nothing into the cache — the screens render the authoritative
+ * refetch (queries.ts module docstring, AAP 0.14.1). A fourth case per
+ * mutation checks the failure path: a refused write invalidates nothing.
+ * ========================================================================== */
+
+describe('mutations', () => {
+  /** One mutation, the request it must send, its answer and the keys it invalidates. */
+  interface MutationCase {
+    name: string;
+    method: StubMethod;
+    /** Path and query string the backend must receive. */
+    target: string;
+    /** The JSON body recorded on the wire: `null` when the request carries none. */
+    body: unknown;
+    /** The answer the stub gives on success. */
+    response: StubResponse;
+    /** The key prefixes `onSuccess` must invalidate, in the order it passes them. */
+    invalidated: readonly (readonly unknown[])[];
+    /** Renders the hook and starts its mutation; concrete types stay inside the factory. */
+    start: (queryClient: QueryClient) => { promise: Promise<unknown>; unmount: () => void };
+  }
+
+  /**
+   * Builds one table entry from a fully typed hook. The generics live here and
+   * nowhere else, so the table below carries no cast and every `variables`
+   * literal is checked against its hook's own variable type.
+   */
+  function defineMutation<TData, TVariables>(spec: {
+    name: string;
+    useHook: () => UseMutationResult<TData, ApiRequestError, TVariables>;
+    variables: NoInfer<TVariables>;
+    method: StubMethod;
+    target: string;
+    body: unknown;
+    response: StubResponse;
+    invalidated: readonly (readonly unknown[])[];
+  }): MutationCase {
+    return {
+      name: spec.name,
+      method: spec.method,
+      target: spec.target,
+      body: spec.body,
+      response: spec.response,
+      invalidated: spec.invalidated,
+      start: (queryClient) => {
+        const { result, unmount } = renderQueryHook(spec.useHook, queryClient);
+        return { promise: result.current.mutateAsync(spec.variables), unmount };
+      },
+    };
+  }
+
+  const HOST_TARGETS = [
+    ['host', HOST_ID, 'containers', true],
+    ['host', HOST_ID],
+  ];
+
+  const SERVICE_CHECK_TARGETS = [['host', HOST_ID, 'service-checks'], ['services']];
+
+  const MUTATION_CASES: ReadonlyArray<MutationCase> = [
+    defineMutation({
+      name: 'useContainerAction',
+      useHook: () => useContainerAction(),
+      variables: { hostId: HOST_ID, containerId: 'c1', action: 'restart' },
+      method: 'POST',
+      target: `/api/v1/hosts/${HOST_ID}/containers/c1/actions`,
+      body: { action: 'restart' },
+      response: {
+        body: { container: CONTAINER, audit_id: 42 } satisfies ContainerActionResponse,
+      },
+      invalidated: HOST_TARGETS,
+    }),
+    defineMutation({
+      name: 'useCreateTerminalSession',
+      useHook: () => useCreateTerminalSession(),
+      variables: { hostId: HOST_ID, cols: 120, rows: 40 },
+      method: 'POST',
+      target: `/api/v1/hosts/${HOST_ID}/terminal/sessions`,
+      body: { cols: 120, rows: 40 },
+      response: {
+        body: {
+          session_id: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
+          ws_url: 'ws://localhost/api/v1/terminals/01ARZ3NDEKTSV4RRFFQ69G5FAV',
+          ticket: TERMINAL_TICKET,
+          expires_at: TO,
+        } satisfies TerminalSession,
+      },
+      // Nothing is invalidated: the session id and its single-use ticket belong
+      // to the panel that opened them, not to the query cache.
+      invalidated: [],
+    }),
+    defineMutation({
+      name: 'useAckAlert without a note',
+      useHook: () => useAckAlert(),
+      variables: { alertId: 7 },
+      method: 'POST',
+      target: '/api/v1/alerts/7/ack',
+      body: {},
+      response: { body: { instance: ALERT_INSTANCE } satisfies AlertInstanceResponse },
+      invalidated: [['alerts']],
+    }),
+    defineMutation({
+      name: 'useAckAlert with a note',
+      useHook: () => useAckAlert(),
+      variables: { alertId: 7, note: 'investigating' },
+      method: 'POST',
+      target: '/api/v1/alerts/7/ack',
+      body: { note: 'investigating' },
+      response: { body: { instance: ALERT_INSTANCE } satisfies AlertInstanceResponse },
+      invalidated: [['alerts']],
+    }),
+    defineMutation({
+      name: 'useResolveAlert without a note',
+      useHook: () => useResolveAlert(),
+      variables: { alertId: 7 },
+      method: 'POST',
+      target: '/api/v1/alerts/7/resolve',
+      body: {},
+      response: { body: { instance: ALERT_INSTANCE } satisfies AlertInstanceResponse },
+      invalidated: [['alerts']],
+    }),
+    defineMutation({
+      name: 'useResolveAlert with a note',
+      useHook: () => useResolveAlert(),
+      variables: { alertId: 7, note: 'cleared' },
+      method: 'POST',
+      target: '/api/v1/alerts/7/resolve',
+      body: { note: 'cleared' },
+      response: { body: { instance: ALERT_INSTANCE } satisfies AlertInstanceResponse },
+      invalidated: [['alerts']],
+    }),
+    defineMutation({
+      name: 'useSilenceAlert',
+      useHook: () => useSilenceAlert(),
+      variables: { alertId: 7, until: TO, reason: 'maintenance window' },
+      method: 'POST',
+      target: '/api/v1/alerts/7/silence',
+      body: { until: TO, reason: 'maintenance window' },
+      response: { body: { instance: ALERT_INSTANCE } satisfies AlertInstanceResponse },
+      invalidated: [['alerts']],
+    }),
+    defineMutation({
+      name: 'useCreateAlertRule',
+      useHook: () => useCreateAlertRule(),
+      variables: ALERT_RULE_CREATE,
+      method: 'POST',
+      target: '/api/v1/alert-rules',
+      body: ALERT_RULE_CREATE,
+      response: { body: { rule: ALERT_RULE } satisfies AlertRuleResponse },
+      invalidated: [['alertRules'], ['alerts']],
+    }),
+    defineMutation({
+      name: 'useUpdateAlertRule',
+      useHook: () => useUpdateAlertRule(),
+      variables: { ruleId: 3, patch: ALERT_RULE_PATCH },
+      method: 'PATCH',
+      target: '/api/v1/alert-rules/3',
+      body: ALERT_RULE_PATCH,
+      response: { body: { rule: ALERT_RULE } satisfies AlertRuleResponse },
+      invalidated: [['alertRules'], ['alerts']],
+    }),
+    defineMutation({
+      name: 'useUpsertAlertRuleOverride',
+      useHook: () => useUpsertAlertRuleOverride(),
+      variables: { ruleId: 3, hostId: HOST_ID, override: ALERT_RULE_OVERRIDE_PUT },
+      method: 'PUT',
+      target: `/api/v1/alert-rules/3/overrides/${HOST_ID}`,
+      body: ALERT_RULE_OVERRIDE_PUT,
+      response: { body: { override: ALERT_RULE_OVERRIDE } satisfies AlertRuleOverrideResponse },
+      invalidated: [['alertRules'], ['alerts']],
+    }),
+    defineMutation({
+      name: 'useStartDeployment without a ref',
+      useHook: () => useStartDeployment(),
+      variables: { hostId: HOST_ID, targetId: 1, requestId: 'req-1' },
+      method: 'POST',
+      target: '/api/v1/deployments',
+      body: { host_id: HOST_ID, target_id: 1, request_id: 'req-1' },
+      response: { body: { deployment_id: 9, status: 'running' } satisfies DeploymentAccepted },
+      invalidated: [['deployments'], ['deployment', 9]],
+    }),
+    defineMutation({
+      name: 'useStartDeployment with a ref',
+      useHook: () => useStartDeployment(),
+      variables: { hostId: HOST_ID, targetId: 1, requestId: 'req-1', ref: 'main' },
+      method: 'POST',
+      target: '/api/v1/deployments',
+      body: { host_id: HOST_ID, target_id: 1, request_id: 'req-1', ref: 'main' },
+      response: { body: { deployment_id: 9, status: 'running' } satisfies DeploymentAccepted },
+      invalidated: [['deployments'], ['deployment', 9]],
+    }),
+    defineMutation({
+      name: 'useStartDeployment with an empty ref',
+      useHook: () => useStartDeployment(),
+      variables: { hostId: HOST_ID, targetId: 1, requestId: 'req-1', ref: '' },
+      method: 'POST',
+      target: '/api/v1/deployments',
+      body: { host_id: HOST_ID, target_id: 1, request_id: 'req-1' },
+      response: { body: { deployment_id: 9, status: 'running' } satisfies DeploymentAccepted },
+      invalidated: [['deployments'], ['deployment', 9]],
+    }),
+    defineMutation({
+      name: 'useRollbackDeployment without a request id',
+      useHook: () => useRollbackDeployment(),
+      variables: { deploymentId: 12 },
+      method: 'POST',
+      target: '/api/v1/deployments/12/rollback',
+      body: {},
+      response: { body: { deployment_id: 13 } satisfies RollbackResponse },
+      invalidated: [['deployments'], ['deployment', 12]],
+    }),
+    defineMutation({
+      name: 'useRollbackDeployment with a request id',
+      useHook: () => useRollbackDeployment(),
+      variables: { deploymentId: 12, requestId: 'req-2' },
+      method: 'POST',
+      target: '/api/v1/deployments/12/rollback',
+      body: { request_id: 'req-2' },
+      response: { body: { deployment_id: 13 } satisfies RollbackResponse },
+      invalidated: [['deployments'], ['deployment', 12]],
+    }),
+    defineMutation({
+      name: 'useCreateUser',
+      useHook: () => useCreateUser(),
+      variables: { email: 'new@example.com', role: 'viewer', password: FIXTURE_PASSWORD },
+      method: 'POST',
+      target: '/api/v1/users',
+      body: { email: 'new@example.com', role: 'viewer', password: FIXTURE_PASSWORD },
+      response: { body: { user: USER } satisfies UserResponse },
+      invalidated: [['users']],
+    }),
+    defineMutation({
+      name: 'useUpdateUser',
+      useHook: () => useUpdateUser(),
+      variables: { userId: 4, patch: { role: 'viewer', is_active: false } },
+      method: 'PATCH',
+      target: '/api/v1/users/4',
+      body: { role: 'viewer', is_active: false },
+      response: { body: { user: USER } satisfies UserResponse },
+      invalidated: [['users']],
+    }),
+    defineMutation({
+      name: 'useCreateHost',
+      useHook: () => useCreateHost(),
+      variables: { name: 'web-2', labels: { env: 'prod' } },
+      method: 'POST',
+      target: '/api/v1/hosts',
+      body: { name: 'web-2', labels: { env: 'prod' } },
+      response: {
+        body: { host: HOST_SUMMARY, agent_token: AGENT_TOKEN } satisfies HostCreated,
+      },
+      invalidated: [['hosts']],
+    }),
+    defineMutation({
+      name: 'useUpdateHost',
+      useHook: () => useUpdateHost(),
+      variables: { hostId: HOST_ID, patch: HOST_UPDATE },
+      method: 'PATCH',
+      target: `/api/v1/hosts/${HOST_ID}`,
+      body: HOST_UPDATE,
+      response: { body: { host: HOST_SUMMARY } satisfies HostResponse },
+      invalidated: [['hosts'], ['host', HOST_ID]],
+    }),
+    defineMutation({
+      name: 'useRotateHostToken',
+      useHook: () => useRotateHostToken(),
+      variables: { hostId: HOST_ID },
+      method: 'POST',
+      target: `/api/v1/hosts/${HOST_ID}/token`,
+      body: null,
+      response: { body: { agent_token: AGENT_TOKEN } satisfies AgentTokenResponse },
+      invalidated: [['hosts']],
+    }),
+    defineMutation({
+      name: 'useCreateLogSource',
+      useHook: () => useCreateLogSource(),
+      variables: { hostId: HOST_ID, body: LOG_SOURCE_CREATE },
+      method: 'POST',
+      target: `/api/v1/hosts/${HOST_ID}/log-sources`,
+      body: LOG_SOURCE_CREATE,
+      response: { body: { source: LOG_SOURCE } satisfies LogSourceResponse },
+      invalidated: [['host', HOST_ID, 'log-sources'], ['host', HOST_ID]],
+    }),
+    defineMutation({
+      name: 'useUpdateLogSource',
+      useHook: () => useUpdateLogSource(),
+      variables: { hostId: HOST_ID, sourceId: 3, patch: LOG_SOURCE_UPDATE },
+      method: 'PATCH',
+      target: `/api/v1/hosts/${HOST_ID}/log-sources/3`,
+      body: LOG_SOURCE_UPDATE,
+      response: { body: { source: LOG_SOURCE } satisfies LogSourceResponse },
+      invalidated: [['host', HOST_ID, 'log-sources'], ['host', HOST_ID]],
+    }),
+    defineMutation({
+      name: 'useCreateServiceCheck',
+      useHook: () => useCreateServiceCheck(),
+      variables: { hostId: HOST_ID, body: SERVICE_CHECK_CREATE },
+      method: 'POST',
+      target: `/api/v1/hosts/${HOST_ID}/service-checks`,
+      body: SERVICE_CHECK_CREATE,
+      response: { body: { check: SERVICE_CHECK } satisfies ServiceCheckResponse },
+      invalidated: SERVICE_CHECK_TARGETS,
+    }),
+    defineMutation({
+      name: 'useUpdateServiceCheck',
+      useHook: () => useUpdateServiceCheck(),
+      variables: { hostId: HOST_ID, checkId: 5, patch: SERVICE_CHECK_UPDATE },
+      method: 'PATCH',
+      target: `/api/v1/hosts/${HOST_ID}/service-checks/5`,
+      body: SERVICE_CHECK_UPDATE,
+      response: { body: { check: SERVICE_CHECK } satisfies ServiceCheckResponse },
+      invalidated: SERVICE_CHECK_TARGETS,
+    }),
+    defineMutation({
+      name: 'useDeleteServiceCheck',
+      useHook: () => useDeleteServiceCheck(),
+      variables: { hostId: HOST_ID, checkId: 5 },
+      method: 'DELETE',
+      target: `/api/v1/hosts/${HOST_ID}/service-checks/5`,
+      body: null,
+      response: { status: 204 },
+      invalidated: SERVICE_CHECK_TARGETS,
+    }),
+  ];
+
+  /** Seeds every key a case invalidates, so the cache holds something to observe. */
+  function seedKeys(queryClient: QueryClient, keys: readonly (readonly unknown[])[]): void {
+    for (const key of keys) {
+      queryClient.setQueryData(key, SEEDED);
+    }
+  }
+
+  /** Every query cache entry's data as text, so a credential anywhere in it is visible. */
+  function queryCacheText(queryClient: QueryClient): string {
+    const entries = queryClient.getQueryCache().getAll().map((query) => query.state.data);
+    return JSON.stringify(entries);
+  }
+
+  it.each(MUTATION_CASES)(
+    '$name sends $method $target and invalidates exactly its keys',
+    async (spec) => {
+      const stub = createFetchStub({ '*': () => spec.response });
+      stub.install();
+      // gcTime: Infinity so the seeded, observer-less entries are still in the
+      // cache when the invalidation is read (see createTestQueryClient).
+      const queryClient = createTestQueryClient({ gcTime: Infinity });
+      seedKeys(queryClient, spec.invalidated);
+      const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+      const { promise, unmount } = spec.start(queryClient);
+      await act(async () => {
+        await promise;
+      });
+
+      expect(stub.calls).toHaveLength(1);
+      const call = await firstCall(stub);
+      expect(call.method).toBe(spec.method);
+      expect(requestTarget(call)).toBe(spec.target);
+      expect(call.body).toEqual(spec.body);
+
+      expect(
+        invalidateSpy.mock.calls.map(([filters]) => filters?.queryKey),
+      ).toEqual(spec.invalidated);
+      for (const key of spec.invalidated) {
+        expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+        // No mutation writes the server row into the cache: the seeded value is
+        // untouched and the screen renders whatever the refetch returns.
+        expect(queryClient.getQueryData(key)).toEqual(SEEDED);
+      }
+
+      unmount();
+    },
+  );
+
+  it.each(MUTATION_CASES)(
+    '$name invalidates nothing when the request is refused',
+    async (spec) => {
+      const stub = createFetchStub({ '*': () => ERROR_ENVELOPE });
+      stub.install();
+      const queryClient = createTestQueryClient({ gcTime: Infinity });
+      seedKeys(queryClient, spec.invalidated);
+      const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+      const { promise, unmount } = spec.start(queryClient);
+      let thrown: unknown;
+      await act(async () => {
+        thrown = await promise.then(
+          () => null,
+          (error: unknown) => error,
+        );
+      });
+
+      expect(thrown).toBeInstanceOf(ApiRequestError);
+      expect(thrown).toMatchObject({ status: 500, code: 'internal_error' });
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      for (const key of spec.invalidated) {
+        expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
+        expect(queryClient.getQueryData(key)).toEqual(SEEDED);
+      }
+
+      unmount();
+    },
+  );
+
+  /* ------------------------------------------------------------------------
+   * The streamed mutation
+   * ---------------------------------------------------------------------- */
+
+  it('streams the image pull frames to onFrame in order and invalidates when the stream ends', async () => {
+    const frames: readonly ImagePullFrame[] = [
+      { type: 'progress', status: 'Pulling fs layer', progress: '10%' },
+      { type: 'progress', status: 'Downloading', progress: '80%' },
+      { type: 'status', message: 'Image pulled' },
+    ];
+    const stub = createFetchStub({ '*': () => ({ ndjson: frames }) });
+    stub.install();
+    const queryClient = createTestQueryClient({ gcTime: Infinity });
+    seedKeys(queryClient, HOST_TARGETS);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const received: ImagePullFrame[] = [];
+    const { result, unmount } = renderQueryHook(() => usePullImage(), queryClient);
+
+    await act(async () => {
+      await result.current.mutateAsync({
+        hostId: HOST_ID,
+        reference: 'nginx:1.27',
+        onFrame: (frame) => {
+          received.push(frame);
+        },
+      });
+    });
+
+    const call = await firstCall(stub);
+    expect(call.method).toBe('POST');
+    expect(requestTarget(call)).toBe(`/api/v1/hosts/${HOST_ID}/images/pull`);
+    expect(call.body).toEqual({ reference: 'nginx:1.27' });
+
+    // Every frame reached onFrame, in the order the server wrote them, and the
+    // mutation resolved only once the stream had ended.
+    expect(received).toEqual(frames);
+
+    expect(invalidateSpy.mock.calls.map(([filters]) => filters?.queryKey)).toEqual(HOST_TARGETS);
+    for (const key of HOST_TARGETS) {
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryData(key)).toEqual(SEEDED);
+    }
+
+    unmount();
+  });
+
+  it('invalidates nothing when the image pull is refused', async () => {
+    const stub = createFetchStub({ '*': () => ERROR_ENVELOPE });
+    stub.install();
+    const queryClient = createTestQueryClient({ gcTime: Infinity });
+    seedKeys(queryClient, HOST_TARGETS);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const received: ImagePullFrame[] = [];
+    const { result, unmount } = renderQueryHook(() => usePullImage(), queryClient);
+
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          hostId: HOST_ID,
+          reference: 'nginx:1.27',
+          onFrame: (frame) => {
+            received.push(frame);
+          },
+        }),
+      ).rejects.toBeInstanceOf(ApiRequestError);
+    });
+
+    expect(received).toEqual([]);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    for (const key of HOST_TARGETS) {
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
+    }
+
+    unmount();
+  });
+
+  /* ------------------------------------------------------------------------
+   * One-time credentials and the cache
+   * ---------------------------------------------------------------------- */
+
+  /** The case named `name`, carrying the one-time credential its response returns. */
+  function secretCase(name: string, secret: string): MutationCase & { secret: string } {
+    const spec = MUTATION_CASES.find((candidate) => candidate.name === name);
+    if (spec === undefined) {
+      throw new Error(`no mutation case named ${name}`);
+    }
+    return { ...spec, secret };
+  }
+
+  const SECRET_CARRYING_CASES: ReadonlyArray<MutationCase & { secret: string }> = [
+    secretCase('useCreateHost', AGENT_TOKEN),
+    secretCase('useRotateHostToken', AGENT_TOKEN),
+    secretCase('useCreateTerminalSession', TERMINAL_TICKET),
+  ];
+
+  it.each(SECRET_CARRYING_CASES)(
+    '$name returns its one-time credential to the caller and never to the query cache',
+    async (spec) => {
+      const stub = createFetchStub({ '*': () => spec.response });
+      stub.install();
+      const queryClient = createTestQueryClient({ gcTime: Infinity });
+      seedKeys(queryClient, spec.invalidated);
+      const { promise, unmount } = spec.start(queryClient);
+
+      let data: unknown;
+      await act(async () => {
+        data = await promise;
+      });
+
+      // The caller has it — so the assertion below is not vacuous — and no
+      // cache entry does (AAP N7, 0.4.2, 0.4.7).
+      expect(JSON.stringify(data)).toContain(spec.secret);
+      expect(queryCacheText(queryClient)).not.toContain(spec.secret);
+
+      unmount();
+    },
+  );
+
+  /* ------------------------------------------------------------------------
+   * The awaited invalidation
+   * ---------------------------------------------------------------------- */
+
+  it('resolves mutateAsync only after the refetch its invalidation triggered settles', async () => {
+    const gate = deferred();
+    let hostReads = 0;
+    const stub = createFetchStub({
+      'GET /api/v1/hosts': async () => {
+        hostReads += 1;
+        if (hostReads > 1) {
+          await gate.promise;
+        }
+        return { body: [HOST_SUMMARY] };
+      },
+      'POST /api/v1/hosts': () => ({
+        body: { host: HOST_SUMMARY, agent_token: AGENT_TOKEN } satisfies HostCreated,
+      }),
+    });
+    stub.install();
+    const queryClient = createTestQueryClient();
+    const wrapper = providerFor(queryClient);
+
+    // An active fleet list is what the invalidation refetches.
+    const fleet = renderHook(() => useHosts(), { wrapper });
+    await waitFor(() => {
+      expect(hostReads).toBe(1);
+    });
+
+    const create = renderHook(() => useCreateHost(), { wrapper });
+    let settled = false;
+    const pending = create.result.current.mutateAsync({ name: 'web-2', labels: {} }).then(() => {
+      settled = true;
+    });
+
+    // The refetch the invalidation started is in flight and held open here.
+    await waitFor(() => {
+      expect(hostReads).toBe(2);
+    });
+    expect(settled).toBe(false);
+
+    gate.resolve();
+    await act(async () => {
+      await pending;
+    });
+
+    expect(settled).toBe(true);
+    expect(hostReads).toBe(2);
+
+    fleet.unmount();
+    create.unmount();
+  });
+});

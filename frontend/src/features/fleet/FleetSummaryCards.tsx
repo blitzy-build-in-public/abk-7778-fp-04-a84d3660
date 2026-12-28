@@ -1,0 +1,356 @@
+/**
+ * Fleet summary cards — the fleet overview's first row (plan 0.7.1
+ * `features/fleet/*`, plan 0.7.5, plan 0.11.1).
+ *
+ * Two labelled groups answer the overview's question — "is anything wrong right
+ * now?" — before any table does: six host cards in `HOST_STATUS_ORDER`, one per
+ * `HostStatus`, and two alert cards in `SEVERITY_ORDER`, one per
+ * `AlertSeverity`. Every card states its label, its number and its denominator
+ * as text, so colour is never the only carrier of meaning (plan 0.7.5): the
+ * badge is decoration over a sentence that already reads. The host badge's tone
+ * comes from `hostStatusTone` and nowhere else, so a status is drawn in one
+ * colour on every screen.
+ *
+ * Counts are derived from the props on every render inside one `useMemo` keyed
+ * on `[hosts, alerts]`; nothing is copied into state or cached in a module
+ * variable, because the summary must agree with the rows the caller rendered
+ * from the same query data (plan 0.14.1). A status the API never returned still
+ * renders its card at `0`, so the row does not reflow as hosts change state.
+ *
+ * Alert arithmetic follows the state machine of plan 0.4.6: `firing` counts sit
+ * on the firing line, and `acknowledged` instances — still open, merely owned by
+ * an operator — are counted on a muted second line beside them rather than
+ * being dropped or reported as resolved. `pending` and `resolved` are
+ * deliberately absent: a pending instance has not fired yet, and a resolved one
+ * is history rather than a statement about now, which is also why there is no
+ * `Resolved` card.
+ *
+ * The row is display-only. Plan 0.7.5 gives the fleet screen its actions
+ * elsewhere (open a host, acknowledge or silence an alert, filter by label,
+ * search hosts); status filtering is not one of them, so no card is clickable,
+ * focusable or a link.
+ *
+ * Styling obeys the design-layer contract (plan 0.6.5): every colour, length
+ * and font value below is a `theme.ts` token, and the only literals are
+ * structural keywords (`flex`, `auto`, `100%`, `0`).
+ */
+import { useMemo } from 'react';
+import type { CSSProperties, ReactElement } from 'react';
+
+import type {
+  AlertSeverity,
+  AlertState,
+  AlertWithContext,
+  HostStatus,
+  HostSummary,
+} from '../../api/types';
+import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
+import { Card } from '../../components/ui/Card';
+import { StateMessage } from '../../components/ui/StateMessage';
+
+/* ============================================================================
+ * Public constants and props
+ * ========================================================================== */
+
+/**
+ * Host statuses in the order the row renders them, worst first: healthy,
+ * degraded, silent, then the lifecycle and administrative states. The order is
+ * fixed rather than derived from the data so the cards stay in the same place
+ * as hosts change state — an operator reads a position, not just a label.
+ */
+export const HOST_STATUS_ORDER = [
+  'up',
+  'degraded',
+  'down',
+  'pending',
+  'auth_failed',
+  'disabled',
+] as const satisfies readonly HostStatus[];
+
+/** Alert severities in the order the row renders them, worst first. */
+export const SEVERITY_ORDER = ['critical', 'warning'] as const satisfies readonly AlertSeverity[];
+
+/** Props of {@link FleetSummaryCards}. */
+export interface FleetSummaryCardsProps {
+  /** Rows of `GET /api/v1/hosts`, exactly as the fleet query returned them. */
+  hosts: HostSummary[];
+  /** Rows of `GET /api/v1/alerts`; every state is passed and counted here. */
+  alerts: AlertWithContext[];
+  /**
+   * True while the fleet query is fetching. Used only to replace six zero cards
+   * with a loading message on a cold start; a refetch over known data keeps the
+   * numbers on screen (TanStack Query keeps previous data).
+   */
+  loading?: boolean;
+}
+
+/* ============================================================================
+ * Wording — text, not design values
+ * ========================================================================== */
+
+/** Accessible name of the whole row. */
+const SUMMARY_LABEL = 'Fleet summary';
+
+/** Accessible names of the two groups inside it. */
+const HOSTS_GROUP_LABEL = 'Hosts by status';
+const ALERTS_GROUP_LABEL = 'Alerts';
+
+/** Shown only on a cold start, where six zero cards would read as "nothing wrong". */
+const LOADING_MESSAGE = 'Loading fleet status…';
+
+/** Muted qualifier beside an alert card's count. */
+const FIRING_CAPTION = 'firing';
+
+/** Card headings for the severities; the badge keeps the API's own word. */
+const SEVERITY_TITLES: Record<AlertSeverity, string> = {
+  critical: 'Critical',
+  warning: 'Warning',
+};
+
+/* ============================================================================
+ * Styles — theme.ts tokens only (plan 0.6.5)
+ * ========================================================================== */
+
+/** The row stacks its two groups with a `space[4]` gap between them. */
+const ROOT_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[4],
+  minWidth: 0,
+};
+
+/**
+ * One group of cards: a wrapping flex row, so the cards reflow on a narrow
+ * viewport without a media query or a second stylesheet (plan 0.9.2). `stretch`
+ * gives the cells of a line one height, which keeps the cards' shadows aligned.
+ */
+const GROUP_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'stretch',
+  gap: space[3],
+  minWidth: 0,
+};
+
+/**
+ * Wrapper around one `Card`. A column flex box makes the card — the column's
+ * cross axis — fill the cell's width, so grown cells and their cards stay the
+ * same width; `minWidth: 0` lets a card shrink below its content's intrinsic
+ * width inside a narrow row.
+ */
+const CARD_CELL_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  flex: '1 1 auto',
+  minWidth: 0,
+};
+
+const BODY_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  minWidth: 0,
+};
+
+/** Count and qualifier on one line, sharing a baseline so the number leads. */
+const COUNT_ROW_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'baseline',
+  gap: space[2],
+  margin: 0,
+  minWidth: 0,
+};
+
+/** The number: the largest text in the card, so the count reads first. */
+const COUNT_STYLE: CSSProperties = {
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xl,
+  lineHeight: lineHeight.tight,
+  color: colors.text,
+};
+
+const CAPTION_STYLE: CSSProperties = {
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  color: colors.textMuted,
+};
+
+const SECONDARY_STYLE: CSSProperties = {
+  margin: 0,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  color: colors.textMuted,
+  overflowWrap: 'break-word',
+};
+
+/* ============================================================================
+ * Counts — derived from props, never stored
+ * ========================================================================== */
+
+/**
+ * Every number the row renders for one `(hosts, alerts)` pair. Each map is
+ * seeded with every member of its order array, so a lookup for a card always
+ * finds an entry and a card with no matching rows reads `0` rather than
+ * `undefined`.
+ */
+interface FleetSummaryCounts {
+  readonly hostsByStatus: ReadonlyMap<HostStatus, number>;
+  readonly firingBySeverity: ReadonlyMap<AlertSeverity, number>;
+  readonly acknowledgedBySeverity: ReadonlyMap<AlertSeverity, number>;
+}
+
+/**
+ * Counts alert instances of one `state` per severity.
+ *
+ * Severity is read from `instance.severity` alone, never from `rule.severity`:
+ * the instance carries the severity the alert fired with, which is the value
+ * the alerts list shows, so the card and the list cannot disagree. The state is
+ * matched on `instance.state` for the same reason. A severity this bundle does
+ * not know has no seeded entry and is left uncounted rather than added to a
+ * card that has no tone for it.
+ */
+function countAlertsInState(
+  alerts: readonly AlertWithContext[],
+  state: AlertState,
+): Map<AlertSeverity, number> {
+  const counts = new Map<AlertSeverity, number>(
+    SEVERITY_ORDER.map((severity): [AlertSeverity, number] => [severity, 0]),
+  );
+  for (const { instance } of alerts) {
+    if (instance.state !== state) {
+      continue;
+    }
+    const seen = counts.get(instance.severity);
+    if (seen !== undefined) {
+      counts.set(instance.severity, seen + 1);
+    }
+  }
+  return counts;
+}
+
+/* ============================================================================
+ * Card
+ * ========================================================================== */
+
+/** Props of the internal {@link SummaryCard}. */
+interface SummaryCardProps {
+  /** Visible heading: the status word or the severity's title. */
+  title: string;
+  /** The count, rendered as the card's largest text. */
+  count: number;
+  /** Muted qualifier beside the count, e.g. `of 12 hosts`. */
+  caption: string;
+  /** Optional muted line beneath the count, e.g. `1 acknowledged`. */
+  secondary?: string;
+  /**
+   * Badge for the card, placed in the header's actions slot so it sits beside
+   * the heading instead of competing with the number.
+   */
+  badge: ReactElement;
+}
+
+/**
+ * One count card: heading and badge in the header, the number and its qualifier
+ * in the body, and an optional muted second line. `Card` renders the heading as
+ * a real `<h2>` and names the section with it, so heading navigation reaches
+ * every card.
+ *
+ * The count carries no `aria-label`: the heading immediately above it already
+ * names the population ("down"), and the qualifier beside it states the
+ * denominator ("of 12 hosts") and the alert cards' "firing" / "acknowledged"
+ * lines state the state, so a label would only repeat the visible text.
+ */
+function SummaryCard({ title, count, caption, secondary, badge }: SummaryCardProps): ReactElement {
+  return (
+    <div style={CARD_CELL_STYLE}>
+      <Card title={title} actions={badge}>
+        <div style={BODY_STYLE}>
+          <p style={COUNT_ROW_STYLE}>
+            <span style={COUNT_STYLE}>{count}</span>
+            <span style={CAPTION_STYLE}>{caption}</span>
+          </p>
+          {secondary === undefined ? null : <p style={SECONDARY_STYLE}>{secondary}</p>}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * FleetSummaryCards
+ * ========================================================================== */
+
+/**
+ * The fleet overview's summary row: host counts by status and firing-alert
+ * counts by severity, one `Card` per status and per severity, with
+ * `StatusBadge` tones so colour always means status (plan 0.7.5).
+ */
+export function FleetSummaryCards({
+  hosts,
+  alerts,
+  loading = false,
+}: FleetSummaryCardsProps): ReactElement {
+  const counts = useMemo<FleetSummaryCounts>(
+    () => ({
+      hostsByStatus: new Map<HostStatus, number>(
+        HOST_STATUS_ORDER.map((status): [HostStatus, number] => [
+          status,
+          hosts.filter((host) => host.status === status).length,
+        ]),
+      ),
+      firingBySeverity: countAlertsInState(alerts, 'firing'),
+      acknowledgedBySeverity: countAlertsInState(alerts, 'acknowledged'),
+    }),
+    [hosts, alerts],
+  );
+
+  // A cold start shows one loading message rather than six zero cards, because
+  // "0 down" before the first response reads as good news. Data already on
+  // screen during a refetch keeps its numbers.
+  if (loading && hosts.length === 0) {
+    return (
+      <div role="group" aria-label={SUMMARY_LABEL} style={ROOT_STYLE}>
+        <StateMessage kind="loading" message={LOADING_MESSAGE} />
+      </div>
+    );
+  }
+
+  return (
+    <div role="group" aria-label={SUMMARY_LABEL} style={ROOT_STYLE}>
+      <div role="group" aria-label={HOSTS_GROUP_LABEL} style={GROUP_STYLE}>
+        {HOST_STATUS_ORDER.map((status) => (
+          <SummaryCard
+            key={status}
+            title={status}
+            count={counts.hostsByStatus.get(status) ?? 0}
+            caption={`of ${hosts.length} hosts`}
+            badge={<StatusBadge tone={hostStatusTone(status)} label={status} />}
+          />
+        ))}
+      </div>
+      <div role="group" aria-label={ALERTS_GROUP_LABEL} style={GROUP_STYLE}>
+        {SEVERITY_ORDER.map((severity) => (
+          <SummaryCard
+            key={severity}
+            title={SEVERITY_TITLES[severity]}
+            count={counts.firingBySeverity.get(severity) ?? 0}
+            caption={FIRING_CAPTION}
+            secondary={`${counts.acknowledgedBySeverity.get(severity) ?? 0} acknowledged`}
+            /*
+             * `AlertSeverity` is a subset of `StatusTone` — both of its members
+             * are tones — so the severity is the tone. A severity added later
+             * fails to compile here instead of silently borrowing `warning`.
+             */
+            badge={<StatusBadge tone={severity} label={severity} />}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default FleetSummaryCards;

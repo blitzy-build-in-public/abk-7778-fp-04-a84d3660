@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 from logging.config import fileConfig
 
+import sqlalchemy as sa
 from alembic import context
 from sqlalchemy.engine import Connection
 
@@ -65,6 +66,48 @@ _dsn = _async_dsn(get_settings())
 config.set_main_option("sqlalchemy.url", _dsn.replace("%", "%%"))
 
 
+def _partition_children(connection: Connection) -> frozenset[str]:
+    """Names of the tables PostgreSQL holds as partitions of a metadata table.
+
+    ``log_entries`` is declared ``PARTITION BY RANGE (ts)`` and its day partitions are
+    created at runtime by ``ensure_log_partition(date)`` (revision 0002), never by a
+    migration and never in ``Base.metadata``. Autogenerate compares every reflected table
+    against the metadata, so without this set each existing day partition reads as a table
+    to drop — the one operation retention is supposed to perform on its own schedule. The
+    catalog answers which relations are partitions, so the ``log_entries_YYYYMMDD``
+    spelling stays in ``log_partition_name(date)`` alone.
+    """
+    rows = connection.execute(
+        sa.text(
+            "SELECT parent.relname, child.relname "
+            "FROM pg_inherits "
+            "JOIN pg_class parent ON parent.oid = pg_inherits.inhparent "
+            "JOIN pg_class child ON child.oid = pg_inherits.inhrelid "
+            "WHERE pg_table_is_visible(child.oid)"
+        )
+    )
+    return frozenset(child for parent, child in rows if parent in target_metadata.tables)
+
+
+def _include_object(partitions: frozenset[str]):
+    """Build the autogenerate filter that leaves runtime-created partitions alone.
+
+    A day partition carries the primary key, the trigger and the indexes PostgreSQL cloned
+    onto it when it was attached. None of them comes from ``Base.metadata`` — the parent
+    ``log_entries`` declares them and the database propagated them — so excluding the
+    partition table is what keeps its indexes out of a generated revision too.
+    """
+
+    def include_object(
+        object_: object, name: str | None, type_: str, reflected: bool, compare_to: object
+    ) -> bool:
+        if reflected and type_ == "table":
+            return name not in partitions
+        return True
+
+    return include_object
+
+
 def do_run_migrations(connection: Connection) -> None:
     """Run the pending revisions on ``connection``.
 
@@ -81,6 +124,7 @@ def do_run_migrations(connection: Connection) -> None:
         compare_server_default=True,
         include_schemas=False,
         render_as_batch=False,
+        include_object=_include_object(_partition_children(connection)),
     )
     with context.begin_transaction():
         context.run_migrations()

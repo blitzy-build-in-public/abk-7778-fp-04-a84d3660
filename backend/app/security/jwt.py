@@ -20,8 +20,15 @@ stores the plaintext. :func:`format_refresh_cookie` and :func:`parse_refresh_coo
 are the only encoder and decoder of that cookie value, and the cookie itself is
 set by the auth routes with ``HttpOnly`` (no script access), ``SameSite=Lax``
 (withheld from cross-site posts, sent on the same-origin refresh call),
-``Secure`` and ``path=/api/v1/auth`` (sent only to the routes that rotate or
-revoke it).
+``Secure`` and ``path=/api/v1`` (or ``/``, which covers the same URLs). The
+path has to reach the browser sockets as well as the auth routes:
+``app.api.deps._socket_user`` identifies the caller of ``/api/v1/stream``,
+``/api/v1/logs/tail``, the container-log socket and the terminal socket from
+this cookie on the WebSocket handshake, and a browser never sends a cookie
+whose path excludes the socket URL, so the narrower ``/api/v1/auth`` would
+refuse every browser socket with ``4401``. The cookie is no bearer credential
+for an HTTP route at any path: :func:`app.api.deps.get_current_user` reads only
+the ``Authorization`` header.
 
 The two lifetimes are the product's contract (plan 0.3.2: a 15-minute access
 token and a 7-day refresh session), not tuning knobs: a client may treat them
@@ -301,7 +308,12 @@ def format_refresh_cookie(session_id: int, secret: str) -> str:
     the split can then only mean one thing.
 
     The cookie's attributes belong to the auth routes: ``HttpOnly``,
-    ``SameSite=Lax``, ``Secure`` and ``path=/api/v1/auth``.
+    ``SameSite=Lax``, ``Secure`` and ``path=/api/v1`` (or ``/``). The path must
+    cover the browser sockets, whose handshake ``app.api.deps._socket_user``
+    identifies the caller from this same cookie -- ``/api/v1/auth`` alone would
+    refuse every one of them with ``4401``. At any path the cookie is no HTTP
+    credential: :func:`app.api.deps.get_current_user` reads only the
+    ``Authorization`` header.
     """
     if session_id < 1:
         raise ValueError("session_id must be a positive integer")

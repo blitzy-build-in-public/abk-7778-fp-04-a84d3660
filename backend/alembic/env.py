@@ -89,21 +89,32 @@ def _partition_children(connection: Connection) -> frozenset[str]:
     return frozenset(child for parent, child in rows if parent in target_metadata.tables)
 
 
-def _include_object(partitions: frozenset[str]):
+def _include_object(connection: Connection):
     """Build the autogenerate filter that leaves runtime-created partitions alone.
 
     A day partition carries the primary key, the trigger and the indexes PostgreSQL cloned
     onto it when it was attached. None of them comes from ``Base.metadata`` — the parent
     ``log_entries`` declares them and the database propagated them — so excluding the
     partition table is what keeps its indexes out of a generated revision too.
+
+    The catalog is read on the first call, never when the filter is built: that call is
+    autogenerate comparing the reflected tables, which happens inside
+    ``context.run_migrations()`` and so inside the migration transaction. A statement run
+    before ``context.configure()`` would autobegin SQLAlchemy's transaction, Alembic would
+    take the transaction it finds for an externally managed one, and the whole migration
+    would be rolled back when the connection closes.
     """
+    partitions: frozenset[str] | None = None
 
     def include_object(
         object_: object, name: str | None, type_: str, reflected: bool, compare_to: object
     ) -> bool:
-        if reflected and type_ == "table":
-            return name not in partitions
-        return True
+        nonlocal partitions
+        if not (reflected and type_ == "table"):
+            return True
+        if partitions is None:
+            partitions = _partition_children(connection)
+        return name not in partitions
 
     return include_object
 
@@ -116,6 +127,11 @@ def do_run_migrations(connection: Connection) -> None:
     and PostgreSQL alters in place. Turning it on rewrites every generated
     statement for no gain. Type and server-default comparison stay on, which is
     what lets ``alembic check`` see a changed column type or default.
+
+    Nothing may execute on ``connection`` before ``context.configure()``: that call
+    records whether the connection is already in a transaction, and a statement run
+    first — even the SELECT behind the partition filter — autobegins one that Alembic
+    then never commits, leaving every revision applied and then rolled back on close.
     """
     context.configure(
         connection=connection,
@@ -124,7 +140,7 @@ def do_run_migrations(connection: Connection) -> None:
         compare_server_default=True,
         include_schemas=False,
         render_as_batch=False,
-        include_object=_include_object(_partition_children(connection)),
+        include_object=_include_object(connection),
     )
     with context.begin_transaction():
         context.run_migrations()

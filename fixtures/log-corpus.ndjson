@@ -1,0 +1,60 @@
+{"seq": 1, "ts": "2026-05-04T10:00:00Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:00Z INFO app evt=0001 fleetview-agent started version=1.0.0 pid=311"}
+{"seq": 2, "ts": "2026-05-04T10:00:02Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:02Z INFO app evt=0002 config loaded path=/etc/fleetview/agent.yaml interval_seconds=30"}
+{"seq": 3, "ts": "2026-05-04T10:00:04Z", "source": "access", "level": "info", "line": "2026-05-04T10:00:04Z INFO access evt=0003 GET /healthz 200 3ms bytes=204"}
+{"seq": 4, "ts": "2026-05-04T10:00:06Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:06Z INFO app evt=0004 report accepted sequence=1 latency_ms=12"}
+{"seq": 5, "ts": "2026-05-04T10:00:08Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:08Z INFO app evt=0005 log source attached id=app path=/var/log/fleetview/app.log inode=1048577"}
+{"seq": 6, "ts": "2026-05-04T10:00:10Z", "source": "access", "level": "info", "line": "2026-05-04T10:00:10Z INFO access evt=0006 GET / 200 8ms bytes=5120"}
+{"seq": 7, "ts": "2026-05-04T10:00:12Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:12Z INFO app evt=0007 log source attached id=access path=/var/log/fleetview/access.log inode=1048578"}
+{"seq": 8, "ts": "2026-05-04T10:00:14Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:14Z INFO app evt=0008 service probe ok signature=nginx ports=80,443 latency_ms=4"}
+{"seq": 9, "ts": "2026-05-04T10:00:16Z", "source": "access", "level": "info", "line": "2026-05-04T10:00:16Z INFO access evt=0009 GET /assets/app.css 200 2ms bytes=18432"}
+{"seq": 10, "ts": "2026-05-04T10:00:18Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:18Z INFO app evt=0010 service probe ok signature=redis ports=6379 latency_ms=1"}
+{"seq": 11, "ts": "2026-05-04T10:00:20Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:20Z INFO app evt=0011 config sync applied revision=7 sources=2 targets=1"}
+{"seq": 12, "ts": "2026-05-04T10:00:22Z", "source": "access", "level": "info", "line": "2026-05-04T10:00:22Z INFO access evt=0012 GET /api/catalog 200 42ms bytes=9312"}
+{"seq": 13, "ts": "2026-05-04T10:00:24Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:24Z INFO app evt=0013 report accepted sequence=2 latency_ms=9"}
+{"seq": 14, "ts": "2026-05-04T10:00:26Z", "source": "app", "level": "warn", "line": "2026-05-04T10:00:26Z WARN app evt=0014 slow report accepted duration_ms=842 budget_ms=500"}
+{"seq": 15, "ts": "2026-05-04T10:00:28Z", "source": "access", "level": "info", "line": "2026-05-04T10:00:28Z INFO access evt=0015 POST /api/cart 201 118ms bytes=340"}
+{"seq": 16, "ts": "2026-05-04T10:00:30Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:30Z INFO app evt=0016 deploy started target=demo branch=main"}
+{"seq": 17, "ts": "2026-05-04T10:00:32Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:32Z INFO app evt=0017 deploy fetch ok remote=origin refs=2 head=3c1b90a"}
+{"seq": 18, "ts": "2026-05-04T10:00:34Z", "source": "access", "level": "info", "line": "2026-05-04T10:00:34Z INFO access evt=0018 GET /api/catalog 200 38ms bytes=9312"}
+{"seq": 19, "ts": "2026-05-04T10:00:36Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:36Z INFO app evt=0019 deploy succeeded target=demo sha=a3f9c2e1b7d4 duration_ms=1840"}
+{"seq": 20, "ts": "2026-05-04T10:00:38Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:38Z INFO app evt=0020 log partition created day=2026-05-04 partition=log_entries_2026_05_04"}
+{"seq": 21, "ts": "2026-05-04T10:00:40Z", "source": "access", "level": "error", "line": "2026-05-04T10:00:40Z ERROR access evt=0021 POST /checkout 502 1180ms upstream=payment-gateway status=502"}
+{"seq": 22, "ts": "2026-05-04T10:00:42Z", "source": "app", "level": "warn", "line": "2026-05-04T10:00:42Z WARN app evt=0022 payment-gateway timeout after 5000ms attempt=1 retrying"}
+{"seq": 23, "ts": "2026-05-04T10:00:44Z", "source": "app", "level": "error", "line": "2026-05-04T10:00:44Z ERROR app evt=0023 payment-gateway timeout after 5000ms attempt=3 giving up"}
+{"seq": 24, "ts": "2026-05-04T10:00:46Z", "source": "access", "level": "warn", "line": "2026-05-04T10:00:46Z WARN access evt=0024 GET /checkout/summary 200 980ms upstream=payment-gateway timeout=2000ms"}
+{"seq": 25, "ts": "2026-05-04T10:00:48Z", "source": "app", "level": "error", "line": "2026-05-04T10:00:48Z ERROR app evt=0025 payment-gateway returned status=502 body_size=0 deadline_ms=3000"}
+{"seq": 26, "ts": "2026-05-04T10:00:50Z", "source": "app", "level": "error", "line": "2026-05-04T10:00:50Z ERROR app evt=0026 payment-gateway timeout after 3000ms request_id=7f3a91"}
+{"seq": 27, "ts": "2026-05-04T10:00:52Z", "source": "access", "level": "info", "line": "2026-05-04T10:00:52Z INFO access evt=0027 GET /assets/app.js 200 4ms bytes=28416"}
+{"seq": 28, "ts": "2026-05-04T10:00:54Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:54Z INFO app evt=0028 retention sweep dropped partitions=1 retained_days=14"}
+{"seq": 29, "ts": "2026-05-04T10:00:56Z", "source": "app", "level": "info", "line": "2026-05-04T10:00:56Z INFO app evt=0029 spool flushed batches=3 dropped=0 size_bytes=0"}
+{"seq": 30, "ts": "2026-05-04T10:00:58Z", "source": "access", "level": "info", "line": "2026-05-04T10:00:58Z INFO access evt=0030 GET /api/products 200 61ms bytes=15488"}
+{"seq": 31, "ts": "2026-05-04T10:01:00Z", "source": "app", "level": "info", "line": "2026-05-04T10:01:00Z INFO app evt=0031 container inventory refreshed total=2 running=2"}
+{"seq": 32, "ts": "2026-05-04T10:01:02Z", "source": "app", "level": "info", "line": "2026-05-04T10:01:02Z INFO app evt=0032 health check tcp target=127.0.0.1:6379 status=ok latency_ms=1"}
+{"seq": 33, "ts": "2026-05-04T10:01:04Z", "source": "access", "level": "info", "line": "2026-05-04T10:01:04Z INFO access evt=0033 POST /api/cart 201 96ms bytes=340"}
+{"seq": 34, "ts": "2026-05-04T10:01:06Z", "source": "app", "level": "info", "line": "2026-05-04T10:01:06Z INFO app evt=0034 health check http path=/healthz status=200 latency_ms=6"}
+{"seq": 35, "ts": "2026-05-04T10:01:08Z", "source": "app", "level": "info", "line": "2026-05-04T10:01:08Z INFO app evt=0035 service discovery matched signature=nginx ports=80,443"}
+{"seq": 36, "ts": "2026-05-04T10:01:10Z", "source": "access", "level": "warn", "line": "2026-05-04T10:01:10Z WARN access evt=0036 GET /api/orders 200 940ms slow=true"}
+{"seq": 37, "ts": "2026-05-04T10:01:12Z", "source": "app", "level": "info", "line": "2026-05-04T10:01:12Z INFO app evt=0037 log rotate detected path=/var/log/fleetview/app.log reopened=true"}
+{"seq": 38, "ts": "2026-05-04T10:01:14Z", "source": "app", "level": "info", "line": "2026-05-04T10:01:14Z INFO app evt=0038 log rotate detected path=/var/log/fleetview/access.log reopened=true"}
+{"seq": 39, "ts": "2026-05-04T10:01:16Z", "source": "access", "level": "info", "line": "2026-05-04T10:01:16Z INFO access evt=0039 GET /api/products 200 58ms bytes=15488"}
+{"seq": 40, "ts": "2026-05-04T10:01:18Z", "source": "app", "level": "warn", "line": "2026-05-04T10:01:18Z WARN app evt=0040 upstream dns lookup retry host=registry.internal attempt=1"}
+{"seq": 41, "ts": "2026-05-04T10:01:20Z", "source": "app", "level": "info", "line": "2026-05-04T10:01:20Z INFO app evt=0041 report accepted sequence=3 latency_ms=11"}
+{"seq": 42, "ts": "2026-05-04T10:01:22Z", "source": "access", "level": "warn", "line": "2026-05-04T10:01:22Z WARN access evt=0042 GET /api/products 304 712ms slow=true"}
+{"seq": 43, "ts": "2026-05-04T10:01:24Z", "source": "access", "level": "warn", "line": "2026-05-04T10:01:24Z WARN access evt=0043 GET /assets/app.js 206 905ms range_request=true"}
+{"seq": 44, "ts": "2026-05-04T10:01:26Z", "source": "app", "level": "info", "line": "2026-05-04T10:01:26Z INFO app evt=0044 report accepted sequence=4 latency_ms=14"}
+{"seq": 45, "ts": "2026-05-04T10:01:28Z", "source": "app", "level": "error", "line": "2026-05-04T10:01:28Z ERROR app evt=0045 unhandled exception in report worker at app.services.ingest.ingest_report line=118"}
+{"seq": 46, "ts": "2026-05-04T10:01:30Z", "source": "access", "level": "error", "line": "2026-05-04T10:01:30Z ERROR access evt=0046 POST /api/cart 500 1340ms upstream=catalog"}
+{"seq": 47, "ts": "2026-05-04T10:01:32Z", "source": "app", "level": "warn", "line": "2026-05-04T10:01:32Z WARN app evt=0047 service probe degraded signature=redis latency_ms=880 timeout_ms=500"}
+{"seq": 48, "ts": "2026-05-04T10:01:34Z", "source": "app", "level": "info", "line": "2026-05-04T10:01:34Z INFO app evt=0048 report accepted sequence=5 latency_ms=10"}
+{"seq": 49, "ts": "2026-05-04T10:01:36Z", "source": "access", "level": "warn", "line": "2026-05-04T10:01:36Z WARN access evt=0049 POST /api/cart 429 610ms rate_limited=true"}
+{"seq": 50, "ts": "2026-05-04T10:01:38Z", "source": "app", "level": "warn", "line": "2026-05-04T10:01:38Z WARN app evt=0050 deploy fetch slow remote=origin duration_ms=4200"}
+{"seq": 51, "ts": "2026-05-04T10:01:40Z", "source": "app", "level": "error", "line": "2026-05-04T10:01:40Z ERROR app evt=0051 deploy failed target=demo step=restart unit=demoapp.service exit_code=1"}
+{"seq": 52, "ts": "2026-05-04T10:01:42Z", "source": "access", "level": "error", "line": "2026-05-04T10:01:42Z ERROR access evt=0052 GET /api/products 504 2400ms upstream=catalog"}
+{"seq": 53, "ts": "2026-05-04T10:01:44Z", "source": "app", "level": "warn", "line": "2026-05-04T10:01:44Z WARN app evt=0053 log tailer reopened path=/var/log/fleetview/app.log offsets_reset=true"}
+{"seq": 54, "ts": "2026-05-04T10:01:46Z", "source": "access", "level": "error", "line": "2026-05-04T10:01:46Z ERROR access evt=0054 POST /api/orders 500 1620ms upstream=orders"}
+{"seq": 55, "ts": "2026-05-04T10:01:48Z", "source": "app", "level": "error", "line": "2026-05-04T10:01:48Z ERROR app evt=0055 health check http path=/healthz status=503 latency_ms=2500"}
+{"seq": 56, "ts": "2026-05-04T10:01:50Z", "source": "access", "level": "error", "line": "2026-05-04T10:01:50Z ERROR access evt=0056 POST /checkout 502 1180ms upstream=orders"}
+{"seq": 57, "ts": "2026-05-04T10:01:52Z", "source": "access", "level": "error", "line": "2026-05-04T10:01:52Z ERROR access evt=0057 GET /api/orders 503 3100ms upstream=orders"}
+{"seq": 58, "ts": "2026-05-04T10:01:54Z", "source": "access", "level": "info", "line": "2026-05-04T10:01:54Z INFO access evt=0058 GET /api/orders 200 74ms bytes=4208"}
+{"seq": 59, "ts": "2026-05-04T10:01:56Z", "source": "access", "level": "info", "line": "2026-05-04T10:01:56Z INFO access evt=0059 GET /healthz 200 4ms bytes=204"}
+{"seq": 60, "ts": "2026-05-04T10:01:58Z", "source": "access", "level": "warn", "line": "2026-05-04T10:01:58Z WARN access evt=0060 POST /api/orders 499 1220ms client_closed=true"}

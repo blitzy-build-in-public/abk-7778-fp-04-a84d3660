@@ -673,7 +673,7 @@ def test_request_frame_refuses_a_payload_key_that_is_not_a_string(key: object) -
     assert excinfo.value.message == "payload keys must be strings"
 
 
-def test_config_sync_frame_wraps_the_config_mapping_in_its_own_copy() -> None:
+def test_config_sync_frame_moves_the_config_mapping_into_the_payload_as_its_own_copy() -> None:
     config: dict[str, object] = {
         "log_sources": [{"id": "app", "path": "/var/log/app.log"}],
         "report_interval": "30s",
@@ -686,16 +686,18 @@ def test_config_sync_frame_wraps_the_config_mapping_in_its_own_copy() -> None:
     assert frame.stream_id is None
     assert frame.seq is None
     assert frame.error is None
-    assert frame.payload["config"] == config
+    assert frame.payload == config
+    assert "config" not in frame.payload
     config["report_interval"] = "5s"
-    assert frame.payload["config"]["report_interval"] == "30s"
+    assert frame.payload["report_interval"] == "30s"
 
     wire = json.loads(frame.encode())
     assert wire["type"] == "config.sync"
-    assert wire["payload"]["config"] == {
+    assert wire["payload"] == {
         "log_sources": [{"id": "app", "path": "/var/log/app.log"}],
         "report_interval": "30s",
     }
+    assert "config" not in wire["payload"]
 
 
 @pytest.mark.parametrize(

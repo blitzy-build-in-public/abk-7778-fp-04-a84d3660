@@ -761,7 +761,9 @@ once with a `response` frame:
 
 A `config.sync` frame — its own frame type, not an operation — pushes host configuration
 (log sources, deployment targets, service checks) to the agent, which persists it and
-applies it on the next cycle without a restart.
+applies it on the next cycle without a restart. The frame's payload is the configuration
+object itself, with top-level `log_sources`, `deployment_targets` and `service_checks`
+keys — the object the agent applies and persists — never a wrapper object around it.
 
 The agent validates every pushed path against its local `allowed_roots` and refuses
 anything outside them, so a compromised control plane cannot turn the agent into a file

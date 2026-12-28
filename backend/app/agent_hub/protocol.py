@@ -623,11 +623,16 @@ def config_sync_frame(config: Mapping[str, Any]) -> Frame:
 
     ``app.api.routes_hosts`` sends this after an administrator edits a host's log
     sources, service checks or deployment targets (plan 0.4.2, 0.4.3). The
-    configuration travels as one nested object under ``config``. Validating every
-    path in it against the host's local ``allowed_roots`` is the agent's job and
-    is deliberately not duplicated here: the agent's copy of those roots is the
-    one that binds, and a control plane that could widen them would be the
-    escalation the plan forbids.
+    configuration is the frame payload itself — top-level ``log_sources``,
+    ``deployment_targets`` and ``service_checks``, the shape the agent's
+    ``Config.ApplySync`` decodes into ``SyncPayload`` and persists to
+    ``<state_dir>/config.effective.json`` — and is never wrapped under a
+    ``config`` key: the agent ignores unknown JSON fields, so a wrapped object
+    would decode to a zero-value payload and clear all three managed lists
+    instead of failing. Validating every path in it against the host's local
+    ``allowed_roots`` is the agent's job and is deliberately not duplicated
+    here: the agent's copy of those roots is the one that binds, and a control
+    plane that could widen them would be the escalation the plan forbids.
     """
     if not isinstance(config, Mapping):
         raise AppError(code=ErrorCode.agent_error, message="config must be a mapping")
@@ -635,7 +640,7 @@ def config_sync_frame(config: Mapping[str, Any]) -> Frame:
     for key in body:
         if not isinstance(key, str):
             raise AppError(code=ErrorCode.agent_error, message="config keys must be strings")
-    return Frame(type=FrameType.CONFIG_SYNC, payload={"config": body})
+    return Frame(type=FrameType.CONFIG_SYNC, payload=body)
 
 
 def pong_frame(echo_id: str | None) -> Frame:

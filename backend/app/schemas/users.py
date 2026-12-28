@@ -2,10 +2,13 @@
 
 These models are the whole body surface of the admin-only user administration
 endpoints of plan 0.7.3: ``POST /users`` takes :class:`UserCreate`,
-``PATCH /users/{id}`` takes :class:`UserUpdate`, and ``GET /users``,
-``POST /users`` and ``PATCH /users/{id}`` answer with :class:`UserRead`. Nothing
-here reaches a store or a repository layer, so routers, services and the seed
-CLI can import this module without closing an import cycle.
+``PATCH /users/{id}`` takes :class:`UserUpdate`, ``GET /users`` answers with a
+list of :class:`UserRead`, and the two mutations answer with
+:class:`UserResponse`, whose ``user`` field is the :class:`UserRead` of the
+affected account — the ``{user}`` shape plan 0.7.3 publishes and the dashboard
+client reads. Nothing here reaches a store or a repository layer, so routers,
+services and the seed CLI can import this module without closing an import
+cycle.
 
 The plaintext ``password`` exists only on the two inbound models. The handler
 hands it to ``app.security.passwords.hash_password`` and keeps only the argon2id
@@ -29,7 +32,15 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from app.schemas.common import UtcDatetime, validate_email_address
 
-__all__ = ["ROLES", "EmailAddress", "Role", "UserCreate", "UserRead", "UserUpdate"]
+__all__ = [
+    "ROLES",
+    "EmailAddress",
+    "Role",
+    "UserCreate",
+    "UserRead",
+    "UserResponse",
+    "UserUpdate",
+]
 
 # The account email type: a validated address that keeps the value it was given (stripped,
 # never case-normalised), so :class:`UserRead` echoes a stored ``users.email`` byte-for-
@@ -127,3 +138,18 @@ class UserRead(BaseModel):
     is_active: bool
     created_at: UtcDatetime
     last_login_at: UtcDatetime | None = None
+
+
+class UserResponse(BaseModel):
+    """Response of ``POST /users`` and ``PATCH /users/{id}``: the account under ``user``.
+
+    Plan 0.7.3 publishes both mutations as ``{user}`` — the wrapper its other
+    single-object responses use — and the dashboard client reads ``body.user``, so
+    the affected account is nested under that key instead of returned flat. The
+    wrapper adds no field: ``user`` is the same :class:`UserRead` ``GET /users``
+    lists, so a hash still has no path into a response.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    user: UserRead

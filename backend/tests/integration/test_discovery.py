@@ -1,0 +1,677 @@
+"""Integration tests for ``app.services.discovery`` against a real PostgreSQL 17 instance.
+
+What is asserted here is the database's behaviour and this module's persistence
+contract, which no double can show: ``UNIQUE NULLS NOT DISTINCT (host_id,
+signature, unit)`` really collapsing a systemd-less host's reports into one row per
+service (the lookup uses ``IS NOT DISTINCT FROM``), one health event per status
+change and none per unchanged report, a service that stopped being marked ``down``
+once rather than per report, a ``service.health`` envelope published only on a
+change, and a database error inside ``apply_inventory`` rolling back to the
+caller's savepoint so the surrounding transaction still commits.
+
+The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is
+unset, so a unit-only run needs no database. Every test works in its own throwaway
+schema holding the whole ORM metadata, dropped on the way out.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy import event
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
+
+from app.db.models import Base, Host, Service, ServiceHealthEvent
+from app.schemas.agent import (
+    InventoryBlock,
+    ListeningPort,
+    ProcessInfo,
+    ServiceCheckResult,
+    ServiceSignalIn,
+    SystemdUnit,
+)
+from app.schemas.common import AppError, ErrorCode
+from app.services import discovery, realtime
+
+pytestmark = pytest.mark.integration
+
+# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
+DSN_ENV = "FLEETVIEW_DATABASE_URL"
+
+NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
+HOST_NAME = "sim-host-a"
+
+
+def _database_url() -> str:
+    """Return the async DSN of the test database, or skip when none is configured."""
+    raw = os.environ.get(DSN_ENV, "").strip()
+    if raw == "":
+        pytest.skip(f"{DSN_ENV} is unset: the discovery integration tests need a real PostgreSQL")
+    scheme, separator, remainder = raw.partition("://")
+    if separator == "" or remainder == "":
+        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
+    if scheme == "postgresql+asyncpg":
+        return raw
+    if scheme in {"postgresql", "postgres"}:
+        return f"postgresql+asyncpg://{remainder}"
+    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
+
+
+class _CollectingSocket:
+    """The two methods the hub's ``WebSocketLike`` protocol needs, and nothing else."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send_text(self, data: str) -> None:
+        self.sent.append(data)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        return None
+
+
+@dataclass
+class _Database:
+    """The session, factory, host and hub subscription one test works with."""
+
+    session: AsyncSession
+    factory: async_sessionmaker[AsyncSession]
+    engine: AsyncEngine
+    host: Host
+    subscriber: realtime.Subscriber
+
+    def published(self) -> list[tuple[str, dict[str, Any]]]:
+        """Return and clear the envelopes published to this host's topic."""
+        return [(envelope.type, dict(envelope.data)) for envelope in self.subscriber.drain()]
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[_Database]:
+    """Yield a session in a private schema holding the whole ORM metadata."""
+    dsn = _database_url()
+    schema_name = f"discovery_test_{uuid.uuid4().hex[:12]}"
+    realtime.reset_hub()
+    admin_engine = create_async_engine(dsn, poolclass=NullPool)
+    try:
+        async with admin_engine.begin() as connection:
+            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
+        engine = create_async_engine(
+            dsn,
+            poolclass=NullPool,
+            connect_args={"server_settings": {"search_path": schema_name}},
+        )
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+            async with factory() as session:
+                host = Host(name=HOST_NAME)
+                session.add(host)
+                await session.commit()
+                hub = realtime.hub
+                hub.mark_host_known(host.id)
+                subscriber = hub.register(_CollectingSocket(), 1, "operator", now=NOW)
+                subscribed = await hub.subscribe(subscriber, [f"host:{host.id}"])
+                assert subscribed == [f"host:{host.id}"]
+                yield _Database(
+                    session=session,
+                    factory=factory,
+                    engine=engine,
+                    host=host,
+                    subscriber=subscriber,
+                )
+        finally:
+            await engine.dispose()
+    finally:
+        async with admin_engine.begin() as connection:
+            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+        await admin_engine.dispose()
+        realtime.reset_hub()
+
+
+# --------------------------------------------------------------------------- fixtures
+
+
+def _port(port: int, process: str | None, pid: int | None = None) -> ListeningPort:
+    return ListeningPort(protocol="tcp", address="127.0.0.1", port=port, pid=pid, process=process)
+
+
+def _inventory(
+    *,
+    processes: Sequence[ProcessInfo] = (),
+    ports: Sequence[ListeningPort] = (),
+    units: Sequence[SystemdUnit] = (),
+    systemd: bool = False,
+    hostname: str = HOST_NAME,
+) -> InventoryBlock:
+    return InventoryBlock(
+        hostname=hostname,
+        listening_ports=list(ports),
+        processes=list(processes),
+        units=list(units),
+        systemd=systemd,
+    )
+
+
+def _sim_inventory(*, redis: bool = True) -> InventoryBlock:
+    """The simulated host's shape: nginx on 80, optionally redis on 6379."""
+    processes = [ProcessInfo(pid=21, name="nginx")]
+    ports = [_port(80, "nginx", 21)]
+    if redis:
+        processes.append(ProcessInfo(pid=55, name="redis-server"))
+        ports.append(_port(6379, "redis-server", 55))
+    return _inventory(processes=processes, ports=ports)
+
+
+def _signal(
+    signature: str,
+    *,
+    unit: str | None = None,
+    state: str = "",
+    ports: Sequence[int] = (),
+    checks: Sequence[ServiceCheckResult] = (),
+) -> ServiceSignalIn:
+    return ServiceSignalIn(
+        signature=signature,
+        unit=unit,
+        state=state,
+        ports=list(ports),
+        checks=list(checks),
+    )
+
+
+async def _report(
+    database: _Database,
+    inventory: InventoryBlock,
+    signals: Sequence[ServiceSignalIn] = (),
+    *,
+    now: datetime = NOW,
+) -> list[discovery.Transition]:
+    """Run one report the way ingest does: apply, commit, then drop the identity map.
+
+    Expunging the session between reports is what forces the next upsert to read the
+    row from PostgreSQL, so the assertions below depend on the database's
+    NULLS NOT DISTINCT matching rather than on an identity-map cache hit.
+    """
+    transitions = await discovery.apply_inventory(
+        database.session, database.host, inventory, signals, now=now
+    )
+    await database.session.commit()
+    database.session.expunge_all()
+    return transitions
+
+
+async def _services(session: AsyncSession) -> list[Service]:
+    return list(
+        (await session.execute(sa.select(Service).order_by(Service.signature, Service.id)))
+        .scalars()
+        .all()
+    )
+
+
+async def _events(session: AsyncSession, service_id: int) -> list[ServiceHealthEvent]:
+    return list(
+        (
+            await session.execute(
+                sa.select(ServiceHealthEvent)
+                .where(ServiceHealthEvent.service_id == service_id)
+                .order_by(ServiceHealthEvent.created_at, ServiceHealthEvent.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+# --------------------------------------------------------------------------- persistence
+
+
+async def test_three_identical_reports_leave_two_services_and_one_event_each(
+    database: _Database,
+) -> None:
+    """Validation case 2 (and 6): NULLS NOT DISTINCT keeps one row per service."""
+    for index in range(3):
+        await _report(database, _sim_inventory(), now=NOW + timedelta(seconds=30 * index))
+
+    services = await _services(database.session)
+    assert sorted(service.signature for service in services) == ["nginx", "redis"]
+    assert all(service.unit is None for service in services)
+
+    for service in services:
+        events = await _events(database.session, service.id)
+        assert [event.status for event in events] == ["ok"]
+        assert events[0].detail == "present"
+        assert service.first_seen_at == NOW
+        assert service.last_seen_at == NOW + timedelta(seconds=60)
+
+
+async def test_first_seen_at_is_never_rewritten_by_a_later_report(database: _Database) -> None:
+    await _report(database, _sim_inventory(), now=NOW)
+    await _report(database, _sim_inventory(), now=NOW + timedelta(minutes=5))
+
+    first = {service.signature: service for service in await _services(database.session)}
+    assert first["nginx"].first_seen_at == NOW
+    assert first["nginx"].last_seen_at == NOW + timedelta(minutes=5)
+
+
+async def test_removing_redis_appends_one_down_event_and_keeps_its_row(
+    database: _Database,
+) -> None:
+    """Validation case 3: stopping a service flips it down once, and only it."""
+    await _report(database, _sim_inventory(), now=NOW)
+    database.published()
+    before = {service.signature: service for service in await _services(database.session)}
+
+    transitions = await _report(
+        database, _sim_inventory(redis=False), now=NOW + timedelta(seconds=30)
+    )
+
+    assert [(item.signature, item.from_status, item.to_status) for item in transitions] == [
+        ("redis", "ok", "down")
+    ]
+    after = {service.signature: service for service in await _services(database.session)}
+    assert set(after) == {"nginx", "redis"}
+    assert after["redis"].id == before["redis"].id
+
+    events = await _events(database.session, after["redis"].id)
+    assert [event.status for event in events] == ["ok", "down"]
+    assert events[-1].detail == "process missing"
+    assert events[-1].latency_ms is None
+    assert [event.status for event in await _events(database.session, after["nginx"].id)] == ["ok"]
+
+    published = database.published()
+    assert [item[0] for item in published] == ["service.health"]
+    assert published[0][1]["status"] == "down"
+    assert published[0][1]["signature"] == "redis"
+    assert published[0][1]["service_id"] == after["redis"].id
+
+
+async def test_a_service_already_down_appends_nothing_more(database: _Database) -> None:
+    await _report(database, _sim_inventory(), now=NOW)
+    await _report(database, _sim_inventory(redis=False), now=NOW + timedelta(seconds=30))
+    database.published()
+
+    transitions = await _report(
+        database, _sim_inventory(redis=False), now=NOW + timedelta(seconds=60)
+    )
+
+    assert transitions == []
+    assert database.published() == []
+    redis = next(
+        service for service in await _services(database.session) if service.signature == "redis"
+    )
+    assert [event.status for event in await _events(database.session, redis.id)] == ["ok", "down"]
+
+
+async def test_a_changed_status_writes_one_event_and_publishes_it(database: _Database) -> None:
+    await _report(
+        database,
+        _sim_inventory(),
+        [
+            _signal(
+                "redis",
+                state="active",
+                ports=[6379],
+                checks=[
+                    ServiceCheckResult(name="redis-tcp", status="down", detail="connection refused")
+                ],
+            )
+        ],
+        now=NOW,
+    )
+
+    database.published()
+    redis = next(
+        service for service in await _services(database.session) if service.signature == "redis"
+    )
+    events = await _events(database.session, redis.id)
+    assert [event.status for event in events] == ["down"]
+    assert events[0].detail == "redis-tcp: connection refused"
+
+    transitions = await _report(
+        database,
+        _sim_inventory(),
+        [
+            _signal(
+                "redis",
+                state="active",
+                ports=[6379],
+                checks=[ServiceCheckResult(name="redis-tcp", status="ok", latency_ms=4)],
+            )
+        ],
+        now=NOW + timedelta(seconds=30),
+    )
+
+    assert [(item.from_status, item.to_status) for item in transitions] == [("down", "ok")]
+    events = await _events(database.session, redis.id)
+    assert [event.status for event in events] == ["down", "ok"]
+    assert events[-1].detail == "checks ok"
+    assert events[-1].latency_ms == 4
+
+    published = database.published()
+    assert len(published) == 1
+    assert published[0][1]["status"] == "ok"
+    assert published[0][1]["latency_ms"] == 4
+
+
+async def test_a_systemd_less_host_records_a_null_unit_even_when_the_agent_names_one(
+    database: _Database,
+) -> None:
+    """Validation case 5 at the persistence level: no fabricated unit name."""
+    inventory = _inventory(
+        processes=[ProcessInfo(pid=21, name="nginx")],
+        ports=[_port(80, "nginx", 21)],
+        units=[SystemdUnit(name="nginx.service", active_state="active")],
+        systemd=False,
+    )
+
+    await _report(database, inventory, now=NOW)
+
+    services = await _services(database.session)
+    assert [(service.signature, service.unit) for service in services] == [("nginx", None)]
+    assert [event.status for event in await _events(database.session, services[0].id)] == ["ok"]
+
+
+async def test_a_systemd_host_records_the_unit_it_matched(database: _Database) -> None:
+    inventory = _inventory(
+        units=[SystemdUnit(name="nginx.service", active_state="active")],
+        systemd=True,
+    )
+
+    await _report(database, inventory, now=NOW)
+
+    services = await _services(database.session)
+    assert [(service.signature, service.unit) for service in services] == [
+        ("nginx", "nginx.service")
+    ]
+
+
+async def test_a_generic_listener_becomes_a_row_and_goes_down_when_it_stops(
+    database: _Database,
+) -> None:
+    """Validation case 4 at the persistence level."""
+    noisy = _inventory(
+        processes=[ProcessInfo(pid=90, name="mysteryd")],
+        ports=[_port(9999, "mysteryd", 90)],
+    )
+    await _report(database, noisy, now=NOW)
+
+    generic = next(
+        service for service in await _services(database.session) if service.signature == "generic"
+    )
+    assert generic.display_name == "mysteryd"
+    assert generic.unit is None
+    assert [event.status for event in await _events(database.session, generic.id)] == ["ok"]
+
+    await _report(database, _sim_inventory(), now=NOW + timedelta(seconds=30))
+
+    assert [event.status for event in await _events(database.session, generic.id)] == ["ok", "down"]
+
+
+async def test_an_empty_inventory_returns_no_transitions_and_writes_nothing(
+    database: _Database,
+) -> None:
+    """Validation case 7, and the collection-failure guard behind it."""
+    assert await _report(database, _inventory(), now=NOW) == []
+    assert await _services(database.session) == []
+    assert database.published() == []
+
+    await _report(database, _sim_inventory(), now=NOW)
+    database.published()
+    assert await _report(database, _inventory(), now=NOW + timedelta(seconds=30)) == []
+    assert database.published() == []
+    assert sorted(service.signature for service in await _services(database.session)) == [
+        "nginx",
+        "redis",
+    ]
+
+
+async def test_a_signal_only_signature_is_recorded_as_down(database: _Database) -> None:
+    """A check naming a catalogue signature the host does not run reads down."""
+    await _report(
+        database,
+        _inventory(processes=[ProcessInfo(pid=21, name="nginx")], ports=[_port(80, "nginx", 21)]),
+        [
+            _signal(
+                "postgres",
+                state="unknown",
+                checks=[
+                    ServiceCheckResult(
+                        name="postgres-tcp", status="down", detail="connection refused"
+                    )
+                ],
+            )
+        ],
+        now=NOW,
+    )
+
+    services = {service.signature: service for service in await _services(database.session)}
+    assert set(services) == {"nginx", "postgres"}
+    events = await _events(database.session, services["postgres"].id)
+    assert [event.status for event in events] == ["down"]
+    # Absence is decided before the checks, so the detail names the missing process
+    # rather than the probe's own reason: the host does not run postgres at all.
+    assert events[0].detail == "process missing"
+
+
+async def test_a_database_error_rolls_back_to_the_callers_savepoint(database: _Database) -> None:
+    """Validation case 8: the bulkhead keeps a discovery defect out of the report."""
+
+    def _fail_health_insert(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if statement.lstrip().upper().startswith("INSERT INTO SERVICES_HEALTH_EVENTS"):
+            raise SQLAlchemyError("injected discovery failure")
+
+    async def _ingest_like(inventory: InventoryBlock) -> list[discovery.Transition]:
+        """What ingest does around discovery: one savepoint, rolled back on failure."""
+        try:
+            async with database.session.begin_nested():
+                return await discovery.apply_inventory(
+                    database.session, database.host, inventory, now=NOW
+                )
+        except SQLAlchemyError:
+            return []
+
+    event.listen(database.engine.sync_engine, "before_cursor_execute", _fail_health_insert)
+    try:
+        database.host.status = "up"
+        transitions = await _ingest_like(_sim_inventory())
+        await database.session.commit()
+    finally:
+        event.remove(database.engine.sync_engine, "before_cursor_execute", _fail_health_insert)
+
+    assert transitions == []
+    assert await _services(database.session) == []
+    assert (
+        await database.session.scalar(sa.select(sa.func.count()).select_from(ServiceHealthEvent))
+    ) == 0
+    # The report's own work — modelled here by the host row ingest updates — still
+    # commits: the failure was rolled back to the savepoint, not past it.
+    status = await database.session.scalar(
+        sa.select(Host.status).where(Host.id == database.host.id)
+    )
+    assert status == "up"
+
+
+# --------------------------------------------------------------------------- read path
+
+
+async def test_list_services_is_empty_for_a_host_with_no_services(database: _Database) -> None:
+    """Validation case 9, first half: no services is an empty list, never an error."""
+    assert await discovery.list_services(database.session, host_id=database.host.id) == []
+
+
+async def test_list_services_reports_status_last_check_and_ports(database: _Database) -> None:
+    await _report(database, _sim_inventory(), now=NOW)
+
+    listed = await discovery.list_services(database.session, host_id=database.host.id)
+
+    assert [item.service.signature for item in listed] == ["nginx", "redis"]
+    nginx, redis = listed
+    assert nginx.status == "ok"
+    assert nginx.service.status == "ok"
+    assert nginx.last_check == NOW
+    assert nginx.service.ports == [80]
+    assert nginx.service.unit is None
+    assert nginx.service.display_name == "nginx"
+    assert redis.service.ports == [6379]
+    assert redis.service.display_name == "Redis"
+
+    filtered = await discovery.list_services(database.session, signature="redis")
+    assert [item.service.signature for item in filtered] == ["redis"]
+
+
+async def test_list_services_orders_by_host_name_then_signature(database: _Database) -> None:
+    other = Host(name="sim-host-b")
+    database.session.add(other)
+    await database.session.commit()
+
+    await _report(database, _sim_inventory(), now=NOW)
+    await discovery.apply_inventory(database.session, other, _sim_inventory(), now=NOW)
+    await database.session.commit()
+
+    listed = await discovery.list_services(database.session)
+
+    owners = {service.id: service.host_id for service in await _services(database.session)}
+    assert [item.service.signature for item in listed] == ["nginx", "redis", "nginx", "redis"]
+    assert [owners[item.service.id] for item in listed] == [
+        database.host.id,
+        database.host.id,
+        other.id,
+        other.id,
+    ]
+
+
+async def test_a_never_probed_service_reads_unknown_with_no_last_check(
+    database: _Database,
+) -> None:
+    """A row with no health event yet is listed, not hidden, and is not healthy."""
+    database.session.add(
+        Service(
+            host_id=database.host.id,
+            signature="nginx",
+            display_name="nginx",
+            unit=None,
+            first_seen_at=NOW,
+            last_seen_at=NOW,
+        )
+    )
+    await database.session.commit()
+
+    listed = await discovery.list_services(database.session, host_id=database.host.id)
+
+    assert [(item.status, item.last_check) for item in listed] == [("unknown", None)]
+    assert listed[0].service.status == "unknown"
+
+
+async def test_a_generic_service_follows_the_process_its_name_came_from(
+    database: _Database,
+) -> None:
+    await _report(
+        database,
+        _inventory(
+            processes=[ProcessInfo(pid=90, name="mysteryd")],
+            ports=[_port(9999, "mysteryd", 90)],
+        ),
+        now=NOW,
+    )
+    await _report(
+        database,
+        _inventory(
+            processes=[ProcessInfo(pid=91, name="anotherd")],
+            ports=[_port(9100, "anotherd", 91)],
+        ),
+        now=NOW + timedelta(seconds=30),
+    )
+
+    generic = next(
+        service for service in await _services(database.session) if service.signature == "generic"
+    )
+    assert generic.display_name == "anotherd"
+    assert generic.first_seen_at == NOW
+    assert generic.last_seen_at == NOW + timedelta(seconds=30)
+
+
+async def test_list_services_clamps_a_zero_limit_to_one_page_of_one(database: _Database) -> None:
+    await _report(database, _sim_inventory(), now=NOW)
+
+    assert len(await discovery.list_services(database.session, limit=0)) == 1
+
+
+async def test_health_history_raises_not_found_for_an_unknown_service(database: _Database) -> None:
+    """Validation case 9, second half."""
+    with pytest.raises(AppError) as caught:
+        await discovery.health_history(database.session, 999_999)
+
+    assert caught.value.code is ErrorCode.not_found
+    assert caught.value.status_code == 404
+
+
+async def test_health_history_returns_transitions_oldest_first_within_the_window(
+    database: _Database,
+) -> None:
+    await _report(database, _sim_inventory(), now=NOW)
+    await _report(database, _sim_inventory(redis=False), now=NOW + timedelta(seconds=30))
+    redis = next(
+        service for service in await _services(database.session) if service.signature == "redis"
+    )
+
+    history = await discovery.health_history(database.session, redis.id)
+
+    assert [event.status for event in history] == ["ok", "down"]
+    assert history[0].created_at == NOW
+    assert history[1].created_at == NOW + timedelta(seconds=30)
+    assert history[1].detail == "process missing"
+
+    windowed = await discovery.health_history(
+        database.session, redis.id, start=NOW + timedelta(seconds=10)
+    )
+    assert [event.status for event in windowed] == ["down"]
+
+    bounded = await discovery.health_history(
+        database.session, redis.id, stop=NOW + timedelta(seconds=10)
+    )
+    assert [event.status for event in bounded] == ["ok"]
+
+    capped = await discovery.health_history(database.session, redis.id, limit=1)
+    assert [event.status for event in capped] == ["ok"]
+
+
+async def test_health_history_refuses_a_naive_bound_and_an_inverted_window(
+    database: _Database,
+) -> None:
+    await _report(database, _sim_inventory(), now=NOW)
+    service = (await _services(database.session))[0]
+
+    with pytest.raises(AppError) as naive:
+        await discovery.health_history(
+            database.session, service.id, start=datetime(2026, 5, 4, 10, 0)
+        )
+    assert naive.value.code is ErrorCode.validation_error
+
+    with pytest.raises(AppError) as inverted:
+        await discovery.health_history(
+            database.session, service.id, start=NOW, stop=NOW - timedelta(seconds=1)
+        )
+    assert inverted.value.code is ErrorCode.invalid_range
+
+
+async def test_forget_host_drops_the_remembered_ports(database: _Database) -> None:
+    await _report(database, _sim_inventory(), now=NOW)
+    discovery.forget_host(database.host.id)
+
+    listed = await discovery.list_services(database.session, host_id=database.host.id)
+    assert [item.service.ports for item in listed] == [[], []]

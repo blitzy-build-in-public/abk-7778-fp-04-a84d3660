@@ -851,6 +851,10 @@ class AgentRegistry:
         container actions pass 60 s — which is why it is an argument and not a
         constant. No answer in time raises ``agent_error`` (502), and an agent
         that answers with an error raises ``agent_error`` carrying its own text.
+
+        The frame is either a ``request`` carrying an ``op`` or a ``config.sync``
+        push (plan 0.4.2): both are answered by exactly one ``response`` frame
+        echoing the frame's id, which is what pairs the answer with the call.
         """
         connection = self._connections.get(host_id)
         if connection is None:
@@ -861,7 +865,10 @@ class AgentRegistry:
                 details={"host_id": host_id},
             )
         request_id = frame.id
-        if frame.type is not FrameType.REQUEST or not request_id:
+        # A ``config.sync`` push is answered by one ``response`` frame like a
+        # request is, and is identified by its own type rather than by an ``op``
+        # (plan 0.4.2): it is the one other frame this one-answer path carries.
+        if frame.type not in {FrameType.REQUEST, FrameType.CONFIG_SYNC} or not request_id:
             raise AppError(
                 code=ErrorCode.agent_error,
                 message="a request needs a request frame with an id",

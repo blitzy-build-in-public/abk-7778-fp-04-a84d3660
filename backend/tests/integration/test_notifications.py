@@ -1,0 +1,604 @@
+"""Integration tests for ``app.services.notifications`` against a real PostgreSQL.
+
+What is asserted here the unit suite's fake session cannot show: the rows the
+dispatch actually writes. A ``queued`` delivery is flushed before the job is
+handed to a worker, a delivered job lands ``sent`` with its attempt count,
+``sent_at`` and ``latency_ms``, the ``notification_state`` row is created by the
+first send and updated in place — keeping its ``suppressed_count`` — by the
+next, a repeat inside ``repeat_interval_seconds`` writes a ``suppressed`` row
+and increments that counter, a state change sends again immediately, and
+``stop`` marks every still-queued row ``failed`` with ``error="shutdown"``.
+
+The transports are a loopback SMTP sink and a loopback HTTP sink rather than
+Mailpit and the Slack stub, so the adapters also travel their real protocol
+paths for one round trip: aiosmtplib raises an SMTP 5xx for a refused recipient
+and httpx reads a 429's ``Retry-After``. The composed-stack e2e suite asserts
+the same delivery through Mailpit's API and the stub's ``/_recorded`` endpoint
+(plan 0.10.2 #4).
+
+The DSN is read from ``FLEETVIEW_DATABASE_URL`` — the one key the backend reads
+its database from — and every test is skipped when it is unset, so a unit-only
+run needs no database. Each test works in a throwaway schema holding the six
+tables this module touches, and the schema is dropped on the way out.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from email import message_from_string, policy
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
+
+from app.db.models import (
+    AlertInstance,
+    AlertRule,
+    AlertRuleOverride,
+    Base,
+    DeliveryStatus,
+    Host,
+    HostLabel,
+    NotificationDelivery,
+    NotificationState,
+    User,
+)
+from app.services import notifications
+from app.services.notifications import EMAIL, SLACK
+
+pytestmark = pytest.mark.integration
+
+DSN_ENV = "FLEETVIEW_DATABASE_URL"
+
+HOST_ID = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
+RECIPIENT = "ops@example.com"
+PUBLIC_URL = "http://127.0.0.1:20180"
+NOW = datetime(2026, 5, 4, 10, 15, 0, tzinfo=UTC)
+
+# The tables this module reads and writes plus every table an eager read pulls
+# in: the alert instance needs its host and rule, its actor column needs users,
+# and `Host.labels` and `AlertRule.overrides` are loaded with `selectin`.
+_TABLES = (
+    User.__table__,
+    Host.__table__,
+    HostLabel.__table__,
+    AlertRule.__table__,
+    AlertRuleOverride.__table__,
+    AlertInstance.__table__,
+    NotificationState.__table__,
+    NotificationDelivery.__table__,
+)
+
+
+def _database_url() -> str:
+    """Return the async DSN of the test database, or skip when none is configured."""
+    raw = os.environ.get(DSN_ENV, "").strip()
+    if raw == "":
+        pytest.skip(f"{DSN_ENV} is unset: the notification integration tests need PostgreSQL")
+    scheme, separator, remainder = raw.partition("://")
+    if separator == "" or remainder == "":
+        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
+    if scheme == "postgresql+asyncpg":
+        return raw
+    if scheme in {"postgresql", "postgres"}:
+        return f"postgresql+asyncpg://{remainder}"
+    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
+
+
+# ----------------------------------------------------------------------------- sinks
+
+
+class _SmtpSink:
+    """A minimal SMTP server that records each message and can refuse a recipient."""
+
+    def __init__(self, *, rcpt_reply: str | None = None) -> None:
+        self.rcpt_reply = rcpt_reply
+        self.messages: list[str] = []
+        self._server: asyncio.AbstractServer | None = None
+        self.port = 0
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        assert self._server.sockets is not None
+        self.port = int(self._server.sockets[0].getsockname()[1])
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await self._reply(writer, "220 localhost ESMTP")
+        data: list[bytes] = []
+        in_data = False
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    return
+                if in_data:
+                    if line in (b".\r\n", b".\n"):
+                        in_data = False
+                        self.messages.append(b"".join(data).decode("utf-8", "replace"))
+                        data = []
+                        await self._reply(writer, "250 OK")
+                        continue
+                    data.append(line[1:] if line.startswith(b"..") else line)
+                    continue
+                verb = line.strip().upper()
+                if verb.startswith((b"EHLO", b"HELO")):
+                    await self._reply(writer, "250 localhost")
+                elif verb.startswith(b"MAIL FROM"):
+                    await self._reply(writer, "250 OK")
+                elif verb.startswith(b"RCPT TO"):
+                    await self._reply(writer, self.rcpt_reply or "250 OK")
+                elif verb.startswith(b"DATA"):
+                    in_data = True
+                    await self._reply(writer, "354 End data with <CR><LF>.<CR><LF>")
+                elif verb.startswith(b"QUIT"):
+                    await self._reply(writer, "221 Bye")
+                    return
+                else:
+                    await self._reply(writer, "250 OK")
+        finally:
+            writer.close()
+            with suppress(ConnectionError, OSError):
+                await writer.wait_closed()
+
+    async def _reply(self, writer: asyncio.StreamWriter, text: str) -> None:
+        writer.write(f"{text}\r\n".encode("latin-1"))
+        await writer.drain()
+
+
+class _HttpSink:
+    """A minimal HTTP/1.1 server recording each POST and replaying scripted replies."""
+
+    def __init__(self, *replies: Any) -> None:
+        self.replies: list[Any] = list(replies) or [200]
+        self.requests: list[dict[str, Any]] = []
+        self._server: asyncio.AbstractServer | None = None
+        self.port = 0
+
+    def payloads(self) -> list[dict[str, Any]]:
+        """The JSON bodies received, in order."""
+        return [json.loads(request["body"].decode("utf-8")) for request in self.requests]
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        assert self._server.sockets is not None
+        self.port = int(self._server.sockets[0].getsockname()[1])
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            request_line = await reader.readline()
+            if not request_line:
+                return
+            method, path, _ = request_line.decode("latin-1").split(" ", 2)
+            headers: dict[str, str] = {}
+            while True:
+                line = await reader.readline()
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                name, _, value = line.decode("latin-1").partition(":")
+                headers[name.strip().lower()] = value.strip()
+            length = int(headers.get("content-length", "0"))
+            body = await reader.readexactly(length) if length else b""
+            self.requests.append({"method": method, "path": path, "headers": headers, "body": body})
+            reply = self.replies.pop(0) if self.replies else 200
+            status, extra = reply if isinstance(reply, tuple) else (reply, {})
+            payload = b'{"ok":true}'
+            extra_lines = "".join(f"{name}: {value}\r\n" for name, value in extra.items())
+            head = (
+                f"HTTP/1.1 {status} reply\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                f"{extra_lines}"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            writer.write(head + payload)
+            await writer.drain()
+        finally:
+            writer.close()
+            with suppress(ConnectionError, OSError):
+                await writer.wait_closed()
+
+
+# ---------------------------------------------------------------------------- fixture
+
+
+@dataclass
+class _Stack:
+    """One test's database sessionmaker, sinks and seeded identifiers."""
+
+    sessionmaker: async_sessionmaker[AsyncSession]
+    smtp: _SmtpSink
+    http: _HttpSink
+    settings: SimpleNamespace
+    host_id: str
+    rule_id: int
+    instance_id: int
+
+
+@pytest.fixture(autouse=True)
+def _quiet_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never sleep for real: the retry backoff and the Slack gate are no-ops."""
+
+    async def _no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(notifications, "sleeper", _no_sleep)
+    notifications.reset_notifications()
+
+
+@pytest.fixture(autouse=True)
+async def _isolated() -> AsyncIterator[None]:
+    """Leave no worker task running between tests."""
+    notifications._tasks.clear()
+    yield
+    tasks = list(notifications._tasks)
+    notifications._tasks.clear()
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    notifications.reset_notifications()
+
+
+@pytest.fixture
+async def stack(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Stack]:
+    """A throwaway schema, the tables this module touches, one instance, two sinks."""
+    dsn = _database_url()
+    schema = f"notif_it_{secrets.token_hex(6)}"
+    smtp = _SmtpSink()
+    http = _HttpSink()
+    await smtp.start()
+    await http.start()
+
+    admin = create_async_engine(dsn, poolclass=NullPool)
+    async with admin.begin() as connection:
+        await connection.exec_driver_sql(f"CREATE SCHEMA {schema}")
+    engine: AsyncEngine = create_async_engine(
+        dsn,
+        poolclass=NullPool,
+        connect_args={"server_settings": {"search_path": schema}},
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(lambda sync: Base.metadata.create_all(sync, tables=_TABLES))
+        factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+
+        @asynccontextmanager
+        async def _scope() -> AsyncIterator[AsyncSession]:
+            async with factory() as session:
+                try:
+                    yield session
+                    await session.commit()
+                except BaseException:
+                    await session.rollback()
+                    raise
+
+        settings = SimpleNamespace(
+            smtp_host="127.0.0.1",
+            smtp_port=smtp.port,
+            smtp_starttls=False,
+            smtp_username=None,
+            smtp_password=None,
+            smtp_from="alerts@fleetview.local",
+            slack_webhook_url=f"http://127.0.0.1:{http.port}/webhook",
+            public_url=PUBLIC_URL,
+            email_channel_enabled=True,
+            slack_channel_enabled=True,
+        )
+        monkeypatch.setattr(notifications, "session_scope", _scope)
+        monkeypatch.setattr(notifications, "get_settings", lambda: settings)
+
+        async with factory() as session:
+            session.add(Host(id=HOST_ID, name="web-1", status="up"))
+            rule = AlertRule(
+                name="High CPU",
+                metric="cpu.usage_total",
+                comparison="gt",
+                threshold=90.0,
+                unit="%",
+                target="",
+                consecutive_breaches=2,
+                severity="critical",
+                channels=[EMAIL, SLACK],
+                channel_config={"recipients": [RECIPIENT]},
+                repeat_interval_seconds=3600,
+                enabled=True,
+            )
+            session.add(rule)
+            await session.flush()
+            instance = AlertInstance(
+                host_id=HOST_ID,
+                rule_id=rule.id,
+                target="",
+                state="firing",
+                severity="critical",
+            )
+            session.add(instance)
+            await session.commit()
+            seeded = _Stack(
+                sessionmaker=factory,
+                smtp=smtp,
+                http=http,
+                settings=settings,
+                host_id=HOST_ID,
+                rule_id=rule.id,
+                instance_id=instance.id,
+            )
+        yield seeded
+    finally:
+        await engine.dispose()
+        await smtp.stop()
+        await http.stop()
+        async with admin.begin() as connection:
+            await connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await admin.dispose()
+
+
+# ---------------------------------------------------------------------------- helpers
+
+
+async def _enqueue(
+    stack: _Stack,
+    *,
+    channels: list[str] | None = None,
+    event_type: str = "firing",
+    state: str = "firing",
+    now: datetime = NOW,
+) -> list[int]:
+    """Enqueue through the real ORM rows and commit, as ``alerting`` would."""
+    async with stack.sessionmaker() as session:
+        instance = await session.get(AlertInstance, stack.instance_id)
+        rule = await session.get(AlertRule, stack.rule_id)
+        host = await session.get(Host, stack.host_id)
+        assert instance is not None and rule is not None and host is not None
+        instance.state = state
+        ids = await notifications.enqueue(
+            session,
+            instance=instance,
+            rule=rule,
+            host=host,
+            channels=channels if channels is not None else [EMAIL, SLACK],
+            event_type=event_type,
+            value=93.2,
+            now=now,
+        )
+        await session.commit()
+        return ids
+
+
+async def _deliveries(stack: _Stack) -> list[NotificationDelivery]:
+    """Every delivery row, in creation order, read in a fresh session."""
+    async with stack.sessionmaker() as session:
+        result = await session.execute(
+            select(NotificationDelivery).order_by(NotificationDelivery.id)
+        )
+        return list(result.scalars().all())
+
+
+async def _states(stack: _Stack) -> list[NotificationState]:
+    """Every ``notification_state`` row, ordered by channel."""
+    async with stack.sessionmaker() as session:
+        result = await session.execute(
+            select(NotificationState).order_by(NotificationState.channel)
+        )
+        return list(result.scalars().all())
+
+
+async def _drain() -> None:
+    """Wait for both channel queues to be empty and every job recorded."""
+    for queue in notifications._queues.values():
+        await asyncio.wait_for(queue.join(), timeout=10.0)
+
+
+# ------------------------------------------------------------------------------ tests
+
+
+async def test_enqueue_writes_a_queued_row_per_channel_and_hands_over_the_job(
+    stack: _Stack,
+) -> None:
+    ids = await _enqueue(stack)
+
+    assert ids == [1, 2]
+    rows = await _deliveries(stack)
+    assert [(row.channel, row.status, row.recipient, row.attempts) for row in rows] == [
+        (EMAIL, DeliveryStatus.queued, RECIPIENT, 0),
+        (SLACK, DeliveryStatus.queued, SLACK, 0),
+    ]
+    assert notifications._queues[EMAIL].qsize() == 1
+    assert notifications._queues[SLACK].qsize() == 1
+
+
+async def test_one_enqueue_produces_one_sent_email_and_one_sent_slack(stack: _Stack) -> None:
+    await notifications.start()
+    await _enqueue(stack)
+    await _drain()
+    await notifications.stop()
+
+    rows = await _deliveries(stack)
+    assert [(row.channel, row.status, row.attempts) for row in rows] == [
+        (EMAIL, DeliveryStatus.sent, 1),
+        (SLACK, DeliveryStatus.sent, 1),
+    ]
+    for row in rows:
+        assert row.sent_at is not None
+        assert row.latency_ms is not None
+        assert row.error is None
+
+    assert len(stack.smtp.messages) == 1
+    message = message_from_string(stack.smtp.messages[0], policy=policy.default)
+    assert message["Subject"] == "[FIRING] web-1 \u2014 CPU above 90%"
+    assert message["To"] == "ops@example.com"
+    assert message["From"] == "alerts@fleetview.local"
+    plain = message.get_body(preferencelist=("plain",))
+    assert plain is not None
+    body = plain.get_content()
+    assert "Host: web-1" in body
+    assert "Observed: 93.2%" in body
+    assert "Threshold: 90%" in body
+    assert f"Link: {PUBLIC_URL}/alerts/{stack.instance_id}" in body
+    html = message.get_body(preferencelist=("html",))
+    assert html is not None
+    assert "<table" in html.get_content()
+
+    assert len(stack.http.requests) == 1
+    request = stack.http.requests[0]
+    assert request["method"] == "POST"
+    assert request["path"] == "/webhook"
+    payload = stack.http.payloads()[0]
+    assert payload["text"] == "[FIRING] web-1 \u2014 CPU above 90%"
+    assert "*Host:* web-1" in payload["blocks"][0]["text"]["text"]
+    assert (
+        f"<{PUBLIC_URL}/alerts/{stack.instance_id}|"
+        in (payload["blocks"][1]["elements"][0]["text"])
+    )
+
+    states = await _states(stack)
+    assert [(state.channel, state.last_status) for state in states] == [
+        (EMAIL, "firing"),
+        (SLACK, "firing"),
+    ]
+    assert all(state.last_sent_at is not None for state in states)
+    assert all(state.suppressed_count == 0 for state in states)
+
+
+async def test_a_repeat_is_suppressed_and_a_state_change_sends_again(stack: _Stack) -> None:
+    assert await _enqueue(stack, channels=[EMAIL]) == [1]
+    first_job = notifications._queues[EMAIL].get_nowait()
+    notifications._queues[EMAIL].task_done()
+    await notifications._process_job(first_job)
+    assert (await _deliveries(stack))[0].status == DeliveryStatus.sent
+
+    later = datetime.now(tz=UTC) + timedelta(seconds=30)
+    suppressed_ids = await _enqueue(stack, channels=[EMAIL], now=later)
+    rows = await _deliveries(stack)
+    assert suppressed_ids == [2]
+    assert rows[1].status == DeliveryStatus.suppressed
+    assert notifications._queues[EMAIL].qsize() == 0
+    state = (await _states(stack))[0]
+    assert state.suppressed_count == 1
+
+    resolved_ids = await _enqueue(
+        stack, channels=[EMAIL], event_type="resolved", state="resolved", now=later
+    )
+    resolved_job = notifications._queues[EMAIL].get_nowait()
+    notifications._queues[EMAIL].task_done()
+    await notifications._process_job(resolved_job)
+
+    rows = await _deliveries(stack)
+    assert resolved_ids == [3]
+    assert rows[2].status == DeliveryStatus.sent
+    state = (await _states(stack))[0]
+    assert state.last_status == "resolved"
+    assert state.suppressed_count == 1
+    resolved = message_from_string(stack.smtp.messages[1], policy=policy.default)
+    assert resolved["Subject"] == "[RESOLVED] web-1 \u2014 CPU above 90%"
+    assert (
+        "This alert has been resolved."
+        in resolved.get_body(preferencelist=("plain",)).get_content()
+    )
+
+
+async def test_a_five_hundred_from_the_webhook_fails_slack_while_email_is_sent(
+    stack: _Stack,
+) -> None:
+    stack.http.replies[:] = [500, 500, 500]
+    await notifications.start()
+    await _enqueue(stack)
+    await _drain()
+    await notifications.stop()
+
+    rows = await _deliveries(stack)
+    email_row, slack_row = rows
+    assert email_row.status == DeliveryStatus.sent
+    assert email_row.attempts == 1
+    assert slack_row.status == DeliveryStatus.failed
+    assert slack_row.attempts == 3
+    assert slack_row.error is not None
+    assert "slack webhook answered 500" in slack_row.error
+    assert len(stack.http.requests) == 3
+    assert len(stack.smtp.messages) == 1
+    assert (await _states(stack))[0].channel == EMAIL
+
+
+async def test_a_rate_limited_webhook_retries_after_its_retry_after(stack: _Stack) -> None:
+    stack.http.replies[:] = [(429, {"Retry-After": "0"}), 200]
+    await notifications.start()
+    await _enqueue(stack, channels=[SLACK])
+    await _drain()
+    await notifications.stop()
+
+    rows = await _deliveries(stack)
+    assert len(rows) == 1
+    assert rows[0].status == DeliveryStatus.sent
+    assert rows[0].attempts == 2
+    assert len(stack.http.requests) == 2
+
+
+async def test_an_smtp_five_hundred_fails_the_row_once_and_is_redacted(stack: _Stack) -> None:
+    stack.smtp.rcpt_reply = "550 5.1.1 recipient refused"
+    await notifications.start()
+    await _enqueue(stack, channels=[EMAIL])
+    await _drain()
+    await notifications.stop()
+
+    rows = await _deliveries(stack)
+    assert len(rows) == 1
+    assert rows[0].status == DeliveryStatus.failed
+    assert rows[0].attempts == 1
+    assert rows[0].error == "smtp refused the message (550)"
+    assert stack.smtp.messages == []
+
+
+async def test_stop_marks_queued_rows_failed_in_the_database(stack: _Stack) -> None:
+    for _ in range(3):
+        await _enqueue(stack, channels=[EMAIL])
+    assert [row.status for row in await _deliveries(stack)] == [DeliveryStatus.queued] * 3
+
+    await notifications.stop()
+
+    rows = await _deliveries(stack)
+    assert [row.status for row in rows] == [DeliveryStatus.failed] * 3
+    assert {row.error for row in rows} == {"shutdown"}
+    assert notifications._queues[EMAIL].qsize() == 0
+
+
+async def test_a_disabled_channel_writes_no_row_and_the_other_still_delivers(
+    stack: _Stack,
+) -> None:
+    stack.settings.slack_channel_enabled = False
+    stack.settings.slack_webhook_url = None
+    await notifications.start()
+    ids = await _enqueue(stack)
+    await _drain()
+    await notifications.stop()
+
+    assert ids == [1]
+    rows = await _deliveries(stack)
+    assert [(row.channel, row.status) for row in rows] == [(EMAIL, DeliveryStatus.sent)]
+    assert stack.http.requests == []

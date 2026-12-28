@@ -1,0 +1,685 @@
+"""Availability intervals: the sole input to contractual uptime (plan 0.4.6).
+
+Plan 0.4.4 makes ``host_status_events`` the contract the SLA report reads — "the
+report is served from the intervals" — and forbids deriving availability from sample
+counts. This module is the only writer and the only reader of that table, and four
+rules keep an interval truthful.
+
+* **Only ``up`` and ``down`` become intervals.** ``degraded`` is a display state of
+  ``hosts.status`` that the liveness sweep writes once a host is past 1.5 report
+  intervals; recording it here would split one availability window into segments and
+  move every SLA figure computed from it (plan 0.4.6). A late host therefore stays
+  ``up`` in this table and only changes what the fleet list shows.
+* **The open interval is the state.** A host's current liveness is its newest row
+  whose ``ended_at`` is still NULL, so a backend restart recovers the state by reading
+  the table instead of remembering it, and :func:`reconcile_open_intervals` repairs the
+  rows a crash could have left behind without touching a healthy one (plan 0.7.4).
+* **Every transition is one guarded write.** Closing an interval is
+  ``UPDATE ... WHERE id = :id AND ended_at IS NULL``, so a repeated worker tick, a
+  retried report or two callers racing cannot close an interval twice, reopen it or
+  lose it. The open interval a transition reads is taken ``FOR UPDATE``, so the caller
+  that closes it is the only one that can.
+* **The caller owns the transaction.** Nothing here commits and nothing here opens a
+  session: the liveness sweep and the ingest path provide the transaction, and the
+  request transaction does so for ``GET /api/v1/uptime``. A status change reaches the
+  dashboard through :func:`app.services.realtime.publish` — one ``host.status``
+  envelope on topic ``fleet`` per actual change, never one per accepted report
+  (plan 0.4.5).
+
+Nothing here sleeps, polls, spawns a process or opens a socket: the only I/O is the
+session the caller hands in plus a synchronous publish that cannot fail into its
+caller. Every function takes the instant it acts on (``at``) and the reference clock
+(``now``), so a test drives a whole silence-and-recovery cycle without waiting for one.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final, NoReturn
+
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
+
+from app.db.models import Host, HostStatus, HostStatusEvent, HostStatusEventStatus
+from app.schemas.common import AppError, ErrorCode
+from app.schemas.uptime import AvailabilityIntervalRead, UptimeStatus
+from app.services import realtime
+
+__all__ = [
+    "MAX_WINDOW",
+    "OPEN_REASONS",
+    "close_open_interval",
+    "current_status",
+    "intervals",
+    "mark_down",
+    "mark_up",
+    "reconcile_open_intervals",
+    "totals",
+]
+
+logger = logging.getLogger(__name__)
+
+# The reasons this module records, and the vocabulary a caller is expected to choose
+# from (plan 0.4.3: a reason is a controlled token, never free text from a request).
+# ``report`` opens an ``up`` interval from an accepted report; ``silence``,
+# ``agent_disconnected`` and ``auth_failed`` open a ``down`` interval; ``host_down`` is
+# the synthetic cause the liveness sweep and the reconciler record; ``closed`` stands
+# in for an interval that was closed without one of its own.
+OPEN_REASONS: Final[tuple[str, ...]] = (
+    "report",
+    "silence",
+    "agent_disconnected",
+    "auth_failed",
+    "host_down",
+    "closed",
+)
+
+# The four hundred days ``host_status_events`` is retained for (plan 0.4.4). A window
+# wider than that cannot be answered from the table — the retention worker has already
+# dropped the older intervals — so it is refused instead of answered with a partial
+# history that reads as complete availability.
+MAX_WINDOW: Final[timedelta] = timedelta(days=400)
+
+_REASON_REPORT: Final[str] = "report"
+_REASON_HOST_DOWN: Final[str] = "host_down"
+_REASON_CLOSED: Final[str] = "closed"
+
+# A reason is a lower-case snake_case token. The bound keeps it well inside the
+# column's 255 characters and inside the single line the timeline renders it on.
+_REASON_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+# The one envelope this module publishes (plan 0.4.5): a host's liveness changed.
+_FLEET_TOPIC: Final[str] = "fleet"
+_HOST_STATUS_TYPE: Final[str] = "host.status"
+
+# The status an ``invalid_range`` refusal carries: the window was understood and is
+# impossible to answer, which is what the metric reads answer with the same code
+# (app.influx.queries).
+_INVALID_RANGE_STATUS: Final[int] = 422
+
+
+def _fail(
+    code: ErrorCode,
+    message: str,
+    *,
+    details: dict[str, Any] | None = None,
+    status_code: int = 400,
+) -> NoReturn:
+    """Raise the single error shape this module produces and stop."""
+    raise AppError(code=code, message=message, status_code=status_code, details=details)
+
+
+def _invalid_range(message: str, details: dict[str, Any] | None = None) -> NoReturn:
+    """Refuse a window the intervals cannot answer (``invalid_range``, HTTP 422)."""
+    _fail(ErrorCode.invalid_range, message, details=details, status_code=_INVALID_RANGE_STATUS)
+
+
+def _as_utc(moment: datetime) -> datetime:
+    """Return ``moment`` as an aware UTC datetime, reading a naive value as UTC.
+
+    The same rule ``app.influx.queries`` and ``app.services.realtime`` apply: every
+    timestamp this API stores and emits is UTC (plan 0.7.2), and a naive value — from a
+    caller that forgot its zone, or from a fake session in a unit test — means UTC
+    rather than the server's local time, which would place an interval hours away from
+    the instant the caller meant.
+    """
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
+def _resolve_moment(at: datetime | None, now: datetime | None) -> datetime:
+    """Return the instant an interval transition is recorded at.
+
+    ``at`` is the moment the transition happened. When it is omitted the caller's
+    reference clock ``now`` stands in for it, and when that is omitted too the wall
+    clock does. Both are injectable so no test depends on when the suite ran.
+    """
+    if at is not None:
+        return _as_utc(at)
+    if now is not None:
+        return _as_utc(now)
+    return datetime.now(tz=UTC)
+
+
+def _reference_now(now: datetime | None) -> datetime:
+    """Return the reference clock the read paths compare an open interval against."""
+    return datetime.now(tz=UTC) if now is None else _as_utc(now)
+
+
+def _check_window(start: datetime, stop: datetime) -> tuple[datetime, datetime]:
+    """Return ``(start, stop)`` in UTC, refusing an empty, inverted or too wide window.
+
+    A window the intervals cannot answer is an ``invalid_range`` failure rather than a
+    clipped or partial answer: a shortened list would render as complete availability,
+    which is the one thing an SLA screen must never show (plan 0.7.3). Four hundred
+    days is the retention of ``host_status_events`` (plan 0.4.4).
+    """
+    begin = _as_utc(start)
+    end = _as_utc(stop)
+    if end <= begin:
+        _invalid_range("the requested window ends before it starts")
+    if end - begin > MAX_WINDOW:
+        _invalid_range(
+            "the requested window is wider than the 400-day retention of the "
+            "availability intervals",
+            {"max_days": MAX_WINDOW.days},
+        )
+    return begin, end
+
+
+def _uptime_status(value: str) -> UptimeStatus:
+    """Return ``value`` narrowed to the two statuses an interval may hold.
+
+    ``ck_host_status_events_status_allowed`` admits only ``up`` and ``down``, so the
+    branch that raises describes a row the schema forbids rather than a caller's
+    mistake. It is reported as an invariant failure instead of guessed at: inventing
+    ``up`` for a row nobody can read would overstate availability.
+    """
+    if value == HostStatusEventStatus.up:
+        return "up"
+    if value == HostStatusEventStatus.down:
+        return "down"
+    _fail(
+        ErrorCode.internal_error,
+        "host_status_events.status must be 'up' or 'down'",
+        status_code=500,
+    )
+
+
+def _validated_reason(reason: str) -> str:
+    """Return ``reason`` when it is a controlled token, else raise ``validation_error``.
+
+    The column is ``sa.String(255)`` with no check constraint and its value is displayed
+    and filtered on, so the service holds the vocabulary instead: a reason is a
+    lower-case snake_case token. :data:`OPEN_REASONS` lists the ones this module writes
+    itself, and the alternate spellings the API documents (``agent_silent``,
+    ``agent_restarted``, ``backend_restart``, ``recovered``) are of the same shape. Free
+    text from a request is refused here, which is what keeps a sentence out of the
+    timeline and out of anything a filter reads (plan 0.4.3).
+    """
+    if not isinstance(reason, str) or _REASON_PATTERN.fullmatch(reason) is None:
+        _fail(
+            ErrorCode.validation_error,
+            "reason must be a lower-case snake_case token of at most 64 characters",
+            details={"allowed": list(OPEN_REASONS)},
+        )
+    return reason
+
+
+def _expected_status(host_status: str) -> UptimeStatus | None:
+    """Return the interval status ``hosts.status`` implies, or ``None`` when it implies none.
+
+    ``up`` and ``degraded`` both sit over an ``up`` interval — ``degraded`` is a late
+    host, not a down one (plan 0.4.6) — and ``down`` sits over a ``down`` interval.
+    ``pending`` (never reported), ``auth_failed`` and ``disabled`` are states this
+    module repairs nothing against: an interval invented for any of them would record
+    availability or downtime the plan never claims.
+    """
+    if host_status in (HostStatus.up.value, HostStatus.degraded.value):
+        return "up"
+    if host_status == HostStatus.down.value:
+        return "down"
+    return None
+
+
+def _status_change(host: Host, status: HostStatus) -> bool:
+    """Set ``host.status`` to ``status`` and return whether it actually changed."""
+    if host.status == status.value:
+        return False
+    host.status = status.value
+    return True
+
+
+def _announce(host_id: str, status: HostStatus, moment: datetime, *, changed: bool) -> None:
+    """Tell the realtime hub that the host exists, and publish the change when there is one.
+
+    The hub is told the host exists on every call, idempotently: a subscriber that
+    reacts to the event has to be able to subscribe to ``host:<id>`` immediately
+    afterwards, and a report from a host the hub has not heard of yet is exactly when
+    that matters. The envelope itself carries only the host id, the status and the
+    instant the new state began — no name, no metric, nothing a browser could leak
+    (plan 0.4.7).
+    """
+    realtime.hub.mark_host_known(host_id)
+    if not changed:
+        return
+    realtime.publish(
+        _FLEET_TOPIC,
+        _HOST_STATUS_TYPE,
+        {"host_id": host_id, "status": status.value, "since": moment.isoformat()},
+    )
+
+
+async def _open_interval_row(session: AsyncSession, host_id: str) -> HostStatusEvent | None:
+    """Return the host's newest open interval, locked for the transition that follows.
+
+    ``FOR UPDATE`` is what makes the read-then-write of a transition safe: two callers
+    that arrive together — an accepted report and the liveness sweep, say — serialize
+    on this row, and the second reads the state the first committed instead of closing
+    the interval a second time. ``started_at DESC, id DESC`` names the newest row
+    explicitly, so a pair left open by a crash is resolved the same way every time.
+    """
+    statement = (
+        select(HostStatusEvent)
+        .where(
+            HostStatusEvent.host_id == host_id,
+            HostStatusEvent.ended_at.is_(None),
+        )
+        .order_by(HostStatusEvent.started_at.desc(), HostStatusEvent.id.desc())
+        .limit(1)
+        .with_for_update()
+    )
+    result = await session.execute(statement)
+    row: HostStatusEvent | None = result.scalar_one_or_none()
+    return row
+
+
+async def _close_interval(
+    session: AsyncSession,
+    row: HostStatusEvent,
+    moment: datetime,
+    *,
+    reason: str | None = None,
+) -> bool:
+    """Close ``row`` at ``moment``; return whether this call was the one that closed it.
+
+    The ``ended_at IS NULL`` predicate in the statement is the guard plan 0.7.4 asks
+    for: a worker tick that repeats, a retried report or a second reconciler run
+    matches no row and reports ``False``, so an interval is closed once and once only
+    and no caller can lose one by closing it twice.
+
+    ``reason``, when given, fills the row's cause only where none was recorded: an
+    interval already carrying ``silence`` keeps it, because that is the fact an
+    operator reads off the timeline.
+
+    ``set_committed_value`` mirrors the write onto the row the caller already holds
+    without marking it dirty, so returning that row shows the end time the database now
+    holds and no second ``UPDATE`` is emitted for a value that is already there.
+    """
+    statement = (
+        update(HostStatusEvent)
+        .where(HostStatusEvent.id == row.id, HostStatusEvent.ended_at.is_(None))
+        .values(ended_at=moment)
+        .returning(HostStatusEvent.id)
+        .execution_options(synchronize_session=False)
+    )
+    if reason is not None:
+        statement = statement.values(reason=func.coalesce(HostStatusEvent.reason, reason))
+    result = await session.execute(statement)
+    closed_id: int | None = result.scalar_one_or_none()
+    if closed_id is None:
+        return False
+    set_committed_value(row, "ended_at", moment)
+    if reason is not None and row.reason is None:
+        set_committed_value(row, "reason", reason)
+    return True
+
+
+async def _open_interval(
+    session: AsyncSession,
+    host_id: str,
+    status: UptimeStatus,
+    moment: datetime,
+    reason: str,
+) -> HostStatusEvent:
+    """Insert one open interval and flush it so the caller holds a row with its id."""
+    row = HostStatusEvent(
+        host_id=host_id,
+        status=status,
+        started_at=moment,
+        ended_at=None,
+        reason=reason,
+    )
+    session.add(row)
+    await session.flush()
+    return row
+
+
+async def current_status(session: AsyncSession, host_id: str) -> UptimeStatus | None:
+    """Return the status of ``host_id``'s newest open interval, or ``None`` when none is open.
+
+    The newest row whose ``ended_at`` is still NULL is the host's liveness, which is why
+    a backend restart needs no state of its own to recover: the table holds it.
+    ``None`` means the host has no interval at all — it has never reported — and the
+    liveness sweep reads that as ``pending`` rather than down, because a host enrolled a
+    minute ago has not missed a report yet (plan 0.4.6).
+    """
+    statement = (
+        select(HostStatusEvent.status)
+        .where(HostStatusEvent.host_id == host_id, HostStatusEvent.ended_at.is_(None))
+        .order_by(HostStatusEvent.started_at.desc(), HostStatusEvent.id.desc())
+        .limit(1)
+    )
+    result = await session.execute(statement)
+    status: str | None = result.scalar_one_or_none()
+    if status is None:
+        return None
+    return _uptime_status(status)
+
+
+async def mark_up(
+    session: AsyncSession,
+    host: Host,
+    at: datetime | None = None,
+    *,
+    now: datetime | None = None,
+) -> HostStatusEvent | None:
+    """Record that ``host`` reported, opening an ``up`` interval when it was not up.
+
+    Three cases, and the return value names which one applied:
+
+    * **Already up** — the open interval is an ``up`` one, so no interval is written and
+      ``None`` is returned. This is the idempotent path every accepted report takes, and
+      it is why a report every 30 seconds leaves one interval behind rather than 2,880 a
+      day. The display state is still lifted back to ``up`` when the liveness sweep had
+      marked the host ``degraded``: that state is written over an ``up`` interval, so
+      recovery needs no new interval, only the status (plan 0.4.6).
+    * **Down** — the open ``down`` interval is closed at ``at`` and an ``up`` interval
+      opens at the same instant, so a two-minute silence leaves exactly one closed
+      ``down`` interval between two ``up`` ones.
+    * **No interval** — the host's first report after enrolment, or after every interval
+      was closed, opens an ``up`` interval at ``at``.
+
+    ``host.status`` becomes ``up`` when it differed, and the change is published on the
+    ``fleet`` topic; nothing is published when the status was already ``up``.
+    """
+    moment = _resolve_moment(at, now)
+    open_row = await _open_interval_row(session, host.id)
+    if open_row is not None and open_row.status == HostStatusEventStatus.up:
+        changed = _status_change(host, HostStatus.up)
+        await session.flush()
+        _announce(host.id, HostStatus.up, moment, changed=changed)
+        return None
+
+    if open_row is not None:
+        await _close_interval(session, open_row, moment)
+    opened = await _open_interval(session, host.id, "up", moment, _REASON_REPORT)
+    changed = _status_change(host, HostStatus.up)
+    await session.flush()
+    _announce(host.id, HostStatus.up, moment, changed=changed)
+    logger.info(
+        "availability interval opened: host_id=%s status=up reason=%s",
+        host.id,
+        _REASON_REPORT,
+    )
+    return opened
+
+
+async def mark_down(
+    session: AsyncSession,
+    host: Host,
+    reason: str,
+    at: datetime | None = None,
+    *,
+    now: datetime | None = None,
+) -> HostStatusEvent | None:
+    """Record that ``host`` stopped reporting, opening a ``down`` interval when it was up.
+
+    Called by the liveness sweep when a host is three report intervals silent, by the
+    agent channel registry when its control socket drops, and by the agent
+    authentication path on a revoked token — the three documented ``reason`` values are
+    ``silence``, ``agent_disconnected`` and ``auth_failed`` (plan 0.4.6).
+
+    If the open interval is already a ``down`` one this is a no-op that returns ``None``,
+    so a sweep that fires every 15 seconds writes one interval for an outage and not
+    one per tick. Otherwise the open interval, if any, is closed at ``at`` and a
+    ``down`` interval opens at the same instant, so the end of one and the start of the
+    next meet exactly and no time falls between them.
+
+    ``host.status`` becomes ``down`` when it differed and the change is published on the
+    ``fleet`` topic; a host the sweep had marked ``degraded`` is moved to ``down`` here
+    with the publish that a reader needs to notice it.
+    """
+    moment = _resolve_moment(at, now)
+    cause = _validated_reason(reason)
+    open_row = await _open_interval_row(session, host.id)
+    if open_row is not None and open_row.status == HostStatusEventStatus.down:
+        changed = _status_change(host, HostStatus.down)
+        await session.flush()
+        _announce(host.id, HostStatus.down, moment, changed=changed)
+        return None
+
+    if open_row is not None:
+        await _close_interval(session, open_row, moment)
+    opened = await _open_interval(session, host.id, "down", moment, cause)
+    changed = _status_change(host, HostStatus.down)
+    await session.flush()
+    _announce(host.id, HostStatus.down, moment, changed=changed)
+    logger.info(
+        "availability interval opened: host_id=%s status=down reason=%s",
+        host.id,
+        cause,
+    )
+    return opened
+
+
+async def close_open_interval(
+    session: AsyncSession,
+    host: Host,
+    at: datetime | None = None,
+    reason: str = _REASON_CLOSED,
+    *,
+    now: datetime | None = None,
+) -> HostStatusEvent | None:
+    """Close the host's open interval at ``at`` and return it; ``None`` when none was open.
+
+    Closing an already-closed interval is a no-op: the guard lives in the ``UPDATE``'s
+    ``ended_at IS NULL`` predicate, so a worker tick that repeats after a restart, or
+    two callers that both decided an interval should end, cannot duplicate an interval
+    or lose one (plan 0.7.4). ``host.status`` is left alone — the liveness sweep owns the
+    ``degraded`` state and :func:`mark_up` / :func:`mark_down` own the two interval
+    states, so a bare closure records the end of an interval without claiming a new
+    liveness.
+
+    ``reason`` fills the row's cause only when it has none, so the cause an interval was
+    opened with is never overwritten by the fact that it ended.
+    """
+    moment = _resolve_moment(at, now)
+    cause = _validated_reason(reason)
+    open_row = await _open_interval_row(session, host.id)
+    if open_row is None:
+        return None
+    if not await _close_interval(session, open_row, moment, reason=cause):
+        return None
+    logger.info(
+        "availability interval closed: host_id=%s status=%s at=%s",
+        host.id,
+        open_row.status,
+        moment.isoformat(),
+    )
+    return open_row
+
+
+async def intervals(
+    session: AsyncSession,
+    host_id: str,
+    start: datetime,
+    stop: datetime,
+    *,
+    now: datetime | None = None,
+) -> list[AvailabilityIntervalRead]:
+    """Return the host's intervals overlapping ``[start, stop)``, clipped to the window.
+
+    Every returned interval is bounded by the window it was asked about:
+    ``started_at = max(row.started_at, start)`` and ``ended_at = min(row.ended_at, stop)``.
+    An interval still open (``ended_at IS NULL``) ends at the window end when the window
+    closed in the past, and stays ``ended_at=None`` while the window reaches the
+    reference clock — the dashboard renders that row as ongoing rather than inventing a
+    future end time for it.
+
+    A window that is empty, inverted or wider than :data:`MAX_WINDOW` raises
+    ``invalid_range`` instead of answering with a partial history. Intervals are ordered
+    ``started_at ASC``, and a host with no interval in the window returns an empty list
+    — that is the truth for a host that has not reported yet, and it is not an error.
+    """
+    begin, end = _check_window(start, stop)
+    reference = _reference_now(now)
+    statement = (
+        select(HostStatusEvent)
+        .where(
+            HostStatusEvent.host_id == host_id,
+            HostStatusEvent.started_at < end,
+            or_(HostStatusEvent.ended_at.is_(None), HostStatusEvent.ended_at > begin),
+        )
+        .order_by(HostStatusEvent.started_at.asc(), HostStatusEvent.id.asc())
+    )
+    result = await session.execute(statement)
+    rows = result.scalars().all()
+
+    clipped: list[AvailabilityIntervalRead] = []
+    for row in rows:
+        row_start = _as_utc(row.started_at)
+        row_end = None if row.ended_at is None else _as_utc(row.ended_at)
+        window_start = row_start if row_start > begin else begin
+        if row_end is None:
+            # Still open: an end exists only when the window itself closed in the past.
+            window_end = end if end < reference else None
+        else:
+            window_end = row_end if row_end < end else end
+        clipped.append(
+            AvailabilityIntervalRead(
+                id=row.id,
+                host_id=row.host_id,
+                status=_uptime_status(row.status),
+                started_at=window_start,
+                ended_at=window_end,
+                reason=row.reason,
+            )
+        )
+    return clipped
+
+
+async def totals(
+    session: AsyncSession,
+    host_id: str,
+    start: datetime,
+    stop: datetime,
+    *,
+    now: datetime | None = None,
+) -> dict[str, float]:
+    """Return the ``GET /api/v1/uptime`` totals of one window, derived from the intervals.
+
+    The four keys are :class:`app.schemas.uptime.UptimeTotals`' fields, so the route can
+    hand them straight to the model:
+
+    * ``up_seconds`` / ``down_seconds`` — time inside the window's ``up`` and ``down``
+      intervals, each counted to the window end when the interval is still open.
+    * ``total_seconds`` — the width of the window those two are measured against, so
+      time before the host's first interval counts as neither up nor down but does
+      count in the denominator: a host that reported for half a window is 50% available.
+    * ``availability_percent`` — ``up_seconds / total_seconds * 100``, and ``100.0``
+      when the window has no width at all, because an empty window has no unavailable
+      time to report.
+
+    The sum comes from :func:`intervals`, so the list and the totals a single response
+    carries can never disagree. These are the interval figures; the contractual SLA
+    report recomputes its own from the same rows (plan 0.7.2).
+    """
+    begin, end = _check_window(start, stop)
+    rows = await intervals(session, host_id, begin, end, now=now)
+    up_seconds = 0.0
+    down_seconds = 0.0
+    for row in rows:
+        row_end = row.ended_at if row.ended_at is not None else end
+        seconds = max(0.0, (row_end - row.started_at).total_seconds())
+        if row.status == "up":
+            up_seconds += seconds
+        else:
+            down_seconds += seconds
+    total_seconds = (end - begin).total_seconds()
+    availability_percent = 100.0 if total_seconds <= 0.0 else up_seconds / total_seconds * 100.0
+    return {
+        "up_seconds": up_seconds,
+        "down_seconds": down_seconds,
+        "total_seconds": total_seconds,
+        "availability_percent": availability_percent,
+    }
+
+
+async def reconcile_open_intervals(session: AsyncSession, *, now: datetime | None = None) -> int:
+    """Repair the open intervals a crash or a restart could have left inconsistent.
+
+    Called once from the application's lifespan, before any worker runs (plan 0.7.4:
+    "On restart, orphaned open intervals are reconciled against ``hosts.status``").
+    Two defects are repaired, and the number of repairs is returned:
+
+    1. **More than one open interval for a host.** A crash between closing one interval
+       and opening the next leaves two rows open at once, which would count one moment
+       of time twice. Every open interval but the newest is closed at the newest one's
+       ``started_at``, so the host's history is continuous.
+    2. **The newest open interval disagrees with ``hosts.status``.** A host recorded
+       ``down`` whose newest open interval is ``up`` (or the reverse) is closed at its
+       last accepted report — or at ``now`` when it has never reported — and an interval
+       of the matching status opens at that instant.
+
+    Idempotent by construction: after one pass every host has at most one open interval
+    and it matches its status, so a second pass finds nothing to repair and returns 0.
+    An empty database returns 0 and raises nothing; a host whose status implies no
+    interval (``pending``, ``auth_failed``, ``disabled``) is left exactly as it is.
+    """
+    reference = _reference_now(now)
+    open_statement = (
+        select(HostStatusEvent)
+        .where(HostStatusEvent.ended_at.is_(None))
+        .order_by(
+            HostStatusEvent.host_id.asc(),
+            HostStatusEvent.started_at.desc(),
+            HostStatusEvent.id.desc(),
+        )
+    )
+    open_rows = (await session.execute(open_statement)).scalars().all()
+
+    # The query orders by host and newest-first, so each group's first row is the
+    # newest open interval and the rest are duplicates to close.
+    grouped: dict[str, list[HostStatusEvent]] = {}
+    for row in open_rows:
+        grouped.setdefault(row.host_id, []).append(row)
+    if not grouped:
+        return 0
+
+    host_statement = select(Host.id, Host.status, Host.last_report_at).where(
+        Host.id.in_(list(grouped))
+    )
+    host_rows = (await session.execute(host_statement)).all()
+    states: dict[str, tuple[str, datetime | None]] = {}
+    for host_id, status, last_report_at in host_rows:
+        states[host_id] = (status, last_report_at)
+
+    repairs = 0
+    for host_id, rows in grouped.items():
+        newest = rows[0]
+        newest_start = _as_utc(newest.started_at)
+        for duplicate in rows[1:]:
+            if await _close_interval(session, duplicate, newest_start, reason=_REASON_CLOSED):
+                repairs += 1
+
+        state = states.get(host_id)
+        if state is None:
+            # A foreign key cascade removes a deleted host's intervals, so this names a
+            # row that is already gone from the table this pass reads.
+            continue
+        host_status, last_report_at = state
+        expected = _expected_status(host_status)
+        if expected is None or expected == _uptime_status(newest.status):
+            continue
+        repaired_at = _as_utc(last_report_at) if last_report_at is not None else reference
+        if repaired_at < newest_start:
+            repaired_at = newest_start
+        await _close_interval(session, newest, repaired_at, reason=_REASON_CLOSED)
+        await _open_interval(
+            session,
+            host_id,
+            expected,
+            repaired_at,
+            _REASON_HOST_DOWN if expected == "down" else _REASON_REPORT,
+        )
+        repairs += 1
+
+    if repairs:
+        await session.flush()
+        logger.info("availability intervals reconciled: repairs=%d", repairs)
+    return repairs

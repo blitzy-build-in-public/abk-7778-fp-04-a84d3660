@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, NoReturn
 
@@ -51,12 +52,14 @@ from app.services import realtime
 __all__ = [
     "MAX_WINDOW",
     "OPEN_REASONS",
+    "StatusTransition",
     "close_open_interval",
     "current_status",
     "intervals",
     "mark_down",
     "mark_up",
     "reconcile_open_intervals",
+    "status_transitions",
     "totals",
 ]
 
@@ -496,13 +499,17 @@ async def close_open_interval(
 
 async def intervals(
     session: AsyncSession,
-    host_id: str,
+    host_id: str | None,
     start: datetime,
     stop: datetime,
     *,
     now: datetime | None = None,
 ) -> list[AvailabilityIntervalRead]:
-    """Return the host's intervals overlapping ``[start, stop)``, clipped to the window.
+    """Return the intervals overlapping ``[start, stop)``, clipped to the window.
+
+    ``host_id`` scopes the read to one host; ``None`` reads every host in the fleet, which
+    is the scope ``GET /api/v1/uptime`` asks for when its optional ``host_id`` filter is
+    absent.
 
     Every returned interval is bounded by the window it was asked about:
     ``started_at = max(row.started_at, start)`` and ``ended_at = min(row.ended_at, stop)``.
@@ -513,20 +520,19 @@ async def intervals(
 
     A window that is empty, inverted or wider than :data:`MAX_WINDOW` raises
     ``invalid_range`` instead of answering with a partial history. Intervals are ordered
-    ``started_at ASC``, and a host with no interval in the window returns an empty list
-    — that is the truth for a host that has not reported yet, and it is not an error.
+    ``started_at ASC``, and a host (or a fleet) with no interval in the window returns an
+    empty list — that is the truth for a host that has not reported yet, and it is not an
+    error.
     """
     begin, end = _check_window(start, stop)
     reference = _reference_now(now)
-    statement = (
-        select(HostStatusEvent)
-        .where(
-            HostStatusEvent.host_id == host_id,
-            HostStatusEvent.started_at < end,
-            or_(HostStatusEvent.ended_at.is_(None), HostStatusEvent.ended_at > begin),
-        )
-        .order_by(HostStatusEvent.started_at.asc(), HostStatusEvent.id.asc())
+    statement = select(HostStatusEvent).where(
+        HostStatusEvent.started_at < end,
+        or_(HostStatusEvent.ended_at.is_(None), HostStatusEvent.ended_at > begin),
     )
+    if host_id is not None:
+        statement = statement.where(HostStatusEvent.host_id == host_id)
+    statement = statement.order_by(HostStatusEvent.started_at.asc(), HostStatusEvent.id.asc())
     result = await session.execute(statement)
     rows = result.scalars().all()
 
@@ -555,7 +561,7 @@ async def intervals(
 
 async def totals(
     session: AsyncSession,
-    host_id: str,
+    host_id: str | None,
     start: datetime,
     stop: datetime,
     *,
@@ -571,6 +577,11 @@ async def totals(
     * ``total_seconds`` — the width of the window those two are measured against, so
       time before the host's first interval counts as neither up nor down but does
       count in the denominator: a host that reported for half a window is 50% available.
+      A fleet read (``host_id`` is ``None``) measures host-time instead: every host in
+      the fleet contributes the window's width, so ``up_seconds`` and ``down_seconds``
+      are summed over the fleet and ``availability_percent`` is the time-weighted fleet
+      availability — the same figure :class:`app.schemas.reports.SlaFleetReport`
+      reports, not a mean of per-host percentages.
     * ``availability_percent`` — ``up_seconds / total_seconds * 100``, and ``100.0``
       when the window has no width at all, because an empty window has no unavailable
       time to report.
@@ -590,7 +601,9 @@ async def totals(
             up_seconds += seconds
         else:
             down_seconds += seconds
-    total_seconds = (end - begin).total_seconds()
+    width = (end - begin).total_seconds()
+    host_count = 1 if host_id is not None else await _fleet_host_count(session)
+    total_seconds = width * float(host_count)
     availability_percent = 100.0 if total_seconds <= 0.0 else up_seconds / total_seconds * 100.0
     return {
         "up_seconds": up_seconds,
@@ -598,6 +611,112 @@ async def totals(
         "total_seconds": total_seconds,
         "availability_percent": availability_percent,
     }
+
+
+async def _fleet_host_count(session: AsyncSession) -> int:
+    """Return how many hosts the fleet holds, the denominator multiplier of a fleet read.
+
+    A fleet-scope totals read measures host-time: each host contributes the width of the
+    window to ``total_seconds``, the same denominator a single host's totals use. A host
+    the control plane knows but that has never reported therefore counts its window as
+    neither up nor down, exactly as it does on its own row, and a fleet with no host at
+    all has no host-time to divide by (``total_seconds`` stays ``0.0`` and availability
+    reads ``100.0``).
+    """
+    return int(await session.scalar(select(func.count()).select_from(Host)) or 0)
+
+
+@dataclass(frozen=True, slots=True)
+class StatusTransition:
+    """One availability boundary of one host, as the incident timeline reads it.
+
+    ``started_at`` is the instant the host entered ``status``. ``recovery`` is ``True``
+    only for an ``up`` interval whose predecessor was a ``down`` one, so the first report
+    of a newly enrolled host is not read as a recovery. ``host_name`` is the host's stored
+    display name, joined in the same query so the timeline costs no lookup per row.
+    """
+
+    host_id: str
+    host_name: str
+    status: UptimeStatus
+    started_at: datetime
+    reason: str | None
+    recovery: bool
+
+
+async def status_transitions(
+    session: AsyncSession,
+    start: datetime,
+    stop: datetime,
+    *,
+    host_id: str | None = None,
+    limit: int | None = None,
+) -> list[StatusTransition]:
+    """Return the availability boundaries inside ``[start, stop)``, newest first.
+
+    ``GET /api/v1/incidents`` merges these boundaries with the alert transitions into the
+    incident timeline (plan 0.4.6). A boundary is the start of an interval: a ``down``
+    interval opens a downtime event, and an ``up`` interval opens a recovery only when the
+    host's preceding interval was ``down`` — the first ``up`` interval after enrolment is
+    not a recovery and is left out of the timeline. The preceding status is read with
+    ``lag()`` over the host's intervals ordered ``started_at, id``, including the intervals
+    that began before the window, so a recovery inside the window from an outage that
+    began before it is still read as a recovery.
+
+    ``host_id`` scopes the read to one host (``None`` reads the whole fleet). ``limit``
+    caps the answer at the newest ``limit`` boundaries, which is the bound the incident
+    route applies; the window itself already bounds the scan, and a window that is empty,
+    inverted or wider than :data:`MAX_WINDOW` raises ``invalid_range`` exactly as the
+    interval reads do.
+    """
+    begin, end = _check_window(start, stop)
+    inner = select(
+        HostStatusEvent.id.label("id"),
+        HostStatusEvent.host_id.label("host_id"),
+        HostStatusEvent.status.label("status"),
+        HostStatusEvent.started_at.label("started_at"),
+        HostStatusEvent.reason.label("reason"),
+        func.lag(HostStatusEvent.status)
+        .over(
+            partition_by=HostStatusEvent.host_id,
+            order_by=(HostStatusEvent.started_at.asc(), HostStatusEvent.id.asc()),
+        )
+        .label("previous_status"),
+    ).where(HostStatusEvent.started_at < end)
+    if host_id is not None:
+        inner = inner.where(HostStatusEvent.host_id == host_id)
+    boundaries = inner.subquery()
+    statement = (
+        select(
+            boundaries.c.host_id,
+            Host.name,
+            boundaries.c.status,
+            boundaries.c.started_at,
+            boundaries.c.reason,
+            boundaries.c.previous_status,
+        )
+        .join(Host, Host.id == boundaries.c.host_id)
+        .where(boundaries.c.started_at >= begin)
+        .order_by(boundaries.c.started_at.desc(), boundaries.c.id.desc())
+    )
+    if limit is not None:
+        statement = statement.limit(limit)
+    rows = (await session.execute(statement)).all()
+
+    transitions: list[StatusTransition] = []
+    for row in rows:
+        status = _uptime_status(row.status)
+        transitions.append(
+            StatusTransition(
+                host_id=row.host_id,
+                host_name=row.name,
+                status=status,
+                started_at=_as_utc(row.started_at),
+                reason=row.reason,
+                recovery=status == "up" and row.previous_status == HostStatusEventStatus.down,
+            )
+        )
+    return transitions
 
 
 async def reconcile_open_intervals(session: AsyncSession, *, now: datetime | None = None) -> int:

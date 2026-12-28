@@ -179,7 +179,19 @@ const MUTED_STYLE: CSSProperties = {
   color: colors.textMuted,
 };
 
-/** Alert counts are right-aligned, so the column of digits reads as a column. */
+/**
+ * Alert counts are right-aligned, so the column of digits reads as a column.
+ * A non-zero count paints `colors.criticalText`, never `colors.critical`:
+ *
+ * A11Y: the status fill measures 2.76:1 on `bg` and 2.26:1 on `surface`, below
+ * the WCAG AA 4.5:1 minimum for normal-size text `theme.ts` records for this
+ * pair, and the banded rows put this cell on both fills (`Table`'s `rowStyle`
+ * alternates `surface` and `bg`). `criticalText` measures 6.45:1 on `bg` and
+ * 5.29:1 on `surface` — the text tone of the status, the same substitution
+ * `theme.ts` documents and `LogViewer`, `StateMessage` and `Field` follow. The
+ * status fill stays reserved for status marks (AAP 0.7.5). A zero count stays
+ * muted.
+ */
 const ALERT_COUNT_BASE_STYLE: CSSProperties = {
   fontFamily: fonts.mono,
 };
@@ -516,7 +528,7 @@ export function HostTable({
           title={OPEN_ALERTS_TITLE}
           style={{
             ...ALERT_COUNT_BASE_STYLE,
-            color: host.open_alerts > 0 ? colors.critical : colors.textMuted,
+            color: host.open_alerts > 0 ? colors.criticalText : colors.textMuted,
           }}
         >
           {host.open_alerts}

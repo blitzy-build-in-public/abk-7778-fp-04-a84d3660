@@ -12,8 +12,9 @@ connection removes the edge on the next 30-second refresh. Nothing here is
 persisted — plan 0.4.4 stores no topology entity — which is why these models carry
 no ``from_attributes`` configuration: ``app.services.topology`` builds the snapshot
 in memory and these models only carry it to the client. There is no request model
-either: ``include_external`` and the host and port filters are query parameters on
-the router.
+either: ``include_external`` is the one query parameter on the router (plan 0.7.3
+publishes the request as ``?include_external=``), and the host and port filters the
+topology screen offers are applied to these nodes in the browser.
 
 No field may carry a secret. An external endpoint appears as the address and port
 its remote side was observed on (``93.184.216.34:443``), never as a URL that might

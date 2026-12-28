@@ -1,0 +1,879 @@
+"""Integration tests for ``app.api.routes_uptime`` against a real PostgreSQL 17 instance.
+
+Two reads plan 0.7.3 publishes for feature 9 and the tree did not serve until this module
+existed: ``GET /api/v1/uptime`` (availability intervals and their totals) and
+``GET /api/v1/incidents`` (the merged status, alert and deployment timeline). What is
+asserted here is the contract a client sees over ASGI against the real tables:
+
+* **Uptime, per host.** The intervals of a window are clipped to it, carry their recorded
+  reason, and the four totals are computed from those same rows — up_seconds, down_seconds,
+  total_seconds and availability_percent (``100.0`` only when the window has no width).
+  An interval still open in a window that closed in the past ends at the window's end; an
+  unknown host answers an empty interval list with zero up and down seconds, not a failure.
+* **Uptime, fleet scope.** Without ``host_id`` the read covers the whole fleet and its
+  totals measure host-time: every host contributes the window's width to total_seconds, so
+  a fleet of one host up and one host down over the window reports 50 % — a time-weighted
+  figure, never a count of intervals.
+* **Window refusals.** An unparseable ``from``, an inverted window and a window wider than
+  the 400-day retention of ``host_status_events`` are ``422 invalid_range`` in the uniform
+  error envelope, never an empty answer that reads as complete availability.
+* **Incidents, merged and ordered.** ``host_down`` and ``host_up`` come from the availability
+  intervals (a first ``up`` interval is an enrolment, not a recovery; a recovery in the
+  window of an outage that began before it is still a ``host_up``), ``alert_firing`` /
+  ``alert_acknowledged`` / ``alert_resolved`` / ``alert_silenced`` (and ``alert_<type>`` for
+  a transition this build does not know) from ``alert_events``, and ``deployment_failed``
+  from failed deployment rows at ``finished_at`` falling back to ``started_at``. Rows come
+  back oldest-first with a total tie-break, each with a server-assembled summary and the
+  instance id on alert rows only.
+* **Incidents, scoping and bounds.** ``?host_id=`` narrows the timeline, a blank filter is
+  no filter, the window is half-open, a window wider than 400 days is refused, and the
+  answer is bounded to the newest ``MAX_INCIDENTS`` rows.
+* **Who may read them.** A viewer token reaches both routes; a request with no bearer token
+  is ``401 unauthorized`` from the real ``get_current_user``.
+
+The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset, so
+a unit-only run needs no database. Every test works in its own throwaway schema holding the
+whole ORM metadata, dropped on the way out; no InfluxDB is touched, because both reads are
+PostgreSQL-only by contract (plan 0.4.4).
+
+The harness follows ``tests/integration/test_routes_services.py``: a small FastAPI
+application carrying the router under ``/api/v1``, the project's ``AppError`` handler
+rendered as the uniform envelope at the error's status code, ``get_session`` overridden
+with the test's session, access tokens minted with the real ``create_access_token`` against
+a stubbed signing key, and requests issued through ``httpx.ASGITransport``.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import httpx
+import pytest
+import sqlalchemy as sa
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
+
+import app.settings as settings_module
+from app.api import routes_uptime
+from app.db.models import (
+    AlertEvent,
+    AlertInstance,
+    AlertRule,
+    Base,
+    Deployment,
+    DeploymentTarget,
+    Host,
+    HostStatusEvent,
+    User,
+)
+from app.db.session import get_session
+from app.schemas.common import AppError
+from app.security import jwt as jwt_module
+from app.security.jwt import create_access_token
+
+pytestmark = pytest.mark.integration
+
+# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
+DSN_ENV = "FLEETVIEW_DATABASE_URL"
+
+# Two canonical 26-character ULIDs, the shape `hosts.id` holds, and one that names no row.
+HOST_A = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
+HOST_B = "01JQ8Z6T9K4M2X5V7B1C3D5E7G"
+UNKNOWN_HOST_ID = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
+
+# Assembled at run time so no credential-shaped literal sits in this file; this is a test
+# signing key, never a deployed secret.
+SECRET = "integration-uptime" + "-secret" * 8
+
+# A fixed past window: the clock is well past it, so an open interval's clipping and the
+# half-open window boundaries are exact rather than racing the wall clock.
+T0 = datetime(2026, 5, 4, 10, 0, 0, tzinfo=UTC)
+WINDOW_END = T0 + timedelta(minutes=10)
+
+
+def _iso(moment: datetime) -> str:
+    """Render a UTC instant as the ISO-8601 text a client sends in ``from`` or ``to``."""
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _at(seconds: int) -> datetime:
+    """Return the instant ``seconds`` after ``T0``."""
+    return T0 + timedelta(seconds=seconds)
+
+
+def _database_url() -> str:
+    """Return the async DSN of the test database, or skip when none is configured."""
+    raw = os.environ.get(DSN_ENV, "").strip()
+    if raw == "":
+        pytest.skip(f"{DSN_ENV} is unset: the uptime route tests need a real PostgreSQL")
+    scheme, separator, remainder = raw.partition("://")
+    if separator == "" or remainder == "":
+        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
+    if scheme == "postgresql+asyncpg":
+        return raw
+    if scheme in {"postgresql", "postgres"}:
+        return f"postgresql+asyncpg://{remainder}"
+    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
+
+
+@dataclass
+class _Database:
+    """The session, the two seeded hosts, the viewer and the rule one test works with."""
+
+    session: AsyncSession
+    factory: async_sessionmaker[AsyncSession]
+    engine: AsyncEngine
+    viewer_id: int
+    rule_id: int
+
+
+@pytest.fixture(autouse=True)
+def _process_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bind the configuration the access-token helpers read to a stub, never the environment.
+
+    ``app.security.jwt`` binds ``get_settings`` at import, so it is patched on that module
+    too; the stub carries only the signing key every token in this suite is minted under.
+    """
+    stub = SimpleNamespace(jwt_secret=SECRET)
+    monkeypatch.setattr(settings_module, "get_settings", lambda: stub)
+    monkeypatch.setattr(jwt_module, "get_settings", lambda: stub)
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[_Database]:
+    """Yield a session in a private schema holding the whole ORM metadata."""
+    dsn = _database_url()
+    schema_name = f"routes_uptime_test_{uuid.uuid4().hex[:12]}"
+    admin_engine = create_async_engine(dsn, poolclass=NullPool)
+    try:
+        async with admin_engine.begin() as connection:
+            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
+        engine = create_async_engine(
+            dsn,
+            poolclass=NullPool,
+            connect_args={"server_settings": {"search_path": schema_name}},
+        )
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+            async with factory() as session:
+                session.add_all(
+                    [
+                        Host(id=HOST_A, name="sim-host-a", status="up"),
+                        Host(id=HOST_B, name="sim-host-b", status="up"),
+                    ]
+                )
+                viewer = User(
+                    email="viewer@fleetview.test",
+                    password_hash="not-a-password-digest",
+                    role="viewer",
+                )
+                rule = AlertRule(
+                    name="CPU above 90%",
+                    metric="cpu.usage_total",
+                    comparison="gt",
+                    threshold=90.0,
+                    unit="%",
+                    target="",
+                    severity="critical",
+                    channels=[],
+                )
+                session.add_all([viewer, rule])
+                await session.commit()
+                yield _Database(
+                    session=session,
+                    factory=factory,
+                    engine=engine,
+                    viewer_id=viewer.id,
+                    rule_id=rule.id,
+                )
+        finally:
+            await engine.dispose()
+    finally:
+        async with admin_engine.begin() as connection:
+            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+        await admin_engine.dispose()
+
+
+# --------------------------------------------------------------------------- harness
+
+
+async def _app_error_response(_request: Request, error: AppError) -> JSONResponse:
+    """Render an ``AppError`` as the uniform envelope at its status code, as ``app.main`` does."""
+    return JSONResponse(
+        status_code=error.status_code,
+        content=error.envelope().model_dump(mode="json"),
+    )
+
+
+def _build_app(session: AsyncSession) -> FastAPI:
+    """Build a FastAPI app carrying the router, the error handler and the session override."""
+    app = FastAPI()
+    app.include_router(routes_uptime.router, prefix="/api/v1")
+    app.add_exception_handler(AppError, _app_error_response)
+    app.dependency_overrides[get_session] = lambda: session
+    return app
+
+
+async def _get(
+    app: FastAPI,
+    path: str,
+    *,
+    params: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """Issue one ``GET`` against the test app over ASGI, opening no socket."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.get(path, params=params, headers=headers)
+
+
+def _bearer(database: _Database) -> dict[str, str]:
+    """Return the ``Authorization`` header carrying a live viewer access token."""
+    token, _expires_in = create_access_token(user_id=database.viewer_id, role="viewer")
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _assert_error_envelope(response: httpx.Response, code: str) -> dict[str, object]:
+    """Assert the uniform error envelope with ``code`` and return its ``error`` object."""
+    body = response.json()
+    assert set(body) == {"error"}
+    error = body["error"]
+    assert set(error) == {"code", "message", "details"}
+    assert error["code"] == code
+    return error
+
+
+# --------------------------------------------------------------------------- writers
+
+
+def _status(
+    database: _Database,
+    host_id: str,
+    status: str,
+    started_at: datetime,
+    *,
+    ended_at: datetime | None = None,
+    reason: str | None = None,
+) -> None:
+    """Add one availability interval to the test's session."""
+    database.session.add(
+        HostStatusEvent(
+            host_id=host_id,
+            status=status,
+            started_at=started_at,
+            ended_at=ended_at,
+            reason=reason,
+        )
+    )
+
+
+async def _alert_instance(
+    database: _Database,
+    *,
+    host_id: str,
+    rule_id: int,
+    state: str = "firing",
+    target: str = "",
+) -> int:
+    """Add one alert instance and return its id."""
+    instance = AlertInstance(
+        host_id=host_id,
+        rule_id=rule_id,
+        target=target,
+        state=state,
+        severity="critical",
+        started_at=T0,
+    )
+    database.session.add(instance)
+    await database.session.flush()
+    return int(instance.id)
+
+
+def _alert_event(
+    database: _Database, instance_id: int, event_type: str, created_at: datetime
+) -> None:
+    """Add one alert transition to the test's session."""
+    database.session.add(
+        AlertEvent(instance_id=instance_id, event_type=event_type, created_at=created_at)
+    )
+
+
+async def _deployment(
+    database: _Database,
+    *,
+    host_id: str,
+    kind: str,
+    status: str,
+    started_at: datetime,
+    finished_at: datetime | None,
+) -> None:
+    """Add a deployment target for ``host_id`` when needed plus one deployment row."""
+    target = await database.session.scalar(
+        sa.select(DeploymentTarget.id).where(
+            DeploymentTarget.host_id == host_id,
+            DeploymentTarget.service_name == "app.service",
+        )
+    )
+    if target is None:
+        target_row = DeploymentTarget(
+            host_id=host_id,
+            repo_path="/srv/app",
+            remote="origin",
+            branch="main",
+            service_kind="systemd",
+            service_name="app.service",
+        )
+        database.session.add(target_row)
+        await database.session.flush()
+        target = target_row.id
+    database.session.add(
+        Deployment(
+            host_id=host_id,
+            target_id=int(target),
+            requested_by=None,
+            kind=kind,
+            from_sha=None,
+            to_sha=None,
+            status=status,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+    )
+
+
+# --------------------------------------------------------------------------- uptime
+
+
+async def test_uptime_returns_clipped_intervals_and_their_totals(database: _Database) -> None:
+    """One host's window carries its clipped intervals and the four interval-derived totals."""
+    _status(database, HOST_A, "down", _at(60), ended_at=_at(180), reason="silence")
+    _status(database, HOST_A, "up", _at(180), ended_at=WINDOW_END)
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"intervals", "totals"}
+    intervals = body["intervals"]
+    assert [row["status"] for row in intervals] == ["down", "up"]
+    assert [row["reason"] for row in intervals] == ["silence", None]
+    assert [row["host_id"] for row in intervals] == [HOST_A, HOST_A]
+    assert datetime.fromisoformat(intervals[0]["started_at"]) == _at(60)
+    assert datetime.fromisoformat(intervals[0]["ended_at"]) == _at(180)
+    assert datetime.fromisoformat(intervals[1]["started_at"]) == _at(180)
+    assert datetime.fromisoformat(intervals[1]["ended_at"]) == WINDOW_END
+    assert all(isinstance(row["id"], int) for row in intervals)
+    assert body["totals"] == {
+        "up_seconds": 420.0,
+        "down_seconds": 120.0,
+        "total_seconds": 600.0,
+        "availability_percent": 70.0,
+    }
+
+
+async def test_an_open_interval_is_clipped_to_the_window_end(database: _Database) -> None:
+    """A window that closed in the past ends an open interval at the window's end."""
+    _status(database, HOST_A, "up", _at(120), ended_at=None, reason="report")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["intervals"]) == 1
+    assert datetime.fromisoformat(body["intervals"][0]["ended_at"]) == WINDOW_END
+    assert body["totals"] == {
+        "up_seconds": 480.0,
+        "down_seconds": 0.0,
+        "total_seconds": 600.0,
+        "availability_percent": 80.0,
+    }
+
+
+async def test_fleet_scope_totals_measure_host_time(database: _Database) -> None:
+    """Without ``host_id`` the read covers the fleet and its totals are time-weighted."""
+    _status(database, HOST_A, "up", T0, ended_at=WINDOW_END, reason="report")
+    _status(database, HOST_B, "down", T0, ended_at=WINDOW_END, reason="silence")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    fleet = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert fleet.status_code == 200
+    body = fleet.json()
+    assert [(row["host_id"], row["status"]) for row in body["intervals"]] == [
+        (HOST_A, "up"),
+        (HOST_B, "down"),
+    ]
+    assert body["totals"] == {
+        "up_seconds": 600.0,
+        "down_seconds": 600.0,
+        "total_seconds": 1200.0,
+        "availability_percent": 50.0,
+    }
+
+    blank = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": "  ", "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+    assert blank.status_code == 200
+    assert blank.json() == body
+
+    one_host = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+    assert one_host.status_code == 200
+    assert one_host.json()["totals"] == {
+        "up_seconds": 600.0,
+        "down_seconds": 0.0,
+        "total_seconds": 600.0,
+        "availability_percent": 100.0,
+    }
+
+
+async def test_an_unknown_host_answers_an_empty_window(database: _Database) -> None:
+    """A host id nothing matches answers 200 with no interval and zero up and down seconds."""
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": UNKNOWN_HOST_ID, "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "intervals": [],
+        "totals": {
+            "up_seconds": 0.0,
+            "down_seconds": 0.0,
+            "total_seconds": 600.0,
+            "availability_percent": 0.0,
+        },
+    }
+
+
+UPTIME_BAD_WINDOWS = [
+    pytest.param({"from": "yesterday"}, id="unparseable-from"),
+    pytest.param({"from": "-500d"}, id="look-back-beyond-retention"),
+    pytest.param(
+        {"from": _iso(WINDOW_END), "to": _iso(T0)},
+        id="inverted",
+    ),
+    pytest.param(
+        {"from": _iso(T0 - timedelta(days=401)), "to": _iso(T0)},
+        id="absolute-window-beyond-retention",
+    ),
+]
+
+
+@pytest.mark.parametrize("window", UPTIME_BAD_WINDOWS)
+async def test_an_unusable_uptime_window_is_refused(
+    database: _Database, window: dict[str, str]
+) -> None:
+    """An unparseable, inverted or over-wide window is 422 invalid_range, never empty data."""
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, **window},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 422
+    _assert_error_envelope(response, "invalid_range")
+
+
+async def test_uptime_accepts_a_relative_window_of_the_retention_width(
+    database: _Database,
+) -> None:
+    """A relative look-back inside the 400-day retention is answered, not refused."""
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"from": "-1h"},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body["totals"]) == {
+        "up_seconds",
+        "down_seconds",
+        "total_seconds",
+        "availability_percent",
+    }
+    assert body["totals"]["total_seconds"] > 0.0
+
+
+# --------------------------------------------------------------------------- incidents
+
+
+async def test_incidents_merge_status_alerts_and_failed_deployments(
+    database: _Database,
+) -> None:
+    """The timeline merges all three sources chronologically with deterministic tie-breaks."""
+    # Host A: an enrolment up interval (not a recovery), an outage, then a recovery.
+    _status(database, HOST_A, "up", _at(0), ended_at=_at(60), reason="report")
+    _status(database, HOST_A, "down", _at(60), ended_at=_at(180), reason="silence")
+    _status(database, HOST_A, "up", _at(180), ended_at=WINDOW_END, reason="report")
+
+    cpu_instance = await _alert_instance(database, host_id=HOST_A, rule_id=database.rule_id)
+    _alert_event(database, cpu_instance, "firing", _at(90))
+    _alert_event(database, cpu_instance, "silenced", _at(120))
+    _alert_event(database, cpu_instance, "acknowledged", _at(240))
+    _alert_event(database, cpu_instance, "resolved", _at(300))
+    _alert_event(database, cpu_instance, "suppressed", _at(330))
+
+    disk_rule = AlertRule(
+        name="Disk above 85%",
+        metric="disk.used_percent",
+        comparison="gt",
+        threshold=85.0,
+        unit="%",
+        target="/var",
+        severity="warning",
+        channels=[],
+    )
+    database.session.add(disk_rule)
+    await database.session.flush()
+    disk_instance = await _alert_instance(
+        database, host_id=HOST_B, rule_id=int(disk_rule.id), target="/var"
+    )
+    _alert_event(database, disk_instance, "firing", _at(150))
+
+    await _deployment(
+        database,
+        host_id=HOST_B,
+        kind="deploy",
+        status="failed",
+        started_at=_at(30),
+        finished_at=_at(150),
+    )
+    await _deployment(
+        database,
+        host_id=HOST_B,
+        kind="rollback",
+        status="failed",
+        started_at=_at(270),
+        finished_at=None,
+    )
+    await _deployment(
+        database,
+        host_id=HOST_B,
+        kind="deploy",
+        status="succeeded",
+        started_at=_at(40),
+        finished_at=_at(50),
+    )
+    await _deployment(
+        database,
+        host_id=HOST_B,
+        kind="deploy",
+        status="failed",
+        started_at=_at(-300),
+        finished_at=_at(-200),
+    )
+    await _deployment(
+        database,
+        host_id=HOST_B,
+        kind="deploy",
+        status="failed",
+        started_at=_at(500),
+        finished_at=_at(700),
+    )
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/incidents",
+        params={"from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    rows = response.json()
+    assert [(datetime.fromisoformat(row["at"]), row["kind"]) for row in rows] == [
+        (_at(60), "host_down"),
+        (_at(90), "alert_firing"),
+        (_at(120), "alert_silenced"),
+        (_at(150), "alert_firing"),
+        (_at(150), "deployment_failed"),
+        (_at(180), "host_up"),
+        (_at(240), "alert_acknowledged"),
+        (_at(270), "deployment_failed"),
+        (_at(300), "alert_resolved"),
+        (_at(330), "alert_suppressed"),
+    ]
+    assert [row["host_id"] for row in rows] == [
+        HOST_A,
+        HOST_A,
+        HOST_A,
+        HOST_B,
+        HOST_B,
+        HOST_A,
+        HOST_A,
+        HOST_B,
+        HOST_A,
+        HOST_A,
+    ]
+    assert [row["host"] for row in rows] == [
+        "sim-host-a",
+        "sim-host-a",
+        "sim-host-a",
+        "sim-host-b",
+        "sim-host-b",
+        "sim-host-a",
+        "sim-host-a",
+        "sim-host-b",
+        "sim-host-a",
+        "sim-host-a",
+    ]
+    assert all(row["host_name"] == row["host"] for row in rows)
+    assert [row["alert_id"] for row in rows] == [
+        None,
+        cpu_instance,
+        cpu_instance,
+        disk_instance,
+        None,
+        None,
+        cpu_instance,
+        None,
+        cpu_instance,
+        cpu_instance,
+    ]
+    assert [row["summary"] for row in rows] == [
+        "Host sim-host-a stopped reporting.",
+        "Alert CPU above 90% fired on sim-host-a.",
+        "Alert CPU above 90% was silenced on sim-host-a.",
+        "Alert Disk above 85% (/var) fired on sim-host-b.",
+        "Deployment failed on sim-host-b.",
+        "Host sim-host-a recovered.",
+        "Alert CPU above 90% was acknowledged on sim-host-a.",
+        "Rollback failed on sim-host-b.",
+        "Alert CPU above 90% was resolved on sim-host-a.",
+        "Alert CPU above 90% changed on sim-host-a.",
+    ]
+
+
+async def test_a_recovery_of_an_outage_that_began_before_the_window_is_a_host_up(
+    database: _Database,
+) -> None:
+    """The recovery is inside the window even though the outage started before it."""
+    _status(database, HOST_A, "down", _at(-300), ended_at=_at(60), reason="silence")
+    _status(database, HOST_A, "up", _at(60), ended_at=None, reason="report")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/incidents",
+        params={"from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    rows = response.json()
+    assert [(datetime.fromisoformat(row["at"]), row["kind"]) for row in rows] == [
+        (_at(60), "host_up"),
+    ]
+    assert rows[0]["summary"] == "Host sim-host-a recovered."
+    assert rows[0]["alert_id"] is None
+
+
+async def test_the_timeline_filters_by_host_and_a_blank_filter_reads_the_fleet(
+    database: _Database,
+) -> None:
+    """``?host_id=`` narrows the timeline; an empty value is no filter and an unknown id empty."""
+    _status(database, HOST_A, "down", _at(60), ended_at=_at(180), reason="agent_disconnected")
+    instance = await _alert_instance(database, host_id=HOST_B, rule_id=database.rule_id)
+    _alert_event(database, instance, "firing", _at(90))
+    await _deployment(
+        database,
+        host_id=HOST_B,
+        kind="deploy",
+        status="failed",
+        started_at=_at(100),
+        finished_at=_at(120),
+    )
+    await database.session.commit()
+    app = _build_app(database.session)
+    window = {"from": _iso(T0), "to": _iso(WINDOW_END)}
+
+    host_a = await _get(
+        app, "/api/v1/incidents", params={"host_id": HOST_A, **window}, headers=_bearer(database)
+    )
+    assert host_a.status_code == 200
+    assert [row["kind"] for row in host_a.json()] == ["host_down"]
+    assert host_a.json()[0]["summary"] == "Host sim-host-a lost its agent connection."
+
+    host_b = await _get(
+        app, "/api/v1/incidents", params={"host_id": HOST_B, **window}, headers=_bearer(database)
+    )
+    assert host_b.status_code == 200
+    assert [row["kind"] for row in host_b.json()] == ["alert_firing", "deployment_failed"]
+
+    fleet = await _get(
+        app, "/api/v1/incidents", params={"host_id": "   ", **window}, headers=_bearer(database)
+    )
+    assert fleet.status_code == 200
+    assert [row["kind"] for row in fleet.json()] == [
+        "host_down",
+        "alert_firing",
+        "deployment_failed",
+    ]
+
+    unknown = await _get(
+        app,
+        "/api/v1/incidents",
+        params={"host_id": UNKNOWN_HOST_ID, **window},
+        headers=_bearer(database),
+    )
+    assert unknown.status_code == 200
+    assert unknown.json() == []
+
+
+async def test_the_timeline_window_is_half_open(database: _Database) -> None:
+    """An event exactly at ``from`` is included; an event exactly at ``to`` is excluded."""
+    _status(database, HOST_A, "up", _at(0), ended_at=_at(60), reason="report")
+    _status(database, HOST_A, "down", _at(60), ended_at=_at(120), reason="auth_failed")
+    instance = await _alert_instance(database, host_id=HOST_B, rule_id=database.rule_id)
+    _alert_event(database, instance, "firing", _at(0))
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    up_to_boundary = await _get(
+        app,
+        "/api/v1/incidents",
+        params={"from": _iso(_at(0)), "to": _iso(_at(60))},
+        headers=_bearer(database),
+    )
+    assert up_to_boundary.status_code == 200
+    assert [(row["kind"], datetime.fromisoformat(row["at"])) for row in up_to_boundary.json()] == [
+        ("alert_firing", _at(0)),
+    ]
+
+    after_boundary = await _get(
+        app,
+        "/api/v1/incidents",
+        params={"from": _iso(_at(1)), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+    assert after_boundary.status_code == 200
+    rows = after_boundary.json()
+    assert [(row["kind"], datetime.fromisoformat(row["at"])) for row in rows] == [
+        ("host_down", _at(60)),
+    ]
+    assert rows[0]["summary"] == "Host sim-host-a failed agent authentication."
+
+
+INCIDENT_BAD_WINDOWS = [
+    pytest.param({"from": "yesterday"}, id="unparseable-from"),
+    pytest.param(
+        {"from": _iso(WINDOW_END), "to": _iso(T0)},
+        id="inverted",
+    ),
+    pytest.param(
+        {"from": _iso(T0 - timedelta(days=401)), "to": _iso(T0)},
+        id="window-beyond-retention",
+    ),
+]
+
+
+@pytest.mark.parametrize("window", INCIDENT_BAD_WINDOWS)
+async def test_an_unusable_incident_window_is_refused(
+    database: _Database, window: dict[str, str]
+) -> None:
+    """An unparseable, inverted or over-wide window is 422 invalid_range."""
+    app = _build_app(database.session)
+
+    response = await _get(app, "/api/v1/incidents", params=window, headers=_bearer(database))
+
+    assert response.status_code == 422
+    _assert_error_envelope(response, "invalid_range")
+
+
+async def test_the_timeline_is_bounded_to_its_newest_rows(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At most ``MAX_INCIDENTS`` rows come back: the newest of the window, oldest first."""
+    instance = await _alert_instance(database, host_id=HOST_A, rule_id=database.rule_id)
+    for second in (10, 20, 30, 40, 50):
+        _alert_event(database, instance, "firing", _at(second))
+    await database.session.commit()
+    monkeypatch.setattr(routes_uptime, "MAX_INCIDENTS", 3)
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/incidents",
+        params={"from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    rows = response.json()
+    assert [datetime.fromisoformat(row["at"]) for row in rows] == [_at(30), _at(40), _at(50)]
+    assert all(row["kind"] == "alert_firing" for row in rows)
+
+
+# --------------------------------------------------------------------------- auth
+
+
+@pytest.mark.parametrize("path", ["/api/v1/uptime", "/api/v1/incidents"])
+async def test_both_reads_require_a_bearer_token(database: _Database, path: str) -> None:
+    """No bearer token is 401 unauthorized in the uniform envelope; a viewer token is 200."""
+    app = _build_app(database.session)
+
+    anonymous = await _get(app, path)
+    assert anonymous.status_code == 401
+    _assert_error_envelope(anonymous, "unauthorized")
+
+    forged = await _get(app, path, headers={"Authorization": "Bearer not-a-jwt"})
+    assert forged.status_code == 401
+    _assert_error_envelope(forged, "unauthorized")
+
+    viewer = await _get(app, path, headers=_bearer(database))
+    assert viewer.status_code == 200

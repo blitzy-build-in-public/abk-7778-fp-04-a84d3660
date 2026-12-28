@@ -95,6 +95,8 @@ __all__ = [
     "notify_source_removed",
     "parse_level",
     "partition_health",
+    "partition_name",
+    "partition_names",
     "search",
     "store",
     "subscriber_count",
@@ -254,6 +256,12 @@ _MISSING_PARTITION_MARKER: Final[str] = "no partition of relation"
 # `SELECT ensure_log_partition(:day)` is the only way a partition is created
 # (plan 0.4.4). The helper is defined by migration 0002 and is idempotent.
 _ENSURE_PARTITION_SQL: Final[str] = "SELECT ensure_log_partition(:day)"
+
+# `SELECT log_partition_name(:day)` is the one place the day-partition name is
+# derived, because migration 0002 defines it there: a second spelling of
+# `log_entries_YYYYMMDD` in Python would be a second place for the convention to
+# drift from the DDL the database creates.
+_PARTITION_NAME_SQL: Final[str] = "SELECT log_partition_name(:day)"
 
 # The full-text predicate. `websearch_to_tsquery` accepts what a human types —
 # quoted phrases, `-` exclusions, `or` — without ever being SQL syntax, and the
@@ -1204,6 +1212,21 @@ async def search(
 # --------------------------------------------------------------------------- partitions
 
 
+def _as_day(value: date | datetime) -> date:
+    """Return the UTC day ``value`` names, refusing anything that is not a date.
+
+    An aware datetime is converted to UTC before its day is taken, because a
+    partition covers a UTC day and reading the local day of a timestamp hours away
+    from midnight would file it under the wrong table. A naive datetime is read as
+    UTC, matching how the store treats a timestamp that carries no zone.
+    """
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).date() if value.tzinfo is not None else value.date()
+    if isinstance(value, date):
+        return value
+    _fail(ErrorCode.validation_error, _DAY_RULE)
+
+
 async def ensure_partition(session: AsyncSession, day: date) -> None:
     """Make sure the day partition of ``day`` exists.
 
@@ -1214,14 +1237,36 @@ async def ensure_partition(session: AsyncSession, day: date) -> None:
     tomorrow ahead of midnight, and the ingest path never creates a partition
     itself — a missing one is a defect the operator must see.
     """
-    if isinstance(day, datetime):
-        resolved = day.astimezone(UTC).date() if day.tzinfo is not None else day.date()
-    elif isinstance(day, date):
-        resolved = day
-    else:
-        _fail(ErrorCode.validation_error, _DAY_RULE)
+    resolved = _as_day(day)
     statement = text(_ENSURE_PARTITION_SQL).bindparams(bindparam("day", value=resolved, type_=Date))
     await session.execute(statement)
+
+
+async def partition_name(session: AsyncSession, day: date) -> str:
+    """Return the database's own name for the day partition covering ``day``.
+
+    The name comes from ``log_partition_name(:day)``, the SQL function migration
+    ``0002`` installs, rather than from formatting in Python: the migration calls
+    that function the only place the convention is derived, so creation, retention
+    and the maintenance worker's catalog comparison cannot disagree about what a
+    day's partition is called. The day is bound as a ``Date`` parameter, never
+    interpolated.
+    """
+    resolved = _as_day(day)
+    statement = text(_PARTITION_NAME_SQL).bindparams(bindparam("day", value=resolved, type_=Date))
+    return str((await session.execute(statement)).scalar_one())
+
+
+async def partition_names(session: AsyncSession) -> tuple[str, ...]:
+    """Return the names of the day partitions currently attached to ``log_entries``.
+
+    This module is the only reader of the partitioned table, so callers such as
+    the partition maintenance worker ask it for the catalog instead of querying
+    ``pg_inherits`` themselves. The tuple is ordered by name and is the set the
+    worker compares today's and tomorrow's partition name against; it is read once
+    per tick so the decision and the repair come from the same view of the catalog.
+    """
+    return tuple(await _partition_names(session))
 
 
 async def drop_expired(

@@ -33,7 +33,7 @@ security contracts are stated once here:
   :meth:`app.security.tickets.TicketStore.consume`, and the refusals repeat nothing but
   the store's own fixed wording.
 
-Three implementation decisions are recorded here because a reader would otherwise
+Four implementation decisions are recorded here because a reader would otherwise
 reasonably expect the opposite:
 
 * The refresh cookie's name is declared once, in :mod:`app.security.jwt`, and
@@ -53,12 +53,19 @@ reasonably expect the opposite:
   ``Retry-After`` header; a header set on an injected ``Response`` would be discarded,
   because FastAPI builds the error response from the exception handler and not from the
   injected response object.
+* Both argon2id verifications — the agent token's in :func:`_verify_agent_host` and the
+  refresh cookie's secret in :func:`_socket_user` — are handed to a worker thread with
+  :func:`asyncio.to_thread` rather than run on the loop: one digest holds a thread for
+  tens of milliseconds and 64 MiB of memory, and no other request, browser socket or
+  agent report should wait behind it (plan 0.14.1, "no blocking calls on the event
+  loop").
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -421,7 +428,7 @@ async def _verify_agent_host(
     if token_row.revoked_at is not None:
         raise _agent_unauthorized()
 
-    if verify_agent_token(token, token_row.token_hash):
+    if await asyncio.to_thread(verify_agent_token, token, token_row.token_hash):
         auth_failures.reset(valid_host_id)
         return host
 
@@ -610,9 +617,12 @@ async def _socket_user(websocket: WebSocket, session: AsyncSession) -> User | No
     ``routes_auth`` sets must be valid for ``/api/v1`` and not only for
     ``/api/v1/auth``.
 
-    Verification is synchronous here: :mod:`app.security.passwords` documents argon2id
-    as deliberate CPU work rather than a coroutine, and a socket is opened once per
-    session.
+    The argon2id verification of the cookie's secret is handed to a worker thread with
+    :func:`asyncio.to_thread`, because :mod:`app.security.passwords` documents the digest
+    as deliberate CPU work (64 MiB, tens of milliseconds) rather than a coroutine: the
+    loop keeps serving other requests, sockets and agent ingest while it runs, whichever
+    socket surface the handshake is for (plan 0.14.1, "no blocking calls on the event
+    loop").
     """
     cookie = websocket.cookies.get(REFRESH_COOKIE_NAME)
     if not cookie:
@@ -644,7 +654,7 @@ async def _socket_user(websocket: WebSocket, session: AsyncSession) -> User | No
         expires_at = expires_at.replace(tzinfo=UTC)
     if expires_at <= datetime.now(UTC):
         return None
-    if not verify_password(secret, session_row.refresh_hash):
+    if not await asyncio.to_thread(verify_password, secret, session_row.refresh_hash):
         return None
     if not user.is_active:
         return None

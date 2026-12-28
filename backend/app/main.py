@@ -9,10 +9,10 @@ what the image build and the migration job rely on.
 
 The pieces
 ----------
-* **Routers.** The six dashboard routers that exist in this tree are mounted under
-  ``/api/v1``. Each keeps its own prefix (``/auth``, ``/users``, ``/hosts``,
-  ``/services``, ``/deployments``) and its own role dependencies, so the role gate
-  stays in ``app.api.deps`` and never in a handler.
+* **Routers.** The dashboard routers that exist in this tree are mounted under
+  ``/api/v1``. Each keeps its own paths (``/auth``, ``/users``, ``/hosts``,
+  ``/services``, ``/deployments``, ``/host-actions``) and its own role dependencies, so
+  the role gate stays in ``app.api.deps`` and never in a handler.
 * **One error contract.** Four handlers render every failure as
   ``{"error": {"code", "message", "details"}}``: :class:`app.schemas.common.AppError`,
   FastAPI's request validation, Starlette's own HTTP errors (an unknown path, a wrong
@@ -56,6 +56,7 @@ from starlette.types import ASGIApp, ExceptionHandler, Message, Receive, Scope, 
 
 from app.agent_hub import registry as hub_registry
 from app.api import (
+    routes_audit,
     routes_auth,
     routes_deployments,
     routes_hosts,
@@ -913,6 +914,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         routes_metrics,
         routes_services,
         routes_deployments,
+        routes_audit,
     ):
         app.include_router(module.router, prefix=API_PREFIX)
 

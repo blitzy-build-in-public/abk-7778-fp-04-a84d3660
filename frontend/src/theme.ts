@@ -72,8 +72,8 @@ export type SpaceStep = keyof typeof space;
 
 /** Font stacks — `--fv-font-body` and `--fv-font-mono`, byte-identical. */
 export const fonts = {
-  body: "system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif",
-  mono: "ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace",
+  body: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif",
+  mono: "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'Courier New', monospace",
 } as const;
 
 export type FontToken = keyof typeof fonts;
@@ -116,8 +116,8 @@ export type RadiusToken = keyof typeof radii;
 
 /** Elevation — `--fv-shadow-1|2`. */
 export const shadows = {
-  1: '0 1px 2px rgba(0, 0, 0, 0.35)',
-  2: '0 8px 24px rgba(0, 0, 0, 0.45)',
+  1: '0 1px 2px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3)',
+  2: '0 8px 24px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.35)',
 } as const;
 
 export type ShadowToken = keyof typeof shadows;

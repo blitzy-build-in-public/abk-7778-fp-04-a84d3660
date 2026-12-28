@@ -64,6 +64,12 @@ const (
 	// the collection loop or an on-demand probe request, so any larger value is
 	// reduced to this ceiling.
 	MaxTimeout = 5 * time.Second
+	// MaxConcurrentProbes is the largest number of probe workers one Run starts.
+	// One host's report cycle must not fan out an unbounded number of
+	// simultaneous dials and requests: the pool bounds both the goroutines and
+	// the connections they hold, so a longer check list waits in the queue
+	// instead of starting a goroutine per check.
+	MaxConcurrentProbes = 32
 )
 
 // Stable detail codes. Result.Detail carries one of these, and nothing else,
@@ -159,12 +165,15 @@ type Result struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-// Run executes every check concurrently and returns one result per check, in
-// input order: results[i] belongs to checks[i] whatever the checks do. The
-// whole run is bounded by the largest effective check timeout plus a short
-// guard margin, never by the sum of the timeouts, and every returned result
-// carries a non-empty Status — a check the run did not finish is reported down
-// rather than left as a zero value.
+// Run executes every check and returns one result per check, in input order:
+// results[i] belongs to checks[i] whatever the checks do. The checks run over a
+// fixed pool of at most MaxConcurrentProbes workers, so the goroutines and the
+// simultaneous connections a run reaches stay bounded however long the list is.
+// The whole run is bounded by ceil(checks/MaxConcurrentProbes) times the largest
+// effective check timeout plus a short guard margin, never by the sum of every
+// check's own timeout, and every returned result carries a non-empty Status — a
+// check the run did not finish is reported down rather than left as a zero
+// value.
 func Run(ctx context.Context, checks []Check) []Result {
 	if ctx == nil {
 		ctx = context.Background()
@@ -182,16 +191,38 @@ func Run(ctx context.Context, checks []Check) []Result {
 	client := newHTTPClient()
 
 	var wg sync.WaitGroup
-	wg.Add(len(checks))
+	workers := len(checks)
+	if workers > MaxConcurrentProbes {
+		workers = MaxConcurrentProbes
+	}
+	// The queue is filled and closed up front, so no feeder goroutine exists to
+	// leak and no worker can block on a send: a worker that leaves early simply
+	// leaves its share of the indices unclaimed, and the assembly loop below
+	// reports them down.
+	jobs := make(chan int, len(checks))
 	for i := range checks {
-		// One goroutine per check: the number is bounded by the host's
-		// configured checks, and a target that never answers must not delay
-		// the checks queued behind it.
-		go func(i int) {
+		jobs <- i
+	}
+	close(jobs)
+
+	// A fixed pool, never one goroutine per check: the count must not grow with
+	// the configured list. A target that never answers costs its own timeout,
+	// and the checks queued behind it keep their place for the next round.
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
 			defer wg.Done()
-			result := runCheck(ctx, checks[i], client)
-			slots[i].Store(&result)
-		}(i)
+			for i := range jobs {
+				if ctx.Err() != nil {
+					// The run is already cancelled or past its deadline: leave
+					// this index unpublished so the assembly loop reports it down
+					// with the abort detail.
+					return
+				}
+				result := runCheck(ctx, checks[i], client)
+				slots[i].Store(&result)
+			}
+		}()
 	}
 
 	done := make(chan struct{})
@@ -201,15 +232,27 @@ func Run(ctx context.Context, checks []Check) []Result {
 	}()
 
 	started := time.Now()
-	guard := time.NewTimer(maxEffectiveTimeout(checks) + guardMargin)
+	// A pool of workers runs ceil(len(checks)/workers) rounds and every round may
+	// cost the largest effective timeout, so the guard allows each check its own
+	// timeout: a list within one pool width keeps the previous single-timeout
+	// bound, and a longer list is not reported down merely for having waited in
+	// the queue.
+	rounds := (len(checks) + workers - 1) / workers
+	guard := time.NewTimer(time.Duration(rounds)*maxEffectiveTimeout(checks) + guardMargin)
 	defer guard.Stop()
 
 	// abortDetail stays empty when the work finished: done closes only after
 	// the last worker published, so a slot still empty after this select
-	// belongs to a run the context or the guard cut short.
+	// belongs to a run the context or the guard cut short. A worker that saw the
+	// context end and left its indices unpublished can close done before this
+	// select runs, so the context is also consulted on that branch: the skipped
+	// checks are still reported down as cancelled rather than with no reason.
 	abortDetail := ""
 	select {
 	case <-done:
+		if ctx.Err() != nil {
+			abortDetail = detailContextCancelled
+		}
 	case <-ctx.Done():
 		abortDetail = detailContextCancelled
 	case <-guard.C:

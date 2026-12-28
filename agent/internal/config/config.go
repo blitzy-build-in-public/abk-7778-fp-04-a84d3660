@@ -77,6 +77,18 @@ const (
 	MinSpoolMaxBytes = int64(1 << 20)
 	// MaxSpoolMaxBytes stops a typo from letting the spool fill a host's disk.
 	MaxSpoolMaxBytes = int64(1 << 30)
+	// MaxLogSources is the largest number of log_sources one configuration may
+	// carry. The tailer holds one reader goroutine and one open file per log
+	// source, and the agent's goroutine count is bounded by design, so an
+	// unbounded list would let a config.sync push multiply both without limit.
+	// The cap applies to startup YAML and to a pushed list alike.
+	MaxLogSources = 128
+	// MaxServiceChecks is the largest number of service_checks one
+	// configuration may carry. Every check costs one probe on each report
+	// cycle, so a list without a ceiling would let a config.sync push fan out an
+	// unbounded number of simultaneous dials and requests on the host. The cap
+	// applies to startup YAML and to a pushed list alike.
+	MaxServiceChecks = 128
 	// EffectiveConfigFileName is the file inside state_dir that a config.sync
 	// push is persisted to.
 	EffectiveConfigFileName = "config.effective.json"
@@ -579,11 +591,17 @@ func validateBackendURL(raw string) error {
 
 // validateLogSources checks identity, absolute paths and containment.
 //
-// The containment check is deliberately duplicated at read time by the tailer
-// and by the logs backfill handler: the agent must refuse an out-of-root read
-// even if the path was configured, and a check that exists in one place only is
-// one edit away from being removed.
+// The containment check is deliberately repeated at read time through
+// ResolveLogPath by every consumer that opens a log source (the tailer and the
+// logs backfill handler): the agent must refuse an out-of-root read even if the
+// path was configured and has since been swapped for a symlink, and a check that
+// runs only once at startup is one edit away from being bypassed.
 func validateLogSources(sources []LogSource) error {
+	// Checked before any entry is examined: an oversized list is refused whole,
+	// so a push cannot fan out more tailer readers than the cap allows.
+	if len(sources) > MaxLogSources {
+		return invalidf("log_sources must not carry more than %d entries, got %d", MaxLogSources, len(sources))
+	}
 	seen := make(map[string]int, len(sources))
 	for i, s := range sources {
 		if s.ID == "" {
@@ -621,10 +639,64 @@ func validateLogSourcePaths(i int, s LogSource) error {
 		}
 		roots = append(roots, filepath.Clean(root))
 	}
-	if !withinAnyRoot(roots, filepath.Clean(s.Path)) {
+	inside, err := withinAnyRoot(roots, filepath.Clean(s.Path))
+	if err != nil {
+		return invalidf("log_sources[%d].path %q cannot be resolved against its allowed_roots %v: %v", i, s.Path, s.AllowedRoots, err)
+	}
+	if !inside {
 		return invalidf("log_sources[%d].path %q is outside its allowed_roots %v", i, s.Path, s.AllowedRoots)
 	}
 	return nil
+}
+
+// ResolveLogPath resolves one log source path to the canonical path that may
+// be opened: symlinks on the path and on its allowed roots are followed and the
+// resolved path is re-checked against the resolved roots. Validation and the
+// tailer share this one gate so that a symlink planted or swapped in after a
+// configuration passed Validate cannot be followed at open time: the check has
+// to run again on the path the tailer is about to open, which is why its
+// consumer calls this instead of opening the configured spelling directly
+// (AAP §0.4.3: only paths under the configured allowed_roots are opened).
+//
+// It applies the same rules as validation — the path must be absolute and free
+// of ".." elements, the root list must not be empty, and every root must be
+// absolute and free of ".." elements. On success it returns the resolved path,
+// which is what the caller must pass to os.Open; the configuration's original
+// spelling must never be opened instead. Every failure wraps ErrInvalidConfig.
+func ResolveLogPath(path string, allowedRoots []string) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", invalidf("log path %q must be an absolute path", path)
+	}
+	if hasDotDotElement(path) {
+		return "", invalidf("log path %q must not contain a %q element", path, "..")
+	}
+	if len(allowedRoots) == 0 {
+		return "", invalidf("log path %q has no allowed_roots to check it against", path)
+	}
+	roots := make([]string, 0, len(allowedRoots))
+	for j, root := range allowedRoots {
+		if !filepath.IsAbs(root) {
+			return "", invalidf("log allowed_roots[%d] %q must be an absolute path", j, root)
+		}
+		if hasDotDotElement(root) {
+			return "", invalidf("log allowed_roots[%d] %q must not contain a %q element", j, root, "..")
+		}
+		roots = append(roots, root)
+	}
+	resolvedPath, err := resolveSymlinks(path)
+	if err != nil {
+		return "", invalidf("log path %q cannot be resolved: %v", path, err)
+	}
+	for j, root := range roots {
+		resolvedRoot, err := resolveSymlinks(root)
+		if err != nil {
+			return "", invalidf("log allowed_roots[%d] %q cannot be resolved: %v", j, root, err)
+		}
+		if withinResolvedRoot(resolvedRoot, resolvedPath) {
+			return resolvedPath, nil
+		}
+	}
+	return "", invalidf("log path %q is outside its allowed_roots %v", path, allowedRoots)
 }
 
 // validateDeploymentTargets checks the deployable checkouts. These fields are
@@ -673,6 +745,11 @@ func validateDeploymentTargets(targets []DeploymentTarget) error {
 // is identified by its ID, falling back to its name, so either one alone is
 // enough and the pair must still be unique across the list.
 func validateServiceChecks(checks []ServiceCheck) error {
+	// Checked before any entry is examined: an oversized list is refused whole,
+	// so a push cannot fan out more probes per report cycle than the cap allows.
+	if len(checks) > MaxServiceChecks {
+		return invalidf("service_checks must not carry more than %d entries, got %d", MaxServiceChecks, len(checks))
+	}
 	seen := make(map[string]int, len(checks))
 	for i, s := range checks {
 		key := s.ID
@@ -885,7 +962,11 @@ func validateManagedLogSources(anchors []string, sources []LogSource) error {
 		if hasDotDotElement(s.Path) {
 			return invalidf("log_sources[%d].path %q must not contain a %q element", i, s.Path, "..")
 		}
-		if !withinAnyRoot(anchors, s.Path) {
+		inside, err := withinAnyRoot(anchors, s.Path)
+		if err != nil {
+			return invalidf("log_sources[%d].path %q cannot be resolved against the locally granted roots %v: %v", i, s.Path, anchors, err)
+		}
+		if !inside {
 			return invalidf("log_sources[%d].path %q is outside the locally granted roots %v", i, s.Path, anchors)
 		}
 		for j, root := range s.AllowedRoots {
@@ -895,7 +976,11 @@ func validateManagedLogSources(anchors []string, sources []LogSource) error {
 			if hasDotDotElement(root) {
 				return invalidf("log_sources[%d].allowed_roots[%d] %q must not contain a %q element", i, j, root, "..")
 			}
-			if !withinAnyRoot(anchors, root) {
+			rootInside, err := withinAnyRoot(anchors, root)
+			if err != nil {
+				return invalidf("log_sources[%d].allowed_roots[%d] %q cannot be resolved against the locally granted roots %v: %v", i, j, root, anchors, err)
+			}
+			if !rootInside {
 				return invalidf("log_sources[%d].allowed_roots[%d] %q is outside the locally granted roots %v", i, j, root, anchors)
 			}
 		}
@@ -948,7 +1033,28 @@ func writeEffective(stateDir string, p SyncPayload) error {
 	if err := os.Rename(tmpName, EffectivePath(stateDir)); err != nil {
 		return fmt.Errorf("write effective configuration: %w", err)
 	}
+	if err := syncDirectory(stateDir); err != nil {
+		return fmt.Errorf("write effective configuration: sync state dir %s: %w", stateDir, err)
+	}
 	return nil
+}
+
+// syncDirectory fsyncs a directory so a rename inside it survives a power cut.
+// Without it the rename can be lost and ApplySync would have reported a
+// configuration persisted that a crash discards. It mirrors the same helper in
+// internal/tailer/positions.go, duplicated rather than imported because
+// internal/tailer consumes this package's LogSource and an import would cycle.
+func syncDirectory(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // cloneLogSources copies a source list so a later change to the payload cannot
@@ -1136,11 +1242,53 @@ func hasDotDotElement(path string) bool {
 	return false
 }
 
-// withinRoot reports whether path lies inside root once both are cleaned. The
-// comparison is separator-aware, so /var/log does not match /var/logger/x.
-func withinRoot(root, path string) bool {
-	root = filepath.Clean(root)
-	path = filepath.Clean(path)
+// resolveSymlinks returns the canonical form of path: every symlink on it is
+// followed, so a symlink inside an allowed root that points outside it resolves
+// to the outside target and can no longer pass a containment test written
+// against the link's spelling.
+//
+// A path that does not exist yet is resolved through its longest existing
+// ancestor: a log file the tailer has not created yet still resolves through
+// the directories it will be opened in, so a symlinked parent that escapes its
+// root is caught, and a path under a root that does not exist yet still
+// resolves from the ancestor that does. Every other EvalSymlinks failure — a
+// symlink loop, a non-directory component, a permission error — is returned
+// rather than treated as unresolvable-and-therefore-contained, because
+// swallowing it would let a pathological symlink through the gate.
+func resolveSymlinks(path string) (string, error) {
+	cleaned := filepath.Clean(path)
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	ancestor := cleaned
+	missing := make([]string, 0, 4)
+	for {
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			// Reached the filesystem root, which exists: nothing further up
+			// can be resolved, so the cleaned path is the best answer.
+			return cleaned, nil
+		}
+		missing = append([]string{filepath.Base(ancestor)}, missing...)
+		ancestor = parent
+		resolved, err = filepath.EvalSymlinks(ancestor)
+		if err == nil {
+			return filepath.Join(append([]string{resolved}, missing...)...), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+	}
+}
+
+// withinResolvedRoot reports whether an already-resolved path lies inside an
+// already-resolved root. The comparison is separator-aware, so /var/log does
+// not match /var/logger/x.
+func withinResolvedRoot(root, path string) bool {
 	if path == root {
 		return true
 	}
@@ -1152,13 +1300,36 @@ func withinRoot(root, path string) bool {
 	return strings.HasPrefix(path, root+string(filepath.Separator))
 }
 
-// withinAnyRoot reports whether path lies inside at least one of roots. An
-// empty root list admits nothing.
-func withinAnyRoot(roots []string, path string) bool {
+// withinRoot reports whether path lies inside root once both sides have been
+// resolved through any symlinks. Resolving both sides is what stops a symlink
+// inside root from granting access to a target outside it; the comparison
+// itself is separator-aware, so /var/log does not match /var/logger/x.
+func withinRoot(root, path string) (bool, error) {
+	resolvedRoot, err := resolveSymlinks(root)
+	if err != nil {
+		return false, err
+	}
+	resolvedPath, err := resolveSymlinks(path)
+	if err != nil {
+		return false, err
+	}
+	return withinResolvedRoot(resolvedRoot, resolvedPath), nil
+}
+
+// withinAnyRoot reports whether path lies inside at least one of roots once
+// both sides have been resolved through any symlinks. An empty root list
+// admits nothing. A root or path that cannot be resolved is reported as an
+// error rather than treated as outside: the caller names the field and the
+// reason.
+func withinAnyRoot(roots []string, path string) (bool, error) {
 	for _, root := range roots {
-		if withinRoot(root, path) {
-			return true
+		inside, err := withinRoot(root, path)
+		if err != nil {
+			return false, err
+		}
+		if inside {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }

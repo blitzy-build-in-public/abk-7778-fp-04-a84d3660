@@ -34,13 +34,24 @@ import (
 // The JSON field names and value shapes are fixed: the backend's protocol
 // dataclass uses the same six names with the same types, so renaming one or
 // changing the shape of `error` breaks the channel silently.
+//
+// Every optional envelope field is omitted when unset, which is how the control
+// plane reads an absent key: it decodes a missing id, stream_id, seq or error
+// as None (backend/app/agent_hub/protocol.py Frame.to_dict leaves unset fields
+// out for the same reason). An agent frame with no id therefore omits the "id"
+// key instead of sending "id": "", because an empty string decodes as "" and
+// would read differently from an absent one.
 type Frame struct {
-	ID       string          `json:"id"`
-	Type     string          `json:"type"`
-	StreamID string          `json:"stream_id,omitempty"`
-	Seq      uint64          `json:"seq,omitempty"`
-	Payload  json.RawMessage `json:"payload,omitempty"`
-	Error    *FrameError     `json:"error,omitempty"`
+	ID       string `json:"id,omitempty"`
+	Type     string `json:"type"`
+	StreamID string `json:"stream_id,omitempty"`
+	// Seq numbers a stream's frames from 1, never 0. It is tagged omitempty, so
+	// a sequence number of 0 is the zero value and would be dropped from the
+	// wire, leaving the control plane's SeqTracker with no number to observe;
+	// 0 therefore means "belongs to no stream" and StreamDataFrame refuses it.
+	Seq     uint64          `json:"seq,omitempty"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+	Error   *FrameError     `json:"error,omitempty"`
 }
 
 // FrameError is the failure detail a frame carries. Code is a stable machine
@@ -48,12 +59,15 @@ type Frame struct {
 // explanation the handler logs; neither is ever a raw stack trace or a
 // free-form string standing in for a code.
 //
-// Only Code travels. The control plane's envelope declares `error` as a string
-// — backend/app/agent_hub/protocol.py holds Frame.error: str | None and
+// Only Code travels. The control plane's envelope declares `error` as the code
+// string — backend/app/agent_hub/protocol.py holds Frame.error: str | None and
 // backend/app/schemas/agent.py mirrors it in AgentFrameEnvelope.error — and
-// marshals it as that string, so an error object here would not match the
-// envelope shape the one inbound parser accepts. Message therefore stays on
-// the host, beside the code, and never reaches the wire.
+// MarshalJSON below writes that string alone. The control plane's parser still
+// accepts the {"code", "message"} object an earlier agent build sent and
+// normalises it to its code, so an object would be understood there, but the
+// code string is the shape the contract declares and the one this agent writes.
+// Message therefore stays on the host, beside the code, and never reaches the
+// wire.
 type FrameError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
@@ -67,9 +81,8 @@ func (e FrameError) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON reads the envelope's `error` field, which is the stable code
-// string. Decode rejects unknown envelope fields, so any other value is
-// refused here too, naming the field, rather than being dropped silently and
-// hiding a peer's protocol fault.
+// string. Any value that is not a string is refused here, naming the field,
+// rather than being dropped silently and hiding a peer's protocol fault.
 func (e *FrameError) UnmarshalJSON(data []byte) error {
 	var code string
 	if err := json.Unmarshal(data, &code); err != nil {
@@ -128,6 +141,12 @@ func IsOutbound(typ string) bool {
 // exactly these names and answers anything else with CodeUnsupported, so
 // adding an op here is the only way to widen what the control plane can ask a
 // host to do.
+//
+// Configuration sync is deliberately not an op. A pushed host configuration
+// arrives as a TypeConfigSync frame and is identified by that frame type alone,
+// with no "op" key in its payload (plan 0.7.3 lists config.sync among the
+// outbound frame types; backend/app/agent_hub/protocol.py config_sync_frame
+// carries the configuration and no op), so there is no op constant for it here.
 const (
 	OpDockerList    = "docker.list"
 	OpDockerInspect = "docker.inspect"
@@ -147,11 +166,6 @@ const (
 
 	OpLogsRead = "logs.read"
 	OpProbeRun = "probe.run"
-
-	// OpConfigSync asks the agent to adopt a pushed host configuration (log
-	// sources, deployment targets, service checks); its frame type is
-	// TypeConfigSync.
-	OpConfigSync = "config.sync"
 
 	// OpStreamClose asks the agent to tear down one open stream. The backend's
 	// op allowlist names it for closing any stream kind.
@@ -186,14 +200,20 @@ func Encode(f Frame) ([]byte, error) {
 	return raw, nil
 }
 
-// Decode parses a frame envelope. Unknown envelope fields are rejected because
-// the envelope schema is ours to fix, and bytes after the first JSON value are
-// an error so a malformed read is never mistaken for a valid frame. A decode
-// failure is returned to the caller, which answers it with a stream.error
-// frame carrying CodeMalformedFrame; nothing is dropped silently.
+// Decode parses a frame envelope. Unknown envelope fields are ignored, the same
+// policy the control plane's Frame.decode in
+// backend/app/agent_hub/protocol.py applies: the agent is forward-compatible
+// with the control plane (plan 0.1.3), so a newer control plane can add an
+// envelope field without breaking every agent already deployed on a host, and a
+// field an older agent sends does not fail the newer parser either. The six
+// known fields keep their declared types — a non-string id, a non-integer seq
+// or an error that is not the code string still fails — and bytes after the
+// first JSON value remain an error so a malformed read is never mistaken for a
+// valid frame. A decode failure is returned to the caller, which answers it
+// with a stream.error frame carrying CodeMalformedFrame; nothing is dropped
+// silently.
 func Decode(raw []byte) (Frame, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 
 	var f Frame
 	if err := dec.Decode(&f); err != nil {
@@ -211,10 +231,11 @@ func Decode(raw []byte) (Frame, error) {
 	return f, nil
 }
 
-// DecodePayload unmarshals f.Payload into v. Unlike the envelope, the payload
-// body belongs to the peer, which may add fields, so unknown payload fields
-// are accepted here. An empty or null payload is not an error: a request that
-// takes no arguments decodes cleanly and leaves v untouched.
+// DecodePayload unmarshals f.Payload into v. The payload body belongs to the
+// peer, which may add fields, so unknown payload fields are accepted here — the
+// same policy Decode applies to the envelope's unknown keys. An empty or null
+// payload is not an error: a request that takes no arguments decodes cleanly
+// and leaves v untouched.
 func DecodePayload(f Frame, v any) error {
 	payload := bytes.TrimSpace(f.Payload)
 	if len(payload) == 0 || bytes.Equal(payload, []byte("null")) {
@@ -266,12 +287,26 @@ func ResponseFrame(in Frame, payload any) (Frame, error) {
 	}, nil
 }
 
+// errSeqZero is the cause StreamDataFrame returns for a frame numbered 0: a
+// stream's per-frame counter starts at 1, so 0 is a caller defect rather than a
+// number the envelope can carry. It is a sentinel so a caller can check the
+// rule with errors.Is instead of matching the message text.
+var errSeqZero = errors.New("seq must start at 1")
+
 // StreamDataFrame builds the seq-th data frame of a stream. The stream id must
 // be non-empty: the backend routes frames by stream id and cannot attribute a
-// frame without one.
+// frame without one. The per-stream counter starts at 1, never 0, because Seq
+// is tagged `json:"seq,omitempty"` (see Frame): a sequence number of 0 is the
+// zero value and would be dropped from the wire, so the control plane would
+// see no sequence number on the stream's first frame at all.
 func StreamDataFrame(streamID string, seq uint64, payload any) (Frame, error) {
 	if streamID == "" {
 		return Frame{}, errors.New("encode stream.data frame: stream id is empty")
+	}
+	if seq == 0 {
+		return Frame{}, fmt.Errorf(
+			"encode stream.data frame for stream %s: %w (got 0)", streamID, errSeqZero,
+		)
 	}
 	raw, err := marshalFramePayload(payload)
 	if err != nil {

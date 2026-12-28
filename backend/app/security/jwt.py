@@ -49,6 +49,11 @@ import jwt as pyjwt
 from jwt import ExpiredSignatureError, InvalidTokenError
 
 from app.schemas.common import AppError, ErrorCode
+
+# Aliased on import so this module's own :data:`ROLES` name reads as the set
+# form it exports, while the single declaration in ``app.schemas.users`` keeps
+# the name it is known by there.
+from app.schemas.users import ROLES as _ROLE_VOCABULARY
 from app.settings import get_settings
 
 __all__ = [
@@ -81,11 +86,18 @@ REFRESH_TTL: Final[timedelta] = timedelta(days=7)
 # about what the browser stores.
 REFRESH_COOKIE_NAME: Final[str] = "fleetview_refresh"
 
-# Every value ``users.role`` may hold (plan 0.7.2). A token carrying anything
-# else is refused at decode rather than passed downstream: the role is a claim
-# we signed, so an unexpected one means a defect or a forged token, never a role
-# for ``require_role`` to interpret.
-ROLES: Final[frozenset[str]] = frozenset({"admin", "operator", "viewer"})
+# Every value ``users.role`` may hold (plan 0.7.2), derived from the single
+# declaration in ``app.schemas.users`` rather than restated: a role added or
+# renamed there reaches this module's checks with no second literal to edit.
+# The set form is what the two call sites below need -- `role not in ROLES` in
+# :func:`create_access_token` and :func:`decode_token` is a membership test --
+# and a ``frozenset`` is immutable and O(1) to probe, so no caller can widen it
+# and no scan of a tuple stands between a token and its refusal.
+#
+# A token carrying anything else is refused at decode rather than passed
+# downstream: the role is a claim we signed, so an unexpected one means a defect
+# or a forged token, never a role for ``require_role`` to interpret.
+ROLES: Final[frozenset[str]] = frozenset(_ROLE_VOCABULARY)
 
 
 @dataclass(frozen=True, slots=True)

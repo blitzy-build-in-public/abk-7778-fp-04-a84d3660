@@ -64,13 +64,18 @@ __all__ = [
     "OP_DOCKER_START",
     "OP_DOCKER_STOP",
     "OP_LOGS_READ",
+    "OP_PROBE_RUN",
+    "OP_PTY_CLOSE",
+    "OP_PTY_INPUT",
     "OP_PTY_OPEN",
+    "OP_PTY_RESIZE",
     "OP_STREAM_CLOSE",
     "OUTBOUND_TYPES",
     "PONG_TIMEOUT",
     "REQUEST_OPS",
     "SEQ_TRACKER_MAX_STREAMS",
     "SERVER_PING_INTERVAL",
+    "STREAM_CONTROL_OPS",
     "STREAM_OPS",
     "SUPPORTED_OPS",
     "ConnectionLike",
@@ -83,6 +88,7 @@ __all__ = [
     "parse_frame_type",
     "pong_frame",
     "request_frame",
+    "stream_control_frame",
     "stream_open_frame",
 ]
 
@@ -192,7 +198,10 @@ def parse_frame_type(value: object) -> FrameType:
 # invent an operation, exactly as ``agent/internal/docker/allowlist.go`` compiles
 # only seven daemon calls into the agent binary. The docker.* names are those
 # seven calls — ContainerList, ContainerInspect, ContainerLogs, ContainerStart,
-# ContainerStop, ContainerRestart and ImagePull.
+# ContainerStop, ContainerRestart and ImagePull. An op travels in one of three
+# classes: a ``stream.open`` opener (:data:`STREAM_OPS`), a one-shot request
+# answered by one ``response`` (:data:`REQUEST_OPS`), or an operation on a stream
+# an opener already established (:data:`STREAM_CONTROL_OPS`).
 OP_DOCKER_LIST = "docker.list"
 OP_DOCKER_INSPECT = "docker.inspect"
 OP_DOCKER_LOGS = "docker.logs"
@@ -201,9 +210,23 @@ OP_DOCKER_STOP = "docker.stop"
 OP_DOCKER_RESTART = "docker.restart"
 OP_DOCKER_PULL = "docker.pull"
 OP_PTY_OPEN = "pty.open"
+# The three operations on a terminal stream that ``pty.open`` already opened
+# (plan 0.4.3: ``pty.open`` → ``pty.data`` ↔ ``pty.input``, ``pty.resize``,
+# ``pty.close``). ``pty.open`` stays the only terminal stream opener: these act
+# on the stream it established and are addressed to that stream's id. Their
+# payloads carry the operator's keystrokes, the terminal geometry, or nothing at
+# all; the text of a ``pty.input`` payload goes only to the PTY's stdin (plan
+# 0.4.3) and is never a command line.
+OP_PTY_INPUT = "pty.input"
+OP_PTY_RESIZE = "pty.resize"
+OP_PTY_CLOSE = "pty.close"
 OP_DEPLOY_RUN = "deploy.run"
 OP_DEPLOY_ROLLBACK = "deploy.rollback"
 OP_LOGS_READ = "logs.read"
+# The on-demand probe beside the periodic report's ``services[]`` (plan 0.4.3):
+# one request answered by one response carrying the probe results, with no audit
+# row per probe.
+OP_PROBE_RUN = "probe.run"
 # ``stream.close`` is the one operation the plan's operation list does not name:
 # FrameType has no stream-close member, yet a terminal or a log drawer closed
 # early still has to tell the agent to reap that stream's PTY or tail reader. The
@@ -223,9 +246,13 @@ SUPPORTED_OPS: frozenset[str] = frozenset(
         OP_DOCKER_RESTART,
         OP_DOCKER_PULL,
         OP_PTY_OPEN,
+        OP_PTY_INPUT,
+        OP_PTY_RESIZE,
+        OP_PTY_CLOSE,
         OP_DEPLOY_RUN,
         OP_DEPLOY_ROLLBACK,
         OP_LOGS_READ,
+        OP_PROBE_RUN,
         OP_STREAM_CLOSE,
     }
 )
@@ -233,6 +260,7 @@ SUPPORTED_OPS: frozenset[str] = frozenset(
 # Operations that answer with a sequence of frames, so they travel on a
 # ``stream.open`` frame and carry a ``stream_id``: container logs, image pull
 # progress, the interactive shell, deploy and rollback output, log backfill.
+# These are the only operations that open a stream.
 STREAM_OPS: frozenset[str] = frozenset(
     {
         OP_DOCKER_LOGS,
@@ -244,10 +272,25 @@ STREAM_OPS: frozenset[str] = frozenset(
     }
 )
 
+# Operations that act on a stream an earlier ``stream.open`` opened. They belong
+# to neither group beside them: they neither open a stream nor answer once with a
+# ``response``, so they travel on a ``request`` frame bound to the open stream's
+# id — the operator's terminal keystrokes, the terminal geometry, the terminal
+# close and the generic ``stream.close``. A stream id the host is not holding is
+# the agent's to refuse; this side validates only the envelope.
+STREAM_CONTROL_OPS: frozenset[str] = frozenset(
+    {
+        OP_PTY_INPUT,
+        OP_PTY_RESIZE,
+        OP_PTY_CLOSE,
+        OP_STREAM_CLOSE,
+    }
+)
+
 # Operations answered by a single ``response`` frame on a ``request`` frame:
-# the five remaining daemon calls. ``stream.close`` belongs to neither group —
-# it closes a stream rather than opening one or answering once.
-REQUEST_OPS: frozenset[str] = SUPPORTED_OPS - STREAM_OPS - {OP_STREAM_CLOSE}
+# everything in :data:`SUPPORTED_OPS` that neither opens a stream nor acts on one
+# that is already open — the five remaining daemon calls and the on-demand probe.
+REQUEST_OPS: frozenset[str] = SUPPORTED_OPS - STREAM_OPS - STREAM_CONTROL_OPS
 
 # The largest frame this side will decode, in bytes. It matches the plan's
 # 256 KB per-stream buffer bound (plan 0.4.2) and exists to stop a hostile or
@@ -319,9 +362,14 @@ class Frame:
         malformed frame always fails on its first real fault: the input type,
         UTF-8 decoding of bytes, the frame size, JSON syntax, the JSON value
         being an object, the presence and spelling of ``type``, the payload
-        being an object, then the optional fields. Unknown envelope keys are
-        ignored rather than rejected — the agent may add a field before this
-        side knows of it — but they are dropped and never passed through.
+        being an object, then the optional fields. The frame size is measured in
+        UTF-8 bytes for both input types, so the bound is the same 256 KB the
+        agent's buffer is held to whichever form the frame arrives in. Unknown
+        envelope keys are ignored rather than rejected — the agent may add a
+        field before this side knows of it — but they are dropped and never
+        passed through; the agent's ``Decode`` in
+        ``agent/internal/channel/frames.go`` applies the same
+        ignore-unknown-keys policy.
 
         Every message names the field at fault and never its contents, so a
         rejected frame cannot deposit a token, a path or a container reference
@@ -338,7 +386,13 @@ class Frame:
             size = len(raw)
         elif isinstance(raw, str):
             text = raw
-            size = len(raw)
+            try:
+                size = len(raw.encode("utf-8"))
+            except UnicodeEncodeError as exc:
+                raise AppError(
+                    code=ErrorCode.agent_error,
+                    message="frame text is not valid UTF-8",
+                ) from exc
         else:
             raise AppError(code=ErrorCode.agent_error, message="frame must be str or bytes")
 
@@ -481,13 +535,14 @@ def _op_payload(
     return {"op": op, **body}
 
 
-# No service may construct a frame by hand: these four builders are the only way
+# No service may construct a frame by hand: these five builders are the only way
 # a message enters the channel. They guarantee the envelope is well formed and
 # the operation is one the host's allowlist can answer. They deliberately do not
 # decide policy — authorisation, audit and whether the named id belongs to the
-# host are settled in ``app.services.*`` before a builder is called. No builder
-# accepts free-form text that could become a command: a payload carries ids,
-# references and configuration maps.
+# host are settled in ``app.services.*`` before a builder is called. The only
+# free-form text a payload carries is a ``pty.input`` frame's keystrokes, which
+# go only to the PTY's stdin (plan 0.4.3) and never reach a command line; every
+# other payload carries ids, references and configuration maps.
 def request_frame(
     op: str,
     payload: Mapping[str, Any] | None = None,
@@ -526,6 +581,40 @@ def stream_open_frame(
         type=FrameType.STREAM_OPEN,
         stream_id=stream_id or new_ulid(),
         payload=_op_payload(op, payload, allowed=STREAM_OPS),
+    )
+
+
+def stream_control_frame(
+    op: str,
+    stream_id: str,
+    payload: Mapping[str, Any] | None = None,
+    *,
+    request_id: str | None = None,
+) -> Frame:
+    """Build a ``request`` frame for an operation on an already-open stream.
+
+    ``op`` must be one of :data:`STREAM_CONTROL_OPS` and ``stream_id`` the id of a
+    stream :func:`stream_open_frame` opened: these operations act on that stream —
+    terminal keystrokes, terminal geometry, a terminal close, the generic
+    ``stream.close`` — and never open one, so ``stream.open`` stays the only opener.
+    The frame is a ``request`` because the plan's five outbound frame types leave no
+    stream-control type of their own (plan 0.7.3), and it carries the id of the stream
+    it acts on. Whether the host still holds that stream is the agent's to settle: a
+    stream id it is not holding is refused there, and its 30-second orphan reaper
+    closes any stream whose pings have stopped (plan 0.4.5). A request id is minted
+    with :func:`new_ulid` unless the caller supplies one. A ``pty.input`` payload
+    carries the operator's keystrokes, which go only to the PTY's stdin (plan 0.4.3).
+    """
+    if not isinstance(stream_id, str) or not stream_id:
+        raise AppError(
+            code=ErrorCode.agent_error,
+            message="stream id must be a non-empty string",
+        )
+    return Frame(
+        type=FrameType.REQUEST,
+        id=request_id or new_ulid(),
+        stream_id=stream_id,
+        payload=_op_payload(op, payload, allowed=STREAM_CONTROL_OPS),
     )
 
 

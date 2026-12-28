@@ -15,10 +15,9 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from email_validator import EmailNotValidError, validate_email
 from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field
 
-from app.schemas.common import HealthComponent, UtcDatetime
+from app.schemas.common import HealthComponent, UtcDatetime, validate_email_address
 
 __all__ = [
     "ChannelStatus",
@@ -29,45 +28,15 @@ __all__ = [
     "WorkersHealth",
 ]
 
-# ``email-validator`` refuses addresses on the names a self-hosted relay uses
-# (``.local``, ``.internal``, ``.arpa``) and dotless hosts, because nothing on the public
-# internet can be delivered to them. ``app.settings`` waives exactly that rule for
-# ``FLEETVIEW_SMTP_FROM`` — the local stack sends mail as ``alerts@fleetview.local`` —
-# and the status body echoes the address startup already accepted, so it must not
-# reject it. Schemas sit below ``app.settings`` in the import graph and may not import
-# it, so the rule is restated here; the two fragments are ``email-validator`` 2.4.0's
-# own wording, which means a future pin that rewords them fails loudly rather than
-# silently accepting an address.
-_WAIVABLE_DOMAIN_ERRORS = ("special-use or reserved name", "should have a period")
-_PROBE_DOMAIN_LABEL = "fleetview-probe"
-
-
-def _validate_relay_address(value: str) -> str:
-    """Validate an address, waiving only the reserved-domain rule ``app.settings`` waives."""
-    try:
-        # check_deliverability=False keeps this offline: answering a status endpoint may
-        # never block on a DNS timeout.
-        validate_email(value, check_deliverability=False)
-    except EmailNotValidError as error:
-        message = str(error)
-        if not any(fragment in message for fragment in _WAIVABLE_DOMAIN_ERRORS):
-            raise ValueError(f"not a valid email address: {message}") from error
-    else:
-        return value
-
-    local_part, at_sign, domain = value.rpartition("@")
-    if not at_sign:
-        raise ValueError("not a valid email address")
-    try:
-        validate_email(f"{local_part}@{domain}.{_PROBE_DOMAIN_LABEL}", check_deliverability=False)
-    except EmailNotValidError as error:
-        raise ValueError(f"not a valid email address: {error}") from error
-    return value
-
-
-# The envelope-sender type: a validated address that keeps the value it was given (no
-# normalisation), so the settings screen shows the configured sender verbatim.
-_RelayAddress = Annotated[str, AfterValidator(_validate_relay_address)]
+# The envelope-sender type: a validated address whose surrounding whitespace is trimmed
+# and whose case is kept as given, so the settings screen shows the configured sender
+# verbatim.
+# ``app.settings`` waives the reserved-domain rule for ``FLEETVIEW_SMTP_FROM`` — the
+# local stack sends mail as ``alerts@fleetview.local`` — and the status body echoes the
+# address startup already accepted, so it must not reject it. Both apply the one
+# definition, :func:`app.schemas.common.validate_email_address`, imported here because
+# schemas sit below ``app.settings`` in the import graph and may not import it.
+_RelayAddress = Annotated[str, AfterValidator(validate_email_address)]
 
 
 class WorkerStatus(BaseModel):

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any
 
+from email_validator import EmailNotValidError, validate_email
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 __all__ = [
@@ -27,6 +28,7 @@ __all__ = [
     "Paginated",
     "UtcDatetime",
     "new_ulid",
+    "validate_email_address",
 ]
 
 
@@ -329,3 +331,69 @@ class HealthComponent(BaseModel):
 
     ok: bool
     detail: str | None = None
+
+
+# ``email-validator`` refuses addresses on the names a self-hosted control plane
+# uses (``.local``, ``.internal``, ``.test``, ``.arpa``) and dotless hosts such as
+# ``localhost``, because nothing on the public internet can be delivered to them.
+# The local stack sends mail as ``alerts@fleetview.local`` and bootstraps the
+# administrator as ``admin@fleetview.local``, so an address whose only fault is
+# that rule is re-checked with a synthetic label appended to the domain. Every
+# syntax rule still runs; only the two deliverability rules named here are waived.
+# The fragments are the pinned email-validator 2.4.0's own wording, so a future pin
+# that rewords them fails loudly with the library's message instead of silently
+# accepting or refusing an address.
+_WAIVABLE_DOMAIN_ERRORS = ("special-use or reserved name", "should have a period")
+_PROBE_DOMAIN_LABEL = "fleetview-probe"
+
+
+def _email_error(detail: str, env_key: str | None) -> ValueError:
+    """Build the ``ValueError`` for a rejected address in the caller's wording."""
+    if env_key is None:
+        return ValueError(f"not a valid email address: {detail}")
+    return ValueError(f"{env_key} must be a valid email address: {detail}")
+
+
+def validate_email_address(value: str, *, env_key: str | None = None) -> str:
+    """Validate an email address, waiving only the reserved-domain rule.
+
+    This is the one definition of the waiver, so the four callers can never
+    drift apart: ``app.settings`` validates ``FLEETVIEW_SMTP_FROM`` and
+    ``FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL`` with it at process start, and
+    ``app.schemas.users`` and ``app.schemas.system`` validate the bodies that
+    echo an address with it. It lives here because this module imports no other
+    ``app`` module: the schemas sit below ``app.settings`` in the import graph
+    and may not import it, while settings may import the schemas.
+
+    Surrounding whitespace is trimmed before validation, as pydantic's own
+    ``EmailStr`` accepts ``' admin@example.com'``; the trimmed value is returned
+    verbatim, never case-normalised, so an address round-trips byte for byte.
+    Validation runs with ``check_deliverability=False``, so a request body or a
+    process start never blocks on a DNS lookup.
+
+    ``env_key`` names the environment variable a settings validator is checking:
+    when it is given, the raised :class:`ValueError` names that variable, which is
+    what makes a malformed value fail at process start with the variable in the
+    text rather than with a message an operator cannot place.
+    """
+    stripped = value.strip()
+    try:
+        validate_email(stripped, check_deliverability=False)
+    except EmailNotValidError as error:
+        message = str(error)
+        if not any(fragment in message for fragment in _WAIVABLE_DOMAIN_ERRORS):
+            raise _email_error(message, env_key) from error
+    else:
+        return stripped
+
+    local_part, at_sign, domain = stripped.rpartition("@")
+    if not at_sign:
+        raise _email_error(repr(stripped), env_key)
+    try:
+        validate_email(
+            f"{local_part}@{domain}.{_PROBE_DOMAIN_LABEL}",
+            check_deliverability=False,
+        )
+    except EmailNotValidError as error:
+        raise _email_error(str(error), env_key) from error
+    return stripped

@@ -21,10 +21,9 @@ import re
 import threading
 import traceback
 from collections.abc import Callable, Iterable, Mapping
-from typing import Annotated, Self
+from typing import Annotated, Any, Self
 from urllib.parse import urlsplit
 
-from email_validator import EmailNotValidError, validate_email
 from pydantic import (
     BeforeValidator,
     Field,
@@ -33,6 +32,8 @@ from pydantic import (
     model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.schemas.common import validate_email_address
 
 __all__ = [
     "RedactionFilter",
@@ -58,27 +59,37 @@ _ASYNC_POSTGRES_SCHEME = "postgresql+asyncpg://"
 _MIN_REDACTABLE_SECRET_LENGTH = 4
 _REDACTED = "***"
 
-# email-validator refuses addresses on reserved names (``.local``, ``.internal``,
-# ``.arpa``) and dotless hosts because neither can be delivered to from the
-# public internet. A self-hosted control plane uses exactly those names — the
-# local stack sends mail as ``alerts@fleetview.local`` — so an address whose only
-# fault is that rule is re-checked with a synthetic label appended to the
-# domain. Every syntax rule still runs; only the two deliverability rules named
-# here are waived. They are the pinned email-validator's own wording: a future
-# pin that rewords them makes such an address fail at startup with the library's
-# message rather than be silently accepted.
-_WAIVABLE_DOMAIN_ERRORS = (
-    "special-use or reserved name",
-    "should have a period",
-)
-_PROBE_DOMAIN_LABEL = "fleetview-probe"
-
 # Applied in this order: the specific shapes first, the generic header last.
-_SLACK_WEBHOOK_PATTERN = re.compile(r"https://hooks\.slack\.com/\S+")
+# Any http(s) URL shaped like a webhook endpoint, whatever the host: the local
+# stub (`http://slackstub:8099/webhook`), Slack itself and any relay in front of
+# it. Ordinary application URLs (the public URL, the API base) carry none of
+# these markers and stay readable.
+_WEBHOOK_URL_PATTERN = re.compile(
+    r"(?i)\bhttps?://[^\s\"'<>]*(?:webhook|hooks?(?:[./]|:)|slack)[^\s\"'<>]*"
+)
 _BEARER_PATTERN = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]+")
 _DSN_CREDENTIAL_PATTERN = re.compile(r"(?i)([a-z+]+://[^:/\s]+:)[^@\s]+@")
+# One ``Authorization`` credential parameter, quoted or bare. A Digest
+# credential is a comma-separated list of these, so stopping at the first token
+# would leave every parameter after it in the log line. The ``=`` stays adjacent
+# because a Basic credential's base64 padding is an ``=`` too: allowing space
+# around the sign would read ``"<base64>= next=field"`` as one parameter and
+# swallow the field that follows the header.
+_AUTHORIZATION_PARAM = r"[A-Za-z][A-Za-z0-9_-]*=(?:\\?\"[^\"]*\\?\"|'[^']*'|[^\s,;\"']+)"
+# After the ``Authorization`` key comes an optional scheme token and then the
+# credential. The scheme token is optional because a header may carry a bare
+# credential; when a scheme is present it is consumed together with the
+# credential, because replacing only the scheme word ("Basic", "Token",
+# "Digest") would leave the credential itself in the log. Both a single-token
+# credential (Basic, Bearer, Token) and a Digest parameter list are replaced
+# whole.
 _AUTHORIZATION_HEADER_PATTERN = re.compile(
-    r"(?i)(\bauthorization\b[\"']?\s*[:=]\s*[\"']?)(?:bearer\s+)?[^\s,;\"']+"
+    r"(?i)(\bauthorization\b[\"']?\s*[:=]\s*[\"']?)"
+    r"(?:[A-Za-z][A-Za-z0-9_-]*\s+)?"
+    r"(?:"
+    rf"{_AUTHORIZATION_PARAM}(?:\s*,\s*{_AUTHORIZATION_PARAM})*"
+    r"|[^\s,;\"']+"
+    r")"
 )
 
 # Loggers whose records reach an operator, a container log or a bug report.
@@ -121,6 +132,44 @@ def _require_http_url(value: str, env_key: str) -> str:
     return value
 
 
+# Never interpolated with the rejected entry: the whole point of the check is
+# to stop a value the operator mistyped (possibly with credentials in it) from
+# reaching a log or an error report.
+_CORS_ORIGIN_ERROR = (
+    "FLEETVIEW_CORS_ORIGINS must be a comma-separated list of absolute http or "
+    "https origins, each naming a host and optional port and nothing else "
+    "(no credentials, path, query or fragment)"
+)
+
+
+def _canonical_cors_origin(entry: str) -> str:
+    """Return one CORS origin in the exact form a browser sends in ``Origin``.
+
+    A browser's ``Origin`` header carries neither a trailing slash nor an
+    upper-case scheme or host, and brackets an IPv6 literal, so the stored
+    list is canonicalised to match it byte for byte.
+    """
+    parts = urlsplit(entry)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError(_CORS_ORIGIN_ERROR)
+    if "@" in parts.netloc:
+        # A browser never sends userinfo in an Origin header.
+        raise ValueError(_CORS_ORIGIN_ERROR)
+    if parts.path not in {"", "/"} or "?" in entry or "#" in entry:
+        raise ValueError(_CORS_ORIGIN_ERROR)
+    if any(char.isspace() for char in entry):
+        raise ValueError(_CORS_ORIGIN_ERROR)
+    try:
+        port = parts.port
+    except ValueError as error:
+        # A non-numeric or out-of-range port never reaches a browser origin.
+        raise ValueError(_CORS_ORIGIN_ERROR) from error
+    host = parts.hostname
+    host = f"[{host}]" if ":" in host else host
+    netloc = host if port is None else f"{host}:{port}"
+    return f"{parts.scheme}://{netloc}"
+
+
 def _is_private_host(host: str) -> bool:
     """True when ``host`` can only name a machine inside the operator's network."""
     if not host:
@@ -134,31 +183,6 @@ def _is_private_host(host: str) -> bool:
         # resolver alone, which is how a compose service name reaches its peer.
         return "." not in host
     return address.is_loopback or address.is_private
-
-
-def _validate_email_address(value: str, env_key: str) -> str:
-    """Validate an address, allowing the reserved names a self-hosted relay uses."""
-    try:
-        # check_deliverability=False keeps validation offline: it can never
-        # block process start on a DNS timeout.
-        validate_email(value, check_deliverability=False)
-        return value
-    except EmailNotValidError as error:
-        message = str(error)
-        if not any(fragment in message for fragment in _WAIVABLE_DOMAIN_ERRORS):
-            raise ValueError(f"{env_key} must be a valid email address: {message}") from error
-
-    local_part, at_sign, domain = value.rpartition("@")
-    if not at_sign:
-        raise ValueError(f"{env_key} must be a valid email address: {value!r}")
-    try:
-        validate_email(
-            f"{local_part}@{domain}.{_PROBE_DOMAIN_LABEL}",
-            check_deliverability=False,
-        )
-    except EmailNotValidError as error:
-        raise ValueError(f"{env_key} must be a valid email address: {error}") from error
-    return value
 
 
 _RequiredStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -274,19 +298,28 @@ class Settings(BaseSettings):
         # would produce "//alerts/..." in every notification.
         return value.rstrip("/")
 
+    @field_validator("cors_origins")
+    @classmethod
+    def _check_cors_origins(cls, value: str) -> str:
+        # Each entry is canonicalised as it is checked, so the stored list can
+        # be compared with a browser's ``Origin`` header as-is. Blank entries
+        # (from "", "  " or a trailing comma) are dropped, not rejected.
+        entries = [entry.strip() for entry in value.split(",") if entry.strip()]
+        return ",".join(_canonical_cors_origin(entry) for entry in entries)
+
     @field_validator("smtp_from")
     @classmethod
     def _check_smtp_from(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return _validate_email_address(value, "FLEETVIEW_SMTP_FROM")
+        return validate_email_address(value, env_key="FLEETVIEW_SMTP_FROM")
 
     @field_validator("bootstrap_admin_email")
     @classmethod
     def _check_bootstrap_admin_email(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return _validate_email_address(value, "FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL")
+        return validate_email_address(value, env_key="FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL")
 
     @field_validator("bootstrap_admin_password")
     @classmethod
@@ -361,7 +394,7 @@ class Settings(BaseSettings):
 
     @property
     def cors_origin_list(self) -> list[str]:
-        """The allowed browser origins, with blanks and stray spaces removed."""
+        """The allowed browser origins, in the canonical form the validator stored."""
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
     @property
@@ -417,11 +450,12 @@ def _register_known_secrets(values: Iterable[str]) -> None:
 def redact(value: str) -> str:
     """Return ``value`` with credentials replaced by ``***``.
 
-    Covers the shapes this product emits — bearer tokens, Slack incoming webhook
-    URLs, passwords inside a DSN, ``Authorization`` header values — and, once a
-    configuration has been loaded, the literal secret values it holds.
+    Covers the shapes this product emits — bearer tokens, webhook URLs on any
+    host, passwords inside a DSN, ``Authorization`` header values of any scheme
+    — and, once a configuration has been loaded, the literal secret values it
+    holds.
     """
-    redacted = _SLACK_WEBHOOK_PATTERN.sub(_REDACTED, value)
+    redacted = _WEBHOOK_URL_PATTERN.sub(_REDACTED, value)
     redacted = _BEARER_PATTERN.sub(_REDACTED, redacted)
     redacted = _DSN_CREDENTIAL_PATTERN.sub(rf"\1{_REDACTED}@", redacted)
     redacted = _AUTHORIZATION_HEADER_PATTERN.sub(rf"\1{_REDACTED}", redacted)
@@ -455,6 +489,68 @@ def _render_exception(exception: BaseException | type[BaseException] | None) -> 
         return str(exception)
 
 
+def _format_matches(template: str, args: object, expected: str) -> bool:
+    """True when ``template`` formats with ``args`` to exactly ``expected``."""
+    try:
+        rendered = template % args if args else template
+    except (TypeError, ValueError, KeyError):
+        return False
+    return rendered == expected
+
+
+def _scrub_record(record: logging.LogRecord) -> logging.LogRecord:
+    """Redact a record in place and return it.
+
+    The message, its arguments, the rendered traceback and the stack text are
+    every field a formatter prints, so scrubbing them covers this application's
+    formatter and any library's. One implementation serves both the record
+    factory and :class:`RedactionFilter`.
+    """
+    # Compose the message before scrubbing it: scrubbing the template alone
+    # would rewrite a placeholder sitting right after a key word (``"%s"`` after
+    # ``"Authorization: "``), and a credential split across the template and its
+    # arguments is only recognisable once they are joined. Composing first lets
+    # the patterns see the credential where the caller assembled it.
+    try:
+        composed = record.getMessage()
+    except Exception:
+        # A record that cannot be formatted still has its template and arguments
+        # scrubbed, so neither a formatter nor logging's own error report prints
+        # a secret verbatim.
+        record.msg = redact(str(record.msg))
+        record.args = _redact_arguments(record.args)
+    else:
+        scrubbed = redact(composed)
+        template = redact(str(record.msg))
+        args = _redact_arguments(record.args)
+        if _format_matches(template, args, scrubbed):
+            # The scrubbed template still formats to the scrubbed text, so the
+            # record keeps its arguments and every formatter keeps working: one
+            # that reads ``record.args`` — uvicorn's ``AccessFormatter`` unpacks
+            # the five access fields out of it — formats the record, and one
+            # that formats the message prints the scrubbed text.
+            record.msg = template
+            record.args = args
+        else:
+            # The template itself carried a credential, so the arguments can no
+            # longer be formatted into it. The scrubbed text becomes the whole
+            # message and the argument tuple is emptied, which leaves
+            # ``getMessage()`` returning that text unchanged.
+            record.msg = scrubbed
+            record.args = ()
+    exc_info = record.exc_info
+    if exc_info is not None and exc_info is not False and not record.exc_text:
+        # Setting exc_text here means the formatter prints this redacted
+        # rendering instead of calling formatException itself.
+        exception = exc_info[1] if isinstance(exc_info, tuple) else exc_info
+        record.exc_text = redact(_render_exception(exception))
+    elif record.exc_text:
+        record.exc_text = redact(record.exc_text)
+    if record.stack_info:
+        record.stack_info = redact(record.stack_info)
+    return record
+
+
 class RedactionFilter(logging.Filter):
     """Scrub credentials from a record before any handler formats it.
 
@@ -464,23 +560,23 @@ class RedactionFilter(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        message = record.msg if isinstance(record.msg, str) else str(record.msg)
-        record.msg = redact(message)
-        record.args = _redact_arguments(record.args)
-        exc_info = record.exc_info
-        if exc_info is not None and exc_info is not False and not record.exc_text:
-            # Setting exc_text here means the formatter prints this redacted
-            # rendering instead of calling formatException itself.
-            exception = exc_info[1] if isinstance(exc_info, tuple) else exc_info
-            record.exc_text = redact(_render_exception(exception))
-        elif record.exc_text:
-            record.exc_text = redact(record.exc_text)
-        if record.stack_info:
-            record.stack_info = redact(record.stack_info)
+        _scrub_record(record)
         return True
 
 
 _REDACTION_FILTER = RedactionFilter()
+
+# The redacting factory chains to whichever factory it replaced, so a record
+# keeps any shape an earlier installer gave it. install_log_redaction assigns
+# the delegate before it installs the factory, so every call into the factory
+# finds its delegate in place; the lock serialises concurrent installs.
+_record_factory_lock = threading.Lock()
+_record_factory_delegate: Callable[..., logging.LogRecord] = logging.LogRecord
+
+
+def _redacting_record_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+    """Create the record the previous factory would, scrubbed as it is built."""
+    return _scrub_record(_record_factory_delegate(*args, **kwargs))
 
 
 def _attach_redaction(target: logging.Logger | logging.Handler) -> None:
@@ -489,14 +585,30 @@ def _attach_redaction(target: logging.Logger | logging.Handler) -> None:
 
 
 def install_log_redaction() -> None:
-    """Attach the redaction filter to every logger and handler this process uses.
+    """Make every log record this process creates from now on carry no credential.
 
-    Called from the application lifespan and from the CLI, never at import time,
+    The primary control is a log-record factory registered with
+    ``logging.setLogRecordFactory``: each record is scrubbed as it is built, so
+    coverage does not depend on the caller's logging configuration — an
+    application logger such as ``app.services.ingest`` is covered whether or not
+    a root handler exists (uvicorn installs none), and a handler attached later
+    receives an already-redacted record. :class:`RedactionFilter` is also
+    attached to the root logger, the loggers in ``_REDACTED_LOGGER_NAMES`` and
+    the handlers they hold at call time, which covers records built directly
+    with ``logging.LogRecord`` (bypassing the factory) or created before this
+    call. No root handler is added, so a later ``logging.basicConfig()`` still
+    configures one.
+
+    Call it from the application lifespan and from the CLI, never at import time,
     so importing the configuration cannot reconfigure logging as a side effect.
-    Idempotent: an existing filter is left alone, so calling it twice cannot
-    stack filters. A filter on a logger does not see records propagated from a
-    child logger, which is why the handlers carry it too.
+    Idempotent: a second call neither wraps the factory twice nor stacks a
+    filter.
     """
+    global _record_factory_delegate
+    with _record_factory_lock:
+        if logging.getLogRecordFactory() is not _redacting_record_factory:
+            _record_factory_delegate = logging.getLogRecordFactory()
+            logging.setLogRecordFactory(_redacting_record_factory)
     for name in _REDACTED_LOGGER_NAMES:
         logger = logging.getLogger(name)
         _attach_redaction(logger)

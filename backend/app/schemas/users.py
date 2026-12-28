@@ -16,73 +16,44 @@ added to a row and read back through :class:`UserRead` (plan 0.4.7).
 ``email`` is validated with the same reserved-domain waiver ``app.settings`` applies
 to ``FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL``: the seed CLI writes that settings-validated
 address (``admin@fleetview.local`` in the local stack) into ``users.email``, and the
-account endpoints have to echo the stored row back. The address is kept verbatim, so
-the row the seed created round-trips through the API unchanged.
+account endpoints have to echo the stored row back. Both apply the one definition in
+:mod:`app.schemas.common`, so the two cannot drift apart. The address is kept
+verbatim, so the row the seed created round-trips through the API unchanged.
 """
 
 from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from email_validator import EmailNotValidError, validate_email
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
-from app.schemas.common import UtcDatetime
+from app.schemas.common import UtcDatetime, validate_email_address
 
 __all__ = ["ROLES", "EmailAddress", "Role", "UserCreate", "UserRead", "UserUpdate"]
-
-# ``email-validator`` refuses addresses on the names a self-hosted control plane uses
-# (``.local``, ``.test``, ``.arpa``) and dotless hosts such as ``localhost``,
-# because nothing on the public internet can be delivered to them. ``app.settings``
-# waives exactly that rule for ``FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL`` — the local stack
-# bootstraps the administrator as ``admin@fleetview.local`` — and the seed CLI stores
-# that address in ``users.email``, so :class:`UserCreate` and :class:`UserRead` must
-# accept it or the row the seed created cannot be read back through the API. Schemas
-# sit below ``app.settings`` in the import graph and may not import it, so the rule is
-# restated here; the two fragments are ``email-validator`` 2.4.0's own wording, which
-# means a future pin that rewords them fails loudly rather than silently accepting an
-# address.
-_WAIVABLE_DOMAIN_ERRORS = ("special-use or reserved name", "should have a period")
-_PROBE_DOMAIN_LABEL = "fleetview-probe"
-
-
-def _validate_email_address(value: str) -> str:
-    """Validate an address, waiving only the reserved-domain rule ``app.settings`` waives."""
-    # Surrounding whitespace is trimmed before validation, as pydantic's own ``EmailStr``
-    # accepts ``' admin@example.com'``; the trimmed value is what the model keeps.
-    stripped = value.strip()
-    try:
-        # check_deliverability=False keeps validation offline: validating a request body
-        # or serialising a row may never block on a DNS timeout.
-        validate_email(stripped, check_deliverability=False)
-    except EmailNotValidError as error:
-        message = str(error)
-        if not any(fragment in message for fragment in _WAIVABLE_DOMAIN_ERRORS):
-            raise ValueError(f"not a valid email address: {message}") from error
-    else:
-        return stripped
-
-    local_part, at_sign, domain = stripped.rpartition("@")
-    if not at_sign:
-        raise ValueError("not a valid email address")
-    try:
-        validate_email(f"{local_part}@{domain}.{_PROBE_DOMAIN_LABEL}", check_deliverability=False)
-    except EmailNotValidError as error:
-        raise ValueError(f"not a valid email address: {error}") from error
-    return stripped
-
 
 # The account email type: a validated address that keeps the value it was given (stripped,
 # never case-normalised), so :class:`UserRead` echoes a stored ``users.email`` byte-for-
 # byte. ``app.schemas.auth`` imports this name for ``MeResponse`` alongside ``Role``.
-EmailAddress = Annotated[str, AfterValidator(_validate_email_address)]
+# Validation is :func:`app.schemas.common.validate_email_address`, the one definition of
+# the reserved-domain waiver ``app.settings`` applies to FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL,
+# imported from ``common`` because schemas sit below ``app.settings`` in the import graph
+# and may not import it.
+EmailAddress = Annotated[str, AfterValidator(validate_email_address)]
 
-# The one declaration of the dashboard role vocabulary. `app/schemas/auth.py`
-# imports this name for `MeResponse`, and `app/api/deps.py` builds
-# `require_role(...)` from it, so login, `/auth/me` and every route guard speak
-# the same type: a fourth role, or a renamed one, fails the build instead of
-# drifting between three separate literals. It is the only cross-module import
-# direction allowed inside `app.schemas`.
+# The single declaration of the dashboard role vocabulary for the API and
+# security layers. `app/schemas/auth.py` imports this name for `MeResponse`,
+# `app/api/deps.py` builds `require_role(...)` from it, and `app/security/jwt.py`
+# derives its `ROLES` membership set from `ROLES` below rather than restating
+# the three values, so login, `/auth/me`, token verification and every route
+# guard speak the same vocabulary and a fourth role or a renamed one reaches all
+# of them from this line.
+#
+# `app/db/models.py`'s `Role` (a `StrEnum` in the persistence layer, which sits
+# below the schemas and cannot import this module) mirrors the same three values
+# and must be changed together with this one: a role added or renamed here alone
+# is a stored column the API refuses, and one changed there alone is an API
+# value the database cannot hold. `tests/unit/test_role_vocabulary.py` pins the
+# two in agreement so either drift fails the test run.
 Role = Literal["admin", "operator", "viewer"]
 
 # Iterable form for validators and the seed CLI, which have to walk the

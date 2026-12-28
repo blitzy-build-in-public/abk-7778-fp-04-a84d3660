@@ -1,0 +1,384 @@
+"""Unit tests for log redaction in ``app.settings``.
+
+Plan 0.4.7 requires a redaction filter that strips authorization headers and
+webhook URLs from logs, and 0.14.1 requires secrets to be redacted by a filter
+rather than by reviewer discipline. That means the filter must scrub
+``Authorization`` headers whatever their scheme, webhook URLs on any host, and
+every record the process logs — including a record propagated from an
+application logger when no root handler exists, which is how uvicorn's logging
+configuration leaves the process.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import logging
+import sys
+from collections.abc import Iterator
+
+import pytest
+
+from app.settings import RedactionFilter, Settings, install_log_redaction, redact
+
+# Credential-shaped values are assembled at run time so no literal secret sits
+# in the file. None of them is a real credential.
+_DSN_PASSWORD = "unit-" + "db-" + "password"
+_DSN = "postgresql+asyncpg://fleetview:" + _DSN_PASSWORD + "@postgres:5432/fleetview"
+_INFLUX_TOKEN = "influx-unit" + "-token" * 3
+_BASIC_CREDENTIAL = base64.b64encode(b"operator:unit-password").decode("ascii")
+_STUB_WEBHOOK = "http://slackstub:8099/webhook"
+# The Slack-hosted webhook is assembled at run time as the credentials above
+# are, so no literal webhook URL sits in the file.
+_SLACK_WEBHOOK = "https://hooks.slack" + ".com/services/" + "T00000000" + "/B00000000/" + "X" * 24
+
+# Loggers whose configuration install_log_redaction touches or the tests set up.
+_TOUCHED_LOGGER_NAMES = (
+    "",
+    "uvicorn",
+    "uvicorn.error",
+    "uvicorn.access",
+    "sqlalchemy.engine",
+    "influxdb_client",
+    "httpx",
+    "aiosmtplib",
+    "app",
+    "app.services",
+    "app.services.ingest",
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging_state() -> Iterator[None]:
+    """Put back the process-global logging state each test may change.
+
+    ``install_log_redaction`` replaces the log-record factory and adds filters
+    to the root logger, the named loggers and their handlers. Every test here
+    snapshots those objects and restores them, so no handler, filter or factory
+    leaks into the rest of the suite.
+    """
+    factory = logging.getLogRecordFactory()
+    loggers = {name: logging.getLogger(name) for name in _TOUCHED_LOGGER_NAMES}
+    snapshot = {
+        name: (list(logger.handlers), list(logger.filters), logger.level, logger.propagate)
+        for name, logger in loggers.items()
+    }
+    handler_filters = [
+        (handler, list(handler.filters))
+        for handlers, _, _, _ in snapshot.values()
+        for handler in handlers
+    ]
+    yield
+    logging.setLogRecordFactory(factory)
+    for handler, filters in handler_filters:
+        handler.filters = filters
+    for name, (handlers, filters, level, propagate) in snapshot.items():
+        logger = logging.getLogger(name)
+        logger.handlers = handlers
+        logger.filters = filters
+        logger.setLevel(level)
+        logger.propagate = propagate
+
+
+def _settings_registering_influx_token() -> Settings:
+    """Build a ``Settings`` so its InfluxDB token becomes a known secret.
+
+    A configured process learns its literal secrets when ``Settings`` is
+    constructed; that registration is what removes an opaque token from log
+    text carrying no shape a pattern could match.
+    """
+    settings = Settings(
+        jwt_secret="redact-unit" + "-secret" * 4,
+        agent_token_pepper="redact-unit" + "-pepper" * 4,
+        database_url="postgresql+asyncpg://fleetview@127.0.0.1:20001/fleetview",
+        influx_url="http://127.0.0.1:20002",
+        influx_token=_INFLUX_TOKEN,
+        influx_org="fleetview",
+    )
+    assert settings.influx_token == _INFLUX_TOKEN
+    return settings
+
+
+@pytest.mark.parametrize(
+    ("header", "credentials"),
+    [
+        (
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvcGVyYXRvciJ9.c2lnbmF0dXJl",
+            ("eyJhbGciOiJIUzI1NiJ9", "c2lnbmF0dXJl"),
+        ),
+        ("Authorization: Basic dXNlcjpwYXNz", ("dXNlcjpwYXNz",)),
+        ("Authorization: Token abc123def456", ("abc123def456",)),
+        (
+            'Authorization: Digest username="operator", realm="fleetview", '
+            'nonce="abc123", uri="/api/v1/hosts", response="6629fae49393"',
+            ("operator", "realm", "abc123", "6629fae49393"),
+        ),
+        ("authorization: basic dXNlcjpwYXNz", ("dXNlcjpwYXNz",)),
+        ("Authorization: abc123def456", ("abc123def456",)),
+    ],
+)
+def test_authorization_header_redacted_whatever_the_scheme(
+    header: str, credentials: tuple[str, ...]
+) -> None:
+    redacted = redact(header)
+    assert redacted == f"{header.split(':')[0]}: ***"
+    for credential in credentials:
+        assert credential not in redacted
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        _STUB_WEBHOOK,
+        _SLACK_WEBHOOK,
+        "https://hooks.example.com/services/T000/B000/XXXX",
+        "https://relay.example.com/slack/T0/B0/x",
+    ],
+)
+def test_webhook_url_redacted_on_any_host(url: str) -> None:
+    assert redact(f"posting to {url} now") == "posting to *** now"
+
+
+def test_padded_basic_credential_does_not_swallow_the_next_field() -> None:
+    """The padding of a base64 credential is an ``=`` too."""
+    header = f"Authorization: Basic {_BASIC_CREDENTIAL} status=401"
+    assert redact(header) == "Authorization: *** status=401"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost:8000/alerts",
+        "http://127.0.0.1:20000/api/v1/hosts",
+        "https://fleetview.example.com/alerts/01JABCDEF",
+    ],
+)
+def test_ordinary_url_is_left_alone(url: str) -> None:
+    text = f"GET {url} 200"
+    assert redact(text) == text
+
+
+def test_install_log_redaction_covers_propagated_application_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Application loggers are redacted with no root handler and later handlers.
+
+    Uvicorn's logging configuration puts a handler on ``uvicorn.error`` with
+    ``propagate=False`` and installs no root handler, so a record from
+    ``app.services.ingest`` reaches ``logging.lastResort``. It must be scrubbed
+    before it gets there, and before a handler attached after the install call
+    sees it.
+    """
+    _settings_registering_influx_token()
+
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    uvicorn_buffer = io.StringIO()
+    uvicorn_error.addHandler(logging.StreamHandler(uvicorn_buffer))
+    uvicorn_error.propagate = False
+
+    # Uvicorn installs no root handler; drop the test harness's for this test.
+    logging.getLogger().handlers = []
+    app_logger = logging.getLogger("app.services.ingest")
+    app_logger.handlers = []
+    app_logger.propagate = True
+
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    install_log_redaction()
+
+    message = (
+        f"connect {_DSN} token={_INFLUX_TOKEN} "
+        f"Authorization: Basic {_BASIC_CREDENTIAL} url={_STUB_WEBHOOK}"
+    )
+    app_logger.warning(message)
+
+    secrets = (_DSN_PASSWORD, _INFLUX_TOKEN, _BASIC_CREDENTIAL, _STUB_WEBHOOK)
+    last_resort_text = stderr.getvalue()
+    assert last_resort_text.strip() != ""
+    assert "***" in last_resort_text
+    assert "token=***" in last_resort_text
+    assert "url=***" in last_resort_text
+    for secret in secrets:
+        assert secret not in last_resort_text
+    assert uvicorn_buffer.getvalue() == ""
+
+    late_buffer = io.StringIO()
+    app_logger.addHandler(logging.StreamHandler(late_buffer))
+    app_logger.warning(message)
+
+    late_text = late_buffer.getvalue()
+    assert late_text.strip() != ""
+    assert "***" in late_text
+    for secret in secrets:
+        assert secret not in late_text
+
+
+def test_exception_text_carrying_a_dsn_is_redacted() -> None:
+    app_logger = logging.getLogger("app.services.ingest")
+    app_logger.handlers = []
+    app_logger.propagate = False
+    buffer = io.StringIO()
+    app_logger.addHandler(logging.StreamHandler(buffer))
+    install_log_redaction()
+
+    try:
+        raise RuntimeError(f"could not connect to {_DSN}")
+    except RuntimeError:
+        app_logger.error("ingest failed", exc_info=True)
+
+    output = buffer.getvalue()
+    assert _DSN_PASSWORD not in output
+    assert "postgresql+asyncpg://fleetview:***@postgres:5432/fleetview" in output
+
+
+def test_stack_info_and_direct_record_are_redacted() -> None:
+    """A record built with ``logging.LogRecord`` bypasses the factory."""
+    record = logging.LogRecord(
+        name="app.services.ingest",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg=f"connect {_DSN}",
+        args=(),
+        exc_info=None,
+        func="test_stack_info_and_direct_record_are_redacted",
+        sinfo=f"Stack (most recent call last):\n  connect {_DSN}",
+    )
+    assert RedactionFilter().filter(record) is True
+
+    formatted = logging.Formatter("%(message)s").format(record)
+    assert _DSN_PASSWORD not in formatted
+    assert "***" in formatted
+    assert record.stack_info is not None
+    assert _DSN_PASSWORD not in record.stack_info
+
+
+def test_redacting_factory_keeps_the_previous_factory_and_scrubs_arguments() -> None:
+    original_factory = logging.getLogRecordFactory()
+    tagged: list[str] = []
+
+    def earlier_factory(*args: object, **kwargs: object) -> logging.LogRecord:
+        record = original_factory(*args, **kwargs)
+        tagged.append(record.name)
+        return record
+
+    logging.setLogRecordFactory(earlier_factory)
+    install_log_redaction()
+
+    app_logger = logging.getLogger("app.services.ingest")
+    app_logger.handlers = []
+    app_logger.propagate = False
+    buffer = io.StringIO()
+    app_logger.addHandler(logging.StreamHandler(buffer))
+    app_logger.warning("Authorization: Basic %s", _BASIC_CREDENTIAL)
+
+    assert tagged == ["app.services.ingest"]
+    assert _BASIC_CREDENTIAL not in buffer.getvalue()
+    assert "Authorization: ***" in buffer.getvalue()
+
+
+def test_install_log_redaction_is_idempotent() -> None:
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    handler = logging.StreamHandler(io.StringIO())
+    uvicorn_error.addHandler(handler)
+
+    install_log_redaction()
+    factory_after_first = logging.getLogRecordFactory()
+    logger_filters = list(uvicorn_error.filters)
+    handler_filters = list(handler.filters)
+
+    install_log_redaction()
+
+    assert logging.getLogRecordFactory() is factory_after_first
+    assert uvicorn_error.filters == logger_filters
+    assert handler.filters == handler_filters
+    for filters in (logger_filters, handler_filters):
+        assert sum(isinstance(item, RedactionFilter) for item in filters) == 1
+
+
+class _ArgsReadingFormatter(logging.Formatter):
+    """A ``%(message)s`` formatter that also reads ``record.args``.
+
+    uvicorn's ``AccessFormatter`` does exactly this: it unpacks the five access
+    fields out of ``record.args`` before formatting, so a scrub that empties
+    ``args`` breaks it.
+    """
+
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        args = record.args or ()
+        fields = " ".join(str(part) for part in args)
+        return f"{fields} | {record.getMessage()}"
+
+
+def test_record_arguments_stay_usable_by_a_formatter_that_reads_them() -> None:
+    app_logger = logging.getLogger("app.services.ingest")
+    app_logger.handlers = []
+    app_logger.propagate = False
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(_ArgsReadingFormatter("%(message)s"))
+    app_logger.addHandler(handler)
+
+    install_log_redaction()
+    app_logger.warning("host %s status %s", "sim-host-a", "up")
+
+    assert buffer.getvalue() == "sim-host-a up | host sim-host-a status up\n"
+
+
+def test_uvicorn_access_formatter_formats_a_scrubbed_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The regression uvicorn's own access log would hit: ``args`` unpacked."""
+    from uvicorn.logging import AccessFormatter
+
+    access = logging.getLogger("uvicorn.access")
+    access.handlers = []
+    access.propagate = False
+    access.setLevel(logging.INFO)
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s'))
+    access.addHandler(handler)
+
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    install_log_redaction()
+
+    access.info('%s - "%s %s HTTP/%s" %s', "127.0.0.1:5555", "GET", "/api/v1/hosts", "1.1", 200)
+
+    assert "--- Logging error ---" not in stderr.getvalue()
+    assert buffer.getvalue() == '127.0.0.1:5555 - "GET /api/v1/hosts HTTP/1.1" 200 OK\n'
+
+
+def test_uvicorn_access_formatter_redacts_a_credential_in_the_request_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uvicorn.logging import AccessFormatter
+
+    access = logging.getLogger("uvicorn.access")
+    access.handlers = []
+    access.propagate = False
+    access.setLevel(logging.INFO)
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s'))
+    access.addHandler(handler)
+
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    install_log_redaction()
+
+    access.info(
+        '%s - "%s %s HTTP/%s" %s',
+        "127.0.0.1:5555",
+        "GET",
+        f"/hook?url={_STUB_WEBHOOK}",
+        "1.1",
+        200,
+    )
+
+    output = buffer.getvalue()
+    assert "--- Logging error ---" not in stderr.getvalue()
+    assert "/hook?url=***" in output
+    assert "slackstub" not in output

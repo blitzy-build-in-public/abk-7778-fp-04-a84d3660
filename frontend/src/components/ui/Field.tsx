@@ -30,7 +30,10 @@
  * paints — and draws `borderWidth` of `colors.border`, so a field inside a
  * panel has both a distinct well and a visible edge. The global
  * `*:focus-visible` ring in `styles/tokens.css` is the one focus indicator:
- * this file never suppresses it with `outline: 'none'`.
+ * this file never suppresses it with `outline: 'none'`. Because `controlStyle`
+ * paints that palette inline, overriding the appearance a browser gives a
+ * disabled control on its own, each control reads its `disabled` prop and dims
+ * itself the way `Button` does.
  */
 import {
   createContext,
@@ -124,6 +127,19 @@ const controlStyle: CSSProperties = {
 const textAreaStyle: CSSProperties = {
   ...controlStyle,
   resize: 'vertical',
+};
+
+/**
+ * DESIGN_SYSTEM_GAP: theme.ts exports no disabled-state tone, so the resting
+ * palette is dimmed with an opacity scalar rather than a new colour — the same
+ * treatment `Button` applies. `controlStyle` paints the fill, text colour and
+ * border inline, which overrides the muted appearance a browser would give a
+ * disabled control on its own, so a disabled control has to say it here. An
+ * enabled control takes none of this object and renders unchanged.
+ */
+const disabledControlStyle: CSSProperties = {
+  opacity: 0.6,
+  cursor: 'not-allowed',
 };
 
 const hintStyle: CSSProperties = {
@@ -320,7 +336,15 @@ export function Field({
           </p>
         ) : null}
         {errorText === undefined ? null : (
-          <p id={errorId} style={errorStyle}>
+          // `role="alert"` makes the message a live region, so an error that
+          // appears after a failed submit is announced while focus is still on
+          // the submit control; `aria-describedby` alone only reaches assistive
+          // technology once focus lands on the control. `role="alert"` already
+          // implies `aria-live`, so the attribute is not repeated. The id stays
+          // because the control's `aria-describedby` still points at this
+          // element. The hint is deliberately not a live region: it is static
+          // help, not something that changes in response to an action.
+          <p id={errorId} role="alert" style={errorStyle}>
             {errorText}
           </p>
         )}
@@ -417,6 +441,7 @@ export function TextInput({
   'aria-describedby': ariaDescribedBy,
   'aria-invalid': ariaInvalid,
   required,
+  disabled,
   ...rest
 }: TextInputProps): ReactElement {
   const wiring = useControlWiring({
@@ -431,10 +456,15 @@ export function TextInput({
       {...rest}
       ref={ref}
       id={wiring.id}
+      disabled={disabled}
       aria-describedby={wiring.describedBy}
       aria-invalid={wiring.ariaInvalid}
       required={wiring.required}
-      style={{ ...controlStyle, ...style }}
+      style={{
+        ...controlStyle,
+        ...(disabled === true ? disabledControlStyle : {}),
+        ...style,
+      }}
     />
   );
 }
@@ -460,6 +490,7 @@ export function Select({
   'aria-describedby': ariaDescribedBy,
   'aria-invalid': ariaInvalid,
   required,
+  disabled,
   ...rest
 }: SelectProps): ReactElement {
   const wiring = useControlWiring({
@@ -474,10 +505,15 @@ export function Select({
       {...rest}
       ref={ref}
       id={wiring.id}
+      disabled={disabled}
       aria-describedby={wiring.describedBy}
       aria-invalid={wiring.ariaInvalid}
       required={wiring.required}
-      style={{ ...controlStyle, ...style }}
+      style={{
+        ...controlStyle,
+        ...(disabled === true ? disabledControlStyle : {}),
+        ...style,
+      }}
     />
   );
 }
@@ -502,6 +538,7 @@ export function TextArea({
   'aria-describedby': ariaDescribedBy,
   'aria-invalid': ariaInvalid,
   required,
+  disabled,
   ...rest
 }: TextAreaProps): ReactElement {
   const wiring = useControlWiring({
@@ -516,10 +553,15 @@ export function TextArea({
       {...rest}
       ref={ref}
       id={wiring.id}
+      disabled={disabled}
       aria-describedby={wiring.describedBy}
       aria-invalid={wiring.ariaInvalid}
       required={wiring.required}
-      style={{ ...textAreaStyle, ...style }}
+      style={{
+        ...textAreaStyle,
+        ...(disabled === true ? disabledControlStyle : {}),
+        ...style,
+      }}
     />
   );
 }

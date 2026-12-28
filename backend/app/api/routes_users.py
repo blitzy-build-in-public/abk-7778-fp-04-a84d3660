@@ -16,9 +16,11 @@ password and changes that password directly.
 Four decisions are recorded here because a reader would otherwise expect the opposite:
 
 * **The plaintext password reaches one call and nowhere else.** It is handed to
-  :func:`app.security.passwords.hash_password`, the row keeps only the argon2id encoding,
-  and :class:`~app.schemas.users.UserRead` declares no field for a hash or a password — so
-  the response model, not a handler's memory, is what keeps a credential off the wire
+  :func:`app.security.passwords.hash_password` through ``asyncio.to_thread``, so the
+  argon2id digest is computed on a worker thread and the event loop keeps serving while it
+  runs (plan 0.14.1); the row keeps only the argon2id encoding, and
+  :class:`~app.schemas.users.UserRead` declares no field for a hash or a password — so the
+  response model, not a handler's memory, is what keeps a credential off the wire
   (plan 0.4.7). No message raised here repeats an address, a password or a hash.
 * **Email uniqueness is case-insensitive; the stored address keeps the caller's casing.**
   The check compares ``lower(users.email)`` against the stripped, lower-cased input, so
@@ -48,6 +50,7 @@ logic worth its own module, and this surface has none.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Final
 
 from fastapi import APIRouter, status
@@ -183,8 +186,9 @@ async def create_user(payload: UserCreate, admin: AdminDep, session: SessionDep)
     The address arrives stripped and validated by
     :class:`~app.schemas.users.UserCreate`, is checked case-insensitively for uniqueness
     and is stored as the caller wrote it. The plaintext password goes to
-    :func:`app.security.passwords.hash_password` and nowhere else, so the row holds the
-    argon2id encoding and neither the message of a refusal nor a log line can carry it.
+    :func:`app.security.passwords.hash_password`, on a worker thread, and nowhere else, so
+    the row holds the argon2id encoding and neither the message of a refusal nor a log line
+    can carry it.
 
     The pre-check produces the ``409`` in the ordinary case; the unique index on
     ``users.email`` is the guarantee. Two concurrent creations of one address can both pass
@@ -197,7 +201,7 @@ async def create_user(payload: UserCreate, admin: AdminDep, session: SessionDep)
     user = User(
         email=payload.email,
         role=payload.role,
-        password_hash=hash_password(payload.password),
+        password_hash=await asyncio.to_thread(hash_password, payload.password),
         is_active=True,
     )
     session.add(user)
@@ -248,7 +252,8 @@ async def update_user(
     route adds to the request's fields. The count is a single query, and it runs only when
     the change actually takes this account's active-admin status away.
 
-    A supplied password is hashed exactly as it is on creation and reaches nothing else.
+    A supplied password is hashed exactly as it is on creation — on a worker thread, so the
+    event loop keeps serving while argon2 runs — and reaches nothing else.
     Sessions of a deactivated account are deliberately left alone:
     :func:`app.api.deps.get_current_user` refuses that account's next request on
     ``is_active`` (plan 0.3.2), which is the plan's mechanism for it.
@@ -284,7 +289,7 @@ async def update_user(
     if "is_active" in changes:
         user.is_active = new_active
     if "password" in changes:
-        user.password_hash = hash_password(changes["password"])
+        user.password_hash = await asyncio.to_thread(hash_password, changes["password"])
 
     await session.commit()
     await session.refresh(user)

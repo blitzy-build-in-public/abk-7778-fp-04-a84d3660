@@ -1,13 +1,14 @@
 """Chart-read contracts for ``GET /api/v1/hosts/{id}/metrics``.
 
 The endpoint answers one metric family for one host over a window the caller
-names and returns ``{resolution, series: [{tag, points}]}`` (plan 0.7.3). Two
-decisions belong to the server: which bucket answers the range — the
-``MetricResolution`` boundaries below — and which tag set identifies each
-series. Both are echoed rather than requested. The caller sends ``family``,
-``from`` and ``to`` and nothing else; ``app.api.routes_metrics`` declares those
-three as query parameters and accepts no ``step``, so no client can pull 30
-days of raw 30-second samples.
+names and returns ``{resolution, series: [{field, tag, points}]}``: the plan's
+``{tag, points}`` series shape (plan 0.7.3) with the additive ``field`` member
+that carries the InfluxDB field a series plots. Two decisions belong to the
+server: which bucket answers the range — the ``MetricResolution`` boundaries
+below — and which tag set identifies each series. Both are echoed rather than
+requested. The caller sends ``family``, ``from`` and ``to`` and nothing else;
+``app.api.routes_metrics`` declares those three as query parameters and accepts
+no ``step``, so no client can pull 30 days of raw 30-second samples.
 
 This module owns ``MetricFamily`` because ``app.influx.queries`` takes it as a
 parameter: the dependency runs from the stores toward the contracts, never the
@@ -64,7 +65,18 @@ SeriesPoint = tuple[UtcDatetime, _FiniteValue]
 
 
 class MetricSeries(BaseModel):
-    """One time series of a metric response: its identifying tags and samples.
+    """One time series of a metric response: its field, identifying tags and samples.
+
+    ``field`` is the InfluxDB ``_field`` of the samples (plan 0.4.2) — for
+    example ``usage_idle`` of cpu or ``used_percent`` of mem — so the series
+    names the numeric metric field it plots. It is the identity that separates
+    the several series sharing one tag tuple: cpu reports five fields under the
+    single ``cpu=cpu-total`` tag, and each is its own series. It is additive to
+    the ``{tag, points}`` shape plan 0.7.3 prints: the plan's members keep their
+    names and shapes, and ``field`` is carried beside them. Every series knows
+    the field it was grouped by, so the member is required rather than
+    defaulted. ``docs/api.md`` records it in the additive-contract-members
+    table.
 
     ``tag`` maps an InfluxDB tag name to its tag value and holds the family's
     own tag columns only (plan 0.4.4): ``{"cpu": "cpu-total"}`` for cpu,
@@ -76,14 +88,14 @@ class MetricSeries(BaseModel):
     in ``tag``: the response is already scoped to one host by the path
     parameter and the Flux filter, so echoing the same value in every series
     would repeat it on every line. ``_field`` is not in ``tag`` either, because
-    ``tag`` is the family's InfluxDB tag set and the published series shape is
-    ``{tag, points}`` (plan 0.7.3).
+    ``tag`` is the family's InfluxDB tag set: the field identity is published on
+    ``field`` instead.
 
     Records are grouped per ``_field`` as well as by the tag columns, so one
     tag tuple answers one series per field: a cpu report carries several
     fields under the single ``cpu=cpu-total`` tag, and each becomes its own
-    series with that same tag. Series are ordered by field name and then tag
-    values, and the points within a series by time.
+    series with that same tag and its own ``field``. Series are ordered by field
+    name and then tag values, and the points within a series by time.
 
     Tag values are strings the host chose — an interface name, a mount path —
     so they are labels and nothing more. The client renders them as legend
@@ -93,6 +105,7 @@ class MetricSeries(BaseModel):
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
+    field: str
     tag: dict[str, str] = Field(default_factory=dict)
     points: list[SeriesPoint] = Field(default_factory=list)
 

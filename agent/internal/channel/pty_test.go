@@ -8,6 +8,10 @@
 // No test here uses t.Parallel: each one owns a real login shell on a PTY of
 // this host, and running them together would multiply the shell processes
 // without shortening anything.
+//
+// Every test that opens a session first calls ptyTestRequireHost, so a host
+// without a PTY or without the configured shell skips with a stated reason
+// instead of failing on the spawn.
 package channel
 
 import (
@@ -18,6 +22,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,6 +30,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/creack/pty"
 
 	"github.com/fleetview/fleetview/agent/internal/config"
 )
@@ -146,6 +153,50 @@ func ptyTestLogger(buf *ptyLogBuffer) *slog.Logger {
 // ---------------------------------------------------------------------------
 // Session setup and bounded waits
 // ---------------------------------------------------------------------------
+
+// ptyTestPTYProbe holds the outcome of the one PTY allocation the package makes
+// to decide whether this host can run a session at all. once keeps the probe to
+// a single /dev/ptmx open however many tests ask for it.
+var ptyTestPTYProbe struct {
+	once sync.Once
+	err  error
+}
+
+// ptyTestRequireHost skips the calling test with a stated reason when this host
+// cannot provide what a session needs: a kernel PTY to allocate and the
+// configured shell to spawn. The probe is taken once for the package, so the
+// tests that open a session skip together on a runner without /dev/ptmx or
+// without pty.shell instead of failing on the spawn; a test that needs neither
+// does not call this.
+func ptyTestRequireHost(t *testing.T) {
+	t.Helper()
+
+	ptyTestPTYProbe.once.Do(func() {
+		ptmx, tty, err := pty.Open()
+		if err != nil {
+			ptyTestPTYProbe.err = fmt.Errorf("this host cannot allocate a PTY: %w", err)
+			return
+		}
+		_ = ptmx.Close()
+		_ = tty.Close()
+	})
+	if ptyTestPTYProbe.err != nil {
+		t.Skipf("%v", ptyTestPTYProbe.err)
+	}
+
+	// Open spawns the shell by absolute path, so the probe stats the file the
+	// manager will spawn rather than looking a name up on PATH.
+	info, err := os.Stat(config.DefaultPTYShell)
+	if err != nil {
+		t.Skipf("the configured shell %s is unavailable: %v", config.DefaultPTYShell, err)
+	}
+	if info.IsDir() {
+		t.Skipf("the configured shell %s is a directory, not a program", config.DefaultPTYShell)
+	}
+	if info.Mode()&0o111 == 0 {
+		t.Skipf("the configured shell %s carries no execute bit (mode %s)", config.DefaultPTYShell, info.Mode())
+	}
+}
 
 // ptyTestOptions is the starting point of every test: the configured default
 // shell, the configured limits, a fixed environment, the real clock and the
@@ -301,6 +352,8 @@ func ptyTestEnvMap(env []string) map[string]string {
 // with the size the session was opened at, and with the new one after Resize
 // (plan 0.10.2 row 2).
 func TestPTYSessionResizeReachesKernelPTY(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 	out, loopDone := ptyStartReadLoop(s)
@@ -334,6 +387,8 @@ func TestPTYSessionResizeReachesKernelPTY(t *testing.T) {
 // than handed to the ioctl, and the kernel keeps the size the session opened
 // with.
 func TestPTYResizeRefusesOutOfRangeSizes(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 
@@ -376,6 +431,8 @@ func TestPTYResizeRefusesOutOfRangeSizes(t *testing.T) {
 // An empty write is a no-op rather than an error, which is what makes a stray
 // empty input frame harmless.
 func TestPTYInputIsTypedAtThePrompt(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 	out, loopDone := ptyStartReadLoop(s)
@@ -403,6 +460,8 @@ func TestPTYInputIsTypedAtThePrompt(t *testing.T) {
 // running them. The line is never terminated, so nothing is ever submitted, and
 // the canary file the text would destroy is still there afterwards.
 func TestPTYInputMetacharactersAreTypedNotExecuted(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	canary := filepath.Join(t.TempDir(), "canary.txt")
 	const content = "this file must outlive the typed metacharacters"
 	if err := os.WriteFile(canary, []byte(content), 0o600); err != nil {
@@ -455,6 +514,8 @@ func TestPTYInputMetacharactersAreTypedNotExecuted(t *testing.T) {
 // records the reason the caller gave, releases the host's session slot, and is
 // idempotent under the second call the control plane's own teardown makes.
 func TestPTYCloseHangsUpAndReapsTheChild(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 	pid := s.cmd.Process.Pid
@@ -516,6 +577,8 @@ func TestPTYCloseHangsUpAndReapsTheChild(t *testing.T) {
 // recorded, the child reaped and the host's slot released — the path an
 // operator typing "exit" takes.
 func TestPTYShellExitIsRecordedWithItsStatus(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 	pid := s.cmd.Process.Pid
@@ -537,6 +600,8 @@ func TestPTYShellExitIsRecordedWithItsStatus(t *testing.T) {
 // login shell behind. StartIdleTimer is idempotent, so the router may call it
 // without starting a second supervisor against the same session.
 func TestPTYSessionClosesWhenItsContextIsCancelled(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -564,6 +629,8 @@ func TestPTYSessionClosesWhenItsContextIsCancelled(t *testing.T) {
 // resize and a refused keystroke, an end of stream from a read, and a read loop
 // that returns nil instead of reading.
 func TestPTYSessionAfterCloseRefusesWork(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 
@@ -596,6 +663,8 @@ func TestPTYSessionAfterCloseRefusesWork(t *testing.T) {
 // clock with nothing typed and nothing printed, and asserts the session ends
 // with ReasonIdleTimeout: the courtesy logout of plan 0.4.3.
 func TestPTYIdleTimeoutEndsASilentSession(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	clock := newPTYTestClock(ptyTestEpoch())
 	opts := ptyTestOptions(t, nil)
 	opts.Now = clock.Now
@@ -627,6 +696,8 @@ func TestPTYIdleTimeoutEndsASilentSession(t *testing.T) {
 // counted as activity a chatty peer would keep an untouched shell alive past
 // pty.idle_timeout and the courtesy logout could never fire.
 func TestPTYTouchExtendsThePeerDeadlineNotTheIdleDeadline(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	clock := newPTYTestClock(ptyTestEpoch())
 	opts := ptyTestOptions(t, nil)
 	opts.Now = clock.Now
@@ -658,6 +729,8 @@ func TestPTYTouchExtendsThePeerDeadlineNotTheIdleDeadline(t *testing.T) {
 // activity, so the idle clock restarts from it. The session outlives the
 // deadline it was opened with and ends one full timeout after its last byte.
 func TestPTYTrafficResetsTheIdleDeadline(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	clock := newPTYTestClock(ptyTestEpoch())
 	opts := ptyTestOptions(t, nil)
 	opts.Now = clock.Now
@@ -688,6 +761,8 @@ func TestPTYTrafficResetsTheIdleDeadline(t *testing.T) {
 // first, so the dashboard can say "idle" or "peer silent" truthfully instead of
 // whichever comparison happened to run first.
 func TestPTYExpiredPicksTheDeadlineReachedFirst(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	for _, tc := range []struct {
 		name    string
 		idle    time.Duration
@@ -718,6 +793,8 @@ func TestPTYExpiredPicksTheDeadlineReachedFirst(t *testing.T) {
 // ReasonPeerSilent long before pty.idle_timeout, so a backend that died cannot
 // leave a login shell on the host with nobody reading it.
 func TestPTYPeerSilenceReapsTheOrphanedSession(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	opts := ptyTestOptions(t, nil)
 	opts.ReapAfter = 100 * time.Millisecond
 	opts.Limits.IdleTimeout = time.Hour
@@ -737,6 +814,8 @@ func TestPTYPeerSilenceReapsTheOrphanedSession(t *testing.T) {
 // and reports a freshly active session — never a negative duration — when the
 // clock steps backwards.
 func TestPTYIdleForReportsSilenceAndNeverGoesNegative(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	clock := newPTYTestClock(ptyTestEpoch())
 	opts := ptyTestOptions(t, nil)
 	opts.Now = clock.Now
@@ -774,6 +853,8 @@ func TestPTYIdleForReportsSilenceAndNeverGoesNegative(t *testing.T) {
 // and the pty_limit code, the refusal takes no slot of its own, and closing one
 // session gives the slot back.
 func TestPTYMaxSessionsRefusesTheThird(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	opts := ptyTestOptions(t, nil)
 	opts.Limits.MaxSessions = config.DefaultPTYMaxSessions
 	m := NewPTYManager(opts)
@@ -826,6 +907,8 @@ func TestPTYMaxSessionsRefusesTheThird(t *testing.T) {
 // it back — so the bytes really went through the session — and the log, at debug
 // level, holds neither the token nor any eight-character fragment of it.
 func TestPTYDoesNotLogTypedInput(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	const canary = "s3cr3t-input-canary"
 
 	logs := &ptyLogBuffer{}
@@ -874,6 +957,8 @@ func TestPTYDoesNotLogTypedInput(t *testing.T) {
 // fills the PTY's buffer and the kernel blocks the program writing to it. The
 // pause is observed on the read loop's own emits, and resuming drains the lot.
 func TestPTYPauseHoldsOutputUntilResume(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 
@@ -916,6 +1001,8 @@ func TestPTYPauseHoldsOutputUntilResume(t *testing.T) {
 // Resume while the session is running is a no-op, which is what makes a resume
 // arriving after the browser's own close harmless.
 func TestPTYPauseAndResumeAreIdempotent(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 
@@ -941,6 +1028,8 @@ func TestPTYPauseAndResumeAreIdempotent(t *testing.T) {
 // cancels the session's context, which ends the read loop's pause wait, so the
 // reader returns instead of hanging on a gate nothing will open.
 func TestPTYCloseReleasesAPausedReader(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 
@@ -962,6 +1051,8 @@ func TestPTYCloseReleasesAPausedReader(t *testing.T) {
 // failure is reported wrapped so errors.Is reaches the peer's error, and a
 // session that has already ended is an end of stream rather than an error.
 func TestPTYReadLoopContracts(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 
 	ended := ptyOpen(t, m, 80, 24)
@@ -1394,6 +1485,8 @@ func TestPTYAllowedEnvKeyHoldsBothGates(t *testing.T) {
 // way Close returns with the child reaped and the host's session slot released,
 // so one stubborn shell cannot hold a host's terminal budget forever.
 func TestPTYCloseKillsAShellThatIgnoresTheHangup(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	// A configured shell that ignores the hangup is the only way to reach the
 	// escalation: pty.go spawns pty.shell and nothing else, so the stub is a
 	// shell in the only sense that matters here. It announces itself once the
@@ -1436,6 +1529,8 @@ func TestPTYCloseKillsAShellThatIgnoresTheHangup(t *testing.T) {
 // on a running shell: Read hands back the output the shell printed, rather than
 // the end of stream a closed session answers with.
 func TestPTYReadReturnsOutputFromALiveSession(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 
@@ -1470,6 +1565,8 @@ func TestPTYReadReturnsOutputFromALiveSession(t *testing.T) {
 // ends with its caller's own error rather than with an end of stream, so the
 // router can tell a cancelled stream apart from a shell that exited.
 func TestPTYReadLoopReportsTheCallersCancellation(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 	s := ptyOpen(t, m, 80, 24)
 
@@ -1496,6 +1593,8 @@ func TestPTYReadLoopReportsTheCallersCancellation(t *testing.T) {
 // bound to a background one instead of a panic on the host, so a nil stream
 // context reads as "nothing cancels this" and nothing else.
 func TestPTYOpenAcceptsANilContext(t *testing.T) {
+	ptyTestRequireHost(t)
+
 	m := NewPTYManager(ptyTestOptions(t, nil))
 
 	s, err := m.Open(nil, 80, 24)
@@ -1506,5 +1605,277 @@ func TestPTYOpenAcceptsANilContext(t *testing.T) {
 
 	if err := s.Close(ReasonPeerClose); err != nil {
 		t.Errorf("Close: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor failure paths a login shell cannot produce on demand
+// ---------------------------------------------------------------------------
+
+// ptyTestPipe returns both ends of a pipe and registers the cleanup that closes
+// them. A pipe is a descriptor os.File lends through SyscallConn while the
+// TIOCSWINSZ ioctl refuses it with ENOTTY, so its read end stands in for a PTY
+// the kernel will not resize; its two ends are also a read-only and a
+// write-only descriptor, so a transfer in the wrong direction answers EBADF on
+// the descriptor itself.
+func ptyTestPipe(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe(): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = write.Close()
+		_ = read.Close()
+	})
+	return read, write
+}
+
+// ptyTestBareSession builds a session around a descriptor the test owns rather
+// than around one a login shell is attached to. It exists for the failure paths
+// pty.go takes when the descriptor itself answers an error — an ioctl the kernel
+// refuses, a close that fails — which a login shell on a real PTY cannot produce
+// on demand. Nothing here spawns a process: the session reads as live (its
+// context is not cancelled and its reason is empty), its exited channel is open,
+// and its manager is a real one so the session's slot bookkeeping is the
+// production bookkeeping.
+func ptyTestBareSession(t *testing.T, file *os.File) *Session {
+	t.Helper()
+
+	opts := ptyTestOptions(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	now := time.Now()
+	return &Session{
+		pty:          file,
+		limits:       opts.Limits,
+		mgr:          NewPTYManager(opts),
+		log:          ptyTestLogger(&ptyLogBuffer{}),
+		now:          time.Now,
+		reapAfter:    time.Hour,
+		ctx:          ctx,
+		cancel:       cancel,
+		exited:       make(chan struct{}),
+		exitCode:     -1,
+		openedAt:     now,
+		lastActivity: now,
+		lastPeer:     now,
+	}
+}
+
+// ptyTestUnopenedFD names a descriptor the test process cannot hold open: the
+// descriptor table on these hosts stops at ulimit -n 65536, far below this
+// number, so os.NewFile on it stands for a descriptor that was never opened and
+// its Close answers EBADF. That is the failure Close reports in its own right
+// rather than swallowing as an already-closed file.
+const ptyTestUnopenedFD = 1 << 21
+
+// TestPTYResizeClassifiesADescriptorFailure drives the ways Resize's ioctl can
+// fail. A session on a real PTY answers the ioctl successfully, so each
+// descriptor state is built from a descriptor the test owns: a pipe, which the
+// kernel refuses with ENOTTY; a pipe closed behind the session's back; and a
+// session holding no descriptor at all. A failure on a session that is still
+// live reports the descriptor's own error, while one on a session that has
+// already recorded its end reports ErrSessionClosed whatever the descriptor
+// said, because the descriptor reports a closing file in three different
+// shapes.
+func TestPTYResizeClassifiesADescriptorFailure(t *testing.T) {
+	t.Run("descriptor that is not a terminal", func(t *testing.T) {
+		read, _ := ptyTestPipe(t)
+		s := ptyTestBareSession(t, read)
+
+		err := s.Resize(100, 50)
+		if err == nil {
+			t.Fatal("Resize on a pipe = nil, want the ioctl's failure")
+		}
+		if errors.Is(err, ErrSessionClosed) {
+			t.Errorf("Resize on a live session = %v, want not ErrSessionClosed", err)
+		}
+		if !errors.Is(err, syscall.ENOTTY) {
+			t.Errorf("Resize on a pipe = %v, want it to wrap ENOTTY: a pipe is not a terminal", err)
+		}
+		if !strings.HasPrefix(err.Error(), "resize pty: ") {
+			t.Errorf("Resize error = %q, want the %q prefix", err, "resize pty: ")
+		}
+	})
+
+	t.Run("descriptor closed behind the session's back", func(t *testing.T) {
+		read, _ := ptyTestPipe(t)
+		s := ptyTestBareSession(t, read)
+		if err := read.Close(); err != nil {
+			t.Fatalf("close the pipe under the session: %v", err)
+		}
+
+		// Control answers the poller's "use of closed file", which is not
+		// os.ErrClosed, so the failure is reported as the descriptor's own while
+		// the session still reads as live. In production Close cancels the
+		// context before it closes the descriptor, so a racing Resize takes the
+		// ErrSessionClosed arm through ended().
+		err := s.Resize(100, 50)
+		if err == nil {
+			t.Fatal("Resize on a descriptor closed behind the session = nil, want its failure")
+		}
+		if errors.Is(err, ErrSessionClosed) {
+			t.Errorf("Resize on a live session = %v, want not ErrSessionClosed", err)
+		}
+		if !strings.HasPrefix(err.Error(), "resize pty: ") {
+			t.Errorf("Resize error = %q, want the %q prefix", err, "resize pty: ")
+		}
+	})
+
+	t.Run("session holding no descriptor", func(t *testing.T) {
+		s := ptyTestBareSession(t, nil)
+
+		// os.File.SyscallConn answers an error only for a nil file on Linux, so
+		// a session holding no descriptor is the one state that reaches this arm.
+		err := s.Resize(100, 50)
+		if err == nil {
+			t.Fatal("Resize with no descriptor = nil, want the invalid-file error")
+		}
+		if !errors.Is(err, os.ErrInvalid) {
+			t.Errorf("Resize with no descriptor = %v, want it to wrap os.ErrInvalid", err)
+		}
+		if !strings.HasPrefix(err.Error(), "resize pty: ") {
+			t.Errorf("Resize error = %q, want the %q prefix", err, "resize pty: ")
+		}
+	})
+
+	t.Run("session that recorded its end reason", func(t *testing.T) {
+		read, _ := ptyTestPipe(t)
+		s := ptyTestBareSession(t, read)
+
+		// Close records the reason before it cancels the context, so a Resize
+		// landing between the two finds a session whose context is still live and
+		// whose reason already names the teardown. Setting the reason under the
+		// session's own lock reproduces that window without racing Close.
+		s.stateMu.Lock()
+		s.reason = ReasonPeerClose
+		s.stateMu.Unlock()
+
+		if !s.ended() {
+			t.Fatal("ended() with a recorded reason and a live context = false, want true")
+		}
+		// The descriptor is an open pipe, so the ioctl answers ENOTTY — neither
+		// os.ErrClosed nor EBADF — and only ended() can make Resize report the
+		// closure.
+		err := s.Resize(100, 50)
+		if !errors.Is(err, ErrSessionClosed) {
+			t.Errorf("Resize on a session that recorded its end = %v, want ErrSessionClosed", err)
+		}
+	})
+}
+
+// TestPTYDescriptorReadAndWriteErrors covers the failure each direction reports
+// when the descriptor refuses the transfer for a reason other than closure. A
+// non-ErrClosed failure is the descriptor's own error: it must neither read as a
+// closed session nor read as an end of stream, because a reader handed io.EOF
+// would close a terminal that is still open.
+func TestPTYDescriptorReadAndWriteErrors(t *testing.T) {
+	t.Run("write to a read-only descriptor", func(t *testing.T) {
+		read, _ := ptyTestPipe(t)
+		s := ptyTestBareSession(t, read)
+
+		n, err := s.Write([]byte("x"))
+		if n != 0 {
+			t.Errorf("Write to a read-only descriptor = %d bytes, want 0", n)
+		}
+		if err == nil {
+			t.Fatal("Write to a read-only descriptor = nil, want the descriptor's failure")
+		}
+		if !errors.Is(err, syscall.EBADF) {
+			t.Errorf("Write error = %v, want it to wrap EBADF", err)
+		}
+		if errors.Is(err, ErrSessionClosed) {
+			t.Errorf("Write on a live session = %v, want not ErrSessionClosed", err)
+		}
+		if !strings.HasPrefix(err.Error(), "write to pty: ") {
+			t.Errorf("Write error = %q, want the %q prefix", err, "write to pty: ")
+		}
+	})
+
+	t.Run("read from a write-only descriptor", func(t *testing.T) {
+		_, write := ptyTestPipe(t)
+		s := ptyTestBareSession(t, write)
+
+		n, err := s.Read(make([]byte, 16))
+		if n != 0 {
+			t.Errorf("Read from a write-only descriptor = %d bytes, want 0", n)
+		}
+		if err == nil {
+			t.Fatal("Read from a write-only descriptor = nil, want the descriptor's failure")
+		}
+		if !errors.Is(err, syscall.EBADF) {
+			t.Errorf("Read error = %v, want it to wrap EBADF", err)
+		}
+		// A non-EOF read failure must not read as an end of stream.
+		if errors.Is(err, io.EOF) {
+			t.Errorf("Read error = %v, want not io.EOF: the stream has not ended", err)
+		}
+		if !strings.HasPrefix(err.Error(), "read pty: ") {
+			t.Errorf("Read error = %q, want the %q prefix", err, "read pty: ")
+		}
+	})
+}
+
+// TestPTYCloseReportsAFailedDescriptorClose covers Close's own error when the
+// descriptor refuses to close: pty.Close answers EBADF for a descriptor that was
+// never opened, which is not ErrClosed, so Close reports it and the teardown's
+// second call returns that same failure with the first caller's reason kept.
+func TestPTYCloseReportsAFailedDescriptorClose(t *testing.T) {
+	s := ptyTestBareSession(t, os.NewFile(uintptr(ptyTestUnopenedFD), "unopened"))
+
+	// The waiter closes exited before it calls Close, and a closed exited
+	// channel is also what keeps signalGroup from signalling a pid this session
+	// does not own: its cmd was never started.
+	close(s.exited)
+
+	err := s.Close(ReasonPeerClose)
+	if err == nil {
+		t.Fatal("Close with a descriptor that cannot be closed = nil, want the close's error")
+	}
+	if !strings.HasPrefix(err.Error(), "close pty: ") {
+		t.Errorf("Close error = %q, want the %q prefix", err, "close pty: ")
+	}
+	if errors.Is(err, os.ErrClosed) {
+		t.Errorf("Close error = %v, want not os.ErrClosed: EBADF is not an already-closed file", err)
+	}
+	if !errors.Is(err, syscall.EBADF) {
+		t.Errorf("Close error = %v, want it to wrap EBADF", err)
+	}
+
+	second := s.Close(ReasonIdleTimeout)
+	if second == nil || second.Error() != err.Error() {
+		t.Errorf("second Close = %v, want the first call's error %v", second, err)
+	}
+	if got := s.Reason(); got != ReasonPeerClose {
+		t.Errorf("Reason() after a second Close = %q, want %q", got, ReasonPeerClose)
+	}
+}
+
+// TestPTYWaitRecordsTheReasonForACommandThatNeverStarted covers the waiter's arm
+// for a cmd.Wait failure that is not an exit status. The waiter is only ever
+// started on a shell that started, so the arm is reached by a command that never
+// did: cmd.Wait answers "exec: not started", which carries no exit status, so
+// the session records -1 rather than a code it invented, closes its exited
+// channel and finishes the teardown as a shell exit.
+func TestPTYWaitRecordsTheReasonForACommandThatNeverStarted(t *testing.T) {
+	read, _ := ptyTestPipe(t)
+	s := ptyTestBareSession(t, read)
+	s.cmd = exec.Command(config.DefaultPTYShell)
+
+	s.wait()
+
+	select {
+	case <-s.exited:
+	default:
+		t.Error("wait() left the exited channel open")
+	}
+	if got := s.ExitCode(); got != -1 {
+		t.Errorf("ExitCode() after a wait that failed without a status = %d, want -1", got)
+	}
+	if got := s.Reason(); got != ReasonShellExit {
+		t.Errorf("Reason() after the waiter finished the session = %q, want %q", got, ReasonShellExit)
 	}
 }

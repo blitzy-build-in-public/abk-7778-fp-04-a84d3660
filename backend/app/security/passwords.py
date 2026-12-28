@@ -5,8 +5,12 @@ secrets and per-host agent tokens (the last arrives already peppered by
 ``app.security.tokens``). Callers hand in the plaintext and get back an encoded
 argon2id string; nothing here logs, returns or echoes the plaintext.
 
-Hashing and verification are deliberately synchronous: argon2 is CPU work, and
-the login route is allowed to spend it rather than pretend to be async.
+Hashing and verification are deliberately synchronous, pure CPU work: argon2 holds
+the calling thread for tens of milliseconds per digest and asks for 64 MiB of
+memory, and nothing here awaits or touches I/O. The functions therefore stay
+callable from a CLI, a worker or a test with no event loop; request-path callers
+hand them to a worker thread (``asyncio.to_thread``) so that cost is not paid on
+the event loop.
 """
 
 from __future__ import annotations

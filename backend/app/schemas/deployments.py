@@ -11,7 +11,7 @@ The four shapes plan 0.7.3 fixes for deployment automation live here:
 frames. The filter fields of the history endpoint (``host_id``, ``status``,
 ``from``, ``to``) are query parameters, so this module declares no filter model.
 
-Two rules shape every model below.
+Three rules shape every model below.
 
 *A deploy request names a configured object, never a command.* The repository
 path, the git remote, the branch, the unit or compose service and the compose
@@ -28,6 +28,14 @@ records the id in ``job_runs`` (``job='deployment'``, ``run_key=<request_id>``),
 so repeating a request returns the deployment already created instead of
 restarting the service a second time. No request id is stored on the
 ``deployments`` row.
+
+*The checkout path's shape is checked here, its existence on the host.* A
+target's ``repo_path`` must be absolute, normalised and free of ``..`` segments
+and NUL bytes, and that shape is all this module can enforce: the control plane
+cannot see a managed host's filesystem and performs no operation on a host
+(plan 0.4.3). The validation rule's existence half (plan 0.7.2) is the agent's —
+its deploy runner (``agent/internal/channel/deploy.go``, plan 0.7.1) stats the
+configured checkout before any ``git`` invocation and refuses before git runs.
 
 The allowlist validators are imported inside the validators that call them
 rather than at module top: ``app/security/allowlist.py`` imports ``AppError``
@@ -145,11 +153,13 @@ class DeploymentTargetCreate(BaseModel):
     ``deployment_targets`` row and pushes to the agent in a ``config.sync``
     frame (plan 0.4.2, 0.4.3): the agent re-validates each value against its own
     configuration before it runs anything, and no deploy request ever supplies
-    these values again. What is checked here is the shape — an absolute checkout
-    path, a remote and branch that name something, a non-empty unit or compose
-    service, and a compose file only where the compose restart path is the one
-    configured — so a typo is caught when the target is saved rather than when
-    an operator clicks deploy.
+    these values again. What is checked here is the shape — an absolute,
+    normalised checkout path, a remote and branch that name something, a
+    non-empty unit or compose service, and a compose file only where the compose
+    restart path is the one configured — so a malformed value is refused when
+    the target is saved. Whether the checkout exists is not checkable from here:
+    the agent's deploy runner stats the configured path before any git work
+    (plan 0.7.2, 0.7.1, 0.4.3).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -176,9 +186,11 @@ class DeploymentTargetCreate(BaseModel):
         Declared before every other field so a relative path is rejected before
         anything else is looked at: this is the value the agent passes to
         ``git -C``, and ``validate_repo_path`` is the one definition of its
-        shape — absolute, normalised, no ``..`` segment, no NUL byte. Whether
-        the directory exists and can reach its remote is the agent's check,
-        because the control plane cannot see a managed host's filesystem.
+        shape — absolute, normalised, no ``..`` segment, no NUL byte. The
+        existence half of the rule is enforced on the host by the agent's deploy
+        runner (``agent/internal/channel/deploy.go``) before any git invocation
+        (plan 0.7.2, 0.7.1), not here: the control plane cannot see a managed
+        host's filesystem and performs no operation on a host (plan 0.4.3).
         """
         from app.security.allowlist import validate_repo_path
 

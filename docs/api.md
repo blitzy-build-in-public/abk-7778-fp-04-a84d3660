@@ -282,18 +282,28 @@ payload.
 TS `MetricResponse`):
 
 ```json
-{"resolution": "5m", "series": [{"tag": {"host_id": "01JQ…"}, "points": [["2026-05-04T10:15:30Z", 41.2]]}]}
+{"resolution": "5m", "series": [{"field": "usage_idle", "tag": {"cpu": "cpu-total"}, "points": [["2026-05-04T10:15:30Z", 41.2]]}]}
 ```
 
 - `resolution` is `raw`, `5m` or `1h`, chosen by the server from the window's width:
   at most 6 hours reads `raw` (30-second samples), at most 30 days reads `5m`, longer
   reads `1h`. The query carries `family`, `from` and `to` and nothing else — there is no
   client-supplied `step` or `bucket`.
-- `series[].tag` holds the InfluxDB tags identifying the series: `host_id` on every
-  family, `cpu=cpu-total` on cpu, `device`/`path`/`fstype` on disk, `interface` on net;
-  memory is one whole-host series.
+- `series[].field` is the InfluxDB `_field` the series carries (`usage_idle` of cpu,
+  `used_percent` of mem, …). Records are grouped per field as well as per tag tuple, so
+  this is the member that tells one cpu field from another under the one `cpu=cpu-total`
+  tag: a cpu read answers up to five series, one per field. It is additive to the plan's
+  literal `{tag, points}` series shape — see
+  [Additive contract members](#additive-contract-members).
+- `series[].tag` holds only the family's own InfluxDB tag columns: `cpu=cpu-total` on
+  cpu, `device`/`path`/`fstype` on disk, `interface` on net; memory is one whole-host
+  series with `{}`. `host_id` is left out because the read is already scoped to one host
+  by the path parameter and the Flux filter, and `_field` is carried on `field` instead
+  of inside the tag map.
 - `series[].points` is `[UtcDatetime, number]` pairs. A null or non-finite store value is
   dropped rather than emitted: a point is always a timestamp and a JSON number.
+- Series are ordered by `field` and then by tag value, and the points within a series by
+  time, so the same window answers deterministically.
 - `series == []` means the host reported nothing in the window. An unreachable store is
   not this shape: it is an error envelope with code `storage_unavailable`.
 
@@ -345,7 +355,9 @@ write endpoints) is `{id, kind, target, port, path, interval_seconds}` with `kin
 `{type: "end", reason}` when the source is removed or the client closes. `dropped` is the
 "N lines dropped" notice for frames coalesced under backpressure.
 `WS /api/v1/hosts/{id}/containers/{cid}/logs` pushes `{type: "log", line}` frames and
-`{type: "end", reason}`.
+`{type: "end", line: null, reason}` when the container stopped or the daemon's log stream
+closed; the socket closes with code `1000` after the `end` frame, and `reason` is what the
+drawer words its close sentence from (see [Additive contract members](#additive-contract-members)).
 
 ### Alerts
 
@@ -444,7 +456,7 @@ A deployment target (`GET /api/v1/hosts/{id}/deployment-targets`, `{target}`) is
 | Field | Type | Notes |
 |---|---|---|
 | `id` | integer | `deployment_targets.id` |
-| `repo_path` | string | Absolute path of the checkout on the host |
+| `repo_path` | string | Absolute, normalised path of the checkout on the host (no `..` segment, no NUL byte). Only this shape is validated at save time; the agent's deploy runner checks that the checkout exists on the host before any `git` invocation, because the control plane never operates on a host (plan §0.7.2, §0.4.3) |
 | `remote` | string | Git remote name the agent fetches |
 | `branch` | string | Branch the target tracks |
 | `service_kind` | `systemd` \| `compose` | Which restart argv the agent uses |
@@ -572,6 +584,8 @@ mirror).
 | 15 | `job_runs.id` | bigint identity primary key — persistence only, no endpoint exposes it | `models.py` `JobRun.id` | Additive to the plan's `job_runs (job, run_key unique, started_at, finished_at, result)`. Gives the retention worker a single-column key for its bounded `DELETE … WHERE id IN (SELECT id … LIMIT 10000)` batches; `(job, run_key)` stays unique as the idempotency key |
 | 16 | `DeploymentCreateRequest.request_id` | required string | TS `DeploymentCreateRequest` | Additive to the plan's `{host_id, target_id, ref?}`. The idempotency key deploy is required to have (§0.1.1): a caller generates it once per submit and reuses it on retry, so a retried request cannot restart a service twice. Recorded in `job_runs` (`job='deployment'`, `run_key=<request_id>`) |
 | 17 | `RollbackRequest.request_id` | optional string | TS `RollbackRequest` | Additive to the plan's empty rollback request. The same idempotency key for a rollback; when the field or the whole body is omitted the backend derives `rollback:<id>` from the deployment being rolled back, so the endpoint still accepts an empty body |
+| 18 | `MetricSeries.field` | required `string` | `app.schemas.metrics.MetricSeries` · TS `MetricSeries` | Additive to the plan's literal `{tag, points}` series shape (§0.7.3). The InfluxDB `_field` the series was grouped by, echoed on the wire: one tag tuple answers one series per field, so the five fields of a cpu read (`usage_user`, `usage_system`, `usage_idle`, `usage_iowait`, `usage_steal`) would otherwise share the identical `{"cpu": "cpu-total"}` tag with nothing to tell them apart. `tag` keeps only the family's tag columns, `host_id` stays out, and the series ordering (field, then tag values) is unchanged |
+| 19 | `ContainerLogFrame.reason` | `string \| null`, default `null` | `app.schemas.containers.ContainerLogFrame` · TS `ContainerLogFrame` | Additive to the plan's `{type: "log", line}` frame shape (§0.7.3). Says why an `end` frame closed the stream, mirroring `LogTailFrame.reason` on `WS /api/v1/logs/tail`; the dashboard's end variant declares `reason: string` and `ContainerLogDrawer` words its close sentence from it, falling back to the generic sentence when it is absent |
 
 ### Notes on individual members
 
@@ -592,6 +606,14 @@ mirror).
   rollback is its own `deployments` row with `kind='rollback'`.
 - **`job_runs.id`.** Persistence-only: it is not a field of any response body, and no
   endpoint accepts or returns it.
+- **`MetricSeries.field`.** Always present on a series a metrics read emits: the route
+  groups query records by `_field` together with the family's tag columns, so the member
+  echoes the grouping key rather than a value a caller supplied. It is never inside `tag`,
+  which stays the family's InfluxDB tag set.
+- **`ContainerLogFrame.reason`.** Present as a string on an `end` frame the container-log
+  socket sends; `null` when a frame carries no reason (any `log` frame, and an `end` frame
+  whose emitter named none). The model declares no cross-field rule, so the emitter's
+  contract — `line` is `null` on `end` — is not enforced by an extra validator.
 
 ### Pydantic contract to dashboard type
 

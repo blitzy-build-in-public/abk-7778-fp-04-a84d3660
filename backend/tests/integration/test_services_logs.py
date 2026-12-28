@@ -4,7 +4,9 @@ What is asserted here is the database's behaviour, which no double can show: the
 ``tsvector`` trigger that fills ``ts_search`` from the message, the bulk insert
 that one prepared statement performs, the ``websearch_to_tsquery`` predicate
 over a real GIN index, the ``(ts, id)`` row comparison that pages a day-partitioned
-table, and the partition drop that leaves every configuration table intact.
+table, the partition drop that leaves every configuration table intact, the live
+tail delivery that follows a real commit and skips a real rollback, and the
+partition gap ``partition_health`` reports until the next insert lands.
 
 The DSN is read from ``FLEETVIEW_DATABASE_URL`` — the one environment key the
 backend reads its database from — and the run is skipped when it is unset, so a
@@ -18,7 +20,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -37,7 +39,7 @@ from sqlalchemy.pool import NullPool
 
 from app.db.models import Base, Host, LogEntry, LogSource
 from app.schemas.common import AppError, ErrorCode
-from app.schemas.logs import LogLineIn
+from app.schemas.logs import LogEntryRead, LogLineIn
 from app.services import logs
 
 pytestmark = pytest.mark.integration
@@ -198,6 +200,26 @@ async def database() -> AsyncIterator[_Database]:
         await admin_engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _clean_log_store_module_state() -> Iterator[None]:
+    """Start every test with no tail subscriber and no recorded partition gap."""
+    logs._tail_subscribers.clear()
+    logs._last_partition_gap = None
+    yield
+    logs._tail_subscribers.clear()
+    logs._last_partition_gap = None
+
+
+def _drained(queue: logs._SubscriberQueue) -> list[LogEntryRead]:
+    """Return every line currently queued for a tail subscriber and leave the queue empty."""
+    lines: list[LogEntryRead] = []
+    while not queue.empty():
+        item = queue.get_nowait()
+        if isinstance(item, LogEntryRead):
+            lines.append(item)
+    return lines
+
+
 def _corpus() -> list[dict[str, Any]]:
     """Return the seeded log corpus, in ``seq`` order."""
     with CORPUS_PATH.open(encoding="utf-8") as handle:
@@ -330,6 +352,38 @@ async def test_store_raises_storage_unavailable_when_the_day_has_no_partition(
     assert await _partitions(database.session) == ["log_entries_20260504"]
 
 
+async def test_partition_health_names_the_missing_day_until_the_next_store_lands(
+    database: _Database,
+) -> None:
+    """A refused day leaves partition_health naming it; the next successful insert clears it."""
+    june = datetime(2026, 6, 1, 0, 0, 1, tzinfo=UTC)
+    line = LogLineIn(ts=june, level="info", message="no partition for June yet")
+
+    with pytest.raises(AppError) as caught:
+        async with database.session.begin_nested():
+            await logs.store(database.session, database.host_id, database.source_id, [line])
+
+    assert caught.value.code is ErrorCode.storage_unavailable
+    gap = logs.partition_health()
+    assert gap is not None
+    assert gap.host_id == database.host_id
+    assert gap.source_id == database.source_id
+    assert gap.days == (date(2026, 6, 1),)
+    assert gap.lines == 1
+    assert gap.detected_at.utcoffset() == timedelta(0)
+
+    await logs.store(
+        database.session,
+        database.host_id,
+        database.source_id,
+        [LogLineIn(ts=CORPUS_INSTANT, level="info", message="a line that landed")],
+    )
+    await database.session.commit()
+
+    assert logs.partition_health() is None
+    assert await _rows(database.session) == 1
+
+
 async def test_store_truncates_a_message_past_the_cap(database: _Database) -> None:
     """A 100 KB message is stored truncated inside the 64 KiB cap, marker included."""
     oversized = LogLineIn.model_construct(
@@ -375,6 +429,45 @@ async def test_store_files_a_line_without_a_timestamp_under_its_own_instant(
     await database.session.commit()
 
     assert await database.session.scalar(sa.select(LogEntry.ts)) == _corpus_instant(record)
+
+
+async def test_store_broadcasts_to_the_tail_only_after_the_caller_commits(
+    database: _Database,
+) -> None:
+    """A rolled-back batch reaches no subscriber and no search; a committed one reaches both."""
+    queue = logs._subscribe(database.host_id, database.source_id)
+    try:
+        now = datetime(2026, 5, 4, 10, 0, tzinfo=UTC)
+        await logs.store(
+            database.session,
+            database.host_id,
+            database.source_id,
+            [LogLineIn(ts=now, level="info", message="rolled-back line")],
+        )
+        assert _drained(queue) == []
+
+        await database.session.rollback()
+        assert _drained(queue) == []
+        discarded, _ = await logs.search(database.session, host_id=database.host_id)
+        assert discarded == []
+
+        await logs.store(
+            database.session,
+            database.host_id,
+            database.source_id,
+            [LogLineIn(ts=now, level="info", message="committed line")],
+        )
+        assert _drained(queue) == []
+
+        await database.session.commit()
+        received = _drained(queue)
+        durable, _ = await logs.search(database.session, host_id=database.host_id)
+        assert [item.message for item in received] == ["committed line"]
+        assert [item.id for item in received] == [item.id for item in durable]
+        assert received[0].source == "app"
+        assert received[0].host_id == database.host_id
+    finally:
+        logs._unsubscribe(database.host_id, database.source_id, queue)
 
 
 # --------------------------------------------------------------------------- search

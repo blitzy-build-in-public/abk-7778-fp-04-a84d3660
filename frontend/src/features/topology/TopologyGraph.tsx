@@ -101,14 +101,19 @@ type PortEntry = { port: number };
  * of them is a colour, and every colour comes from `graphPalette`.
  * ========================================================================== */
 
-/** Canvas height when the page passes none, in px. */
-const DEFAULT_HEIGHT_PX = 560;
+/**
+ * Canvas height when the page passes none, in px: eight 64px steps plus one
+ * 48px step (560). Derived from the spacing scale rather than written as a bare
+ * length, so the wrapper's height stays tied to the token scale (AAP 0.6.5).
+ */
+const DEFAULT_HEIGHT_PX = spacePx[8] * 8 + spacePx[7];
 
 /**
- * Width used until the ResizeObserver reports a real size. First paint and a
- * hidden tab both measure 0, and a 0 × 0 canvas would draw nothing at all.
+ * Width used until the ResizeObserver reports a real size, in px: ten 64px
+ * steps (640), from the spacing scale (AAP 0.6.5). First paint and a hidden tab
+ * both measure 0, and a 0 × 0 canvas would draw nothing at all.
  */
-const FALLBACK_WIDTH_PX = 640;
+const FALLBACK_WIDTH_PX = spacePx[8] * 10;
 
 /** Radius of a host node with no links, in graph units. */
 const HOST_NODE_RADIUS = 6;

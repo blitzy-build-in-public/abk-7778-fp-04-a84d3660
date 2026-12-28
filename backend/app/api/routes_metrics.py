@@ -3,9 +3,10 @@
 ``router`` carries the ``/hosts`` prefix and is mounted by ``app.main`` under
 ``/api/v1``, so the single route below answers ``/api/v1/hosts/{id}/metrics``:
 one family (``cpu``, ``mem``, ``disk`` or ``net``) of one host over a window the
-caller names, as ``{resolution, series: [{tag, points}]}`` (plan 0.7.3). The
-path parameter is spelled ``id``, the API's own spelling; its value is the
-``host_id`` of ``hosts.id``.
+caller names, as ``{resolution, series: [{field, tag, points}]}``: the plan's
+``{tag, points}`` series shape (plan 0.7.3) with the additive ``field`` member
+that carries the InfluxDB field each series plots. The path parameter is spelled
+``id``, the API's own spelling; its value is the ``host_id`` of ``hosts.id``.
 
 Three decisions belong to the server, and none of them is a request parameter.
 
@@ -34,8 +35,10 @@ Three decisions belong to the server, and none of them is a request parameter.
   tag, and merging them would draw two different measurements as one line. The
   ``tag`` map a series echoes holds the family's tag columns and nothing else —
   ``host_id`` is left out because the query is already scoped to this host, and
-  ``_field`` is left out because ``app.schemas.metrics.MetricSeries`` fixes
-  ``tag`` as the InfluxDB *tag* set of the family.
+  ``_field`` is left out of ``tag`` because ``app.schemas.metrics.MetricSeries``
+  fixes ``tag`` as the InfluxDB *tag* set of the family. The field identity is
+  published on the series' additive ``field`` member instead, which is what
+  separates the several series that share one tag tuple.
 
 A record contributes a point only when it carries a timestamp and a finite
 number. A null, a non-numeric or a NaN or infinite value is dropped instead of
@@ -214,7 +217,10 @@ def _series_from_records(family: MetricFamily, records: Iterable[object]) -> lis
     Records are grouped by ``_field``, ``host_id`` and the family's tag columns,
     and a record whose timestamp or value cannot be a point is dropped. Each
     series echoes the family's tag columns in ``tag`` and nothing else: see the
-    module docstring for why ``host_id`` and ``_field`` are not among them.
+    module docstring for why ``host_id`` and ``_field`` are not among them. The
+    group's field is published on the series' additive ``field`` member, so two
+    series sharing one tag tuple — cpu's five fields under ``cpu=cpu-total`` —
+    stay distinguishable.
 
     Points are sorted by time and series by field and tag, so a window answers
     deterministically. No records at all returns no series, which is the
@@ -236,10 +242,11 @@ def _series_from_records(family: MetricFamily, records: Iterable[object]) -> lis
         grouped.setdefault(key, []).append((moment, number))
     return [
         MetricSeries(
+            field=field,
             tag=dict(zip(tag_columns, tags, strict=True)),
             points=sorted(points, key=lambda point: point[0]),
         )
-        for (_field, _host, tags), points in sorted(grouped.items())
+        for (field, _host, tags), points in sorted(grouped.items())
     ]
 
 

@@ -430,16 +430,18 @@ export type MetricResolution = 'raw' | '5m' | '1h';
 export type SeriesPoint = [string, number];
 
 /**
- * One time series of `GET /api/v1/hosts/{id}/metrics`. `tag` echoes only the
- * family's tag columns (plan 0.4.2): `{"cpu": "cpu-total"}` for cpu,
- * `device`/`path`/`fstype` per filesystem for disk, `interface` per interface
- * for net, and `{}` for mem, the whole-host series. `host_id` is absent
- * because the read is already scoped to one host. Records are grouped per
- * `_field`, so a cpu read answers one series per field under the single
- * `cpu=cpu-total` tag, and the response carries no field name to tell them
- * apart (plan 0.7.3).
+ * One time series of `GET /api/v1/hosts/{id}/metrics`. `field` is the InfluxDB
+ * field name of the series' samples (for example `usage_idle` of cpu or
+ * `used_percent` of mem), additive to the plan's `{tag, points}` shape
+ * (plan 0.7.3): records are grouped per field, so a cpu read answers one series
+ * per field under the single `cpu=cpu-total` tag, and `field` is what tells
+ * them apart. `tag` echoes only the family's tag columns (plan 0.4.2):
+ * `{"cpu": "cpu-total"}` for cpu, `device`/`path`/`fstype` per filesystem for
+ * disk, `interface` per interface for net, and `{}` for mem, the whole-host
+ * series. `host_id` is absent because the read is already scoped to one host.
  */
 export interface MetricSeries {
+  field: string;
   tag: Record<string, string>;
   points: SeriesPoint[];
 }

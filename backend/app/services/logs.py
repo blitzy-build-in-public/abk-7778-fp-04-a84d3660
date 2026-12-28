@@ -32,15 +32,26 @@ that route or display it, and :func:`store` folds it to ``error`` before the
 column sees it. An unrecognised format falls back to ``info`` and never raises
 (plan 0.4.8).
 
-Live tail is an in-process fan-out. :func:`store` hands every stored line to the
-subscribers of ``(host_id, source_id)``; :func:`tail_frames` is the async
-generator the ``WS /api/v1/logs/tail`` router consumes, coalescing up to 200
-lines or 500 ms of wall time into one frame (plan 0.4.5). Each subscriber owns a
-bounded queue of 1,000 lines: a reader that stops draining loses its oldest lines
-and is told how many with a ``dropped`` frame, rather than growing the server's
-memory or stalling ingest. A source that is disabled or deleted ends its streams
-with one ``end`` frame whose reason is ``source removed``; the router reports
-that by calling :func:`notify_source_removed`.
+Live tail is an in-process fan-out that follows the write rather than preceding
+it. :func:`store` queues every stored line for the subscribers of ``(host_id,
+source_id)``, and a SQLAlchemy ``after_commit`` listener hands the batch over
+once the caller's transaction commits: a batch whose transaction rolls back, is
+closed or fails to commit reaches nobody, so the live tail never shows a line a
+search cannot return, and a savepoint release delivers nothing until the outer
+transaction commits. :func:`tail_frames` is the async generator the ``WS
+/api/v1/logs/tail`` router consumes, coalescing up to 200 lines or 500 ms of wall
+time into one frame (plan 0.4.5). Each subscriber owns a bounded queue of 1,000
+lines: a reader that stops draining loses its oldest lines and is told how many
+with a ``dropped`` frame, rather than growing the server's memory or stalling
+ingest. A source that is disabled or deleted ends its streams with one ``end``
+frame whose reason is ``source removed``; the router reports that by calling
+:func:`notify_source_removed`.
+
+A missing day partition is a visible state and not only a log record. The insert
+that finds none refuses the batch, records a :class:`PartitionGap` that
+:func:`partition_health` returns for ``GET /system/health`` to read, and the next
+successful insert clears it. Nothing here creates a partition on the ingest path
+or rewrites a line's timestamp to make it fit.
 
 Everything here is async, touches only the session it is handed plus module
 state, and logs no message content: a log line is the operator's data and may
@@ -57,12 +68,14 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final, NoReturn
 
-from sqlalchemy import Date, String, and_, bindparam, insert, select, text, tuple_
+from sqlalchemy import Date, String, and_, bindparam, event, insert, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session, SessionTransaction
 from sqlalchemy.sql.elements import TextClause
 
 from app.db.models import Host, LogEntry, LogSource
@@ -75,11 +88,13 @@ from app.settings import get_settings
 __all__ = [
     "LEVELS",
     "MAX_MESSAGE_BYTES",
+    "PartitionGap",
     "drop_expired",
     "ensure_partition",
     "log_sources_for_host",
     "notify_source_removed",
     "parse_level",
+    "partition_health",
     "search",
     "store",
     "subscriber_count",
@@ -231,8 +246,9 @@ _SOURCE_NOT_FOUND_MESSAGE: Final[str] = "log source not found"
 _PARTITION_MISSING_MESSAGE: Final[str] = "log partition missing"
 
 # The message PostgreSQL raises when a row's `ts` has no partition to land in.
-# The service turns it into `storage_unavailable` so the gap is visible in
-# `/system/health` instead of being lost silently (plan 0.7.3).
+# The service turns it into `storage_unavailable` and records the `PartitionGap`
+# that `partition_health()` reports, so the gap reaches `GET /system/health`
+# instead of being lost silently (plan 0.7.3).
 _MISSING_PARTITION_MARKER: Final[str] = "no partition of relation"
 
 # `SELECT ensure_log_partition(:day)` is the only way a partition is created
@@ -521,10 +537,11 @@ def _unsubscribe(host_id: str, source_id: int, queue: _SubscriberQueue) -> None:
 def _broadcast(host_id: str, source_id: int, entries: Sequence[LogEntryRead]) -> None:
     """Hand stored ``entries`` to every subscriber of the source, without blocking.
 
-    Called from :func:`store` on the ingest path, so it never awaits: an offer is
-    a ``put_nowait`` that drops the oldest line when the queue is full
-    (:func:`_offer`). One slow browser therefore loses its own oldest lines and
-    nothing else slows down.
+    Called by the ``after_commit`` listener :func:`_queue_broadcast` installs, once
+    the caller's transaction has committed, so a subscriber only ever receives rows
+    a search can return. It never awaits: an offer is a ``put_nowait`` that drops
+    the oldest line when the queue is full (:func:`_offer`), so one slow browser
+    loses its own oldest lines and nothing else slows down.
     """
     if not entries:
         return
@@ -535,6 +552,102 @@ def _broadcast(host_id: str, source_id: int, entries: Sequence[LogEntryRead]) ->
     for queue in tuple(subscribers):
         for entry in entries:
             _offer(queue, entry)
+
+
+# ``session.info`` keys the queued batches and the registration marker that keeps a
+# session which stores twice in one transaction from installing its listeners twice.
+_PENDING_TAIL_KEY: Final[str] = "fleetview_logs_pending_tail"
+_TAIL_LISTENER_KEY: Final[str] = "fleetview_logs_tail_listeners"
+
+# One batch waiting for its transaction to commit: the transaction that wrote it, the
+# host and source it belongs to, and the rows to hand to that source's subscribers.
+_PendingTailBatch = tuple[SessionTransaction, str, int, list[LogEntryRead]]
+
+
+def _queue_broadcast(
+    session: AsyncSession,
+    host_id: str,
+    source_id: int,
+    entries: Sequence[LogEntryRead],
+) -> None:
+    """Hold ``entries`` until the transaction that wrote them commits, then fan them out.
+
+    :func:`store` never commits — the caller owns the transaction — so broadcasting
+    there would push rows that a rollback, a close or a failed commit erases, and
+    the live tail would show a line no later search returns. The batch is queued
+    under the transaction that inserted it and handed to :func:`_broadcast` by the
+    session listeners registered here: ``after_commit`` drains the queue once the
+    top-level transaction has committed (a savepoint release raises the same event
+    while its outer transaction is still open and delivers nothing yet),
+    ``after_rollback`` drops the batches of the transaction it undid, and
+    ``after_transaction_end`` drops what is left when the top-level transaction ends
+    without a commit. The caller needs no second call.
+    """
+    if not entries:
+        return
+    sync_session = session.sync_session
+    owner = sync_session.get_nested_transaction() or sync_session.get_transaction()
+    if owner is None:  # pragma: no cover - the insert before this autobegan a transaction
+        return
+    pending: list[_PendingTailBatch] = sync_session.info.setdefault(_PENDING_TAIL_KEY, [])
+    pending.append((owner, host_id, source_id, list(entries)))
+    if not sync_session.info.get(_TAIL_LISTENER_KEY):
+        event.listen(sync_session, "after_commit", _broadcast_committed_tail)
+        event.listen(sync_session, "after_rollback", _forget_rolled_back_tail)
+        event.listen(sync_session, "after_transaction_end", _forget_ended_tail)
+        sync_session.info[_TAIL_LISTENER_KEY] = True
+
+
+def _broadcast_committed_tail(session: Session) -> None:
+    """Deliver every queued batch now that the transaction that wrote it committed.
+
+    A savepoint release raises ``after_commit`` while the outer transaction is still
+    open (:meth:`Session.in_nested_transaction`), so a nested commit delivers nothing
+    and leaves the queue for the top-level commit.
+    """
+    if session.in_nested_transaction():
+        return
+    pending: list[_PendingTailBatch] | None = session.info.pop(_PENDING_TAIL_KEY, None)
+    if not pending:
+        return
+    for _owner, host_id, source_id, entries in pending:
+        _broadcast(host_id, source_id, entries)
+
+
+def _forget_rolled_back_tail(session: Session) -> None:
+    """Drop the queued batches a rollback has just undone.
+
+    Rolling back the top-level transaction undoes every batch still queued; rolling
+    back a savepoint undoes only the batches written inside it, so a batch the outer
+    transaction is still holding is delivered when it commits.
+    """
+    rolled_back = session.get_nested_transaction() or session.get_transaction()
+    pending: list[_PendingTailBatch] | None = session.info.get(_PENDING_TAIL_KEY)
+    if rolled_back is None or not pending:
+        return
+    pending[:] = [batch for batch in pending if not _is_within(batch[0], rolled_back)]
+
+
+def _forget_ended_tail(session: Session, transaction: SessionTransaction) -> None:
+    """Forget anything still queued when the top-level transaction ends.
+
+    A savepoint ends inside its transaction (``transaction.parent`` is not ``None``)
+    and leaves the queue alone; the top-level transaction ending without a commit —
+    a rollback, a close or a commit that failed — delivers nothing.
+    """
+    if transaction.parent is not None:
+        return
+    session.info.pop(_PENDING_TAIL_KEY, None)
+
+
+def _is_within(transaction: SessionTransaction, ancestor: SessionTransaction) -> bool:
+    """Return whether ``transaction`` is ``ancestor`` or a savepoint nested inside it."""
+    current: SessionTransaction | None = transaction
+    while current is not None:
+        if current is ancestor:
+            return True
+        current = current.parent
+    return False
 
 
 def notify_source_removed(host_id: str, source_id: int) -> int:
@@ -784,15 +897,22 @@ async def store(
     the day it was written (:func:`_line_timestamp`). A message longer than
     :data:`MAX_MESSAGE_BYTES` is truncated with a marker and ``message_size``
     records the bytes actually stored. When a line's instant has no partition to
-    land in, the insert fails: that is logged loudly and
-    raised as ``storage_unavailable`` so the operator sees a partition gap in
-    ``/system/health`` instead of a batch that vanished — the timestamp is never
-    rewritten to make the row fit, because a line filed under the wrong day is
-    worse than one that is visibly missing.
+    land in, the insert fails: that is logged loudly, recorded for
+    :func:`partition_health` and raised as ``storage_unavailable`` so the operator
+    sees a partition gap in ``GET /system/health`` instead of a batch that vanished
+    — the timestamp is never rewritten to make the row fit, because a line filed
+    under the wrong day is worse than one that is visibly missing.
 
     The caller owns the transaction, as everywhere in ``app.services``: this
     method executes the insert and never commits. A failure leaves the
     transaction aborted for the caller to roll back.
+
+    Live tail delivery waits for that commit. The batch is queued on the session
+    (:func:`_queue_broadcast`) and handed to the subscribers of ``(host_id,
+    source_id)`` once the caller commits, so the live tail never shows a line a
+    search cannot return: a transaction that rolls back, is closed or fails to
+    commit delivers nothing, and a savepoint release delivers nothing until the
+    outer transaction commits. The caller commits once; no second call is needed.
     """
     host_id = _host_identifier(host)
     source_name = await _resolve_source(session, host_id, source_id)
@@ -840,7 +960,7 @@ async def store(
             identifiers, prepared, strict=False
         )
     ]
-    _broadcast(host_id, source_id, entries)
+    _queue_broadcast(session, host_id, source_id, entries)
     logger.debug(
         "stored %d log lines host_id=%s source_id=%s",
         len(values),
@@ -875,6 +995,12 @@ async def _insert_lines(
     ``RETURNING id`` is what lets the tail fan-out hand subscribers rows with the
     identifiers a later search would return, so a dashboard can de-duplicate a
     line it received live against the same line in a search result.
+
+    A missing day partition is refused rather than worked around: no partition is
+    created here and no timestamp is rewritten to make the row fit. The refusal is
+    logged at ERROR and recorded as a :class:`PartitionGap` that
+    :func:`partition_health` returns for ``GET /system/health`` to read; the next
+    insert that succeeds clears it again.
     """
     statement = insert(LogEntry).returning(LogEntry.id)
     try:
@@ -889,12 +1015,90 @@ async def _insert_lines(
             source_id,
             getattr(exc, "orig", exc),
         )
+        _record_partition_gap(host_id, source_id, values)
         raise AppError(
             code=ErrorCode.storage_unavailable,
             message=_PARTITION_MISSING_MESSAGE,
             status_code=503,
         ) from exc
-    return [int(identifier) for identifier in result.scalars().all()]
+    identifiers = [int(identifier) for identifier in result.scalars().all()]
+    _clear_partition_gap()
+    return identifiers
+
+
+# --------------------------------------------------------------------------- partition health
+#
+# A missing day partition is an operational state, not only an ERROR record: the
+# partition maintenance worker creates tomorrow's partition ahead of midnight
+# (plan 0.7.4), and when a batch still finds none, whoever answers
+# `GET /system/health` has to be able to say so without reading the application
+# log. Module state by design: the insert path and the health route run in the
+# same single process (plan 0.9.2), the assumption the tail fan-out already makes.
+
+
+@dataclass(frozen=True, slots=True)
+class PartitionGap:
+    """The last insert the log store refused because a day partition was missing.
+
+    ``host_id`` and ``source_id`` name the batch's source, ``days`` the UTC days
+    its instants fall on, oldest first — the missing partition is one of them —
+    ``lines`` how many lines were refused, and ``detected_at`` the aware UTC
+    instant the refusal was recorded.
+    """
+
+    host_id: str
+    source_id: int
+    days: tuple[date, ...]
+    lines: int
+    detected_at: datetime
+
+
+# The last refusal, or ``None`` once an insert succeeds again.
+_last_partition_gap: PartitionGap | None = None
+
+
+def partition_health() -> PartitionGap | None:
+    """Return the partition gap blocking the store's latest insert, or ``None``.
+
+    ``GET /system/health`` reads this to report a missing day partition without an
+    operator having to grep the application log: a non-``None`` answer names the
+    host and source whose batch was refused, the UTC days its instants fall on
+    (oldest first, the missing partition among them), how many lines were refused
+    and when. The next insert that succeeds clears it, so this answers "is the
+    store's latest insert blocked on a missing partition?", not a history of every
+    gap; the ERROR record :func:`_insert_lines` logs is the trail.
+    """
+    return _last_partition_gap
+
+
+def _partition_gap_days(values: Sequence[Mapping[str, Any]]) -> tuple[date, ...]:
+    """Return the UTC days a refused batch's instants fall on, oldest first."""
+    days: set[date] = set()
+    for row in values:
+        moment = row.get("ts")
+        if isinstance(moment, datetime):
+            days.add((moment.astimezone(UTC) if moment.tzinfo is not None else moment).date())
+    return tuple(sorted(days))
+
+
+def _record_partition_gap(
+    host_id: str, source_id: int, values: Sequence[Mapping[str, Any]]
+) -> None:
+    """Record the batch a missing day partition refused, for :func:`partition_health`."""
+    global _last_partition_gap
+    _last_partition_gap = PartitionGap(
+        host_id=host_id,
+        source_id=source_id,
+        days=_partition_gap_days(values),
+        lines=len(values),
+        detected_at=_utc_now(),
+    )
+
+
+def _clear_partition_gap() -> None:
+    """Forget the last gap: the store's latest insert landed in a partition."""
+    global _last_partition_gap
+    _last_partition_gap = None
 
 
 # --------------------------------------------------------------------------- search

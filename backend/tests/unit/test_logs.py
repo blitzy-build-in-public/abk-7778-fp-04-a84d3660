@@ -18,12 +18,17 @@ a real sleep:
   clamping the page, paging on ``(ts, id)`` and answering an empty page for a
   query that matched nothing; ``drop_expired`` dropping only validated
   ``log_entries_YYYYMMDD`` partitions older than the window and refusing anything
-  else; the tail fan-out, its bounded queue, its drop accounting, its 200-line /
-  500 ms batching with an injected clock and sleeper, and its end frame.
+  else; the tail fan-out, its commit-deferred delivery through real SQLAlchemy
+  session events (nothing on rollback, nothing on a savepoint release until the
+  outer commit, both batches in order on one commit), its bounded queue, its drop
+  accounting, its 200-line / 500 ms batching with an injected clock and sleeper,
+  and its end frame; and the partition-gap signal ``partition_health`` reports and
+  the next successful insert clears.
 
-The autouse fixture clears the module's subscriber registry so no stream can leak
-between tests. :func:`_settings` builds the configuration ``drop_expired`` reads
-its default retention window from, the same way the other unit suites do.
+The autouse fixture clears the module's subscriber registry and the recorded
+partition gap so nothing can leak between tests. :func:`_settings` builds the
+configuration ``drop_expired`` reads its default retention window from, the same
+way the other unit suites do.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from app.db.models import Host
 from app.schemas.common import AppError, ErrorCode
@@ -56,11 +62,13 @@ NGINX_LINE = '192.0.2.1 - - [04/May/2026] "GET / HTTP/1.1" 200 12'
 
 
 @pytest.fixture(autouse=True)
-def _empty_subscribers() -> Iterator[None]:
-    """Start every test with no tail subscribers registered."""
+def _clean_module_state() -> Iterator[None]:
+    """Start every test with no tail subscribers registered and no recorded partition gap."""
     logs._tail_subscribers.clear()
+    logs._last_partition_gap = None
     yield
     logs._tail_subscribers.clear()
+    logs._last_partition_gap = None
 
 
 def _settings(**overrides: object) -> Settings:
@@ -120,7 +128,9 @@ class _FakeSession:
     """A session double that records what ``store`` executed.
 
     ``execute(statement, parameters)`` with parameters is the bulk insert; without
-    them it is the source lookup, whose single row the test decides.
+    them it is the source lookup, whose single row the test decides. ``sync_session``
+    is a real unbound :class:`~sqlalchemy.orm.Session`, so the post-commit fan-out
+    runs on the genuine SQLAlchemy events rather than an imitation of them.
     """
 
     def __init__(
@@ -133,6 +143,7 @@ class _FakeSession:
         self.source_row = source_row
         self.error = error
         self.identifiers = identifiers
+        self.sync_session = Session()
         self.inserts: list[list[dict[str, Any]]] = []
         self.selects: list[Any] = []
 
@@ -493,21 +504,122 @@ async def test_store_truncates_a_line_over_the_byte_cap_before_it_reaches_the_co
     assert row["message_size"] == logs.MAX_MESSAGE_BYTES
 
 
+def _drained(queue: logs._SubscriberQueue) -> list[LogEntryRead]:
+    """Return every line currently queued for a tail subscriber and leave the queue empty."""
+    lines: list[LogEntryRead] = []
+    while not queue.empty():
+        item = queue.get_nowait()
+        if isinstance(item, LogEntryRead):
+            lines.append(item)
+    return lines
+
+
 async def test_store_hands_the_stored_lines_to_tail_subscribers() -> None:
-    """A subscriber receives the rows with the identifiers the insert assigned."""
+    """A subscriber receives the rows on the caller's commit, with the insert's identifiers."""
     queue = logs._subscribe(HOST_ID, SOURCE_ID)
     session = _FakeSession(source_row=SOURCE_ROW)
+    session.sync_session.begin()
 
     stored = await logs.store(
         session, HOST_ID, SOURCE_ID, [_line("first"), _line("second")], now=NOW
     )
 
     assert stored == 2
-    received = [queue.get_nowait(), queue.get_nowait()]
+    assert _drained(queue) == []
+
+    session.sync_session.commit()
+
+    received = _drained(queue)
     assert [item.message for item in received] == ["first", "second"]
     assert [item.id for item in received] == [1, 2]
     assert all(item.source == "app" for item in received)
     assert all(item.host_id == HOST_ID for item in received)
+
+
+async def test_store_broadcasts_nothing_when_the_caller_rolls_back() -> None:
+    """A rolled-back batch never reaches a live tail reader."""
+    queue = logs._subscribe(HOST_ID, SOURCE_ID)
+    session = _FakeSession(source_row=SOURCE_ROW)
+    session.sync_session.begin()
+
+    await logs.store(session, HOST_ID, SOURCE_ID, [_line("undone")], now=NOW)
+    session.sync_session.rollback()
+
+    assert _drained(queue) == []
+
+
+async def test_store_broadcasts_nothing_when_the_session_closes_without_committing() -> None:
+    """A session closed before its transaction commits delivers nothing."""
+    queue = logs._subscribe(HOST_ID, SOURCE_ID)
+    session = _FakeSession(source_row=SOURCE_ROW)
+    session.sync_session.begin()
+
+    await logs.store(session, HOST_ID, SOURCE_ID, [_line("undone")], now=NOW)
+    session.sync_session.close()
+
+    assert _drained(queue) == []
+
+
+async def test_store_holds_a_savepoint_batch_until_the_outer_transaction_commits() -> None:
+    """Releasing a savepoint is not the commit: the outer commit is what delivers."""
+    queue = logs._subscribe(HOST_ID, SOURCE_ID)
+    session = _FakeSession(source_row=SOURCE_ROW)
+    session.sync_session.begin()
+    savepoint = session.sync_session.begin_nested()
+
+    await logs.store(session, HOST_ID, SOURCE_ID, [_line("nested")], now=NOW)
+    savepoint.commit()
+
+    assert _drained(queue) == []
+
+    session.sync_session.commit()
+
+    assert [item.message for item in _drained(queue)] == ["nested"]
+
+
+async def test_store_drops_a_batch_whose_savepoint_rolled_back() -> None:
+    """Rolling back a savepoint undoes its batch, so the outer commit delivers nothing."""
+    queue = logs._subscribe(HOST_ID, SOURCE_ID)
+    session = _FakeSession(source_row=SOURCE_ROW)
+    session.sync_session.begin()
+    savepoint = session.sync_session.begin_nested()
+
+    await logs.store(session, HOST_ID, SOURCE_ID, [_line("undone")], now=NOW)
+    savepoint.rollback()
+    session.sync_session.commit()
+
+    assert _drained(queue) == []
+
+
+async def test_a_rolled_back_savepoint_drops_only_the_batch_written_inside_it() -> None:
+    """A batch the outer transaction still holds is delivered when that transaction commits."""
+    queue = logs._subscribe(HOST_ID, SOURCE_ID)
+    session = _FakeSession(source_row=SOURCE_ROW)
+    session.sync_session.begin()
+
+    await logs.store(session, HOST_ID, SOURCE_ID, [_line("kept")], now=NOW)
+    savepoint = session.sync_session.begin_nested()
+    await logs.store(session, HOST_ID, SOURCE_ID, [_line("undone")], now=NOW)
+    savepoint.rollback()
+    session.sync_session.commit()
+
+    assert [item.message for item in _drained(queue)] == ["kept"]
+
+
+async def test_two_store_calls_in_one_transaction_broadcast_both_batches_in_order() -> None:
+    """One commit delivers every batch queued in the transaction, in the order stored."""
+    queue = logs._subscribe(HOST_ID, SOURCE_ID)
+    session = _FakeSession(source_row=SOURCE_ROW)
+    session.sync_session.begin()
+
+    await logs.store(session, HOST_ID, SOURCE_ID, [_line("first-a"), _line("first-b")], now=NOW)
+    await logs.store(session, HOST_ID, SOURCE_ID, [_line("second-a")], now=NOW)
+    assert _drained(queue) == []
+
+    session.sync_session.commit()
+
+    assert [item.message for item in _drained(queue)] == ["first-a", "first-b", "second-a"]
+    assert _drained(queue) == []
 
 
 async def test_store_warns_when_the_database_returns_fewer_identifiers(
@@ -573,6 +685,65 @@ def test_host_identifier_refuses_an_empty_value() -> None:
     with pytest.raises(AppError) as caught:
         logs._host_identifier(SimpleNamespace(id="", name="web-1"))
     assert caught.value.code is ErrorCode.validation_error
+
+
+# --------------------------------------------------------------------------- partition health
+
+
+def test_partition_health_is_none_until_an_insert_finds_no_partition() -> None:
+    """A store that has never hit a missing partition reports no gap."""
+    assert logs.partition_health() is None
+
+
+async def test_partition_health_names_the_gap_a_missing_partition_created(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gap carries the host, source, UTC days, line count and detection instant."""
+    monkeypatch.setattr(logs, "_utc_now", lambda: NOW)
+    error = IntegrityError(
+        "INSERT INTO log_entries", {}, Exception('no partition of relation "log_entries" found')
+    )
+    session = _FakeSession(source_row=SOURCE_ROW, error=error)
+    lines = [
+        _line("later day", ts=datetime(2026, 6, 2, 0, 0, 1, tzinfo=UTC)),
+        _line("first day, late", ts=datetime(2026, 6, 1, 23, 59, 59, tzinfo=UTC)),
+        _line("first day, early", ts=datetime(2026, 6, 1, 9, 0, tzinfo=UTC)),
+    ]
+
+    with pytest.raises(AppError) as caught:
+        await logs.store(session, HOST_ID, SOURCE_ID, lines, now=NOW)
+
+    assert caught.value.code is ErrorCode.storage_unavailable
+    gap = logs.partition_health()
+    assert gap is not None
+    assert gap.host_id == HOST_ID
+    assert gap.source_id == SOURCE_ID
+    assert gap.days == (date(2026, 6, 1), date(2026, 6, 2))
+    assert gap.lines == 3
+    assert gap.detected_at == NOW
+    assert gap.detected_at.utcoffset() == timedelta(0)
+
+
+async def test_partition_health_is_cleared_by_the_next_successful_insert() -> None:
+    """The next insert that lands clears the gap, so the signal answers "is it blocked now"."""
+    missing = IntegrityError(
+        "INSERT INTO log_entries", {}, Exception('no partition of relation "log_entries" found')
+    )
+    with pytest.raises(AppError):
+        await logs.store(
+            _FakeSession(source_row=SOURCE_ROW, error=missing),
+            HOST_ID,
+            SOURCE_ID,
+            [_line("refused", ts=datetime(2026, 6, 1, 9, 0, tzinfo=UTC))],
+            now=NOW,
+        )
+    assert logs.partition_health() is not None
+
+    await logs.store(
+        _FakeSession(source_row=SOURCE_ROW), HOST_ID, SOURCE_ID, [_line("stored")], now=NOW
+    )
+
+    assert logs.partition_health() is None
 
 
 # --------------------------------------------------------------------------- search

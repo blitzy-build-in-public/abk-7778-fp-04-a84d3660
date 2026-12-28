@@ -15,10 +15,17 @@ here restates any of them.
 
 This is one of the few routers that owns its own writes. Plan 0.7.1 defines no
 session or auth service module, so a handler here does its whole job: schema
-validation, one row read, one row insert or update, one JWT or argon2 call, the
-cookie, and the two service calls logout makes (the user's outstanding WebSocket
-tickets are revoked and their sockets closed, plan 0.4.5). No rule about roles, hosts
-or alerts lives in this file.
+validation, the row reads and writes of its own session change (one insert for a login,
+a guarded revoke plus one insert for a rotation, a revoke for a logout), one JWT call,
+the argon2id calls it needs handed to a worker thread, the cookie, and the two service
+calls
+logout makes (the user's outstanding WebSocket tickets are revoked and their sockets
+closed, plan 0.4.5). No rule about roles, hosts or alerts lives in this file.
+
+The argon2id work a handler needs is handed to the default thread pool
+(``asyncio.to_thread``) rather than run on the loop: one digest holds a thread for tens
+of milliseconds and 64 MiB of memory, and no other request, browser socket or agent
+report should wait behind it (plan 0.14.1, "no blocking calls on the event loop").
 
 Four decisions a reader would otherwise reasonably take the other way:
 
@@ -49,13 +56,14 @@ No user rules govern this file (plan 0.12 records that none were provided).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from datetime import UTC, datetime
 from typing import Any, Final
 
 from fastapi import APIRouter, Depends, Request, Response
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -260,9 +268,10 @@ async def _issue_session(
     will pair it with. ``sessions.id`` is a database identity, so that id only exists
     once the INSERT has returned it; the row is therefore inserted with a fresh random
     placeholder and the real argon2id digest is written over it a moment later, still
-    inside the caller's transaction, which no other statement can observe. A placeholder
-    that is not an argon2id encoding also verifies as nothing, so even a hypothetical
-    reader holding it could not authenticate with it.
+    inside the caller's transaction, which no other statement can observe. That digest is
+    computed in the default thread pool, so the insert does not hold the event loop while
+    argon2 runs. A placeholder that is not an argon2id encoding also verifies as nothing,
+    so even a hypothetical reader holding it could not authenticate with it.
 
     The caller commits: login writes the account's ``last_login_at`` in the same
     transaction, and refresh revokes the presented row in it, so a rotation is atomic.
@@ -278,7 +287,9 @@ async def _issue_session(
     session.add(row)
     await session.flush()
     secret = create_refresh_token(row.id)
-    row.refresh_hash = hash_password(secret)
+    # The digest is argon2id over the secret, handed to the default thread pool so minting
+    # a session does not hold the event loop for the tens of milliseconds it costs.
+    row.refresh_hash = await asyncio.to_thread(hash_password, secret)
     return row, secret
 
 
@@ -349,15 +360,19 @@ async def login(
     The session row and the account's ``last_login_at`` are one transaction, committed
     before the access token is minted, so a token is never issued for a session that
     failed to persist.
+
+    The password verification and the new session's digest both run in the default thread
+    pool, so a login spends its argon2id work without holding the event loop every other
+    request and socket shares (plan 0.14.1).
     """
     now = _utcnow()
     user = await _lookup_user(session, payload.email)
     if user is None:
         # Spend the argon2id work a real account would before refusing, so the response
         # time does not tell the caller that the address is unknown.
-        verify_password(payload.password, _ABSENT_ACCOUNT_DIGEST)
+        await asyncio.to_thread(verify_password, payload.password, _ABSENT_ACCOUNT_DIGEST)
         raise _invalid_credentials()
-    if not verify_password(payload.password, user.password_hash):
+    if not await asyncio.to_thread(verify_password, payload.password, user.password_hash):
         raise _invalid_credentials()
     # Checked after the password so that a deactivated account costs what a wrong
     # password costs and answers identically.
@@ -397,10 +412,20 @@ async def refresh(
     access token has expired, so requiring a bearer token here would make the rotation
     unreachable.
 
-    Rotation is unconditional. The presented row is revoked in the same transaction that
-    inserts its successor, so presenting the same cookie twice fails the second time --
-    that refusal is the theft signal plan 0.7.2's design provides, and it is logged with
-    the session id and the reason a cookie was refused.
+    Each cookie is good for exactly one rotation, and the revoke is a claim rather than a
+    plain write. The presented row is revoked by a guarded ``UPDATE sessions SET revoked_at
+    = :now WHERE id = :id AND revoked_at IS NULL RETURNING id``: two refreshes presenting
+    the same cookie at once both pass the ``revoked_at`` check on the snapshot they read,
+    and PostgreSQL then admits exactly one of them through the guard -- the other matches no
+    row once the winner commits and is refused. The successor is inserted in the same
+    transaction as that claim, so a rotation either revokes and mints together or does
+    neither, and presenting the same cookie twice fails the second time: that refusal is the
+    theft signal plan 0.7.2's design provides, logged with the session id and the reason a
+    cookie was refused.
+
+    The secret is verified against the stored digest and the successor's digest is minted
+    in the default thread pool, so the argon2id work a rotation costs never holds the event
+    loop (plan 0.14.1).
     """
     raw_cookie = request.cookies.get(REFRESH_COOKIE_NAME)
     if not raw_cookie:
@@ -426,10 +451,23 @@ async def refresh(
         raise _refresh_refused("revoked session", session_id=session_id)
     if _as_utc(session_row.expires_at) <= now:
         raise _refresh_refused("expired session", session_id=session_id)
-    if not verify_password(secret, session_row.refresh_hash):
+    if not await asyncio.to_thread(verify_password, secret, session_row.refresh_hash):
         raise _refresh_refused("cookie does not match", session_id=session_id)
     if not user.is_active:
         raise _refresh_refused("deactivated account", session_id=session_id)
+
+    # The row read above is a snapshot, so two requests presenting one cookie can both find
+    # ``revoked_at`` null. The guarded claim is what decides between them: under READ
+    # COMMITTED the loser waits on the winner's row lock, re-checks the predicate once the
+    # winner commits, matches nothing and is refused before a successor is minted.
+    claimed = await session.execute(
+        update(SessionRow)
+        .where(SessionRow.id == session_id, SessionRow.revoked_at.is_(None))
+        .values(revoked_at=now)
+        .returning(SessionRow.id)
+    )
+    if claimed.scalar_one_or_none() is None:
+        raise _refresh_refused("replayed session", session_id=session_id)
 
     rotated, rotated_secret = await _issue_session(
         session,
@@ -438,7 +476,6 @@ async def refresh(
         ip=session_row.ip,
         now=now,
     )
-    session_row.revoked_at = now
     await session.commit()
 
     access_token, expires_in = create_access_token(user.id, user.role)

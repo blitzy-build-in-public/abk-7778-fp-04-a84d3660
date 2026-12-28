@@ -561,22 +561,44 @@ def test_the_reference_validator_reraises_the_allowlist_rule_as_a_value_error() 
 
 
 @pytest.mark.parametrize(
-    ("payload", "line"),
+    ("payload", "line", "reason"),
     [
-        ({"type": "log", "line": "GET / 200"}, "GET / 200"),
-        ({"type": "log", "line": ""}, ""),
-        ({"type": "log"}, None),
-        ({"type": "end"}, None),
-        ({"type": "end", "line": None}, None),
+        ({"type": "log", "line": "GET / 200"}, "GET / 200", None),
+        ({"type": "log", "line": ""}, "", None),
+        ({"type": "log"}, None, None),
+        ({"type": "end"}, None, None),
+        ({"type": "end", "line": None}, None, None),
+        ({"type": "end", "reason": "container stopped"}, None, "container stopped"),
     ],
 )
 def test_container_log_frame_accepts_the_log_and_end_shapes(
-    payload: dict[str, object], line: str | None
+    payload: dict[str, object], line: str | None, reason: str | None
 ) -> None:
     frame = ContainerLogFrame.model_validate(payload)
 
-    assert frame.line == line
-    assert frame.model_dump() == {"type": payload["type"], "line": line}
+    assert (frame.line, frame.reason) == (line, reason)
+    assert frame.model_dump() == {"type": payload["type"], "line": line, "reason": reason}
+
+
+def test_container_log_frame_round_trips_the_end_frame_reason() -> None:
+    """The ``end`` frame's ``reason`` survives JSON as the drawer parses it."""
+    frame = ContainerLogFrame(type="end", reason="container stopped")
+    dumped = frame.model_dump_json()
+
+    assert json.loads(dumped) == {
+        "type": "end",
+        "line": None,
+        "reason": "container stopped",
+    }
+    assert ContainerLogFrame.model_validate_json(dumped) == frame
+
+
+@pytest.mark.parametrize("reason", [1, ["container stopped"], {"reason": "x"}, True])
+def test_container_log_frame_refuses_a_non_string_reason(reason: object) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerLogFrame.model_validate({"type": "end", "reason": reason})
+
+    assert _errors(excinfo) == [("string_type", ("reason",), _STR_TYPE)]
 
 
 def test_container_log_frame_declares_no_cross_field_rule_on_line() -> None:

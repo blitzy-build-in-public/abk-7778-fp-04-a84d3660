@@ -199,14 +199,25 @@ class ContainerLogFrame(BaseModel):
     """One server-to-browser frame on ``WS /api/v1/hosts/{id}/containers/{cid}/logs``.
 
     A ``log`` frame carries one line of the container's output as the daemon
-    emitted it, never interpreted. An ``end`` frame always carries ``line=None``,
-    and the socket closes with code ``1000`` after it (plan 0.7.3).
+    emitted it, never interpreted. An ``end`` frame carries ``line=None`` and
+    the ``reason`` the stream closed, and the socket closes with code ``1000``
+    after it (plan 0.7.3).
+
+    ``reason`` is additive to the frame shape plan 0.7.3 prints
+    (``{type:"log", line}``), mirroring ``LogTailFrame`` in
+    :mod:`app.schemas.logs`. It is what the dashboard's ``ContainerLogFrame``
+    end variant declares and ``ContainerLogDrawer`` reads to word its close
+    sentence, falling back to the generic sentence when a frame carries no
+    reason.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["log", "end"]
     line: str | None = None
+    # Why an `end` frame closed the stream, e.g. "container stopped"; None on
+    # every `log` frame and on an `end` frame whose emitter named none.
+    reason: str | None = None
 
 
 class ImagePullFrame(BaseModel):

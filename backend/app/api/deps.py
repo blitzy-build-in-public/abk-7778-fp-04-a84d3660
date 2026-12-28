@@ -39,11 +39,14 @@ reasonably expect the opposite:
 * The refresh cookie's name is declared once, in :mod:`app.security.jwt`, and
   re-exported here as :data:`REFRESH_COOKIE_NAME`; the browser socket paths therefore
   depend on that cookie being sent to ``/api/v1`` (see :func:`_socket_user`).
-* :func:`_deny` refuses a handshake by raising :class:`WebSocketException` rather than
-  calling ``websocket.close()`` itself: Starlette's exception middleware turns that
-  exception into the close frame with the given code and reason, and a manual close
-  first would make the framework's own handler raise ``WebSocketDisconnected`` on top
-  of a refusal that had already succeeded.
+* :func:`_deny` accepts the handshake before it raises :class:`WebSocketException` and
+  never calls ``websocket.close()`` itself. A browser is told an application close code
+  only on an established socket: a close sent while the socket is still connecting is
+  the server's refusal of the upgrade, which uvicorn answers with an HTTP ``403`` that
+  the browser reports as ``1006``. Accepting first lets Starlette's exception middleware
+  send the one close frame carrying the documented ``4401``, ``4403`` or ``4408``; a
+  manual close would leave that handler sending a second one, which the ASGI server
+  refuses with ``RuntimeError``.
 * A rate-limited request answers ``429`` with the wait in ``details["retry_after"]``.
   The dependency raises the limiter's :class:`~app.schemas.common.AppError` unchanged
   and the application's single ``AppError`` handler maps that detail onto the
@@ -66,6 +69,7 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import WebSocketException
+from starlette.websockets import WebSocketState
 
 from app.db.models import Host, HostStatus, HostToken, User
 from app.db.models import Session as SessionRow
@@ -536,16 +540,23 @@ def rate_limit(
 async def _deny(websocket: WebSocket, code: int, reason: str) -> NoReturn:
     """Refuse a browser socket handshake with the documented close ``code``.
 
-    The refusal is raised as :class:`starlette.exceptions.WebSocketException` rather
-    than sent as ``await websocket.close(...)``: Starlette's exception middleware
-    answers that exception by sending the close frame with this exact code and reason,
-    while a manual close first would leave the framework's handler raising
-    ``WebSocketDisconnected`` ("Cannot call send once a close message has been sent")
-    on top of a refusal that had already gone through. Because the dependency runs
-    before ``accept()``, the socket is still in its connecting state, so the ASGI server
-    rejects the upgrade — the client sees an HTTP 403 for the handshake — and ``code``
-    is the value carried in the close frame that plan 0.7.3 documents as the refusal of
-    a missing, expired or foreign ticket.
+    The handshake is accepted before the refusal is raised. A browser receives an
+    application close code only on an established WebSocket: a ``websocket.close`` sent
+    while the socket is still connecting is how the ASGI server refuses the upgrade, so
+    uvicorn answers the handshake with HTTP ``403`` and the browser reports a failed
+    connection (close code ``1006``) instead of the ``4401``, ``4403`` or ``4408`` that
+    plan 0.7.3 documents. Accepting the socket first puts it past that point, so the
+    close frame carrying ``code`` and ``reason`` reaches the client and a browser can
+    tell a refused ticket from a dropped connection.
+
+    The close frame itself is left to Starlette: the refusal is raised as
+    :class:`starlette.exceptions.WebSocketException`, and the exception middleware
+    answers it with exactly one ``websocket.close`` carrying this code and reason.
+    Sending ``await websocket.close(...)`` here instead would make the framework's
+    handler send a second close on top of a refusal that had already gone through, and
+    the ASGI server raises ``RuntimeError`` for a second close message. A client that
+    vanished mid-handshake makes the accept raise, which the server treats as a
+    disconnected connection.
 
     ``reason`` is fixed text written by the caller, never a ticket value, a cookie or a
     header: it is logged and carried on the close frame. The socket's own path is
@@ -558,6 +569,8 @@ async def _deny(websocket: WebSocket, code: int, reason: str) -> NoReturn:
         code,
         reason,
     )
+    if websocket.client_state is WebSocketState.CONNECTING:
+        await websocket.accept()
     raise WebSocketException(code=code, reason=reason)
 
 
@@ -597,9 +610,9 @@ async def _socket_user(websocket: WebSocket, session: AsyncSession) -> User | No
     ``routes_auth`` sets must be valid for ``/api/v1`` and not only for
     ``/api/v1/auth``.
 
-    Verification is synchronous, as it is on the login route:
-    :mod:`app.security.passwords` documents argon2id as deliberate CPU work rather than
-    a coroutine, and a socket is opened once per session.
+    Verification is synchronous here: :mod:`app.security.passwords` documents argon2id
+    as deliberate CPU work rather than a coroutine, and a socket is opened once per
+    session.
     """
     cookie = websocket.cookies.get(REFRESH_COOKIE_NAME)
     if not cookie:
@@ -683,8 +696,11 @@ def ticket_dependency(
 ) -> Callable[..., Awaitable[Ticket]]:
     """Return the dependency authenticating a browser socket by its single-use ticket.
 
-    The returned dependency runs before ``accept()`` and, on any refusal, closes the
-    handshake without accepting it (see :func:`_deny`). In order:
+    The returned dependency runs before the route's ``accept()``. On any refusal it
+    accepts the handshake and closes the socket with the documented code, so the browser
+    receives ``4401``, ``4403`` or ``4408`` rather than a failed upgrade (see
+    :func:`_deny`); on success the socket is still connecting when the route accepts it.
+    In order:
 
     1. The caller is identified from the refresh cookie on the handshake
        (:func:`_socket_user`); a missing or invalid cookie is ``4401``.

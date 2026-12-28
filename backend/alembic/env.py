@@ -4,10 +4,14 @@
 container's entrypoint (plan 0.4.1) and the only path that creates or changes the
 PostgreSQL schema; ``backend/alembic/versions/*`` holds the DDL itself.
 
-The DSN comes from :func:`app.settings.get_settings` and nowhere else.
-``backend/alembic.ini`` is committed to the repository, so it carries neither
-``sqlalchemy.url`` nor a credential, and ``app.settings`` is the one place that
-validates and redacts the database URL (plan 0.4.7).
+The DSN comes from :func:`app.settings.database_url_from_env` and nowhere else.
+A schema migration needs that one variable alone, so this module never builds
+the whole :class:`app.settings.Settings`: the JWT secret, the agent-token pepper
+and the InfluxDB coordinates it would demand are values a migration never reads,
+and a one-off ``alembic upgrade head`` against a restored database carries no
+more than the DSN. ``backend/alembic.ini`` is committed to the repository, so it
+carries neither ``sqlalchemy.url`` nor a credential, and ``app.settings`` is the
+one place that validates and redacts the database URL (plan 0.4.7).
 :attr:`app.db.models.Base.metadata` is the target metadata, so ``alembic check``
 compares the ORM entities against the migrated database in either direction.
 
@@ -25,10 +29,11 @@ from logging.config import fileConfig
 import sqlalchemy as sa
 from alembic import context
 from sqlalchemy.engine import Connection
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
-from app.db import session as db_session
 from app.db.models import Base
-from app.settings import Settings, get_settings, redact
+from app.settings import database_url_from_env, redact
 
 config = context.config
 target_metadata = Base.metadata
@@ -38,32 +43,6 @@ if config.config_file_name is not None:
     # in the entrypoint's process before uvicorn starts, and the ini's logging
     # block must not silence the loggers already configured there.
     fileConfig(config.config_file_name, disable_existing_loggers=False)
-
-
-def _async_dsn(settings: Settings) -> str:
-    """Return ``settings.database_url`` with the asyncpg driver selected.
-
-    ``Settings`` already refuses any scheme other than ``postgresql+asyncpg``,
-    and :func:`app.db.session._async_dsn` performs the same rewrite for the
-    application's own engine. Repeating the two-line normalisation keeps this
-    environment independent of which of the two runs first, and guarantees a
-    plain ``postgres://`` value never reaches an async engine, which would fail
-    on the first connection instead of here.
-    """
-    dsn = settings.database_url.strip()
-    scheme, separator, remainder = dsn.partition("://")
-    if separator and remainder and scheme.lower() in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    return dsn
-
-
-_dsn = _async_dsn(get_settings())
-
-# alembic.ini is read by configparser, where "%" opens an interpolation
-# directive and a URL-encoded password routinely contains one: storing the value
-# unescaped raises InterpolationSyntaxError before any connection is attempted.
-# Only the Config holds the escaped form; the runners below use the raw DSN.
-config.set_main_option("sqlalchemy.url", _dsn.replace("%", "%%"))
 
 
 def _partition_children(connection: Connection) -> frozenset[str]:
@@ -146,7 +125,7 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
-def run_migrations_offline() -> None:
+def run_migrations_offline(dsn: str) -> None:
     """Emit the migrations as SQL for ``alembic upgrade head --sql``.
 
     Nothing connects: the URL is passed so Alembic picks the PostgreSQL dialect
@@ -155,7 +134,7 @@ def run_migrations_offline() -> None:
     or password.
     """
     context.configure(
-        url=_dsn,
+        url=dsn,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -168,35 +147,44 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-async def run_async_migrations() -> None:
-    """Apply the migrations online, on the application's own engine.
+async def run_async_migrations(dsn: str) -> None:
+    """Apply the migrations online on an engine built here for the run.
 
-    The engine is :func:`app.db.session.get_engine` — the one process-wide engine
-    the API, the workers and the CLI share — rather than a second engine built
-    here, so one module owns the driver, the pool and the DSN normalisation and a
-    migration cannot connect with a configuration the application would reject.
-    Disposing in ``finally`` releases the migration connection whether the run
-    succeeded or raised, so nothing is left open when uvicorn starts in the same
-    container (plan 0.4.1).
+    The engine comes from the migration DSN with :class:`sqlalchemy.pool.NullPool`
+    rather than from :func:`app.db.session.get_engine`: that module builds its
+    pool from the whole runtime :class:`app.settings.Settings`, which a migration
+    must not require. The run opens one connection and exits, so pooling it would
+    only keep an idle connection open for nothing. Disposing in ``finally``
+    releases the migration connection whether the run succeeded or raised, so
+    nothing is left open when uvicorn starts in the same container (plan 0.4.1).
     """
-    connectable = db_session.get_engine()
+    connectable = create_async_engine(dsn, poolclass=NullPool)
     try:
         async with connectable.connect() as connection:
             await connection.run_sync(do_run_migrations)
     finally:
-        await db_session.dispose_engine()
+        await connectable.dispose()
 
 
-def run_migrations_online() -> None:
+def run_migrations_online(dsn: str) -> None:
     """Drive the async runner from Alembic's synchronous entry point."""
-    asyncio.run(run_async_migrations())
+    asyncio.run(run_async_migrations(dsn))
 
 
 try:
+    # Resolved inside the guard so a missing or malformed FLEETVIEW_DATABASE_URL
+    # takes the same single redacted failure line as a failed connection or a
+    # failed revision.
+    _dsn = database_url_from_env()
+    # alembic.ini is read by configparser, where "%" opens an interpolation
+    # directive and a URL-encoded password routinely contains one: storing the value
+    # unescaped raises InterpolationSyntaxError before any connection is attempted.
+    # Only the Config holds the escaped form; the runners use the raw DSN.
+    config.set_main_option("sqlalchemy.url", _dsn.replace("%", "%%"))
     if context.is_offline_mode():
-        run_migrations_offline()
+        run_migrations_offline(_dsn)
     else:
-        run_migrations_online()
+        run_migrations_online(_dsn)
 except Exception as error:
     # Plan 0.4.7: the database URL is environment-only and its password may never
     # appear in an error message. Driver and SQLAlchemy failures carry the target

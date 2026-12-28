@@ -17,6 +17,7 @@ from __future__ import annotations
 import functools
 import ipaddress
 import logging
+import os
 import re
 import threading
 import traceback
@@ -38,6 +39,7 @@ from app.schemas.common import validate_email_address
 __all__ = [
     "RedactionFilter",
     "Settings",
+    "database_url_from_env",
     "get_settings",
     "install_log_redaction",
     "redact",
@@ -118,6 +120,22 @@ def _blank_to_false(value: object) -> object:
     """Treat an empty boolean variable as its default rather than a parse error."""
     if isinstance(value, str) and not value.strip():
         return False
+    return value
+
+
+def _require_async_dsn(value: str) -> str:
+    """Return ``value`` when it is the asyncpg DSN the engine is built from.
+
+    Both the runtime :class:`Settings` validator and :func:`database_url_from_env`
+    apply this one rule, so the application and a schema migration refuse a plain
+    ``postgres://`` value with the same text. The DSN is never echoed: its userinfo
+    holds the database password (plan 0.4.7).
+    """
+    if not value.startswith(_ASYNC_POSTGRES_SCHEME):
+        raise ValueError(
+            "FLEETVIEW_DATABASE_URL must start with "
+            f"{_ASYNC_POSTGRES_SCHEME!r}; the async engine is created from it"
+        )
     return value
 
 
@@ -277,13 +295,7 @@ class Settings(BaseSettings):
     @field_validator("database_url")
     @classmethod
     def _check_database_url(cls, value: str) -> str:
-        if not value.startswith(_ASYNC_POSTGRES_SCHEME):
-            # The DSN is never echoed: its userinfo holds the database password.
-            raise ValueError(
-                "FLEETVIEW_DATABASE_URL must start with "
-                f"{_ASYNC_POSTGRES_SCHEME!r}; the async engine is created from it"
-            )
-        return value
+        return _require_async_dsn(value)
 
     @field_validator("influx_url")
     @classmethod
@@ -632,3 +644,22 @@ def get_settings() -> Settings:
 def reset_settings_cache() -> None:
     """Forget the cached configuration so the next call re-reads the environment."""
     get_settings.cache_clear()
+
+
+def database_url_from_env() -> str:
+    """Return the PostgreSQL DSN a schema migration needs, from the environment alone.
+
+    ``alembic/env.py`` runs here instead of building the whole :class:`Settings`,
+    because a migration reads nothing but the database URL: a whole-object load
+    would demand the JWT secret, the agent-token pepper and the InfluxDB
+    coordinates a migration never opens, so a one-off ``alembic upgrade head``
+    against a restored database could not run with only the DSN in its
+    environment. The rule is the same one :class:`Settings` applies
+    (:func:`_require_async_dsn`), and both messages name the variable in one
+    line without echoing the value, whose userinfo holds the database password
+    (plan 0.4.7).
+    """
+    value = os.environ.get("FLEETVIEW_DATABASE_URL", "").strip()
+    if not value:
+        raise ValueError("FLEETVIEW_DATABASE_URL is not set")
+    return _require_async_dsn(value)

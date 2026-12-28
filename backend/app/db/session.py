@@ -1,13 +1,16 @@
 """The control plane's async PostgreSQL engine and its two session access paths.
 
-This is the only place Fleetview builds a database engine. Every router, service,
-worker and CLI command reaches PostgreSQL through :func:`get_session` (the
-request-scoped dependency FastAPI injects) or :func:`session_scope` (the block a
-worker or a command opens for itself), so the driver, the pool sizing and the
-connection health check are decided once for the whole process. There is no
-second engine and no synchronous driver: asyncpg is the only PostgreSQL driver
-the runtime manifest installs, and SQLAlchemy is used through its asyncio
-extension.
+This is the only place Fleetview builds its long-lived database engine. Every
+router, service, worker and CLI command reaches PostgreSQL through
+:func:`get_session` (the request-scoped dependency FastAPI injects) or
+:func:`session_scope` (the block a worker or a command opens for itself), so the
+driver, the pool sizing and the connection health check are decided once for the
+whole process. The Alembic migration runner in ``backend/alembic/env.py`` is the
+one exception: a one-off schema run builds its own short-lived NullPool engine
+from ``FLEETVIEW_DATABASE_URL`` alone, so a restore needs no runtime
+configuration. There is no second long-lived engine and no synchronous driver:
+asyncpg is the only PostgreSQL driver the runtime manifest installs, and
+SQLAlchemy is used through its asyncio extension.
 
 Nothing is built at import time. ``backend/Dockerfile`` verifies the image with
 ``python -c "import app.main"``, and the application must import without

@@ -1,13 +1,16 @@
 """Unit tests for the chart-read contracts in ``app.schemas.metrics``.
 
-``GET /api/v1/hosts/{id}/metrics`` answers ``{resolution, series: [{tag, points}]}``
-(plan 0.7.3) for one family and window: the server picks the bucket from the window
-width (plan 0.4.4 — ``raw`` up to 6 hours, ``5m`` up to 30 days, ``1h`` beyond) and
-echoes it, and the caller supplies no ``step``. Both literal vocabularies are closed
-— ``cpu_total`` and ``network`` are invalid input, not aliases — the response and
-series models are closed (``extra="forbid"``) and refuse non-finite values
-(``allow_inf_nan=False``), and every point is a two-element pair whose timestamp is
-timezone-aware and normalised to UTC and whose value is a finite float.
+``GET /api/v1/hosts/{id}/metrics`` answers ``{resolution, series: [{field, tag, points}]}``
+— the plan's ``{tag, points}`` series shape (plan 0.7.3) plus the additive ``field``
+member that names the ``_field`` each series plots — for one family and window: the
+server picks the bucket from the window width (plan 0.4.4 — ``raw`` up to 6 hours,
+``5m`` up to 30 days, ``1h`` beyond) and echoes it, and the caller supplies no
+``step``. Both literal vocabularies are closed — ``cpu_total`` and ``network`` are
+invalid input, not aliases — the response and series models are closed
+(``extra="forbid"``) and refuse non-finite values (``allow_inf_nan=False``),
+``field`` is a required string, and every point is a two-element pair whose
+timestamp is timezone-aware and normalised to UTC and whose value is a finite
+float.
 """
 
 from __future__ import annotations
@@ -151,19 +154,46 @@ def test_series_point_refuses_a_non_finite_value(value: float) -> None:
 
 
 def test_metric_series_defaults_to_no_tags_and_no_points() -> None:
-    first = MetricSeries()
-    second = MetricSeries()
+    first = MetricSeries(field="usage_idle")
+    second = MetricSeries(field="usage_idle")
 
-    assert first.model_dump() == {"tag": {}, "points": []}
+    assert first.model_dump() == {"field": "usage_idle", "tag": {}, "points": []}
     assert first.tag is not second.tag
     assert first.points is not second.points
+
+
+def test_metric_series_requires_a_field() -> None:
+    assert MetricSeries.model_fields["field"].is_required()
+
+    with pytest.raises(ValidationError) as excinfo:
+        MetricSeries.model_validate({"tag": {"cpu": "cpu-total"}, "points": []})
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [("missing", ("field",))]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        pytest.param(1, id="integer"),
+        pytest.param(None, id="null"),
+        pytest.param(True, id="bool"),
+        pytest.param(["usage_idle"], id="list"),
+    ],
+)
+def test_metric_series_refuses_a_non_string_field(field: object) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        MetricSeries.model_validate({"field": field, "tag": {}, "points": []})
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [("string_type", ("field",))]
 
 
 def test_metric_series_is_a_closed_model() -> None:
     assert MetricSeries.model_config["extra"] == "forbid"
 
     with pytest.raises(ValidationError) as excinfo:
-        MetricSeries.model_validate({"tag": {"cpu": "cpu-total"}, "points": [], "bucket": "raw"})
+        MetricSeries.model_validate(
+            {"field": "usage_idle", "tag": {"cpu": "cpu-total"}, "points": [], "bucket": "raw"}
+        )
 
     assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [
         ("extra_forbidden", ("bucket",))
@@ -171,50 +201,54 @@ def test_metric_series_is_a_closed_model() -> None:
 
 
 def test_metric_series_tag_is_a_string_map() -> None:
-    series = MetricSeries(tag={"host_id": ULID, "cpu": "cpu-total"})
+    series = MetricSeries(field="usage_idle", tag={"host_id": ULID, "cpu": "cpu-total"})
 
     assert series.tag == {"host_id": ULID, "cpu": "cpu-total"}
 
     with pytest.raises(ValidationError) as value_excinfo:
-        MetricSeries.model_validate({"tag": {"cpu": 1}})
+        MetricSeries.model_validate({"field": "usage_idle", "tag": {"cpu": 1}})
     assert [(e["type"], e["loc"]) for e in value_excinfo.value.errors()] == [
         ("string_type", ("tag", "cpu"))
     ]
 
     with pytest.raises(ValidationError) as key_excinfo:
-        MetricSeries.model_validate({"tag": {1: "cpu-total"}})
+        MetricSeries.model_validate({"field": "usage_idle", "tag": {1: "cpu-total"}})
     assert key_excinfo.value.errors()[0]["type"] == "string_type"
 
 
 @pytest.mark.parametrize(
-    "tag",
+    ("field", "tag"),
     [
-        pytest.param({"host_id": ULID, "cpu": "cpu-total"}, id="cpu"),
-        pytest.param({"host_id": ULID}, id="mem"),
+        pytest.param("usage_idle", {"host_id": ULID, "cpu": "cpu-total"}, id="cpu"),
+        pytest.param("used_percent", {"host_id": ULID}, id="mem"),
         pytest.param(
+            "used_percent",
             {"host_id": ULID, "device": "/dev/vda1", "path": "/", "fstype": "ext4"},
             id="disk",
         ),
-        pytest.param({"host_id": ULID, "interface": "eth0"}, id="net"),
+        pytest.param("recv_bps", {"host_id": ULID, "interface": "eth0"}, id="net"),
     ],
 )
-def test_metric_series_carries_every_documented_tag_set(tag: dict[str, str]) -> None:
-    series = MetricSeries(tag=tag, points=[(FIRST_AT, 71.8)])
+def test_metric_series_carries_every_documented_tag_set(field: str, tag: dict[str, str]) -> None:
+    series = MetricSeries(field=field, tag=tag, points=[(FIRST_AT, 71.8)])
 
-    assert series.model_dump() == {"tag": tag, "points": [(FIRST_AT, 71.8)]}
+    assert series.model_dump() == {"field": field, "tag": tag, "points": [(FIRST_AT, 71.8)]}
 
 
 def test_metric_series_parses_wire_points_into_sample_pairs() -> None:
     series = MetricSeries.model_validate(
         {
+            "field": "recv_bps",
             "tag": {"host_id": ULID, "interface": "eth0"},
             "points": [["2026-05-04T10:15:30Z", 1.5], ["2026-05-04T10:16:00Z", 2.0]],
         }
     )
 
+    assert series.field == "recv_bps"
     assert series.points == [(FIRST_AT, 1.5), (SECOND_AT, 2.0)]
     assert all(point[0].tzinfo is UTC for point in series.points)
     assert json.loads(series.model_dump_json()) == {
+        "field": "recv_bps",
         "tag": {"host_id": ULID, "interface": "eth0"},
         "points": [["2026-05-04T10:15:30Z", 1.5], ["2026-05-04T10:16:00Z", 2.0]],
     }
@@ -223,7 +257,7 @@ def test_metric_series_parses_wire_points_into_sample_pairs() -> None:
 
 def test_metric_series_refuses_a_malformed_point_in_its_list() -> None:
     with pytest.raises(ValidationError) as excinfo:
-        MetricSeries.model_validate({"points": [[FIRST_AT, "not-a-number"]]})
+        MetricSeries.model_validate({"field": "usage_idle", "points": [[FIRST_AT, "not-a-number"]]})
 
     errors = excinfo.value.errors()
     assert errors[0]["type"] == "float_parsing"
@@ -236,7 +270,7 @@ def test_metric_models_refuse_a_non_finite_value() -> None:
 
     for value in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValidationError) as series_excinfo:
-            MetricSeries.model_validate({"points": [[FIRST_AT, value]]})
+            MetricSeries.model_validate({"field": "usage_idle", "points": [[FIRST_AT, value]]})
 
         assert [(e["type"], e["loc"]) for e in series_excinfo.value.errors()] == [
             ("finite_number", ("points", 0, 1))
@@ -244,14 +278,17 @@ def test_metric_models_refuse_a_non_finite_value() -> None:
 
         with pytest.raises(ValidationError) as response_excinfo:
             MetricResponse.model_validate(
-                {"resolution": "raw", "series": [{"points": [[FIRST_AT, value]]}]}
+                {
+                    "resolution": "raw",
+                    "series": [{"field": "usage_idle", "points": [[FIRST_AT, value]]}],
+                }
             )
 
         assert [(e["type"], e["loc"]) for e in response_excinfo.value.errors()] == [
             ("finite_number", ("series", 0, "points", 0, 1))
         ]
 
-    finite = MetricSeries(points=[(FIRST_AT, 41.2)])
+    finite = MetricSeries(field="usage_idle", points=[(FIRST_AT, 41.2)])
     assert json.loads(finite.model_dump_json())["points"] == [["2026-05-04T10:15:30Z", 41.2]]
 
 
@@ -305,10 +342,12 @@ def test_metric_response_round_trips_a_full_body() -> None:
         "resolution": "5m",
         "series": [
             {
+                "field": "used_percent",
                 "tag": {"host_id": ULID, "device": "/dev/vda1", "path": "/", "fstype": "ext4"},
                 "points": [["2026-05-04T10:15:30Z", 71.8], ["2026-05-04T10:16:00Z", 72.1]],
             },
             {
+                "field": "used_percent",
                 "tag": {"host_id": ULID, "device": "/dev/vdb1", "path": "/data", "fstype": "xfs"},
                 "points": [],
             },
@@ -317,6 +356,7 @@ def test_metric_response_round_trips_a_full_body() -> None:
 
     response = MetricResponse.model_validate(body)
 
+    assert [series.field for series in response.series] == ["used_percent", "used_percent"]
     assert [series.tag["device"] for series in response.series] == ["/dev/vda1", "/dev/vdb1"]
     assert response.series[0].points == [(FIRST_AT, 71.8), (SECOND_AT, 72.1)]
     assert response.series[1].points == []

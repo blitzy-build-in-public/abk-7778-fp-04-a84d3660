@@ -23,6 +23,15 @@ export const colors = {
   link: '#60a5fa',
   success: '#15803d',
   warning: '#b45309',
+  /**
+   * The warning tone for TEXT on the dark surfaces. `warning` is the status
+   * fill and measures 3.56:1 on `bg`, below the 4.5:1 WCAG AA minimum for
+   * normal-size text, while this tone measures 10.69:1 on `bg`, 8.76:1 on
+   * `surface` and 12.08:1 on `control`. Amber-400, distinct from every
+   * `chartColors` series (the disk series is amber-500, #f59e0b), so a series
+   * colour still never doubles as a status tone.
+   */
+  warningText: '#fbbf24',
   critical: '#b91c1c',
   /**
    * The critical tone for TEXT on the dark surfaces. `critical` is the status

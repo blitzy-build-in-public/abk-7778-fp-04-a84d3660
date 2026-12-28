@@ -188,23 +188,24 @@ export function logLevelTone(level: string): LogLevelTone {
 
 /**
  * The level cell's colour, from `theme.colors` only. Errors and warnings take
- * their status tone, info keeps body text, and debug, trace and anything
- * unrecognised stay muted.
+ * the text tone of their status, info keeps body text, and debug, trace and
+ * anything unrecognised stay muted.
  *
- * BLITZY [A11Y]: the critical token measures about 2.8:1 on the dark
- * surfaces, below the WCAG AA 4.5:1 minimum for text this size. The design
- * layer specifies `colors.critical` as the critical tone and `theme.ts` carries
- * `criticalText` for critical *text*; the specified token is rendered as
- * defined and flagged here for designer review rather than substituted.
+ * A11Y: the status fills measure below the WCAG AA 4.5:1 minimum for text
+ * this size (`critical` 2.76:1 on `bg`, `warning` 3.56:1), so the level
+ * column paints their text tones instead — `criticalText` at 6.45:1 on `bg`
+ * and `warningText` at 10.69:1 — the substitution `theme.ts` documents and
+ * `StateMessage` and `Field` follow. The status fills stay reserved for status
+ * marks, so a red block still means something is wrong (AAP 0.7.5).
  */
 export function logLevelColor(level: string): string {
   const normalized = normalizeLevel(level);
   const tone = logLevelTone(normalized);
   if (tone === 'critical') {
-    return colors.critical;
+    return colors.criticalText;
   }
   if (tone === 'warning') {
-    return colors.warning;
+    return colors.warningText;
   }
   return BODY_TEXT_LEVELS.has(normalized) ? colors.text : colors.textMuted;
 }
@@ -309,9 +310,22 @@ const MESSAGE_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
+/**
+ * Share of `--fv-color-primary` in a search hit's fill; the rest is `surface`.
+ * A solid `primary` fill measures 4.19:1 against `colors.text`, below the
+ * 4.5:1 AA minimum for the 12px message text, and painting the hit with
+ * `colors.bg` instead measures 3.45:1, so the fill is blended the way `Tabs`
+ * derives its selected fill: `color-mix()` over two tokens, which keeps
+ * `colors.text` above 9:1 here and writes no colour literal.
+ */
+const HIGHLIGHT_PRIMARY_PERCENT = 22;
+
+/** A search hit's fill: `surface` tinted with the brand token. */
+const HIGHLIGHT_FILL = `color-mix(in srgb, ${colors.primary} ${HIGHLIGHT_PRIMARY_PERCENT}%, ${colors.surface})`;
+
 const HIGHLIGHT_STYLE: CSSProperties = {
   color: colors.text,
-  backgroundColor: colors.primary,
+  backgroundColor: HIGHLIGHT_FILL,
 };
 
 /** The matching-rows split of the passed rows: line rows in order, dropped total. */

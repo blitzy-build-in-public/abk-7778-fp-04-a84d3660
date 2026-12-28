@@ -635,9 +635,12 @@ func TestSeqTrackerEvictionKeepsTheMapBounded(t *testing.T) {
 	}
 }
 
-// TestOpConstantsMatchTheBackendVocabulary pins the closed op surface to the
-// sixteen names backend/app/agent_hub/protocol.py SUPPORTED_OPS carries: the two
-// halves of the wire contract cannot drift apart without failing here.
+// TestOpConstantsMatchTheBackendVocabulary pins the agent's half of the closed
+// op vocabulary: the sixteen wire names the contract freezes, the plan's host
+// operations plus stream.close, which asks the agent to tear down one open
+// stream. It checks the constants against a literal list and never reads
+// backend/app/agent_hub/protocol.py, whose SUPPORTED_OPS carries the same
+// sixteen names that backend/tests/unit/test_agent_hub_protocol.py pins.
 func TestOpConstantsMatchTheBackendVocabulary(t *testing.T) {
 	t.Parallel()
 

@@ -1,10 +1,12 @@
 """Unit tests for ``app.api.routes_metrics``: ``GET /api/v1/hosts/{id}/metrics``.
 
 The route answers one metric family for one host over a window the caller names and returns
-``{resolution, series: [{tag, points}]}`` (plan 0.7.3). This suite drives the real router, the
-real ``app.api.deps`` authentication and role dependencies and the real ``app.influx.queries``
-builders over ASGI, replacing only the two stores a request reaches: the PostgreSQL session that
-answers the host lookup and the InfluxDB store that runs the Flux query.
+``{resolution, series: [{field, tag, points}]}`` — the plan's ``{tag, points}`` series shape
+(plan 0.7.3) plus the additive ``field`` member naming the InfluxDB ``_field`` each series
+plots. This suite drives the real router, the real ``app.api.deps`` authentication and role
+dependencies and the real ``app.influx.queries`` builders over ASGI, replacing only the two
+stores a request reaches: the PostgreSQL session that answers the host lookup and the InfluxDB
+store that runs the Flux query.
 
 What the suite pins, and why each pin matters:
 
@@ -19,9 +21,10 @@ What the suite pins, and why each pin matters:
   way; and the OpenAPI parameters of the route are exactly ``{id, family, from, to}``.
 * **The series shape.** Records group by ``_field`` together with the family's tag columns, so
   a cpu report carrying several fields under the one ``cpu=cpu-total`` tag becomes one series
-  per field, each tagged ``{"cpu": "cpu-total"}`` with ``host_id`` and ``_field`` left out.
-  Disk echoes ``device``, ``path`` and ``fstype``, net echoes ``interface`` and mem echoes
-  ``{}``.
+  per field, each tagged ``{"cpu": "cpu-total"}`` with ``host_id`` and ``_field`` left out of
+  ``tag`` and the record's ``_field`` echoed on the additive ``field`` member, so the five cpu
+  series stay distinguishable. Disk echoes ``device``, ``path`` and ``fstype``, net echoes
+  ``interface`` and mem echoes ``{}``.
 * **Unusable samples.** A record whose value is null, NaN, infinite, a bool or a string, or
   whose timestamp is not a datetime, is dropped instead of emitted; a window holding no usable
   record is ``200`` with ``series: []`` and the chosen resolution.
@@ -381,7 +384,9 @@ async def test_an_undeclared_window_override_is_discarded_and_answers_as_without
     assert with_extra.json() == without_extra.json()
     assert with_extra.json() == {
         "resolution": "raw",
-        "series": [{"tag": {"cpu": "cpu-total"}, "points": [[T0_TEXT, 97.5]]}],
+        "series": [
+            {"field": "usage_idle", "tag": {"cpu": "cpu-total"}, "points": [[T0_TEXT, 97.5]]}
+        ],
     }
     # The two queries differ only in the wall-clock range line, and no client value reached
     # the Flux text: an undeclared override changes neither the bucket nor the pipeline.
@@ -416,7 +421,7 @@ FAMILY_CASES = [
     pytest.param(
         "cpu",
         [FluxRecord(_cpu_record())],
-        [{"tag": {"cpu": "cpu-total"}, "points": [[T0_TEXT, 97.5]]}],
+        [{"field": "usage_idle", "tag": {"cpu": "cpu-total"}, "points": [[T0_TEXT, 97.5]]}],
         id="cpu",
     ),
     pytest.param(
@@ -429,7 +434,7 @@ FAMILY_CASES = [
                 "host_id": HOST_ID,
             }
         ],
-        [{"tag": {}, "points": [[T0_TEXT, 63.4]]}],
+        [{"field": "used_percent", "tag": {}, "points": [[T0_TEXT, 63.4]]}],
         id="mem",
     ),
     pytest.param(
@@ -456,10 +461,12 @@ FAMILY_CASES = [
         ],
         [
             {
+                "field": "used_percent",
                 "tag": {"device": "/dev/vda1", "path": "/", "fstype": "ext4"},
                 "points": [[T0_TEXT, 71.8]],
             },
             {
+                "field": "used_percent",
                 "tag": {"device": "/dev/vdb1", "path": "/data", "fstype": "xfs"},
                 "points": [[T0_TEXT, 12.5]],
             },
@@ -477,7 +484,7 @@ FAMILY_CASES = [
                 "interface": "eth0",
             }
         ],
-        [{"tag": {"interface": "eth0"}, "points": [[T0_TEXT, 1827341.5]]}],
+        [{"field": "recv_bps", "tag": {"interface": "eth0"}, "points": [[T0_TEXT, 1827341.5]]}],
         id="net",
     ),
 ]
@@ -486,10 +493,13 @@ FAMILY_CASES = [
 async def test_cpu_records_with_several_fields_become_one_series_per_field(
     store: FakeStore,
 ) -> None:
-    """The single cpu=cpu-total tag does not merge two cpu fields into one line."""
+    """The one cpu=cpu-total tag does not merge the five cpu fields; ``field`` separates them."""
     store.records = [
-        FluxRecord(_cpu_record(moment=T1, value=2.5, field="usage_user")),
+        FluxRecord(_cpu_record(moment=T0, value=41.2, field="usage_user")),
+        FluxRecord(_cpu_record(moment=T0, value=12.7, field="usage_system")),
         FluxRecord(_cpu_record(moment=T0, value=97.5, field="usage_idle")),
+        FluxRecord(_cpu_record(moment=T0, value=1.1, field="usage_iowait")),
+        FluxRecord(_cpu_record(moment=T0, value=0.0, field="usage_steal")),
     ]
     app = _build_app(FakeSession())
 
@@ -502,10 +512,41 @@ async def test_cpu_records_with_several_fields_become_one_series_per_field(
     assert body == {
         "resolution": "raw",
         "series": [
-            {"tag": {"cpu": "cpu-total"}, "points": [[T0_TEXT, 97.5]]},
-            {"tag": {"cpu": "cpu-total"}, "points": [[T1_TEXT, 2.5]]},
+            {
+                "field": "usage_idle",
+                "tag": {"cpu": "cpu-total"},
+                "points": [[T0_TEXT, 97.5]],
+            },
+            {
+                "field": "usage_iowait",
+                "tag": {"cpu": "cpu-total"},
+                "points": [[T0_TEXT, 1.1]],
+            },
+            {
+                "field": "usage_steal",
+                "tag": {"cpu": "cpu-total"},
+                "points": [[T0_TEXT, 0.0]],
+            },
+            {
+                "field": "usage_system",
+                "tag": {"cpu": "cpu-total"},
+                "points": [[T0_TEXT, 12.7]],
+            },
+            {
+                "field": "usage_user",
+                "tag": {"cpu": "cpu-total"},
+                "points": [[T0_TEXT, 41.2]],
+            },
         ],
     }
+    assert [series["field"] for series in body["series"]] == [
+        "usage_idle",
+        "usage_iowait",
+        "usage_steal",
+        "usage_system",
+        "usage_user",
+    ]
+    assert len({series["field"] for series in body["series"]}) == 5
     for series in body["series"]:
         assert series["tag"] == {"cpu": "cpu-total"}
         assert "host_id" not in series["tag"]
@@ -550,8 +591,8 @@ async def test_a_missing_tag_column_reads_as_empty_text_and_a_typed_one_as_its_t
     assert response.json() == {
         "resolution": "raw",
         "series": [
-            {"tag": {"interface": ""}, "points": [[T0_TEXT, 1200.0]]},
-            {"tag": {"interface": "7"}, "points": [[T0_TEXT, 2400.0]]},
+            {"field": "recv_bps", "tag": {"interface": ""}, "points": [[T0_TEXT, 1200.0]]},
+            {"field": "recv_bps", "tag": {"interface": "7"}, "points": [[T0_TEXT, 2400.0]]},
         ],
     }
 
@@ -593,7 +634,9 @@ async def test_a_record_whose_value_is_no_finite_number_is_dropped(
     assert response.status_code == 200
     assert response.json() == {
         "resolution": "raw",
-        "series": [{"tag": {"cpu": "cpu-total"}, "points": [[T1_TEXT, 12.5]]}],
+        "series": [
+            {"field": "usage_idle", "tag": {"cpu": "cpu-total"}, "points": [[T1_TEXT, 12.5]]}
+        ],
     }
 
 
@@ -615,7 +658,9 @@ async def test_a_record_whose_time_is_no_datetime_is_dropped(
     assert response.status_code == 200
     assert response.json() == {
         "resolution": "raw",
-        "series": [{"tag": {"cpu": "cpu-total"}, "points": [[T1_TEXT, 12.5]]}],
+        "series": [
+            {"field": "usage_idle", "tag": {"cpu": "cpu-total"}, "points": [[T1_TEXT, 12.5]]}
+        ],
     }
 
 
@@ -640,6 +685,7 @@ async def test_a_naive_timestamp_is_read_as_utc_and_an_offset_is_converted(
         "resolution": "raw",
         "series": [
             {
+                "field": "usage_idle",
                 "tag": {"cpu": "cpu-total"},
                 "points": [[T0_TEXT, 97.5], [T1_TEXT, 2.5]],
             }
@@ -768,7 +814,9 @@ async def test_every_dashboard_role_reaches_the_metrics_read(store: FakeStore, r
     assert response.status_code == 200
     assert response.json() == {
         "resolution": "raw",
-        "series": [{"tag": {"cpu": "cpu-total"}, "points": [[T0_TEXT, 97.5]]}],
+        "series": [
+            {"field": "usage_idle", "tag": {"cpu": "cpu-total"}, "points": [[T0_TEXT, 97.5]]}
+        ],
     }
     assert session.gets == [(User, USER_ID)]
 

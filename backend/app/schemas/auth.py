@@ -59,6 +59,18 @@ __all__ = [
 # source id, which is spelled as text inside the ticket parameters.
 _MAX_BIGINT: Final[int] = 2**63 - 1
 
+# How many decimal digits that ceiling spells. A source id whose significant
+# digits run longer than this is refused before ``int()`` sees it, so a long
+# string of digits never reaches Python's int-string conversion limit and turns
+# the rule's own error into the interpreter's message.
+_MAX_BIGINT_DIGITS: Final[int] = len(str(_MAX_BIGINT))
+
+# The single rule text for a source id that is not a positive bigint in ASCII
+# decimal text, reported whatever part of the check refused the value.
+_SOURCE_ID_RULE: Final[str] = (
+    "params['source_id'] must be the decimal id of a log source (a positive 64-bit integer)"
+)
+
 # The Docker container-id grammar, restated from
 # ``app.security.allowlist.CONTAINER_ID_RE`` because this package imports no
 # security module (the allowlist sits above the schemas in the import graph). It
@@ -115,18 +127,28 @@ def _validate_host_id(value: str) -> None:
         ) from error
 
 
-def _validate_source_id(value: str) -> None:
-    """Reject anything that is not the decimal id of a log source.
+def _normalise_source_id(value: str) -> str:
+    """Return the canonical decimal spelling of a log source id.
 
     ``log_sources.id`` is a bigint identity, so the only text that can name a row
-    is ASCII digits in the signed 64-bit range, counting from one. Checking it
-    here also keeps the id in one canonical spelling, which is what the digest
-    compares against when the socket presents the same parameters.
+    is ASCII digits in the signed 64-bit range, counting from one. The id is
+    returned in its canonical decimal spelling with no leading zeros: the socket
+    handshake reads its parameters from the query string, where ``"7"`` and
+    ``"007"`` name the same source, and ``params_digest`` hashes the literal text,
+    so normalising here is what makes the mint-time digest and the digest of the
+    socket's canonical query-string spelling agree whichever spelling the caller
+    sent.
+
+    Leading zeros are stripped before the length and range checks, so an
+    arbitrarily long digit string is refused on its stripped length without ever
+    reaching Python's int-string conversion limit.
     """
-    if not (value.isascii() and value.isdigit()) or not 1 <= int(value) <= _MAX_BIGINT:
-        raise ValueError(
-            "params['source_id'] must be the decimal id of a log source (a positive 64-bit integer)"
-        )
+    if not (value.isascii() and value.isdigit()):
+        raise ValueError(_SOURCE_ID_RULE)
+    digits = value.lstrip("0")
+    if not digits or len(digits) > _MAX_BIGINT_DIGITS or int(digits) > _MAX_BIGINT:
+        raise ValueError(_SOURCE_ID_RULE)
+    return digits
 
 
 def _validate_container_id(value: str) -> None:
@@ -233,7 +255,11 @@ class TicketRequest(BaseModel):
 
     @model_validator(mode="after")
     def _params_match_resource(self) -> Self:
-        """Refuse a parameter set that does not fit the resource it was sent with."""
+        """Refuse a mismatched parameter set and canonicalise the source id it carries.
+
+        The canonical spelling is written back into ``params`` rather than only
+        checked, so the ticket is bound to the one text the handshake will digest.
+        """
         allowed = _ALLOWED_PARAMS[self.resource]
         unexpected = sorted(key for key in self.params if key not in allowed)
         if unexpected:
@@ -250,7 +276,7 @@ class TicketRequest(BaseModel):
         if "host_id" in allowed:
             _validate_host_id(self.params["host_id"])
         if "source_id" in allowed:
-            _validate_source_id(self.params["source_id"])
+            self.params["source_id"] = _normalise_source_id(self.params["source_id"])
         if "container_id" in allowed:
             _validate_container_id(self.params["container_id"])
         return self
@@ -321,15 +347,32 @@ class StreamEnvelope(BaseModel):
 class SubscribeMessage(BaseModel):
     """One browser-to-server message on ``WS /api/v1/stream`` (plan 0.4.5).
 
-    ``subscribe`` and ``unsubscribe`` carry the topics to add or drop; ``ping``
-    carries none. The 50-topic cap, the rejection of an unknown host id and the
-    dropping of a topic the caller's role may not see are enforced by
-    ``app.services.realtime`` when the subscription is applied, not here: they
-    depend on the connection's identity and on the hosts the hub currently holds,
-    neither of which a schema can see.
+    ``subscribe`` and ``unsubscribe`` carry the topics to add or drop; an empty
+    list adds or drops nothing and is accepted as a no-op, because the SPA types
+    ``topics`` as a list on both actions and the hub decides what a subscription
+    means. ``ping`` carries none: the documented message is ``{"action": "ping"}``,
+    so a ping naming topics is refused here rather than silently ignored.
+
+    The topic semantics stay with ``app.services.realtime`` when the subscription
+    is applied, not here: the 50-topic cap, the rejection of an unknown host id
+    and the dropping of a topic the caller's role may not see depend on the
+    connection's identity and on the hosts the hub currently holds, neither of
+    which a schema can see.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["subscribe", "unsubscribe", "ping"]
     topics: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _ping_carries_no_topics(self) -> Self:
+        """Refuse a ping that names topics: the keepalive carries none.
+
+        The message is fixed text and names no topic the caller sent, so a
+        submitted topic string cannot reach a log line or an error body through
+        this rule.
+        """
+        if self.action == "ping" and self.topics:
+            raise ValueError("a ping carries no topics")
+        return self

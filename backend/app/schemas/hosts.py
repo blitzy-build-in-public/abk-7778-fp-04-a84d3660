@@ -31,14 +31,20 @@ cycle. A rejected allowlist value arrives as :class:`AppError`, whose message
 names the rule that failed and never echoes the input; each validator re-raises
 that message as a :class:`ValueError` so FastAPI renders it as this API's
 ``validation_error`` envelope rather than letting a service-layer exception
-escape the request body's validation.
+escape the request body's validation. The host-name rule is no exception: the
+request models publish it on the OpenAPI schema as a non-validating annotation
+(``_HOST_NAME_SCHEMA``) and not as a ``Field`` constraint, because pydantic
+would enforce a constraint itself before the validator ran and the allowlist
+would never be the judge — so the validation of a host name runs only through
+``app.security.allowlist``, and a change to the bound there reaches the request
+body and every other caller of the allowlist together.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from typing import Any, Literal
+from typing import Annotated, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -106,6 +112,21 @@ _HTTP_PATH_RE = re.compile(r"^/[^\s\x00-\x1f\x7f]*$")
 # (plan 0.7.2), so a request can never be accepted here only to fail on insert.
 _MAX_CHECK_PATH_LENGTH = 2048
 
+# The published shape of a host name (AAP 0.7.2), attached to the request models
+# as a JSON-schema annotation and never as a ``Field`` constraint: pydantic
+# enforces a declared constraint *before* the after-validator runs, so a
+# ``pattern`` on the field would judge the value itself and a widened bound in
+# ``app.security.allowlist.HOST_NAME_RE`` would not reach the request body.
+# ``tests/unit/test_schemas_hosts.py`` holds this annotation equal to that
+# pattern, so the OpenAPI document stays truthful while the allowlist alone
+# validates.
+_HOST_NAME_SCHEMA: Final[dict[str, Any]] = {
+    "pattern": r"^[a-z0-9-]{1,64}$",
+    "minLength": 1,
+    "maxLength": 64,
+}
+_HostName = Annotated[str, Field(json_schema_extra=_HOST_NAME_SCHEMA)]
+
 
 def _validate_host_name(name: str) -> str:
     """Validate ``name`` through the allowlist, so the rule has one implementation.
@@ -152,16 +173,16 @@ def _validate_labels(labels: Mapping[str, str]) -> dict[str, str]:
 class HostCreate(BaseModel):
     """Body of ``POST /hosts``: the administrator enrols one monitored server.
 
-    The name rule has two implementations on purpose: the ``pattern`` makes the
-    published OpenAPI schema truthful about the accepted shape, and the
-    validator makes ``app.security.allowlist`` the authority on the rule itself,
-    so a future change to the bound reaches the request body and every other
-    caller of the allowlist together.
+    The name rule has one implementation: the validator below hands the value to
+    ``app.security.allowlist``, and the OpenAPI schema carries the rule as a
+    non-validating annotation (``_HOST_NAME_SCHEMA``) rather than a ``Field``
+    constraint, so a future change to the bound reaches the request body and
+    every other caller of the allowlist together.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9-]{1,64}$")
+    name: _HostName
     labels: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("name")
@@ -191,9 +212,7 @@ class HostUpdate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    name: str | None = Field(
-        default=None, min_length=1, max_length=64, pattern=r"^[a-z0-9-]{1,64}$"
-    )
+    name: _HostName | None = None
     labels: dict[str, str] | None = None
     disabled: bool | None = None
 

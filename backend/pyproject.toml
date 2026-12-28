@@ -15,9 +15,9 @@ target-version = "py312"
 line-length = 100
 # First-party roots, so `app.*` and `tests.*` resolve as first-party imports.
 src = ["app", "tests"]
-# Alembic revisions are generated-looking migration scripts rather than application
-# code; they are reviewed and executed, not linted.
-extend-exclude = ["alembic/versions"]
+# Alembic revisions are reviewed Python source in the plan's file map rather than
+# generated artefacts, so `ruff check` and `ruff format --check` cover them with the
+# rest of backend/ instead of excluding them.
 
 [tool.ruff.lint]
 select = [

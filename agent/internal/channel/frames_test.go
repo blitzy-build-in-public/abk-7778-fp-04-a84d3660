@@ -312,6 +312,34 @@ func TestDecodeIgnoresUnknownEnvelopeFields(t *testing.T) {
 	}
 }
 
+// TestDecodeAcceptsAnUnknownNonEmptyType holds the parser to the forward
+// compatibility boundary the control plane's Frame.decode also keeps: a frame
+// type this build does not know is not a malformed envelope, so it decodes and
+// can be answered as unsupported instead of closing the socket.
+func TestDecodeAcceptsAnUnknownNonEmptyType(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{"type":"future.frame","id":"frame-1","payload":{"v":1}}`)
+
+	frame, err := Decode(raw)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if frame.Type != "future.frame" {
+		t.Errorf("decoded Type = %q, want %q", frame.Type, "future.frame")
+	}
+	if frame.ID != "frame-1" {
+		t.Errorf("decoded ID = %q, want %q", frame.ID, "frame-1")
+	}
+	if IsInbound(frame.Type) || IsOutbound(frame.Type) {
+		t.Errorf("IsInbound(%q) or IsOutbound(%q) = true, want both false for an unknown type",
+			frame.Type, frame.Type)
+	}
+	if string(frame.Payload) != `{"v":1}` {
+		t.Errorf("decoded Payload = %s, want %s", frame.Payload, `{"v":1}`)
+	}
+}
+
 // TestDecodeAcceptsTrailingWhitespaceAndANullError covers the two inputs that
 // are valid JSON but look unlike a plain frame: trailing formatting whitespace
 // and an explicit null in an optional field.
@@ -332,7 +360,8 @@ func TestDecodeAcceptsTrailingWhitespaceAndANullError(t *testing.T) {
 
 // TestDecodeRefusesMalformedInput covers the envelope a peer must not be able to
 // smuggle past the parser: a second value or trailing bytes, a truncated frame,
-// an empty read, a non-object body, and a known field carrying the wrong type.
+// an empty read, a body that is not a JSON object — a bare null included — an
+// object carrying no type, and a known field carrying the wrong type.
 func TestDecodeRefusesMalformedInput(t *testing.T) {
 	t.Parallel()
 
@@ -372,24 +401,54 @@ func TestDecodeRefusesMalformedInput(t *testing.T) {
 			wantText: "frame error must be the error code string",
 		},
 		{
+			name:     "null body",
+			raw:      `null`,
+			wantText: "frame JSON must be an object",
+		},
+		{
 			name:     "array body",
 			raw:      `[]`,
-			wantText: "decode frame",
+			wantText: "frame JSON must be an object",
 		},
 		{
 			name:     "number body",
 			raw:      `7`,
-			wantText: "decode frame",
+			wantText: "frame JSON must be an object",
 		},
 		{
 			name:     "string body",
 			raw:      `"ping"`,
-			wantText: "decode frame",
+			wantText: "frame JSON must be an object",
 		},
 		{
 			name:     "boolean body",
 			raw:      `true`,
-			wantText: "decode frame",
+			wantText: "frame JSON must be an object",
+		},
+		{
+			name:     "empty object",
+			raw:      `{}`,
+			wantText: "frame is missing the type field",
+		},
+		{
+			name:     "payload without a type",
+			raw:      `{"payload":{"a":1}}`,
+			wantText: "frame is missing the type field",
+		},
+		{
+			name:     "type field under another name",
+			raw:      `{"frame_type":"hello"}`,
+			wantText: "frame is missing the type field",
+		},
+		{
+			name:     "null type",
+			raw:      `{"type":null}`,
+			wantText: "frame is missing the type field",
+		},
+		{
+			name:     "empty type",
+			raw:      `{"type":""}`,
+			wantText: "frame is missing the type field",
 		},
 		{
 			name:     "negative seq",
@@ -426,16 +485,17 @@ func TestDecodeRefusesMalformedInput(t *testing.T) {
 
 // TestDecodeNeverPanicsOnHostileInput drives the parser with the shapes a
 // hostile or broken peer can put on the wire: truncated and over-nested JSON, a
-// non-object body, wrong-typed known fields and a JSON null. Two things must
-// hold for every one of them: Decode returns rather than panicking — a panic on
-// the channel reader would take the host's control channel down — and an input
-// that does not error never decodes into a frame type either direction
-// classifies, so a malformed envelope can never reach a handler looking valid.
+// non-object body, wrong-typed known fields, a JSON null and an empty object.
+// Two things must hold for every one of them: Decode returns rather than
+// panicking — a panic on the channel reader would take the host's control
+// channel down — and an input that does not error never decodes into a frame
+// type either direction classifies, so a malformed envelope can never reach a
+// handler looking valid.
 //
-// The JSON null case is the one that does not error: encoding/json treats it as
-// a no-op and leaves the zero Frame, whose empty type neither IsInbound nor
-// IsOutbound accepts. That is why the invariant asserted here is about the
-// decoded type rather than about every malformed input erroring.
+// A JSON null and an empty object are now refused like every other malformed
+// shape, so today every input in this table errors; the type invariant is kept
+// because it is the property that makes the leniency of any future change
+// non-exploitable: an error-free decode must still carry an undispatched type.
 func TestDecodeNeverPanicsOnHostileInput(t *testing.T) {
 	t.Parallel()
 

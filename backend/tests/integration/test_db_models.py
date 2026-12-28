@@ -441,6 +441,25 @@ async def test_hosts_without_an_id_get_distinct_ulids(db: AsyncSession) -> None:
     assert interval == 30
 
 
+async def test_a_service_check_without_an_interval_takes_the_sixty_second_default(
+    db: AsyncSession,
+) -> None:
+    """The server default is the cadence ``ServiceCheckCreate`` creates a check with."""
+    host_id = await _host(db, "check-host")
+    await _accepted(
+        db, sa.insert(ServiceCheck).values(host_id=host_id, kind="tcp", target="127.0.0.1", port=80)
+    )
+
+    interval = await db.scalar(
+        sa.select(ServiceCheck.interval_seconds).where(ServiceCheck.host_id == host_id)
+    )
+
+    # A seed- or worker-inserted row and one created through POST /hosts/{id}/service-checks
+    # must probe at the same cadence: the create model defaults interval_seconds to 60.
+    assert interval == 60
+    assert await _count(db, ServiceCheck, ServiceCheck.host_id == host_id) == 1
+
+
 async def test_deleting_a_host_cascades_its_child_rows(db: AsyncSession) -> None:
     """Every host-scoped table cascades from ``hosts.id``; configuration and peers survive."""
     host_id = await _host(db, "cascade-host")

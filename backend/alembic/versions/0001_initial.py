@@ -217,7 +217,7 @@ def upgrade() -> None:
         sa.Column("target", sa.String(255), nullable=False),
         sa.Column("port", sa.Integer(), nullable=True),
         sa.Column("path", sa.String(2048), nullable=True),
-        sa.Column("interval_seconds", sa.Integer(), server_default=sa.text("30"), nullable=False),
+        sa.Column("interval_seconds", sa.Integer(), server_default=sa.text("60"), nullable=False),
         sa.PrimaryKeyConstraint("id", name="pk_service_checks"),
         sa.ForeignKeyConstraint(
             ["host_id"],

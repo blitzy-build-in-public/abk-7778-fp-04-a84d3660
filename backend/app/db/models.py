@@ -483,7 +483,10 @@ class ServiceCheck(Base):
     target: Mapped[str] = mapped_column(sa.String(255))
     port: Mapped[int | None] = mapped_column(sa.Integer)
     path: Mapped[str | None] = mapped_column(sa.String(2048))
-    interval_seconds: Mapped[int] = mapped_column(sa.Integer, server_default=sa.text("30"))
+    # The cadence POST /hosts/{id}/service-checks creates a check with: ServiceCheckCreate
+    # defaults interval_seconds to 60, so an insert that omits the column — the seed CLI or a
+    # worker — lands on the same cadence rather than a different one.
+    interval_seconds: Mapped[int] = mapped_column(sa.Integer, server_default=sa.text("60"))
 
     host: Mapped[Host] = relationship(back_populates="service_checks", lazy="raise")
 

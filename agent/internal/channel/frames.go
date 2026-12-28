@@ -200,24 +200,56 @@ func Encode(f Frame) ([]byte, error) {
 	return raw, nil
 }
 
-// Decode parses a frame envelope. Unknown envelope fields are ignored, the same
-// policy the control plane's Frame.decode in
-// backend/app/agent_hub/protocol.py applies: the agent is forward-compatible
-// with the control plane (plan 0.1.3), so a newer control plane can add an
-// envelope field without breaking every agent already deployed on a host, and a
-// field an older agent sends does not fail the newer parser either. The six
-// known fields keep their declared types — a non-string id, a non-integer seq
-// or an error that is not the code string still fails — and bytes after the
-// first JSON value remain an error so a malformed read is never mistaken for a
-// valid frame. A decode failure is returned to the caller, which answers it
-// with a stream.error frame carrying CodeMalformedFrame; nothing is dropped
-// silently.
+// Decode parses a frame envelope. The body must be a single JSON object that
+// carries a non-empty type: a bare null, an array, a number, a string and a
+// boolean are all refused as "frame JSON must be an object", and an object
+// with no type — an empty object, a null type, an empty string or a misspelt
+// key — is refused as "frame is missing the type field". That is the same set
+// of rules the control plane's Frame.decode applies in
+// backend/app/agent_hub/protocol.py, so both ends of the channel agree on what
+// a frame is.
+//
+// An unknown non-empty type spelling is deliberately still accepted: the agent
+// is forward-compatible with a newer control plane (plan 0.1.3), so a frame
+// type this build does not know must decode and reach the dispatcher — which
+// logs it against IsInbound/IsOutbound and answers it with CodeUnsupported —
+// rather than failing the socket.
+//
+// Unknown envelope fields are ignored, the same policy the control plane's
+// Frame.decode applies: a newer control plane can add an envelope field without
+// breaking every agent already deployed on a host, and a field an older agent
+// sends does not fail the newer parser either. The six known fields keep their
+// declared types — a non-string id, a non-integer seq or an error that is not
+// the code string still fails — and bytes after the first JSON value remain an
+// error so a malformed read is never mistaken for a valid frame. A decode
+// failure is returned to the caller, which answers it with a stream.error frame
+// carrying CodeMalformedFrame; nothing is dropped silently.
 func Decode(raw []byte) (Frame, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 
-	var f Frame
-	if err := dec.Decode(&f); err != nil {
+	// The first value is read raw so the body's own shape can be checked:
+	// decoding straight into Frame would let encoding/json accept a bare null
+	// as a no-op and leave the zero Frame with a nil error, which the control
+	// plane's parser refuses. A JSON syntax error still fails here, in
+	// "decode frame: ..." form.
+	var body json.RawMessage
+	if err := dec.Decode(&body); err != nil {
 		return Frame{}, fmt.Errorf("decode frame: %w", err)
+	}
+	if body = bytes.TrimSpace(body); len(body) == 0 || body[0] != '{' {
+		return Frame{}, errors.New("decode frame: frame JSON must be an object")
+	}
+
+	var f Frame
+	if err := json.Unmarshal(body, &f); err != nil {
+		return Frame{}, fmt.Errorf("decode frame: %w", err)
+	}
+
+	// A frame with no type cannot be routed or classified: IsInbound and
+	// IsOutbound both reject it, so it is not a frame at all and is refused
+	// here rather than handed on as a zero value the dispatcher must guess at.
+	if f.Type == "" {
+		return Frame{}, errors.New("decode frame: frame is missing the type field")
 	}
 
 	// A second value (or any trailing byte) means the peer sent more than one

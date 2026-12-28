@@ -7,7 +7,9 @@ The module owns every body that hands out a credential or opens a dashboard sock
   parameters of the resource it names — none for the dashboard stream, ``host_id`` plus
   ``source_id`` for a log tail, ``host_id`` plus ``container_id`` for a container log — and
   gates each id's grammar before a ticket is minted, so a malformed or cross-surface request
-  fails at the edge rather than as a half-bound ticket no socket can consume.
+  fails at the edge rather than as a half-bound ticket no socket can consume. A ``source_id``
+  that passes is kept in its canonical decimal spelling, so the ticket's digest matches the
+  query-string spelling the socket handshake presents.
 * **The stream envelope.** ``StreamEnvelope`` defaults ``v`` to 1, rejects a naive timestamp and
   serialises ``ts`` to ISO-8601 text in both dump modes, so an envelope reaches the socket as
   JSON without a second conversion; every documented type validates on every documented topic.
@@ -16,7 +18,8 @@ The module owns every body that hands out a credential or opens a dashboard sock
   projects a user row to ``id``/``email``/``role`` and drops the stored hash, and
   ``LoginRequest`` accepts the reserved-domain bootstrap administrator of the local stack.
 * **The subscription message.** ``SubscribeMessage`` admits ``subscribe``, ``unsubscribe`` and
-  ``ping`` and refuses every other action and any unknown key.
+  ``ping``, refuses every other action and any unknown key, refuses a ping that names topics,
+  and accepts an empty subscribe or unsubscribe list as a no-op.
 
 Two vocabularies are restated inside the module because the schemas sit below ``app.security``
 in the import graph: the ticket surface enum and the Docker container-id grammar. The drift
@@ -340,6 +343,8 @@ def test_a_malformed_host_id_is_refused(host_id: str) -> None:
         pytest.param("\u00b2", id="superscript-digit"),
         pytest.param("1e3", id="scientific-notation"),
         pytest.param(str(MAX_BIGINT + 1), id="one-past-bigint"),
+        pytest.param("1" + "0" * 19, id="twenty-digits"),
+        pytest.param("9" * 5_000, id="thousands-of-digits"),
     ],
 )
 def test_a_malformed_source_id_is_refused(source_id: str) -> None:
@@ -436,6 +441,38 @@ def test_an_integer_source_id_is_normalised_to_its_decimal_text(value: int, expe
     assert request.params == {"host_id": HOST_ID, "source_id": expected}
     assert params_digest(request.params) == params_digest(
         {"source_id": expected, "host_id": HOST_ID}
+    )
+
+
+@pytest.mark.parametrize(
+    ("spelling", "canonical"),
+    [
+        pytest.param("007", "7", id="leading-zeros"),
+        pytest.param("0001", "1", id="leading-zeros-shortest"),
+        pytest.param("0" * 20 + "42", "42", id="twenty-leading-zeros"),
+        pytest.param("0" * 5 + str(MAX_BIGINT), str(MAX_BIGINT), id="bigint-ceiling-padded"),
+        pytest.param("0" * 5_000 + "42", "42", id="zeros-past-the-int-string-limit"),
+    ],
+)
+def test_a_leading_zero_source_id_is_normalised_to_its_canonical_spelling(
+    spelling: str, canonical: str
+) -> None:
+    """``params_digest`` hashes the literal text, so both ends must spell the id alike.
+
+    The socket handshake reads ``source_id`` from the query string in its canonical
+    decimal spelling, with no leading zeros; a ticket minted from ``"007"`` must
+    therefore digest the same parameters as that handshake, or the ticket is refused
+    4403 when the socket connects. Normalising is what keeps the id in one spelling
+    rather than refusing the padded form the caller sent.
+    """
+    request = TicketRequest.model_validate(
+        {"resource": "logs", "params": {"host_id": HOST_ID, "source_id": spelling}}
+    )
+
+    assert request.params == {"host_id": HOST_ID, "source_id": canonical}
+    assert request.model_dump()["params"] == {"host_id": HOST_ID, "source_id": canonical}
+    assert params_digest(request.params) == params_digest(
+        {"host_id": HOST_ID, "source_id": canonical}
     )
 
 
@@ -795,6 +832,46 @@ def test_ping_needs_no_topics_and_defaults_to_an_empty_list() -> None:
     assert message.action == "ping"
     assert message.topics == []
     assert message.model_dump() == {"action": "ping", "topics": []}
+
+
+@pytest.mark.parametrize(
+    "topics",
+    [
+        pytest.param(["fleet"], id="one-topic"),
+        pytest.param(["fleet", "alerts"], id="two-topics"),
+    ],
+)
+def test_a_ping_naming_topics_is_refused_without_echoing_them(topics: list[str]) -> None:
+    """The documented keepalive is ``{"action": "ping"}``, so topics on a ping are a contract break.
+
+    The rule message names the rule and never repeats the submitted topics, so the submitted
+    topic strings cannot reach a log line or an error body through it.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        SubscribeMessage.model_validate({"action": "ping", "topics": topics})
+
+    assert _error_shape(excinfo) == [("value_error", ())]
+    # The rule message itself is fixed text; pydantic's own error rendering echoes the
+    # submitted input separately, so the echo check reads the message it built from the
+    # ValueError rather than the rendering of the caller's payload.
+    message = excinfo.value.errors()[0]["msg"]
+    assert message == "Value error, a ping carries no topics"
+    for topic in topics:
+        assert topic not in message
+
+
+@pytest.mark.parametrize("action", ["subscribe", "unsubscribe"])
+def test_a_subscription_with_an_empty_topic_list_is_accepted_as_a_no_op(action: str) -> None:
+    """An empty list adds or drops nothing, and the hub owns what a subscription means.
+
+    The SPA types ``topics`` as a list on both actions, so the schema accepts the empty list
+    rather than turning a harmless no-op into a protocol error.
+    """
+    message = SubscribeMessage.model_validate({"action": action, "topics": []})
+
+    assert message.action == action
+    assert message.topics == []
+    assert message.model_dump() == {"action": action, "topics": []}
 
 
 @pytest.mark.parametrize("action", ["subscribe", "unsubscribe"])

@@ -16,9 +16,11 @@ null is refused, and the ORM's label rows are folded into that same mapping. And
 is never echoed in the message, which is what every rule constant in the module promises.
 
 The host-name validator re-raises the allowlist's rule text as a ``ValueError`` for FastAPI to
-render, but on these models pydantic judges the declared ``pattern`` before the validator runs, so
-that re-raise is reachable through the helper the validator delegates to rather than through the
-model; both are pinned, the models through the errors they report and the helper directly.
+render, and it is the only judge: both request models publish the rule on the JSON schema as a
+non-validating annotation rather than as a pydantic ``Field`` constraint, so the refusal a client
+sees carries the allowlist's text, the annotation is held equal to
+``app.security.allowlist.HOST_NAME_RE``, and a monkeypatched allowlist proves nothing else
+validates the name.
 """
 
 from __future__ import annotations
@@ -28,8 +30,10 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Any, get_args
 
 import pytest
+import sqlalchemy as sa
 from pydantic import BaseModel, ValidationError
 
+from app.db.models import ServiceCheck
 from app.schemas import hosts
 from app.schemas.common import AppError
 from app.schemas.hosts import (
@@ -47,6 +51,7 @@ from app.schemas.hosts import (
     ServiceCheckRead,
     ServiceCheckUpdate,
 )
+from app.security import allowlist as security_allowlist
 
 HOST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 NOW = datetime(2026, 3, 1, 10, 0, tzinfo=UTC)
@@ -86,7 +91,7 @@ def _errors(
 
 
 def _locations(excinfo: pytest.ExceptionInfo[ValidationError]) -> list[tuple[str, tuple[Any, ...]]]:
-    """Return ``(type, location)`` only, for refusals whose message is pydantic's own."""
+    """Return ``(type, location)`` only, for refusals whose message the test does not pin."""
     return [(error["type"], error["loc"]) for error in excinfo.value.errors()]
 
 
@@ -148,37 +153,38 @@ def test_host_create_accepts_a_name_of_the_published_shape(name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "error_type"),
+    "name",
     [
-        pytest.param("", "string_too_short", id="empty"),
-        pytest.param("a" * 65, "string_too_long", id="sixty-five-characters"),
-        pytest.param("SIM-A", "string_pattern_mismatch", id="upper-case"),
-        pytest.param("Sim-A", "string_pattern_mismatch", id="mixed-case"),
-        pytest.param("sim_a", "string_pattern_mismatch", id="underscore"),
-        pytest.param("sim.a", "string_pattern_mismatch", id="dot"),
-        pytest.param("sim a", "string_pattern_mismatch", id="space"),
-        pytest.param(" sim-a", "string_pattern_mismatch", id="leading-space"),
-        pytest.param("sim-a ", "string_pattern_mismatch", id="trailing-space"),
-        pytest.param("sim-a\n", "string_pattern_mismatch", id="trailing-newline"),
-        pytest.param("sim-a;rm -rf /", "string_pattern_mismatch", id="shell-metacharacters"),
-        pytest.param("sim-é", "string_pattern_mismatch", id="non-ascii"),
+        pytest.param("", id="empty"),
+        pytest.param("a" * 65, id="sixty-five-characters"),
+        pytest.param("SIM-A", id="upper-case"),
+        pytest.param("Sim-A", id="mixed-case"),
+        pytest.param("sim_a", id="underscore"),
+        pytest.param("sim.a", id="dot"),
+        pytest.param("sim a", id="space"),
+        pytest.param(" sim-a", id="leading-space"),
+        pytest.param("sim-a ", id="trailing-space"),
+        pytest.param("sim-a\n", id="trailing-newline"),
+        pytest.param("sim-a;rm -rf /", id="shell-metacharacters"),
+        pytest.param("sim-é", id="non-ascii"),
     ],
 )
-def test_host_create_refuses_a_name_outside_the_published_shape(name: str, error_type: str) -> None:
-    """No trimming and no case folding: the raw value is judged against the one pattern."""
+def test_host_create_refuses_a_name_outside_the_published_shape(name: str) -> None:
+    """No trimming and no case folding: the raw value is judged by the allowlist's one pattern."""
     with pytest.raises(ValidationError) as excinfo:
         HostCreate(name=name)
 
-    assert _locations(excinfo) == [(error_type, ("name",))]
+    assert _errors(excinfo) == [("value_error", ("name",), f"Value error, {_HOST_NAME_RULE}")]
+    if name:
+        assert name not in excinfo.value.errors()[0]["msg"]
 
 
 def test_the_name_validator_reraises_the_allowlist_rule_as_a_value_error() -> None:
-    """``app.security.allowlist`` stays the authority behind the published pattern.
+    """``app.security.allowlist`` is the judge, and its ``AppError`` reaches the client re-raised.
 
-    On ``HostCreate`` and ``HostUpdate`` pydantic judges the declared ``pattern`` before the
-    after-validator runs, so the refusal a client sees is the schema's own; the re-raise that
-    turns an allowlist ``AppError`` into a ``ValueError`` is reachable through this helper alone,
-    and its text is the allowlist's rule, never the rejected name.
+    The helper turns an allowlist ``AppError`` into a ``ValueError``, and both request models go
+    through it: the refusal a client sees carries the allowlist's rule text and pydantic's
+    ``value_error`` type, never the rejected name.
     """
     with pytest.raises(ValueError) as excinfo:
         hosts._validate_host_name("Sim_A")
@@ -187,6 +193,46 @@ def test_the_name_validator_reraises_the_allowlist_rule_as_a_value_error() -> No
     assert isinstance(excinfo.value.__cause__, AppError)
     assert "Sim_A" not in str(excinfo.value)
     assert hosts._validate_host_name("sim-a") == "sim-a"
+    assert HostCreate(name="sim-a").name == "sim-a"
+
+    for refusal in (
+        lambda: HostCreate(name="SIM_A"),
+        lambda: HostUpdate(name="SIM_A"),
+    ):
+        with pytest.raises(ValidationError) as raised:
+            refusal()
+
+        assert raised.value.errors()[0]["type"] == "value_error"
+        assert _errors(raised) == [("value_error", ("name",), f"Value error, {_HOST_NAME_RULE}")]
+        assert "SIM_A" not in raised.value.errors()[0]["msg"]
+
+
+def test_the_published_name_annotation_restates_the_allowlist_rule() -> None:
+    """The JSON-schema annotation is a restatement of the allowlist's pattern, not a second rule.
+
+    The models validate through ``app.security.allowlist.HOST_NAME_RE`` alone, so the annotation
+    must move with the allowlist or the published OpenAPI shape stops matching the rule.
+    """
+    name_schema: dict[str, Any] = HostCreate.model_json_schema()["properties"]["name"]
+    update_schema: dict[str, Any] = HostUpdate.model_json_schema()["properties"]["name"]
+    update_name: dict[str, Any] = next(
+        branch for branch in update_schema["anyOf"] if branch.get("type") == "string"
+    )
+
+    for published in (name_schema, update_name):
+        assert published["pattern"] == security_allowlist.HOST_NAME_RE.pattern
+        assert published["minLength"] == 1
+        assert published["maxLength"] == 64
+
+
+def test_the_allowlist_is_the_only_judge_of_a_host_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither model re-judges a name: whatever the allowlist accepts is accepted unchanged."""
+    monkeypatch.setattr(security_allowlist, "validate_host_name", lambda name: name)
+
+    assert HostCreate(name="SIM-A").name == "SIM-A"
+    assert HostUpdate(name="SIM-A").name == "SIM-A"
 
 
 # ------------------------------------------------------------------------------ host labels
@@ -312,7 +358,7 @@ def test_a_host_update_validates_a_name_and_labels_it_was_given() -> None:
     with pytest.raises(ValidationError) as excinfo:
         HostUpdate.model_validate({"name": "SIM-B"})
 
-    assert _locations(excinfo) == [("string_pattern_mismatch", ("name",))]
+    assert _locations(excinfo) == [("value_error", ("name",))]
 
     with pytest.raises(ValidationError) as excinfo:
         HostUpdate.model_validate({"labels": {"env": "v" * 257}})
@@ -1047,6 +1093,17 @@ def test_a_service_check_interval_is_bounded(interval: int, error_type: str) -> 
         )
 
     assert _locations(excinfo) == [(error_type, ("interval_seconds",))]
+
+
+def test_a_service_check_create_defaults_its_interval_to_the_column_server_default() -> None:
+    """An omitted interval lands on the cadence a row inserted without the column stores."""
+    check = ServiceCheckCreate.model_validate({"kind": "process", "target": "nginx"})
+    server_default = ServiceCheck.__table__.c.interval_seconds.server_default
+
+    assert check.interval_seconds == 60
+    assert isinstance(server_default, sa.DefaultClause)
+    assert isinstance(server_default.arg, sa.TextClause)
+    assert str(server_default.arg) == str(check.interval_seconds)
 
 
 def test_a_service_check_path_at_the_column_width_is_accepted() -> None:

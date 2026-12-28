@@ -349,12 +349,16 @@ export interface LogSourceCreateRequest {
   allowed_root: string;
 }
 
-/** Partial body of `PATCH /api/v1/hosts/{id}/log-sources/{sid}`. */
+/**
+ * Partial body of `PATCH /api/v1/hosts/{id}/log-sources/{sid}`: enable, disable
+ * or repath a source (plan 0.7.3). The body is closed to these two members —
+ * the backend rejects any other — so `name` and `allowed_root` exist only on
+ * `LogSourceCreateRequest`; a repath is re-validated against the source's
+ * stored `allowed_root` (plan 0.7.2).
+ */
 export interface LogSourceUpdateRequest {
-  name?: string;
-  path?: string;
-  allowed_root?: string;
   enabled?: boolean;
+  path?: string;
 }
 
 /** Kind of administrator-defined health check (`service_checks.kind`). */

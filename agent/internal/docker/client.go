@@ -106,49 +106,62 @@ const (
 
 // Container is one container as this agent sees it: small enough to serialise
 // straight into a host report, and free of any Docker SDK type.
+//
+// The JSON tags are the wire contract, not decoration: this type is what
+// internal/channel answers docker.list and the three lifecycle calls with, so
+// without them encoding/json would put Go field names on the socket and the
+// control plane (app.schemas.agent.ContainerInfo) could not read the answer.
+// They match internal/collector's Container, which is what a periodic report
+// carries, and the dashboard's Container type.
 type Container struct {
 	// ID is the container's full 64-character id.
-	ID string
+	ID string `json:"id"`
 	// Name is the container's primary name without the leading slash the daemon
 	// prefixes. It falls back to the short id when the daemon reported none.
-	Name string
+	Name string `json:"name"`
 	// Image is the image reference the container was created from, as the
 	// daemon reported it.
-	Image string
+	Image string `json:"image"`
 	// ImageDigest is the digest the daemon resolved the image to, empty when it
 	// reported none. See imageDigest for why an absent digest stays absent.
-	ImageDigest string
+	ImageDigest string `json:"image_digest"`
 	// State is the container's state: created, running, paused, restarting,
 	// removing, exited or dead.
-	State string
+	State string `json:"state"`
 	// Status is the human-readable status the list call reports ("Up 3 hours").
 	// An inspected container has no such string and leaves this empty.
-	Status string
+	Status string `json:"status"`
 	// ComposeProject is the compose project the container belongs to, empty for
 	// a container started outside compose.
-	ComposeProject string
+	ComposeProject string `json:"compose_project"`
 	// Ports are the container's exposed and published ports, sorted so two
 	// snapshots of an unchanged host compare equal.
-	Ports []Port
+	Ports []Port `json:"ports"`
 	// Labels are the container's labels, copied. The label filter is applied to
 	// them, and a report serialises them.
-	Labels map[string]string
+	Labels map[string]string `json:"labels"`
 	// Created is the container's creation time on the host clock.
-	Created time.Time
+	Created time.Time `json:"created"`
 }
 
 // Port is one port a container exposes or publishes.
+//
+// Its JSON keys are the port contract the control plane's
+// app.schemas.containers.ContainerPort validates and the dashboard's
+// ContainerPort reads: private_port, public_port, type and ip. They match
+// internal/collector's ContainerPort, so a port object has the same spelling on
+// the control channel as in a report.
 type Port struct {
 	// Private is the port inside the container.
-	Private uint16
+	Private uint16 `json:"private_port"`
 	// Public is the port published on the host, zero when the port is exposed
 	// but not published.
-	Public uint16
+	Public uint16 `json:"public_port"`
 	// Type is the port's protocol: tcp, udp or sctp.
-	Type string
+	Type string `json:"type"`
 	// IP is the host address the port is published on, empty when the daemon
 	// named none.
-	IP string
+	IP string `json:"ip"`
 }
 
 // ContainerDetail is a Container plus what only the inspect call answers: the
@@ -598,13 +611,11 @@ func inspectFromResponse(resp container.InspectResponse) inspectResult {
 			Image:          image,
 			ImageDigest:    imageDigest(manifestDigest, resp.Image),
 			ComposeProject: labels[composeProjectLabel],
+			Ports:          inspectPorts(resp.NetworkSettings),
 			Labels:         copyLabels(labels),
 			Created:        parseDaemonTime(resp.Created),
 		},
 		RestartCount: resp.RestartCount,
-	}
-	if settings := resp.NetworkSettings; settings != nil {
-		detail.Ports = inspectPorts(settings)
 	}
 	if state := resp.State; state != nil {
 		detail.State = string(state.Status)
@@ -643,10 +654,12 @@ func shortID(id string) string {
 // copyLabels returns a container's labels as this package's own map. A copy, not
 // an alias: the SDK's map belongs to the response, and the report that carries
 // these labels is serialised later.
+//
+// A container with no labels gets an empty map rather than nil. Both Container
+// and this field reach the control plane as JSON, where a nil map is written as
+// null and app.schemas.agent.ContainerInfo types labels as a dict — a null
+// fails validation of the whole listing, not just that one field.
 func copyLabels(labels map[string]string) map[string]string {
-	if len(labels) == 0 {
-		return nil
-	}
 	out := make(map[string]string, len(labels))
 	for key, value := range labels {
 		out[key] = value
@@ -673,11 +686,10 @@ func imageDigest(manifestDigest, imageID string) string {
 	return ""
 }
 
-// portsFromSummary maps a list item's ports.
+// portsFromSummary maps a list item's ports. A container that exposes and
+// publishes none gets an empty slice rather than nil, for the reason copyLabels
+// gives: a nil slice marshals as null and ContainerInfo types ports as a list.
 func portsFromSummary(ports []container.PortSummary) []Port {
-	if len(ports) == 0 {
-		return nil
-	}
 	out := make([]Port, 0, len(ports))
 	for _, p := range ports {
 		out = append(out, Port{
@@ -693,9 +705,11 @@ func portsFromSummary(ports []container.PortSummary) []Port {
 
 // inspectPorts maps an inspect response's port bindings: one Port per binding,
 // and one Port with no public side for a port that is exposed but not published.
+// A response with no network settings or no bindings answers an empty slice
+// rather than nil, for the JSON reason portsFromSummary states.
 func inspectPorts(settings *container.NetworkSettings) []Port {
 	if settings == nil || len(settings.Ports) == 0 {
-		return nil
+		return []Port{}
 	}
 	out := make([]Port, 0, len(settings.Ports))
 	for port, bindings := range settings.Ports {

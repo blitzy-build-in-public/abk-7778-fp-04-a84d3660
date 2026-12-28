@@ -1,12 +1,15 @@
 /**
  * Contract tests for the design-token layer (plan 0.6.1, 0.6.3, 0.6.5).
  *
- * Two regressions are guarded here. First, the palette's only critical tone
+ * Three regressions are guarded here. First, the palette's only critical tone
  * (#b91c1c) is a status fill that measures 2.76:1 on the page background, so
  * error text uses the lighter `criticalText` tone and that tone must keep
  * clearing the WCAG AA 4.5:1 threshold on every dark surface it is drawn on.
- * Second, `theme.ts` and `styles/tokens.css` are two halves of one token set:
- * every value exported here has to be the value declared there.
+ * Second, the brand tone `primary` (#2563eb) is a fill that measures 2.83:1 on
+ * a panel surface, so link text takes the lighter `link` tone, which must keep
+ * clearing that same threshold while `primary` stays the fill. Third, `theme.ts`
+ * and `styles/tokens.css` are two halves of one token set: every value exported
+ * here has to be the value declared there.
  */
 import { describe, expect, it } from 'vitest';
 
@@ -75,6 +78,20 @@ describe('theme tokens', () => {
     });
   });
 
+  describe('link tone', () => {
+    it.each([
+      ['the page background', colors.bg],
+      ['a panel surface', colors.surface],
+      ['the control fill', colors.control],
+    ])('clears WCAG AA 4.5:1 for normal text on %s', (_surfaceName, surface) => {
+      expect(contrast(colors.link, surface)).toBeGreaterThanOrEqual(4.5);
+    });
+
+    it('keeps the brand fill at the value the palette fixes', () => {
+      expect(colors.primary).toBe('#2563eb');
+    });
+  });
+
   describe('control surface and border width', () => {
     it('gives a control a fill distinct from the panel it sits in', () => {
       expect(colors.control).not.toBe(colors.surface);
@@ -107,6 +124,7 @@ describe('theme tokens', () => {
         ['--fv-color-text', colors.text],
         ['--fv-color-text-muted', colors.textMuted],
         ['--fv-color-critical-text', colors.criticalText],
+        ['--fv-color-link', colors.link],
         ['--fv-chart-cpu', chartColors.cpu],
         ['--fv-chart-mem', chartColors.mem],
         ['--fv-chart-disk', chartColors.disk],

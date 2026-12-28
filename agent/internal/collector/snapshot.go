@@ -447,11 +447,10 @@ type Unit struct {
 // Its fields mirror internal/docker's Container: this package makes no daemon
 // call, it copies what the allowlisted client listed.
 //
-// Ports are passed through as the daemon reported them, keyed the way the
-// dashboard's ContainerPort type reads them — private_port, public_port, type
-// and ip — because app.schemas.containers.ContainerRead forwards the daemon's
-// port objects verbatim and those key names are what renders a published port
-// in the UI.
+// Ports carry the keys the dashboard's ContainerPort type and
+// app.schemas.containers.ContainerPort both declare — private_port, public_port,
+// type and ip — which is also what internal/docker's Port marshals under, so a
+// port object reads the same in a report and in a docker.list answer.
 type Container struct {
 	ID             string            `json:"id"`
 	Name           string            `json:"name"`

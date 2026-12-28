@@ -35,7 +35,16 @@ import { fireEvent, render } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 
-import { colors, fonts, fontSizes, lineHeight, radii, shadows, space } from '../../theme';
+import {
+  borderWidth,
+  colors,
+  fonts,
+  fontSizes,
+  lineHeight,
+  radii,
+  shadows,
+  space,
+} from '../../theme';
 import DefaultStateMessage, { StateMessage } from './StateMessage';
 import type { StateMessageKind } from './StateMessage';
 
@@ -419,9 +428,12 @@ describe('StateMessage retry action', () => {
     expect(button.childElementCount).toBe(0);
     expect(button.disabled).toBe(false);
 
-    // `size="sm"` and `variant="secondary"`: the dense type step and the panel
-    // fill rather than the primary action's brand colour.
-    expect(button.style.backgroundColor).toBe(rgbOf(colors.surface));
+    // `size="sm"` and `variant="secondary"`: the dense type step, and the
+    // `control` fill with a `borderWidth` edge rather than the primary action's
+    // brand colour — the panel behind it is `colors.surface`, so a surface fill
+    // would leave the control with no visible boundary.
+    expect(button.style.backgroundColor).toBe(rgbOf(colors.control));
+    expect(button.style.border).toBe(`${borderWidth} solid ${rgbOf(colors.border)}`);
     expect(button.style.color).toBe(rgbOf(colors.text));
     expect(button.style.fontSize).toBe(fontSizes.sm);
     expect(button.style.borderRadius).toBe(radii.sm);

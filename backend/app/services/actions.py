@@ -85,7 +85,12 @@ from app.db.models import ActionResult, Host, HostAction, User
 from app.db.session import session_scope
 from app.schemas.agent import ContainerInfo
 from app.schemas.common import AppError, ErrorCode, new_ulid
-from app.schemas.containers import ContainerActionResponse, ContainerRead, ImagePullFrame
+from app.schemas.containers import (
+    ContainerActionResponse,
+    ContainerPort,
+    ContainerRead,
+    ImagePullFrame,
+)
 from app.schemas.terminals import TerminalSessionResponse
 from app.security.allowlist import (
     DEFAULT_REGISTRIES,
@@ -346,9 +351,16 @@ def _container_read(entry: object) -> ContainerRead:
     container. ``status`` is coalesced to the daemon state when the agent sent
     none, because a listed container always renders a status and ``ContainerInfo``
     makes it optional.
+
+    ``ContainerInfo`` leaves ``ports`` a list of loose mappings, so each port
+    object is validated into :class:`ContainerPort` here: a port the agent sent
+    under a key this product does not read is a malformed entry like any other,
+    and answers the same ``agent_error`` instead of reaching the dashboard with
+    its port list silently empty.
     """
     try:
         info = ContainerInfo.model_validate(entry)
+        ports = [ContainerPort.model_validate(port) for port in info.ports]
     except ValidationError as error:
         raise _agent_error(_MALFORMED_CONTAINER_RULE) from error
     return ContainerRead(
@@ -357,7 +369,7 @@ def _container_read(entry: object) -> ContainerRead:
         image=info.image,
         state=info.state,
         status=info.status or info.state,
-        ports=[dict(port) for port in info.ports],
+        ports=ports,
         labels=dict(info.labels),
     )
 

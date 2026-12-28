@@ -14,6 +14,13 @@ import type { ITheme } from '@xterm/xterm';
 /** Core palette — `--fv-color-*`. One dark theme only (AAP 0.9.2). */
 export const colors = {
   primary: '#2563eb',
+  /**
+   * The brand tone for LINK text on the dark surfaces. `primary` is the brand
+   * fill and measures 2.83:1 on `surface`, below the 4.5:1 WCAG AA minimum for
+   * normal-size text, while this tone measures 7.02:1 on `bg`, 5.75:1 on
+   * `surface` and 7.93:1 on `control`.
+   */
+  link: '#60a5fa',
   success: '#15803d',
   warning: '#b45309',
   critical: '#b91c1c',

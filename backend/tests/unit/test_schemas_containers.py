@@ -36,6 +36,7 @@ from app.schemas.containers import (
     ContainerActionRequest,
     ContainerActionResponse,
     ContainerLogFrame,
+    ContainerPort,
     ContainerRead,
     ImagePullFrame,
     ImagePullRequest,
@@ -87,6 +88,13 @@ def test_container_read_round_trips_a_minimal_inventory_entry() -> None:
     assert json.loads(row.model_dump_json()) == expected
 
 
+def test_container_read_accepts_the_agent_empty_collections() -> None:
+    """A container with none is marshalled as ``[]`` and ``{}`` by the agent."""
+    row = ContainerRead.model_validate({**_container_payload(), "ports": [], "labels": {}})
+
+    assert (row.ports, row.labels) == ([], {})
+
+
 @pytest.mark.parametrize(
     "state",
     [
@@ -118,24 +126,51 @@ def test_container_read_accepts_the_daemon_id_whatever_its_shape(container_id: s
     assert row.id == container_id
 
 
-def test_container_read_passes_ports_and_labels_through_unjudged() -> None:
+def test_container_read_validates_ports_into_the_declared_port_shape() -> None:
     ports = [
-        {"IP": "127.0.0.1", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"},
-        {"unexpected": {"nested": [1, 2]}},
+        {"private_port": 80, "public_port": 8080, "type": "tcp", "ip": "127.0.0.1"},
+        {"private_port": 443, "type": "tcp"},
     ]
     labels = {"fleetview.host": "sim-a", "com.docker.compose.project": "demo"}
 
     row = ContainerRead.model_validate(_container_payload(ports=ports, labels=labels))
 
-    assert (row.ports, row.labels) == (ports, labels)
-    assert row.model_dump()["ports"] == ports
+    assert row.ports == [
+        ContainerPort(private_port=80, public_port=8080, type="tcp", ip="127.0.0.1"),
+        ContainerPort(private_port=443, type="tcp"),
+    ]
+    assert row.labels == labels
+    assert json.loads(row.model_dump_json())["ports"] == [
+        {"private_port": 80, "public_port": 8080, "type": "tcp", "ip": "127.0.0.1"},
+        {"private_port": 443, "public_port": None, "type": "tcp", "ip": None},
+    ]
+
+
+def test_container_read_does_not_accept_the_go_field_names_for_a_port() -> None:
+    """The agent's ``docker.Port`` marshals under these four keys and no other.
+
+    The backend used to forward the daemon's object verbatim, so a Go field name
+    reaching the wire was stored as-is and the dashboard's port list rendered
+    empty; the declared shape refuses it instead.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerRead.model_validate(
+            _container_payload(
+                ports=[{"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp", "IP": "127.0.0.1"}]
+            )
+        )
+
+    errors = {(error["type"], error["loc"]) for error in excinfo.value.errors()}
+    assert ("missing", ("ports", 0, "private_port")) in errors
+    assert ("missing", ("ports", 0, "type")) in errors
+    assert ("extra_forbidden", ("ports", 0, "PrivatePort")) in errors
 
 
 def test_container_read_default_ports_and_labels_are_not_shared_between_instances() -> None:
     first = ContainerRead.model_validate(_container_payload())
     second = ContainerRead.model_validate(_container_payload())
 
-    first.ports.append({"PrivatePort": 80})
+    first.ports.append(ContainerPort(private_port=80, type="tcp"))
     first.labels["env"] = "prod"
 
     assert (second.ports, second.labels) == ([], {})
@@ -167,8 +202,31 @@ def test_container_read_requires_every_scalar_field(field: str) -> None:
         ("id", None, ("string_type", ("id",), _STR_TYPE)),
         ("state", ["running"], ("string_type", ("state",), _STR_TYPE)),
         ("ports", None, ("list_type", ("ports",), "Input should be a valid list")),
-        ("ports", [1], ("dict_type", ("ports", 0), "Input should be a valid dictionary")),
+        (
+            "ports",
+            [1],
+            (
+                "model_type",
+                ("ports", 0),
+                "Input should be a valid dictionary or instance of ContainerPort",
+            ),
+        ),
+        (
+            "ports",
+            [{"private_port": 80}],
+            ("missing", ("ports", 0, "type"), "Field required"),
+        ),
+        (
+            "ports",
+            [{"private_port": 80, "type": "tcp", "PrivatePort": 80}],
+            ("extra_forbidden", ("ports", 0, "PrivatePort"), _EXTRA_FORBIDDEN),
+        ),
         ("labels", ["env"], ("dict_type", ("labels",), "Input should be a valid dictionary")),
+        (
+            "labels",
+            None,
+            ("dict_type", ("labels",), "Input should be a valid dictionary"),
+        ),
         ("labels", {"env": 1}, ("string_type", ("labels", "env"), _STR_TYPE)),
         ("labels", {"env": None}, ("string_type", ("labels", "env"), _STR_TYPE)),
         ("labels", {1: "x"}, ("string_type", ("labels", 1, "[key]"), _STR_TYPE)),
@@ -181,6 +239,71 @@ def test_container_read_refuses_a_mistyped_member(
         ContainerRead.model_validate(_container_payload(**{field: value}))
 
     assert _errors(excinfo) == [expected]
+
+
+# ------------------------------------------------------------------------- ContainerPort
+
+
+def test_container_port_serialises_the_four_documented_keys() -> None:
+    port = ContainerPort.model_validate(
+        {"private_port": 80, "public_port": 8080, "type": "tcp", "ip": "127.0.0.1"}
+    )
+
+    assert json.loads(port.model_dump_json()) == {
+        "private_port": 80,
+        "public_port": 8080,
+        "type": "tcp",
+        "ip": "127.0.0.1",
+    }
+
+
+def test_container_port_keeps_an_exposed_port_and_an_unnamed_address_at_their_defaults() -> None:
+    """An unpublished port and the agent's zero values both read as "not set"."""
+    port = ContainerPort.model_validate({"private_port": 443, "type": "tcp"})
+
+    assert (port.public_port, port.ip) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({}, ("missing", ("private_port",), "Field required")),
+        ({"private_port": 80}, ("missing", ("type",), "Field required")),
+        (
+            {"private_port": "eighty", "type": "tcp"},
+            (
+                "int_parsing",
+                ("private_port",),
+                "Input should be a valid integer, unable to parse string as an integer",
+            ),
+        ),
+        ({"private_port": 80, "type": 1}, ("string_type", ("type",), _STR_TYPE)),
+        ({"private_port": 80, "type": "tcp", "ip": 1}, ("string_type", ("ip",), _STR_TYPE)),
+        (
+            {"private_port": 80, "type": "tcp", "public_port": "x"},
+            (
+                "int_parsing",
+                ("public_port",),
+                "Input should be a valid integer, unable to parse string as an integer",
+            ),
+        ),
+        (
+            {"private_port": 80, "type": "tcp", "PublicPort": 8080},
+            ("extra_forbidden", ("PublicPort",), _EXTRA_FORBIDDEN),
+        ),
+        (
+            {"PrivatePort": 80, "Type": "tcp"},
+            ("missing", ("private_port",), "Field required"),
+        ),
+    ],
+)
+def test_container_port_refuses_a_missing_or_mistyped_key(
+    payload: dict[str, object], expected: Expected
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerPort.model_validate(payload)
+
+    assert expected in _errors(excinfo)
 
 
 # ------------------------------------------------------------------- ContainerActionRequest
@@ -567,6 +690,7 @@ def test_image_pull_frame_refuses_a_non_string_field(field: str, value: object) 
     ("model", "payload"),
     [
         (ContainerRead, _container_payload()),
+        (ContainerPort, {"private_port": 80, "type": "tcp"}),
         (ContainerActionRequest, {"action": "restart"}),
         (ContainerActionResponse, {"container": _container_payload(), "audit_id": 1}),
         (ImagePullRequest, {"reference": "nginx"}),
@@ -584,11 +708,12 @@ def test_every_model_refuses_an_unknown_key(
     assert _errors(excinfo) == [("extra_forbidden", ("undeclared",), _EXTRA_FORBIDDEN)]
 
 
-def test_the_module_exports_the_six_models() -> None:
+def test_the_module_exports_the_seven_models() -> None:
     assert containers.__all__ == [
         "ContainerActionRequest",
         "ContainerActionResponse",
         "ContainerLogFrame",
+        "ContainerPort",
         "ContainerRead",
         "ImagePullFrame",
         "ImagePullRequest",

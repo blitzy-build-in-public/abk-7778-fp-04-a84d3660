@@ -28,7 +28,7 @@ because the platform never manages registry credentials (plan 0.4.8, feature 3).
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -38,10 +38,45 @@ __all__ = [
     "ContainerActionRequest",
     "ContainerActionResponse",
     "ContainerLogFrame",
+    "ContainerPort",
     "ContainerRead",
     "ImagePullFrame",
     "ImagePullRequest",
 ]
+
+
+class ContainerPort(BaseModel):
+    """One port a container exposes or publishes.
+
+    The four keys are the container-port contract the dashboard types as
+    ``ContainerPort`` in ``frontend/src/api/types.ts`` and ``docs/api.md`` states,
+    and the agent marshals under the same names (``docker.Port`` in
+    ``agent/internal/docker/client.go``, ``collector.ContainerPort`` in
+    ``agent/internal/collector/snapshot.go``), so one port object has one spelling
+    from the host's daemon to the browser.
+
+    The keys are closed while the values are not judged. A port object under any
+    other spelling — a Go field name, say — is refused rather than dropped,
+    because an ignored key would leave the dashboard's port list silently empty,
+    which is the disagreement this declared shape exists to surface.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # The port inside the container, as the daemon reported it.
+    private_port: int
+    # The port published on the host. The agent sends 0 for a port that is
+    # exposed but not published (its Go field is a uint16), and None stands for
+    # a binding the daemon did not report; both read as "not published".
+    public_port: int | None = None
+    # The protocol the daemon reported: tcp, udp or sctp. A plain ``str`` for the
+    # same reason ``ContainerRead.state`` is: the daemon's set can grow, and an
+    # unknown protocol must render as text instead of failing the whole read.
+    type: str
+    # The host address the port is published on: an IPv4 or IPv6 literal, an
+    # empty string, or None when the port is not published or the daemon named
+    # no address.
+    ip: str | None = None
 
 
 class ContainerRead(BaseModel):
@@ -76,10 +111,12 @@ class ContainerRead(BaseModel):
     # service coalesces (``status or state``) before building this model: a
     # container the dashboard lists always carries a status to render.
     status: str
-    # The daemon's port objects pass through as they came because their shape
-    # varies with the API version the agent negotiated, and the dashboard only
-    # renders the host/container port pairs out of them.
-    ports: list[dict[str, Any]] = []
+    # The ports the container exposes or publishes, each in the one shape
+    # :class:`ContainerPort` declares. They are not the daemon's objects forwarded
+    # as they came: the agent's client maps the daemon's bindings into its own
+    # ``docker.Port`` and marshals them under these keys, which is the shape
+    # ``docs/api.md`` publishes and the dashboard reads.
+    ports: list[ContainerPort] = []
     labels: dict[str, str] = {}
 
 

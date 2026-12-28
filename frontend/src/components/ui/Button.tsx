@@ -24,7 +24,16 @@ import type {
   Ref,
 } from 'react';
 
-import { colors, fonts, fontSizes, lineHeight, radii, space, transition } from '../../theme';
+import {
+  borderWidth,
+  colors,
+  fonts,
+  fontSizes,
+  lineHeight,
+  radii,
+  space,
+  transition,
+} from '../../theme';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'danger' | 'ghost';
 export type ButtonSize = 'sm' | 'md';
@@ -72,6 +81,7 @@ const SIZE_STYLES: Record<ButtonSize, CSSProperties> = {
 interface VariantTone {
   readonly color: string;
   readonly background: string;
+  readonly border: string;
   readonly hover: string;
   readonly pressed: string;
 }
@@ -82,6 +92,12 @@ interface VariantTone {
  * `primary` and `danger` derive their hover and pressed shades from their own
  * token with color-mix() — every colour still resolves to a theme token, and
  * no literal is written here.
+ * `secondary` takes the `colors.control` fill and a `borderWidth` rule in
+ * `colors.border` — the fill-and-border pair `Field` gives every control — so
+ * the button keeps a well of its own and a visible edge inside a `Card` or
+ * `StateMessage` panel, whose `surface` fill it previously shared with no
+ * border of its own. The filled variants carry a body of colour and `ghost` is
+ * a deliberate bare-text action, so those three keep `none`.
  * A11Y: colors.text on colors.primary computes 4.2:1, below the WCAG AA 4.5:1
  * guidance for normal text; the palette carries no on-primary token, so the
  * pair is kept as the design layer defines it for designer review.
@@ -90,24 +106,28 @@ const VARIANT_TONES: Record<ButtonVariant, VariantTone> = {
   primary: {
     color: colors.text,
     background: colors.primary,
+    border: 'none',
     hover: `color-mix(in srgb, ${colors.primary} 90%, ${colors.text})`,
     pressed: `color-mix(in srgb, ${colors.primary} 84%, ${colors.bg})`,
   },
   secondary: {
     color: colors.text,
-    background: colors.surface,
+    background: colors.control,
+    border: `${borderWidth} solid ${colors.border}`,
     hover: colors.border,
     pressed: colors.neutral,
   },
   danger: {
     color: colors.text,
     background: colors.critical,
+    border: 'none',
     hover: `color-mix(in srgb, ${colors.critical} 90%, ${colors.text})`,
     pressed: `color-mix(in srgb, ${colors.critical} 84%, ${colors.bg})`,
   },
   ghost: {
     color: colors.text,
     background: 'transparent',
+    border: 'none',
     hover: colors.surface,
     pressed: colors.border,
   },
@@ -119,8 +139,10 @@ const BASE_STYLE: CSSProperties = {
   justifyContent: 'center',
   gap: space[2],
   margin: 0,
-  // `none` strips the native button border so the variant's background and
-  // label colour carry it; the border-width token is for form controls.
+  // Each variant's own `border` restates this below: `none` strips the native
+  // button border where the fill or the bare-text `ghost` treatment carries the
+  // control, while `secondary` draws a `borderWidth` edge in `colors.border` so
+  // it keeps a visible boundary on a panel of its own fill.
   border: 'none',
   appearance: 'none',
   fontFamily: fonts.body,
@@ -216,6 +238,7 @@ export function Button({
     ...BASE_STYLE,
     ...SIZE_STYLES[size],
     backgroundColor: resolveBackground(tone, interactive, hovered, pressed),
+    border: tone.border,
     color: tone.color,
     cursor: interactive ? 'pointer' : 'not-allowed',
     // DESIGN_SYSTEM_GAP: theme.ts has no disabled-state tone, so the

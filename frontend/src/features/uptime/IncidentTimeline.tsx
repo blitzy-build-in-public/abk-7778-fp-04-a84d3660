@@ -330,10 +330,10 @@ const HOST_STYLE: CSSProperties = {
 };
 
 /**
- * The host link keeps the muted tone above, so it also carries a resting
- * underline: with `tokens.css` painting links and muted text in the same
- * colour here, an underlined anchor is what keeps it distinguishable from the
- * time and kind beside it without a colour of its own.
+ * The host link keeps the muted tone above rather than the anchor colour the
+ * `a` rule in `tokens.css` paints, so it also carries a resting underline: an
+ * underlined anchor is what keeps it distinguishable from the time and kind
+ * beside it while it stays muted for the vertical scan.
  */
 const HOST_LINK_STYLE: CSSProperties = {
   ...HOST_STYLE,
@@ -361,12 +361,11 @@ const SUMMARY_STYLE: CSSProperties = {
 /*
  * The alert link keeps the global anchor tone — it is an action, not a status.
  *
- * A11Y: the anchor's `colors.primary` tone measures 2.83:1 on
- * `colors.surface`, below the 4.5:1 WCAG AA minimum for text at
- * `fontSizes.xs`. The anchor colour belongs to `tokens.css` and the palette
- * carries no lighter link token, so the design layer's value is rendered
- * exactly as specified rather than substituted here; clearing AA needs a
- * designer change to the token file.
+ * The `a` rule in `tokens.css` paints anchors with `--fv-color-link`
+ * (`colors.link`), the brand hue lightened until it clears the WCAG AA 4.5:1
+ * minimum for normal-size text: it measures 5.75:1 on `colors.surface`, where
+ * `colors.primary` stayed at 2.83:1 and remains the brand fill. The link
+ * inherits that colour rather than restating one here.
  */
 const ALERT_LINK_STYLE: CSSProperties = {
   flex: 'none',

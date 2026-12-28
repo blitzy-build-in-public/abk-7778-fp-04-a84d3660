@@ -81,11 +81,11 @@ const TONE_ACCENTS: Record<ToastTone, string> = {
 
 /*
  * DESIGN_SYSTEM_GAP: theme.ts exports one surface tone, so the toast paints
- * `colors.surface` and the `Button` variants it composes rest on the same fill
- * — the secondary action's background and the ghost dismiss button's hover are
- * themselves `colors.surface`. Both stay legible through their `colors.text`
- * label and the global focus ring; a raised-control tone in the token file
- * would be what separates them.
+ * `colors.surface` and the ghost dismiss button's hover fill is that same
+ * `colors.surface` — the label and the global focus ring are what carry it; a
+ * raised-control tone in the token file would be what separates them. The
+ * secondary action rests on the `colors.control` well with a `borderWidth` edge
+ * of its own, so it reads as a control on this surface.
  */
 const styles = {
   surface: {

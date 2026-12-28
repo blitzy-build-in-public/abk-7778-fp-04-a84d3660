@@ -1092,11 +1092,14 @@ func TestContainerFromSummaryWithoutDigestOrName(t *testing.T) {
 	if !got.Created.IsZero() {
 		t.Errorf("Created = %v, want the zero time when the daemon reported none", got.Created)
 	}
-	if got.Labels != nil {
-		t.Errorf("Labels = %v, want nil for a container with no labels", got.Labels)
+	// A container with no labels or ports carries empty collections, never nil:
+	// they are serialised to the control plane, where a nil map or slice is
+	// written as null and ContainerInfo refuses it.
+	if got.Labels == nil || len(got.Labels) != 0 {
+		t.Errorf("Labels = %#v, want an empty non-nil map for a container with no labels", got.Labels)
 	}
-	if got.Ports != nil {
-		t.Errorf("Ports = %+v, want nil for a container with no ports", got.Ports)
+	if got.Ports == nil || len(got.Ports) != 0 {
+		t.Errorf("Ports = %+v, want an empty non-nil slice for a container with no ports", got.Ports)
 	}
 }
 
@@ -1223,15 +1226,16 @@ func TestInspectFromResponseWithNoConfigOrState(t *testing.T) {
 	if got.detail.Name != "abcdef123456" {
 		t.Errorf("Name = %q, want the short id when no name came", got.detail.Name)
 	}
-	if got.detail.Labels != nil {
-		t.Errorf("Labels = %v, want nil", got.detail.Labels)
+	if got.detail.Labels == nil || len(got.detail.Labels) != 0 {
+		t.Errorf("Labels = %#v, want an empty non-nil map", got.detail.Labels)
 	}
 	if got.detail.State != "" || got.detail.PID != 0 || got.detail.Health != "" || got.detail.ExitCode != 0 {
 		t.Errorf("state = %q/%d/%q/%d, want the zero values for a response with no state",
 			got.detail.State, got.detail.PID, got.detail.Health, got.detail.ExitCode)
 	}
-	if got.detail.Ports != nil {
-		t.Errorf("Ports = %+v, want nil for a response with no network settings", got.detail.Ports)
+	if got.detail.Ports == nil || len(got.detail.Ports) != 0 {
+		t.Errorf("Ports = %+v, want an empty non-nil slice for a response with no network settings",
+			got.detail.Ports)
 	}
 }
 
@@ -1251,8 +1255,8 @@ func TestInspectPortsSkipsAnInvalidPortAndAnUnparsableHostPort(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("inspectPorts() = %+v, want %+v", got, want)
 	}
-	if got := inspectPorts(nil); got != nil {
-		t.Errorf("inspectPorts(nil) = %+v, want nil", got)
+	if got := inspectPorts(nil); got == nil || len(got) != 0 {
+		t.Errorf("inspectPorts(nil) = %+v, want an empty non-nil slice so JSON carries []", got)
 	}
 }
 
@@ -2988,5 +2992,114 @@ func TestLogStreamCloseReleasesAReaderWaitingOnTheQueue(t *testing.T) {
 	}
 	if _, err := stream.Next(context.Background()); !errors.Is(err, io.EOF) {
 		t.Errorf("Next after Close = %v, want io.EOF", err)
+	}
+}
+
+// TestContainerMarshalsTheWireContract pins the JSON keys of Container and Port.
+// These two types are what the control channel answers docker.list and the
+// lifecycle calls with, so their keys are the contract the backend's
+// app.schemas.agent.ContainerInfo validates and the backend's
+// app.schemas.containers.ContainerPort — with the dashboard's Container and
+// ContainerPort — declares. Without the tags encoding/json would emit Go field
+// names, which the backend refuses, leaving the container view unreadable.
+func TestContainerMarshalsTheWireContract(t *testing.T) {
+	t.Parallel()
+
+	value := Container{
+		ID:             "3f4a1b2c3d4e",
+		Name:           "web-1",
+		Image:          "nginx:1.27",
+		ImageDigest:    "sha256:" + strings.Repeat("a", 64),
+		State:          "running",
+		Status:         "Up 3 hours",
+		ComposeProject: "demo",
+		Ports: []Port{
+			{Private: 80, Public: 8080, Type: "tcp", IP: "0.0.0.0"},
+			{Private: 443, Type: "tcp"},
+		},
+		Labels:  map[string]string{"fleetview.host": "sim-a"},
+		Created: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC),
+	}
+
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("json.Marshal(Container): %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(Container): %v", err)
+	}
+
+	wantKeys := []string{
+		"id", "name", "image", "image_digest", "state", "status",
+		"compose_project", "ports", "labels", "created",
+	}
+	if len(decoded) != len(wantKeys) {
+		t.Fatalf("Container JSON keys = %v, want exactly %v", decoded, wantKeys)
+	}
+	for _, key := range wantKeys {
+		if _, ok := decoded[key]; !ok {
+			t.Errorf("Container JSON has no %q key; got %v", key, decoded)
+		}
+	}
+	if decoded["id"] != "3f4a1b2c3d4e" || decoded["name"] != "web-1" {
+		t.Errorf("Container identity = (%v, %v), want (3f4a1b2c3d4e, web-1)",
+			decoded["id"], decoded["name"])
+	}
+
+	ports, ok := decoded["ports"].([]any)
+	if !ok || len(ports) != 2 {
+		t.Fatalf("ports = %#v, want two port objects", decoded["ports"])
+	}
+	wantPorts := []map[string]any{
+		{"private_port": float64(80), "public_port": float64(8080), "type": "tcp", "ip": "0.0.0.0"},
+		{"private_port": float64(443), "public_port": float64(0), "type": "tcp", "ip": ""},
+	}
+	for i, want := range wantPorts {
+		port, ok := ports[i].(map[string]any)
+		if !ok {
+			t.Fatalf("ports[%d] = %#v, want a port object", i, ports[i])
+		}
+		if !reflect.DeepEqual(port, want) {
+			t.Errorf("ports[%d] = %#v, want %#v", i, port, want)
+		}
+	}
+}
+
+// TestEmptyCollectionsMarshalAsEmptyNotNull is the other half of the wire
+// contract TestContainerMarshalsTheWireContract pins: a container the daemon
+// reported with no ports and no labels must marshal them as [] and {}, never
+// null. app.schemas.agent.ContainerInfo types ports as a list and labels as a
+// dict and refuses an explicit null for either, so a null would fail the whole
+// docker.list answer — and every lifecycle action, which lists first — for an
+// ordinary container started without labels or published ports.
+func TestEmptyCollectionsMarshalAsEmptyNotNull(t *testing.T) {
+	t.Parallel()
+
+	id := strings.Repeat("d", 64)
+	cases := []struct {
+		name  string
+		value any
+	}{
+		{"listed", containerFromSummary(container.Summary{ID: id, Image: "nginx:1.27"})},
+		{"inspected", inspectFromResponse(container.InspectResponse{ID: id, Image: "nginx:1.27"}).detail},
+	}
+	for _, tc := range cases {
+		raw, err := json.Marshal(tc.value)
+		if err != nil {
+			t.Fatalf("%s: json.Marshal: %v", tc.name, err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("%s: json.Unmarshal: %v", tc.name, err)
+		}
+		ports, ok := decoded["ports"].([]any)
+		if !ok || len(ports) != 0 {
+			t.Errorf("%s: ports = %#v, want an empty array and never null", tc.name, decoded["ports"])
+		}
+		labels, ok := decoded["labels"].(map[string]any)
+		if !ok || len(labels) != 0 {
+			t.Errorf("%s: labels = %#v, want an empty object and never null", tc.name, decoded["labels"])
+		}
 	}
 }

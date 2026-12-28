@@ -177,7 +177,12 @@ def _stream_data(payload: dict[str, Any], *, seq: int = 1) -> Frame:
 
 
 def _container_payload(container_id: str, state: str, status: str | None) -> dict[str, Any]:
-    """One container as the agent reports it (``app.schemas.agent.ContainerInfo``)."""
+    """One container as the agent reports it (``app.schemas.agent.ContainerInfo``).
+
+    The port object carries the keys the agent's ``docker.Port`` marshals and
+    ``app.schemas.containers.ContainerPort`` declares: private_port, public_port,
+    type and ip.
+    """
     return {
         "id": container_id,
         "name": "app",
@@ -185,7 +190,7 @@ def _container_payload(container_id: str, state: str, status: str | None) -> dic
         "image_digest": DIGEST,
         "state": state,
         "status": status,
-        "ports": [{"PrivatePort": 80, "Type": "tcp", "PublicPort": 8080}],
+        "ports": [{"private_port": 80, "public_port": 8080, "type": "tcp", "ip": "127.0.0.1"}],
         "labels": {"fleetview.host": "sim-a"},
     }
 
@@ -288,6 +293,9 @@ async def test_list_containers_parses_inventory_and_writes_no_audit_row(
     # ContainerInfo.status is optional; a listed container always renders one.
     assert listed[0].status == "running"
     assert listed[0].labels == {"fleetview.host": "sim-a"}
+    assert [port.model_dump() for port in listed[0].ports] == [
+        {"private_port": 80, "public_port": 8080, "type": "tcp", "ip": "127.0.0.1"}
+    ]
     assert fake_registry.request_ops == ["docker.list"]
     assert fake_registry.requests[0][1].payload == {"op": "docker.list", "all": True}
     assert fake_registry.requests[0][2] == actions.LIST_TIMEOUT
@@ -305,10 +313,34 @@ async def test_list_containers_asks_for_running_only_when_told_to(
     assert fake_registry.requests[0][1].payload == {"op": "docker.list", "all": False}
 
 
+async def test_list_containers_accepts_a_container_with_no_ports_or_labels(
+    fake_registry: _FakeRegistry, fake_session: _FakeSession, host: Host
+) -> None:
+    """A container with none is marshalled as ``[]`` and ``{}`` by the agent.
+
+    ``ContainerInfo`` types both as collections, so an explicit empty one is the
+    shape a listed container without ports or labels arrives in.
+    """
+    fake_registry.connected.add(HOST_ID)
+    empty = _container_payload(CONTAINER_A, "running", "Up 3 hours")
+    empty["ports"] = []
+    empty["labels"] = {}
+    fake_registry.answers = [_answer({"containers": [empty]})]
+
+    listed = await actions.list_containers(fake_session, host, now=NOW)
+
+    assert (listed[0].ports, listed[0].labels) == ([], {})
+
+
 @pytest.mark.parametrize(
     "payload",
-    [{}, {"containers": "not-a-list"}, {"containers": [{"id": "only-an-id"}]}],
-    ids=["no-list", "list-is-text", "malformed-entry"],
+    [
+        {},
+        {"containers": "not-a-list"},
+        {"containers": [{"id": "only-an-id"}]},
+        {"containers": [{**_container_payload(CONTAINER_A, "running", "Up"), "ports": None}]},
+    ],
+    ids=["no-list", "list-is-text", "malformed-entry", "null-ports"],
 )
 async def test_list_containers_refuses_an_unusable_answer(
     fake_registry: _FakeRegistry, fake_session: _FakeSession, host: Host, payload: dict[str, Any]

@@ -1,0 +1,211 @@
+"""Host presence from the agent control channel, recorded as uptime intervals (plan 0.4.6).
+
+**Where the events come from.** :mod:`app.agent_hub.registry` owns the map from a
+``host_id`` to its live control socket and publishes one seam out of it,
+:class:`app.agent_hub.registry.PresenceListener`: ``on_connected(host_id)`` when a socket
+is registered and ``on_disconnected(host_id, reason)`` when it is removed. That module
+may not import ``app.services`` — the registry would close an import cycle with
+``app.services.actions`` — so it declares the protocol and leaves the implementation to
+this module, installed on the registry by ``app.main`` at startup and detached at
+shutdown.
+
+**The two transitions.** A control-channel connect marks the host ``up`` through
+:func:`app.services.uptime.mark_up`, which is the second half of plan 0.3.2's step 2:
+"The backend registers ``host_id → socket`` in the channel registry and marks the host
+``up``". A control-channel disconnect opens a ``down`` interval through
+:func:`app.services.uptime.mark_down` with the ``agent_disconnected`` reason
+:mod:`app.services.uptime` documents (plan 0.4.6) — but only when the host's last report
+is already at least :data:`DOWN_AFTER_INTERVALS` report intervals old: three intervals,
+90 s at the default 30 s report interval. The registry's own reason token is logged
+beside the host id and never stored, so the interval's cause stays inside the
+vocabulary the uptime service publishes.
+
+**Why a disconnect alone does not mark a host down.** Ingest is a second, independent
+HTTPS channel (plan 0.3.2): an agent whose control socket dropped keeps reporting
+metrics, so the host is still up and only its operator actions are unavailable. Marking
+it down on the disconnect would open a ``down`` interval for an outage that did not
+happen, overstate downtime in the SLA report, and disagree with the liveness sweep,
+which owns silence: that sweep marks a host ``degraded`` past 1.5 report intervals and
+``down`` at three (plan 0.4.6). A disconnect therefore closes availability only for a
+host whose reports have already stopped past that threshold; anything fresher is left to
+the sweep. A host that has never reported has no availability to close and is left alone
+for the same reason.
+
+**No failure escapes.** The registry runs a notification as a background task and logs
+whatever escapes it without a host id, so every failure here is caught, logged as a
+WARNING naming the host id with the message passed through :func:`app.settings.redact`,
+and swallowed: a listener bug must never break an agent's channel.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Final
+
+from app.agent_hub.registry import PresenceListener
+from app.db import session as db_session
+from app.db.models import Host
+from app.services import uptime
+from app.settings import redact
+
+__all__ = [
+    "AGENT_DISCONNECTED_REASON",
+    "DOWN_AFTER_INTERVALS",
+    "UptimePresenceListener",
+]
+
+logger = logging.getLogger(__name__)
+
+#: How many report intervals of silence make a host down (plan 0.4.6): three, which is
+#: 90 s at the default 30 s interval. The liveness sweep and this listener share the
+#: number so a disconnect cannot call a host down before silence does.
+DOWN_AFTER_INTERVALS: Final[int] = 3
+
+#: The stored cause of a ``down`` interval opened by a control-channel disconnect. The
+#: registry's own reason token describes the socket, not the host's availability, and is
+#: only logged; this token is the one :func:`app.services.uptime.mark_down` documents
+#: for the agent channel (plan 0.4.6).
+AGENT_DISCONNECTED_REASON: Final[str] = "agent_disconnected"
+
+
+def _utc_now() -> datetime:
+    """Return the current instant in UTC; the listener's default clock."""
+    return datetime.now(tz=UTC)
+
+
+def _as_utc(moment: datetime) -> datetime:
+    """Return ``moment`` as an aware UTC instant, reading a naive value as UTC.
+
+    The rule :mod:`app.services.uptime` applies to every timestamp it stores and
+    compares: a naive value — from a row or a fake in a unit test that forgot its zone —
+    is UTC, never the server's local time.
+    """
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
+class UptimePresenceListener(PresenceListener):
+    """Turn agent control-channel presence into availability intervals (plan 0.4.6).
+
+    One instance is installed on the process-wide registry by ``app.main`` for the life
+    of the process. Nothing is cached here: every event opens its own
+    ``app.db.session.session_scope()`` transaction and loads the host row, because the
+    host may have been edited or deleted since the previous event and a socket can
+    outlive the row it belongs to.
+
+    Every transition is stamped with :meth:`_now`, the injected clock or the real UTC
+    wall clock, and every log record carries the ``host_id`` as a structured field
+    (plan 0.14.1). No exception propagates to the registry; each is logged as a WARNING
+    naming the host id and swallowed.
+    """
+
+    def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
+        """Hold the clock every transition is stamped with.
+
+        ``clock`` is injectable so a test drives silence without waiting for it; the
+        default reads the real UTC wall clock.
+        """
+        self._clock: Callable[[], datetime] = _utc_now if clock is None else clock
+
+    async def on_connected(self, host_id: str) -> None:
+        """Mark the host up when its control channel connects (plan 0.3.2 step 2).
+
+        An unknown host id is a no-op logged at INFO: a socket can outlive a deleted host
+        row, and there is nothing to mark up for a host that does not exist. ``mark_up``
+        is idempotent, so a reconnect while the host is already up writes no second
+        interval; an interval opened by this connect is logged at INFO.
+        """
+        try:
+            now = self._now()
+            async with db_session.session_scope() as session:
+                host = await session.get(Host, host_id)
+                if host is None:
+                    logger.info(
+                        "control channel connected for an unknown host; nothing to mark up",
+                        extra={"host_id": host_id},
+                    )
+                    return
+                opened = await uptime.mark_up(session, host, now=now)
+            if opened is not None:
+                logger.info("host marked up by its control channel", extra={"host_id": host_id})
+        except Exception as error:
+            self._warn("up", host_id, error)
+
+    async def on_disconnected(self, host_id: str, reason: str) -> None:
+        """Mark the host down only when its reports are already silent past the threshold.
+
+        A disconnect while reports are still current leaves the host alone and is logged
+        at INFO: ingest is a separate channel that may keep delivering, and the liveness
+        sweep owns the down transition for silence (plan 0.4.6). A host that never
+        reported gets no down interval — there is no availability to close. When the host
+        is already silent at or past :data:`DOWN_AFTER_INTERVALS` report intervals,
+        :func:`app.services.uptime.mark_down` opens the ``down`` interval with the
+        documented ``agent_disconnected`` cause; an unknown host id is a no-op logged at
+        INFO.
+        """
+        try:
+            now = self._now()
+            async with db_session.session_scope() as session:
+                host = await session.get(Host, host_id)
+                if host is None:
+                    logger.info(
+                        "control channel disconnected for an unknown host; nothing to mark down",
+                        extra={"host_id": host_id, "reason": reason},
+                    )
+                    return
+                if not self._silent_past_threshold(host, now):
+                    logger.info(
+                        "control channel disconnected while reports are still current; "
+                        "the liveness sweep owns the down transition",
+                        extra={"host_id": host_id, "reason": reason},
+                    )
+                    return
+                opened = await uptime.mark_down(session, host, AGENT_DISCONNECTED_REASON, now=now)
+            if opened is not None:
+                logger.info(
+                    "host marked down by its control channel after silence",
+                    extra={"host_id": host_id, "reason": reason},
+                )
+        except Exception as error:
+            self._warn("down", host_id, error, reason)
+
+    def _now(self) -> datetime:
+        """Return the current instant in UTC from the injected clock."""
+        return _as_utc(self._clock())
+
+    @staticmethod
+    def _silent_past_threshold(host: Host, now: datetime) -> bool:
+        """Whether ``host``'s last report is at or past the down threshold at ``now``.
+
+        ``last_report_at`` is the backend receipt time of the last accepted report, so
+        the comparison is against the backend's own clock and never the host's. A host
+        that has never reported has no availability interval to close and answers
+        ``False``.
+        """
+        if host.last_report_at is None:
+            return False
+        threshold = timedelta(seconds=host.report_interval_seconds * DOWN_AFTER_INTERVALS)
+        return now - _as_utc(host.last_report_at) >= threshold
+
+    def _warn(self, transition: str, host_id: str, error: Exception, reason: str = "") -> None:
+        """Log a listener failure as a WARNING naming the host id and swallow it.
+
+        The registry would log an escaping exception without the host id, and a failing
+        listener must never break an agent's channel, so both the report and the
+        containment happen here. The error text goes through
+        :func:`app.settings.redact` before it reaches the log (plan 0.14.1).
+        """
+        extra: dict[str, str] = {"host_id": host_id}
+        if reason:
+            extra["reason"] = reason
+        logger.warning(
+            "presence listener could not mark host %s %s: %s: %s",
+            host_id,
+            transition,
+            type(error).__name__,
+            redact(str(error)),
+            extra=extra,
+        )

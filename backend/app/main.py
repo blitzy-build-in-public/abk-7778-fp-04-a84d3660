@@ -3,25 +3,33 @@
 ``app = create_app()`` is the ASGI application ``uvicorn app.main:app`` serves and
 :func:`create_app` is the factory the tests build their own instance from. Importing
 this module defines code and builds a route table and nothing else: no setting is
-read, no store is touched, no connection is opened, no task is created and no file is
-read, so ``python -c "import app.main"`` succeeds with an empty environment, which is
-what the image build and the migration job rely on.
+read, no store is touched, no connection is opened, no task is created and no data
+file is read, so ``python -c "import app.main"`` succeeds with an empty environment,
+which is what the image build and the migration job rely on.
 
 The pieces
 ----------
-* **Routers.** The dashboard routers that exist in this tree are mounted under
-  ``/api/v1``. Each keeps its own paths (``/auth``, ``/users``, ``/hosts``,
-  ``/services``, ``/deployments``, ``/host-actions``) and its own role dependencies, so
-  the role gate stays in ``app.api.deps`` and never in a handler.
+* **Routers.** Every ``app/api/routes_*.py`` module the package publishes is mounted
+  under ``/api/v1`` — the plan 0.7.3 surface of auth, users, hosts, metrics,
+  containers, terminals, logs, alerts, services, topology, deployments, uptime,
+  reports, audit, system and agent. Each keeps its own prefix and role dependencies,
+  so the role gate stays in ``app.api.deps`` and never in a handler, and a new surface
+  is added by adding its module.
 * **One error contract.** Four handlers render every failure as
   ``{"error": {"code", "message", "details"}}``: :class:`app.schemas.common.AppError`,
   FastAPI's request validation, Starlette's own HTTP errors (an unknown path, a wrong
   method) and an unhandled exception. The ``AppError`` handler is also what puts a
   429's ``Retry-After`` header on the wire (plan 0.7.3).
-* **Lifespan.** Settings and log redaction, the PostgreSQL probe, the InfluxDB
-  bootstrap, the notification workers, the uptime repair and the job scheduler start
-  in dependency order, and stop in reverse inside the 10-second SIGTERM budget
-  (plan 0.7.4).
+* **Lifespan.** Settings, the root log handler and log redaction, the PostgreSQL
+  probe, the InfluxDB bootstrap, the notification workers, the uptime repair and the
+  job scheduler start in dependency order, and stop in reverse inside the 10-second
+  SIGTERM budget (plan 0.7.4).
+* **Logging.** The lifespan calls :func:`configure_logging`, which attaches one
+  stderr handler carrying :class:`JsonLogFormatter` to the root logger, so every
+  ``app.*`` record — the access line included — reaches the log as one JSON object
+  per line (plan 0.14.1). ``app.settings.install_log_redaction`` attaches no handler
+  on purpose and uvicorn configures only its own loggers, so the entry point owns
+  it; importing this module still configures no logging.
 * **Middleware.** Pure-ASGI middleware for the request id and access log, the
   dashboard's security headers (plan 0.14.2) and CORS from the configured origins.
   Pure ASGI rather than ``BaseHTTPMiddleware`` because the latter buffers a streaming
@@ -37,11 +45,17 @@ The pieces
 from __future__ import annotations
 
 import asyncio
+import importlib
+import json
 import logging
+import pkgutil
+import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 from typing import Final, cast
 
 from fastapi import FastAPI, Request
@@ -54,16 +68,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, ExceptionHandler, Message, Receive, Scope, Send
 
+from app import api as api_package
 from app.agent_hub import registry as hub_registry
-from app.api import (
-    routes_audit,
-    routes_auth,
-    routes_deployments,
-    routes_hosts,
-    routes_metrics,
-    routes_services,
-    routes_users,
-)
 from app.db import session as db_session
 from app.influx import client as influx_client
 from app.schemas.common import (
@@ -75,7 +81,7 @@ from app.schemas.common import (
     new_ulid,
 )
 from app.schemas.system import HealthReport, WorkersHealth, WorkerStatus
-from app.services import deployments, notifications, realtime, uptime
+from app.services import deployments, notifications, presence, realtime, uptime
 from app.settings import Settings, get_settings, install_log_redaction, redact
 from app.workers import scheduler
 
@@ -106,6 +112,11 @@ OPENAPI_URL: Final[str] = "/api/openapi.json"
 
 #: The container readiness probe: unauthenticated, outside ``/api/v1``.
 HEALTHZ_PATH: Final[str] = "/healthz"
+
+#: The filename prefix of every router module under :mod:`app.api`: one module per API
+#: domain under ``/api/v1`` (plan 0.8.1, and the ``app.api`` package docstring), so
+#: :func:`_route_modules` finds the surfaces to mount by file name alone.
+_ROUTE_MODULE_PREFIX: Final[str] = "routes_"
 
 #: Where the built dashboard lives inside the runtime image. A fixed path and not a
 #: setting: plan 0.4.7 enumerates every environment variable this process reads and
@@ -193,6 +204,174 @@ _FRAMEWORK_ERROR_RESPONSE: Final[tuple[ErrorCode, str]] = (
     ErrorCode.internal_error,
     INTERNAL_ERROR_MESSAGE,
 )
+
+
+# ------------------------------------------------------------------------------ logging
+
+#: The lowest level the application's own records are emitted at. A constant and not a
+#: setting: plan 0.4.7 enumerates every environment variable this process reads and adds
+#: none for log level or format, so an operator raises verbosity through the standard
+#: library's own configuration instead.
+LOG_LEVEL: Final[int] = logging.INFO
+
+#: Every attribute a :class:`logging.LogRecord` already carries. What a record has beyond
+#: these are the members its caller passed as ``extra``, and those are the fields the
+#: formatter emits under their own keys: the access line's ``request_id``, ``method``,
+#: ``path``, ``status``, ``latency_ms`` and ``principal_id``, and the ``host_id``,
+#: ``error_code`` and ``source_id`` the routers and the agent hub log (plan 0.14.1).
+_STANDARD_RECORD_ATTRIBUTES: Final[frozenset[str]] = frozenset(
+    {
+        "args",
+        "asctime",
+        "created",
+        "exc_info",
+        "exc_text",
+        "filename",
+        "funcName",
+        "levelname",
+        "levelno",
+        "lineno",
+        "message",
+        "module",
+        "msecs",
+        "msg",
+        "name",
+        "pathname",
+        "process",
+        "processName",
+        "relativeCreated",
+        "stack_info",
+        "taskName",
+        "thread",
+        "threadName",
+    }
+)
+
+#: The attribute that marks the handler :func:`configure_logging` installed, so a second
+#: call finds it and adds nothing rather than stacking a duplicate.
+_JSON_HANDLER_MARKER: Final[str] = "_fleetview_json_log_handler"
+
+#: What a record becomes when its payload could not be rendered at all. A literal, so
+#: writing it cannot fail in turn.
+_UNRENDERABLE_RECORD: Final[str] = '{"level": "ERROR", "message": "unrenderable log record"}'
+
+
+def _utc_timestamp(created: float) -> str:
+    """Return a record's creation time as UTC ISO-8601 with milliseconds and an offset."""
+    return datetime.fromtimestamp(created, tz=UTC).isoformat(timespec="milliseconds")
+
+
+def _record_message(record: logging.LogRecord) -> str:
+    """Return the record's message, falling back to its template if formatting raises.
+
+    ``getMessage`` interpolates the arguments into the template and raises on a mismatch.
+    A formatter runs while a record is being written — for the access line, inside a
+    middleware's ``finally`` — so the raw template is the message such a record gets
+    rather than an exception that would break the request.
+    """
+    try:
+        return record.getMessage()
+    except Exception:
+        return str(record.msg)
+
+
+class JsonLogFormatter(logging.Formatter):
+    """Render one log record as a single line of JSON (plan 0.14.1).
+
+    A backend log line carries the request id, the route, the principal id, the host id
+    and the latency (plan 0.14.1). Those arrive as the record's structured ``extra``
+    members rather than inside its message, so each one is emitted under its own key
+    beside ``ts``, ``level``, ``logger`` and ``message``: a collector filters on them
+    without parsing prose, and no key name is invented here that a call site does not
+    already use. A rendered traceback rides in ``exc`` and a stack dump in ``stack``.
+
+    Formatting a record never raises. The access line is written in a middleware's
+    ``finally`` block, after the response has gone out, so an exception here would
+    surface as an ASGI error on a request that had already been answered: a message that
+    cannot be composed falls back to its template, a value JSON cannot serialise is
+    rendered with ``str``, and a record whose payload still fails leaves as a fixed
+    minimal line.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        try:
+            return json.dumps(self._payload(record), default=str, ensure_ascii=False)
+        except Exception:  # pragma: no cover - defensive
+            return self._fallback_line(record)
+
+    def _payload(self, record: logging.LogRecord) -> dict[str, object]:
+        """Return the JSON object one record renders to."""
+        payload: dict[str, object] = {
+            "ts": _utc_timestamp(record.created),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": _record_message(record),
+        }
+        # A leading underscore marks the standard library's or a library's own private
+        # bookkeeping rather than a field the caller asked to log.
+        for key, value in record.__dict__.items():
+            if key not in _STANDARD_RECORD_ATTRIBUTES and not key.startswith("_"):
+                payload[key] = value
+        if record.exc_info:
+            # ``app.settings``' redaction already rendered a scrubbed traceback into
+            # ``exc_text`` on every scrubbed record; formatting ``exc_info`` again here
+            # would print the unredacted one, so an existing rendering is reused.
+            if not record.exc_text:
+                record.exc_text = self.formatException(record.exc_info)
+            if record.exc_text:
+                payload["exc"] = record.exc_text
+        if record.stack_info:
+            payload["stack"] = self.formatStack(record.stack_info)
+        return payload
+
+    def _fallback_line(self, record: logging.LogRecord) -> str:  # pragma: no cover - defensive
+        """Render a record whose payload failed as a minimal line, never raising."""
+        try:
+            return json.dumps(
+                {
+                    "ts": _utc_timestamp(float(record.created)),
+                    "level": str(record.levelname),
+                    "logger": str(record.name),
+                    "message": _record_message(record),
+                },
+                ensure_ascii=False,
+            )
+        except Exception:
+            return _UNRENDERABLE_RECORD
+
+
+def configure_logging() -> None:
+    """Give the process the root handler that writes one JSON object per record.
+
+    Under ``uvicorn app.main:app`` nothing owns the root logger: uvicorn's logging
+    configuration attaches handlers to ``uvicorn``, ``uvicorn.error`` and
+    ``uvicorn.access`` with ``propagate=False`` and leaves the root logger with no
+    handler at its default WARNING level, so every ``app.*`` record at INFO — the access
+    line among them (plan 0.14.1) — fell through to ``logging.lastResort`` and was
+    dropped. ``app.settings.install_log_redaction`` deliberately attaches no handler
+    either, "so a later ``logging.basicConfig()`` still configures one", which leaves
+    the entry point to own it.
+
+    The handler writes to ``sys.stderr``, where uvicorn's own startup, error and
+    shutdown lines go — its access log is the one stream uvicorn puts on stdout — so
+    the application's records interleave in order with the server's diagnostics. The
+    call is idempotent: a second one finds the handler it installed and changes
+    nothing, neither stacking a duplicate nor lowering a level a server or operator
+    raised. It is called from :func:`lifespan` and never at import time, because
+    importing this module has no side effects — and because
+    :func:`app.settings.install_log_redaction`, which attaches its filter to this
+    handler, runs in the lifespan just after it.
+    """
+    root = logging.getLogger()
+    if not any(getattr(handler, _JSON_HANDLER_MARKER, False) for handler in root.handlers):
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(JsonLogFormatter())
+        setattr(handler, _JSON_HANDLER_MARKER, True)
+        root.addHandler(handler)
+    # Only ever raise the root level: a server or operator that configured DEBUG, or left
+    # it at NOTSET, keeps the verbosity it chose.
+    if root.level > LOG_LEVEL:
+        root.setLevel(LOG_LEVEL)
 
 
 # ------------------------------------------------------------------ error rendering
@@ -773,6 +952,11 @@ async def _reconcile_uptime() -> None:
         logger.info("Reconciled %d orphaned uptime interval(s) at startup", repaired)
 
 
+async def _clear_presence_listener() -> None:
+    """Detach the presence listener once the channels are closed (plan 0.7.4 shutdown)."""
+    hub_registry.set_presence_listener(None)
+
+
 async def _run_shutdown_step(
     label: str,
     step: Callable[[float], Awaitable[object]],
@@ -833,6 +1017,7 @@ async def _shutdown(store: influx_client.InfluxStore) -> None:
             "agent_channels",
             lambda _budget: hub_registry.registry.close_all("backend_restart"),
         ),
+        ("presence", lambda _budget: _clear_presence_listener()),
         ("realtime", lambda _budget: realtime.close_all(1012)),
         ("influx", lambda _budget: store.close()),
         ("database", lambda _budget: db_session.dispose_engine()),
@@ -845,11 +1030,13 @@ async def _shutdown(store: influx_client.InfluxStore) -> None:
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Start and stop everything that outlives a request (plan 0.7.4).
 
-    Startup runs in dependency order: settings (so the log redaction filter is
-    installed before anything can log a credential), the PostgreSQL probe, the
-    InfluxDB bootstrap, the notification workers and the uptime repair that need the
-    database, then the job scheduler last so no job runs against a half-initialised
-    process.
+    Startup runs in dependency order: settings, then the root log handler and the log
+    redaction filter in that order — the filter attaches to the handlers that exist
+    when it runs, so the handler has to be there first, and both are in place before
+    anything can log a credential — then the PostgreSQL probe, the InfluxDB bootstrap,
+    the notification workers and the uptime repair that need the database, then the
+    presence listener that turns a control-channel connect into a host's up interval,
+    then the job scheduler last so no job runs against a half-initialised process.
 
     Nothing here raises because a store is down. A PostgreSQL that is unreachable at
     start leaves the process up so ``GET /healthz`` answers 503 and an operator can
@@ -857,6 +1044,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     (plan 0.7.4: "failure marks storage degraded ... but does not stop the API").
     """
     _resolve_settings(app)
+    configure_logging()
     install_log_redaction()
 
     db_ok = await db_session.check_database()
@@ -873,6 +1061,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await _start_notifications()
         await _reconcile_uptime()
 
+    hub_registry.set_presence_listener(presence.UptimePresenceListener())
     await _static_root(app)
     await scheduler.start()
     try:
@@ -884,12 +1073,39 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 # ------------------------------------------------------------------------------ factory
 
 
+def _route_modules() -> tuple[ModuleType, ...]:
+    """Return every router module the :mod:`app.api` package publishes, in name order.
+
+    A router module is a ``routes_*.py`` file under :mod:`app.api` — one per API domain
+    under ``/api/v1`` (plan 0.8.1, and the ``app.api`` package docstring) — so a new
+    surface reaches the app by adding its module and nothing else. Name order keeps the
+    route table deterministic whatever order the filesystem lists the files in. A
+    discovered module without a ``router`` is a broken router module: it raises rather
+    than leaving that surface silently unmounted.
+    """
+    modules: list[ModuleType] = []
+    for info in sorted(
+        pkgutil.iter_modules(api_package.__path__, f"{api_package.__name__}."),
+        key=lambda module_info: module_info.name,
+    ):
+        if info.ispkg or not info.name.rsplit(".", 1)[-1].startswith(_ROUTE_MODULE_PREFIX):
+            continue
+        module = importlib.import_module(info.name)
+        if not hasattr(module, "router"):
+            raise RuntimeError(
+                f"{info.name} publishes no router: every {_ROUTE_MODULE_PREFIX}* module under "
+                f"{api_package.__name__} must define one"
+            )
+        modules.append(module)
+    return tuple(modules)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build the Fleetview application: routers, handlers, middleware and the SPA.
 
-    The factory reads no setting, opens no connection and reads no file, so it is safe
-    to call while this module is imported. ``settings`` exists for tests: the process
-    passes none and the lifespan resolves the configuration from the environment.
+    The factory reads no setting, opens no connection and reads no data file, so it is
+    safe to call while this module is imported. ``settings`` exists for tests: the
+    process passes none and the lifespan resolves the configuration from the environment.
     """
     app = FastAPI(
         title=APP_TITLE,
@@ -900,22 +1116,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         swagger_ui_oauth2_redirect_url=None,
         lifespan=lifespan,
     )
-    # ``static_root_resolved`` is the flag that makes the bundle lookup happen once:
-    # the factory may not touch the filesystem, so the lifespan or the first request
-    # resolves it and stores the outcome here.
+    # ``static_root_resolved`` is the flag that makes the bundle lookup happen once: the
+    # factory resolves no bundle path, because the build output need not exist yet, so
+    # the lifespan or the first request resolves it and stores the outcome here.
     app.state.settings = settings
     app.state.static_root = None
     app.state.static_root_resolved = False
 
-    for module in (
-        routes_auth,
-        routes_users,
-        routes_hosts,
-        routes_metrics,
-        routes_services,
-        routes_deployments,
-        routes_audit,
-    ):
+    for module in _route_modules():
         app.include_router(module.router, prefix=API_PREFIX)
 
     _install_exception_handlers(app)

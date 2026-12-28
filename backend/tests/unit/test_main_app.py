@@ -3,20 +3,22 @@
 The application is driven over ``httpx.ASGITransport`` — no socket is opened and no
 server is started — and the stores are stubbed at the module boundary, so nothing
 here touches PostgreSQL, InfluxDB or the agent registry. What is asserted is what the
-findings ask of the assembled app: every existing router mounted under ``/api/v1``,
-the uniform error envelope for ``AppError``, a 429's ``Retry-After`` header, 422
-validation details the login form can read, 404/405 and 500 in the same envelope,
-``/healthz`` answering 503 only when PostgreSQL is down, the security headers on the
-SPA document, the SPA fallback that never shadows an API path, and the lifespan that
-starts and stops everything even when a store is unavailable.
+findings ask of the assembled app: every route module in ``app.api`` mounted under
+``/api/v1``, the uniform error envelope for ``AppError``, a 429's ``Retry-After``
+header, 422 validation details the login form can read, 404/405 and 500 in the same
+envelope, ``/healthz`` answering 503 only when PostgreSQL is down, the security
+headers on the SPA document, the SPA fallback that never shadows an API path, and the
+lifespan that starts and stops everything even when a store is unavailable.
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,6 +35,7 @@ from app.db import session as db_session
 from app.db.models import User
 from app.influx import client as influx_client
 from app.main import (
+    API_PREFIX,
     APP_TITLE,
     APP_VERSION,
     DOCS_URL,
@@ -43,7 +46,7 @@ from app.main import (
 )
 from app.schemas.common import AppError, ErrorCode
 from app.security.ratelimit import reset_limiter
-from app.services import notifications
+from app.services import notifications, uptime
 from app.settings import Settings
 from app.workers import scheduler as scheduler_module
 from app.workers.scheduler import Job, Scheduler
@@ -76,6 +79,24 @@ def _settings(**overrides: object) -> Settings:
 async def _no_session() -> None:
     """Stand in for ``get_session`` so no test route opens a database session."""
     return None
+
+
+@asynccontextmanager
+async def _idle_session_scope() -> AsyncIterator[None]:
+    """Stand in for ``db_session.session_scope`` so a lifespan test opens no connection.
+
+    The lifespan's uptime repair is the one startup step that reads PostgreSQL through
+    the process-wide engine, which is built from the environment: a lifespan test that
+    let it run would connect to whatever ``FLEETVIEW_DATABASE_URL`` names and leave a
+    pooled connection behind for the rest of the process. Stubbing the scope keeps the
+    unit suite free of the database, as this module's docstring promises.
+    """
+    yield None
+
+
+async def _no_reconcile(_session: object) -> int:
+    """Stand in for ``uptime.reconcile_open_intervals``: nothing to repair, no store read."""
+    return 0
 
 
 def _app(settings: Settings | None = None) -> FastAPI:
@@ -123,6 +144,32 @@ def _error_body(response: httpx.Response) -> dict[str, object]:
     error = body["error"]
     assert set(error) == {"code", "message", "details"}
     return error
+
+
+def _registered_route_paths(app: FastAPI) -> set[str]:
+    """Return every path ``app`` routes, including the ones inside included routers.
+
+    FastAPI keeps an ``include_router`` call as one wrapper entry in ``app.routes``
+    rather than copying the router's routes into the app's own list, so each wrapper is
+    asked for the candidates it contributes. A WebSocket route's candidate carries its
+    prefixed path on its Starlette route, which is where it is read: the OpenAPI
+    document does not list WebSocket routes, so the registered routes are the check
+    that a socket is mounted.
+    """
+    paths: set[str] = set()
+    pending: list[object] = list(app.routes)
+    while pending:
+        route = pending.pop()
+        path = getattr(route, "path", None)
+        if isinstance(path, str) and path:
+            paths.add(path)
+        candidates = getattr(route, "effective_candidates", None)
+        if callable(candidates):
+            pending.extend(candidates())
+        inner_path = getattr(getattr(route, "starlette_route", None), "path", None)
+        if isinstance(inner_path, str) and inner_path:
+            paths.add(inner_path)
+    return paths
 
 
 class _FakeInfluxStore:
@@ -219,7 +266,7 @@ def test_create_app_declares_the_title_version_and_docs_urls() -> None:
     assert app.redoc_url is None
 
 
-def test_openapi_lists_the_six_mounted_surfaces_under_the_versioned_prefix() -> None:
+def test_openapi_lists_the_baseline_surfaces_under_the_versioned_prefix() -> None:
     paths = set(create_app().openapi()["paths"])
 
     assert {
@@ -235,6 +282,32 @@ def test_openapi_lists_the_six_mounted_surfaces_under_the_versioned_prefix() -> 
     assert all(path.startswith("/api/v1/") for path in paths)
     assert "/{full_path}" not in paths
     assert HEALTHZ_PATH not in paths
+
+
+def test_every_route_module_the_api_package_publishes_is_mounted() -> None:
+    # Derived from the route modules present under app/api, so a module added later is
+    # covered here without editing the expectation.
+    stems = sorted(p.stem for p in (Path(main_module.__file__).parent / "api").glob("routes_*.py"))
+    assert {
+        "routes_auth",
+        "routes_users",
+        "routes_hosts",
+        "routes_metrics",
+        "routes_services",
+        "routes_deployments",
+    } <= set(stems)
+
+    registered = _registered_route_paths(create_app())
+    for stem in stems:
+        module = importlib.import_module(f"app.api.{stem}")
+        declared = {
+            API_PREFIX + route.path
+            for route in module.router.routes
+            if getattr(route, "path", None)
+        }
+        assert declared, f"app.api.{stem} declares no route"
+        unmounted = sorted(declared - registered)
+        assert not unmounted, f"app.api.{stem} declares paths the app does not route: {unmounted}"
 
 
 def test_the_deployment_progress_socket_is_registered_under_the_versioned_prefix() -> None:
@@ -856,9 +929,11 @@ async def test_lifespan_starts_the_database_dependent_steps_when_postgres_answer
         calls.append(name)
 
     monkeypatch.setattr(db_session, "check_database", reachable)
+    monkeypatch.setattr(db_session, "session_scope", _idle_session_scope)
     monkeypatch.setattr(influx_client, "get_influx", lambda: store)
     monkeypatch.setattr(notifications, "start", lambda: recorded("notifications-start"))
     monkeypatch.setattr(notifications, "stop", lambda: recorded("notifications-stop"))
+    monkeypatch.setattr(uptime, "reconcile_open_intervals", _no_reconcile)
     monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
 
     app = create_app(_settings())
@@ -889,9 +964,11 @@ async def test_lifespan_shutdown_is_bounded_and_still_runs_the_later_steps(
         disposed.append("dispose")
 
     monkeypatch.setattr(db_session, "check_database", reachable)
+    monkeypatch.setattr(db_session, "session_scope", _idle_session_scope)
     monkeypatch.setattr(influx_client, "get_influx", lambda: store)
     monkeypatch.setattr(notifications, "start", lambda: asyncio.sleep(0))
     monkeypatch.setattr(notifications, "stop", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(uptime, "reconcile_open_intervals", _no_reconcile)
     monkeypatch.setattr(db_session, "dispose_engine", dispose)
     monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
     monkeypatch.setattr(main_module, "SHUTDOWN_BUDGET_SECONDS", 2.0)

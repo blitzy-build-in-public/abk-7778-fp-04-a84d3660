@@ -1,0 +1,619 @@
+"""Unit tests for ``app.workers.liveness``: the 15-second host liveness sweep.
+
+The sweep is the loop plan 0.7.4 runs every 15 s to turn the age of each host's last
+accepted report into ``degraded`` (past 1.5 intervals) or ``down`` (at three
+intervals — 90 s at the default) per plan 0.4.6. The cases below pin its contract
+with a recording fake session, an injected clock and the real realtime hub, so none
+of them touches PostgreSQL, a network or a sleep:
+
+* the public interface: ``INTERVAL_SECONDS == 15.0``, ``run`` callable with no
+  arguments, ``sweep`` taking the session, and a frozen ``SweepReport``;
+* the threshold boundaries: just under and exactly 1.5 intervals stay ``up``, just
+  past 1.5 degrade, just under three intervals stay ``degraded`` and exactly three
+  mark down — for a 30 s host and a 60 s host, with the per-host interval used and a
+  missing positive interval falling back to 30 s;
+* the candidate filter: only ``up``/``degraded`` hosts with a non-NULL
+  ``last_report_at`` are selected, in ``Host.id`` order, and the query selects no
+  ``host_labels`` collection;
+* the down path is delegated to ``app.services.uptime.mark_down`` with reason
+  ``silence`` at the backdated threshold instant; the sweep issues no SQL of its own
+  beyond the candidate SELECT and touches no interval or alert table;
+* the degraded path writes ``hosts.status``, flushes once and publishes the exact
+  ``host.status`` envelope on topic ``fleet`` (and marks the host known to the hub);
+* a repeat tick at the same instant and a tick whose hosts are all fresh are no-ops
+  with no flush and no publish, and each transition logs one INFO line;
+* ``run`` opens exactly one session through ``session_scope``, passes the injected
+  clock through normalised to UTC, and lets a failing sweep propagate.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import inspect
+import logging
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+
+from app.db.models import HostStatus
+from app.schemas.common import AppError
+from app.services import realtime, uptime
+from app.workers import liveness
+from app.workers.liveness import (
+    DEGRADED_AFTER_INTERVALS,
+    DOWN_AFTER_INTERVALS,
+    INTERVAL_SECONDS,
+    SweepReport,
+)
+
+NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
+HOST_A = "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+HOST_B = "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+HOST_C = "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+HOST_D = "01ARZ3NDEKTSV4RRFFQ69G5FA4"
+PARIS = timezone(timedelta(hours=2))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_hub() -> Iterator[None]:
+    """The hub is module state: replace it around every test so nothing leaks."""
+    realtime.reset_hub()
+    yield
+    realtime.reset_hub()
+
+
+# ------------------------------------------------------------------------------- fakes
+
+
+@dataclass
+class _HostRow:
+    """One ``hosts`` row as the sweep sees it: the columns it reads, and the status it writes."""
+
+    id: str
+    status: str
+    last_report_at: datetime | None
+    report_interval_seconds: int = 30
+
+
+class _Scalars:
+    """The ``.scalars().all()`` tail of a SQLAlchemy ``Result``."""
+
+    def __init__(self, hosts: list[_HostRow]) -> None:
+        self._hosts = hosts
+
+    def all(self) -> list[_HostRow]:
+        return list(self._hosts)
+
+
+class _Result:
+    """A SQLAlchemy ``Result`` carrying the candidate hosts the fake session answered with."""
+
+    def __init__(self, hosts: list[_HostRow]) -> None:
+        self._hosts = hosts
+
+    def scalars(self) -> _Scalars:
+        return _Scalars(self._hosts)
+
+
+class _FakeSession:
+    """A transaction-free stand-in for ``AsyncSession``.
+
+    It answers the sweep's one SELECT from the hosts it holds, applying the same
+    status and NULL filter PostgreSQL applies, and records every statement and flush
+    so a test can assert what the tick wrote and what it left alone.
+    """
+
+    def __init__(self, *hosts: _HostRow) -> None:
+        self._hosts = list(hosts)
+        self.executed: list[Any] = []
+        self.flushes = 0
+
+    async def execute(self, statement: Any) -> _Result:
+        self.executed.append(statement)
+        candidates = sorted(
+            (
+                host
+                for host in self._hosts
+                if host.status in (HostStatus.up.value, HostStatus.degraded.value)
+                and host.last_report_at is not None
+            ),
+            key=lambda host: host.id,
+        )
+        return _Result(candidates)
+
+    async def flush(self) -> None:
+        self.flushes += 1
+
+
+@dataclass
+class _MarkDownCall:
+    """One recorded call the sweep made into ``app.services.uptime.mark_down``."""
+
+    session: _FakeSession
+    host: _HostRow
+    reason: str
+    at: datetime | None
+    now: datetime | None
+
+
+@pytest.fixture
+def mark_down_calls(monkeypatch: pytest.MonkeyPatch) -> list[_MarkDownCall]:
+    """Replace ``uptime.mark_down`` with a recorder that marks the host down.
+
+    The interval bookkeeping belongs to ``app.services.uptime`` and is exercised
+    against PostgreSQL in the integration suite; here the recorder captures the
+    arguments the sweep hands it and reproduces the one effect the sweep's own report
+    depends on — the host leaving the candidate set as ``down``.
+    """
+    calls: list[_MarkDownCall] = []
+
+    async def _mark_down(
+        session: _FakeSession,
+        host: _HostRow,
+        reason: str,
+        at: datetime | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        calls.append(_MarkDownCall(session, host, reason, at, now))
+        host.status = HostStatus.down.value
+        return None
+
+    monkeypatch.setattr(uptime, "mark_down", _mark_down)
+    return calls
+
+
+class _RecordingSocket:
+    """The two methods realtime's ``WebSocketLike`` protocol needs, and nothing else."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send_text(self, data: str) -> None:
+        self.sent.append(data)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        return None
+
+
+async def _fleet_subscriber() -> realtime.Subscriber:
+    """Register one connection on the ``fleet`` topic of the fresh hub."""
+    hub = realtime.hub
+    subscriber = hub.register(_RecordingSocket(), 1, "operator", now=NOW)
+    assert await hub.subscribe(subscriber, [realtime.TOPIC_FLEET]) == [realtime.TOPIC_FLEET]
+    return subscriber
+
+
+def _compiled_sql(statement: Any) -> str:
+    """Return ``statement`` compiled for PostgreSQL with its literals inlined."""
+    return str(
+        statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+    )
+
+
+# -------------------------------------------------------------------- public interface
+
+
+def test_interval_seconds_is_fifteen_seconds_and_the_interface_is_exported() -> None:
+    assert INTERVAL_SECONDS == 15.0
+    assert isinstance(INTERVAL_SECONDS, float)
+    assert DEGRADED_AFTER_INTERVALS == 1.5
+    assert DOWN_AFTER_INTERVALS == 3.0
+    assert {"INTERVAL_SECONDS", "SweepReport", "run", "sweep"} <= set(liveness.__all__)
+
+
+def test_run_and_sweep_have_the_signature_the_scheduler_and_tests_use() -> None:
+    assert inspect.iscoroutinefunction(liveness.run)
+    assert inspect.iscoroutinefunction(liveness.sweep)
+
+    run_params = inspect.signature(liveness.run).parameters
+    assert list(run_params) == ["now"]
+    assert run_params["now"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert run_params["now"].default is None
+    # A zero-argument awaitable is what the scheduler's Job.tick calls.
+    inspect.signature(liveness.run).bind()
+
+    sweep_params = inspect.signature(liveness.sweep).parameters
+    assert list(sweep_params) == ["session", "now"]
+    assert sweep_params["session"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert sweep_params["now"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert sweep_params["now"].default is None
+
+
+def test_sweep_report_is_a_frozen_dataclass_of_the_changed_host_ids() -> None:
+    assert dataclasses.is_dataclass(SweepReport)
+    assert [field.name for field in dataclasses.fields(SweepReport)] == ["degraded", "down"]
+    empty = SweepReport()
+    assert empty.degraded == ()
+    assert empty.down == ()
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        empty.degraded = (HOST_A,)
+
+
+# ------------------------------------------------------------------ threshold boundaries
+
+
+@pytest.mark.parametrize(
+    ("interval", "age", "expected_status", "expected_degraded", "expected_down"),
+    [
+        # 30 s host: 45 s is 1.5 intervals (not "older than"), 90 s is three intervals.
+        (30, timedelta(seconds=44, microseconds=999999), "up", False, False),
+        (30, timedelta(seconds=45), "up", False, False),
+        (30, timedelta(seconds=45, microseconds=1), "degraded", True, False),
+        (30, timedelta(seconds=89, microseconds=999999), "degraded", True, False),
+        (30, timedelta(seconds=90), "down", False, True),
+        # 60 s host: judged on its own interval — 90 s / 180 s, not 45 s / 90 s.
+        (60, timedelta(seconds=90), "up", False, False),
+        (60, timedelta(seconds=91), "degraded", True, False),
+        (60, timedelta(seconds=179, microseconds=999999), "degraded", True, False),
+        (60, timedelta(seconds=180), "down", False, True),
+    ],
+)
+async def test_threshold_classification_at_the_boundaries(
+    mark_down_calls: list[_MarkDownCall],
+    interval: int,
+    age: timedelta,
+    expected_status: str,
+    expected_degraded: bool,
+    expected_down: bool,
+) -> None:
+    host = _HostRow(
+        id=HOST_A,
+        status=HostStatus.up.value,
+        last_report_at=NOW - age,
+        report_interval_seconds=interval,
+    )
+    session = _FakeSession(host)
+
+    report = await liveness.sweep(session, now=NOW)
+
+    assert report == SweepReport(
+        degraded=(HOST_A,) if expected_degraded else (),
+        down=(HOST_A,) if expected_down else (),
+    )
+    if expected_down:
+        assert host.status == HostStatus.down.value
+        assert len(mark_down_calls) == 1
+        call = mark_down_calls[0]
+        assert call.session is session
+        assert call.host is host
+        assert call.reason == "silence"
+        assert call.at == NOW - age + timedelta(seconds=DOWN_AFTER_INTERVALS * interval)
+        assert call.now == NOW
+        assert session.flushes == 0
+        return
+    assert mark_down_calls == []
+    assert host.status == expected_status
+    assert session.flushes == (1 if expected_degraded else 0)
+
+
+async def test_a_host_without_a_positive_interval_falls_back_to_the_30_second_default(
+    mark_down_calls: list[_MarkDownCall],
+) -> None:
+    host = _HostRow(
+        id=HOST_A,
+        status=HostStatus.up.value,
+        last_report_at=NOW - timedelta(seconds=90),
+        report_interval_seconds=0,
+    )
+    session = _FakeSession(host)
+
+    report = await liveness.sweep(session, now=NOW)
+
+    assert report == SweepReport(down=(HOST_A,))
+    assert len(mark_down_calls) == 1
+    # 30 s default * 3 = 90 s after the last report, which is NOW itself.
+    assert mark_down_calls[0].at == NOW
+
+
+# --------------------------------------------------------------------- candidate filter
+
+
+async def test_the_candidate_query_selects_only_reporting_up_or_degraded_hosts_in_id_order() -> (
+    None
+):
+    session = _FakeSession()
+
+    await liveness.sweep(session, now=NOW)
+
+    assert len(session.executed) == 1
+    statement = session.executed[0]
+    assert isinstance(statement, sa.Select)
+    sql = _compiled_sql(statement)
+    assert "FROM hosts" in sql
+    assert "hosts.status IN ('up', 'degraded')" in sql
+    assert "hosts.last_report_at IS NOT NULL" in sql
+    assert sql.rstrip().endswith("ORDER BY hosts.id")
+    # Host.labels is selectin-loaded on the model; the sweep reads no relationship.
+    assert "host_labels" not in sql
+
+
+async def test_pending_auth_failed_disabled_and_down_hosts_are_never_candidates(
+    mark_down_calls: list[_MarkDownCall],
+) -> None:
+    subscriber = await _fleet_subscriber()
+    hosts = [
+        _HostRow(id=HOST_A, status=HostStatus.pending.value, last_report_at=None),
+        _HostRow(id=HOST_B, status=HostStatus.auth_failed.value, last_report_at=NOW),
+        _HostRow(id=HOST_C, status=HostStatus.disabled.value, last_report_at=NOW),
+        _HostRow(id=HOST_D, status=HostStatus.down.value, last_report_at=NOW),
+    ]
+    session = _FakeSession(*hosts)
+
+    report = await liveness.sweep(session, now=NOW)
+
+    assert report == SweepReport()
+    assert [host.status for host in hosts] == [
+        HostStatus.pending.value,
+        HostStatus.auth_failed.value,
+        HostStatus.disabled.value,
+        HostStatus.down.value,
+    ]
+    assert session.flushes == 0
+    assert mark_down_calls == []
+    assert subscriber.drain() == []
+
+
+# ------------------------------------------------------------------------- tick effects
+
+
+async def test_a_repeat_tick_at_the_same_instant_changes_nothing(
+    mark_down_calls: list[_MarkDownCall],
+) -> None:
+    subscriber = await _fleet_subscriber()
+    degraded_host = _HostRow(
+        id=HOST_A, status=HostStatus.up.value, last_report_at=NOW - timedelta(seconds=50)
+    )
+    down_host = _HostRow(
+        id=HOST_B, status=HostStatus.up.value, last_report_at=NOW - timedelta(seconds=100)
+    )
+    session = _FakeSession(down_host, degraded_host)
+
+    first = await liveness.sweep(session, now=NOW)
+    second = await liveness.sweep(session, now=NOW)
+
+    assert first == SweepReport(degraded=(HOST_A,), down=(HOST_B,))
+    assert second == SweepReport()
+    assert degraded_host.status == HostStatus.degraded.value
+    assert down_host.status == HostStatus.down.value
+    assert session.flushes == 1
+    assert len(mark_down_calls) == 1
+    assert [envelope.data["host_id"] for envelope in subscriber.drain()] == [HOST_A]
+
+
+async def test_a_tick_where_nothing_is_silent_writes_nothing(
+    mark_down_calls: list[_MarkDownCall],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    subscriber = await _fleet_subscriber()
+    fresh = _HostRow(
+        id=HOST_A, status=HostStatus.up.value, last_report_at=NOW - timedelta(seconds=5)
+    )
+    already_degraded = _HostRow(
+        id=HOST_B, status=HostStatus.degraded.value, last_report_at=NOW - timedelta(seconds=50)
+    )
+    session = _FakeSession(fresh, already_degraded)
+
+    caplog.set_level(logging.DEBUG, logger="app.workers.liveness")
+    report = await liveness.sweep(session, now=NOW)
+
+    assert report == SweepReport()
+    assert session.flushes == 0
+    assert mark_down_calls == []
+    assert fresh.status == HostStatus.up.value
+    assert already_degraded.status == HostStatus.degraded.value
+    assert subscriber.drain() == []
+    records = [record for record in caplog.records if record.name == "app.workers.liveness"]
+    assert [record.levelno for record in records] == [logging.DEBUG]
+    assert "no state change" in records[0].getMessage()
+    assert "2 reporting host" in records[0].getMessage()
+
+
+async def test_each_transition_logs_one_info_line_naming_the_host_state_age_and_interval(
+    mark_down_calls: list[_MarkDownCall],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    degraded_host = _HostRow(
+        id=HOST_A,
+        status=HostStatus.up.value,
+        last_report_at=NOW - timedelta(seconds=50),
+        report_interval_seconds=30,
+    )
+    down_host = _HostRow(
+        id=HOST_B,
+        status=HostStatus.up.value,
+        last_report_at=NOW - timedelta(seconds=200),
+        report_interval_seconds=60,
+    )
+    session = _FakeSession(down_host, degraded_host)
+
+    caplog.set_level(logging.INFO, logger="app.workers.liveness")
+    await liveness.sweep(session, now=NOW)
+
+    records = [record for record in caplog.records if record.name == "app.workers.liveness"]
+    assert [record.levelno for record in records] == [logging.INFO, logging.INFO]
+    assert [record.getMessage() for record in records] == [
+        f"liveness transition: host_id={HOST_A} status=degraded "
+        "age_seconds=50.000 interval_seconds=30.0",
+        f"liveness transition: host_id={HOST_B} status=down "
+        "age_seconds=200.000 interval_seconds=60.0",
+    ]
+
+
+# ----------------------------------------------------------------- degraded announcement
+
+
+async def test_a_degraded_transition_publishes_the_exact_host_status_envelope(
+    mark_down_calls: list[_MarkDownCall],
+) -> None:
+    subscriber = await _fleet_subscriber()
+    last_report = NOW - timedelta(seconds=50)
+    host = _HostRow(id=HOST_A, status=HostStatus.up.value, last_report_at=last_report)
+    session = _FakeSession(host)
+
+    await liveness.sweep(session, now=NOW)
+
+    envelopes = subscriber.drain()
+    assert len(envelopes) == 1
+    envelope = envelopes[0]
+    assert envelope.v == 1
+    assert envelope.topic == "fleet"
+    assert envelope.type == "host.status"
+    assert envelope.data == {
+        "host_id": HOST_A,
+        "status": "degraded",
+        "since": (last_report + timedelta(seconds=45)).isoformat(),
+    }
+    # mark_host_known ran first, so the host topic is subscribable straight away.
+    late = realtime.hub.register(_RecordingSocket(), 2, "viewer", now=NOW)
+    assert await realtime.hub.subscribe(late, [f"host:{HOST_A}"]) == [f"host:{HOST_A}"]
+
+
+async def test_a_tick_with_no_change_does_not_announce_the_host_to_the_hub() -> None:
+    host = _HostRow(
+        id=HOST_A, status=HostStatus.up.value, last_report_at=NOW - timedelta(seconds=5)
+    )
+    session = _FakeSession(host)
+
+    await liveness.sweep(session, now=NOW)
+
+    late = realtime.hub.register(_RecordingSocket(), 2, "viewer", now=NOW)
+    with pytest.raises(AppError):
+        await realtime.hub.subscribe(late, [f"host:{HOST_A}"])
+
+
+async def test_a_naive_last_report_is_read_as_utc_and_a_shifted_clock_is_normalised() -> None:
+    subscriber = await _fleet_subscriber()
+    last_report = NOW - timedelta(seconds=50)
+    host = _HostRow(
+        id=HOST_A,
+        status=HostStatus.up.value,
+        last_report_at=last_report.replace(tzinfo=None),
+    )
+    session = _FakeSession(host)
+
+    report = await liveness.sweep(session, now=NOW.astimezone(PARIS))
+
+    assert report == SweepReport(degraded=(HOST_A,))
+    envelopes = subscriber.drain()
+    assert len(envelopes) == 1
+    assert envelopes[0].data["since"] == (last_report + timedelta(seconds=45)).isoformat()
+    assert envelopes[0].data["since"].endswith("+00:00")
+
+
+# ----------------------------------------------------- delegation and table boundaries
+
+
+async def test_the_sweep_delegates_down_to_uptime_and_touches_no_interval_or_alert_table(
+    mark_down_calls: list[_MarkDownCall],
+) -> None:
+    degraded_host = _HostRow(
+        id=HOST_A, status=HostStatus.up.value, last_report_at=NOW - timedelta(seconds=50)
+    )
+    down_host = _HostRow(
+        id=HOST_B, status=HostStatus.up.value, last_report_at=NOW - timedelta(seconds=100)
+    )
+    session = _FakeSession(degraded_host, down_host)
+
+    await liveness.sweep(session, now=NOW)
+
+    # The only SQL the sweep itself issues is the candidate SELECT on `hosts`: the
+    # interval work is delegated to app.services.uptime, and no alert state is read.
+    assert len(session.executed) == 1
+    sql = _compiled_sql(session.executed[0])
+    for forbidden in (
+        "host_status_events",
+        "alert_instances",
+        "alert_rule_state",
+        "alert_events",
+        "notification_state",
+        "notification_deliveries",
+    ):
+        assert forbidden not in sql
+    assert not hasattr(liveness, "HostStatusEvent")
+    assert not hasattr(liveness, "alerting")
+    assert len(mark_down_calls) == 1
+    assert mark_down_calls[0].host is down_host
+
+
+# ---------------------------------------------------------------------------------- run
+
+
+async def test_run_opens_one_session_through_session_scope_and_passes_the_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = SimpleNamespace(name="worker-session")
+    entered: list[str] = []
+    swept: list[tuple[object, datetime | None]] = []
+    expected = SweepReport(degraded=(HOST_A,), down=())
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[SimpleNamespace]:
+        entered.append("enter")
+        try:
+            yield session
+        finally:
+            entered.append("exit")
+
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        swept.append((inner, now))
+        return expected
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    report = await liveness.run(now=NOW.astimezone(PARIS))
+
+    assert report is expected
+    assert entered == ["enter", "exit"]
+    assert swept == [(session, NOW)]
+
+
+async def test_run_without_a_clock_reads_the_wall_clock_in_utc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[datetime | None] = []
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[object]:
+        yield object()
+
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        seen.append(now)
+        return SweepReport()
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    before = datetime.now(UTC)
+    report = await liveness.run()
+    after = datetime.now(UTC)
+
+    assert report == SweepReport()
+    assert len(seen) == 1
+    passed = seen[0]
+    assert passed is not None
+    assert passed.tzinfo is UTC
+    assert before <= passed <= after
+
+
+async def test_a_failing_sweep_propagates_out_of_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[object]:
+        yield object()
+
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        raise RuntimeError("the hosts table is unreachable")
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    with pytest.raises(RuntimeError, match="the hosts table is unreachable"):
+        await liveness.run(now=NOW)

@@ -330,10 +330,12 @@ const HOST_STYLE: CSSProperties = {
 };
 
 /**
- * The host link keeps the muted tone above rather than the anchor colour the
- * `a` rule in `tokens.css` paints, so it also carries a resting underline: an
- * underlined anchor is what keeps it distinguishable from the time and kind
- * beside it while it stays muted for the vertical scan.
+ * The host link stays muted rather than taking the anchor colour the `a` rule
+ * in `tokens.css` paints with `--fv-color-link` (`colors.link`): HOST_STYLE
+ * sets `color: colors.textMuted` inline, which overrides that rule. Because
+ * the time and kind beside it carry the same muted tone, the link keeps a
+ * resting underline so it stays distinguishable from them while it remains
+ * muted for the vertical scan.
  */
 const HOST_LINK_STYLE: CSSProperties = {
   ...HOST_STYLE,

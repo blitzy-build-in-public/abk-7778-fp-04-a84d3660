@@ -177,15 +177,21 @@ def _parse_user_id(value: object) -> int:
     """Read the ``sub`` claim as the positive integer that ``users.id`` is.
 
     PyJWT has already refused a token whose ``sub`` is not a string, so what is
-    left to check is that the string is the decimal spelling of a positive
-    integer -- the only form :func:`create_access_token` writes. Anything else
-    (empty, negative, zero, padded, non-ASCII, ``"not-an-int"``) is a token this
-    API will not act on.
+    left to check is that the string is the canonical decimal spelling of a
+    positive integer -- the only form :func:`create_access_token` writes. Anything
+    else (empty, negative, zero, padded with spaces or with leading zeros such as
+    ``"07"``, non-ASCII digits, ``"not-an-int"``) is a token this API will not act
+    on: one id has one spelling, so a claim that parses to an existing id under
+    another spelling is refused rather than aliased onto it.
     """
     if not isinstance(value, str) or not value.isascii() or not value.isdigit():
         raise _unauthorized("access token is not valid")
     user_id = int(value)
-    if user_id < 1:
+    # ``isdigit()`` accepts a leading-zero spelling that denotes the same id ("07" parses to
+    # 7, so the range check alone would let it through); comparing against the canonical
+    # rendering ``str()`` writes is what narrows the claim to the single form the module
+    # signs.
+    if user_id < 1 or value != str(user_id):
         raise _unauthorized("access token is not valid")
     return user_id
 

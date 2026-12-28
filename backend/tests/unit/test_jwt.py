@@ -9,7 +9,8 @@ returns it beside ``expires_in == 900`` and refuses the inputs that would put an
 in the wild. Verification is PyJWT's with the algorithm pinned to ``HS256`` and ``exp``,
 ``sub`` and ``role`` required, so the rejections here cover an expired token, a token signed
 with another key, another algorithm (including ``none`` and an RS/ES header), malformed
-strings, a missing required claim, a ``sub`` that is not a positive integer, a ``role`` outside
+strings, a missing required claim, a ``sub`` that is not the canonical decimal spelling of a
+positive integer (including a zero-padded one such as ``"07"``), a ``role`` outside
 ``ROLES`` and a NumericDate that cannot be represented. Every refusal is an ``AppError`` with
 ``ErrorCode.unauthorized``, status 401 and one of two fixed messages that repeat nothing from
 the token — a test asserts the token text never appears in the message.
@@ -167,6 +168,8 @@ REJECTED_PAYLOADS = [
     pytest.param(_payload(sub="-1"), id="sub-negative"),
     pytest.param(_payload(sub=""), id="sub-empty"),
     pytest.param(_payload(sub=" 7 "), id="sub-padded-with-spaces"),
+    pytest.param(_payload(sub="07"), id="sub-zero-padded"),
+    pytest.param(_payload(sub="007"), id="sub-multiple-leading-zeros"),
     pytest.param(_payload(sub="7.0"), id="sub-decimal"),
     pytest.param(_payload(sub="not-an-int"), id="sub-not-a-number"),
     pytest.param(_payload(sub="\u0661\u0662"), id="sub-non-ascii-digits"),
@@ -384,16 +387,6 @@ def test_decode_token_refuses_a_payload_that_carries_an_unusable_claim(
 @pytest.mark.parametrize("token", MALFORMED_TOKENS)
 def test_decode_token_refuses_a_string_that_is_not_a_token(token: str) -> None:
     _assert_refused(token, INVALID_MESSAGE)
-
-
-def test_decode_token_accepts_a_zero_padded_sub_as_the_same_user() -> None:
-    # ``_parse_user_id`` gates on ``str.isdigit()``, and "07" is all digits, so the claim is
-    # accepted and resolves to user 7. The docstring lists "padded" among the forms refused,
-    # which holds for whitespace (" 7 " above) but not for a leading zero; this pins what the
-    # code does and the mismatch is reported rather than changed here.
-    claims = decode_token(_signed(_payload(sub="07")))
-
-    assert claims.user_id == 7
 
 
 def test_decode_token_refuses_a_token_whose_signature_does_not_match() -> None:

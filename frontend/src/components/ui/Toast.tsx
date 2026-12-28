@@ -215,7 +215,7 @@ export function Toast({
   };
 
   /*
-   * BLITZY [A11Y]: the tone is carried by the accent block's colour, which is a
+   * A11Y: the tone is carried by the accent block's colour, which is a
    * supplementary cue only — the message text states the outcome, so colour is
    * never the sole indicator (plan 0.6.5). The three accents measure 2.9:1
    * (success), 2.3:1 (critical) and 2.8:1 (primary) against `colors.surface`,

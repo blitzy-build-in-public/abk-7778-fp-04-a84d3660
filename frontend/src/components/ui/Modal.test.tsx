@@ -10,10 +10,11 @@
  * wraps at both ends and is otherwise the browser's own, Escape dismisses, and
  * a closed dialog leaves neither DOM nor a document listener behind.
  *
- * Two behaviours belong to the composition alone and are pinned as such: a
- * scrim click never abandons a destructive confirmation, and while `pending`
- * both actions are disabled, Escape is ignored and the focus trap holds with no
- * focusable control left to hold it.
+ * Three behaviours belong to the composition alone and are pinned as such: a
+ * scrim click never abandons a destructive confirmation, while `pending` both
+ * actions are disabled, Escape is ignored and the focus trap holds with no
+ * focusable control left to hold it, and the confirm action wears the
+ * destructive `danger` tone unless the caller asks for `primary`.
  *
  * The dialog portals into `document.body`, outside the render container, so
  * every query goes through Testing Library's `screen` — a container-scoped
@@ -34,8 +35,10 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 
 import { renderWithProviders } from '../../test/render';
+import { colors } from '../../theme';
 import { Button } from './Button';
 import { ConfirmDialog, Modal } from './Modal';
+import type { ConfirmDialogVariant } from './Modal';
 
 /** The label of the button a case clicks to open the dialog it is testing. */
 const TRIGGER_LABEL = 'Open';
@@ -54,6 +57,21 @@ const CONFIRM_LABEL = 'Stop container';
 
 /** `ConfirmDialog`'s default cancel label, asserted as a default rather than passed in. */
 const CANCEL_LABEL = 'Cancel';
+
+/** One footer value the component documents as absent rather than as content. */
+interface AbsentFooterCase {
+  readonly label: string;
+  readonly footer: ReactNode;
+}
+
+/**
+ * Footer values that are conditional-render results rather than content, so
+ * neither may leave an empty footer row holding a gap open below the body.
+ */
+const ABSENT_FOOTER_CASES: readonly AbsentFooterCase[] = [
+  { label: 'the empty string', footer: '' },
+  { label: 'false', footer: false },
+];
 
 /* ============================================================================
  * Harnesses
@@ -117,10 +135,16 @@ interface ConfirmHarnessProps {
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
   readonly pending?: boolean;
+  readonly variant?: ConfirmDialogVariant;
 }
 
 /** The same screen shape for `ConfirmDialog`, which has no children or footer of its own. */
-function ConfirmHarness({ onConfirm, onCancel, pending = false }: ConfirmHarnessProps): ReactElement {
+function ConfirmHarness({
+  onConfirm,
+  onCancel,
+  pending = false,
+  variant,
+}: ConfirmHarnessProps): ReactElement {
   const [open, setOpen] = useState(false);
 
   const handleOpen = (event: ReactMouseEvent<HTMLButtonElement>): void => {
@@ -146,6 +170,7 @@ function ConfirmHarness({ onConfirm, onCancel, pending = false }: ConfirmHarness
         title={CONFIRM_TITLE}
         body={CONFIRM_BODY}
         confirmLabel={CONFIRM_LABEL}
+        variant={variant}
         pending={pending}
         onConfirm={handleConfirm}
         onCancel={handleCancel}
@@ -187,12 +212,17 @@ function renderModal(
 
 /** Renders the `ConfirmDialog` harness with fresh spies for one case. */
 function renderConfirm(
-  options: { readonly pending?: boolean } = {},
+  options: { readonly pending?: boolean; readonly variant?: ConfirmDialogVariant } = {},
 ): { readonly onConfirm: Mock<() => void>; readonly onCancel: Mock<() => void> } {
   const onConfirm = vi.fn<() => void>();
   const onCancel = vi.fn<() => void>();
   renderWithProviders(
-    <ConfirmHarness onConfirm={onConfirm} onCancel={onCancel} pending={options.pending} />,
+    <ConfirmHarness
+      onConfirm={onConfirm}
+      onCancel={onCancel}
+      pending={options.pending}
+      variant={options.variant}
+    />,
   );
   return { onConfirm, onCancel };
 }
@@ -220,6 +250,20 @@ function scrimOf(dialog: HTMLElement): HTMLElement {
   return scrim;
 }
 
+/**
+ * The dialog surface: the child of the dialog that carries the title heading,
+ * found through that heading rather than by position or a test id the component
+ * deliberately does not carry, so a case can assert the surface's own children.
+ */
+function surfaceOf(dialog: HTMLElement): HTMLElement {
+  const heading = within(dialog).getByRole('heading');
+  const surface = heading.parentElement;
+  if (surface === null || surface === dialog) {
+    throw new Error('Modal rendered its title heading outside the dialog surface');
+  }
+  return surface;
+}
+
 /** The n-th button inside the dialog, in DOM order — which is its tab order. */
 function buttonAt(dialog: HTMLElement, index: number): HTMLElement {
   const buttons = within(dialog).getAllByRole('button');
@@ -228,6 +272,18 @@ function buttonAt(dialog: HTMLElement, index: number): HTMLElement {
     throw new Error(`the dialog has no button at index ${index} (it has ${buttons.length})`);
   }
   return button;
+}
+
+/**
+ * The `rgb(...)` form jsdom's CSSOM stores a hex token as, derived from the
+ * token itself so the expectation follows `theme.ts` rather than repeating it.
+ */
+function rgbOf(hex: string): string {
+  const value = hex.replace('#', '');
+  const red = Number.parseInt(value.slice(0, 2), 16);
+  const green = Number.parseInt(value.slice(2, 4), 16);
+  const blue = Number.parseInt(value.slice(4, 6), 16);
+  return `rgb(${red}, ${green}, ${blue})`;
 }
 
 /* ============================================================================
@@ -262,6 +318,19 @@ describe('Modal', () => {
     expect(dialog).not.toHaveAttribute('aria-describedby');
   });
 
+  it.each(ABSENT_FOOTER_CASES)(
+    'omits the footer row when the footer is $label',
+    ({ footer }) => {
+      renderModal({ footer });
+      const dialog = openFrom(trigger());
+      const surface = surfaceOf(dialog);
+
+      // The heading and the body are the surface's only children: a rendered
+      // footer row would be a third, even with nothing in it.
+      expect(Array.from(surface.children).map((child) => child.tagName)).toEqual(['H2', 'DIV']);
+    },
+  );
+
   it('moves focus to the first focusable control inside the dialog on open', async () => {
     renderModal({ footer: <Button>Close</Button> });
     const dialog = openFrom(trigger());
@@ -290,6 +359,19 @@ describe('Modal', () => {
 
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('leaves an ordinary key press to the browser without dismissing', () => {
+    const { onClose } = renderModal();
+    const dialog = openFrom(trigger());
+
+    const notCancelled = fireEvent.keyDown(dialog, { key: 'a' });
+
+    // Neither Escape nor Tab, so the listener returns without preventing the
+    // event or closing the dialog.
+    expect(notCancelled).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 
   it('dismisses on a click on the scrim and not on a click inside the surface', () => {
@@ -464,6 +546,24 @@ describe('ConfirmDialog', () => {
 
     expect(dialog).toHaveAccessibleDescription(CONFIRM_BODY);
     expect(within(dialog).getByText(CONFIRM_BODY)).toBeInTheDocument();
+  });
+
+  it('gives the confirm action the danger tone by default', () => {
+    renderConfirm();
+    const dialog = openFrom(trigger());
+    const confirm = buttonAt(dialog, 1);
+
+    expect(confirm.style.backgroundColor).toBe(rgbOf(colors.critical));
+    expect(confirm.style.color).toBe(rgbOf(colors.text));
+  });
+
+  it('gives the confirm action the primary tone when the caller asks for it', () => {
+    renderConfirm({ variant: 'primary' });
+    const dialog = openFrom(trigger());
+    const confirm = buttonAt(dialog, 1);
+
+    expect(confirm.style.backgroundColor).toBe(rgbOf(colors.primary));
+    expect(confirm.style.color).toBe(rgbOf(colors.text));
   });
 
   it('puts the safe choice first in the tab order and focuses it on open', async () => {

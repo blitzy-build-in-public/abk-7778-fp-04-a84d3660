@@ -1,0 +1,455 @@
+# Fleetview scenario: process-crash
+#
+# Purpose
+#   A watched service dying. redis-server is present in the reported process
+#   table in steps 0-1, missing from it in steps 2-4 (three consecutive absent
+#   reports), and present again from step 5, which is a restart.
+#
+# Acceptance
+#   Plan 0.10.2 row 4, the process.present variant: the instance goes pending on
+#   breach 1, firing on breach 2 with an email and a Slack delivery, its repeat
+#   on breach 3 is suppressed, and the restart at step 5 resolves it with a
+#   resolution notification. It is also the event a reviewer pairs with row 5,
+#   where the discovered redis service's health is observed flipping to down
+#   and back.
+#
+# Expected alert transition (rule: metric=process.present, comparison=absent,
+# target=redis-server, consecutive_breaches=2, severity=critical,
+# repeat_interval_seconds=3600)
+#   step 0  redis-server present  no breach
+#   step 1  redis-server present  no breach
+#   step 2  absent                breach 1 of 3: instance pending, target redis-server
+#   step 3  absent                breach 2 of 3: instance firing, email and Slack delivered
+#   step 4  absent                breach 3 of 3: repeat suppressed, so no new instance
+#                                 and no new delivery
+#   step 5  present               instance resolved with a resolution notification,
+#                                 and held forever by repeat: hold
+#
+# Isolation invariant
+#   No metric-based rule can fire anywhere in this file. The derived CPU
+#   usage_total dips from 23.9 to 18.8 while redis-server is gone (a real
+#   consequence of a dead process) and stays far below 90, memory stays at
+#   48.0 %, and every disk mount stays at or below 60.0 %. So cpu.usage_total
+#   > 90, disk.used_percent > 85 and mem.used_percent > 95 never breach.
+#   Listening sockets, systemd units and containers are untouched, so service
+#   discovery and the redis TCP health check are unaffected and only
+#   process.present can change state.
+#
+# Cardinality
+#   1 cpu + 1 mem + 4 disk + 3 net = 9 series per host (plan 0.4.4).
+#
+# Determinism and the clock
+#   Every value below is a literal; the only inputs are seed and the step index.
+#   start_at is the timeline origin only: step = floor((at - start_at) /
+#   interval_seconds), clamped to the last step because repeat is hold. The
+#   sample timestamp is the injected at passed to Source.Sample(at), never
+#   derived from start_at, so a stack started months later still writes points
+#   inside the chart windows.
+#
+# Repeat
+#   hold: step 5 (redis-server back, baseline metrics) repeats indefinitely,
+#   leaving the host clean.
+#
+# Step keys
+#   remove_processes is the only key besides metrics that appears in a step, and
+#   it is omitted entirely on steps 0, 1 and 5 rather than written as an empty
+#   list.
+
+schema_version: 1
+name: process-crash
+description: redis-server disappears from the reported process inventory for three consecutive reports, fires the process rule, then restarts.
+seed: 1005
+interval_seconds: 30
+start_at: "2026-05-04T10:00:00Z"
+repeat: hold
+steps:
+  # step 0 — redis-server present
+  - metrics:
+      cpu:
+        usage_user: 18.4
+        usage_system: 4.9
+        usage_idle: 76.1
+        usage_iowait: 0.6
+        usage_steal: 0.0
+      mem:
+        used_percent: 48.0
+        used_bytes: 4123168604
+        available_bytes: 4466765988
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.5
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1827341.5
+          sent_bps: 923004.2
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 48211.3
+          sent_bps: 48211.3
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 132904.7
+          sent_bps: 210844.3
+          recv_errors: 0
+          sent_errors: 0
+  # step 1 — redis-server present
+  - metrics:
+      cpu:
+        usage_user: 18.4
+        usage_system: 4.9
+        usage_idle: 76.1
+        usage_iowait: 0.6
+        usage_steal: 0.0
+      mem:
+        used_percent: 48.0
+        used_bytes: 4123168604
+        available_bytes: 4466765988
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.5
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1827341.5
+          sent_bps: 923004.2
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 48211.3
+          sent_bps: 48211.3
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 132904.7
+          sent_bps: 210844.3
+          recv_errors: 0
+          sent_errors: 0
+  # step 2 — redis-server crashed (breach 1 of 3)
+  - metrics:
+      cpu:
+        usage_user: 14.2
+        usage_system: 4.1
+        usage_idle: 81.2
+        usage_iowait: 0.5
+        usage_steal: 0.0
+      mem:
+        used_percent: 48.0
+        used_bytes: 4123168604
+        available_bytes: 4466765988
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.5
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1827341.5
+          sent_bps: 923004.2
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 48211.3
+          sent_bps: 48211.3
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 132904.7
+          sent_bps: 210844.3
+          recv_errors: 0
+          sent_errors: 0
+    remove_processes:
+      - redis-server
+  # step 3 — still down (breach 2 of 3, fires)
+  - metrics:
+      cpu:
+        usage_user: 14.2
+        usage_system: 4.1
+        usage_idle: 81.2
+        usage_iowait: 0.5
+        usage_steal: 0.0
+      mem:
+        used_percent: 48.0
+        used_bytes: 4123168604
+        available_bytes: 4466765988
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.5
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1827341.5
+          sent_bps: 923004.2
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 48211.3
+          sent_bps: 48211.3
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 132904.7
+          sent_bps: 210844.3
+          recv_errors: 0
+          sent_errors: 0
+    remove_processes:
+      - redis-server
+  # step 4 — still down (breach 3 of 3, suppressed repeat)
+  - metrics:
+      cpu:
+        usage_user: 14.2
+        usage_system: 4.1
+        usage_idle: 81.2
+        usage_iowait: 0.5
+        usage_steal: 0.0
+      mem:
+        used_percent: 48.0
+        used_bytes: 4123168604
+        available_bytes: 4466765988
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.5
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1827341.5
+          sent_bps: 923004.2
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 48211.3
+          sent_bps: 48211.3
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 132904.7
+          sent_bps: 210844.3
+          recv_errors: 0
+          sent_errors: 0
+    remove_processes:
+      - redis-server
+  # step 5 — redis-server restarted (resolves, held by repeat)
+  - metrics:
+      cpu:
+        usage_user: 18.4
+        usage_system: 4.9
+        usage_idle: 76.1
+        usage_iowait: 0.6
+        usage_steal: 0.0
+      mem:
+        used_percent: 48.0
+        used_bytes: 4123168604
+        available_bytes: 4466765988
+        total_bytes: 8589934592
+        cached_bytes: 1717986918
+        swap_used_percent: 1.5
+      disk:
+        - device: /dev/vda1
+          path: /
+          fstype: ext4
+          used_percent: 60.0
+          used_bytes: 25769803776
+          free_bytes: 17179869184
+          total_bytes: 42949672960
+          inodes_free: 1183422
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 45.0
+          used_bytes: 9663676416
+          free_bytes: 11811160064
+          total_bytes: 21474836480
+          inodes_free: 640118
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 25.0
+          used_bytes: 268435456
+          free_bytes: 805306368
+          total_bytes: 1073741824
+          inodes_free: 130544
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 7.0
+          used_bytes: 37580964
+          free_bytes: 499289948
+          total_bytes: 536870912
+          inodes_free: 261000
+      net:
+        - interface: eth0
+          recv_bps: 1827341.5
+          sent_bps: 923004.2
+          recv_errors: 0
+          sent_errors: 0
+        - interface: lo
+          recv_bps: 48211.3
+          sent_bps: 48211.3
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 132904.7
+          sent_bps: 210844.3
+          recv_errors: 0
+          sent_errors: 0

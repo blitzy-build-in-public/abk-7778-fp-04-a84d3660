@@ -1,0 +1,311 @@
+"""Shared schema primitives and the application's single error contract.
+
+This module sits at the bottom of the import graph: it imports no other
+``app`` module, so ``app.main``, ``app.security.allowlist`` and every service
+and router can import :class:`AppError` and the identifier, timestamp and
+paging types from here without closing a cycle.
+"""
+
+from __future__ import annotations
+
+import secrets
+import threading
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Annotated, Any
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+
+__all__ = [
+    "ULID",
+    "AppError",
+    "ErrorCode",
+    "ErrorDetail",
+    "ErrorEnvelope",
+    "HealthComponent",
+    "PageMeta",
+    "Paginated",
+    "UtcDatetime",
+    "new_ulid",
+]
+
+
+class ErrorCode(StrEnum):
+    """The closed set of machine-readable codes for API failures.
+
+    No other module defines its own error codes: routers and services raise or
+    return these members, and clients switch on their string spellings. The
+    members fall into four groups.
+
+    Authentication and authorisation: ``unauthorized`` (no valid credentials,
+    ticket or session) and ``forbidden`` (authenticated, but the role does not
+    allow this action).
+
+    Request validity: ``not_found``, ``validation_error``, ``rate_limited``,
+    ``conflict`` (collides with existing state), ``invalid_range`` (a window
+    that is inverted, empty or outside what the store can answer),
+    ``invalid_host_id`` and ``invalid_cursor`` (paging input that cannot be
+    decoded).
+
+    Availability of a store or a host-side surface: ``storage_unavailable``
+    (PostgreSQL or InfluxDB unreachable), ``agent_offline`` (no control
+    channel to the host), ``agent_error`` (the agent refused or failed the
+    operation), ``runtime_unavailable`` (the container runtime is unusable)
+    and ``systemd_unavailable`` (the host has no systemd for this action).
+
+    Invariant failure: ``internal_error``, a fault that is neither the
+    caller's mistake nor a known condition.
+    """
+
+    # Authentication and authorisation.
+    unauthorized = "unauthorized"
+    forbidden = "forbidden"
+
+    # Request validity.
+    not_found = "not_found"
+    validation_error = "validation_error"
+    rate_limited = "rate_limited"
+    conflict = "conflict"
+    invalid_range = "invalid_range"
+    invalid_host_id = "invalid_host_id"
+    invalid_cursor = "invalid_cursor"
+
+    # Availability of a store or a host-side surface.
+    storage_unavailable = "storage_unavailable"
+    agent_offline = "agent_offline"
+    agent_error = "agent_error"
+    runtime_unavailable = "runtime_unavailable"
+    systemd_unavailable = "systemd_unavailable"
+
+    # Invariant failure.
+    internal_error = "internal_error"
+
+
+class ErrorDetail(BaseModel):
+    """One error, as carried inside :class:`ErrorEnvelope`.
+
+    ``message`` is written for a human operator and must never contain a
+    credential, a URL with embedded credentials or an access token; the
+    redaction filter is the backstop, not the licence to try.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: ErrorCode
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class ErrorEnvelope(BaseModel):
+    """The uniform error body: ``{"error": {"code", "message", "details"}}``.
+
+    Every failing response carries exactly this shape, with ``details`` always
+    present as an object so a client can read it without a null check.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    error: ErrorDetail
+
+    @classmethod
+    def from_app_error(cls, exc: AppError) -> ErrorEnvelope:
+        """Render an :class:`AppError` as the wire envelope.
+
+        ``app.main`` has a single exception handler that calls this, so the
+        wire shape of every error response is decided in one place.
+        """
+        return cls(
+            error=ErrorDetail(
+                code=exc.code,
+                message=exc.message,
+                details=dict(exc.details),
+            )
+        )
+
+
+class AppError(Exception):
+    """The single exception type services and routers raise for a failure.
+
+    Every service raises this rather than ``fastapi.HTTPException``: the
+    message, the machine-readable :class:`ErrorCode` and the details are set
+    where the failure is understood, and ``app.main``'s one handler turns the
+    exception into :meth:`envelope` at :attr:`status_code`. Raising
+    ``HTTPException`` anywhere else would bypass both the uniform error shape
+    and the audit and logging the handler performs.
+
+    ``status_code`` is a plain ``int`` rather than an ``http.HTTPStatus``
+    because WebSocket handshakes read it to choose a close code — ``4401`` for
+    an unauthorised ticket, ``4403`` for a ticket minted for another user or
+    resource — and those codes lie outside the HTTP range.
+
+    ``details`` is always a fresh dict, so a caller's mapping cannot be
+    mutated by, or leak between, raised errors.
+    """
+
+    code: ErrorCode
+    message: str
+    status_code: int
+    details: dict[str, Any]
+
+    def __init__(
+        self,
+        code: ErrorCode,
+        message: str,
+        status_code: int = 400,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        if not message.strip():
+            raise ValueError("AppError requires a non-empty human-readable message")
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.details = dict(details) if details is not None else {}
+        super().__init__(message)
+
+    def envelope(self) -> ErrorEnvelope:
+        """Render this failure as the uniform JSON error envelope."""
+        return ErrorEnvelope.from_app_error(self)
+
+
+_CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_BITS_PER_CHAR = 5
+_CHAR_MASK = 0x1F
+_TIMESTAMP_CHARS = 10
+_RANDOM_CHARS = 16
+_RANDOM_BITS = 80
+_RANDOM_BYTES = _RANDOM_BITS // 8
+_MAX_RANDOM = (1 << _RANDOM_BITS) - 1
+_MAX_TIMESTAMP_MS = (1 << 48) - 1
+_ULID_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+# Monotonicity state. A ULID is only a creation-order key if two identifiers
+# minted in the same millisecond still differ and still sort, and a coin-flip
+# on the random half guarantees neither, so the random component is
+# incremented instead of re-rolled. The lock makes that hold for callers on
+# other threads, such as the seed CLI driving the service layer synchronously.
+_lock = threading.Lock()
+_last_ms = 0
+_last_random = 0
+
+
+def _milliseconds_since_epoch(moment: datetime) -> int:
+    """Return whole milliseconds between the Unix epoch and an aware datetime.
+
+    Integer arithmetic only: a float total_seconds would round the low bits
+    on large timestamps and could break the strict ordering of the output.
+    """
+    delta = moment.astimezone(UTC) - _ULID_EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1000 + delta.microseconds // 1000
+
+
+def _encode_base32(value: int, length: int) -> str:
+    """Encode the low ``length * 5`` bits of ``value``, most significant first."""
+    return "".join(
+        _CROCKFORD_ALPHABET[(value >> shift) & _CHAR_MASK]
+        for shift in range(_BITS_PER_CHAR * (length - 1), -1, -_BITS_PER_CHAR)
+    )
+
+
+def _seed_random() -> int:
+    """Draw a fresh 80-bit random component from the OS entropy pool."""
+    return int.from_bytes(secrets.token_bytes(_RANDOM_BYTES), "big")
+
+
+def new_ulid(*, now: datetime | None = None) -> str:
+    """Return a new ULID: 26 uppercase Crockford base32 characters.
+
+    The value is two fixed-width fields laid end to end: the 48-bit
+    millisecond timestamp of ``now`` in 10 characters, then 80 random bits in
+    16 characters. Because both halves are fixed-width, the lexicographic order
+    of the text is the creation order of the identifiers — the property
+    ``hosts.id`` depends on when ids are sorted or range-scanned (plan 0.7.2),
+    and the reason a ULID is used instead of a random UUID. The Crockford
+    alphabet omits ``I``, ``L``, ``O`` and ``U`` so an identifier copied out of
+    a log or read aloud is unambiguous, and its characters need no quoting in
+    JSON or in any SQL dialect. The encoding is uppercase with no padding.
+
+    Strictly increasing within the process: a call in the same millisecond as
+    the previous one increments that call's random component instead of
+    drawing a new one, and an exhausted 80-bit space advances the timestamp by
+    one millisecond. Calls inside the same millisecond therefore always sort in
+    creation order, including after a backwards clock step, which the random
+    half alone would not guarantee.
+
+    ``now`` is keyword-only for tests and deterministic fixtures and must be
+    timezone-aware; a naive value raises :class:`ValueError` rather than being
+    read as local time.
+    """
+    moment = datetime.now(tz=UTC) if now is None else now
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError("datetime must be timezone-aware (UTC)")
+    ms = _milliseconds_since_epoch(moment)
+    if ms < 0 or ms > _MAX_TIMESTAMP_MS:
+        raise ValueError("ULID timestamp outside the 48-bit millisecond range")
+
+    global _last_ms, _last_random
+    with _lock:
+        if ms <= _last_ms:
+            ms = _last_ms
+            random_part = _last_random + 1
+            if random_part > _MAX_RANDOM:
+                # The random space for this millisecond is spent; move the
+                # clock on rather than repeat an identifier already handed out.
+                ms += 1
+                if ms > _MAX_TIMESTAMP_MS:
+                    raise ValueError("ULID timestamp space exhausted")
+                random_part = _seed_random()
+        else:
+            random_part = _seed_random()
+        _last_ms = ms
+        _last_random = random_part
+
+    timestamp_text = _encode_base32(ms, _TIMESTAMP_CHARS)
+    random_text = _encode_base32(random_part, _RANDOM_CHARS)
+    return timestamp_text + random_text
+
+
+# The canonical ULID spelling: 26 characters of the Crockford alphabet, which
+# excludes I, L, O and U. Used for hosts.id and every host_id in a payload.
+ULID = Annotated[str, StringConstraints(pattern=r"^[0-9A-HJKMNP-TV-Z]{26}$")]
+
+
+def _require_aware(value: datetime) -> datetime:
+    """Reject naive datetimes and normalise aware ones to UTC."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("datetime must be timezone-aware (UTC)")
+    return value.astimezone(UTC)
+
+
+# Every timestamp field in this package uses this type: a naive value from a
+# client, a fixture or a future migration is rejected instead of being read as
+# local time, and any offset a client sends is normalised to UTC on the way in,
+# which is how values are stored and emitted (plan 0.7.2).
+UtcDatetime = Annotated[datetime, AfterValidator(_require_aware)]
+
+
+class PageMeta(BaseModel):
+    """Cursor metadata of a paged listing."""
+
+    next_cursor: str | None = None
+
+
+class Paginated[T](BaseModel):
+    """One shape for every paged list endpoint: a page of items and its cursor.
+
+    ``next_cursor`` is opaque to the client and is absent when the page was
+    the last one. Instantiate it parametrised, as ``Paginated[LogEntryRead]``.
+    """
+
+    items: list[T]
+    next_cursor: str | None = None
+
+
+class HealthComponent(BaseModel):
+    """Reachability of one dependency, reported separately by ``/system/health``.
+
+    ``detail`` is for an operator to act on (``"connection refused"``) and
+    must never carry a DSN, a credential or a token.
+    """
+
+    ok: bool
+    detail: str | None = None

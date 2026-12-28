@@ -1,0 +1,521 @@
+/**
+ * LogViewer — the monospace log line renderer with follow/autoscroll and a
+ * bounded window (AAP 0.6.2, 0.6.5, 0.7.5, 0.10.2 row 6, 0.11.1).
+ *
+ * One line is one grid row of time | level | source (+ host) | message, so a
+ * row carries the host, source, level and timestamp AAP 0.11.1 requires and a
+ * live tail reads like a terminal. The surface is a `Card` — AAP 0.6.2 names
+ * this file as a consumer — the jump control is the `Button` primitive, and an
+ * empty stream renders `StateMessage` rather than a blank panel (AAP 0.7.5).
+ *
+ * Three behaviours the component owns:
+ *
+ * - Follow. While `follow` is set and the view is pinned to the bottom, every
+ *   arriving line scrolls the end sentinel into view. Scrolling up pauses that
+ *   without suppressing rendering — lines keep arriving while the operator
+ *   reads — and `Jump to latest` returns to the bottom.
+ * - Bounded window. At most `MAX_RENDERED_ROWS` line rows are in the DOM at
+ *   once; older rows stay in the caller's buffer, which the dropped and
+ *   truncated notices describe. The pin list carries no virtualisation
+ *   dependency (AAP 0.5.4) and AAP 0.9.2 forbids adding one.
+ * - Search highlight. `onSearch.query` matches each message
+ *   case-insensitively and every occurrence is wrapped in a `<mark>` built
+ *   from text nodes. React escapes the text, so a query of `.*` renders
+ *   literally, and the file holds no raw-HTML injection path at all.
+ *
+ * Every colour, spacing, radius, font family and font size below comes from
+ * `theme.ts` (AAP 0.6.5); this file writes no colour, spacing, radius, shadow
+ * or font literal of its own. The component is deterministic — no clock, no
+ * timer, no randomness — so `formatLogTime` depends only on its argument
+ * (AAP 0.14.2).
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { CSSProperties, ReactElement, ReactNode, UIEvent } from 'react';
+
+import type { LogEntry } from '../../api/types';
+import { Button } from '../../components/ui/Button';
+import { Card } from '../../components/ui/Card';
+import { StateMessage } from '../../components/ui/StateMessage';
+import { colors, fonts, fontSizes, lineHeight, radii, space } from '../../theme';
+
+/**
+ * The most line rows the DOM holds at once. 500 is a few screenfuls of context
+ * around the newest line and small enough that a 500 ms tail batch can never
+ * grow the document without bound; older lines remain in the store and stay
+ * reachable through search.
+ */
+export const MAX_RENDERED_ROWS = 500;
+
+/**
+ * How close to the bottom still counts as "at the bottom". A sub-pixel scroll
+ * position, a fractional line height or a browser's own rounding leaves the
+ * distance a few pixels short of zero, so exact equality would unpin a view the
+ * operator never scrolled.
+ */
+export const AUTOSCROLL_THRESHOLD_PX = 24;
+
+/** One rendered log line. */
+export interface LogViewerLine {
+  /** Optional discriminant so a plain object builds a line row without it. */
+  kind?: 'line';
+  /** Stable identity, never an array index. */
+  key: string;
+  /** ISO-8601 instant from the backend. */
+  ts: string;
+  /** `info`, `warn`, `error`, `debug`, whatever the heuristic produced, or `''`. */
+  level: string;
+  /** Log source name. */
+  source: string;
+  /** Host display name when known. */
+  host?: string;
+  /** The line's text, rendered verbatim. */
+  message: string;
+}
+
+/** The "N lines dropped" marker a bounded tail buffer emits in place of lines. */
+export interface LogViewerDropped {
+  kind: 'dropped';
+  /** Stable identity for the marker; never rendered as a list row. */
+  key: string;
+  /** How many lines the marker stands for. */
+  count: number;
+}
+
+/** A row of the viewer: a line, or the marker for lines that were dropped. */
+export type LogViewerRow = LogViewerLine | LogViewerDropped;
+
+/** The active search, used only to highlight matches inside each message. */
+export interface LogViewerSearch {
+  query: string;
+}
+
+/** Props of {@link LogViewer}. */
+export interface LogViewerProps {
+  /** Rows to render, oldest first. Dropped markers are folded into one notice. */
+  lines: readonly LogViewerRow[];
+  /** Keep the newest line in view until the operator scrolls up. Default `false`. */
+  follow?: boolean;
+  /** Active search; its `query` drives the message highlight (AAP 0.6.2). */
+  onSearch?: LogViewerSearch;
+}
+
+/** How loud a level is, as one of the palette's status tones. */
+export type LogLevelTone = 'critical' | 'warning' | 'neutral';
+
+/**
+ * The level vocabulary mapped to a tone. Lower-cased and trimmed before lookup;
+ * anything absent from the map — including `''` — is `neutral`, because a line
+ * in an unrecognised format must render rather than be classified by guess.
+ */
+const LEVEL_TONES: Readonly<Record<string, LogLevelTone>> = {
+  error: 'critical',
+  critical: 'critical',
+  fatal: 'critical',
+  panic: 'critical',
+  warn: 'warning',
+  warning: 'warning',
+  info: 'neutral',
+  notice: 'neutral',
+  debug: 'neutral',
+  trace: 'neutral',
+};
+
+/** Levels the palette sets in body colour rather than muted text. */
+const BODY_TEXT_LEVELS: ReadonlySet<string> = new Set(['info', 'notice']);
+
+function normalizeLevel(level: string): string {
+  return level.trim().toLowerCase();
+}
+
+/**
+ * Stable identity of one line: its instant plus its store id. The pair is
+ * unique per stored line and survives a re-sort or a re-fetch, which an array
+ * index does not.
+ */
+export function logLineKey(ts: string, id: number | string): string {
+  return `${ts}:${id}`;
+}
+
+/**
+ * Search results as viewer rows. `level`, `source` and the host identity map
+ * straight through: a `LogEntry` carries `host_id` rather than a display name,
+ * so the identifier is passed on untouched instead of replaced by a guess, and
+ * a screen that holds the fleet's host names swaps it on the row it builds.
+ */
+export function toLogViewerRows(entries: readonly LogEntry[]): LogViewerRow[] {
+  return entries.map((entry) => ({
+    key: logLineKey(entry.ts, entry.id),
+    ts: entry.ts,
+    level: entry.level,
+    source: entry.source,
+    host: entry.host_id,
+    message: entry.message,
+  }));
+}
+
+/**
+ * True when a scroll container sits within `threshold` pixels of its end:
+ * `scrollHeight - scrollTop - clientHeight` is the distance still to scroll.
+ */
+export function isScrolledToBottom(
+  el: Pick<HTMLElement, 'scrollTop' | 'scrollHeight' | 'clientHeight'>,
+  threshold: number = AUTOSCROLL_THRESHOLD_PX,
+): boolean {
+  const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+  return distance <= threshold;
+}
+
+/**
+ * The time column: `HH:MM:SS.mmm` in UTC, so every host's lines read on one
+ * clock. An instant the parser cannot read is returned unchanged rather than
+ * throwing during a render.
+ */
+export function formatLogTime(ts: string): string {
+  const parsed = new Date(ts);
+  if (Number.isNaN(parsed.getTime())) {
+    return ts;
+  }
+  return parsed.toISOString().slice(11, 23);
+}
+
+/**
+ * The status tone of a level: one mapping, reused wherever a level is drawn
+ * (the level column here, the level column of the search results).
+ */
+export function logLevelTone(level: string): LogLevelTone {
+  return LEVEL_TONES[normalizeLevel(level)] ?? 'neutral';
+}
+
+/**
+ * The level cell's colour, from `theme.colors` only. Errors and warnings take
+ * their status tone, info keeps body text, and debug, trace and anything
+ * unrecognised stay muted.
+ *
+ * BLITZY [A11Y]: the critical token measures about 2.8:1 on the dark
+ * surfaces, below the WCAG AA 4.5:1 minimum for text this size. The design
+ * layer specifies `colors.critical` as the critical tone and `theme.ts` carries
+ * `criticalText` for critical *text*; the specified token is rendered as
+ * defined and flagged here for designer review rather than substituted.
+ */
+export function logLevelColor(level: string): string {
+  const normalized = normalizeLevel(level);
+  const tone = logLevelTone(normalized);
+  if (tone === 'critical') {
+    return colors.critical;
+  }
+  if (tone === 'warning') {
+    return colors.warning;
+  }
+  return BODY_TEXT_LEVELS.has(normalized) ? colors.text : colors.textMuted;
+}
+
+const ROOT_STYLE: CSSProperties = {
+  minWidth: 0,
+};
+
+const BODY_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[2],
+  minWidth: 0,
+};
+
+const INDICATOR_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.tight,
+  whiteSpace: 'nowrap',
+};
+
+const COUNT_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.mono,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.tight,
+  whiteSpace: 'nowrap',
+};
+
+const NOTICES_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+};
+
+const NOTICE_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+};
+
+/**
+ * The scroll region: a bounded well of monospace text. Nine steps of the
+ * spacing scale (576px) holds roughly two dozen lines at the small type size
+ * and keeps a long tail from stretching the page.
+ */
+const SCROLL_STYLE: CSSProperties = {
+  overflowY: 'auto',
+  maxHeight: `calc(${space[8]} * 9)`,
+  paddingBlock: space[2],
+  paddingInline: space[3],
+  backgroundColor: colors.bg,
+  color: colors.text,
+  borderRadius: radii.md,
+  fontFamily: fonts.mono,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+};
+
+/**
+ * One line: time, level, source and message in fixed columns, so consecutive
+ * rows line up like a terminal. The time and level columns are fixed widths,
+ * the source column is bounded, and the message takes whatever is left.
+ */
+const ROW_STYLE: CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: `calc(${space[8]} * 1.75) calc(${space[8]} * 1.25) minmax(calc(${space[8]} * 1.5), calc(${space[8]} * 3.5)) minmax(0, 1fr)`,
+  columnGap: space[3],
+  alignItems: 'baseline',
+};
+
+const TIME_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  whiteSpace: 'nowrap',
+};
+
+const LEVEL_STYLE: CSSProperties = {
+  whiteSpace: 'nowrap',
+};
+
+const SOURCE_STYLE: CSSProperties = {
+  color: colors.text,
+  whiteSpace: 'nowrap',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  minWidth: 0,
+};
+
+const HOST_STYLE: CSSProperties = {
+  color: colors.textMuted,
+};
+
+const MESSAGE_STYLE: CSSProperties = {
+  color: colors.text,
+  whiteSpace: 'pre-wrap',
+  overflowWrap: 'anywhere',
+  minWidth: 0,
+};
+
+const HIGHLIGHT_STYLE: CSSProperties = {
+  color: colors.text,
+  backgroundColor: colors.primary,
+};
+
+/** The matching-rows split of the passed rows: line rows in order, dropped total. */
+interface PartitionedRows {
+  readonly lineRows: readonly LogViewerLine[];
+  readonly droppedTotal: number;
+}
+
+/**
+ * Folds every dropped marker into one total and collects the line rows. The
+ * total spans all rows passed in, including those the capped window will slice
+ * away, so a dropped count can never be hidden by the window.
+ */
+function partitionRows(rows: readonly LogViewerRow[]): PartitionedRows {
+  const lineRows: LogViewerLine[] = [];
+  let droppedTotal = 0;
+  for (const row of rows) {
+    if (row.kind !== 'dropped') {
+      lineRows.push(row);
+      continue;
+    }
+    // The count comes from the tail buffer; a non-finite or negative value
+    // would render as "-3 older lines dropped", so only whole positive counts
+    // are added.
+    if (Number.isFinite(row.count) && row.count > 0) {
+      droppedTotal += Math.trunc(row.count);
+    }
+  }
+  return { lineRows, droppedTotal };
+}
+
+/** Escapes a query for `RegExp` so `.*` and friends match literally. */
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * The message cell: plain text, with every case-insensitive occurrence of the
+ * active query wrapped in a `<mark>`. `split` with one capturing group puts
+ * the matches at the odd indices and the surrounding text at the even ones, so
+ * the output is Text and `<mark>` nodes only — never HTML.
+ */
+function renderMessage(message: string, query: string): ReactNode {
+  if (query === '') {
+    return message;
+  }
+  const pattern = new RegExp(`(${escapeRegExp(query)})`, 'gi');
+  const parts = message.split(pattern);
+  if (parts.length < 2) {
+    return message;
+  }
+  return parts.map((part, index) =>
+    index % 2 === 1 ? (
+      <mark key={`match-${String(index)}`} style={HIGHLIGHT_STYLE}>
+        {part}
+      </mark>
+    ) : (
+      part
+    ),
+  );
+}
+
+/** `1 line` / `3 lines`. */
+function lineCountLabel(count: number): string {
+  return `${String(count)} ${count === 1 ? 'line' : 'lines'}`;
+}
+
+/**
+ * Monospace log output with follow-tail, a bounded window and search
+ * highlighting. Presentational only: it holds the scroll pin, never the lines.
+ */
+export function LogViewer({ lines, follow = false, onSearch }: LogViewerProps): ReactElement {
+  const [pinnedToBottom, setPinnedToBottom] = useState(true);
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  const { lineRows, droppedTotal } = partitionRows(lines);
+  const totalLines = lineRows.length;
+  const truncated = totalLines > MAX_RENDERED_ROWS;
+  const visibleRows = truncated ? lineRows.slice(totalLines - MAX_RENDERED_ROWS) : lineRows;
+  const isEmpty = totalLines === 0 && droppedTotal === 0;
+  const query = onSearch?.query ?? '';
+
+  // Scrolls through the end sentinel's `scrollIntoView` rather than a
+  // `scrollTop` write on the container: jsdom has no layout engine, so only
+  // the former is observable in a component test, and it is the same call a
+  // browser resolves to the end of the region either way.
+  const scrollToEnd = useCallback((): void => {
+    endRef.current?.scrollIntoView({ block: 'end' });
+  }, []);
+
+  const handleScroll = useCallback(
+    (event: UIEvent<HTMLDivElement>): void => {
+      const atBottom = isScrolledToBottom(event.currentTarget);
+      setPinnedToBottom(atBottom);
+      if (atBottom && follow) {
+        scrollToEnd();
+      }
+    },
+    [follow, scrollToEnd],
+  );
+
+  // New lines only move the view while the operator is following and pinned;
+  // a paused view keeps its scroll position and still renders every line.
+  useEffect(() => {
+    if (!follow || !pinnedToBottom) {
+      return;
+    }
+    endRef.current?.scrollIntoView({ block: 'end' });
+  }, [totalLines, follow, pinnedToBottom]);
+
+  const handleJumpToLatest = useCallback((): void => {
+    setPinnedToBottom(true);
+    scrollToEnd();
+  }, [scrollToEnd]);
+
+  const followLabel = !follow
+    ? 'Not following'
+    : pinnedToBottom
+      ? 'Following'
+      : 'Paused — scrolled up';
+
+  const actions = (
+    <>
+      <span data-testid="log-viewer-follow" style={INDICATOR_STYLE}>
+        {followLabel}
+      </span>
+      {follow && !pinnedToBottom ? (
+        <Button variant="secondary" size="sm" onClick={handleJumpToLatest}>
+          Jump to latest
+        </Button>
+      ) : null}
+      <span data-testid="log-viewer-count" style={COUNT_STYLE}>
+        {lineCountLabel(totalLines)}
+      </span>
+    </>
+  );
+
+  const notices: ReactElement[] = [];
+  if (droppedTotal > 0) {
+    notices.push(
+      <p key="dropped" data-testid="log-viewer-dropped" style={NOTICE_STYLE}>
+        {`${String(droppedTotal)} older ${droppedTotal === 1 ? 'line' : 'lines'} dropped (bounded buffer)`}
+      </p>,
+    );
+  }
+  if (truncated) {
+    notices.push(
+      <p key="truncated" data-testid="log-viewer-truncated" style={NOTICE_STYLE}>
+        {`Showing the last ${String(MAX_RENDERED_ROWS)} of ${String(totalLines)} lines`}
+      </p>,
+    );
+  }
+
+  // `aria-live` is off because a live tail can emit many lines per second and
+  // announcing each one would flood a screen reader; the region is reachable
+  // by its role and label when the operator wants to read it.
+  return (
+    <div data-testid="log-viewer" style={ROOT_STYLE}>
+      <Card title={follow ? 'Log output — following' : 'Log output'} actions={actions}>
+        <div style={BODY_STYLE}>
+          {notices.length > 0 ? <div style={NOTICES_STYLE}>{notices}</div> : null}
+          <div
+            data-testid="log-viewer-scroll"
+            role="log"
+            tabIndex={0}
+            aria-label="Log output"
+            aria-live="off"
+            onScroll={handleScroll}
+            style={SCROLL_STYLE}
+          >
+            {isEmpty ? (
+              <StateMessage kind="empty" message="No lines yet" />
+            ) : (
+              visibleRows.map((row) => (
+                <div key={row.key} data-testid="log-viewer-line" style={ROW_STYLE}>
+                  <time dateTime={row.ts} title={row.ts} style={TIME_STYLE}>
+                    {formatLogTime(row.ts)}
+                  </time>
+                  <span style={{ ...LEVEL_STYLE, color: logLevelColor(row.level) }}>
+                    {row.level.toUpperCase()}
+                  </span>
+                  <span style={SOURCE_STYLE}>
+                    {row.source}
+                    {row.host === undefined || row.host === '' ? null : (
+                      <>
+                        {' '}
+                        <span style={HOST_STYLE}>{row.host}</span>
+                      </>
+                    )}
+                  </span>
+                  <span style={MESSAGE_STYLE}>{renderMessage(row.message, query)}</span>
+                </div>
+              ))
+            )}
+            <div data-testid="log-viewer-end" aria-hidden="true" ref={endRef} />
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+/**
+ * Default export alongside the named one: consumers may import either form
+ * (features/host/LogsTab.tsx, features/logs/LiveTailPanel.tsx, router.tsx).
+ */
+export default LogViewer;

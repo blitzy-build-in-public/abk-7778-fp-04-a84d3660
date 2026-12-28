@@ -69,6 +69,28 @@ if (typeof globalThis.ResizeObserver === 'undefined') {
   globalThis.ResizeObserver = StubResizeObserver;
 }
 
+// Recharts 3.11 measures a chart's `ResponsiveContainer` from the element's
+// layout size (`clientWidth` / `clientHeight`) and uses ResizeObserver only as
+// the signal to measure again (recharts/util/useElementSize). jsdom has no
+// layout engine, so both answers are 0 and the chart renders nothing at all —
+// the resize notification above alone cannot give it a box. Every element
+// therefore reports the same STUB_VIEWPORT box, which is what makes a chart
+// that renders nothing a defect in the chart rather than in the harness.
+if (typeof HTMLElement !== 'undefined') {
+  Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+    configurable: true,
+    get(): number {
+      return STUB_VIEWPORT.width;
+    },
+  });
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get(): number {
+      return STUB_VIEWPORT.height;
+    },
+  });
+}
+
 // Components ask media queries such as `(prefers-color-scheme: dark)` for
 // layout and motion hints. The dashboard is dark-only, so the answer is fixed
 // at "does not match" and never reflects the machine running the tests. jsdom

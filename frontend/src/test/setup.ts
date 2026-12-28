@@ -63,9 +63,10 @@ class StubResizeObserver implements ResizeObserver {
 }
 
 if (typeof globalThis.ResizeObserver === 'undefined') {
-  // The stub satisfies the observer contract by behaviour, not by being a
-  // browser implementation of the entry types, so the cast goes through unknown.
-  globalThis.ResizeObserver = StubResizeObserver as unknown as typeof ResizeObserver;
+  // The stub satisfies the observer contract by behaviour: it implements
+  // ResizeObserver and its constructor has the same signature, so no cast is
+  // needed once the class is compared structurally.
+  globalThis.ResizeObserver = StubResizeObserver;
 }
 
 // Components ask media queries such as `(prefers-color-scheme: dark)` for
@@ -80,17 +81,16 @@ if (typeof window !== 'undefined') {
     typeof window.matchMedia === 'function' && !window.matchMedia('(min-width: 1px)').matches;
 
   if (!hostAnswersEveryQueryFalse) {
-    window.matchMedia = (query: string): MediaQueryList =>
-      ({
-        matches: false,
-        media: query,
-        onchange: null,
-        addListener: () => undefined,
-        removeListener: () => undefined,
-        addEventListener: () => undefined,
-        removeEventListener: () => undefined,
-        dispatchEvent: () => false,
-      }) as unknown as MediaQueryList;
+    window.matchMedia = (query: string): MediaQueryList => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    });
   }
 }
 
@@ -251,6 +251,11 @@ const stubContextFor = (canvas: HTMLCanvasElement): StubCanvasRenderingContext2D
 let hostProvides2dContext: boolean | undefined;
 
 if (typeof HTMLCanvasElement !== 'undefined') {
+  // A prototype method captured to be forward-called with an explicit receiver.
+  // It cannot be arrow-wrapped or `.bind()`ed because the receiver is the canvas
+  // instance, which is only known per call; every call below passes it through
+  // `.call(this, …)`, which is the binding this rule protects.
+  // eslint-disable-next-line @typescript-eslint/unbound-method
   const forwardGetContext = HTMLCanvasElement.prototype.getContext as (
     this: HTMLCanvasElement,
     contextId: string,

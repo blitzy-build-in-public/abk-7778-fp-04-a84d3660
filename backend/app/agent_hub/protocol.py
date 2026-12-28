@@ -9,11 +9,12 @@ sent as ``null``. The same shape is produced by the agent's
 ``backend/app/schemas/agent.py`` is its pydantic mirror — the three must stay
 key-for-key identical, because renaming one key breaks the channel silently.
 
-The one field whose value has two spellings is ``error``: this side writes the
-stable code string, while ``frames.go`` marshals its ``FrameError`` as the
-object ``{"code": ..., "message": ...}``. :meth:`Frame.decode` accepts either
-and normalises an error object to its code, so a ``stream.error`` frame the
-agent sends is parsed rather than rejected (see :func:`_optional_error_code`).
+The ``error`` field is the stable code string on both sides: this side writes
+the code, and ``agent/internal/channel/frames.go`` marshals its frame error as
+that same code string. :meth:`Frame.decode` also accepts the object
+``{"code": ..., "message": ...}`` an earlier agent build sent and normalises it
+to its code, so a ``stream.error`` frame from either agent generation is parsed
+rather than rejected (see :func:`_optional_error_code`).
 
 The frame ``type`` decides how a message is transported. The eleven members of
 :class:`FrameType` split into :data:`INBOUND_TYPES` (agent to control plane) and
@@ -395,15 +396,16 @@ def _optional_str(body: Mapping[str, Any], name: str) -> str | None:
 def _optional_error_code(body: Mapping[str, Any]) -> str | None:
     """Return the ``error`` field as a stable code string, or None when unset.
 
-    The field carries a code and nothing else, but it arrives in two shapes:
-    this side writes the code string alone, while the agent's
-    ``agent/internal/channel/frames.go`` marshals its ``FrameError`` as the
-    object ``{"code": ..., "message": ...}`` — ``code`` being the stable
-    identifier the control plane acts on and ``message`` the agent's own
+    The field carries a code and nothing else, and it is a string on both
+    sides: this side writes the code string alone, and the agent's
+    ``agent/internal/channel/frames.go`` marshals its frame error as that same
+    code string. An object ``{"code": ..., "message": ...}`` is still read
+    because an earlier agent build wrote one — ``code`` being the stable
+    identifier the control plane acts on and ``message`` that build's own
     human-readable text, which has no field in this envelope and belongs in the
     agent's logs. An object therefore normalises to its ``code``, so an inbound
-    ``stream.error`` frame is understood instead of failing validation on a
-    value shape the peer is entitled to send.
+    ``stream.error`` frame from either agent generation is understood instead
+    of failing validation on a value shape a deployed peer may still send.
 
     Any other shape, or an error object without a usable ``code`` string, is a
     protocol fault: a failure whose code cannot be read must not be silently

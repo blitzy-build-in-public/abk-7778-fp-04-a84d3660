@@ -31,8 +31,9 @@ import (
 // scopes the message to one stream, and Seq is the per-stream frame counter
 // (plan 0.4.5) — never a global one.
 //
-// The JSON field names are fixed: the backend's protocol dataclass uses the
-// same six names, so renaming one breaks the channel silently.
+// The JSON field names and value shapes are fixed: the backend's protocol
+// dataclass uses the same six names with the same types, so renaming one or
+// changing the shape of `error` breaks the channel silently.
 type Frame struct {
 	ID       string          `json:"id"`
 	Type     string          `json:"type"`
@@ -44,11 +45,38 @@ type Frame struct {
 
 // FrameError is the failure detail a frame carries. Code is a stable machine
 // identifier (see the Code* constants) and Message is the human-readable
-// explanation shown beside it; neither is ever a raw stack trace or a
+// explanation the handler logs; neither is ever a raw stack trace or a
 // free-form string standing in for a code.
+//
+// Only Code travels. The control plane's envelope declares `error` as a string
+// — backend/app/agent_hub/protocol.py holds Frame.error: str | None and
+// backend/app/schemas/agent.py mirrors it in AgentFrameEnvelope.error — and
+// marshals it as that string, so an error object here would not match the
+// envelope shape the one inbound parser accepts. Message therefore stays on
+// the host, beside the code, and never reaches the wire.
 type FrameError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+// MarshalJSON renders the error as the envelope's `error` field: the stable
+// code string, never an object. A frame built with a Message still encodes to
+// a valid frame; the message is simply not part of the wire contract.
+func (e FrameError) MarshalJSON() ([]byte, error) {
+	return json.Marshal(e.Code)
+}
+
+// UnmarshalJSON reads the envelope's `error` field, which is the stable code
+// string. Decode rejects unknown envelope fields, so any other value is
+// refused here too, naming the field, rather than being dropped silently and
+// hiding a peer's protocol fault.
+func (e *FrameError) UnmarshalJSON(data []byte) error {
+	var code string
+	if err := json.Unmarshal(data, &code); err != nil {
+		return fmt.Errorf("frame error must be the error code string: %w", err)
+	}
+	*e = FrameError{Code: code}
+	return nil
 }
 
 // Frame types the agent sends to the control plane. Plan 0.7.3 lists these
@@ -207,7 +235,9 @@ func NewID() string {
 // ErrorFrame builds the error frame a failed handler answers with. It echoes
 // the incoming frame's id and stream id so the backend can correlate the
 // failure: a frame that belonged to a stream is answered with a stream.error
-// carrying that stream id, and a one-shot request with a response frame.
+// carrying that stream id, and a one-shot request with a response frame. Only
+// code travels on the wire (see FrameError); the handler logs message beside
+// the failure it is answering.
 func ErrorFrame(in Frame, code, message string) Frame {
 	typ := TypeStreamError
 	if in.StreamID == "" {

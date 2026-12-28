@@ -12,17 +12,70 @@ hands it to ``app.security.passwords.hash_password`` and keeps only the argon2id
 encoding in the ``users`` row; the response model declares no field that could
 carry a hash or any other credential, so a hash cannot reach a client by being
 added to a row and read back through :class:`UserRead` (plan 0.4.7).
+
+``email`` is validated with the same reserved-domain waiver ``app.settings`` applies
+to ``FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL``: the seed CLI writes that settings-validated
+address (``admin@fleetview.local`` in the local stack) into ``users.email``, and the
+account endpoints have to echo the stored row back. The address is kept verbatim, so
+the row the seed created round-trips through the API unchanged.
 """
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from email_validator import EmailNotValidError, validate_email
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from app.schemas.common import UtcDatetime
 
-__all__ = ["ROLES", "Role", "UserCreate", "UserRead", "UserUpdate"]
+__all__ = ["ROLES", "EmailAddress", "Role", "UserCreate", "UserRead", "UserUpdate"]
+
+# ``email-validator`` refuses addresses on the names a self-hosted control plane uses
+# (``.local``, ``.test``, ``.arpa``) and dotless hosts such as ``localhost``,
+# because nothing on the public internet can be delivered to them. ``app.settings``
+# waives exactly that rule for ``FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL`` — the local stack
+# bootstraps the administrator as ``admin@fleetview.local`` — and the seed CLI stores
+# that address in ``users.email``, so :class:`UserCreate` and :class:`UserRead` must
+# accept it or the row the seed created cannot be read back through the API. Schemas
+# sit below ``app.settings`` in the import graph and may not import it, so the rule is
+# restated here; the two fragments are ``email-validator`` 2.4.0's own wording, which
+# means a future pin that rewords them fails loudly rather than silently accepting an
+# address.
+_WAIVABLE_DOMAIN_ERRORS = ("special-use or reserved name", "should have a period")
+_PROBE_DOMAIN_LABEL = "fleetview-probe"
+
+
+def _validate_email_address(value: str) -> str:
+    """Validate an address, waiving only the reserved-domain rule ``app.settings`` waives."""
+    # Surrounding whitespace is trimmed before validation, as pydantic's own ``EmailStr``
+    # accepts ``' admin@example.com'``; the trimmed value is what the model keeps.
+    stripped = value.strip()
+    try:
+        # check_deliverability=False keeps validation offline: validating a request body
+        # or serialising a row may never block on a DNS timeout.
+        validate_email(stripped, check_deliverability=False)
+    except EmailNotValidError as error:
+        message = str(error)
+        if not any(fragment in message for fragment in _WAIVABLE_DOMAIN_ERRORS):
+            raise ValueError(f"not a valid email address: {message}") from error
+    else:
+        return stripped
+
+    local_part, at_sign, domain = stripped.rpartition("@")
+    if not at_sign:
+        raise ValueError("not a valid email address")
+    try:
+        validate_email(f"{local_part}@{domain}.{_PROBE_DOMAIN_LABEL}", check_deliverability=False)
+    except EmailNotValidError as error:
+        raise ValueError(f"not a valid email address: {error}") from error
+    return stripped
+
+
+# The account email type: a validated address that keeps the value it was given (stripped,
+# never case-normalised), so :class:`UserRead` echoes a stored ``users.email`` byte-for-
+# byte. ``app.schemas.auth`` imports this name for ``MeResponse`` alongside ``Role``.
+EmailAddress = Annotated[str, AfterValidator(_validate_email_address)]
 
 # The one declaration of the dashboard role vocabulary. `app/schemas/auth.py`
 # imports this name for `MeResponse`, and `app/api/deps.py` builds
@@ -53,7 +106,7 @@ class UserCreate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    email: EmailStr
+    email: EmailAddress
     role: Role
     # repr=False keeps the plaintext out of logs and tracebacks; it changes
     # neither validation nor serialisation, and `exclude_unset` dumps still see
@@ -98,7 +151,7 @@ class UserRead(BaseModel):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 
     id: int
-    email: EmailStr
+    email: EmailAddress
     role: Role
     is_active: bool
     created_at: UtcDatetime

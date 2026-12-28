@@ -10,7 +10,8 @@ in the wild. Verification is PyJWT's with the algorithm pinned to ``HS256`` and 
 ``sub`` and ``role`` required, so the rejections here cover an expired token, a token signed
 with another key, another algorithm (including ``none`` and an RS/ES header), malformed
 strings, a missing required claim, a ``sub`` that is not the canonical decimal spelling of a
-positive integer (including a zero-padded one such as ``"07"``), a ``role`` outside
+positive integer (including a zero-padded one such as ``"07"``, one above the bigint ceiling
+and one longer than CPython's integer-string conversion limit), a ``role`` outside
 ``ROLES`` and a NumericDate that cannot be represented. Every refusal is an ``AppError`` with
 ``ErrorCode.unauthorized``, status 401 and one of two fixed messages that repeat nothing from
 the token — a test asserts the token text never appears in the message.
@@ -68,6 +69,11 @@ ISSUED_EPOCH = int(datetime(2020, 1, 1, tzinfo=UTC).timestamp())
 EXPIRY_EPOCH = int(datetime(2100, 1, 1, tzinfo=UTC).timestamp())
 LIVE_EXPIRY = datetime(2100, 1, 1, tzinfo=UTC)
 HISTORIC_EXPIRY = datetime(2020, 1, 1, tzinfo=UTC)
+
+# ``users.id`` is a PostgreSQL bigint (``app.db.models.User``), so 2**63 - 1 is the largest id
+# an access token can name. CPython caps integer-string conversion at 4300 digits, so the
+# oversized-``sub`` cases below sit either side of that limit as well as of this ceiling.
+MAX_BIGINT = 2**63 - 1
 
 EXPIRED_MESSAGE = "access token has expired"
 INVALID_MESSAGE = "access token is not valid"
@@ -174,6 +180,9 @@ REJECTED_PAYLOADS = [
     pytest.param(_payload(sub="not-an-int"), id="sub-not-a-number"),
     pytest.param(_payload(sub="\u0661\u0662"), id="sub-non-ascii-digits"),
     pytest.param(_payload(sub="\uff17"), id="sub-fullwidth-digit"),
+    pytest.param(_payload(sub=str(MAX_BIGINT + 1)), id="sub-one-past-bigint"),
+    pytest.param(_payload(sub="9" * 4300), id="sub-at-int-string-limit-past-bigint"),
+    pytest.param(_payload(sub="9" * 4301), id="sub-past-int-string-limit"),
     pytest.param(_payload(role="root"), id="role-outside-roles"),
     pytest.param(_payload(role="ADMIN"), id="role-wrong-case"),
     pytest.param(_payload(role=""), id="role-empty"),
@@ -382,6 +391,12 @@ def test_decode_token_refuses_a_payload_that_carries_an_unusable_claim(
     payload: dict[str, Any],
 ) -> None:
     _assert_refused(_signed(payload), INVALID_MESSAGE)
+
+
+def test_decode_token_accepts_the_largest_bigint_user_id() -> None:
+    claims = decode_token(_signed(_payload(sub=str(MAX_BIGINT))))
+
+    assert claims.user_id == MAX_BIGINT
 
 
 @pytest.mark.parametrize("token", MALFORMED_TOKENS)

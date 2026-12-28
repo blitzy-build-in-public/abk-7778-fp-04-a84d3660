@@ -11,12 +11,15 @@ partition gap ``partition_health`` reports until the next insert lands.
 The DSN is read from ``FLEETVIEW_DATABASE_URL`` — the one environment key the
 backend reads its database from — and the run is skipped when it is unset, so a
 unit-only run needs no database. Every test works in its own throwaway schema
-holding the whole ORM metadata, the trigger and the ``ensure_log_partition``
-helper migration ``0002`` defines, and the schema is dropped on the way out.
+holding the whole ORM metadata and the statements migration ``0002`` defines, which
+the fixture installs from the revision module itself; partitions are created and
+enumerated through the product's own statements, and the schema is dropped on the
+way out.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import uuid
@@ -24,6 +27,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -57,43 +61,37 @@ CORPUS_INSTANT = datetime(2026, 5, 4, 12, 0, tzinfo=UTC)
 SEARCH_PHRASE = "payment-gateway"
 SEARCH_PHRASE_HITS = 6
 
-# The trigger and helper migration 0002 installs. The service never writes
-# `ts_search` and never creates a partition itself, so the fixture installs both
-# exactly as the migration does: `ts_search` from the message, and a day
-# partition named `log_entries_YYYYMMDD`.
-_TS_SEARCH_FUNCTION = """CREATE FUNCTION log_entries_ts_search() RETURNS trigger AS $$
-BEGIN
-    NEW.ts_search := to_tsvector('english', NEW.message);
-    RETURN NEW;
-END
-$$ LANGUAGE plpgsql"""
-
-_TS_SEARCH_TRIGGER = (
-    "CREATE TRIGGER log_entries_ts_search_trigger BEFORE INSERT ON log_entries "
-    "FOR EACH ROW EXECUTE FUNCTION log_entries_ts_search()"
+# Migration 0002 owns the trigger function, the trigger and the partition helpers the
+# fixture installs. The revision module is loaded from its own file and its statement
+# constants are run verbatim, in the order `upgrade()` runs them — the name function
+# before the helper that calls it, the trigger function before the trigger — because
+# the service never writes `ts_search` and never creates a partition itself, and a
+# hand-kept copy of this SQL drifts from the migration without any test noticing.
+# Loading the module defines constants and functions only; it runs no DDL.
+MIGRATION_0002_PATH = (
+    Path(__file__).resolve().parents[2] / "alembic" / "versions" / "0002_log_partitions.py"
 )
 
-_ENSURE_PARTITION_FUNCTION = """CREATE FUNCTION ensure_log_partition(day date) RETURNS void AS $$
-BEGIN
-    IF to_regclass('log_entries_' || to_char(day, 'YYYYMMDD')) IS NULL THEN
-        EXECUTE format(
-            'CREATE TABLE %I PARTITION OF log_entries FOR VALUES FROM (%L) TO (%L)',
-            'log_entries_' || to_char(day, 'YYYYMMDD'),
-            (CAST(day AS timestamp) AT TIME ZONE 'UTC'),
-            (CAST(day + 1 AS timestamp) AT TIME ZONE 'UTC')
-        );
-    END IF;
-END
-$$ LANGUAGE plpgsql"""
 
-_CHILD_PARTITIONS = (
-    "SELECT child.relname "
-    "FROM pg_inherits "
-    "JOIN pg_class AS parent ON pg_inherits.inhparent = parent.oid "
-    "JOIN pg_class AS child ON pg_inherits.inhrelid = child.oid "
-    "JOIN pg_namespace AS namespace ON namespace.oid = parent.relnamespace "
-    "WHERE parent.relname = 'log_entries' AND namespace.nspname = current_schema() "
-    "ORDER BY child.relname"
+def _load_migration_0002() -> ModuleType:
+    """Return revision ``0002_log_partitions`` loaded from its own file on disk."""
+    spec = importlib.util.spec_from_file_location(
+        "fleetview_0002_log_partitions", MIGRATION_0002_PATH
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load migration 0002 from {MIGRATION_0002_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_MIGRATION_0002 = _load_migration_0002()
+
+_MIGRATION_0002_STATEMENTS = (
+    _MIGRATION_0002.LOG_PARTITION_NAME_FUNCTION,
+    _MIGRATION_0002.ENSURE_LOG_PARTITION_FUNCTION,
+    _MIGRATION_0002.TS_SEARCH_FUNCTION,
+    _MIGRATION_0002.TS_SEARCH_TRIGGER,
 )
 
 
@@ -114,23 +112,27 @@ def _database_url() -> str:
 
 @dataclass
 class _Database:
-    """The session, engine and seeded rows one test works with."""
+    """The session, engine, schema name and seeded rows one test works with."""
 
     session: AsyncSession
     engine: AsyncEngine
+    schema_name: str
     host_id: str
     source_id: int
     other_host_id: str
     other_source_id: int
 
 
-def _partition_sql(day: date) -> str:
-    """Return the SQL that attaches ``day``'s partition, named as migration 0002 names it."""
-    start = datetime(day.year, day.month, day.day, tzinfo=UTC)
-    end = start + timedelta(days=1)
-    return (
-        f"CREATE TABLE log_entries_{day:%Y%m%d} PARTITION OF log_entries "
-        f"FOR VALUES FROM ('{start.isoformat()}') TO ('{end.isoformat()}')"
+def _ensure_partition_statement(day: date) -> sa.TextClause:
+    """Return the product's own statement that creates ``day``'s day partition.
+
+    ``logs._ENSURE_PARTITION_SQL`` is the statement ``logs.ensure_partition`` runs, so
+    the fixture and the tests that add a day call migration 0002's
+    ``ensure_log_partition`` — the one place that names a partition and places it in the
+    parent's own schema — instead of repeating that DDL here.
+    """
+    return sa.text(logs._ENSURE_PARTITION_SQL).bindparams(
+        sa.bindparam("day", value=day, type_=sa.Date)
     )
 
 
@@ -160,7 +162,7 @@ async def _seed_source(session: AsyncSession, host_name: str) -> tuple[str, int]
 
 @pytest.fixture
 async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema holding the metadata, trigger and one partition."""
+    """Yield a session in a private schema holding the metadata, migration 0002 and a day."""
     dsn = _database_url()
     schema_name = f"logs_test_{uuid.uuid4().hex[:12]}"
     admin_engine = create_async_engine(dsn, poolclass=NullPool)
@@ -175,10 +177,9 @@ async def database() -> AsyncIterator[_Database]:
         try:
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.create_all)
-                await connection.execute(sa.text(_TS_SEARCH_FUNCTION))
-                await connection.execute(sa.text(_TS_SEARCH_TRIGGER))
-                await connection.execute(sa.text(_ENSURE_PARTITION_FUNCTION))
-                await connection.execute(sa.text(_partition_sql(CORPUS_DAY)))
+                for statement in _MIGRATION_0002_STATEMENTS:
+                    await connection.execute(sa.text(statement))
+                await connection.execute(_ensure_partition_statement(CORPUS_DAY))
             factory = async_sessionmaker(bind=engine, expire_on_commit=False)
             async with factory() as session:
                 host_id, source_id = await _seed_source(session, "web-1")
@@ -187,6 +188,7 @@ async def database() -> AsyncIterator[_Database]:
                 yield _Database(
                     session=session,
                     engine=engine,
+                    schema_name=schema_name,
                     host_id=host_id,
                     source_id=source_id,
                     other_host_id=other_host_id,
@@ -245,10 +247,8 @@ async def _rows(session: AsyncSession) -> int:
 
 
 async def _partitions(session: AsyncSession) -> list[str]:
-    """Return the day partitions currently attached to ``log_entries``."""
-    return [
-        str(name) for name in (await session.execute(sa.text(_CHILD_PARTITIONS))).scalars().all()
-    ]
+    """Return the day partitions the service enumerates for the ``log_entries`` on the path."""
+    return await logs._partition_names(session)
 
 
 # --------------------------------------------------------------------------- store
@@ -674,7 +674,7 @@ async def test_drop_expired_drops_only_the_days_before_the_window(
 ) -> None:
     """Whole day partitions go; the boundary day, configuration and stored lines stay put."""
     for day in (date(2026, 4, 30), date(2026, 5, 1), date(2026, 5, 2)):
-        await database.session.execute(sa.text(_partition_sql(day)))
+        await database.session.execute(_ensure_partition_statement(day))
     await logs.store(
         database.session, database.host_id, database.source_id, _corpus_lines(), now=CORPUS_INSTANT
     )
@@ -723,7 +723,7 @@ async def test_drop_expired_keeps_today_and_yesterday_under_the_default_window(
     """At the configured 14-day default nothing inside the window is dropped."""
     today = datetime(2026, 5, 4, 12, tzinfo=UTC)
     for day in (date(2026, 4, 19), date(2026, 4, 20), date(2026, 5, 3)):
-        await database.session.execute(sa.text(_partition_sql(day)))
+        await database.session.execute(_ensure_partition_statement(day))
     await database.session.commit()
 
     dropped = await logs.drop_expired(database.session, retention_days=14, now=today)
@@ -735,3 +735,83 @@ async def test_drop_expired_keeps_today_and_yesterday_under_the_default_window(
         "log_entries_20260503",
         "log_entries_20260504",
     ]
+
+
+async def test_ensure_partition_lands_in_the_parent_schema_under_a_leading_empty_schema(
+    database: _Database,
+) -> None:
+    """A search path led by an empty schema still creates and drops in the parent's schema."""
+    leading = f"logs_lead_{uuid.uuid4().hex[:12]}"
+    planned_day = date(2026, 4, 1)
+    async with database.engine.begin() as connection:
+        await connection.execute(sa.text(f'CREATE SCHEMA "{leading}"'))
+    try:
+        # The empty schema leads the path and the fixture schema, which holds the parent,
+        # follows it. A statement that resolved the parent or its children by
+        # current_schema() would therefore land in `leading`, while one that resolves the
+        # parent by name through the path reaches the fixture schema.
+        await database.session.execute(
+            sa.text("SELECT set_config('search_path', :path, false)"),
+            {"path": f'"{leading}", "{database.schema_name}"'},
+        )
+        # The divergence is in effect only if the server resolved the path in this order.
+        assert await database.session.scalar(sa.text("SELECT current_schemas(false)")) == [
+            leading,
+            database.schema_name,
+        ]
+        await logs.ensure_partition(database.session, planned_day)
+
+        # The catalog, not either enumeration, is the witness: every child of the parent
+        # is reported with the schema its own namespace names.
+        children = (
+            await database.session.execute(
+                sa.text(
+                    "SELECT child_ns.nspname, child.relname "
+                    "FROM pg_inherits "
+                    "JOIN pg_class AS parent ON parent.oid = pg_inherits.inhparent "
+                    "JOIN pg_class AS child ON child.oid = pg_inherits.inhrelid "
+                    "JOIN pg_namespace AS child_ns ON child_ns.oid = child.relnamespace "
+                    "WHERE parent.oid = to_regclass('log_entries') "
+                    "ORDER BY child_ns.nspname, child.relname"
+                )
+            )
+        ).all()
+        planned_name = await database.session.scalar(
+            sa.text("SELECT log_partition_name(:day)").bindparams(
+                sa.bindparam("day", value=planned_day, type_=sa.Date)
+            )
+        )
+        leading_tables = await database.session.scalar(
+            sa.text("SELECT count(*) FROM pg_tables WHERE schemaname::text = :schema"),
+            {"schema": leading},
+        )
+
+        assert planned_name == "log_entries_20260401"
+        assert [(row[0], row[1]) for row in children] == [
+            (database.schema_name, planned_name),
+            (database.schema_name, "log_entries_20260504"),
+        ]
+        assert leading_tables == 0
+        assert await logs._partition_names(database.session) == [
+            planned_name,
+            "log_entries_20260504",
+        ]
+
+        # Retention drops the unqualified `log_entries_20260401`, which resolves through
+        # the same search path to the parent's schema; the corpus day stays.
+        dropped = await logs.drop_expired(
+            database.session, retention_days=2, now=datetime(2026, 5, 4, 12, tzinfo=UTC)
+        )
+
+        assert dropped == 1
+        assert await logs._partition_names(database.session) == ["log_entries_20260504"]
+        await database.session.commit()
+    finally:
+        # The transaction is ended before the schema is dropped: a partition that landed in
+        # `leading` is a table this session created, and a DROP SCHEMA from another
+        # connection would wait on that transaction's lock for as long as it stayed open.
+        # Rolling back an already committed session is a no-op, so a passing test loses
+        # nothing and a failing one releases its locks instead of hanging.
+        await database.session.rollback()
+        async with database.engine.begin() as connection:
+            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{leading}" CASCADE'))

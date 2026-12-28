@@ -106,6 +106,16 @@ REFRESH_COOKIE_NAME: Final[str] = "fleetview_refresh"
 # or a forged token, never a role for ``require_role`` to interpret.
 ROLES: Final[frozenset[str]] = frozenset(_ROLE_VOCABULARY)
 
+# The largest value ``users.id`` can hold: the column is a PostgreSQL bigint, so a ``sub``
+# above this ceiling names no user row and is refused at decode.
+_MAX_BIGINT: Final[int] = 2**63 - 1
+
+# How many decimal digits that ceiling spells. A ``sub`` whose digits run longer than this
+# is refused before ``int()`` sees it: CPython caps integer-string conversion at 4300
+# digits and raises its own ValueError past that, which would escape :func:`decode_token`
+# as an unhandled 500 instead of the uniform 401 refusal it promises.
+_MAX_BIGINT_DIGITS: Final[int] = len(str(_MAX_BIGINT))
+
 
 @dataclass(frozen=True, slots=True)
 class TokenClaims:
@@ -183,15 +193,26 @@ def _parse_user_id(value: object) -> int:
     ``"07"``, non-ASCII digits, ``"not-an-int"``) is a token this API will not act
     on: one id has one spelling, so a claim that parses to an existing id under
     another spelling is refused rather than aliased onto it.
+
+    The id must also fit the PostgreSQL bigint that ``users.id`` is. The digit
+    count is checked before ``int()``, because a longer string would raise
+    CPython's integer-string conversion ValueError rather than this module's
+    refusal, and the ceiling itself is checked after it so an id that converts
+    but cannot be a row is refused the same way.
     """
     if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+        raise _unauthorized("access token is not valid")
+    # Ahead of ``int()``, so an arbitrarily long digit string is refused on its length
+    # without reaching CPython's int-string conversion limit.
+    if len(value) > _MAX_BIGINT_DIGITS:
         raise _unauthorized("access token is not valid")
     user_id = int(value)
     # ``isdigit()`` accepts a leading-zero spelling that denotes the same id ("07" parses to
     # 7, so the range check alone would let it through); comparing against the canonical
     # rendering ``str()`` writes is what narrows the claim to the single form the module
-    # signs.
-    if user_id < 1 or value != str(user_id):
+    # signs. The ceiling is the largest id ``users.id`` (a bigint) can hold, so a value
+    # above it is no row this API could load.
+    if user_id < 1 or user_id > _MAX_BIGINT or value != str(user_id):
         raise _unauthorized("access token is not valid")
     return user_id
 
@@ -241,7 +262,7 @@ def decode_token(token: str) -> TokenClaims:
     read; there is no negotiation and no unverified decode path.
 
     Every failure -- expired, wrong key, malformed, a missing claim, a role
-    outside :data:`ROLES`, a ``sub`` that is not a positive integer -- becomes an
+    outside :data:`ROLES`, a ``sub`` that is not a positive bigint -- becomes an
     :class:`~app.schemas.common.AppError` with code ``unauthorized`` and status
     401 and a fixed message that repeats nothing from the token, so no caller
     has to inspect a PyJWT exception and a refusal tells an attacker nothing

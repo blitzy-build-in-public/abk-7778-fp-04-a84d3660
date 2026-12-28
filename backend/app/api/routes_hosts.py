@@ -14,7 +14,9 @@ Two contracts this module owns, and why they are shaped the way they are:
   are the only responses in the product that carry the plaintext token; the
   backend keeps ``argon2id(pepper + token)`` and the token's last four
   characters (plan 0.4.2). No read model of this router has a field that could
-  carry it, and no log line here names one.
+  carry it, and no log line here names one. Minting that digest is handed to a
+  worker thread through ``asyncio.to_thread``, so the argon2id work never holds
+  the event loop other requests and sockets share (plan 0.14.1).
 * **A host's managed configuration reaches its agent as one ``config.sync``
   frame** (:func:`push_config_sync`). Every administrator write to a log source
   or a service check commits the change first and republishes the host's whole
@@ -859,7 +861,7 @@ async def create_host(
         status=HostStatus.pending.value,
         report_interval_seconds=_DEFAULT_REPORT_INTERVAL_SECONDS,
     )
-    minted = mint_agent_token()
+    minted = await asyncio.to_thread(mint_agent_token)
     try:
         # The host is flushed first so the token row's foreign key names a row the
         # database already holds, whichever order the unit of work would pick.
@@ -1049,7 +1051,7 @@ async def rotate_agent_token(
     threshold in ``app.api.deps`` straight away (plan 0.4.2).
     """
     host = await _get_host(session, id)
-    minted = mint_agent_token()
+    minted = await asyncio.to_thread(mint_agent_token)
     token_row = (
         await session.execute(select(HostToken).where(HostToken.host_id == host.id))
     ).scalar_one_or_none()

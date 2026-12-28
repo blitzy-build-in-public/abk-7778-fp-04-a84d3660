@@ -73,6 +73,15 @@ _WEBHOOK_URL_PATTERN = re.compile(
 )
 _BEARER_PATTERN = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]+")
 _DSN_CREDENTIAL_PATTERN = re.compile(r"(?i)([a-z+]+://[^:/\s]+:)[^@\s]+@")
+# A browser socket cannot set a request header, so it presents its single-use
+# ticket as ``?ticket=<value>`` in the handshake target, and uvicorn's own
+# handshake log prints that target with its query string on both the accepted
+# and the refused line. The ticket is a bearer credential for the sixty seconds
+# it lives, so the value is masked wherever a query string reaches a log record
+# while the ``ticket=`` key stays readable. The value stops at the next
+# parameter, quote or whitespace, which leaves every other parameter
+# (``host_id``, ``source_id``, ``tail``, ``follow``) intact.
+_TICKET_PARAM_PATTERN = re.compile(r"(?i)(\bticket=)[^&\s\"'<>#]*")
 # One ``Authorization`` credential parameter, quoted or bare. A Digest
 # credential is a comma-separated list of these, so stopping at the first token
 # would leave every parameter after it in the log line. The ``=`` stays adjacent
@@ -564,13 +573,14 @@ def redact(value: str) -> str:
     """Return ``value`` with credentials replaced by ``***``.
 
     Covers the shapes this product emits — bearer tokens, webhook URLs on any
-    host, passwords inside a DSN, ``Authorization`` header values of any scheme
-    — and, once a configuration has been loaded, the literal secret values it
-    holds.
+    host, passwords inside a DSN, a browser socket's ``ticket`` query parameter,
+    ``Authorization`` header values of any scheme — and, once a configuration
+    has been loaded, the literal secret values it holds.
     """
     redacted = _WEBHOOK_URL_PATTERN.sub(_REDACTED, value)
     redacted = _BEARER_PATTERN.sub(_REDACTED, redacted)
     redacted = _DSN_CREDENTIAL_PATTERN.sub(rf"\1{_REDACTED}@", redacted)
+    redacted = _TICKET_PARAM_PATTERN.sub(rf"\1{_REDACTED}", redacted)
     redacted = _AUTHORIZATION_HEADER_PATTERN.sub(rf"\1{_REDACTED}", redacted)
     for secret in _known_secrets:
         if secret in redacted:

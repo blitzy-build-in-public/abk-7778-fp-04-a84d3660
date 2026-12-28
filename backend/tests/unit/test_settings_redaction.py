@@ -3,9 +3,10 @@
 Plan 0.4.7 requires a redaction filter that strips authorization headers and
 webhook URLs from logs, and 0.14.1 requires secrets to be redacted by a filter
 rather than by reviewer discipline. That means the filter must scrub
-``Authorization`` headers whatever their scheme, webhook URLs on any host, and
-every record the process logs — including a record propagated from an
-application logger when no root handler exists, which is how uvicorn's logging
+``Authorization`` headers whatever their scheme, webhook URLs on any host, the
+single-use ``ticket`` query parameter a browser socket presents, and every
+record the process logs — including a record propagated from an application
+logger when no root handler exists, which is how uvicorn's logging
 configuration leaves the process.
 """
 
@@ -31,6 +32,9 @@ _STUB_WEBHOOK = "http://slackstub:8099/webhook"
 # The Slack-hosted webhook is assembled at run time as the credentials above
 # are, so no literal webhook URL sits in the file.
 _SLACK_WEBHOOK = "https://hooks.slack" + ".com/services/" + "T00000000" + "/B00000000/" + "X" * 24
+# The browser socket ticket is a single-use bearer credential for 60 seconds; it
+# is assembled at run time like the credentials above.
+_TICKET_VALUE = "ticket-unit" + "-value" * 3
 
 # Loggers whose configuration install_log_redaction touches or the tests set up.
 _TOUCHED_LOGGER_NAMES = (
@@ -155,6 +159,55 @@ def test_padded_basic_credential_does_not_swallow_the_next_field() -> None:
 )
 def test_ordinary_url_is_left_alone(url: str) -> None:
     text = f"GET {url} 200"
+    assert redact(text) == text
+
+
+# Every position a browser socket's ``?ticket=`` value reaches a log line in:
+# the only parameter, the first, a later one, mid-line before another
+# parameter, bare, followed by a closing quote and at end of line. The key stays
+# readable so the line still shows a ticket was presented.
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (f"/api/v1/stream?ticket={_TICKET_VALUE}", "/api/v1/stream?ticket=***"),
+        (f"ticket={_TICKET_VALUE}", "ticket=***"),
+        (
+            f"/api/v1/logs/tail?host_id=01JHOST&source_id=3&ticket={_TICKET_VALUE}",
+            "/api/v1/logs/tail?host_id=01JHOST&source_id=3&ticket=***",
+        ),
+        (
+            "/api/v1/hosts/01JHOST/containers/abc/logs"
+            f"?tail=200&follow=true&ticket={_TICKET_VALUE}",
+            "/api/v1/hosts/01JHOST/containers/abc/logs?tail=200&follow=true&ticket=***",
+        ),
+        (
+            f"/api/v1/stream?ticket={_TICKET_VALUE}&tail=200&follow=true",
+            "/api/v1/stream?ticket=***&tail=200&follow=true",
+        ),
+        (
+            f'path="/api/v1/stream?ticket={_TICKET_VALUE}" 403',
+            'path="/api/v1/stream?ticket=***" 403',
+        ),
+        (f"TICKET={_TICKET_VALUE}", "TICKET=***"),
+    ],
+)
+def test_ticket_query_parameter_value_is_redacted(text: str, expected: str) -> None:
+    redacted = redact(text)
+    assert redacted == expected
+    assert _TICKET_VALUE not in redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/api/v1/logs/tail?host_id=01JHOST&source_id=3&tail=200&follow=true",
+        "GET /api/v1/hosts?status=up&limit=50 200",
+        # Only the ``ticket`` parameter carries the credential; a neighbour that
+        # merely ends in those letters is left readable.
+        "/api/v1/stream?sub_ticket=1&ticket_id=abc",
+    ],
+)
+def test_query_strings_without_a_ticket_parameter_are_left_alone(text: str) -> None:
     assert redact(text) == text
 
 
@@ -382,3 +435,75 @@ def test_uvicorn_access_formatter_redacts_a_credential_in_the_request_path(
     assert "--- Logging error ---" not in stderr.getvalue()
     assert "/hook?url=***" in output
     assert "slackstub" not in output
+
+
+@pytest.mark.parametrize(
+    ("template", "suffix"),
+    [
+        ('%s - "WebSocket %s" [accepted]', " [accepted]"),
+        ('%s - "WebSocket %s" 403', " 403"),
+    ],
+)
+def test_uvicorn_handshake_log_line_redacts_the_ticket_value(
+    monkeypatch: pytest.MonkeyPatch, template: str, suffix: str
+) -> None:
+    """uvicorn's own handshake log prints the request target with its query string.
+
+    uvicorn 0.58.0 logs ``get_path_with_query_string(self.scope)`` on the
+    ``uvicorn.error`` logger for both the accepted line and the 403 line, so the
+    ticket value the browser socket presented reaches a log record unless the
+    install-time redaction masks it.
+    """
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    uvicorn_error.handlers = []
+    uvicorn_error.propagate = False
+    uvicorn_error.setLevel(logging.INFO)
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    uvicorn_error.addHandler(handler)
+
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    install_log_redaction()
+
+    uvicorn_error.info(template, "127.0.0.1:42372", f"/api/v1/stream?ticket={_TICKET_VALUE}")
+
+    output = buffer.getvalue()
+    assert "--- Logging error ---" not in stderr.getvalue()
+    assert _TICKET_VALUE not in output
+    assert f'INFO: 127.0.0.1:42372 - "WebSocket /api/v1/stream?ticket=***"{suffix}' in output
+
+
+def test_uvicorn_access_formatter_redacts_a_ticket_in_the_request_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``?ticket=`` value in an access-logged request target is masked, args kept."""
+    from uvicorn.logging import AccessFormatter
+
+    access = logging.getLogger("uvicorn.access")
+    access.handlers = []
+    access.propagate = False
+    access.setLevel(logging.INFO)
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s'))
+    access.addHandler(handler)
+
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    install_log_redaction()
+
+    access.info(
+        '%s - "%s %s HTTP/%s" %s',
+        "127.0.0.1:5555",
+        "GET",
+        f"/api/v1/stream?ticket={_TICKET_VALUE}",
+        "1.1",
+        403,
+    )
+
+    output = buffer.getvalue()
+    assert "--- Logging error ---" not in stderr.getvalue()
+    assert "/api/v1/stream?ticket=***" in output
+    assert _TICKET_VALUE not in output

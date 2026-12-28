@@ -46,6 +46,7 @@ from app.schemas.hosts import (
     HostDetail,
     HostLatestMetrics,
     HostRead,
+    HostResponse,
     HostUpdate,
     LogSourceCreate,
     LogSourceRead,
@@ -1309,11 +1310,24 @@ def test_a_service_check_row_requires_every_non_nullable_column(member: str) -> 
     assert _locations(excinfo) == [("missing", (member,))]
 
 
-# ------------------------------------------------- log-source and service-check write responses
+# ----------------------------------------- host, log-source and service-check write responses
 
-# The two write-response wrappers of plan 0.7.3, each with the key it nests the read row under
-# and a row carrying every member the read model declares, so the round trip is exact.
+# A host row carrying every member ``HostRead`` declares: the wrapper's round trip compares
+# the dump against this mapping, so a row missing a defaulted member would compare against
+# the defaults instead of against the row the handler passed in.
+_HOST_ROW: dict[str, object] = _host_payload(
+    last_report_at=NOW,
+    report_interval_seconds=30,
+    clock_offset_ms=12,
+    agent_version="1.4.0",
+    open_alerts=2,
+    labels={"env": "prod"},
+)
+
+# The three write-response wrappers of plan 0.7.3, each with the key it nests the read row
+# under and a row carrying every member the read model declares, so the round trip is exact.
 _WRITE_WRAPPERS: list[tuple[type[BaseModel], str, dict[str, object]]] = [
+    (HostResponse, "host", _HOST_ROW),
     (LogSourceResponse, "source", _log_source_row(last_seen_size=48_213)),
     (ServiceCheckResponse, "check", _service_check_row()),
 ]
@@ -1391,6 +1405,7 @@ _MODEL_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
     (HostCreate, {"name": "sim-a", "labels": {"env": "prod"}}),
     (HostUpdate, {"name": "sim-b", "labels": {"env": "prod"}, "disabled": True}),
     (HostRead, _host_payload()),
+    (HostResponse, {"host": _host_payload()}),
     (HostLatestMetrics, {"cpu_percent": 1.5}),
     (HostDetail, {"host": _host_payload()}),
     (HostCreated, {"host": _host_payload(), "agent_token": "one-time-agent-token"}),

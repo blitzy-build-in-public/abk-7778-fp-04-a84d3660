@@ -99,6 +99,7 @@ from app.schemas.hosts import (
     HostDetail,
     HostLatestMetrics,
     HostRead,
+    HostResponse,
     HostUpdate,
     LogSourceCreate,
     LogSourceRead,
@@ -845,13 +846,13 @@ async def get_host(
     return HostDetail(host=host_read, counts=counts, latest_metrics=latest)
 
 
-@router.patch("/{id}", response_model=HostRead)
+@router.patch("/{id}", response_model=HostResponse)
 async def update_host(
     id: str,
     body: HostUpdate,
     session: deps.SessionDep,
     _actor: deps.AdminDep,
-) -> HostRead:
+) -> HostResponse:
     """Rename, relabel or disable a host, touching only the members sent.
 
     ``model_dump(exclude_unset=True)`` is what keeps a rename from rewriting the
@@ -860,7 +861,8 @@ async def update_host(
     history; ``false`` restores the status its last availability interval
     records, or ``pending`` when it never had one. Nothing here reaches the
     agent — a host's own identity and enablement are control-plane state, not
-    agent configuration (plan 0.4.2).
+    agent configuration (plan 0.4.2). The updated host is answered under
+    ``host``, as plan 0.7.3 publishes the write.
     """
     host = await _get_host(session, id)
     changes = body.model_dump(exclude_unset=True)
@@ -892,7 +894,7 @@ async def update_host(
     updated = await _read_host(session, host.id)
     if updated is None:
         raise _host_not_found(host.id)
-    return updated
+    return HostResponse(host=updated)
 
 
 @router.delete("/{id}", status_code=204, response_class=Response)

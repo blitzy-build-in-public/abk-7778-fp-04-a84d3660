@@ -61,6 +61,7 @@ __all__ = [
     "HostDetail",
     "HostLatestMetrics",
     "HostRead",
+    "HostResponse",
     "HostStatus",
     "HostUpdate",
     "LogSourceCreate",
@@ -296,6 +297,22 @@ class HostRead(BaseModel):
                 return value
             labels[key] = label_value
         return labels
+
+
+class HostResponse(BaseModel):
+    """Body of ``PATCH /hosts/{id}``: the updated host under the ``host`` key.
+
+    Plan 0.7.3 publishes the edit as ``{host}`` — the wrapper the API's other
+    single-object write responses use — and the dashboard client types the
+    answer as ``HostResponse { host }``, so the host is nested under that key
+    instead of returned flat. The wrapper adds no field: ``host`` is the same
+    :class:`HostRead` the fleet list returns, so a rename, a new label set or a
+    disable is visible to the list, the detail summary and this response at once.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: HostRead
 
 
 class HostLatestMetrics(BaseModel):

@@ -6,7 +6,10 @@ contracts meet on: plan 0.7.3 publishes ``POST`` and ``PATCH`` on a host's log s
 reads ``body.source`` and ``body.check``, and the two list routes and the ``DELETE`` stay
 what the plan publishes for them — a flat array and an empty ``204``. A write answered flat
 would leave the client reading nothing, so every write response is compared field by field
-and its top level is held to its one wrapper key.
+and its top level is held to its one wrapper key. The host edit is the same contract class:
+plan 0.7.3 publishes ``PATCH /hosts/{id}`` as ``{host}`` and the dashboard client reads
+``body.host``, so the route is held to its wrapper key and to the ``HostRead`` member list
+the fleet list returns.
 
 The second contract is ``last_seen_size``: it has no column, so the handler reads the size
 the agent reported from the inventory cache ``app.services.topology`` holds, through the
@@ -235,6 +238,47 @@ def _inventory(source_id: int, path: str) -> InventoryBlock:
         log_sources=[LogSourceInfo(id=str(source_id), path=path, size_bytes=REPORTED_SIZE)],
         systemd=False,
     )
+
+
+# ------------------------------------------------------------------------------ hosts
+
+
+async def test_patch_host_answers_the_host_wrapper(database: _Database) -> None:
+    """``PATCH /hosts/{id}`` answers ``{host}``, as plan 0.7.3 publishes the edit."""
+    app = _build_app(database.session)
+
+    patched = await _request(
+        app,
+        "PATCH",
+        f"/api/v1/hosts/{database.host_id}",
+        payload={"name": "sim-host-b", "labels": {"env": "prod"}, "disabled": True},
+        headers=_admin(database),
+    )
+
+    assert patched.status_code == 200
+    body = patched.json()
+    assert list(body) == ["host"]
+    host = body["host"]
+    assert list(host) == [
+        "id",
+        "name",
+        "status",
+        "last_report_at",
+        "report_interval_seconds",
+        "clock_offset_ms",
+        "agent_version",
+        "open_alerts",
+        "labels",
+    ]
+    assert host["id"] == database.host_id
+    assert host["name"] == "sim-host-b"
+    assert host["status"] == "disabled"
+    assert host["labels"] == {"env": "prod"}
+    assert host["last_report_at"] is None
+
+    listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    assert listed.status_code == 200
+    assert [row["name"] for row in listed.json()] == ["sim-host-b"]
 
 
 # ------------------------------------------------------------------------ log sources

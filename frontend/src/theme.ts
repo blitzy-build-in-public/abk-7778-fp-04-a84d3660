@@ -17,9 +17,23 @@ export const colors = {
   success: '#15803d',
   warning: '#b45309',
   critical: '#b91c1c',
+  /**
+   * The critical tone for TEXT on the dark surfaces. `critical` is the status
+   * fill and measures 2.76:1 on `bg`, below the 4.5:1 WCAG AA minimum for
+   * normal-size text, while this tone measures 6.45:1 on `bg` and 5.29:1 on
+   * `surface`.
+   */
+  criticalText: '#f87171',
   neutral: '#475569',
   bg: '#0f172a',
   surface: '#1e293b',
+  /**
+   * The fill of a form control, one step below `surface` (which `Card` paints)
+   * so a field inside a panel reads as a well of its own instead of the panel's
+   * exact fill. Tailwind slate-950, the same family as `bg` slate-900,
+   * `surface` slate-800 and `border` slate-700.
+   */
+  control: '#020617',
   border: '#334155',
   text: '#e2e8f0',
   textMuted: '#94a3b8',
@@ -113,6 +127,13 @@ export const radii = {
 } as const;
 
 export type RadiusToken = keyof typeof radii;
+
+/**
+ * The one rule width a form control's edge is drawn at — `--fv-border-width`.
+ * It is its own token because a rule width is a layout length rather than a
+ * spacing step.
+ */
+export const borderWidth = '1px' as const;
 
 /** Elevation — `--fv-shadow-1|2`. */
 export const shadows = {

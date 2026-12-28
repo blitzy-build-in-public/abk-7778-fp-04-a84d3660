@@ -19,11 +19,12 @@
  * field.
  *
  * Styling obeys the design-layer contract (plan 0.6.5): every colour, length,
- * radius and shadow comes from `theme.ts` and no literal is written here. The
- * design layer carries no border-width or outline token, so a control sits on
- * its `surface` fill and the first elevation step rather than inside a rule,
- * and the global `*:focus-visible` ring in `styles/tokens.css` is the one
- * focus indicator — this file never suppresses it with `outline: 'none'`.
+ * radius and shadow comes from `theme.ts` and no literal is written here. A
+ * control paints the `control` fill — a step below the `surface` a `Card`
+ * paints — and draws `borderWidth` of `colors.border`, so a field inside a
+ * panel has both a distinct well and a visible edge. The global
+ * `*:focus-visible` ring in `styles/tokens.css` is the one focus indicator:
+ * this file never suppresses it with `outline: 'none'`.
  */
 import { createContext, useContext, useId, useMemo } from 'react';
 import type {
@@ -37,7 +38,16 @@ import type {
   TextareaHTMLAttributes,
 } from 'react';
 
-import { colors, fonts, fontSizes, lineHeight, radii, shadows, space } from '../../theme';
+import {
+  borderWidth,
+  colors,
+  fonts,
+  fontSizes,
+  lineHeight,
+  radii,
+  shadows,
+  space,
+} from '../../theme';
 
 /** The `aria-invalid` value the React types accept; `undefined` omits the attribute. */
 type AriaInvalid = AriaAttributes['aria-invalid'];
@@ -76,28 +86,22 @@ const requiredMarkerStyle: CSSProperties = {
 };
 
 /**
- * Shared by all three controls. The design layer has no border-width token, so
- * the `surface` fill plus the first elevation step is what separates a control
- * from the panel behind it, and the browser's own inset border is removed
- * outright: `border: 'none'` is a keyword rather than a width, and without it
- * Chrome paints a 2px inset grey frame around every field.
- *
- * BLITZY [DESIGN_SYSTEM_GAP]: `Card` paints `colors.surface` too, so a field
- * inside a panel has the same fill as the panel and only `shadows[1]` marks its
- * edge. A distinct control-surface token (or a border-width token) in
- * `theme.ts` / `styles/tokens.css` would settle it; the token values are
- * rendered as specified rather than inventing a second fill here.
+ * Shared by all three controls: the `control` fill — one step below the
+ * `surface` a `Card` paints — a `borderWidth` rule in `colors.border` and the
+ * first elevation step, so a control inside a panel has both a well of its own
+ * and a visible edge. The rule also replaces the browser's own inset border
+ * that Chrome would otherwise paint as a 2px grey frame around every field.
  */
 const controlStyle: CSSProperties = {
   width: '100%',
-  backgroundColor: colors.surface,
+  backgroundColor: colors.control,
   color: colors.text,
   fontFamily: fonts.body,
   fontSize: fontSizes.sm,
   lineHeight: lineHeight.normal,
   paddingBlock: space[2],
   paddingInline: space[3],
-  border: 'none',
+  border: `${borderWidth} solid ${colors.border}`,
   borderRadius: radii.sm,
   boxShadow: shadows[1],
 };
@@ -118,11 +122,11 @@ const hintStyle: CSSProperties = {
 
 const errorStyle: CSSProperties = {
   margin: 0,
-  /* BLITZY [A11Y]: colors.critical (#b91c1c) on colors.bg (#0f172a) measures
-   * about 2.7:1, below the 4.5:1 AA minimum for 12px text. The token is used as
-   * the design layer specifies rather than darkened to a non-token red; flagged
-   * for designer review. */
-  color: colors.critical,
+  // `criticalText` is the critical tone for text on the dark surfaces: the
+  // status `critical` fill (#b91c1c) measures 2.76:1 on `bg`, below the 4.5:1
+  // WCAG AA minimum for 12px text, while this tone measures 6.45:1 on `bg` and
+  // 5.29:1 on `surface`.
+  color: colors.criticalText,
   fontFamily: fonts.body,
   fontSize: fontSizes.xs,
   lineHeight: lineHeight.normal,

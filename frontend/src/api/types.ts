@@ -43,7 +43,7 @@ export type Role = 'admin' | 'operator' | 'viewer';
 
 /** Identity returned by `GET /api/v1/auth/me`. */
 export interface AuthUser {
-  id: string;
+  id: number;
   email: string;
   role: Role;
 }
@@ -66,7 +66,7 @@ export interface LoginResponse {
 
 /** A dashboard user as listed by `GET /api/v1/users` (admin only). */
 export interface User {
-  id: string;
+  id: number;
   email: string;
   role: Role;
   is_active: boolean;
@@ -707,29 +707,38 @@ export type ServiceStatus = 'ok' | 'degraded' | 'down' | 'unknown';
  * A discovered service (`GET /api/v1/services`). `unit` is null on a host
  * without systemd — the simulated hosts (plan 0.10.1) — where discovery falls
  * back to process and listening-port signatures, so the UI renders "process"
- * instead of a unit name.
+ * instead of a unit name. `status` is `unknown` until the service's first
+ * health check reports; `ports` comes from the agent's listening-socket
+ * inventory on each report.
  */
 export interface Service {
-  id: string;
+  id: number;
   signature: string;
   display_name: string;
   unit: string | null;
   first_seen_at: string;
   last_seen_at: string;
+  status: ServiceStatus;
   ports: number[];
 }
 
-/** One row of `GET /api/v1/services`: the service, its current status and last health event. */
+/**
+ * One row of `GET /api/v1/services`: the service, its current status and the
+ * timestamp of its last health check. `last_check` is null for a service that
+ * has never been probed.
+ */
 export interface ServiceWithStatus {
   service: Service;
   status: ServiceStatus;
-  last_check: ServiceHealthEvent | null;
+  last_check: string | null;
 }
 
-/** One health transition (`GET /api/v1/services/{id}/health`). */
+/**
+ * One health transition (`GET /api/v1/services/{id}/health`). A transition has
+ * no id of its own: the list is a transition history rather than a per-probe
+ * log.
+ */
 export interface ServiceHealthEvent {
-  id: string;
-  service_id: string;
   status: ServiceStatus;
   latency_ms: number | null;
   detail: string | null;
@@ -899,7 +908,7 @@ export type UptimeStatus = 'up' | 'down';
 
 /** One availability interval from `GET /api/v1/uptime`; `ended_at` is null while open. */
 export interface AvailabilityInterval {
-  id: string;
+  id: number;
   host_id: string;
   status: UptimeStatus;
   started_at: string;
@@ -907,9 +916,14 @@ export interface AvailabilityInterval {
   reason: string | null;
 }
 
-/** Window totals computed from the availability intervals, never from sample counts. */
+/**
+ * Window totals computed from the availability intervals, never from sample
+ * counts. `total_seconds` is the length of the window the up and down seconds
+ * are measured against, and `availability_percent` is
+ * `up_seconds / total_seconds * 100` (100 when the window has no length).
+ */
 export interface UptimeTotals {
-  window_seconds: number;
+  total_seconds: number;
   up_seconds: number;
   down_seconds: number;
   availability_percent: number;
@@ -949,7 +963,11 @@ export interface SlaHostReport {
   meets_target: boolean;
 }
 
-/** Fleet-wide roll-up of the SLA report. */
+/**
+ * Fleet-wide roll-up of the SLA report. `mtta_seconds` and `mttr_seconds` are
+ * the fleet's mean times to acknowledge and to resolve, null while no incident
+ * in the window was acknowledged or resolved.
+ */
 export interface SlaFleetReport {
   available_seconds: number;
   total_seconds: number;
@@ -958,6 +976,8 @@ export interface SlaFleetReport {
   incident_count: number;
   host_count: number;
   hosts_below_target: number;
+  mtta_seconds: number | null;
+  mttr_seconds: number | null;
 }
 
 /** Response of `GET /api/v1/reports/sla`: per-host rows, fleet roll-up and the timeline entries. */
@@ -973,14 +993,18 @@ export interface SlaReportResponse {
  * One entry of the incident timeline (`GET /api/v1/incidents`). `kind` stays a
  * plain string so an unknown kind renders neutrally; today's kinds are a
  * status change, an alert firing, an acknowledgement and a resolution.
+ * `host_id` is null for an event that names no single host, and `host` (the
+ * display name mirroring the backend's `host_name`) is null with it. `alert_id`
+ * is the numeric alert instance id the row links to, null for rows that did not
+ * come from an alert.
  */
 export interface Incident {
   at: string;
   kind: string;
-  host_id: string;
-  host: string;
+  host_id: string | null;
+  host: string | null;
   summary: string;
-  alert_id: string | null;
+  alert_id: number | null;
 }
 
 /* ============================================================================

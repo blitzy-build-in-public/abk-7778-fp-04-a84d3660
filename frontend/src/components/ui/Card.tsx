@@ -7,10 +7,10 @@
  * clipped.
  *
  * Styling contract (plan 0.6.5): every value below comes from `theme.ts`. The
- * design layer exports no border-width token, so the panel is defined by
- * `colors.surface` over the page's `colors.bg` plus a `shadows` elevation
- * rather than by a hairline border; the header and footer rows are separated
- * from the body by spacing alone.
+ * design layer's border-width token is spent on form controls (`controlStyle`
+ * in `Field`), so the panel is defined by `colors.surface` over the page's
+ * `colors.bg` plus a `shadows` elevation rather than by a hairline border; the
+ * header and footer rows are separated from the body by spacing alone.
  */
 import { isValidElement, useId } from 'react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';

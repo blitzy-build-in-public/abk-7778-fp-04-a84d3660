@@ -107,8 +107,7 @@ describe('StatusBadge', () => {
       expect(style.textTransform, `textTransform of ${tone}`).toBe('uppercase');
       expect(style.whiteSpace, `whiteSpace of ${tone}`).toBe('nowrap');
 
-      // The design layer exports no border-width token, so the fill alone carries
-      // the state (AAP 0.6.5) — a badge must declare no border at all.
+      // A badge declares no border: the fill alone carries the state (AAP 0.6.5).
       expect(style.border, `border of ${tone}`).toBe('');
       expect(style.borderWidth, `borderWidth of ${tone}`).toBe('');
       expect(style.borderStyle, `borderStyle of ${tone}`).toBe('');

@@ -46,8 +46,8 @@ export interface StatusBadgeProps {
 /**
  * Layout and type shared by every tone: a filled label that never wraps, sits
  * inline in a table cell or header, and stays a fixed height whatever its text.
- * There is no border: the design layer exports no border-width token, so the
- * fill alone carries the state.
+ * There is no border: the fill alone carries the state (the border-width token
+ * is for form controls).
  */
 const BADGE_BASE_STYLE: CSSProperties = {
   display: 'inline-flex',

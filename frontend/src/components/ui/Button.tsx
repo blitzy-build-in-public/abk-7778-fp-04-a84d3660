@@ -119,8 +119,8 @@ const BASE_STYLE: CSSProperties = {
   justifyContent: 'center',
   gap: space[2],
   margin: 0,
-  // The design layer exports no border-width token: `none` strips the native
-  // button border so the variant's background and label colour carry it.
+  // `none` strips the native button border so the variant's background and
+  // label colour carry it; the border-width token is for form controls.
   border: 'none',
   appearance: 'none',
   fontFamily: fonts.body,

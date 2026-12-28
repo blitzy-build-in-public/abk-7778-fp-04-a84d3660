@@ -11,6 +11,10 @@
  * - Declarations only: no runtime values, no functions, no imports.
  * - No secret-bearing field except the one-time agent tokens on `HostCreated`
  *   and `AgentTokenResponse` (plan 0.4.7).
+ * - Integer row ids serialise as JSON numbers (plan 0.7.2): every BIGINT
+ *   identity primary key and every foreign key referencing one is a `number`
+ *   here, while a ULID id, a container id and a client-generated request id
+ *   stay a `string`.
  * - Sections follow the endpoint table in plan 0.7.3.
  */
 
@@ -102,7 +106,7 @@ export type TicketResource = 'stream' | 'logs' | 'containers';
  */
 export interface TicketParams {
   host_id?: string;
-  source_id?: string;
+  source_id?: number;
   container_id?: string;
 }
 
@@ -161,16 +165,16 @@ export interface HostMetricSummaryPayload {
 
 /** `alert.state` payload: an alert instance changed state. */
 export interface AlertStatePayload {
-  instance_id: string;
+  instance_id: number;
   host_id: string;
-  rule_id: string;
+  rule_id: number;
   state: AlertState;
   severity: AlertSeverity;
 }
 
 /** `alert.event` payload: one transition was appended to the incident timeline. */
 export interface AlertEventPayload {
-  instance_id: string;
+  instance_id: number;
   host_id: string;
   event_type: string;
   at: string;
@@ -178,7 +182,7 @@ export interface AlertEventPayload {
 
 /** `service.health` payload: a discovered service's health changed. */
 export interface ServiceHealthPayload {
-  service_id: string;
+  service_id: number;
   host_id: string;
   status: ServiceStatus;
   at: string;
@@ -186,7 +190,7 @@ export interface ServiceHealthPayload {
 
 /** `deployment.status` payload: a deployment or rollback changed status. */
 export interface DeploymentStatusPayload {
-  deployment_id: string;
+  deployment_id: number;
   host_id: string;
   status: DeploymentStatus;
   to_sha: string | null;
@@ -196,7 +200,7 @@ export interface DeploymentStatusPayload {
 export interface ActionResultPayload {
   host_id: string;
   action: string;
-  audit_id: string | null;
+  audit_id: number | null;
   result: ActionResult;
 }
 
@@ -324,7 +328,7 @@ export interface AgentTokenResponse {
 
 /** A configured log source (`GET /api/v1/hosts/{id}/log-sources`). */
 export interface LogSource {
-  id: string;
+  id: number;
   name: string;
   path: string;
   allowed_root: string;
@@ -355,7 +359,7 @@ export type ServiceCheckKind = 'tcp' | 'http' | 'process';
 
 /** One health check as listed by `GET /api/v1/hosts/{id}/service-checks`. */
 export interface ServiceCheck {
-  id: string;
+  id: number;
   kind: ServiceCheckKind;
   target: string;
   port: number | null;
@@ -464,7 +468,7 @@ export type ContainerAction = 'start' | 'stop' | 'restart';
  */
 export interface ContainerActionResponse {
   container: Container;
-  audit_id: string;
+  audit_id: number;
 }
 
 /** Progress frame of `POST /api/v1/hosts/{id}/images/pull`. */
@@ -505,7 +509,7 @@ export interface LogEntry {
 /** Query parameters of `GET /api/v1/logs`. */
 export interface LogSearchParams {
   host_id?: string;
-  source_id?: string;
+  source_id?: number;
   q?: string;
   level?: LogLevel;
   from?: string;
@@ -573,7 +577,7 @@ export interface ChannelConfig {
  * `channel_config` is nullable and holds recipients only.
  */
 export interface AlertRule {
-  id: string;
+  id: number;
   name: string;
   metric: AlertMetric;
   comparison: AlertComparison;
@@ -593,7 +597,7 @@ export interface AlertRule {
  * A null field means "inherit the rule value", which is a real choice (plan 0.7.2).
  */
 export interface AlertRuleOverride {
-  rule_id: string;
+  rule_id: number;
   host_id: string;
   threshold: number | null;
   consecutive_breaches: number | null;
@@ -612,15 +616,15 @@ export interface AlertRuleWithOverrides {
  * `state`: a silenced instance stays visible and sends nothing (plan 0.4.6).
  */
 export interface AlertInstance {
-  id: string;
+  id: number;
   host_id: string;
-  rule_id: string;
+  rule_id: number;
   target: string;
   state: AlertState;
   severity: AlertSeverity;
   started_at: string;
   acknowledged_at: string | null;
-  acknowledged_by: string | null;
+  acknowledged_by: number | null;
   resolved_at: string | null;
   silenced_until: string | null;
   silence_reason: string | null;
@@ -812,7 +816,7 @@ export type DeploymentStatus = 'running' | 'succeeded' | 'failed';
 
 /** A deployment target fixed per host (`GET /api/v1/hosts/{id}/deployment-targets`). */
 export interface DeploymentTarget {
-  id: string;
+  id: number;
   repo_path: string;
   remote: string;
   branch: string;
@@ -837,10 +841,10 @@ export interface DeploymentTargetCreateRequest {
  * `kind: 'rollback'`, never a rewrite of the deployment it reverses.
  */
 export interface Deployment {
-  id: string;
+  id: number;
   host_id: string;
-  target_id: string;
-  requested_by: string | null;
+  target_id: number;
+  requested_by: number | null;
   kind: DeploymentKind;
   from_sha: string | null;
   to_sha: string | null;
@@ -857,14 +861,14 @@ export interface Deployment {
  */
 export interface DeploymentCreateRequest {
   host_id: string;
-  target_id: string;
+  target_id: number;
   ref?: string;
   request_id: string;
 }
 
 /** Response of `POST /api/v1/deployments`. */
 export interface DeploymentAccepted {
-  deployment_id: string;
+  deployment_id: number;
   status: DeploymentStatus;
 }
 
@@ -879,7 +883,7 @@ export interface RollbackRequest {
 
 /** Response of `POST /api/v1/deployments/{id}/rollback`: the new rollback deployment id. */
 export interface RollbackResponse {
-  deployment_id: string;
+  deployment_id: number;
 }
 
 /** Frame of `WS /api/v1/deployments/{id}/stream`. */
@@ -1020,10 +1024,10 @@ export type ActionResult = 'ok' | 'error' | 'denied';
  * payload, command line or keystroke content is stored or returned (plan 0.4.3).
  */
 export interface HostAction {
-  id: string;
+  id: number;
   host_id: string;
   host_name: string;
-  user_id: string | null;
+  user_id: number | null;
   user_email: string | null;
   action: string;
   args_summary: string;
@@ -1037,7 +1041,7 @@ export interface HostAction {
 /** Query parameters of `GET /api/v1/host-actions`. */
 export interface AuditFilters {
   host_id?: string;
-  user_id?: string;
+  user_id?: number;
   action?: string;
   from?: string;
   to?: string;

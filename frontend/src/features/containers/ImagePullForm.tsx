@@ -205,13 +205,13 @@ function digestOf(value: unknown): string | null {
 /**
  * Classify a frame the declared union does not cover.
  *
- * `ImagePullFrame` in `api/types.ts` spells the terminal success frame `status`
- * with a message, while the control plane's own `ImagePullFrame` in
- * `backend/app/schemas/containers.py` spells it `done` and puts the resolved
- * digest on it. Both reach this screen through `streamNdjson`'s untyped JSON
- * read, so a frame is read by its fields as well as by its discriminant and a
- * digest the daemon resolved is never dropped. A frame that carries nothing
- * useful is ignored rather than turned into a failure.
+ * `ImagePullFrame` in `api/types.ts` is the control plane's own frame model
+ * (`backend/app/schemas/containers.py::ImagePullFrame`), so this branch runs
+ * only for a frame whose `type` the model does not declare: the stream's JSON
+ * reaches this screen through `streamNdjson`'s untyped read, and a frame is
+ * read by its fields here as well as by its discriminant so a digest the daemon
+ * resolved or a failure it reported is never dropped. A frame that carries
+ * nothing useful is ignored rather than turned into a failure.
  */
 function classifyUnlistedFrame(value: unknown): PullEvent | null {
   if (!isRecord(value)) {
@@ -231,29 +231,28 @@ function classifyUnlistedFrame(value: unknown): PullEvent | null {
 }
 
 /**
- * Classify one frame of the pull stream, narrowing the declared union
+ * Classify one frame of the pull stream, narrowing the declared frame type
  * exhaustively by its discriminant.
  *
- * A `status` frame whose text carries a digest is the terminal success frame
- * and ends the pull with a digest; one without a digest is a status line, kept
- * in the tail and turned into the verdict when the stream ends, so an
- * informational `status` frame can never be mistaken for a finished pull.
+ * `progress` frames feed the tail; the single `done` frame ends a completed
+ * pull with `digest`, or `null` when the daemon reported none (plan 0.10.2
+ * row 3); the single `error` frame ends a failed pull with the daemon's own
+ * message, which the control plane redacts before it is sent (plan 0.3.3). A
+ * failure that carries no message at all still names a reason rather than
+ * reporting the pull as silently failed.
  */
 function classifyFrame(frame: ImagePullFrame): PullEvent | null {
   switch (frame.type) {
     case 'progress':
-      return progressEvent(frame.status, frame.progress ?? null);
-    case 'status': {
-      const digest = digestOf(frame);
-      if (digest !== null) {
-        return { kind: 'done', digest };
-      }
-      return progressEvent(frame.message, null);
-    }
-    case 'error':
-      return frame.message.trim() === ''
+      return progressEvent(frame.status ?? '', frame.progress ?? null);
+    case 'done':
+      return { kind: 'done', digest: frame.digest ?? null };
+    case 'error': {
+      const message = frame.error ?? '';
+      return message.trim() === ''
         ? { kind: 'failed', message: UNEXPECTED_ERROR }
-        : { kind: 'failed', message: frame.message };
+        : { kind: 'failed', message };
+    }
     default:
       return classifyUnlistedFrame(frame);
   }

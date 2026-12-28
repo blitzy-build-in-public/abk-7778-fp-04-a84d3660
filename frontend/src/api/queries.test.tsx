@@ -238,6 +238,7 @@ const ALERT_INSTANCE: AlertInstance = {
   resolved_at: null,
   silenced_until: null,
   silence_reason: null,
+  value: 97.4,
 };
 
 const ALERT_RULE: AlertRule = {
@@ -1675,7 +1676,7 @@ describe('mutations', () => {
     const frames: readonly ImagePullFrame[] = [
       { type: 'progress', status: 'Pulling fs layer', progress: '10%' },
       { type: 'progress', status: 'Downloading', progress: '80%' },
-      { type: 'status', message: 'Image pulled' },
+      { type: 'done', digest: 'sha256:6f1c2b9a4e7d8c0f3b5a6172de04c8a9f7e2d1b0c3a465879a0b1c2d3e4f5a6b' },
     ];
     const stub = createFetchStub({ '*': () => ({ ndjson: frames }) });
     stub.install();

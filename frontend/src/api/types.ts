@@ -478,11 +478,30 @@ export interface ContainerActionResponse {
   audit_id: number;
 }
 
-/** Progress frame of `POST /api/v1/hosts/{id}/images/pull`. */
-export type ImagePullFrame =
-  | { type: 'progress'; status: string; progress?: string | null }
-  | { type: 'status'; message: string }
-  | { type: 'error'; message: string };
+/**
+ * One frame of the progress stream `POST /api/v1/hosts/{id}/images/pull`
+ * answers with (plan 0.7.3), transcribed from the control plane's own frame
+ * model `backend/app/schemas/containers.py::ImagePullFrame`. `type` is the
+ * discriminant and admits no value beyond `progress`, `done` and `error`.
+ *
+ * A `progress` frame carries the daemon's layer `id`, its phase `status` and
+ * the daemon's own `progress` text for the layer being pulled. Exactly one
+ * terminal `done` frame ends a completed pull and carries the resolved `digest`
+ * (`sha256:...`), or `null` when none was reported (plan 0.10.2 row 3). Exactly
+ * one terminal `error` frame ends a failed pull and carries the daemon's own
+ * message in `error` (plan 0.3.3). There is no other terminal frame.
+ *
+ * Every member but `type` defaults to `None` on the model, so each may arrive
+ * omitted from the frame or present as `null`.
+ */
+export type ImagePullFrame = {
+  type: 'progress' | 'done' | 'error';
+  id?: string | null;
+  status?: string | null;
+  progress?: string | null;
+  digest?: string | null;
+  error?: string | null;
+};
 
 /** Frame of `WS /api/v1/hosts/{id}/containers/{cid}/logs`. */
 export type ContainerLogFrame =
@@ -621,6 +640,13 @@ export interface AlertRuleWithOverrides {
 /**
  * One alert instance (`GET /api/v1/alerts`). `silenced_until` is orthogonal to
  * `state`: a silenced instance stays visible and sends nothing (plan 0.4.6).
+ *
+ * `value` is the observed value the firing alert shows (plan 0.10.2 row 4) —
+ * the sample that mattered, the breaching value while the alert is open. It is
+ * not an `alert_instances` column: the control plane fills it from
+ * `alert_rule_state.last_value`, and it is `null` when the instance was
+ * resolved and that state row has since moved on to a later evaluation, because
+ * a copied number would present a stale reading as this instance's own.
  */
 export interface AlertInstance {
   id: number;
@@ -635,6 +661,7 @@ export interface AlertInstance {
   resolved_at: string | null;
   silenced_until: string | null;
   silence_reason: string | null;
+  value: number | null;
 }
 
 /**

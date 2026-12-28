@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "description": "Expected topology snapshot for the simulated fixture fleet: three host nodes (sim-host-a, sim-host-b, sim-host-c), one held inter-host TCP edge sim-host-a -> sim-host-b:8080, and each host's TCP listening ports. tests/e2e/test_topology.py compares GET /api/v1/topology against this file field by field.",
+  "api_endpoint": "GET /api/v1/topology",
+  "match_keys": {
+    "host": "name",
+    "external": "name"
+  },
+  "expected_nodes": [
+    {
+      "kind": "host",
+      "name": "sim-host-a",
+      "ports": [
+        {
+          "port": 8080,
+          "protocol": "tcp",
+          "bind": "any"
+        },
+        {
+          "port": 6379,
+          "protocol": "tcp",
+          "bind": "loopback"
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "name": "sim-host-b",
+      "ports": [
+        {
+          "port": 8080,
+          "protocol": "tcp",
+          "bind": "any"
+        },
+        {
+          "port": 6379,
+          "protocol": "tcp",
+          "bind": "loopback"
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "name": "sim-host-c",
+      "ports": [
+        {
+          "port": 8080,
+          "protocol": "tcp",
+          "bind": "any"
+        },
+        {
+          "port": 6379,
+          "protocol": "tcp",
+          "bind": "loopback"
+        }
+      ]
+    }
+  ],
+  "expected_links": [
+    {
+      "source": "sim-host-a",
+      "target": "sim-host-b",
+      "target_port": 8080,
+      "protocol": "tcp",
+      "kind": "host_to_host",
+      "state": "established",
+      "produced_by": "deploy/simhost/entrypoint.sh holds one open TCP connection from sim-host-a to sim-host-b:8080 for the lifetime of the container, so the edge exists whenever the stack is up and disappears within one 30 s topology refresh after that connection is killed"
+    }
+  ],
+  "invariants": {
+    "host_node_count": 3,
+    "host_to_host_link_count": 1,
+    "ports": {
+      "protocol": "tcp",
+      "compare": "set_equality_per_host",
+      "bind": "assert_when_api_exposes_socket_address",
+      "udp": "ignored"
+    },
+    "external_nodes": {
+      "required": false,
+      "minimum_count": 1,
+      "exactly_one_link_minimum": 1,
+      "has_ports": false,
+      "has_host_detail": false
+    },
+    "forbidden": [
+      "self_links",
+      "duplicate_links",
+      "duplicate_host_nodes",
+      "host_node_without_ports"
+    ]
+  },
+  "notes": [
+    "Host node ids are ULIDs minted by the seed job, so this fixture never states them: host nodes match on name (resolved through GET /api/v1/hosts) and external nodes match on their address string.",
+    "External nodes are shape-only because container addresses are assigned by the compose network: assert only that at least one kind=external node exists, that each is a leaf with at least one link, that it exposes no ports and carries no host detail.",
+    "Negative case: killing the held TCP connection from sim-host-a to sim-host-b:8080 removes the edge within one 30 s topology refresh.",
+    "Negative case: a host that stopped reporting is drawn down and keeps its last known ports with a staleness marker rather than vanishing from the graph.",
+    "generated_at in the GET /api/v1/topology response is dynamic (the time the snapshot was built) and must be ignored by the comparison.",
+    "Only TCP application ports are asserted: UDP listeners are ignored because each simulated container holds Docker's embedded DNS listener on 127.0.0.11:53 in its own network namespace. bind is a class (any | loopback), not an address, and is asserted only when the API exposes a socket address per port."
+  ]
+}

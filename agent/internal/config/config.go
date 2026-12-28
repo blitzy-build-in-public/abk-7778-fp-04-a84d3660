@@ -250,6 +250,9 @@ type Docker struct {
 	// SocketPath is the Docker daemon socket.
 	SocketPath string `yaml:"socket_path"`
 	// RegistryAllowlist is the set of registries an image may be pulled from.
+	// Each entry is a bare registry host with no scheme, no path and no port,
+	// because the image-reference pattern admits ':' only as the tag
+	// separator, so a reference could never name a registry carrying one.
 	RegistryAllowlist []string `yaml:"registry_allowlist"`
 	// ImageAllowlist is a list of regexes narrowing what may be pulled from an
 	// allowed registry; empty means any reference that passes the reference
@@ -720,6 +723,11 @@ func (c *Config) validateDocker() error {
 		}
 		if strings.Contains(registry, "/") {
 			return invalidf("docker.registry_allowlist[%d] %q must be a bare registry host without a path", i, registry)
+		}
+		if strings.Contains(registry, ":") {
+			return invalidf("docker.registry_allowlist[%d] %q must be a bare registry host "+
+				"without a port: the image-reference pattern admits ':' only as the tag "+
+				"separator, so no reference could name this registry", i, registry)
 		}
 		if strings.ContainsAny(registry, " \t\r\n") {
 			return invalidf("docker.registry_allowlist[%d] %q must not contain whitespace", i, registry)

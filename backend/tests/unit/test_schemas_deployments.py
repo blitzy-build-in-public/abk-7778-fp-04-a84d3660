@@ -45,6 +45,7 @@ from app.schemas.deployments import (
     DeploymentStreamFrame,
     DeploymentTargetCreate,
     DeploymentTargetRead,
+    DeploymentTargetResponse,
     RollbackRequest,
     RollbackResponse,
 )
@@ -180,6 +181,7 @@ def test_the_module_exports_the_contract_models_and_the_excerpt_ceiling() -> Non
         "DeploymentStreamFrame",
         "DeploymentTargetCreate",
         "DeploymentTargetRead",
+        "DeploymentTargetResponse",
         "RollbackRequest",
         "RollbackResponse",
         "ServiceKind",
@@ -510,6 +512,21 @@ def test_target_read_validates_an_orm_row_and_drops_the_columns_it_does_not_decl
     row = DeploymentTargetRead.model_validate(row_object)
 
     assert row.model_dump() == _target_row()
+
+
+def test_the_target_create_response_nests_the_target_under_its_one_key() -> None:
+    """``POST /hosts/{id}/deployment-targets`` answers ``{target}`` (plan 0.7.3 line 796).
+
+    The wrapper is the one key the published shape names, holds the same
+    :class:`DeploymentTargetRead` the list route returns, and refuses any other member.
+    """
+    response = DeploymentTargetResponse(target=DeploymentTargetRead.model_validate(_target_row()))
+
+    assert response.model_dump() == {"target": _target_row()}
+    with pytest.raises(ValidationError) as excinfo:
+        DeploymentTargetResponse.model_validate({"target": _target_row(), "host_id": HOST_ID})
+
+    assert _locations(excinfo) == [("extra_forbidden", ("host_id",))]
 
 
 # --------------------------------------------------------------------------- deploy requests

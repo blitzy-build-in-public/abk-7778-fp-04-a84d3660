@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import secrets
 import threading
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any
@@ -20,6 +21,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 __all__ = [
     "ULID",
     "AppError",
+    "AppErrorResponse",
     "ErrorCode",
     "ErrorDetail",
     "ErrorEnvelope",
@@ -125,6 +127,26 @@ class ErrorEnvelope(BaseModel):
         )
 
 
+@dataclass(frozen=True, slots=True)
+class AppErrorResponse:
+    """One rendered HTTP error response: its status, its JSON body and its headers.
+
+    The carrier :meth:`AppError.http_response` returns and the single ``AppError``
+    exception handler in ``app.main`` turns into a ``JSONResponse``. It exists
+    because a failing response has two halves a pydantic body model cannot hold
+    together: the JSON body is exactly :class:`ErrorEnvelope` —
+    ``{"error": {"code", "message", "details"}}`` — so the body must never grow a
+    member for a header, while a header such as ``Retry-After`` is not part of the
+    body at all. ``fastapi`` and ``starlette`` set headers on the response, and this
+    module sits below them in the import graph, so the response is described here as
+    plain data and the handler converts it.
+    """
+
+    status_code: int
+    body: dict[str, Any]
+    headers: dict[str, str]
+
+
 class AppError(Exception):
     """The single exception type services and routers raise for a failure.
 
@@ -167,6 +189,35 @@ class AppError(Exception):
     def envelope(self) -> ErrorEnvelope:
         """Render this failure as the uniform JSON error envelope."""
         return ErrorEnvelope.from_app_error(self)
+
+    def http_response(self) -> AppErrorResponse:
+        """Render this failure as the HTTP response ``app.main``'s handler sends.
+
+        The body is :meth:`envelope` serialised in JSON mode, so the wire body is
+        always exactly ``{"error": {"code", "message", "details"}}`` and nothing has
+        to be added to the envelope to carry a header.
+
+        ``Retry-After`` is set from ``details["retry_after"]`` when that detail is a
+        whole number of seconds: :mod:`app.security.ratelimit` puts the wait in whole
+        seconds there and raises ``rate_limited`` at 429, and plan 0.7.3 (``docs/api.md``,
+        ``app.api.deps``, ``app.api.routes_auth``) promises that wait on the wire as the
+        ``Retry-After`` header. A header is not part of the JSON body, so the detail
+        stays in the body for a client that reads it there.
+
+        Only a non-negative ``int`` that is not a ``bool`` becomes a header. Any other
+        value — a string, a float, ``True``, a negative number — is left out of the
+        headers rather than rendered into a malformed ``Retry-After``, and the detail
+        still rides in the body as given.
+        """
+        headers: dict[str, str] = {}
+        retry_after = self.details.get("retry_after")
+        if isinstance(retry_after, int) and not isinstance(retry_after, bool) and retry_after >= 0:
+            headers["Retry-After"] = str(retry_after)
+        return AppErrorResponse(
+            status_code=self.status_code,
+            body=self.envelope().model_dump(mode="json"),
+            headers=headers,
+        )
 
 
 _CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"

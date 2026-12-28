@@ -1254,6 +1254,47 @@ async def test_rollback_refuses_a_request_id_that_is_not_an_id(
     assert store.audit_rows[-1].error == "invalid_request"
 
 
+async def test_rollback_accepts_the_key_the_service_derives_for_the_deployment(
+    fake_registry: _FakeRegistry,
+    fake_session: _FakeSession,
+    actor: User,
+    store: _Store,
+) -> None:
+    """The API derives ``rollback:<id>`` for a bodyless rollback; the service must honour it."""
+    fake_registry.connected.add(HOST_ID)
+    fake_registry.stream = _FakeStream(_result_frame("succeeded", from_sha=SHA_TWO, to_sha=SHA_ONE))
+    original = _deployment_row(ident=3, status="succeeded", from_sha=SHA_ONE, to_sha=SHA_TWO)
+    store.deployments[3] = original
+    store._next_id = 4
+    derived = deployments.rollback_request_id(3)
+
+    response = await deployments.rollback(fake_session, original, actor, derived, now=NOW)
+
+    assert derived == "rollback:3"
+    assert store.deployments[response.deployment_id].kind == "rollback"
+    [run] = store.job_runs
+    assert run.run_key == derived
+    await _drain_tasks()
+
+
+async def test_rollback_refuses_the_derived_key_of_another_deployment(
+    fake_registry: _FakeRegistry, fake_session: _FakeSession, actor: User, store: _Store
+) -> None:
+    """A caller cannot borrow a different deployment's derived key to claim its run."""
+    fake_registry.connected.add(HOST_ID)
+    original = _deployment_row(ident=3, status="succeeded", from_sha=SHA_ONE, to_sha=SHA_TWO)
+    store.deployments[3] = original
+
+    with pytest.raises(AppError) as refused:
+        await deployments.rollback(fake_session, original, actor, "rollback:4", now=NOW)
+
+    assert refused.value.code is ErrorCode.validation_error
+    assert fake_registry.streams_opened == []
+    assert store.job_runs == []
+    assert store.deployments == {3: original}
+    assert store.audit_rows[-1].error == "invalid_request"
+
+
 # ------------------------------------------------------------------------- stream
 
 

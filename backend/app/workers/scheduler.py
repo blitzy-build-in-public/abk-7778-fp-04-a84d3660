@@ -1,0 +1,420 @@
+"""The supervisor for the backend's in-process periodic jobs (plan 0.7.4).
+
+Every periodic loop the control plane runs lives in this process, is registered in
+this module, and is started and stopped by the application lifespan. There is no
+Celery, no broker and no separate worker container: one uvicorn process owns the
+loops and the sockets together (plan 0.3.2), so a job's failure has to be contained
+here rather than by a supervisor restarting it.
+
+What is registered
+------------------
+Three loops exist in this tree and all three are registered:
+
+* ``topology`` every :data:`app.workers.topology_worker.REFRESH_INTERVAL_SECONDS`
+  (30 s), calling ``await app.workers.topology_worker.run()`` with no arguments. The
+  worker opens its own ``session_scope()`` per tick, so the scheduler never opens or
+  passes a session, and the exception it raises on a failed refresh is what becomes
+  the job's ``last_error``.
+* ``agent_channels`` every :data:`AGENT_CHANNELS_INTERVAL_SECONDS` (10 s), calling
+  ``await app.agent_hub.registry.registry.reap_dead_connections()``. The registry
+  states the cadence itself: the control plane pings each agent every 20 s and a
+  connection silent for 30 s is dead, so a 10 s sweep notices a dead channel within
+  one report interval. The registry is read through its module on every tick, so a
+  ``reset_registry()`` in a test takes effect.
+* ``influx_tasks`` every :data:`INFLUX_TASKS_INTERVAL_SECONDS` (10 minutes), calling
+  :func:`bootstrap_influx` on the store ``app.influx.client.get_influx()`` returns.
+  Plan 0.7.4 schedules the InfluxDB bucket and Flux task bootstrap "at startup and
+  every 10 minutes": the lifespan takes the startup pass with the same function, and
+  this job is the retry that recreates a missing bucket or task without a restart.
+  The store is resolved through its module on every tick, so a test's
+  ``monkeypatch.setattr(influx_client, "get_influx", ...)`` takes effect, and a
+  bootstrap that cannot complete never raises: it degrades storage in the health
+  report instead of marking this job failed.
+
+Because every job runs its first tick immediately, the ``influx_tasks`` job repeats
+the steps the lifespan has just taken. The steps are idempotent by contract
+(``ensure_buckets`` and ``ensure_tasks`` create only what is absent), so a healthy
+boot pays one extra admin round trip and a boot that could not reach the store is
+retried at once rather than ten minutes later.
+
+The other loops plan 0.7.4 names — the host liveness sweep, the alert evaluation
+sweep, log partition maintenance and retention enforcement — do not exist in this
+tree yet. This module is where each of them registers when its module lands: one
+:class:`Job` in :func:`default_jobs`, and no placeholder job is registered ahead of
+it, because a job that does nothing would report itself healthy in ``GET /healthz``
+and ``GET /api/v1/system/health``.
+
+Failure isolation
+-----------------
+Each tick is wrapped: an exception is logged with the job's name and the message
+redacted through :func:`app.settings.redact`, and recorded in that job's
+``last_error`` for ``WorkersHealth`` to surface. The next successful tick clears it
+and moves ``last_run_at``. Nothing an ordinary exception can do stops a loop, and
+the loop sleeps until its next tick either way, so one failing job never delays or
+cancels another. Cancellation is deliberately not caught: it is how :func:`stop`
+ends the loop.
+
+Nothing happens at import time: the module-level :data:`scheduler` is a registry of
+job descriptions with no tasks, no settings and no I/O.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Final
+
+from app.agent_hub import registry as hub_registry
+from app.influx import client as influx_client
+from app.schemas.system import WorkerStatus
+from app.settings import redact
+from app.workers import topology_worker
+
+__all__ = [
+    "AGENT_CHANNELS_INTERVAL_SECONDS",
+    "DEFAULT_STOP_TIMEOUT",
+    "INFLUX_TASKS_INTERVAL_SECONDS",
+    "JOB_AGENT_CHANNELS",
+    "JOB_INFLUX_TASKS",
+    "JOB_TOPOLOGY",
+    "Job",
+    "Scheduler",
+    "bootstrap_influx",
+    "default_jobs",
+    "reset_scheduler",
+    "scheduler",
+    "start",
+    "status",
+    "stop",
+]
+
+logger = logging.getLogger(__name__)
+
+#: The agent channel sweep's cadence: the registry pings each agent every 20 s and a
+#: connection silent for 30 s is dead, so 10 s notices a dead channel within one report
+#: interval (``app.agent_hub.registry.AgentRegistry.reap_dead_connections``).
+AGENT_CHANNELS_INTERVAL_SECONDS: Final[float] = 10.0
+
+#: The InfluxDB bootstrap's cadence: plan 0.7.4 schedules it "at startup and every 10
+#: minutes", which is what recreates a bucket or a rollup task deleted from a running
+#: store without restarting the API.
+INFLUX_TASKS_INTERVAL_SECONDS: Final[float] = 600.0
+
+#: Job names, spelled once: they are the ``WorkerStatus.job`` values the health
+#: endpoints report and the names a log line carries. ``influx_tasks`` is the name
+#: ``docs/api.md`` publishes for this loop in the ``workers.jobs`` list.
+JOB_TOPOLOGY: Final[str] = "topology"
+JOB_AGENT_CHANNELS: Final[str] = "agent_channels"
+JOB_INFLUX_TASKS: Final[str] = "influx_tasks"
+
+#: How long :meth:`Scheduler.stop` waits for cancelled tasks before giving up on them.
+#: The lifespan shutdown has a 10-second SIGTERM budget shared by every close step
+#: (plan 0.7.3), so a stuck loop may spend at most this much of it.
+DEFAULT_STOP_TIMEOUT: Final[float] = 3.0
+
+#: A job's failure text reaches ``GET /healthz`` and ``GET /api/v1/system/health``,
+#: so it is cut here: an exception message naming a whole response body must not
+#: become part of every health probe's answer.
+MAX_ERROR_CHARS: Final[int] = 300
+
+_ELLIPSIS: Final[str] = "\u2026"
+
+
+def _failure_text(error: BaseException) -> str:
+    """Return ``error`` as one redacted line for a log record and ``last_error``.
+
+    The exception class is kept because it is what an operator acts on (a timeout,
+    a refused connection and a programming mistake read differently), and the message
+    goes through :func:`app.settings.redact` because a driver error can name a DSN
+    carrying the database password and an HTTP client error can name a webhook URL.
+    """
+    message = redact(str(error)).strip()
+    text = f"{type(error).__name__}: {message}" if message else type(error).__name__
+    if len(text) <= MAX_ERROR_CHARS:
+        return text
+    return text[: MAX_ERROR_CHARS - 1] + _ELLIPSIS
+
+
+@dataclass
+class Job:
+    """One supervised periodic loop: its name, its cadence and the tick it runs.
+
+    ``tick`` is a zero-argument coroutine callable, so a job owns its own session,
+    its own timeout and its own transaction boundary (plan 0.7.4: a worker opens
+    ``session_scope()`` itself). ``last_run_at`` moves only on a successful tick and
+    ``last_error`` holds the last failure until a later tick succeeds — the two
+    fields :class:`app.schemas.system.WorkerStatus` reports.
+    """
+
+    name: str
+    interval_seconds: float
+    tick: Callable[[], Awaitable[object]]
+    last_run_at: datetime | None = None
+    last_error: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("a job requires a non-empty name")
+        if self.interval_seconds <= 0:
+            raise ValueError(
+                f"job {self.name!r} requires a positive interval, got {self.interval_seconds!r}"
+            )
+
+
+async def _reap_agent_channels() -> list[str]:
+    """Close agent channels silent past the liveness deadline: the 10-second job tick.
+
+    The registry is reached through its module (``hub_registry.registry``) rather
+    than imported by name, so a test that calls ``reset_registry()`` gets the fresh
+    registry swept on the next tick instead of the one that was current at import.
+    """
+    return await hub_registry.registry.reap_dead_connections()
+
+
+async def bootstrap_influx(store: influx_client.InfluxStore) -> bool:
+    """Ensure the three buckets and the two rollup tasks exist; never raise.
+
+    Plan 0.7.4: the bootstrap runs at startup and every ten minutes, a missing bucket
+    or task is recreated, and a failure marks storage degraded in the health report
+    but never stops the API. Both steps return ``False`` rather than raising and
+    already log the redacted reason into ``bootstrap_error``; the warnings here record
+    that the bootstrap did not complete so storage stays degraded.
+
+    Returns whether both steps succeeded. The caller decides how to surface a
+    ``False``: the lifespan logs it and continues, and the ``influx_tasks`` job treats
+    it as storage degradation rather than as a failed job.
+    """
+    steps: tuple[tuple[str, Callable[[], Awaitable[bool]]], ...] = (
+        ("buckets", store.ensure_buckets),
+        ("rollup tasks", store.ensure_tasks),
+    )
+    ready = True
+    for label, step in steps:
+        try:
+            step_ok = await step()
+        except Exception as error:
+            logger.warning(
+                "InfluxDB %s bootstrap failed: %s: %s",
+                label,
+                type(error).__name__,
+                redact(str(error)),
+            )
+            ready = False
+            continue
+        if not step_ok:
+            logger.warning(
+                "InfluxDB %s are not ready: storage stays degraded until the bootstrap succeeds",
+                label,
+            )
+            ready = False
+    return ready
+
+
+async def _refresh_influx_tasks() -> None:
+    """Re-ensure the buckets and rollup tasks: the ten-minute job tick (plan 0.7.4).
+
+    The store is resolved through its module on every tick so a test's
+    ``monkeypatch.setattr(influx_client, "get_influx", ...)`` takes effect. A
+    bootstrap that does not complete is logged with the job's name and left out of
+    ``last_error``: storage is already reported degraded through the ``influx`` health
+    component, and an unreachable store must not make every job look failed. A store
+    that cannot be resolved at all does raise, which the tick wrapper records.
+    """
+    if not await bootstrap_influx(influx_client.get_influx()):
+        logger.warning(
+            "Background job %s: storage stays degraded until the bootstrap succeeds",
+            JOB_INFLUX_TASKS,
+        )
+
+
+def default_jobs() -> tuple[Job, ...]:
+    """Return fresh :class:`Job` records for the loops that exist in this tree.
+
+    A new tuple of new jobs on every call: the module-level scheduler and
+    :func:`reset_scheduler` therefore never share a ``last_error`` or a
+    ``last_run_at``.
+    """
+    return (
+        Job(
+            name=JOB_TOPOLOGY,
+            interval_seconds=topology_worker.REFRESH_INTERVAL_SECONDS,
+            tick=topology_worker.run,
+        ),
+        Job(
+            name=JOB_AGENT_CHANNELS,
+            interval_seconds=AGENT_CHANNELS_INTERVAL_SECONDS,
+            tick=_reap_agent_channels,
+        ),
+        Job(
+            name=JOB_INFLUX_TASKS,
+            interval_seconds=INFLUX_TASKS_INTERVAL_SECONDS,
+            tick=_refresh_influx_tasks,
+        ),
+    )
+
+
+class Scheduler:
+    """Runs a set of :class:`Job` records, one task each, until :meth:`stop`.
+
+    One task per job, and inside it the ticks run strictly in sequence: a tick that
+    takes longer than its interval delays its own next tick instead of overlapping
+    it, so two runs of the same job can never interleave their writes.
+    """
+
+    def __init__(self, jobs: Iterable[Job] = ()) -> None:
+        self._jobs: list[Job] = []
+        self._tasks: list[asyncio.Task[None]] = []
+        for job in jobs:
+            self.register(job)
+
+    @property
+    def running(self) -> bool:
+        """Whether the tasks this scheduler created are still the ones it holds."""
+        return bool(self._tasks)
+
+    def register(self, job: Job) -> None:
+        """Add one job to the set :meth:`start` will run.
+
+        Refused once the scheduler is running, because a job registered after start
+        would sit in ``status()`` reporting a healthy last outcome while never having
+        run: a worker that silently does not run is worse than a startup error.
+        """
+        if self._tasks:
+            raise RuntimeError(
+                f"cannot register job {job.name!r} while the scheduler is running; stop it first"
+            )
+        if any(existing.name == job.name for existing in self._jobs):
+            raise ValueError(f"a job named {job.name!r} is already registered")
+        self._jobs.append(job)
+
+    def jobs(self) -> tuple[Job, ...]:
+        """Return the registered jobs, in registration order."""
+        return tuple(self._jobs)
+
+    async def start(self) -> None:
+        """Start one task per registered job; a second call is a no-op.
+
+        Each task runs its first tick immediately — the application is starting, and
+        waiting a whole interval before the topology snapshot is built or a dead
+        channel is reaped would serve a stale graph for the first 30 s — and then
+        once per interval.
+        """
+        if self._tasks:
+            return
+        for job in self._jobs:
+            self._tasks.append(
+                asyncio.create_task(self._run_loop(job), name=f"fleetview-job-{job.name}")
+            )
+
+    async def stop(self, budget_seconds: float = DEFAULT_STOP_TIMEOUT) -> None:
+        """Cancel every job task and wait at most ``budget_seconds`` for them.
+
+        Idempotent: a second call finds no tasks and returns. The wait is bounded by
+        ``asyncio.wait``, which returns at the deadline whatever is still running, so
+        one coroutine that swallows cancellation cannot hold the shutdown past its
+        budget; anything still running at the deadline has cancellation requested
+        again and is logged as an overrun. The job records keep their last outcome,
+        so :meth:`status` still reports what each job did before the stop, and a
+        later :meth:`start` runs the same jobs again. The parameter is a share of the
+        caller's shutdown budget rather than a timeout on an operation, which is why it
+        is named for the budget it comes from.
+        """
+        tasks = list(self._tasks)
+        self._tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if not tasks:
+            return
+        done, pending = await asyncio.wait(tasks, timeout=budget_seconds)
+        for task in pending:
+            task.cancel()
+        for task in done:
+            if task.cancelled():
+                continue
+            error = task.exception()
+            if error is not None:
+                logger.warning("Background job task stopped with %s", _failure_text(error))
+        if pending:
+            logger.warning(
+                "Background job tasks did not stop within %.1f s and were cancelled again",
+                budget_seconds,
+            )
+
+    def status(self) -> list[WorkerStatus]:
+        """Return the registered jobs and their last outcomes, as health reports them.
+
+        Every registered job is listed, running or stopped: ``WorkersHealth`` reads
+        ``last_error`` to decide ``ok``, and a job that never ran has neither a run
+        time nor an error.
+        """
+        return [
+            WorkerStatus(job=job.name, last_run_at=job.last_run_at, last_error=job.last_error)
+            for job in self._jobs
+        ]
+
+    async def _run_loop(self, job: Job) -> None:
+        """Run one job's ticks until this task is cancelled.
+
+        The wait between ticks is measured from the start of the tick, so a job that
+        takes a second of its 30-second cadence still runs every 30 s rather than
+        every 31. That matters for the topology snapshot: ``is_stale`` treats two
+        missed cadences as stale, and a cadence that drifts longer would make a
+        healthy worker look stale to an operator.
+        """
+        while True:
+            started = time.monotonic()
+            await self._run_tick(job)
+            elapsed = time.monotonic() - started
+            await asyncio.sleep(max(0.0, job.interval_seconds - elapsed))
+
+    async def _run_tick(self, job: Job) -> None:
+        """Run one tick of ``job``, recording its outcome and containing its failure.
+
+        Only ``Exception`` is contained. Cancellation and interpreter-level exits
+        propagate, because swallowing them would make :meth:`stop` unable to end the
+        loop; everything a job raises in the ordinary course of its work lands in
+        ``last_error`` and is logged with the job's name.
+        """
+        try:
+            await job.tick()
+        except Exception as error:
+            job.last_error = _failure_text(error)
+            logger.error("Background job %s failed: %s", job.name, job.last_error)
+            return
+        job.last_run_at = datetime.now(UTC)
+        job.last_error = None
+
+
+#: The process-wide scheduler the lifespan starts and stops. One process holds one
+#: set of job tasks; sharing them across processes is out of scope (plan 0.9.2).
+scheduler: Scheduler = Scheduler(default_jobs())
+
+
+async def start() -> None:
+    """Start the process-wide scheduler's jobs; a second call is a no-op."""
+    await scheduler.start()
+
+
+async def stop(budget_seconds: float = DEFAULT_STOP_TIMEOUT) -> None:
+    """Stop the process-wide scheduler's jobs within ``budget_seconds``."""
+    await scheduler.stop(budget_seconds=budget_seconds)
+
+
+def status() -> list[WorkerStatus]:
+    """Return the process-wide scheduler's jobs as ``WorkerStatus`` records."""
+    return scheduler.status()
+
+
+def reset_scheduler() -> None:
+    """Replace the process-wide scheduler with a fresh one. For tests only.
+
+    Synchronous by design, so a fixture outside any event loop can call it. It does
+    not cancel tasks the previous scheduler started: a test that started it owes
+    those a ``await stop()`` first.
+    """
+    global scheduler
+    scheduler = Scheduler(default_jobs())

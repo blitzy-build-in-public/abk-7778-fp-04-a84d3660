@@ -1,0 +1,910 @@
+"""Unit tests for ``app.main``: the app factory, handlers, middleware, health and SPA.
+
+The application is driven over ``httpx.ASGITransport`` — no socket is opened and no
+server is started — and the stores are stubbed at the module boundary, so nothing
+here touches PostgreSQL, InfluxDB or the agent registry. What is asserted is what the
+findings ask of the assembled app: every existing router mounted under ``/api/v1``,
+the uniform error envelope for ``AppError``, a 429's ``Retry-After`` header, 422
+validation details the login form can read, 404/405 and 500 in the same envelope,
+``/healthz`` answering 503 only when PostgreSQL is down, the security headers on the
+SPA document, the SPA fallback that never shadows an API path, and the lifespan that
+starts and stops everything even when a store is unavailable.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from _pytest.logging import LogCaptureFixture
+from fastapi import FastAPI, Request
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.orm import make_transient_to_detached
+from sqlalchemy.orm.exc import DetachedInstanceError
+
+from app import main as main_module
+from app.db import session as db_session
+from app.db.models import User
+from app.influx import client as influx_client
+from app.main import (
+    APP_TITLE,
+    APP_VERSION,
+    DOCS_URL,
+    HEALTHZ_PATH,
+    INDEX_DOCUMENT,
+    OPENAPI_URL,
+    create_app,
+)
+from app.schemas.common import AppError, ErrorCode
+from app.security.ratelimit import reset_limiter
+from app.services import notifications
+from app.settings import Settings
+from app.workers import scheduler as scheduler_module
+from app.workers.scheduler import Job, Scheduler
+
+# Assembled from parts so no credential-shaped literal sits in this file; these are
+# unit-test values, never deployed secrets.
+_JWT_PADDING = "-unit-test-padding" * 2
+_PEPPER_PADDING = "-unit-test-pepper" * 2
+
+
+# ------------------------------------------------------------------------------- helpers
+
+
+def _settings(**overrides: object) -> Settings:
+    """Build a complete configuration from explicit keywords, never from the environment."""
+    values: dict[str, object] = {
+        "jwt_secret": "unit-test-jwt-secret" + _JWT_PADDING,
+        "agent_token_pepper": "unit-test-pepper" + _PEPPER_PADDING,
+        "database_url": "postgresql+asyncpg://fleetview:fleetview@127.0.0.1:5432/fleetview",
+        "influx_url": "http://127.0.0.1:8086",
+        "influx_token": "unit-test-influx-token",
+        "influx_org": "fleetview",
+        "public_url": "http://127.0.0.1:8000",
+        "cors_origins": "",
+    }
+    values.update(overrides)
+    return Settings(**values)  # type: ignore[arg-type]
+
+
+async def _no_session() -> None:
+    """Stand in for ``get_session`` so no test route opens a database session."""
+    return None
+
+
+def _app(settings: Settings | None = None) -> FastAPI:
+    """Build the application with the database dependency overridden."""
+    app = create_app(settings)
+    app.dependency_overrides[db_session.get_session] = _no_session
+    return app
+
+
+def _add_probe_route(app: FastAPI, path: str, endpoint: Callable[..., Awaitable[object]]) -> None:
+    """Add a probe route ahead of the SPA catch-all, which is always registered last."""
+    app.add_api_route(path, endpoint, methods=["GET"])
+    app.router.routes.insert(0, app.router.routes.pop())
+
+
+async def _request(
+    app: FastAPI,
+    method: str,
+    path: str,
+    *,
+    payload: object | None = None,
+    content: str | None = None,
+    headers: dict[str, str] | None = None,
+    raise_app_exceptions: bool = True,
+) -> httpx.Response:
+    """Issue one request against ``app`` over ASGI, opening no socket."""
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.request(method, path, json=payload, content=content, headers=headers)
+
+
+async def _wait_until(predicate: Callable[[], bool], *, within_seconds: float = 2.0) -> None:
+    """Poll ``predicate`` until it holds, failing the test if it never does."""
+    deadline = time.monotonic() + within_seconds
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("the expected outcome did not arrive in time")
+        await asyncio.sleep(0.002)
+
+
+def _error_body(response: httpx.Response) -> dict[str, object]:
+    """Return the ``error`` object of the uniform envelope, asserting the outer shape."""
+    body = response.json()
+    assert set(body) == {"error"}
+    error = body["error"]
+    assert set(error) == {"code", "message", "details"}
+    return error
+
+
+class _FakeInfluxStore:
+    """The slice of ``InfluxStore`` the lifespan and the health probe use.
+
+    ``bootstrap_error`` mirrors the store's own record of an ensure step that did not
+    complete: the real store writes it and clears it on a later success, and the health
+    probe reads it, so a test sets it to stand in for a failed bootstrap.
+    """
+
+    def __init__(
+        self, *, ping_ok: bool = True, buckets_ok: bool = True, tasks_ok: bool = True
+    ) -> None:
+        self.ping_ok = ping_ok
+        self.buckets_ok = buckets_ok
+        self.tasks_ok = tasks_ok
+        self.bootstrap_error: str | None = None
+        self.bucket_calls = 0
+        self.task_calls = 0
+        self.close_calls = 0
+
+    async def ping(self) -> bool:
+        return self.ping_ok
+
+    async def ensure_buckets(self) -> bool:
+        self.bucket_calls += 1
+        return self.buckets_ok
+
+    async def ensure_tasks(self) -> bool:
+        self.task_calls += 1
+        return self.tasks_ok
+
+    async def close(self) -> None:
+        self.close_calls += 1
+
+
+@pytest.fixture(autouse=True)
+def _reset_process_state() -> Iterator[None]:
+    """Isolate the process-global state these tests touch, for the tests that follow.
+
+    ``reset_limiter`` keeps one test's attempts from exhausting another's bucket. The
+    log-record factory is snapshotted because the lifespan installs the redaction
+    factory process-wide: leaving it installed would make a later test that snapshots
+    the "previous" factory snapshot the redacting one instead, wrap it, and recurse.
+    """
+    reset_limiter()
+    factory = logging.getLogRecordFactory()
+    try:
+        yield
+    finally:
+        logging.setLogRecordFactory(factory)
+        reset_limiter()
+
+
+@pytest.fixture
+def idle_scheduler(monkeypatch: pytest.MonkeyPatch) -> Scheduler:
+    """Replace the process-wide scheduler with one holding no real jobs."""
+    replacement = Scheduler([])
+    monkeypatch.setattr(scheduler_module, "scheduler", replacement)
+    return replacement
+
+
+@pytest.fixture
+def bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A built dashboard in a temporary directory, standing in for ``/app/static``."""
+    root = tmp_path / "static"
+    (root / "assets").mkdir(parents=True)
+    (root / INDEX_DOCUMENT).write_text("<!doctype html><title>Fleetview</title>", encoding="utf-8")
+    (root / "assets" / "index-abc123.js").write_text("console.log('fleetview');", encoding="utf-8")
+    (root / "favicon.ico").write_bytes(b"icon-bytes")
+    (tmp_path / "secret.txt").write_text("outside-the-bundle", encoding="utf-8")
+    monkeypatch.setattr(main_module, "STATIC_DIR", root)
+    return root
+
+
+@pytest.fixture
+def influx(monkeypatch: pytest.MonkeyPatch) -> _FakeInfluxStore:
+    """Stub ``get_influx`` with a store whose ``ping`` answers ``True``."""
+    store = _FakeInfluxStore()
+    monkeypatch.setattr(influx_client, "get_influx", lambda: store)
+    return store
+
+
+# -------------------------------------------------------------------- the factory
+
+
+def test_create_app_declares_the_title_version_and_docs_urls() -> None:
+    app = create_app()
+
+    assert app.title == APP_TITLE == "Fleetview"
+    assert app.version == APP_VERSION
+    assert app.docs_url == DOCS_URL == "/api/docs"
+    assert app.openapi_url == OPENAPI_URL == "/api/openapi.json"
+    assert app.redoc_url is None
+
+
+def test_openapi_lists_the_six_mounted_surfaces_under_the_versioned_prefix() -> None:
+    paths = set(create_app().openapi()["paths"])
+
+    assert {
+        "/api/v1/auth/login",
+        "/api/v1/users",
+        "/api/v1/hosts",
+        "/api/v1/hosts/{id}/metrics",
+        "/api/v1/services",
+        "/api/v1/deployments",
+        "/api/v1/hosts/{id}/deployment-targets",
+        "/api/v1/deployments/{id}/rollback",
+    } <= paths
+    assert all(path.startswith("/api/v1/") for path in paths)
+    assert "/{full_path}" not in paths
+    assert HEALTHZ_PATH not in paths
+
+
+def test_the_deployment_progress_socket_is_registered_under_the_versioned_prefix() -> None:
+    app = create_app()
+
+    # FastAPI nests an included router's routes, so the socket is resolved by its
+    # endpoint name rather than looked for in the app's top-level route list.
+    assert app.url_path_for("stream_deployment", id=7) == "/api/v1/deployments/7/stream"
+
+
+# --------------------------------------------------------------- the error contract
+
+
+async def test_an_unauthenticated_request_answers_401_in_the_uniform_envelope() -> None:
+    response = await _request(_app(), "GET", "/api/v1/deployments")
+
+    assert response.status_code == 401
+    error = _error_body(response)
+    assert error["code"] == "unauthorized"
+    assert isinstance(error["message"], str) and error["message"]
+    assert error["details"] == {}
+
+
+async def test_an_app_error_rate_limit_answers_429_with_retry_after_and_the_envelope() -> None:
+    app = create_app()
+
+    async def throttled() -> None:
+        raise AppError(
+            code=ErrorCode.rate_limited,
+            message="rate limit exceeded: 5 requests per 60s",
+            status_code=429,
+            details={"retry_after": 17},
+        )
+
+    _add_probe_route(app, "/__probe__/throttled", throttled)
+
+    response = await _request(app, "GET", "/__probe__/throttled")
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "17"
+    assert response.json() == {
+        "error": {
+            "code": "rate_limited",
+            "message": "rate limit exceeded: 5 requests per 60s",
+            "details": {"retry_after": 17},
+        }
+    }
+
+
+async def test_an_app_error_without_retry_after_sets_no_retry_after_header() -> None:
+    app = create_app()
+
+    async def missing() -> None:
+        raise AppError(code=ErrorCode.not_found, message="no such host", status_code=404)
+
+    _add_probe_route(app, "/__probe__/missing", missing)
+
+    response = await _request(app, "GET", "/__probe__/missing")
+
+    assert response.status_code == 404
+    assert "retry-after" not in response.headers
+    error = _error_body(response)
+    assert error["code"] == "not_found"
+    assert error["message"] == "no such host"
+
+
+async def test_login_without_a_password_answers_422_naming_the_field_and_echoing_nothing() -> None:
+    response = await _request(
+        _app(), "POST", "/api/v1/auth/login", payload={"email": "ops@example.com"}
+    )
+
+    assert response.status_code == 422
+    error = _error_body(response)
+    assert error["code"] == "validation_error"
+    details = error["details"]
+    assert isinstance(details, dict)
+    assert set(details) == {"fields"}
+    assert set(details["fields"]) == {"password"}
+    assert "required" in details["fields"]["password"].lower()
+    assert "ops@example.com" not in response.text
+
+
+async def test_login_with_a_bad_address_and_a_password_echoes_neither() -> None:
+    sent_password = "correct-horse-battery"
+
+    response = await _request(
+        _app(),
+        "POST",
+        "/api/v1/auth/login",
+        payload={"email": "not-an-address", "password": sent_password},
+    )
+
+    assert response.status_code == 422
+    error = _error_body(response)
+    assert error["code"] == "validation_error"
+    assert set(error["details"]["fields"]) == {"email"}
+    assert "not-an-address" not in response.text
+    assert sent_password not in response.text
+
+
+async def test_a_body_that_is_not_json_is_reported_under_the_body_key() -> None:
+    response = await _request(
+        _app(),
+        "POST",
+        "/api/v1/auth/login",
+        content="{not json",
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    error = _error_body(response)
+    assert error["code"] == "validation_error"
+    assert set(error["details"]["fields"]) == {"body"}
+
+
+async def test_an_unknown_path_answers_the_not_found_envelope() -> None:
+    response = await _request(_app(), "GET", "/api/v1/does-not-exist")
+
+    assert response.status_code == 404
+    error = _error_body(response)
+    assert error["code"] == "not_found"
+    assert error["details"] == {}
+
+
+async def test_a_wrong_method_answers_the_not_found_envelope_and_keeps_allow() -> None:
+    response = await _request(_app(), "POST", HEALTHZ_PATH)
+
+    assert response.status_code == 405
+    error = _error_body(response)
+    assert error["code"] == "not_found"
+    assert "method" in str(error["message"]).lower()
+    assert "GET" in response.headers["allow"]
+
+
+async def test_an_unhandled_exception_answers_the_internal_error_envelope() -> None:
+    app = create_app()
+
+    async def explode() -> None:
+        raise RuntimeError(f"could not reach {_JWT_PADDING} postgresql+asyncpg://u:pw@db/x")
+
+    _add_probe_route(app, "/__probe__/explode", explode)
+
+    response = await _request(app, "GET", "/__probe__/explode", raise_app_exceptions=False)
+
+    assert response.status_code == 500
+    error = _error_body(response)
+    assert error["code"] == "internal_error"
+    assert error["message"] == "an unexpected error occurred"
+    assert error["details"] == {}
+    assert "RuntimeError" not in response.text
+    assert "postgresql" not in response.text
+    assert "Traceback" not in response.text
+
+
+# ----------------------------------------------------------------------------- /healthz
+
+
+async def test_healthz_answers_503_when_postgres_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch, influx: _FakeInfluxStore, idle_scheduler: Scheduler
+) -> None:
+    async def unreachable() -> bool:
+        return False
+
+    monkeypatch.setattr(db_session, "check_database", unreachable)
+    influx.ping_ok = False
+
+    response = await _request(_app(), "GET", HEALTHZ_PATH)
+
+    assert response.status_code == 503
+    body = response.json()
+    assert set(body) == {"database", "influx", "agent_channels", "workers", "static_bundle"}
+    assert body["database"]["ok"] is False
+    assert body["influx"] == {"ok": False, "detail": "storage_unavailable"}
+    assert body["agent_channels"]["ok"] is True
+    assert body["workers"]["ok"] is True
+    assert body["workers"]["jobs"] == []
+    assert body["static_bundle"]["ok"] is False
+
+
+async def test_healthz_answers_200_when_only_storage_is_degraded(
+    monkeypatch: pytest.MonkeyPatch, influx: _FakeInfluxStore, idle_scheduler: Scheduler
+) -> None:
+    async def reachable() -> bool:
+        return True
+
+    monkeypatch.setattr(db_session, "check_database", reachable)
+    influx.ping_ok = False
+
+    response = await _request(_app(), "GET", HEALTHZ_PATH)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["database"]["ok"] is True
+    assert body["influx"] == {"ok": False, "detail": "storage_unavailable"}
+
+
+async def test_healthz_reports_a_failed_influx_bootstrap_as_degraded_storage(
+    monkeypatch: pytest.MonkeyPatch, influx: _FakeInfluxStore, idle_scheduler: Scheduler
+) -> None:
+    async def reachable() -> bool:
+        return True
+
+    monkeypatch.setattr(db_session, "check_database", reachable)
+    # The server answers a ping, but the bootstrap could not ensure the buckets or the
+    # rollup tasks: plan 0.7.4 marks storage degraded, and the store's recorded reason
+    # must not reach the body.
+    influx.bootstrap_error = "InfluxDB bucket bootstrap failed: 401 unauthorized"
+
+    response = await _request(_app(), "GET", HEALTHZ_PATH)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["database"]["ok"] is True
+    assert body["influx"] == {"ok": False, "detail": "storage_unavailable"}
+    assert "unauthorized" not in response.text
+
+
+async def test_healthz_reports_the_connected_agent_channels_and_the_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+    influx: _FakeInfluxStore,
+    idle_scheduler: Scheduler,
+    bundle: Path,
+) -> None:
+    async def reachable() -> bool:
+        return True
+
+    monkeypatch.setattr(db_session, "check_database", reachable)
+    monkeypatch.setattr(
+        main_module.hub_registry, "stats", lambda: {"connected": 3, "pending_requests": 0}
+    )
+
+    response = await _request(_app(), "GET", HEALTHZ_PATH)
+
+    body = response.json()
+    assert response.status_code == 200
+    assert body["agent_channels"] == {"ok": True, "detail": "3 connected"}
+    assert body["static_bundle"] == {"ok": True, "detail": None}
+
+
+async def test_healthz_surfaces_a_failing_job_and_never_raises(
+    monkeypatch: pytest.MonkeyPatch, influx: _FakeInfluxStore, idle_scheduler: Scheduler
+) -> None:
+    async def reachable() -> bool:
+        return True
+
+    async def broken() -> None:
+        raise RuntimeError("topology refresh failed")
+
+    monkeypatch.setattr(db_session, "check_database", reachable)
+    idle_scheduler.register(Job(name="topology", interval_seconds=0.01, tick=broken))
+    await idle_scheduler.start()
+    try:
+        await _wait_until(lambda: idle_scheduler.status()[0].last_error is not None)
+    finally:
+        await idle_scheduler.stop()
+
+    response = await _request(_app(), "GET", HEALTHZ_PATH)
+
+    assert response.status_code == 200
+    workers = response.json()["workers"]
+    assert workers["ok"] is False
+    assert workers["jobs"][0]["job"] == "topology"
+    assert "topology refresh failed" in workers["jobs"][0]["last_error"]
+
+
+async def test_healthz_never_carries_a_credential_in_any_detail(
+    monkeypatch: pytest.MonkeyPatch, idle_scheduler: Scheduler
+) -> None:
+    class _ExplodingStore:
+        async def ping(self) -> bool:
+            raise RuntimeError("postgresql+asyncpg://fleetview:hunter2@127.0.0.1:5432/fleetview")
+
+    async def unreachable() -> bool:
+        return False
+
+    monkeypatch.setattr(db_session, "check_database", unreachable)
+    monkeypatch.setattr(influx_client, "get_influx", lambda: _ExplodingStore())
+
+    response = await _request(_app(), "GET", HEALTHZ_PATH)
+
+    assert response.status_code == 503
+    assert "hunter2" not in response.text
+    assert response.json()["influx"] == {"ok": False, "detail": "storage_unavailable"}
+
+
+# -------------------------------------------------------------------------- middleware
+
+
+async def test_security_headers_are_on_the_spa_document_and_not_on_api_json(
+    bundle: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    idle_scheduler: Scheduler,
+    influx: _FakeInfluxStore,
+) -> None:
+    # Both probes are stubbed so the /healthz request opens no real PostgreSQL
+    # connection and no aiohttp session of its own.
+    async def reachable() -> bool:
+        return True
+
+    monkeypatch.setattr(db_session, "check_database", reachable)
+    app = _app()
+
+    document = await _request(app, "GET", "/")
+    health = await _request(app, "GET", HEALTHZ_PATH)
+
+    assert document.status_code == 200
+    assert health.status_code == 200
+    assert "default-src 'self'" in document.headers["content-security-policy"]
+    assert "connect-src 'self' ws: wss:" in document.headers["content-security-policy"]
+    assert "style-src 'self' 'unsafe-inline'" in document.headers["content-security-policy"]
+    assert document.headers["x-content-type-options"] == "nosniff"
+    assert document.headers["referrer-policy"] == "no-referrer"
+    assert document.headers["x-frame-options"] == "DENY"
+    assert "content-security-policy" not in health.headers
+    assert "x-frame-options" not in health.headers
+
+
+async def test_responses_carry_a_request_id_and_the_access_log_omits_the_query_string(
+    caplog: LogCaptureFixture, idle_scheduler: Scheduler
+) -> None:
+    app = create_app()
+
+    async def whoami(request: Request) -> dict[str, bool]:
+        request.state.user = SimpleNamespace(id=7)
+        return {"ok": True}
+
+    _add_probe_route(app, "/__probe__/whoami", whoami)
+
+    with caplog.at_level(logging.INFO, logger="app.main"):
+        response = await _request(app, "GET", "/__probe__/whoami?ticket=SECRET-TICKET-VALUE")
+
+    assert response.status_code == 200
+    request_id = response.headers["x-request-id"]
+    assert len(request_id) == 26
+    assert "SECRET-TICKET-VALUE" not in caplog.text
+    access = [
+        record
+        for record in caplog.records
+        if record.name == "app.main" and record.getMessage().startswith("GET ")
+    ]
+    assert len(access) == 1
+    line = access[0]
+    assert "/__probe__/whoami" in line.getMessage()
+    assert "-> 200" in line.getMessage()
+    assert "request_id=" + request_id in line.getMessage()
+    assert "principal=7" in line.getMessage()
+    assert line.principal_id == "7"
+    assert line.latency_ms >= 0.0
+
+
+def _detached_user(user_id: int) -> User:
+    """Return a mapped user row in the state ``request.state.user`` is left in on an error.
+
+    ``make_transient_to_detached`` gives the object the identity key SQLAlchemy assigns a
+    loaded row, and expiring its ``id`` attribute reproduces what the session dependency's
+    rollback does on the error path: the attribute is gone, the row is detached, and
+    reading ``user.id`` raises ``DetachedInstanceError``. The identity stays readable,
+    which is what the access log has to use.
+    """
+    user = User(
+        id=user_id,
+        email="detached@fleetview.test",
+        password_hash="not-a-password-digest",
+        role="operator",
+        is_active=True,
+    )
+    make_transient_to_detached(user)
+    sa_inspect(user)._expire_attributes(user.__dict__, ["id"])
+    return user
+
+
+async def test_the_access_log_reads_a_detached_user_whose_attributes_expired(
+    caplog: LogCaptureFixture, idle_scheduler: Scheduler
+) -> None:
+    """A failed authenticated request still answers and logs its access line.
+
+    Every authenticated error path rolls the request's session back, which expires and
+    detaches the ``users`` row ``app.api.deps.get_current_user`` stashed on
+    ``request.state.user``. Reading ``user.id`` in the access log then raised
+    ``DetachedInstanceError`` inside the middleware's ``finally``, after the response had
+    already been sent: a live uvicorn turned each 503/422/404 of an authenticated caller
+    into an ASGI error and lost the access line. The id comes from the identity the row
+    already carries, so it needs no session.
+    """
+    app = create_app()
+    user = _detached_user(7)
+    with pytest.raises(DetachedInstanceError):
+        _ = user.id
+    assert main_module._principal_id({"state": {"user": user}}) == "7"
+
+    async def denied(request: Request) -> None:
+        request.state.user = user
+        raise AppError(code=ErrorCode.agent_offline, message="agent offline", status_code=503)
+
+    _add_probe_route(app, "/__probe__/denied", denied)
+
+    with caplog.at_level(logging.INFO, logger="app.main"):
+        response = await _request(app, "GET", "/__probe__/denied")
+
+    assert response.status_code == 503
+    assert _error_body(response)["code"] == "agent_offline"
+    lines = [
+        record
+        for record in caplog.records
+        if record.name == "app.main" and "-> 503" in record.getMessage()
+    ]
+    assert len(lines) == 1
+    assert lines[0].principal_id == "7"
+
+
+async def test_cors_preflight_is_answered_for_a_configured_origin() -> None:
+    app = _app(_settings(cors_origins="https://dash.example"))
+
+    response = await _request(
+        app,
+        "OPTIONS",
+        "/api/v1/deployments",
+        headers={
+            "Origin": "https://dash.example",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "https://dash.example"
+    assert response.headers["access-control-allow-credentials"] == "true"
+    assert "GET" in response.headers["access-control-allow-methods"]
+
+
+async def test_a_real_request_carries_the_cors_origin_header_and_a_refusal_keeps_it() -> None:
+    app = _app(_settings(cors_origins="https://dash.example"))
+
+    response = await _request(
+        app, "GET", "/api/v1/deployments", headers={"Origin": "https://dash.example"}
+    )
+
+    assert response.status_code == 401
+    assert response.headers["access-control-allow-origin"] == "https://dash.example"
+
+
+async def test_no_cors_behaviour_without_configured_origins() -> None:
+    app = _app(_settings(cors_origins=""))
+
+    preflight = await _request(
+        app,
+        "OPTIONS",
+        "/api/v1/deployments",
+        headers={
+            "Origin": "https://dash.example",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    simple = await _request(
+        app, "GET", "/api/v1/deployments", headers={"Origin": "https://dash.example"}
+    )
+
+    assert "access-control-allow-origin" not in preflight.headers
+    assert "access-control-allow-origin" not in simple.headers
+
+
+# -------------------------------------------------------------------------------- SPA
+
+
+async def test_the_spa_serves_the_document_for_client_side_routes(bundle: Path) -> None:
+    app = _app()
+
+    for path in (
+        "/",
+        "/fleet",
+        "/hosts/01JQ8Z6T9K4M2X5V7B1C3D5E7H",
+        "/alerts",
+        "/topology",
+        "/uptime",
+        "/settings/nested/path",
+    ):
+        response = await _request(app, "GET", path)
+
+        assert response.status_code == 200, path
+        assert "<title>Fleetview</title>" in response.text
+        assert response.headers["cache-control"] == "no-cache"
+
+
+async def test_the_spa_serves_a_real_file_and_caches_hashed_assets_long(bundle: Path) -> None:
+    app = _app()
+
+    script = await _request(app, "GET", "/assets/index-abc123.js")
+    icon = await _request(app, "GET", "/favicon.ico")
+
+    assert script.status_code == 200
+    assert script.text == "console.log('fleetview');"
+    assert script.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert icon.status_code == 200
+    assert icon.headers["cache-control"] == "no-cache"
+
+
+async def test_the_spa_never_shadows_an_api_path_even_with_a_bundle(bundle: Path) -> None:
+    app = _app()
+
+    response = await _request(app, "GET", "/api/v1/does-not-exist")
+
+    assert response.status_code == 404
+    assert response.headers["content-type"].startswith("application/json")
+    assert _error_body(response)["code"] == "not_found"
+    assert "<title>Fleetview</title>" not in response.text
+
+
+async def test_a_path_escaping_the_bundle_serves_no_file_outside_it(bundle: Path) -> None:
+    app = _app()
+
+    response = await _request(app, "GET", "/%2e%2e/secret.txt")
+
+    assert response.status_code == 200
+    assert "outside-the-bundle" not in response.text
+    assert "<title>Fleetview</title>" in response.text
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        pytest.param("../secret.txt", id="parent-directory"),
+        pytest.param("assets/../../secret.txt", id="nested-traversal"),
+        pytest.param("/etc/passwd", id="absolute-path"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_the_bundle_file_lookup_refuses_anything_outside_the_bundle(
+    bundle: Path, relative: str
+) -> None:
+    assert main_module._bundle_file(bundle.resolve(), relative) is None
+
+
+async def test_without_a_bundle_no_spa_is_served_and_one_warning_is_logged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: LogCaptureFixture,
+    idle_scheduler: Scheduler,
+    influx: _FakeInfluxStore,
+) -> None:
+    # Both health probes are stubbed as they are in the /healthz cases: an unstubbed
+    # probe would open a real PostgreSQL connection and aiohttp session that nothing
+    # closes, leaking them into whichever test runs next.
+    async def reachable() -> bool:
+        return True
+
+    monkeypatch.setattr(db_session, "check_database", reachable)
+    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
+    app = _app()
+
+    with caplog.at_level(logging.WARNING, logger="app.main"):
+        root = await _request(app, "GET", "/")
+        route = await _request(app, "GET", "/fleet")
+        health = await _request(app, "GET", HEALTHZ_PATH)
+
+    assert root.status_code == 404
+    assert _error_body(root)["code"] == "not_found"
+    assert route.status_code == 404
+    assert health.status_code == 200
+    assert health.json()["static_bundle"]["ok"] is False
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "app.main" and "Dashboard bundle not found" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+# --------------------------------------------------------------------------- lifespan
+
+
+async def test_lifespan_keeps_the_process_up_when_postgres_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: LogCaptureFixture,
+    idle_scheduler: Scheduler,
+) -> None:
+    store = _FakeInfluxStore(ping_ok=False)
+    calls: list[str] = []
+
+    async def unreachable() -> bool:
+        return False
+
+    async def recorded(name: str) -> None:
+        calls.append(name)
+
+    monkeypatch.setattr(db_session, "check_database", unreachable)
+    monkeypatch.setattr(influx_client, "get_influx", lambda: store)
+    monkeypatch.setattr(notifications, "start", lambda: recorded("notifications-start"))
+    monkeypatch.setattr(notifications, "stop", lambda: recorded("notifications-stop"))
+    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
+
+    app = create_app(_settings())
+    with caplog.at_level(logging.WARNING, logger="app.main"):
+        async with app.router.lifespan_context(app):
+            response = await _request(app, "GET", HEALTHZ_PATH)
+            assert response.status_code == 503
+            assert app.state.settings is not None
+
+    assert response.json()["database"]["ok"] is False
+    assert store.bucket_calls == 1
+    assert store.task_calls == 1
+    assert store.close_calls == 1
+    assert calls == ["notifications-stop"]
+    assert "PostgreSQL is unreachable at startup" in caplog.text
+
+
+async def test_lifespan_starts_the_database_dependent_steps_when_postgres_answers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    idle_scheduler: Scheduler,
+) -> None:
+    store = _FakeInfluxStore()
+    calls: list[str] = []
+
+    async def reachable() -> bool:
+        return True
+
+    async def recorded(name: str) -> None:
+        calls.append(name)
+
+    monkeypatch.setattr(db_session, "check_database", reachable)
+    monkeypatch.setattr(influx_client, "get_influx", lambda: store)
+    monkeypatch.setattr(notifications, "start", lambda: recorded("notifications-start"))
+    monkeypatch.setattr(notifications, "stop", lambda: recorded("notifications-stop"))
+    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
+
+    app = create_app(_settings())
+    async with app.router.lifespan_context(app):
+        pass
+
+    assert calls == ["notifications-start", "notifications-stop"]
+    assert store.close_calls == 1
+
+
+async def test_lifespan_shutdown_is_bounded_and_still_runs_the_later_steps(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: LogCaptureFixture,
+    idle_scheduler: Scheduler,
+) -> None:
+    class _HangingStore(_FakeInfluxStore):
+        async def close(self) -> None:
+            await asyncio.Event().wait()
+
+    store = _HangingStore()
+    disposed: list[str] = []
+
+    async def reachable() -> bool:
+        return True
+
+    async def dispose() -> None:
+        disposed.append("dispose")
+
+    monkeypatch.setattr(db_session, "check_database", reachable)
+    monkeypatch.setattr(influx_client, "get_influx", lambda: store)
+    monkeypatch.setattr(notifications, "start", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(notifications, "stop", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(db_session, "dispose_engine", dispose)
+    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
+    monkeypatch.setattr(main_module, "SHUTDOWN_BUDGET_SECONDS", 2.0)
+    monkeypatch.setattr(main_module, "SHUTDOWN_STEP_SECONDS", 0.2)
+
+    app = create_app(_settings())
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="app.main"):
+        async with app.router.lifespan_context(app):
+            pass
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.5
+    assert disposed == ["dispose"]
+    assert "did not finish within its share of the budget" in caplog.text
+    await asyncio.sleep(0)

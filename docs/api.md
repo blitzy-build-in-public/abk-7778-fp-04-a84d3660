@@ -493,7 +493,9 @@ request_id}` and answers `{deployment_id, status}`. `request_id` is required —
 [Additive contract members](#additive-contract-members): it is the idempotency key.
 `POST /api/v1/deployments/{id}/rollback` takes `RollbackRequest` `{request_id?}` (the body
 may be omitted or empty) and answers `{deployment_id}`; when `request_id` is absent the
-backend derives `rollback:<id>`. Idempotency is recorded in `job_runs` with
+backend derives one deterministically from `rollback:<id>`
+(`app.services.deployments.rollback_request_id`), so two bodyless clicks on one deployment
+produce one rollback. Idempotency is recorded in `job_runs` with
 `job='deployment'` and `run_key=<request_id>` — a retried request with the same key cannot
 restart a service twice, and no request id is stored on the `deployments` row.
 
@@ -670,8 +672,13 @@ token. Heartbeats and close codes are fixed per surface:
 
 The deployment progress socket, `WS /api/v1/deployments/{id}/stream` (`operator+`, in the
 endpoint table above), carries `{type: "output", line, stream: "stdout"|"stderr"}` and
-`{type: "status", status, to_sha?}` frames. The plan fixes no heartbeat, close-code list
-or ticket `resource` for it, so none is stated here.
+`{type: "status", status, to_sha?}` frames. The plan fixes no ticket `resource` for it, so
+it authenticates with a ticket minted for `resource: "stream"` and re-checks the `operator`
+role at the handshake — a viewer's ticket is refused `4403`. A missing, spent or expired
+ticket is refused `4401`; an id that names no deployment closes the accepted socket with
+`4404`; the socket closes `1000` after the terminal `status` frame. Its heartbeat is the
+server's protocol-level WebSocket ping every 20 s, so no frame beyond the two above is
+ever sent.
 
 ### `/api/v1/stream` envelopes
 

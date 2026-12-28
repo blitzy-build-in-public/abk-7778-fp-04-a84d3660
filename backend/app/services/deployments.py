@@ -123,6 +123,7 @@ __all__ = [
     "list_deployments",
     "reset_deployments_state",
     "rollback",
+    "rollback_request_id",
     "rollback_target",
     "running_deployments",
     "start_deploy",
@@ -226,6 +227,12 @@ _REASON_NO_PREVIOUS_REVISION: Final[str] = "no_previous_revision"
 # The rule statements this module raises. Each names the rule that failed and
 # interpolates nothing the caller sent.
 _REF_RULE: Final[str] = "a deployment request needs a valid host, target, revision and request id"
+
+# The prefix of the idempotency key the service derives for a bodyless rollback
+# (:func:`rollback_request_id`), and the stand-in key used only to validate the ids of
+# such a call: a value the request-id rule accepts, standing where the derived key sits.
+_ROLLBACK_KEY_PREFIX: Final[str] = "rollback:"
+_STAND_IN_KEY: Final[str] = "0" * 26
 _TARGET_NOT_ON_HOST_RULE: Final[str] = "deployment target does not belong to this host"
 _NO_PREVIOUS_REVISION_RULE: Final[str] = "no previous revision recorded"
 _AGENT_OFFLINE_RULE: Final[str] = "agent offline"
@@ -789,28 +796,54 @@ async def _refuse(
 
 
 def _validate_request(
-    host_id: str, target_id: int, validated_ref: str | None, request_id: str
+    host_id: str,
+    target_id: int,
+    validated_ref: str | None,
+    request_id: str,
+    *,
+    server_derived: bool = False,
 ) -> None:
     """Validate the request id and the ids it names through the request contract.
 
     ``DeploymentCreate`` is the published shape of a deploy request and carries the
-    one definition of the idempotency key: a 26-character ULID or a UUID v4, nothing
-    else. Reusing it here means the service cannot accept a key the API would refuse
-    — and a free-form request id can reach neither ``job_runs.run_key`` nor a frame.
-    The revision has already been validated, so the only field left that can fail is
-    the request id (or an id that is not an id at all).
+    one definition of the idempotency key for a key a caller sent: a 26-character ULID
+    or a UUID v4, nothing else. Reusing it here means the service cannot accept a key
+    the API would refuse — and a free-form request id can reach neither
+    ``job_runs.run_key`` nor a frame. The revision has already been validated, so the
+    only field left that can fail is the request id (or an id that is not an id at
+    all).
+
+    ``server_derived`` marks the one key the service builds itself:
+    :func:`rollback_request_id` for a bodyless rollback. Nobody sent it, so the
+    caller's key rule does not apply to it — the rollback path has already checked
+    that it is the derived key of the deployment being reversed — and the ids are
+    validated under a stand-in key the rule accepts.
     """
     try:
         DeploymentCreate(
             host_id=host_id,
             target_id=target_id,
             ref=validated_ref,
-            request_id=request_id,
+            request_id=_STAND_IN_KEY if server_derived else request_id,
         )
     except ValidationError as error:
         raise AppError(
             code=ErrorCode.validation_error, message=_REF_RULE, status_code=400
         ) from error
+
+
+def rollback_request_id(deployment_id: int) -> str:
+    """Return the idempotency key a bodyless rollback of ``deployment_id`` carries.
+
+    Plan 0.7.3 publishes ``POST /api/v1/deployments/{id}/rollback`` with no body at
+    all, while plan 0.4.2 makes a rollback idempotent per request id: the API derives
+    the key from the deployment it reverses, ``rollback:<deployment_id>``, so two
+    clicks on one deployment claim one ``job_runs`` row and the second answers the
+    rollback the first created. This is the single definition of that key; the route
+    hands it to :func:`rollback` when a client sends none, and :func:`rollback` accepts
+    it for the deployment it names and for no other.
+    """
+    return f"{_ROLLBACK_KEY_PREFIX}{deployment_id}"
 
 
 # --------------------------------------------------------------------- idempotency
@@ -1426,7 +1459,13 @@ async def rollback(
             ),
         )
     try:
-        _validate_request(host_id, target_id, target_sha, request_id)
+        _validate_request(
+            host_id,
+            target_id,
+            target_sha,
+            request_id,
+            server_derived=request_id == rollback_request_id(deployment_id),
+        )
     except AppError as error:
         await _refuse(
             session,

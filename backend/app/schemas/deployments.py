@@ -63,6 +63,7 @@ __all__ = [
     "DeploymentStreamFrame",
     "DeploymentTargetCreate",
     "DeploymentTargetRead",
+    "DeploymentTargetResponse",
     "RollbackRequest",
     "RollbackResponse",
     "ServiceKind",
@@ -247,6 +248,21 @@ class DeploymentTargetRead(BaseModel):
     service_kind: ServiceKind
     service_name: str
     compose_file: str | None = None
+
+
+class DeploymentTargetResponse(BaseModel):
+    """Response of ``POST /api/v1/hosts/{id}/deployment-targets``: the target under ``target``.
+
+    Plan 0.7.3 publishes the create as ``{target}`` — the wrapper the API's other
+    single-object write responses use — so the stored target is nested under that
+    key instead of returned flat. The wrapper adds no field: ``target`` is the same
+    :class:`DeploymentTargetRead` the list route returns, so the created row reads
+    back exactly as the next ``GET`` reports it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    target: DeploymentTargetRead
 
 
 class DeploymentCreate(BaseModel):

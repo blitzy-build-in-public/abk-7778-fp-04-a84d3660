@@ -67,7 +67,11 @@ Every answer is JSON with ``Content-Type: application/json; charset=utf-8`` and
 an accurate ``Content-Length``; no HTML error page is ever sent.  Error bodies
 are ``{"ok": false, "error": "<code>"}`` with an optional ``"detail"``; the
 codes are ``not_found``, ``method_not_allowed``, ``invalid_mode``,
-``payload_too_large``, ``forced_failure`` and ``ratelimited``.
+``payload_too_large``, ``forced_failure`` and ``ratelimited``.  A webhook POST
+or ``POST /_mode`` whose body is not framed by either ``Content-Length`` or a
+chunked ``Transfer-Encoding`` is read as empty, and its connection is closed
+after the answer, so bytes the client still sends can never be parsed as the
+next request on it.
 
 The fail switch (``POST /_mode``)
 ---------------------------------
@@ -580,6 +584,12 @@ class StubHandler(BaseHTTPRequestHandler):
         Returns (body, None) on success, or (b"", (status, payload)) when the body
         cannot be read within the cap.  An oversized body is refused before a byte
         of it is read, which is what keeps this receiver's memory bounded.
+
+        Every framing this method cannot read or bound closes the connection, the
+        unframed case included: a body with neither Content-Length nor a chunked
+        Transfer-Encoding is empty, and anything a client still sends after the
+        header block would otherwise be parsed as the next request on a kept-alive
+        connection.
         """
         raw_length = self.headers.get("Content-Length")
         transfer_encoding = self.headers.get("Transfer-Encoding", "").lower()
@@ -599,6 +609,10 @@ class StubHandler(BaseHTTPRequestHandler):
             return self._read_chunked()
 
         if raw_length is None:
+            # Nothing frames this body, so it is empty - but closing after the
+            # answer keeps any bytes the client still sends from being parsed as
+            # the next request on this connection.
+            self.close_connection = True
             return b"", None
 
         try:

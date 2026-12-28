@@ -47,6 +47,14 @@ state/
 **/*.out
 agent/fleetview-agent
 
+# Tests - no build stage runs or serves the Python test suites: the backend image
+# installs requirements.txt only and the e2e suite runs from the host or the CI
+# runner against the composed stack. fixtures/ and the Go *_test.go sources stay
+# in the context on purpose: deploy/simhost reads fixtures/ and the agent stage
+# compiles its tests.
+tests/
+backend/tests/
+
 # Local run output
 **/*.log
 

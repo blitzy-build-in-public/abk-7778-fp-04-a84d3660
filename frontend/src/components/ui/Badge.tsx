@@ -70,7 +70,7 @@ function filledSurface(backgroundColor: string): CSSProperties {
 }
 
 /*
- * BLITZY [A11Y]: the label `colors.text` (#e2e8f0) at `fontSizes.xs` (12px) on
+ * A11Y: the label `colors.text` (#e2e8f0) at `fontSizes.xs` (12px) on
  * the `success` (#15803d) and `warning` (#b45309) fills measures 4.07:1, below
  * the 4.5:1 WCAG AA minimum for normal-size text; `critical` measures 5.25:1
  * and `neutral` 6.15:1 and pass. The token values are the design source (AAP

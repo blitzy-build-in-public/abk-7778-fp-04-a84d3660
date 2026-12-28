@@ -50,6 +50,38 @@ const (
 // OpenSpool discards that tail instead of parsing a truncated report.
 var spoolNewline = []byte{'\n'}
 
+// spoolFile is the handle the spool does its record I/O through. *os.File satisfies it. The
+// interface exists because the failures that decide whether a half-written record survives —
+// a short write, a write that fails after part of the payload landed, a Close or Truncate
+// that reports an error — cannot be produced through the os package on a healthy
+// filesystem, so the rollback and commit paths would otherwise rest on inspection alone.
+type spoolFile interface {
+	io.Reader
+	io.Writer
+	io.Closer
+	Truncate(size int64) error
+}
+
+// spoolFilesystem is the set of filesystem operations whose failure the spool has to handle.
+// A test replaces one field for the duration of its case and restores the whole value
+// afterwards; production never assigns it.
+type spoolFilesystem struct {
+	openFile func(name string, flag int, perm os.FileMode) (spoolFile, error)
+	rename   func(oldpath, newpath string) error
+	remove   func(name string) error
+}
+
+// spoolFS is what the spool runs those calls through. It holds the os package's own
+// functions, so outside a test the spool performs os.OpenFile, os.Rename and os.Remove
+// exactly as it would without the seam.
+var spoolFS = spoolFilesystem{
+	openFile: func(name string, flag int, perm os.FileMode) (spoolFile, error) {
+		return os.OpenFile(name, flag, perm)
+	},
+	rename: os.Rename,
+	remove: os.Remove,
+}
+
 // Spool is the agent's bounded queue of undelivered reports, kept on disk as NDJSON:
 // <dir>/spool.ndjson holds one JSON report per line and <dir>/spool_dropped holds the
 // number of reports dropped to stay within the cap.
@@ -120,7 +152,7 @@ func OpenSpool(dir string, maxBytes int64) (*Spool, error) {
 // rewrite leaves only the temporary file behind, because a rewrite becomes visible by rename
 // and the live file is still the previous version.
 func (s *Spool) recoverRecords() error {
-	f, err := os.OpenFile(s.recordsPath, os.O_RDWR|os.O_CREATE, spoolFileMode)
+	f, err := spoolFS.openFile(s.recordsPath, os.O_RDWR|os.O_CREATE, spoolFileMode)
 	if err != nil {
 		return fmt.Errorf("spool open: create records file: %w", err)
 	}
@@ -230,7 +262,7 @@ func (s *Spool) Append(batch []byte) error {
 // appendLocked takes the plain path: one append-mode open and one write of the record with
 // its terminator, which is all that is needed while the spool has room.
 func (s *Spool) appendLocked(batch []byte) error {
-	f, err := os.OpenFile(s.recordsPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, spoolFileMode)
+	f, err := spoolFS.openFile(s.recordsPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, spoolFileMode)
 	if err != nil {
 		return fmt.Errorf("spool append: open records: %w", err)
 	}
@@ -273,7 +305,7 @@ func (s *Spool) peekLocked(max int) ([][]byte, error) {
 	if max <= 0 || s.count == 0 {
 		return nil, nil
 	}
-	f, err := os.Open(s.recordsPath)
+	f, err := spoolFS.openFile(s.recordsPath, os.O_RDONLY, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -397,7 +429,7 @@ func (s *Spool) AckDropped(n int64) error {
 // oldest skip records are dropped and every remaining well-formed record is copied byte for
 // byte. It returns the new size and record count. The caller holds s.mu.
 func (s *Spool) rewrite(skip int) (size int64, count int, err error) {
-	src, err := os.Open(s.recordsPath)
+	src, err := spoolFS.openFile(s.recordsPath, os.O_RDONLY, 0)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return 0, 0, fmt.Errorf("open records: %w", err)
@@ -445,7 +477,7 @@ func (s *Spool) rewrite(skip int) (size int64, count int, err error) {
 // already established that the record fits in an empty spool, so dropping every record
 // always frees enough.
 func (s *Spool) rewriteDroppingFront(freeBytes int64, appendRecord []byte) (size int64, count int, dropped int, err error) {
-	src, err := os.Open(s.recordsPath)
+	src, err := spoolFS.openFile(s.recordsPath, os.O_RDONLY, 0)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return 0, 0, 0, fmt.Errorf("open records: %w", err)
@@ -505,8 +537,8 @@ func (s *Spool) persistDropped() error {
 	if err := os.WriteFile(tmp, data, spoolFileMode); err != nil {
 		return fmt.Errorf("write drop counter: %w", err)
 	}
-	if err := os.Rename(tmp, s.droppedPath); err != nil {
-		if rerr := os.Remove(tmp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+	if err := spoolFS.rename(tmp, s.droppedPath); err != nil {
+		if rerr := spoolFS.remove(tmp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			return fmt.Errorf("replace drop counter: %w (cleanup: %v)", err, rerr)
 		}
 		return fmt.Errorf("replace drop counter: %w", err)
@@ -545,7 +577,7 @@ func (s *Spool) loadDropped() error {
 func (s *Spool) removeStaleTemps() {
 	for _, name := range []string{spoolRecordsTemp, spoolDroppedTemp} {
 		path := filepath.Join(s.dir, name)
-		err := os.Remove(path)
+		err := spoolFS.remove(path)
 		switch {
 		case err == nil:
 			slog.Warn("spool: removed a temporary file left by an interrupted rewrite", "path", path)
@@ -660,12 +692,12 @@ func readRecord(r *bufio.Reader) (recordRead, error) {
 // kill at any moment leaves either the old file or the new one, never a mixture.
 type spoolTemp struct {
 	path string
-	f    *os.File
+	f    spoolFile
 }
 
 func createSpoolTemp(dir string) (*spoolTemp, error) {
 	path := filepath.Join(dir, spoolRecordsTemp)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, spoolFileMode)
+	f, err := spoolFS.openFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, spoolFileMode)
 	if err != nil {
 		return nil, fmt.Errorf("create temporary records file: %w", err)
 	}
@@ -688,11 +720,11 @@ func (t *spoolTemp) writeRecord(line []byte) error {
 // file so a failed rewrite leaves no debris beside the live records file.
 func (t *spoolTemp) commit(dst string) error {
 	if err := t.f.Close(); err != nil {
-		_ = os.Remove(t.path)
+		_ = spoolFS.remove(t.path)
 		return fmt.Errorf("close temporary records file: %w", err)
 	}
-	if err := os.Rename(t.path, dst); err != nil {
-		_ = os.Remove(t.path)
+	if err := spoolFS.rename(t.path, dst); err != nil {
+		_ = spoolFS.remove(t.path)
 		return fmt.Errorf("rename temporary records file into place: %w", err)
 	}
 	return nil
@@ -702,5 +734,5 @@ func (t *spoolTemp) commit(dst string) error {
 // already reporting the error that brought it here.
 func (t *spoolTemp) discard() {
 	_ = t.f.Close()
-	_ = os.Remove(t.path)
+	_ = spoolFS.remove(t.path)
 }

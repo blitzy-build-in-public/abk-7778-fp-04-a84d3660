@@ -6,6 +6,17 @@
 # clean and one commit behind origin/main. So the first deploy is a real forward
 # move to commit 2 and a rollback returns to commit 1; starting from a plain copy
 # of the remote (HEAD already at commit 2) would leave both no-ops.
+#
+# Usage: seed-repo.sh [--help]. It takes no other argument, and an unknown one
+# exits 2 instead of running the rebuild it was probably not asking for.
+#
+# Two effects fall outside the fixture trees. Each run holds an exclusive lock
+# on /srv/.seed-repo.lock so two runs cannot rebuild the same fixture at once.
+# A run that builds the fixture writes safe.directory entries for /srv/app and
+# /srv/git/demo.git into $HOME/.gitconfig (HOME=/root in the image): the agent's
+# later `git -C /srv/app ...` calls pass no -c safe.directory, and git honours
+# safe.directory only in protected config — system, global or command scope —
+# so the exemption cannot be scoped to a file inside the fixture tree.
 set -euo pipefail
 
 readonly LOG_PREFIX="${FLEETVIEW_HOST_NAME:-seed-repo}"
@@ -14,8 +25,25 @@ readonly SRV_ROOT="/srv"
 readonly REMOTE_DIR="${SRV_ROOT}/git/demo.git"
 readonly APP_DIR="${SRV_ROOT}/app"
 readonly COMPOSE_FILE="${APP_DIR}/docker-compose.yml"
+readonly LOCK_FILE="${SRV_ROOT}/.seed-repo.lock"
 
 log() { printf '[%s] %s\n' "$LOG_PREFIX" "$*"; }
+
+usage() {
+  cat <<'EOF'
+Usage: seed-repo.sh [--help]
+
+Create the deterministic two-commit git fixture the simulated hosts deploy
+from: bare remote /srv/git/demo.git on main at commit 2, checkout /srv/app on
+main at commit 1 with a clean tree, one commit behind origin/main. Takes no
+argument; re-running against a complete fixture changes nothing.
+
+  -h, --help  print this help and exit
+
+A run that builds the fixture adds safe.directory entries for both fixture
+paths to $HOME/.gitconfig; every run holds /srv/.seed-repo.lock while it works.
+EOF
+}
 
 # Determinism: no host git config leaks in, identity and dates are fixed, so both
 # commits hash identically in every image build and every test run.
@@ -77,7 +105,31 @@ MD
 }
 
 main() {
-  local commit1 commit2 head origin_main
+  local arg commit1 commit2 head origin_main path
+
+  for arg in "$@"; do
+    case "$arg" in
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *)
+        printf '[%s] unknown argument: %s\n' "$LOG_PREFIX" "$arg" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  # Two concurrent runs would both remove and re-initialise the same two trees
+  # and leave a mixed fixture, so the lock is taken before anything reads the
+  # fixture, and is released when this process exits.
+  mkdir -p "$SRV_ROOT"
+  exec {lock_fd}>"$LOCK_FILE"
+  if ! flock --nonblock "$lock_fd"; then
+    printf '[%s] another run holds %s; refusing to touch the fixture\n' "$LOG_PREFIX" "$LOCK_FILE" >&2
+    exit 1
+  fi
 
   if fixture_complete; then
     log "fixture already present (HEAD=$(gitf -C "$APP_DIR" rev-parse HEAD) origin/main=$(gitf -C "$APP_DIR" rev-parse origin/main))"
@@ -123,9 +175,13 @@ main() {
 
   # Later `git -C /srv/app ...` runs by the agent must not be refused for
   # ownership. --global writes $HOME/.gitconfig, so the /dev/null override is
-  # dropped for these two calls or the write would go to /dev/null.
-  env -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM git config --global --add safe.directory "$APP_DIR"
-  env -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM git config --global --add safe.directory "$REMOTE_DIR"
+  # dropped for these two calls or the write would go to /dev/null. --replace-all
+  # with the exact path as the value-pattern adds the entry once, collapses any
+  # duplicate an older run appended, and leaves other entries untouched.
+  for path in "$APP_DIR" "$REMOTE_DIR"; do
+    env -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM \
+      git config --global --replace-all safe.directory "$path" "^${path//./\\.}$"
+  done
   chmod -R a+rX "$SRV_ROOT"
 
   building=0

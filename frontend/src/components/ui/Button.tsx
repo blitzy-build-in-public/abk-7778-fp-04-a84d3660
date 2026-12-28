@@ -77,14 +77,14 @@ interface VariantTone {
 }
 
 /*
- * BLITZY [DESIGN_SYSTEM_GAP]: theme.ts exports one tone per hue and no
- * hover/pressed step, so `secondary` and `ghost` step to existing neutral
- * tokens while `primary` and `danger` derive their hover and pressed shades
- * from their own token with color-mix() — every colour still resolves to a
- * theme token, and no literal is written here.
- * BLITZY [A11Y]: colors.text on colors.primary computes 4.2:1, below the WCAG
- * AA 4.5:1 guidance for normal text; the palette carries no on-primary token,
- * so the pair is kept as the design layer defines it for designer review.
+ * DESIGN_SYSTEM_GAP: theme.ts exports one tone per hue and no hover/pressed
+ * step, so `secondary` and `ghost` step to existing neutral tokens while
+ * `primary` and `danger` derive their hover and pressed shades from their own
+ * token with color-mix() — every colour still resolves to a theme token, and
+ * no literal is written here.
+ * A11Y: colors.text on colors.primary computes 4.2:1, below the WCAG AA 4.5:1
+ * guidance for normal text; the palette carries no on-primary token, so the
+ * pair is kept as the design layer defines it for designer review.
  */
 const VARIANT_TONES: Record<ButtonVariant, VariantTone> = {
   primary: {
@@ -149,13 +149,18 @@ const REASON_STYLE: CSSProperties = {
   maxWidth: '100%',
 };
 
-/** Static busy marker: no keyframes or animation exist in the design layer. */
+/**
+ * Static busy marker: no keyframes or animation exist in the design layer.
+ * The largest radius token rounds the square box into a circle — the browser
+ * scales the corners down to half the box, as it does for a percentage radius
+ * — so the dot carries no radius literal of its own (plan 0.6.5).
+ */
 const BUSY_MARKER_STYLE: CSSProperties = {
   display: 'inline-block',
   inlineSize: space[2],
   blockSize: space[2],
   flex: 'none',
-  borderRadius: '50%',
+  borderRadius: radii.lg,
   backgroundColor: 'currentColor',
 };
 
@@ -213,7 +218,7 @@ export function Button({
     backgroundColor: resolveBackground(tone, interactive, hovered, pressed),
     color: tone.color,
     cursor: interactive ? 'pointer' : 'not-allowed',
-    // BLITZY [DESIGN_SYSTEM_GAP]: theme.ts has no disabled-state tone, so the
+    // DESIGN_SYSTEM_GAP: theme.ts has no disabled-state tone, so the
     // resting palette is dimmed with an opacity scalar rather than a new
     // colour. A loading button keeps full strength: its busy marker carries
     // the state.

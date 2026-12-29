@@ -35,7 +35,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
-from types import SimpleNamespace
+from types import SimpleNamespace, TracebackType
 from typing import Any
 
 import pytest
@@ -67,6 +67,12 @@ def _fresh_hub() -> Iterator[None]:
     realtime.reset_hub()
     yield
     realtime.reset_hub()
+
+
+@pytest.fixture(autouse=True)
+def _unreconciled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first-tick reconcile flag is module state too: every test starts unreconciled."""
+    monkeypatch.setattr(liveness, "_reconciled", False)
 
 
 # ------------------------------------------------------------------------------- fakes
@@ -102,31 +108,66 @@ class _Result:
         return _Scalars(self._hosts)
 
 
+class _Savepoint:
+    """The context manager ``AsyncSession.begin_nested()`` returns, and what it counts.
+
+    A savepoint is recorded on entry so a test can assert that the two paths that write
+    are the only ones that take one — a tick that changes nothing must add no round trip.
+    On an exception it restores the statuses the fake's hosts held when it opened, which
+    is what SQLAlchemy's nested rollback does to the objects modified inside a savepoint.
+    """
+
+    def __init__(self, session: _FakeSession) -> None:
+        self._session = session
+        self._statuses: dict[str, str] = {}
+
+    async def __aenter__(self) -> None:
+        self._session.savepoints += 1
+        self._statuses = {host.id: host.status for host in self._session.hosts}
+        return None
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool:
+        if exc_type is not None:
+            for host in self._session.hosts:
+                host.status = self._statuses.get(host.id, host.status)
+        return False
+
+
 class _FakeSession:
     """A transaction-free stand-in for ``AsyncSession``.
 
     It answers the sweep's one SELECT from the hosts it holds, applying the same
-    status and NULL filter PostgreSQL applies, and records every statement and flush
+    status and NULL filter PostgreSQL applies and the same ``last_report_at, id``
+    ordering the statement asks for, and records every statement, savepoint and flush
     so a test can assert what the tick wrote and what it left alone.
     """
 
     def __init__(self, *hosts: _HostRow) -> None:
-        self._hosts = list(hosts)
+        self.hosts = list(hosts)
         self.executed: list[Any] = []
         self.flushes = 0
+        self.savepoints = 0
 
     async def execute(self, statement: Any) -> _Result:
         self.executed.append(statement)
         candidates = sorted(
             (
                 host
-                for host in self._hosts
+                for host in self.hosts
                 if host.status in (HostStatus.up.value, HostStatus.degraded.value)
                 and host.last_report_at is not None
             ),
-            key=lambda host: host.id,
+            key=lambda host: (host.last_report_at, host.id),
         )
         return _Result(candidates)
+
+    def begin_nested(self) -> _Savepoint:
+        return _Savepoint(self)
 
     async def flush(self) -> None:
         self.flushes += 1
@@ -316,9 +357,7 @@ async def test_a_host_without_a_positive_interval_falls_back_to_the_30_second_de
 # --------------------------------------------------------------------- candidate filter
 
 
-async def test_the_candidate_query_selects_only_reporting_up_or_degraded_hosts_in_id_order() -> (
-    None
-):
+async def test_the_candidate_query_selects_reporting_up_or_degraded_hosts_stalest_first() -> None:
     session = _FakeSession()
 
     await liveness.sweep(session, now=NOW)
@@ -330,7 +369,10 @@ async def test_the_candidate_query_selects_only_reporting_up_or_degraded_hosts_i
     assert "FROM hosts" in sql
     assert "hosts.status IN ('up', 'degraded')" in sql
     assert "hosts.last_report_at IS NOT NULL" in sql
-    assert sql.rstrip().endswith("ORDER BY hosts.id")
+    # The plan's ix_hosts_last_report_at index serves this ordering, and stalest-first is
+    # what keeps the candidate bound from starving a host with a high id.
+    assert "ORDER BY hosts.last_report_at ASC, hosts.id ASC" in sql
+    assert sql.rstrip().endswith("LIMIT 2000")
     # Host.labels is selectin-loaded on the model; the sweep reads no relationship.
     assert "host_labels" not in sql
 
@@ -440,10 +482,10 @@ async def test_each_transition_logs_one_info_line_naming_the_host_state_age_and_
     records = [record for record in caplog.records if record.name == "app.workers.liveness"]
     assert [record.levelno for record in records] == [logging.INFO, logging.INFO]
     assert [record.getMessage() for record in records] == [
-        f"liveness transition: host_id={HOST_A} status=degraded "
-        "age_seconds=50.000 interval_seconds=30.0",
         f"liveness transition: host_id={HOST_B} status=down "
         "age_seconds=200.000 interval_seconds=60.0",
+        f"liveness transition: host_id={HOST_A} status=degraded "
+        "age_seconds=50.000 interval_seconds=30.0",
     ]
 
 
@@ -546,8 +588,27 @@ async def test_the_sweep_delegates_down_to_uptime_and_touches_no_interval_or_ale
 # ---------------------------------------------------------------------------------- run
 
 
+@pytest.fixture
+def reconciles(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Replace ``liveness.reconcile`` with a recorder, so ``run`` needs no database.
+
+    The repair itself belongs to ``app.services.uptime`` and is exercised against
+    PostgreSQL; what is asserted here is that ``run`` asks for it once per process and
+    hands it the tick's session.
+    """
+    sessions: list[object] = []
+
+    async def _reconcile(session: object) -> None:
+        sessions.append(session)
+        return None
+
+    monkeypatch.setattr(liveness, "reconcile", _reconcile)
+    return sessions
+
+
 async def test_run_opens_one_session_through_session_scope_and_passes_the_clock(
     monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
 ) -> None:
     session = SimpleNamespace(name="worker-session")
     entered: list[str] = []
@@ -578,6 +639,7 @@ async def test_run_opens_one_session_through_session_scope_and_passes_the_clock(
 
 async def test_run_without_a_clock_reads_the_wall_clock_in_utc(
     monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
 ) -> None:
     seen: list[datetime | None] = []
 
@@ -604,7 +666,119 @@ async def test_run_without_a_clock_reads_the_wall_clock_in_utc(
     assert before <= passed <= after
 
 
-async def test_a_failing_sweep_propagates_out_of_run(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_run_reconciles_the_inherited_intervals_once_and_only_on_the_first_tick(
+    monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
+) -> None:
+    session = SimpleNamespace(name="worker-session")
+    order: list[str] = []
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[SimpleNamespace]:
+        yield session
+
+    async def _reconcile(inner: object) -> None:
+        order.append("reconcile")
+        reconciles.append(inner)
+        return None
+
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        order.append("sweep")
+        return SweepReport()
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "reconcile", _reconcile)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    await liveness.run(now=NOW)
+    await liveness.run(now=NOW + timedelta(seconds=15))
+
+    # Repair runs before the first classification, on the tick's own session, and never
+    # again: a fleet is reconciled once per process, not once per tick.
+    assert order == ["reconcile", "sweep", "sweep"]
+    assert reconciles == [session]
+
+
+async def test_a_failing_reconcile_is_not_retried_on_every_later_tick(
+    monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
+) -> None:
+    attempts: list[object] = []
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[object]:
+        yield object()
+
+    async def _reconcile(inner: object) -> None:
+        attempts.append(inner)
+        raise RuntimeError("the host_status_events table is unreachable")
+
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        return SweepReport()
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "reconcile", _reconcile)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    with pytest.raises(RuntimeError, match="host_status_events table is unreachable"):
+        await liveness.run(now=NOW)
+    # The flag was claimed before the call, so the next tick sweeps instead of failing
+    # on the same repair for the life of the process.
+    assert await liveness.run(now=NOW + timedelta(seconds=15)) == SweepReport()
+    assert len(attempts) == 1
+
+
+async def test_a_tick_that_changed_something_logs_one_summary_line(
+    monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        return SweepReport(degraded=(HOST_A,), down=(HOST_B, HOST_C))
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[object]:
+        yield object()
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    caplog.set_level(logging.INFO, logger="app.workers.liveness")
+    await liveness.run(now=NOW)
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.workers.liveness" and record.levelno == logging.INFO
+    ]
+    assert messages == ["liveness sweep: degraded=1 down=2"]
+
+
+async def test_a_tick_that_changed_nothing_logs_no_summary_line(
+    monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        return SweepReport()
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[object]:
+        yield object()
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    caplog.set_level(logging.DEBUG, logger="app.workers.liveness")
+    await liveness.run(now=NOW)
+
+    assert [record.name for record in caplog.records] == []
+
+
+async def test_a_failing_sweep_propagates_out_of_run(
+    monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
+) -> None:
     @asynccontextmanager
     async def _scope() -> AsyncIterator[object]:
         yield object()
@@ -617,3 +791,81 @@ async def test_a_failing_sweep_propagates_out_of_run(monkeypatch: pytest.MonkeyP
 
     with pytest.raises(RuntimeError, match="the hosts table is unreachable"):
         await liveness.run(now=NOW)
+
+
+# ------------------------------------------------------------------- failure isolation
+
+
+async def test_a_host_whose_transition_raises_does_not_stop_the_rest_of_the_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # HOST_A is the stalest, so it is classified first and its failure cannot be mistaken
+    # for the sweep never reaching HOST_B.
+    failing = _HostRow(
+        id=HOST_A, status=HostStatus.up.value, last_report_at=NOW - timedelta(seconds=200)
+    )
+    degraded_host = _HostRow(
+        id=HOST_B, status=HostStatus.up.value, last_report_at=NOW - timedelta(seconds=50)
+    )
+    session = _FakeSession(failing, degraded_host)
+
+    async def _mark_down(
+        inner: object,
+        host: _HostRow,
+        reason: str,
+        at: datetime | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        raise RuntimeError(
+            "could not update host_status_events through "
+            "postgresql://fleetview:REDACTED_DSN_PASSWORD@db.invalid:5432/fleetview"
+        )
+
+    monkeypatch.setattr(uptime, "mark_down", _mark_down)
+
+    caplog.set_level(logging.DEBUG, logger="app.workers.liveness")
+    report = await liveness.sweep(session, now=NOW)
+
+    assert report == SweepReport(degraded=(HOST_B,), down=())
+    assert degraded_host.status == HostStatus.degraded.value
+    assert failing.status == HostStatus.up.value
+    # One savepoint per attempted transition: the failed down path and the degraded one.
+    assert session.savepoints == 2
+    messages = [
+        record.getMessage() for record in caplog.records if record.name == "app.workers.liveness"
+    ]
+    assert any("liveness transition failed: host_id=" in text for text in messages)
+    assert any("failed=1 of 2 reporting host(s)" in text for text in messages)
+    # The driver message is redacted on its way to the log, so a DSN credential cannot
+    # reach a log line through a failed transition.
+    assert not any("REDACTED_DSN_PASSWORD" in text for text in messages)
+    assert any("postgresql://fleetview:***@db.invalid:5432/fleetview" in text for text in messages)
+
+
+async def test_a_failed_savepoint_leaves_no_state_change_announced() -> None:
+    subscriber = await _fleet_subscriber()
+    host = _HostRow(
+        id=HOST_A, status=HostStatus.up.value, last_report_at=NOW - timedelta(seconds=50)
+    )
+
+    class _FailingFlush(_FakeSession):
+        """A session whose ``hosts.status`` flush fails, as a serialization failure would."""
+
+        async def flush(self) -> None:
+            raise RuntimeError("could not serialize access due to concurrent update")
+
+    session = _FailingFlush(host)
+
+    report = await liveness.sweep(session, now=NOW)
+
+    assert report == SweepReport()
+    assert session.savepoints == 1
+    # Nothing was published for a status write that rolled back, the hub was never told
+    # the host exists, and the status the savepoint restored is the one still on the row.
+    assert subscriber.drain() == []
+    assert host.status == HostStatus.up.value
+    late = realtime.hub.register(_RecordingSocket(), 2, "viewer", now=NOW)
+    with pytest.raises(AppError):
+        await realtime.hub.subscribe(late, [f"host:{HOST_A}"])

@@ -448,3 +448,122 @@ async def test_a_sweep_over_a_mixed_fleet_creates_no_alert_state(database: _Data
     assert await _count(session, AlertEvent) == 0
     assert await _count(session, AlertRuleState) == 0
     assert await _count(session, JobRun) == 0
+
+
+# ------------------------------------------------------------------- failure isolation
+
+
+async def test_a_failed_transition_rolls_back_alone_and_the_next_host_still_transitions(
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = database.session
+    last_report = NOW - timedelta(seconds=200)
+    failing = await _host(session, "sim-host-a", last_report_at=last_report)
+    await _open_up_interval(session, failing, last_report)
+    degraded_host = await _host(session, "sim-host-b", last_report_at=NOW - timedelta(seconds=50))
+    await session.commit()
+
+    async def _explode(
+        inner: AsyncSession,
+        host: Host,
+        reason: str,
+        at: datetime | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        # A genuine statement error inside the savepoint — division by zero is a real
+        # PostgreSQL failure, not a mocked exception — which is what proves the savepoint
+        # is what keeps the transaction usable instead of an aborted outer transaction
+        # that would fail every host after this one.
+        await inner.execute(sa.text("SELECT 1 / 0"))
+        return None
+
+    monkeypatch.setattr(uptime, "mark_down", _explode)
+
+    report = await liveness.sweep(session, now=NOW)
+    await session.commit()
+
+    assert report == SweepReport(degraded=(degraded_host.id,), down=())
+    assert await _host_status(session, degraded_host.id) == HostStatus.degraded.value
+    assert await _host_status(session, failing.id) == HostStatus.up.value
+    failing_events = await _events(session, failing.id)
+    assert [(event.status, event.ended_at) for event in failing_events] == [("up", None)]
+    assert [event.status for event in await _events(session, degraded_host.id)] == []
+
+
+async def test_a_failure_that_still_raised_from_the_tick_is_reported_and_retried(
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = database.session
+    host = await _host(session, "sim-host-a", last_report_at=NOW - timedelta(seconds=200))
+    await _open_up_interval(session, host, NOW - timedelta(seconds=200))
+    await session.commit()
+
+    async def _explode(
+        inner: AsyncSession,
+        host_row: Host,
+        reason: str,
+        at: datetime | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        raise RuntimeError("the interval table is read-only")
+
+    monkeypatch.setattr(uptime, "mark_down", _explode)
+
+    # One host's failure is contained, so the tick returns an empty report rather than
+    # raising; the host is still silent, so the next tick tries it again and succeeds
+    # once the failure is gone.
+    assert await liveness.sweep(session, now=NOW) == SweepReport()
+    await session.commit()
+    assert await _host_status(session, host.id) == HostStatus.up.value
+
+    monkeypatch.undo()
+    assert await liveness.sweep(session, now=NOW) == SweepReport(down=(host.id,))
+    await session.commit()
+    assert await _host_status(session, host.id) == HostStatus.down.value
+
+
+# ---------------------------------------------------------------------- reconciliation
+
+
+async def test_reconcile_closes_an_orphaned_open_interval_against_the_host_status(
+    database: _Database,
+) -> None:
+    session = database.session
+    reported_at = NOW - timedelta(minutes=5)
+    host = await _host(session, "sim-host-a", last_report_at=reported_at)
+    # A crash left the host recorded ``up`` over an open ``down`` interval: the shape
+    # reconcile_open_intervals repairs (plan 0.7.4, "a restart re-derives state from the
+    # open interval").
+    await _open_up_interval(session, host, reported_at - timedelta(minutes=10))
+    session.add(
+        HostStatusEvent(
+            host_id=host.id,
+            status=HostStatusEventStatus.down.value,
+            started_at=reported_at,
+            ended_at=None,
+            reason="silence",
+        )
+    )
+    await session.commit()
+
+    await liveness.reconcile(session)
+    await session.commit()
+
+    events = await _events(session, host.id)
+    assert [(event.status, event.ended_at is None) for event in events] == [
+        ("up", False),
+        ("down", False),
+        ("up", True),
+    ]
+    assert await _host_status(session, host.id) == HostStatus.up.value
+
+    # Idempotent: the worker runs it on its first tick and the lifespan has usually run it
+    # already, so the second pass has to repair nothing at all.
+    before = await _snapshot(session)
+    await liveness.reconcile(session)
+    await session.commit()
+    assert await _snapshot(session) == before

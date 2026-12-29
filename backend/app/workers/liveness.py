@@ -43,6 +43,43 @@ not re-evaluated (plan 0.4.6). Recovery is the ingest path's job too: the next
 accepted report calls :func:`app.services.uptime.mark_up`, which closes the ``down``
 interval and yields the ``host_up`` event, and this sweep writes nothing for it.
 
+That division is the choice of which path owns the host-down signal, taken here
+because the alternative has nothing to call: :mod:`app.services.alerting` publishes
+no host-down rule helper, and its sweep deliberately skips any host silent past three
+intervals *because* "the liveness sweep owns the ``host_down`` path". Reaching into it
+from this tick would re-run metric evaluation over the whole fleet for every down
+transition to produce nothing, while giving up the one-SELECT-per-tick property this
+loop depends on. What an operator reads is unaffected: :mod:`app.services.sla` renders
+the ``down`` interval opened here as a ``host_down`` incident on the timeline.
+
+The uptime interval closer is this loop
+---------------------------------------
+Plan 0.7.4 also lists "Uptime interval closer | Every 60s", whose contract is to
+close an interval "whose end is implied by the next transition", with closing an
+already-closed interval a no-op and orphaned open intervals reconciled against
+``hosts.status`` on restart. Both halves are structural rather than a second loop, so
+that row is folded into this 15 s tick: every interval is opened by
+:func:`app.services.uptime.mark_down` and closed by :func:`app.services.uptime.mark_up`
+or :func:`app.services.uptime.close_open_interval` inside the transition that implies
+it, guarded by ``ended_at IS NULL`` and a ``FOR UPDATE`` lock on the open row, so no
+interval can be left open against a host that resumes reporting and none can be
+closed twice; and the one case no transition can cover — rows a crash or a restart
+left behind — is repaired by :func:`.reconcile`, which this worker runs on its first
+tick. A 60-second timer would have nothing left to do but repeat a reconciliation the
+transitions already guarantee.
+
+Reconciliation on the first tick
+--------------------------------
+:mod:`app.main`'s lifespan reconciles before it starts the scheduler, and this
+worker's first tick reconciles once more behind a module flag.
+:func:`app.services.uptime.reconcile_open_intervals` is idempotent by construction —
+after one pass every host has at most one open interval and it matches its status —
+so the second pass repairs nothing and costs one query. The point of the second call
+is that this worker then needs no lifespan at all: a tick that ran before, or without,
+the lifespan's pass would otherwise classify hosts against a half-repaired interval
+set, and a test driving :func:`run` directly would depend on startup ordering it never
+asked for.
+
 Why the down instant is backdated
 ---------------------------------
 A host that has been silent for 100 s went down when its silence reached three
@@ -54,25 +91,33 @@ and not on the sweep's 15-second phase.
 Candidates, and why a repeat tick is a no-op
 --------------------------------------------
 Candidates are the hosts in status ``up`` or ``degraded`` whose ``last_report_at``
-is not NULL, in ``Host.id`` order. ``pending`` (never reported), ``auth_failed``,
+is not NULL, ordered by ``last_report_at``. ``pending`` (never reported), ``auth_failed``,
 ``disabled`` and ``down`` are excluded: the first three are states the sweep has no
 business overwriting, and a host already marked ``down`` leaves the candidate set —
 which is what makes a repeating tick act only on a state change and write nothing
 otherwise (plan 0.7.4). ``report_interval_seconds`` only has a ``> 0`` check
 constraint and varies per host, so the age comparison is made per host in Python
-rather than behind one coarse SQL cutoff.
+rather than behind one coarse SQL cutoff. The read is the plan's
+``ix_hosts_last_report_at`` index in stalest-first order and is capped at
+:data:`MAX_CANDIDATES` — ten times the 200-host sizing target of plan 0.1.3 — which is
+what makes the cap safe: a fleet larger than the bound classifies its most overdue
+hosts first, so a bounded tick never starves a high-id host that has just enrolled.
 
-Sessions and transactions
--------------------------
+Sessions, savepoints and transactions
+-------------------------------------
 :func:`run` opens its own session through :func:`app.db.session.session_scope` for
 each tick — the block a worker opens for itself, never the request dependency — and
 hands it to :func:`sweep`, which takes the session so a test can drive it directly.
 Neither function commits: the scope commits on a clean exit and rolls back on
-failure. Exceptions are deliberately not swallowed, so the scheduler records the
-tick against the ``liveness`` job for ``GET /api/v1/system/health`` and retries on
-the next tick (plan 0.7.4). This worker writes no progress file and no ``job_runs``
-row: the durable record of what it decided is the interval ``uptime.mark_down``
-writes (plan 0.7.4).
+failure. A host whose transition raises is isolated behind a savepoint of its own —
+``session.begin_nested()``, the pattern :mod:`app.workers.retention` uses per table — so
+that host's write rolls back alone and the rest of the fleet is still classified; the
+savepoint is taken only on the two paths that write, so a tick where nothing has gone
+silent costs no extra round trip. A failure outside the per-host work — the candidate
+SELECT itself — is deliberately not swallowed, so the scheduler records it against the
+``liveness`` job for ``GET /api/v1/system/health`` and retries on the next tick (plan
+0.7.4). This worker writes no progress file and no ``job_runs`` row: the durable
+record of what it decided is the interval ``uptime.mark_down`` writes (plan 0.7.4).
 """
 
 from __future__ import annotations
@@ -89,12 +134,15 @@ from sqlalchemy.orm import lazyload
 from app.db.models import Host, HostStatus
 from app.db.session import session_scope
 from app.services import realtime, uptime
+from app.settings import redact
 
 __all__ = [
     "DEGRADED_AFTER_INTERVALS",
     "DOWN_AFTER_INTERVALS",
     "INTERVAL_SECONDS",
+    "MAX_CANDIDATES",
     "SweepReport",
+    "reconcile",
     "run",
     "sweep",
 ]
@@ -115,6 +163,17 @@ DOWN_AFTER_INTERVALS: Final[float] = 3.0
 # plan's default cadence (plan 0.4.2).
 _DEFAULT_REPORT_INTERVAL_SECONDS: Final[float] = 30.0
 
+# The bound on one tick's candidate set: ten times the 200-host sizing target of plan
+# 0.1.3, so a fleet inside that target is classified in full and a fleet beyond it is
+# classified stalest-first rather than scanned without limit. `app.services.alerting`
+# applies the same order of magnitude to one `GET /alerts` page.
+MAX_CANDIDATES: Final[int] = 2_000
+
+# The interval reason a silent host is marked down with: one of the controlled tokens
+# app.services.uptime documents (`uptime.OPEN_REASONS`) and the spelling its
+# `mark_down` docstring names for this caller.
+_REASON_SILENCE: Final[str] = "silence"
+
 # The one envelope this worker publishes (plan 0.4.5), in the spelling
 # app.services.uptime uses for the same status change.
 _FLEET_TOPIC: Final[str] = "fleet"
@@ -123,7 +182,10 @@ _HOST_STATUS_TYPE: Final[str] = "host.status"
 # The sweep's candidate query. `Host.labels` is declared `lazy="selectin"`, so a
 # plain `select(Host)` would issue a second query on every tick for a collection the
 # sweep never reads; `lazyload` keeps the tick to one SELECT (the same reasoning as
-# app.services.topology's named-column select).
+# app.services.topology's named-column select). Ordering by `last_report_at` is what
+# `ix_hosts_last_report_at` was created for — it serves both the ordering and the
+# `IS NOT NULL` predicate — and it is what keeps the LIMIT from starving a host with a
+# high id: the stalest hosts are always inside the bound.
 _CANDIDATE_SELECT = (
     select(Host)
     .options(lazyload(Host.labels))
@@ -131,8 +193,15 @@ _CANDIDATE_SELECT = (
         Host.status.in_((HostStatus.up.value, HostStatus.degraded.value)),
         Host.last_report_at.is_not(None),
     )
-    .order_by(Host.id)
+    .order_by(Host.last_report_at.asc(), Host.id.asc())
+    .limit(MAX_CANDIDATES)
 )
+
+# Whether this process has already reconciled the availability intervals it inherited
+# from the previous run. One reconcile per process is enough: repair is idempotent and
+# the transitions of every later tick keep the rows consistent (see the module
+# docstring, "Reconciliation on the first tick").
+_reconciled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,13 +252,32 @@ def _announce_degraded(host_id: str, since: datetime) -> None:
     )
 
 
+async def reconcile(session: AsyncSession) -> None:
+    """Repair the availability intervals a crash or a restart left open (plan 0.7.4).
+
+    Delegates to :func:`app.services.uptime.reconcile_open_intervals`, the one place
+    that knows how to repair them: it closes every open interval but a host's newest and
+    re-opens one interval of the status ``hosts.status`` implies, so after a pass every
+    host has at most one open interval and it agrees with the host row. Idempotent by
+    construction — a second pass repairs nothing — which is what makes it safe for both
+    :mod:`app.main`'s lifespan and the first tick of :func:`run` to call it.
+
+    Nothing is committed here: the caller's transaction commits, exactly as it does for
+    :func:`sweep`. A repair is logged with its count only, because the rows it repaired
+    carry host ids that :mod:`app.services.uptime` already names in its own log lines.
+    """
+    repairs = await uptime.reconcile_open_intervals(session)
+    if repairs:
+        logger.info("liveness reconcile: repaired=%d interval(s)", repairs)
+
+
 async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepReport:
     """Classify every reporting host once and return what this tick changed.
 
     ``session`` is the caller's transaction and nothing is committed here. ``now`` is
     the reference clock, defaulting to the wall clock in UTC, and every age is
     measured from ``hosts.last_report_at`` — the backend receipt time, never the host
-    clock (plan 0.4.2, "Clock handling"). For each candidate, in ``Host.id`` order:
+    clock (plan 0.4.2, "Clock handling"). For each candidate, stalest report first:
 
     * three intervals or more since the last accepted report -> ``down``: delegated to
       :func:`app.services.uptime.mark_down` with reason ``silence`` at the threshold
@@ -199,7 +287,10 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepR
       written and the change published, with no interval written (plan 0.4.6);
     * otherwise nothing: no flush and no publish.
 
-    Exceptions are not caught: a failed tick propagates so the scheduler records the
+    Each transition runs inside its own savepoint: a host whose write raises is rolled
+    back alone, logged with the host id and the redacted error, and left out of the
+    returned report, while the rest of the fleet is still classified. The candidate
+    SELECT itself is not guarded — a failed read raises so the scheduler records the
     job's ``last_error`` and retries on the next tick.
     """
     moment = _reference_now(now)
@@ -208,6 +299,7 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepR
 
     degraded: list[str] = []
     down: list[str] = []
+    failures = 0
     for host in candidates:
         last_report = host.last_report_at
         if last_report is None:
@@ -221,36 +313,65 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepR
         down_after = timedelta(seconds=DOWN_AFTER_INTERVALS * interval_seconds)
         degraded_after = timedelta(seconds=DEGRADED_AFTER_INTERVALS * interval_seconds)
 
-        if age >= down_after:
-            await uptime.mark_down(
-                session,
-                host,
-                "silence",
-                at=reported_at + down_after,
-                now=moment,
-            )
-            down.append(host.id)
-            logger.info(
-                "liveness transition: host_id=%s status=down age_seconds=%.3f interval_seconds=%s",
-                host.id,
-                age.total_seconds(),
-                interval_seconds,
-            )
-        elif age > degraded_after and host.status == HostStatus.up.value:
-            host.status = HostStatus.degraded.value
-            await session.flush()
-            _announce_degraded(host.id, reported_at + degraded_after)
-            degraded.append(host.id)
-            logger.info(
-                "liveness transition: host_id=%s status=degraded age_seconds=%.3f "
-                "interval_seconds=%s",
-                host.id,
-                age.total_seconds(),
-                interval_seconds,
+        # Read before any write: a rolled-back savepoint expires the instance, and a
+        # lazy refresh of an expired attribute on the async engine raises instead of
+        # loading, which would turn one host's failure into a failed tick.
+        host_id = host.id
+        status_before = host.status
+        try:
+            if age >= down_after:
+                async with session.begin_nested():
+                    await uptime.mark_down(
+                        session,
+                        host,
+                        _REASON_SILENCE,
+                        at=reported_at + down_after,
+                        now=moment,
+                    )
+                down.append(host_id)
+                logger.info(
+                    "liveness transition: host_id=%s status=down age_seconds=%.3f "
+                    "interval_seconds=%s",
+                    host_id,
+                    age.total_seconds(),
+                    interval_seconds,
+                )
+            elif age > degraded_after and status_before == HostStatus.up.value:
+                since = reported_at + degraded_after
+                async with session.begin_nested():
+                    host.status = HostStatus.degraded.value
+                    await session.flush()
+                # Published after the savepoint released: a change that rolled back is
+                # never announced to a browser.
+                _announce_degraded(host_id, since)
+                degraded.append(host_id)
+                logger.info(
+                    "liveness transition: host_id=%s status=degraded age_seconds=%.3f "
+                    "interval_seconds=%s",
+                    host_id,
+                    age.total_seconds(),
+                    interval_seconds,
+                )
+        except Exception as error:
+            failures += 1
+            logger.warning(
+                "liveness transition failed: host_id=%s status=%s error=%s: %s",
+                host_id,
+                status_before,
+                type(error).__name__,
+                redact(str(error)),
             )
 
-    if not degraded and not down:
+    if not degraded and not down and not failures:
         logger.debug("liveness sweep: no state change across %d reporting host(s)", len(candidates))
+    elif failures:
+        logger.warning(
+            "liveness sweep: degraded=%d down=%d failed=%d of %d reporting host(s)",
+            len(degraded),
+            len(down),
+            failures,
+            len(candidates),
+        )
     return SweepReport(degraded=tuple(degraded), down=tuple(down))
 
 
@@ -259,11 +380,29 @@ async def run(*, now: datetime | None = None) -> SweepReport:
 
     Callable with no arguments, which is how ``app.workers.scheduler`` runs it. The
     tick opens exactly one session through :func:`app.db.session.session_scope` —
-    the block a worker opens for itself, never the request dependency — and hands it
-    to :func:`sweep`. ``now`` is the clock a test injects; the scheduler passes
-    nothing and the wall clock answers. Exceptions propagate to the scheduler, which
-    records them against the ``liveness`` job and retries on the next tick.
+    the block a worker opens for itself, never the request dependency — reconciles the
+    inherited intervals on the first tick of the process, and hands the session to
+    :func:`sweep`. ``now`` is the clock a test injects; the scheduler passes nothing
+    and the wall clock answers. Exceptions propagate to the scheduler, which records
+    them against the ``liveness`` job and retries on the next tick.
+
+    A tick that changed something logs one summary line naming the two counts, so an
+    operator reading the log sees the tick's outcome without one line per host; a tick
+    that changed nothing logs nothing beyond :func:`sweep`'s own DEBUG line.
     """
+    global _reconciled
     moment = _reference_now(now)
     async with session_scope() as session:
-        return await sweep(session, now=moment)
+        if not _reconciled:
+            # Claimed before the call: a reconcile that raises must not be retried on
+            # every later tick of a process whose intervals are already unreachable.
+            _reconciled = True
+            await reconcile(session)
+        report = await sweep(session, now=moment)
+    if report.degraded or report.down:
+        logger.info(
+            "liveness sweep: degraded=%d down=%d",
+            len(report.degraded),
+            len(report.down),
+        )
+    return report

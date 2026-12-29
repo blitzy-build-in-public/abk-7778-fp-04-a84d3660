@@ -1,0 +1,765 @@
+/**
+ * ContainerList — one host's live container inventory (plan 0.6.2, 0.7.1,
+ * 0.7.3, 0.7.5, 0.10.2 feature 3).
+ *
+ * `Host detail → Containers` answers "what is running here, and how do I fix it
+ * fast". The table reads `GET /api/v1/hosts/{id}/containers?all=true` through
+ * `useContainers`, so a stopped container stays on screen with its state
+ * visible rather than being hidden: the state an operator is usually looking
+ * for is the one that exited (plan 0.1.2, 0.7.3). The 15-second cadence and the
+ * immediate refetch a finished action triggers belong to the query layer and
+ * the stream hook (plan 0.4.5); this file adds no interval of its own and keeps
+ * no copy of the rows — server state stays in TanStack Query and is read from
+ * the cache on render (plan 0.14.1).
+ *
+ * Four states are distinct, and the two failures the control plane separates
+ * are two different sentences under one heading, `runtime unavailable`
+ * (plan 0.7.5):
+ *
+ * - `agent_offline` — the host has no live control channel, so the container
+ *   runtime on it cannot be asked anything.
+ * - `agent_error` (and `runtime_unavailable`) — the agent answered, and the
+ *   Docker daemon on that host could not be reached.
+ *
+ * Neither may degrade into an empty table: a host whose daemon is unreachable
+ * must never look merely quiet. Both offer a retry, and a failure during a
+ * refetch keeps the rows already on screen with the error above them instead
+ * of blanking the panel (plan 0.7.5, 0.14.1).
+ *
+ * What the component owns besides the table:
+ *
+ * - The row action cell, which is `ContainerActions`; this file starts no
+ *   lifecycle mutation itself (plan 0.6.2).
+ * - The container log drawer, opened by a row's Logs action and keyed by the
+ *   selected container, over `WS /api/v1/hosts/{id}/containers/{cid}/logs`.
+ * - The pull-image form for this host, disabled while the runtime is
+ *   unavailable so a pull is never offered against a host that cannot answer.
+ *
+ * Colour is reserved for status (plan 0.7.5): a state badge wears the tone of
+ * the container's state, and an unknown daemon state is neutral while still
+ * showing the raw text the daemon reported. Every colour, length, radius and
+ * font value comes from `theme.ts` (plan 0.6.5); `Table`, `Card`, `StatusBadge`,
+ * `StateMessage` and `Button` are the only primitives drawn here, and this file
+ * writes no colour, spacing, radius or font literal of its own outside the
+ * constants below that carry plan-mandated sentences and unit conversions.
+ */
+import { useCallback, useMemo, useState } from 'react';
+import type { CSSProperties, ReactElement } from 'react';
+
+import { ApiRequestError } from '../../api/client';
+import { useContainers } from '../../api/queries';
+import type { Container, ContainerPort } from '../../api/types';
+import { StatusBadge } from '../../components/ui/Badge';
+import type { StatusTone } from '../../components/ui/Badge';
+import { Button } from '../../components/ui/Button';
+import { Card } from '../../components/ui/Card';
+import { StateMessage } from '../../components/ui/StateMessage';
+import { Table } from '../../components/ui/Table';
+import type { TableColumn } from '../../components/ui/Table';
+import { colors, fonts, fontSizes, lineHeight, radii, space } from '../../theme';
+import { ContainerActions } from './ContainerActions';
+import { ContainerLogDrawer } from './ContainerLogDrawer';
+import { ImagePullForm } from './ImagePullForm';
+
+/* ============================================================================
+ * Public props
+ * ========================================================================== */
+
+/** Props of {@link ContainerList}. */
+export interface ContainerListProps {
+  /** The host whose containers are listed; the request and its audit rows are scoped to it. */
+  hostId: string;
+  /**
+   * Called when a row's Logs action opens the log drawer, beside the drawer
+   * this component mounts itself, so a surrounding screen can mirror which
+   * container is open without owning the socket.
+   */
+  onOpenLogs?: (container: Container) => void;
+  /**
+   * Id of the container whose log drawer the surrounding screen considers open;
+   * that row is marked. When it is omitted or `null`, the row this component
+   * opened the drawer for is marked instead.
+   */
+  selectedContainerId?: string | null;
+}
+
+/* ============================================================================
+ * Wording and fixed values — copy and plan constants, no design values
+ * ========================================================================== */
+
+/** Panel heading; `Card` renders it as the section's `<h2>`. */
+const CARD_TITLE = 'Containers';
+
+/** Accessible name of the table, rendered as its `<caption>`. */
+const TABLE_CAPTION = 'Containers on this host';
+
+/** The one extra control this file adds; it calls `refetch` and never polls. */
+const REFRESH_LABEL = 'Refresh';
+
+/** In-flight indicator shown beside Refresh while a poll or a manual refetch runs. */
+const REFRESHING_LABEL = 'refreshing';
+
+/** Empty-state sentence of the table (plan 0.7.5), shown through `Table`'s `empty` prop. */
+const EMPTY_MESSAGE = 'No containers on this host.';
+
+/** Shown when the component is rendered with no host id at all. */
+const NO_HOST_MESSAGE = 'No host selected.';
+
+/**
+ * The two failure sentences plan 0.7.5 fixes for the container surface: each
+ * names the surface that failed, so an operator can tell a missing agent
+ * channel from an unreachable daemon without reading a status code.
+ */
+const AGENT_OFFLINE_MESSAGE =
+  "Runtime unavailable — this host's agent is not connected, so container state cannot be read.";
+const DAEMON_UNREACHABLE_MESSAGE =
+  'Runtime unavailable — the Docker daemon on this host could not be reached.';
+
+/** Fallback when the backend sent no message of its own. */
+const FALLBACK_ERROR_MESSAGE = 'Containers could not be read from this host.';
+
+/** Placeholder for an absent value: never a blank cell, never the word "null". */
+const PLACEHOLDER = '—';
+
+/** Digest note when the daemon reported the image without one (plan 0.4.2 payload). */
+const DIGEST_UNREPORTED = 'digest not reported';
+
+/** Label the state badge carries when the daemon reported no state text at all. */
+const UNKNOWN_STATE_LABEL = 'unknown';
+
+/** Marks the row whose log drawer is open, so selection is not colour alone. */
+const SELECTED_NOTE = 'selected';
+
+/** Column headers, in display order. */
+const COLUMN_HEADERS = {
+  name: 'Name',
+  state: 'State',
+  image: 'Image',
+  ports: 'Ports',
+  uptime: 'Uptime',
+  labels: 'Labels',
+  actions: 'Actions',
+} as const;
+
+/**
+ * Column widths, as percentages of the table: layout geometry rather than
+ * design values, forwarded verbatim by `Table` to the header and body cells.
+ * The actions column carries no width so it sizes to its control.
+ */
+const COLUMN_WIDTHS = {
+  name: '18%',
+  state: '10%',
+  image: '20%',
+  ports: '16%',
+  uptime: '12%',
+  labels: '14%',
+} as const;
+
+/** Characters of the container id shown beneath its name; the full id stays in `title`. */
+const SHORT_ID_LENGTH = 12;
+
+/** Hex characters of a `sha256:` digest shown in the Image cell; the full value stays in `title`. */
+const DIGEST_HEX_LENGTH = 12;
+
+/** Digest algorithm prefix the daemon places after `@` in `image`. */
+const DIGEST_PREFIX = 'sha256:';
+
+/** Label pairs shown before the overflow count. */
+const MAX_LABELS = 3;
+
+/** Lines of backlog the log drawer requests on connect (plan 0.7.3 `?tail=`). */
+const TAIL_LINES = 200;
+
+/** The `ip` placeholder Docker reports for a mapping published on every address. */
+const DEFAULT_PUBLISH_ADDRESS = '0.0.0.0';
+
+/**
+ * Error codes that mean the container runtime on this host cannot be read: no
+ * control channel (`agent_offline`), the agent refusing or failing the daemon
+ * call (`agent_error`) or the daemon itself being unusable
+ * (`runtime_unavailable`) — the three availability codes
+ * `app/schemas/common.py::ErrorCode` defines for host-side surfaces.
+ */
+const AGENT_OFFLINE_CODE = 'agent_offline';
+const RUNTIME_UNAVAILABLE_CODES: ReadonlySet<string> = new Set([
+  AGENT_OFFLINE_CODE,
+  'agent_error',
+  'runtime_unavailable',
+]);
+
+/** One shared empty array, so a loading render does not hand `Table` a new identity. */
+const EMPTY_ROWS: Container[] = [];
+
+/**
+ * The drawer's `container` prop while no container is selected: the drawer
+ * renders nothing for an empty id and opens no socket, so one always-mounted
+ * element serves every selection without holding a stale container.
+ */
+const NO_SELECTION: Pick<Container, 'id' | 'name'> = { id: '', name: '' };
+
+/* ============================================================================
+ * Pure helpers — exported so another screen or a test can call them directly
+ * ========================================================================== */
+
+/**
+ * The badge tone a container state is drawn in (plan 0.7.5).
+ *
+ * `running` is `up`; `restarting` and `paused` are a warning because the
+ * container exists but is not serving as configured; `dead` and `removing` are
+ * critical because something is wrong; `created` and `exited` are neutral: a
+ * stopped container is a state, not a fault, and a red badge always means
+ * something is wrong. Any other value — the backend types `state` as a free
+ * string so a new daemon state cannot break the read — is neutral too, and
+ * never throws.
+ */
+export function containerStateTone(state: string): StatusTone {
+  switch (state.trim().toLowerCase()) {
+    case 'running':
+      return 'up';
+    case 'restarting':
+    case 'paused':
+      return 'warning';
+    case 'dead':
+    case 'removing':
+      return 'critical';
+    case 'created':
+    case 'exited':
+    default:
+      return 'neutral';
+  }
+}
+
+/** Matches the daemon's running form: `Up 4 minutes`, `Up About a minute`. */
+const UP_STATUS = /^up\s+(.+)$/i;
+
+/** Matches `Exited (0) 2 hours ago`, capturing the elapsed text. */
+const EXITED_STATUS = /^exited(?:\s*\(\d+\))?\s*(.*)$/i;
+
+/** Matches `Restarting (1) 5 seconds ago`, capturing the elapsed text. */
+const RESTARTING_STATUS = /^restarting(?:\s*\(\d+\))?\s*(.*)$/i;
+
+/**
+ * The duration a daemon status string carries, derived at read time and never
+ * stored (plan 0.7.5).
+ *
+ * A running container reports `Up 4 minutes`, whose duration is `4 minutes`; a
+ * stopped one reports `Exited (0) 2 hours ago`, whose elapsed text is
+ * `2 hours ago`; a restarting one reports `Restarting (1) 5 seconds ago`,
+ * whose elapsed text is `5 seconds ago`. A status that carries no duration
+ * (`Paused`, `Created`, `Exited (0)`, `Dead`) is returned as the daemon wrote
+ * it rather than reduced to a blank, and an empty status is the placeholder.
+ * A health suffix such as `(healthy)` stays attached to the duration it
+ * qualifies, because it is information the operator would otherwise lose.
+ *
+ * Pure: no clock is read, so the result is identical on every render.
+ */
+export function formatUptime(status: string): string {
+  const trimmed = status.trim();
+  if (trimmed === '') {
+    return PLACEHOLDER;
+  }
+
+  const up = UP_STATUS.exec(trimmed);
+  if (up !== null) {
+    const duration = up[1]?.trim() ?? '';
+    return duration === '' ? trimmed : duration;
+  }
+
+  const exited = EXITED_STATUS.exec(trimmed);
+  if (exited !== null) {
+    const elapsed = exited[1]?.trim() ?? '';
+    return elapsed === '' ? trimmed : elapsed;
+  }
+
+  const restarting = RESTARTING_STATUS.exec(trimmed);
+  if (restarting !== null) {
+    const elapsed = restarting[1]?.trim() ?? '';
+    return elapsed === '' ? trimmed : elapsed;
+  }
+
+  return trimmed;
+}
+
+/** The raw state text in the badge, so the operator sees what the daemon said. */
+function stateLabel(state: string): string {
+  const trimmed = state.trim();
+  return trimmed === '' ? UNKNOWN_STATE_LABEL : trimmed;
+}
+
+/** First twelve characters of a container id; a shorter id is returned whole. */
+function shortContainerId(id: string): string {
+  return id.slice(0, SHORT_ID_LENGTH);
+}
+
+/** The two halves of an image reference the daemon reported. */
+interface ImageParts {
+  /** The reference before any digest: the `repository:tag` an operator recognises. */
+  reference: string;
+  /** The `sha256:` digest that followed `@`, or `null` when the daemon reported none. */
+  digest: string | null;
+}
+
+/**
+ * Splits `repo:tag@sha256:…` — the shape `Container.image` carries (plan
+ * 0.7.2, `frontend/src/api/types.ts`) — into the reference and the digest. An
+ * image with no digest comes back with `digest: null`, which the Image column
+ * renders as `digest not reported` rather than leaving a dangling `@`.
+ */
+function splitImage(image: string): ImageParts {
+  const trimmed = image.trim();
+  const at = trimmed.indexOf(`@${DIGEST_PREFIX}`);
+  if (at === -1) {
+    return { reference: trimmed, digest: null };
+  }
+  return {
+    reference: trimmed.slice(0, at),
+    digest: trimmed.slice(at + 1),
+  };
+}
+
+/** A digest as the Image column shows it: `sha256:` plus the first twelve hex characters. */
+function truncatedDigest(digest: string): string {
+  const hex = digest.startsWith(DIGEST_PREFIX) ? digest.slice(DIGEST_PREFIX.length) : digest;
+  return `${DIGEST_PREFIX}${hex.slice(0, DIGEST_HEX_LENGTH)}`;
+}
+
+/**
+ * One port mapping as the Ports column shows it: `0.0.0.0:8080→80/tcp` when
+ * the daemon published the container port, and `80/tcp` when it did not. An
+ * IPv6 publish address is bracketed so the host and the port stay separable.
+ */
+function formatPort(port: ContainerPort): string {
+  const containerSide = `${String(port.private_port)}/${port.type}`;
+  if (port.public_port === null) {
+    return containerSide;
+  }
+  const address = port.ip === null || port.ip.trim() === '' ? DEFAULT_PUBLISH_ADDRESS : port.ip.trim();
+  const host = address.includes(':') ? `[${address}]` : address;
+  return `${host}:${String(port.public_port)}→${containerSide}`;
+}
+
+/** One cell's label summary: the visible pairs and the full list for the tooltip. */
+interface LabelSummary {
+  /** Up to {@link MAX_LABELS} `key=value` pairs, joined with `, `, plus a `+N more` count. */
+  visible: string;
+  /** Every pair, so the cell's `title` still carries what the count elides. */
+  all: string;
+}
+
+/**
+ * Labels as one cell: the pairs in a stable, key-sorted order — so rows do not
+ * reshuffle between polls — with at most {@link MAX_LABELS} shown before a
+ * `+N more` count. The values are exactly what the API returned, including the
+ * simulated fleet's `fleetview.host=<name>` filter label (plan 0.10.1).
+ */
+function summariseLabels(labels: Record<string, string>): LabelSummary {
+  const entries = Object.entries(labels).sort(([left], [right]) =>
+    left < right ? -1 : left > right ? 1 : 0,
+  );
+  const pairs = entries.map(([key, value]) => `${key}=${value}`);
+  const shown = pairs.slice(0, MAX_LABELS);
+  const hidden = pairs.length - shown.length;
+  return {
+    visible: hidden > 0 ? `${shown.join(', ')} +${String(hidden)} more` : shown.join(', '),
+    all: pairs.join(', '),
+  };
+}
+
+/**
+ * The sentence a failed read shows (plan 0.7.5). The two runtime failures have
+ * their own sentences so an operator can tell a disconnected agent from an
+ * unreachable daemon; anything else reports the backend's own message, or the
+ * fallback when it carried none.
+ */
+function errorSentence(error: unknown): string {
+  if (!(error instanceof ApiRequestError)) {
+    return FALLBACK_ERROR_MESSAGE;
+  }
+  if (error.code === AGENT_OFFLINE_CODE) {
+    return AGENT_OFFLINE_MESSAGE;
+  }
+  if (RUNTIME_UNAVAILABLE_CODES.has(error.code)) {
+    return DAEMON_UNREACHABLE_MESSAGE;
+  }
+  const message = error.message.trim();
+  return message === '' ? FALLBACK_ERROR_MESSAGE : message;
+}
+
+/** Whether an error says the host's container runtime cannot be reached at all. */
+function isRuntimeUnavailable(error: unknown): boolean {
+  return error instanceof ApiRequestError && RUNTIME_UNAVAILABLE_CODES.has(error.code);
+}
+
+/** React's key for a row: the container id, so a refetch reuses each row's DOM node. */
+function rowKey(row: Container): string {
+  return row.id;
+}
+
+/* ============================================================================
+ * Styles — `theme.ts` tokens only (plan 0.6.5)
+ * ========================================================================== */
+
+const ROOT_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[4],
+  minWidth: 0,
+};
+
+/** A card body holding an error notice above the rows still on screen. */
+const BODY_STACK_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[3],
+  minWidth: 0,
+};
+
+/** Two stacked lines in one cell: the value, then what qualifies it. */
+const STACK_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  minWidth: 0,
+};
+
+/**
+ * The Name cell's block. Both the resting and the marked state carry the same
+ * padding and radius, so selecting a row never shifts the cell's contents.
+ */
+const NAME_CELL_STYLE: CSSProperties = {
+  ...STACK_STYLE,
+  alignItems: 'flex-start',
+  paddingBlock: space[1],
+  paddingInline: space[2],
+  borderRadius: radii.sm,
+};
+
+/**
+ * The row whose log drawer is open: the control fill of `theme.ts` marks the
+ * cell, and the name is painted with the link tone, which measures 5.75:1 on
+ * `colors.surface` and stays clear of the AA minimum. Selection is also stated
+ * in words (`SELECTED_NOTE`), so colour is never its only indicator.
+ */
+const NAME_CELL_SELECTED_STYLE: CSSProperties = {
+  ...NAME_CELL_STYLE,
+  backgroundColor: colors.control,
+};
+
+const NAME_STYLE: CSSProperties = {
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.tight,
+  overflowWrap: 'break-word',
+  minWidth: 0,
+};
+
+const NAME_SELECTED_STYLE: CSSProperties = {
+  ...NAME_STYLE,
+  color: colors.link,
+};
+
+const SELECTED_NOTE_STYLE: CSSProperties = {
+  color: colors.link,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.tight,
+};
+
+/** Identifiers, digests and timestamps: the monospace stack, muted and small. */
+const IDENTIFIER_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.mono,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.tight,
+  overflowWrap: 'break-word',
+};
+
+/** Primary cell text: the navigation label, the image reference, the labels. */
+const TEXT_STYLE: CSSProperties = {
+  color: colors.text,
+  fontFamily: fonts.body,
+  overflowWrap: 'break-word',
+  minWidth: 0,
+};
+
+/** The monospace treatment for values an operator compares character by character. */
+const MONO_STYLE: CSSProperties = {
+  ...TEXT_STYLE,
+  fontFamily: fonts.mono,
+};
+
+/** Secondary prose: placeholders, `digest not reported`. */
+const MUTED_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  overflowWrap: 'break-word',
+};
+
+/** The action cell's controls sit against the trailing edge of the column. */
+const ACTIONS_CELL_STYLE: CSSProperties = {
+  display: 'flex',
+  justifyContent: 'flex-end',
+  minWidth: 0,
+};
+
+/**
+ * Scroll region around the table. Seven columns cannot reflow narrower than
+ * their content, so below roughly a thousand pixels the table would otherwise
+ * run past the card and push the Actions column — the row controls — off the
+ * page. A scroll container keeps every column reachable without inventing a
+ * breakpoint the design does not define (UI4); `auto` is an exempt value.
+ */
+const TABLE_SCROLL_STYLE: CSSProperties = {
+  overflowX: 'auto',
+  minWidth: 0,
+};
+
+/* ============================================================================
+ * Component
+ * ========================================================================== */
+
+/** One open drawer, keyed by the container it shows. */
+interface SelectedContainer {
+  id: string;
+  name: string;
+}
+
+/**
+ * One host's container inventory: the table, the pull-image form for that host
+ * and the log drawer a row opens. Every piece of server state comes from the
+ * `useContainers` cache on render; the only local state is which container's
+ * log drawer this component opened.
+ */
+export function ContainerList({
+  hostId,
+  onOpenLogs,
+  selectedContainerId = null,
+}: ContainerListProps): ReactElement {
+  // Always `all: true`: a stopped container is the state an operator is usually
+  // hunting for, so the inventory never hides it (plan 0.7.3). The 15 s poll
+  // and the `action.result` invalidation live in the hook and the stream hook.
+  const { data, error, isLoading, isFetching, refetch } = useContainers(hostId, { all: true });
+  const [selected, setSelected] = useState<SelectedContainer | null>(null);
+
+  const rows = data ?? EMPTY_ROWS;
+  const errorText = error === null ? null : errorSentence(error);
+  const runtimeUnavailable = isRuntimeUnavailable(error);
+  const refreshing = isFetching && !isLoading;
+  const markedContainerId = selectedContainerId ?? selected?.id ?? null;
+
+  const handleRefresh = useCallback((): void => {
+    void refetch();
+  }, [refetch]);
+
+  const handlePulled = useCallback((): void => {
+    void refetch();
+  }, [refetch]);
+
+  const handleOpenLogs = useCallback(
+    (container: Container): void => {
+      setSelected({ id: container.id, name: container.name });
+      onOpenLogs?.(container);
+    },
+    [onOpenLogs],
+  );
+
+  const handleCloseLogs = useCallback((): void => {
+    setSelected(null);
+  }, []);
+
+  const columns = useMemo<TableColumn<Container>[]>(() => {
+    const nameColumn: TableColumn<Container> = {
+      key: 'name',
+      header: COLUMN_HEADERS.name,
+      width: COLUMN_WIDTHS.name,
+      render: (container) => {
+        const marked = container.id === markedContainerId;
+        const called = container.name.trim();
+        return (
+          <div style={marked ? NAME_CELL_SELECTED_STYLE : NAME_CELL_STYLE} title={container.id}>
+            <span style={marked ? NAME_SELECTED_STYLE : NAME_STYLE}>
+              {called === '' ? shortContainerId(container.id) : container.name}
+            </span>
+            <span style={IDENTIFIER_STYLE}>{shortContainerId(container.id)}</span>
+            {marked ? <span style={SELECTED_NOTE_STYLE}>{SELECTED_NOTE}</span> : null}
+          </div>
+        );
+      },
+    };
+
+    const stateColumn: TableColumn<Container> = {
+      key: 'state',
+      header: COLUMN_HEADERS.state,
+      width: COLUMN_WIDTHS.state,
+      render: (container) => (
+        <StatusBadge tone={containerStateTone(container.state)} label={stateLabel(container.state)} />
+      ),
+    };
+
+    const imageColumn: TableColumn<Container> = {
+      key: 'image',
+      header: COLUMN_HEADERS.image,
+      width: COLUMN_WIDTHS.image,
+      render: (container) => {
+        const image = splitImage(container.image);
+        return (
+          <div style={STACK_STYLE}>
+            <span
+              style={image.reference === '' ? MUTED_STYLE : MONO_STYLE}
+              title={container.image === '' ? undefined : container.image}
+            >
+              {image.reference === '' ? PLACEHOLDER : image.reference}
+            </span>
+            {image.digest === null ? (
+              <span style={MUTED_STYLE}>{DIGEST_UNREPORTED}</span>
+            ) : (
+              <span style={IDENTIFIER_STYLE} title={image.digest}>
+                {truncatedDigest(image.digest)}
+              </span>
+            )}
+          </div>
+        );
+      },
+    };
+
+    const portsColumn: TableColumn<Container> = {
+      key: 'ports',
+      header: COLUMN_HEADERS.ports,
+      width: COLUMN_WIDTHS.ports,
+      render: (container) => {
+        const mappings = container.ports.map(formatPort);
+        if (mappings.length === 0) {
+          return <span style={MUTED_STYLE}>{PLACEHOLDER}</span>;
+        }
+        return <span style={MONO_STYLE}>{mappings.join(', ')}</span>;
+      },
+    };
+
+    const uptimeColumn: TableColumn<Container> = {
+      key: 'uptime',
+      header: COLUMN_HEADERS.uptime,
+      width: COLUMN_WIDTHS.uptime,
+      render: (container) => {
+        const uptime = formatUptime(container.status);
+        return (
+          <span
+            style={uptime === PLACEHOLDER ? MUTED_STYLE : TEXT_STYLE}
+            title={container.status === '' ? undefined : container.status}
+          >
+            {uptime}
+          </span>
+        );
+      },
+    };
+
+    const labelsColumn: TableColumn<Container> = {
+      key: 'labels',
+      header: COLUMN_HEADERS.labels,
+      width: COLUMN_WIDTHS.labels,
+      render: (container) => {
+        const labels = summariseLabels(container.labels);
+        if (labels.visible === '') {
+          return <span style={MUTED_STYLE}>{PLACEHOLDER}</span>;
+        }
+        return (
+          <span style={TEXT_STYLE} title={labels.all}>
+            {labels.visible}
+          </span>
+        );
+      },
+    };
+
+    // Rows are not clickable (no `onRowClick` on `Table`): plan 0.9.2 exposes
+    // no container detail route, so the action cell is the only interactive
+    // area and the tab order runs down its controls.
+    const actionsColumn: TableColumn<Container> = {
+      key: 'actions',
+      header: COLUMN_HEADERS.actions,
+      align: 'right',
+      render: (container) => (
+        <div style={ACTIONS_CELL_STYLE}>
+          <ContainerActions
+            hostId={hostId}
+            container={container}
+            onOpenLogs={handleOpenLogs}
+            size="sm"
+          />
+        </div>
+      ),
+    };
+
+    return [nameColumn, stateColumn, imageColumn, portsColumn, uptimeColumn, labelsColumn, actionsColumn];
+  }, [handleOpenLogs, hostId, markedContainerId]);
+
+  if (hostId === '') {
+    return (
+      <div style={ROOT_STYLE}>
+        <Card title={CARD_TITLE}>
+          <StateMessage kind="empty" message={NO_HOST_MESSAGE} />
+        </Card>
+      </div>
+    );
+  }
+
+  const table = (
+    <div style={TABLE_SCROLL_STYLE}>
+      <Table
+        columns={columns}
+        rows={rows}
+        rowKey={rowKey}
+        loading={isLoading}
+        empty={EMPTY_MESSAGE}
+        caption={TABLE_CAPTION}
+      />
+    </div>
+  );
+
+  // A failed read is its own state; a failed refetch keeps the rows already on
+  // screen and states the failure above them rather than blanking the panel.
+  let body: ReactElement;
+  if (errorText !== null && rows.length === 0) {
+    body = <StateMessage kind="error" message={errorText} onRetry={handleRefresh} />;
+  } else if (errorText !== null) {
+    body = (
+      <div style={BODY_STACK_STYLE}>
+        <StateMessage kind="error" message={errorText} onRetry={handleRefresh} />
+        {table}
+      </div>
+    );
+  } else {
+    body = table;
+  }
+
+  const drawerContainer: Pick<Container, 'id' | 'name'> = selected ?? NO_SELECTION;
+
+  return (
+    <div style={ROOT_STYLE}>
+      <Card
+        title={CARD_TITLE}
+        actions={
+          <>
+            {refreshing ? <StatusBadge tone="neutral" label={REFRESHING_LABEL} /> : null}
+            <Button variant="ghost" size="sm" onClick={handleRefresh}>
+              {REFRESH_LABEL}
+            </Button>
+          </>
+        }
+      >
+        {body}
+      </Card>
+
+      <ImagePullForm hostId={hostId} disabled={runtimeUnavailable} onPulled={handlePulled} />
+
+      <ContainerLogDrawer
+        hostId={hostId}
+        container={drawerContainer}
+        open={selected !== null}
+        onClose={handleCloseLogs}
+        tailLines={TAIL_LINES}
+      />
+    </div>
+  );
+}
+
+export default ContainerList;

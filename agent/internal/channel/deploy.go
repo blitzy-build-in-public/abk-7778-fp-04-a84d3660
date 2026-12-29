@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,10 +31,11 @@ import (
 // No shell, anywhere. Every command is an argv built from the configured
 // deployment target — repository path, remote, branch, unit or compose service
 // — and never from anything a request carries. The request names a configured
-// target by id and, at most, a revision, and the revision is validated against a
-// ref grammar before it reaches git and is followed by `--` wherever git takes
-// one. Nothing a request supplies is ever split on whitespace or handed to a
-// shell, so an operator-supplied string cannot become a command.
+// target by id and, at most, a revision: the revision is validated against a
+// ref grammar and then resolved in this process against the refs the remote
+// advertises, and what git is handed is the 40-hex commit that resolution
+// produced (plan 0.4.3). Nothing a request supplies is ever split on whitespace
+// or handed to a shell, so an operator-supplied string cannot become a command.
 //
 // Idempotent per request id. The control plane retries a run it did not hear the
 // end of, so a request id this host has already finished answers with the
@@ -393,6 +395,17 @@ func (d *Deployer) deploy(
 	revision string,
 	emit emitter,
 ) DeployResult {
+	// Every line a run relays — the command echoes written here and git's own
+	// stdout and stderr — leaves through this filter: the lines become the
+	// deployment's persisted output excerpt, so a configured remote URL that
+	// embeds credentials must not reach the stream with them intact.
+	if emit != nil {
+		relay := emit
+		emit = func(stream, line string) error {
+			return relay(stream, redactRemoteIn(line, target.Remote))
+		}
+	}
+
 	say := func(line string) {
 		if emit == nil {
 			return
@@ -471,9 +484,11 @@ func (d *Deployer) deploy(
 
 // fetchAndResolve fetches the target's remote and returns the commit the
 // revision names: the configured branch's remote head for an empty revision, a
-// validated ref from the remote for a branch or tag, or the named commit itself
-// when the revision is a full sha. Every fetched ref is resolved on the remote's
-// side of the graph — FETCH_HEAD — so a stale local branch can never be landed.
+// branch or tag resolved against the refs the remote advertises, or the named
+// commit itself when the revision is a full sha. Only a 40-hex commit sha ever
+// enters a git argv (plan 0.4.3): the ref name is matched in this process. Every
+// fetched sha is resolved on the remote's side of the graph — FETCH_HEAD — so a
+// stale local branch can never be landed.
 func (d *Deployer) fetchAndResolve(
 	ctx context.Context,
 	target config.DeploymentTarget,
@@ -482,7 +497,7 @@ func (d *Deployer) fetchAndResolve(
 ) (string, error) {
 	switch {
 	case revision == "":
-		return d.fetchHead(ctx, target, target.Branch, emit)
+		return d.fetchRef(ctx, target, target.Branch, emit)
 	case isFullSHA(revision):
 		// The commit may already be in the object store from an earlier fetch; a
 		// plain fetch brings in everything the remote's refs reach first.
@@ -490,7 +505,7 @@ func (d *Deployer) fetchAndResolve(
 			return sha, nil
 		}
 		if err := d.fetch(ctx, target, nil, emit); err != nil {
-			return "", fmt.Errorf("git fetch %s failed: %v", target.Remote, err)
+			return "", fmt.Errorf("git fetch %s failed: %v", redactRemote(target.Remote), err)
 		}
 		if sha, err := d.resolveCommit(ctx, target.RepoPath, revision+"^{commit}"); err == nil && sha == revision {
 			return sha, nil
@@ -502,32 +517,189 @@ func (d *Deployer) fetchAndResolve(
 		}
 		sha, err := d.resolveCommit(ctx, target.RepoPath, "FETCH_HEAD^{commit}")
 		if err != nil || sha != revision {
-			return "", fmt.Errorf("commit %s could not be fetched from %s", revision, target.Remote)
+			return "", fmt.Errorf("commit %s could not be fetched from %s", revision, redactRemote(target.Remote))
 		}
 		return sha, nil
 	default:
-		return d.fetchHead(ctx, target, revision, emit)
+		return d.fetchRef(ctx, target, revision, emit)
 	}
 }
 
-// fetchHead fetches ref from the remote and returns the commit it resolved to.
-func (d *Deployer) fetchHead(
+// remoteRef is one ref the remote's advertisement lists: its full refname, the
+// sha the ref points at, and — for an annotated tag — the commit its `^{}` line
+// says the tag object peels to.
+type remoteRef struct {
+	name   string
+	sha    string
+	peeled string
+}
+
+// commit is the commit sha the ref lands on: the peeled commit when the remote
+// advertised one, the ref's own sha otherwise. A branch and a lightweight tag
+// carry their commit directly and advertise no `^{}` line.
+func (r remoteRef) commit() string {
+	if r.peeled != "" {
+		return r.peeled
+	}
+	return r.sha
+}
+
+// fetchRef lands ref — the configured branch for an ordinary deploy, or the
+// branch or tag a request named — without handing that name to git. It resolves
+// the name against the remote's own advertisement, fetches the advertised sha
+// by value, and confirms FETCH_HEAD is the commit the remote advertised before
+// returning it (plan 0.4.3).
+func (d *Deployer) fetchRef(
 	ctx context.Context,
 	target config.DeploymentTarget,
 	ref string,
 	emit emitter,
 ) (string, error) {
-	if err := d.fetch(ctx, target, []string{ref}, emit); err != nil {
-		return "", fmt.Errorf("git fetch %s %s failed: %v", target.Remote, ref, err)
+	var advertised remoteRef
+	if isFullSHA(ref) {
+		// A configured branch spelled as a full commit sha names that commit
+		// rather than a ref the remote advertises, the same way a request's
+		// sha revision does.
+		advertised = remoteRef{name: ref, sha: ref}
+	} else {
+		var err error
+		advertised, err = d.resolveRef(ctx, target, ref, emit)
+		if err != nil {
+			return "", err
+		}
+	}
+	// The ref's own sha is what gets fetched, never only the peeled commit: the
+	// remote advertised the ref itself, so its tip is proven servable, and for
+	// an annotated tag that tip carries the commit the `^{}` line named.
+	if err := d.fetch(ctx, target, []string{advertised.sha}, emit); err != nil {
+		return "", fmt.Errorf("git fetch %s %s failed: %v", redactRemote(target.Remote), advertised.sha, err)
 	}
 	sha, err := d.resolveCommit(ctx, target.RepoPath, "FETCH_HEAD^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("the fetched ref %s does not name a commit: %v", ref, err)
 	}
+	if want := advertised.commit(); sha != want {
+		return "", fmt.Errorf("the remote resolved %s to %s, but the fetch landed on %s", ref, want, sha)
+	}
 	return sha, nil
 }
 
-// fetch runs `git fetch --prune <remote> [ref]` as one streamed command.
+// resolveRef matches ref against the refs the remote advertises and returns the
+// advertisement naming the commit to land on. `git ls-remote` is asked for the
+// whole heads-and-tags advertisement and never receives the name, so the
+// request-supplied text stays in this process (plan 0.4.3).
+func (d *Deployer) resolveRef(
+	ctx context.Context,
+	target config.DeploymentTarget,
+	ref string,
+	emit emitter,
+) (remoteRef, error) {
+	remote := redactRemote(target.Remote)
+	if emit != nil {
+		_ = emit("stdout", "+ git ls-remote --heads --tags "+remote)
+	}
+	out, err := listRemoteRefs(ctx, target.RepoPath, target.Remote)
+	if err != nil {
+		return remoteRef{}, fmt.Errorf("git ls-remote %s failed: %v", remote, err)
+	}
+	refs, err := parseRefAdvertisement(out)
+	if err != nil {
+		return remoteRef{}, fmt.Errorf("the ref advertisement from %s could not be read: %v", remote, err)
+	}
+	advertised, ok := matchRemoteRef(refs, ref)
+	if !ok {
+		return remoteRef{}, fmt.Errorf("remote %s advertises no branch or tag named %s", remote, ref)
+	}
+	return advertised, nil
+}
+
+// listRemoteRefs runs `git ls-remote --heads --tags <remote>` in dir and returns
+// its standard output: one `<sha>\t<refname>` line per advertised ref. It runs
+// with GIT_TERMINAL_PROMPT=0, like `git fetch`, so a remote that wants
+// credentials fails instead of waiting on a prompt.
+func listRemoteRefs(ctx context.Context, dir, remote string) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, "git", "ls-remote", "--heads", "--tags", remote)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return "", fmt.Errorf("git ls-remote timed out after %s", gitCommandTimeout)
+		}
+		// git's own fatal message can repeat the remote URL it failed to reach,
+		// so the detail is scrubbed before it is returned: the caller turns this
+		// error into the deployment's recorded failure text.
+		detail := redactRemoteIn(strings.TrimSpace(stderr.String()), remote)
+		if detail == "" {
+			detail = err.Error()
+		}
+		return "", errors.New(detail)
+	}
+	return stdout.String(), nil
+}
+
+// parseRefAdvertisement reads the lines `git ls-remote` prints into the refs
+// they describe. An annotated tag adds a `<sha>\t<refname>^{}` line naming the
+// commit the tag object peels to; it is folded into the ref it annotates.
+func parseRefAdvertisement(out string) ([]remoteRef, error) {
+	var refs []remoteRef
+	index := make(map[string]int)
+	peeled := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		sha, name, ok := strings.Cut(line, "\t")
+		if !ok || !isFullSHA(sha) || name == "" {
+			return nil, fmt.Errorf("unexpected ls-remote line %q", line)
+		}
+		if base, isPeeled := strings.CutSuffix(name, "^{}"); isPeeled {
+			peeled[base] = sha
+			continue
+		}
+		index[name] = len(refs)
+		refs = append(refs, remoteRef{name: name, sha: sha})
+	}
+	for base, sha := range peeled {
+		if i, ok := index[base]; ok {
+			refs[i].peeled = sha
+		}
+	}
+	return refs, nil
+}
+
+// matchRemoteRef picks the advertised ref the name asks for, expanding a short
+// name the way git itself does: refs/<name>, then refs/tags/<name>, then
+// refs/heads/<name>, so a name that is both a tag and a branch resolves to the
+// tag as it would in git. A name that already starts with refs/ matches only
+// itself.
+func matchRemoteRef(refs []remoteRef, name string) (remoteRef, bool) {
+	candidates := []string{"refs/" + name, "refs/tags/" + name, "refs/heads/" + name}
+	if strings.HasPrefix(name, "refs/") {
+		candidates = []string{name}
+	}
+	for _, candidate := range candidates {
+		for _, ref := range refs {
+			if ref.name == candidate {
+				return ref, true
+			}
+		}
+	}
+	return remoteRef{}, false
+}
+
+// fetch runs `git fetch --prune <remote> [sha]` as one streamed command. The
+// real remote stays in the argv — git needs it to connect — and the echo carries
+// it redacted, because the echo is relayed to the browser and persisted.
 func (d *Deployer) fetch(
 	ctx context.Context,
 	target config.DeploymentTarget,
@@ -537,9 +709,64 @@ func (d *Deployer) fetch(
 	argv := []string{"git", "fetch", "--prune", target.Remote}
 	argv = append(argv, ref...)
 	if emit != nil {
-		_ = emit("stdout", "+ "+strings.Join(argv, " "))
+		_ = emit("stdout", "+ "+redactRemoteIn(strings.Join(argv, " "), target.Remote))
 	}
 	return d.runStreaming(ctx, target.RepoPath, []string{"GIT_TERMINAL_PROMPT=0"}, argv, emit, gitCommandTimeout)
+}
+
+// remoteUserinfo returns the "user@" or "user:password@" prefix of a remote URL
+// — the part that can carry a credential — including its trailing '@'. It
+// returns "" for a remote that has no URL userinfo: a configured name such as
+// "origin", a local path, or an scp-style "git@host:path", whose user belongs to
+// the ssh transport rather than to a URL.
+func remoteUserinfo(remote string) string {
+	sep := strings.Index(remote, "://")
+	if sep < 0 {
+		return ""
+	}
+	// An '@' past the authority's first '/', '?' or '#' belongs to the path or
+	// the query, not to a userinfo, so the authority is cut there first.
+	authority := remote[sep+3:]
+	if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+		authority = authority[:end]
+	}
+	// The last '@' of the authority closes the userinfo, the way git and libcurl
+	// split the URL: a password carrying an unescaped '@' then stays inside the
+	// part that is redacted instead of slipping out past the first one.
+	at := strings.LastIndexByte(authority, '@')
+	if at <= 0 {
+		return ""
+	}
+	return authority[:at+1]
+}
+
+// redactRemote renders a remote with its URL userinfo replaced by "***@", so a
+// command echo or an error can name the remote without carrying the credential
+// it embeds: https://alice:token@host/repo.git becomes https://***@host/repo.git.
+func redactRemote(remote string) string {
+	userinfo := remoteUserinfo(remote)
+	if userinfo == "" {
+		return remote
+	}
+	return strings.Replace(remote, userinfo, "***@", 1)
+}
+
+// redactRemoteIn scrubs the remote's URL userinfo wherever it appears in text,
+// because git's own output repeats the remote URL it failed to reach. The
+// Go-quoted spelling of the userinfo is scrubbed as well: error messages built
+// with %q escape the value, and the escaped form would otherwise slip through
+// the literal replacement.
+func redactRemoteIn(text, remote string) string {
+	userinfo := remoteUserinfo(remote)
+	if userinfo == "" {
+		return text
+	}
+	text = strings.ReplaceAll(text, userinfo, "***@")
+	quoted := strconv.Quote(userinfo)
+	if escaped := quoted[1 : len(quoted)-1]; escaped != userinfo {
+		text = strings.ReplaceAll(text, escaped, "***@")
+	}
+	return text
 }
 
 // runStreaming runs one argv in dir with its output relayed line by line and its
@@ -639,7 +866,9 @@ func validateTargetForRun(target config.DeploymentTarget) error {
 		return fmt.Errorf("repo_path %q is not an absolute path", target.RepoPath)
 	}
 	if err := validateArgToken("remote", target.Remote); err != nil {
-		return err
+		// The configured value is what gets validated; the message reports it
+		// redacted, because a remote URL may embed credentials.
+		return errors.New(redactRemoteIn(err.Error(), target.Remote))
 	}
 	if strings.TrimSpace(target.Branch) == "" {
 		return errors.New("branch is empty")

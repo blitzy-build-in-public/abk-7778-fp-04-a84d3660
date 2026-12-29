@@ -434,10 +434,18 @@ function StartedCell({ deployment }: { readonly deployment: Deployment }): React
  * Rollback confirmation content
  * ========================================================================== */
 
-/** Dialog title naming the host whose deployment is being reversed. */
-function rollbackTitle(deployment: Deployment, hostNames?: Record<string, string>): string {
-  const hostName = hostNames?.[deployment.host_id] ?? deployment.host_id;
-  return `Roll back ${hostName}?`;
+/**
+ * Dialog title naming the host whose deployment is being reversed: the map's
+ * name for a multi-host table, the fixed host's name for a host detail table,
+ * and the host id only when neither is known.
+ */
+function rollbackTitle(
+  deployment: Deployment,
+  hostNames?: Record<string, string>,
+  hostName?: string,
+): string {
+  const name = hostNames?.[deployment.host_id] ?? hostName ?? deployment.host_id;
+  return `Roll back ${name}?`;
 }
 
 /**
@@ -499,8 +507,19 @@ export interface DeploymentTableProps {
   loading?: boolean;
   /** Empty-state sentence; defaults to 'No deployments in this window.'. */
   emptyMessage?: string;
-  /** host_id → display name. When supplied, a Host column is rendered. */
+  /**
+   * host_id → display name for a table covering several hosts. When supplied,
+   * a Host column is rendered and the rollback confirmation names each row's
+   * host through it.
+   */
   hostNames?: Record<string, string>;
+  /**
+   * Display name of the single host whose history this table lists (host
+   * detail), used in the rollback confirmation so it names the host rather
+   * than its id. It renders no Host column: the caller has already fixed which
+   * host the table covers. A row whose host `hostNames` names uses that name.
+   */
+  hostName?: string;
   /** Called with the new rollback row's id after a confirmed rollback succeeds. */
   onRolledBack?: (result: RollbackResponse) => void;
 }
@@ -529,6 +548,7 @@ export function DeploymentTable({
   loading,
   emptyMessage,
   hostNames,
+  hostName,
   onRolledBack,
 }: DeploymentTableProps): ReactElement {
   const rollback = useRollbackDeployment();
@@ -575,16 +595,14 @@ export function DeploymentTable({
     );
   };
 
-  // Narrowed once so the column closure below reads a defined record.
-  const hostColumnNames = hostNames;
   const columns: TableColumn<Deployment>[] = [];
 
-  if (hostColumnNames !== undefined) {
+  if (hostNames !== undefined) {
     columns.push({
       key: 'host',
       header: 'Host',
       width: COLUMN_WIDTHS.host,
-      render: (deployment) => hostColumnNames[deployment.host_id] ?? deployment.host_id,
+      render: (deployment) => hostNames[deployment.host_id] ?? deployment.host_id,
     });
   }
 
@@ -655,7 +673,7 @@ export function DeploymentTable({
       {pending === null ? null : (
         <ConfirmDialog
           open
-          title={rollbackTitle(pending.deployment, hostNames)}
+          title={rollbackTitle(pending.deployment, hostNames, hostName)}
           body={rollbackBody(pending.deployment, rollbackError)}
           confirmLabel={rollbackError === null ? ROLLBACK_LABEL : RETRY_LABEL}
           cancelLabel={CANCEL_LABEL}

@@ -338,7 +338,13 @@ def _agent_headers(database: _Database, *, token: str | None = None) -> dict[str
     }
 
 
-def _report(host_id: str, sequence: int, *, collected_at: datetime = NOW) -> dict[str, Any]:
+def _report(
+    host_id: str,
+    sequence: int,
+    *,
+    collected_at: datetime = NOW,
+    clock_offset_ms: int = REPORT_CLOCK_OFFSET_MS,
+) -> dict[str, Any]:
     """Return one report body in the exact JSON shape ``AgentReport`` reads."""
     return {
         "schema_version": 1,
@@ -346,7 +352,7 @@ def _report(host_id: str, sequence: int, *, collected_at: datetime = NOW) -> dic
         "sequence": sequence,
         "collected_at": collected_at.isoformat(),
         "interval_seconds": REPORT_INTERVAL_SECONDS,
-        "clock_offset_ms": REPORT_CLOCK_OFFSET_MS,
+        "clock_offset_ms": clock_offset_ms,
         "agent_version": REPORT_AGENT_VERSION,
         "metrics": {
             "cpu": {
@@ -433,6 +439,51 @@ async def test_a_report_is_accepted_and_moves_the_hosts_last_seen_state(
         .all()
     )
     assert [(row.status, row.ended_at) for row in intervals] == [("up", None)]
+
+
+async def test_a_clock_offset_outside_int32_is_refused_422_and_writes_nothing(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A value ``hosts.clock_offset_ms`` cannot hold is ``422``, never a ``500`` at commit.
+
+    The column is a 32-bit integer: an unbounded report reached the host row's UPDATE
+    and failed there, answering 500, and every later report from that host failed the
+    same way. The schema now refuses the value before any write, so the host row keeps
+    its pre-report state and no interval opens.
+    """
+    influx = _RecordingInflux()
+    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
+    evaluator = _RecordingEvaluator()
+    ingest.set_evaluator(evaluator)
+    app = _build_app(database.session)
+
+    response = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/reports",
+        payload=_report(database.host_id, 51, clock_offset_ms=2**31),
+        headers=_agent_headers(database),
+    )
+
+    assert response.status_code == 422
+    host = await database.session.get(Host, database.host_id)
+    assert host is not None
+    await database.session.refresh(host)
+    assert host.clock_offset_ms is None
+    assert host.last_report_at is None
+    assert host.status == "pending"
+    assert influx.writes == []
+    assert evaluator.calls == []
+    events = (
+        (
+            await database.session.execute(
+                select(HostStatusEvent).where(HostStatusEvent.host_id == database.host_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert events == []
 
 
 async def test_a_retried_sequence_is_a_duplicate_and_skips_evaluation(

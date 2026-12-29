@@ -949,7 +949,8 @@ func TestRouterStreamsADeployRunWhoseResultIsAStreamDataFrame(t *testing.T) {
 	}
 	joined := strings.Join(lines, "\n")
 	for _, want := range []string{
-		"+ git fetch --prune origin main",
+		"+ git ls-remote --heads --tags origin",
+		"+ git fetch --prune origin " + fx.second,
 		"+ git reset --hard " + fx.second,
 		"+ docker compose",
 	} {

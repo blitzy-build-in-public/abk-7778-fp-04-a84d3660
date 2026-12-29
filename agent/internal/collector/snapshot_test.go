@@ -4,13 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/host"
+	gopsnet "github.com/shirou/gopsutil/v4/net"
 
 	"github.com/fleetview/fleetview/agent/internal/config"
 	"github.com/fleetview/fleetview/agent/internal/docker"
@@ -109,6 +115,752 @@ func TestInferServicesSkipsSandboxListenersAndAttributesCataloguePorts(t *testin
 	}
 }
 
+// inferServicesProbeLog is the substituted probe seam of the inferServices
+// tests: it records every batch of checks it is handed and answers each check
+// with the result the test's answer function returns, so nothing dials and a
+// test can assert both what reached the probe batch and what came back. A nil
+// answer answers every check healthy.
+type inferServicesProbeLog struct {
+	batches [][]probe.Check
+	answer  func(check probe.Check) probe.Result
+}
+
+// run is the Deps.Probe-shaped seam: one result per check, in input order.
+func (l *inferServicesProbeLog) run(_ context.Context, checks []probe.Check) []probe.Result {
+	l.batches = append(l.batches, slices.Clone(checks))
+	results := make([]probe.Result, len(checks))
+	for i, check := range checks {
+		if l.answer != nil {
+			results[i] = l.answer(check)
+			continue
+		}
+		results[i] = probe.Result{Name: check.Name, Status: probe.StatusOK}
+	}
+	return results
+}
+
+// checks returns every check the seam was handed, in the order it was handed
+// them, across all batches.
+func (l *inferServicesProbeLog) checks() []probe.Check {
+	return slices.Concat(l.batches...)
+}
+
+// TestInferServicesUnmatchedCheckReportsUnknownState pins the "unknown" state
+// plan 0.4.6 and 0.7.5 rely on: a check that watches a stopped service is
+// exactly how an operator finds out it stopped, so the service row and the
+// check's result are still reported when nothing on the host matched. Three
+// shapes reach that state — a configured check naming a catalogue row nothing
+// matched, a configured check naming no catalogue row at all (the generic row
+// with no listening ports) and a unit that matched with an empty active_state —
+// and in each the configured check carries the result the probe seam answered.
+func TestInferServicesUnmatchedCheckReportsUnknownState(t *testing.T) {
+	const configuredName = "watched-service"
+	cases := []struct {
+		name          string
+		inventory     *Inventory
+		check         config.ServiceCheck
+		wantSignature string
+	}{
+		{
+			name:      "configured check naming an unmatched catalogue row",
+			inventory: &Inventory{},
+			check: config.ServiceCheck{
+				ID: "1", Name: configuredName, Kind: probe.KindProcess, Target: "redis-server",
+			},
+			wantSignature: "redis",
+		},
+		{
+			name:      "configured check naming no catalogue row",
+			inventory: &Inventory{},
+			check: config.ServiceCheck{
+				ID: "2", Name: configuredName, Kind: probe.KindProcess, Target: "fleetview-absent-process",
+			},
+			wantSignature: serviceSignatureGeneric,
+		},
+		{
+			name: "unit matched with an empty active_state",
+			inventory: &Inventory{
+				Systemd: true,
+				Units:   []Unit{{Name: "nginx.service"}},
+			},
+			check: config.ServiceCheck{
+				ID: "3", Name: configuredName, Kind: probe.KindProcess, Target: "nginx",
+			},
+			wantSignature: "nginx",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seam := &inferServicesProbeLog{answer: func(check probe.Check) probe.Result {
+				return probe.Result{Name: check.Name, Status: probe.StatusDegraded, LatencyMS: 7, Detail: "http_404"}
+			}}
+			c := &Collector{
+				probe:         seam.run,
+				clock:         func() time.Time { return snapshotTestInstant() },
+				serviceChecks: []config.ServiceCheck{tc.check},
+			}
+
+			services := c.inferServices(context.Background(), tc.inventory)
+
+			if len(services) != 1 {
+				t.Fatalf("inferServices = %+v, want exactly the one %s row the configured check names", services, tc.wantSignature)
+			}
+			service := serviceBySignature(t, services, tc.wantSignature)
+			if service.State != statusUnknown {
+				t.Errorf("services[%s].state = %q, want %q: nothing on the host matched and the configured check is the only evidence",
+					tc.wantSignature, service.State, statusUnknown)
+			}
+			if len(service.Ports) != 0 {
+				t.Errorf("services[%s].ports = %v, want none: no listening port matched the check", tc.wantSignature, service.Ports)
+			}
+			if got, want := checkNames(service.Checks), []string{configuredName}; !slices.Equal(got, want) {
+				t.Errorf("services[%s].checks = %v, want %v: the configured check is reported beside an unknown state", tc.wantSignature, got, want)
+			}
+			check, ok := checkByName(service.Checks, configuredName)
+			if !ok {
+				t.Fatalf("services[%s].checks = %+v, want the configured check %q", tc.wantSignature, service.Checks, configuredName)
+			}
+			if check.Status != probe.StatusDegraded || check.LatencyMS != 7 || check.Detail != "http_404" {
+				t.Errorf("services[%s] check %q = %+v, want the probe seam's result carried through", tc.wantSignature, configuredName, check)
+			}
+			if got := len(seam.checks()); got != 1 {
+				t.Errorf("probe seam received %d checks, want the one configured check", got)
+			}
+		})
+	}
+}
+
+// TestInferServicesProbeBudgetOverflow pins the report's probe ceiling: no more
+// than maxReportChecks probes run in one report, and every configured check
+// past the ceiling is still listed with its name and status "unknown" rather
+// than reported healthy or dropped. A check that never ran must not read as a
+// healthy service (plan 0.4.6, 0.7.5), and a misconfigured long check list must
+// not stretch a report cycle past its interval.
+func TestInferServicesProbeBudgetOverflow(t *testing.T) {
+	cases := []struct {
+		name        string
+		checks      int
+		wantUnknown int
+	}{
+		{name: "exactly the budget runs every check", checks: maxReportChecks, wantUnknown: 0},
+		{name: "checks past the budget are reported unknown", checks: maxReportChecks + 2, wantUnknown: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seam := &inferServicesProbeLog{}
+			configured := make([]config.ServiceCheck, 0, tc.checks)
+			names := make([]string, 0, tc.checks)
+			for i := 0; i < tc.checks; i++ {
+				name := fmt.Sprintf("watched-%02d", i+1)
+				names = append(names, name)
+				configured = append(configured, config.ServiceCheck{
+					ID:     fmt.Sprintf("check-%02d", i+1),
+					Name:   name,
+					Kind:   probe.KindProcess,
+					Target: "redis-server",
+				})
+			}
+			c := &Collector{
+				probe:         seam.run,
+				clock:         func() time.Time { return snapshotTestInstant() },
+				serviceChecks: configured,
+			}
+
+			services := c.inferServices(context.Background(), &Inventory{})
+
+			if len(services) != 1 {
+				t.Fatalf("inferServices = %+v, want the one redis row every configured check names", services)
+			}
+			redis := serviceBySignature(t, services, "redis")
+			if got := checkNames(redis.Checks); !slices.Equal(got, names) {
+				t.Errorf("services[redis].checks = %v, want every configured check name in configuration order %v", got, names)
+			}
+
+			probed := seam.checks()
+			wantProbed := tc.checks - tc.wantUnknown
+			if len(probed) != wantProbed {
+				t.Errorf("probe seam received %d checks, want %d: the budget is %d probes per report", len(probed), wantProbed, maxReportChecks)
+			}
+			probedNames := make([]string, 0, len(probed))
+			for _, check := range probed {
+				probedNames = append(probedNames, check.Name)
+			}
+			if want := names[:wantProbed]; !slices.Equal(probedNames, want) {
+				t.Errorf("probed checks = %v, want the first %d configured checks %v", probedNames, wantProbed, want)
+			}
+			for i, result := range redis.Checks {
+				if i < wantProbed {
+					if result.Status != probe.StatusOK {
+						t.Errorf("services[redis].checks[%d] = %+v, want %q from the probe seam", i, result, probe.StatusOK)
+					}
+					continue
+				}
+				if result.Status != statusUnknown {
+					t.Errorf("services[redis].checks[%d] = %+v, want status %q for a check past the probe budget", i, result, statusUnknown)
+				}
+				if result.Name != names[i] {
+					t.Errorf("services[redis].checks[%d].name = %q, want %q: an over-budget check is still named", i, result.Name, names[i])
+				}
+				if slices.Contains(probedNames, result.Name) {
+					t.Errorf("services[redis].checks[%d] = %+v was probed although it is past the budget", i, result)
+				}
+				if result.LatencyMS != 0 || result.Detail != "" {
+					t.Errorf("services[redis].checks[%d] = %+v, want an over-budget check to carry no probe measurement", i, result)
+				}
+			}
+		})
+	}
+}
+
+// TestDescribeOS pins the inventory os field of plan 0.4.2 ("Debian GNU/Linux
+// 13 (trixie)") for every shape gopsutil's Platform and PlatformVersion fields
+// arrive in: the version is appended only when the name does not already carry
+// it, either half may be empty, and a host with neither falls back to the
+// generic OS name.
+func TestDescribeOS(t *testing.T) {
+	cases := []struct {
+		name string
+		stat host.InfoStat
+		want string
+	}{
+		{
+			name: "name and version",
+			stat: host.InfoStat{Platform: "Debian GNU/Linux", PlatformVersion: "13 (trixie)"},
+			want: "Debian GNU/Linux 13 (trixie)",
+		},
+		{
+			name: "version already in the name",
+			stat: host.InfoStat{Platform: "Ubuntu 24.04 LTS", PlatformVersion: "24.04"},
+			want: "Ubuntu 24.04 LTS",
+		},
+		{
+			name: "empty version",
+			stat: host.InfoStat{Platform: "Alpine Linux", PlatformVersion: ""},
+			want: "Alpine Linux",
+		},
+		{
+			name: "empty name",
+			stat: host.InfoStat{Platform: "", PlatformVersion: "13 (trixie)"},
+			want: "13 (trixie)",
+		},
+		{
+			name: "both empty falls back to the os name",
+			stat: host.InfoStat{OS: "linux"},
+			want: "linux",
+		},
+		{
+			name: "surrounding whitespace trimmed",
+			stat: host.InfoStat{Platform: " Debian GNU/Linux ", PlatformVersion: " 13 (trixie) "},
+			want: "Debian GNU/Linux 13 (trixie)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := describeOS(&tc.stat); got != tc.want {
+				t.Errorf("describeOS(platform=%q version=%q os=%q) = %q, want %q",
+					tc.stat.Platform, tc.stat.PlatformVersion, tc.stat.OS, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDeriveFQDN pins the inventory fqdn field of plan 0.4.2: a hostname that
+// already carries a dot is its own FQDN with a trailing root dot trimmed, a
+// bare label is qualified with the first domain /etc/resolv.conf names, and
+// with no domain the bare label is reported unchanged rather than given an
+// invented one. No DNS lookup is made.
+func TestDeriveFQDN(t *testing.T) {
+	cases := []struct {
+		name       string
+		hostname   string
+		resolvConf string
+		want       string
+	}{
+		{
+			name:     "dotted hostname is its own fqdn",
+			hostname: "web-1.eu-west-1.internal",
+			want:     "web-1.eu-west-1.internal",
+		},
+		{
+			name:     "trailing dot trimmed",
+			hostname: "web-1.eu-west-1.internal.",
+			want:     "web-1.eu-west-1.internal",
+		},
+		{
+			name:       "empty hostname",
+			hostname:   "",
+			resolvConf: "domain corp.example\n",
+			want:       "",
+		},
+		{
+			name:       "bare label qualified by domain",
+			hostname:   "web-1",
+			resolvConf: "domain eu-west-1.internal\n",
+			want:       "web-1.eu-west-1.internal",
+		},
+		{
+			name:       "domain trailing dot trimmed",
+			hostname:   "web-1",
+			resolvConf: "domain eu-west-1.internal.\n",
+			want:       "web-1.eu-west-1.internal",
+		},
+		{
+			name:       "bare label qualified by the first search field",
+			hostname:   "web-1",
+			resolvConf: "search eu-west-1.internal backup.internal\n",
+			want:       "web-1.eu-west-1.internal",
+		},
+		{
+			name:       "no domain keeps the bare label",
+			hostname:   "web-1",
+			resolvConf: "nameserver 10.0.0.2\n",
+			want:       "web-1",
+		},
+		{
+			name:     "no resolv.conf keeps the bare label",
+			hostname: "web-1",
+			want:     "web-1",
+		},
+		{
+			name:       "hostname whitespace trimmed",
+			hostname:   " web-1 ",
+			resolvConf: "domain eu-west-1.internal\n",
+			want:       "web-1.eu-west-1.internal",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := deriveFQDN(tc.hostname, []byte(tc.resolvConf)); got != tc.want {
+				t.Errorf("deriveFQDN(%q, %q) = %q, want %q", tc.hostname, tc.resolvConf, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestResolvConfDomains pins the resolv.conf parsing deriveFQDN builds on: the
+// domain and search directives in file order, every field of a multi-field
+// search line, "#" and ";" comments stripped, and a line with fewer than two
+// fields or another directive ignored.
+func TestResolvConfDomains(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want []string
+	}{
+		{
+			name: "hash and semicolon comments stripped",
+			text: "# generated by the test\n; also a comment\ndomain corp.example # trailing\ndomain second.example ; trailing\n",
+			want: []string{"corp.example", "second.example"},
+		},
+		{
+			name: "search returns every field",
+			text: "search a.example b.example c.example\n",
+			want: []string{"a.example", "b.example", "c.example"},
+		},
+		{
+			// A comment on a search line would otherwise be read as further
+			// search domains, so both markers are pinned on a line that does
+			// carry domains of its own.
+			name: "trailing comments stripped from a search line",
+			text: "search a.example b.example # hash note\nsearch c.example d.example ; semicolon note\n",
+			want: []string{"a.example", "b.example", "c.example", "d.example"},
+		},
+		{
+			name: "domain and search kept in file order",
+			text: "domain first.example\nsearch second.example third.example\n",
+			want: []string{"first.example", "second.example", "third.example"},
+		},
+		{
+			name: "fewer than two fields ignored",
+			text: "domain\nsearch\n# domain ignored.example\n",
+			want: nil,
+		},
+		{
+			name: "other directives ignored",
+			text: "nameserver 10.0.0.2\noptions ndots:2\n",
+			want: nil,
+		},
+		{
+			name: "blank and indented lines",
+			text: "\n\t domain\tcorp.example \n\n",
+			want: []string{"corp.example"},
+		},
+		{
+			name: "empty text",
+			text: "",
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolvConfDomains(tc.text)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("resolvConfDomains(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestInferServicesConfiguredHTTPCheckSuppressesImplicitTCPProbe pins the
+// administrator-defined http check of plan 0.1.2: it attaches to the service
+// that owns the port it dials, reaches the probe batch with its kind, target
+// and path intact, and takes the place of this package's implicit tcp probe
+// for that port — one dial per port, not two.
+func TestInferServicesConfiguredHTTPCheckSuppressesImplicitTCPProbe(t *testing.T) {
+	seam := &inferServicesProbeLog{answer: func(check probe.Check) probe.Result {
+		return probe.Result{Name: check.Name, Status: probe.StatusOK, LatencyMS: 3}
+	}}
+	c := &Collector{
+		probe: seam.run,
+		clock: func() time.Time { return snapshotTestInstant() },
+		serviceChecks: []config.ServiceCheck{{
+			ID:     "20",
+			Name:   "redis-http",
+			Kind:   probe.KindHTTP,
+			Target: "127.0.0.1",
+			Port:   6379,
+			Path:   "/health",
+		}},
+	}
+	inv := &Inventory{
+		Processes: []Process{{PID: 55, Name: "redis-server"}},
+		ListeningPorts: []ListeningPort{{
+			Protocol: "tcp", Address: "127.0.0.1", Port: 6379, PID: 55, ProcessName: "redis-server",
+		}},
+	}
+
+	services := c.inferServices(context.Background(), inv)
+
+	if len(services) != 1 {
+		t.Fatalf("inferServices = %+v, want the one redis row", services)
+	}
+	redis := serviceBySignature(t, services, "redis")
+	if got, want := checkNames(redis.Checks), []string{"redis-http"}; !slices.Equal(got, want) {
+		t.Errorf("services[redis].checks = %v, want %v: the configured http check replaces the implicit tcp probe for its port", got, want)
+	}
+	check, ok := checkByName(redis.Checks, "redis-http")
+	if !ok {
+		t.Fatalf("services[redis].checks = %+v, want the configured http check redis-http", redis.Checks)
+	}
+	if check.Status != probe.StatusOK || check.LatencyMS != 3 {
+		t.Errorf("services[redis] check redis-http = %+v, want the probe seam's result attached", check)
+	}
+	batched := seam.checks()
+	if len(batched) != 1 {
+		t.Fatalf("probe seam received %d checks, want the one configured http check", len(batched))
+	}
+	if batched[0].Kind != probe.KindHTTP {
+		t.Errorf("probed check kind = %q, want %q", batched[0].Kind, probe.KindHTTP)
+	}
+	if batched[0].Path != "/health" {
+		t.Errorf("probed check path = %q, want /health", batched[0].Path)
+	}
+	if batched[0].Target != "127.0.0.1" || batched[0].Port != 6379 {
+		t.Errorf("probed check target = %s:%d, want 127.0.0.1:6379", batched[0].Target, batched[0].Port)
+	}
+	if batched[0].ID != "20" || batched[0].Name != "redis-http" {
+		t.Errorf("probed check id=%q name=%q, want id 20 and name redis-http", batched[0].ID, batched[0].Name)
+	}
+}
+
+// TestInferServicesConfiguredCheckWithoutPortLandsOnGeneric pins the fallback
+// for a configured tcp check that names no port to dial: with nothing to match
+// it attaches to the generic row, which is reported with state "unknown" when
+// no listening port was seen, while a service that did match keeps its own row
+// and the check's result is still reported (plan 0.4.6, 0.7.5).
+func TestInferServicesConfiguredCheckWithoutPortLandsOnGeneric(t *testing.T) {
+	seam := &inferServicesProbeLog{}
+	c := &Collector{
+		probe: seam.run,
+		clock: func() time.Time { return snapshotTestInstant() },
+		serviceChecks: []config.ServiceCheck{{
+			ID: "30", Name: "loopback-tcp", Kind: probe.KindTCP, Target: "127.0.0.1", Port: 0,
+		}},
+	}
+	inv := &Inventory{Processes: []Process{{PID: 21, Name: "nginx"}}}
+
+	services := c.inferServices(context.Background(), inv)
+
+	if len(services) != 2 {
+		t.Fatalf("inferServices = %+v, want the running nginx row and the generic row the port-less check attaches to", services)
+	}
+	nginx := serviceBySignature(t, services, "nginx")
+	if nginx.State != "active" {
+		t.Errorf("services[nginx].state = %q, want active for a running process", nginx.State)
+	}
+	if len(nginx.Checks) != 0 {
+		t.Errorf("services[nginx].checks = %+v, want none: the port-less check names no service and nginx listens on no port", nginx.Checks)
+	}
+	generic := serviceBySignature(t, services, serviceSignatureGeneric)
+	if generic.State != statusUnknown {
+		t.Errorf("services[generic].state = %q, want %q: the port-less check is the row's only evidence", generic.State, statusUnknown)
+	}
+	if len(generic.Ports) != 0 {
+		t.Errorf("services[generic].ports = %v, want none", generic.Ports)
+	}
+	if got, want := checkNames(generic.Checks), []string{"loopback-tcp"}; !slices.Equal(got, want) {
+		t.Errorf("services[generic].checks = %v, want %v", got, want)
+	}
+	batched := seam.checks()
+	if len(batched) != 1 {
+		t.Fatalf("probe seam received %d checks, want the one configured check", len(batched))
+	}
+	if batched[0].Kind != probe.KindTCP || batched[0].Port != 0 {
+		t.Errorf("probed check = %+v, want the configured tcp check with its zero port carried through", batched[0])
+	}
+}
+
+// TestToProbeCheckCarriesConfiguredFieldsAndFallsBackToID pins the conversion
+// from a configured check to the probe the agent runs (plan 0.7.1's Probe
+// runner): every field travels unchanged, and a check configured without a
+// display name is named by its id so a result is never anonymous.
+func TestToProbeCheckCarriesConfiguredFieldsAndFallsBackToID(t *testing.T) {
+	cases := []struct {
+		name       string
+		configured config.ServiceCheck
+		want       probe.Check
+	}{
+		{
+			name: "configured name and every field carried",
+			configured: config.ServiceCheck{
+				ID: "2", Name: "redis-tcp", Kind: probe.KindTCP, Target: "127.0.0.1", Port: 6379, Path: "/health",
+			},
+			want: probe.Check{
+				ID: "2", Name: "redis-tcp", Kind: probe.KindTCP, Target: "127.0.0.1", Port: 6379, Path: "/health",
+			},
+		},
+		{
+			name: "empty name falls back to the id",
+			configured: config.ServiceCheck{
+				ID: "chk-7", Kind: probe.KindHTTP, Target: "127.0.0.1", Port: 8080, Path: "/status",
+			},
+			want: probe.Check{
+				ID: "chk-7", Name: "chk-7", Kind: probe.KindHTTP, Target: "127.0.0.1", Port: 8080, Path: "/status",
+			},
+		},
+		{
+			name:       "no name and no id stay empty",
+			configured: config.ServiceCheck{Kind: probe.KindProcess, Target: "nginx"},
+			want:       probe.Check{Kind: probe.KindProcess, Target: "nginx"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := toProbeCheck(tc.configured); got != tc.want {
+				t.Errorf("toProbeCheck(%+v) = %+v, want %+v", tc.configured, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestInferServicesReportsOnePortPerService pins sortedUniqueInts' dedupe and
+// ordering as inferServices uses them: a service that holds two sockets on one
+// port (redis on tcp and udp 6379) and the generic row with two unmatched
+// sockets on 9090 list the port once, ascending, and get one implicit probe per
+// distinct port — ports is the set of ports a service exposes (plan 0.4.2), so
+// a second copy would double-count it in the report and in the probe budget.
+func TestInferServicesReportsOnePortPerService(t *testing.T) {
+	seam := &inferServicesProbeLog{}
+	c := &Collector{
+		probe: seam.run,
+		clock: func() time.Time { return snapshotTestInstant() },
+	}
+	inv := &Inventory{
+		Processes: []Process{
+			{PID: 55, Name: "redis-server"},
+			{PID: 77, Name: "customapp"},
+		},
+		ListeningPorts: []ListeningPort{
+			{Protocol: "tcp", Address: "127.0.0.1", Port: 6379, PID: 55, ProcessName: "redis-server"},
+			{Protocol: "udp", Address: "127.0.0.1", Port: 6379, PID: 55, ProcessName: "redis-server"},
+			{Protocol: "tcp", Address: "0.0.0.0", Port: 9090, PID: 77, ProcessName: "customapp"},
+			{Protocol: "udp", Address: "0.0.0.0", Port: 9090, PID: 77, ProcessName: "customapp"},
+			{Protocol: "tcp", Address: "0.0.0.0", Port: 7070, PID: 77, ProcessName: "customapp"},
+		},
+	}
+
+	services := c.inferServices(context.Background(), inv)
+
+	if len(services) != 2 {
+		t.Fatalf("inferServices = %+v, want redis and the generic row", services)
+	}
+	redis := serviceBySignature(t, services, "redis")
+	if !slices.Equal(redis.Ports, []int{6379}) {
+		t.Errorf("services[redis].ports = %v, want [6379] once for its two sockets", redis.Ports)
+	}
+	if got, want := checkNames(redis.Checks), []string{"tcp:6379"}; !slices.Equal(got, want) {
+		t.Errorf("services[redis].checks = %v, want one implicit probe %v", got, want)
+	}
+	generic := serviceBySignature(t, services, serviceSignatureGeneric)
+	if !slices.Equal(generic.Ports, []int{7070, 9090}) {
+		t.Errorf("services[generic].ports = %v, want [7070 9090]: distinct ports ascending", generic.Ports)
+	}
+	if got, want := checkNames(generic.Checks), []string{"tcp:7070", "tcp:9090"}; !slices.Equal(got, want) {
+		t.Errorf("services[generic].checks = %v, want one implicit probe per distinct port %v", got, want)
+	}
+	if got := len(seam.checks()); got != 3 {
+		t.Errorf("probe seam received %d checks, want 3: one per distinct listening port", got)
+	}
+}
+
+// TestInferServicesProbeResultFallbacks pins what inferServices reports when a
+// probe result arrives without its own name or status: an empty name falls
+// back to the planned check's name so the result is attributable, and an empty
+// status is reported down rather than as a zero-value ok (plan 0.4.6: a check
+// that could not answer must not read as a healthy service).
+func TestInferServicesProbeResultFallbacks(t *testing.T) {
+	cases := []struct {
+		name       string
+		answer     probe.Result
+		wantName   string
+		wantStatus string
+	}{
+		{
+			name:       "empty status is reported down",
+			answer:     probe.Result{Name: "watched-service", Status: ""},
+			wantName:   "watched-service",
+			wantStatus: probe.StatusDown,
+		},
+		{
+			name:       "empty name falls back to the planned name",
+			answer:     probe.Result{Name: "", Status: probe.StatusDegraded, LatencyMS: 9, Detail: "http_404"},
+			wantName:   "watched-service",
+			wantStatus: probe.StatusDegraded,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seam := &inferServicesProbeLog{answer: func(probe.Check) probe.Result { return tc.answer }}
+			c := &Collector{
+				probe: seam.run,
+				clock: func() time.Time { return snapshotTestInstant() },
+				serviceChecks: []config.ServiceCheck{{
+					ID: "1", Name: "watched-service", Kind: probe.KindProcess, Target: "redis-server",
+				}},
+			}
+
+			services := c.inferServices(context.Background(), &Inventory{})
+
+			redis := serviceBySignature(t, services, "redis")
+			check, ok := checkByName(redis.Checks, tc.wantName)
+			if !ok {
+				t.Fatalf("services[redis].checks = %+v, want a check named %q", redis.Checks, tc.wantName)
+			}
+			if check.Status != tc.wantStatus {
+				t.Errorf("services[redis] check %q status = %q, want %q", tc.wantName, check.Status, tc.wantStatus)
+			}
+			if check.LatencyMS != tc.answer.LatencyMS || check.Detail != tc.answer.Detail {
+				t.Errorf("services[redis] check %q = %+v, want latency %d and detail %q carried through",
+					tc.wantName, check, tc.answer.LatencyMS, tc.answer.Detail)
+			}
+		})
+	}
+}
+
+// TestInferServicesNilProbeDefaultsToProbeRun pins the nil-seam default of
+// plan 0.7.1: a Collector assembled without a probe seam runs the production
+// probe.Run rather than skipping the batch, so a hand-built collector still
+// reports a configured check's real answer. The target is a process no host
+// runs and the inventory holds no listening ports, so probe.Run reads the
+// process table only and dials nothing.
+func TestInferServicesNilProbeDefaultsToProbeRun(t *testing.T) {
+	const target = "fleetview-absent-probe-target"
+	c := &Collector{
+		clock: func() time.Time { return snapshotTestInstant() },
+		serviceChecks: []config.ServiceCheck{{
+			ID: "41", Name: "absent-process", Kind: probe.KindProcess, Target: target,
+		}},
+	}
+
+	services := c.inferServices(context.Background(), &Inventory{})
+
+	if len(services) != 1 {
+		t.Fatalf("inferServices = %+v, want the one generic row the configured check creates", services)
+	}
+	generic := serviceBySignature(t, services, serviceSignatureGeneric)
+	if generic.State != statusUnknown {
+		t.Errorf("services[generic].state = %q, want %q", generic.State, statusUnknown)
+	}
+	check, ok := checkByName(generic.Checks, "absent-process")
+	if !ok {
+		t.Fatalf("services[generic].checks = %+v, want the configured check absent-process", generic.Checks)
+	}
+	if check.Status != probe.StatusDown {
+		t.Errorf("services[generic] check absent-process status = %q, want %q from probe.Run", check.Status, probe.StatusDown)
+	}
+	if check.Detail == "" {
+		t.Error("services[generic] check absent-process detail is empty, want probe.Run's reason code for a missing process")
+	}
+}
+
+// TestInferServicesReusesRememberedCheckWithinInterval pins the per-check
+// interval of a configured check: while the time since the last run is under
+// IntervalSeconds the remembered result is reported again without probing, the
+// check stays in the service's check list so the report is complete, and once
+// the interval elapses the check runs again and its fresh result replaces the
+// remembered one (plan 0.4.6).
+func TestInferServicesReusesRememberedCheckWithinInterval(t *testing.T) {
+	clock := &advancingClock{at: snapshotTestInstant()}
+	seam := &inferServicesProbeLog{answer: func(check probe.Check) probe.Result {
+		return probe.Result{Name: check.Name, Status: probe.StatusOK, LatencyMS: 4}
+	}}
+	c := &Collector{
+		probe: seam.run,
+		clock: clock.Now,
+		serviceChecks: []config.ServiceCheck{{
+			ID:              "50",
+			Name:            "absent-process",
+			Kind:            probe.KindProcess,
+			Target:          "fleetview-absent-interval-target",
+			IntervalSeconds: 60,
+		}},
+	}
+	inv := &Inventory{}
+
+	first := c.inferServices(context.Background(), inv)
+	if len(seam.batches) != 1 {
+		t.Fatalf("probe seam ran %d times on the first report, want 1", len(seam.batches))
+	}
+	if got := len(seam.checks()); got != 1 {
+		t.Errorf("probe seam received %d checks on the first report, want the one configured check", got)
+	}
+	firstCheck, ok := checkByName(serviceBySignature(t, first, serviceSignatureGeneric).Checks, "absent-process")
+	if !ok || firstCheck.Status != probe.StatusOK {
+		t.Fatalf("services[generic].checks = %+v, want absent-process answered %q by the seam", first, probe.StatusOK)
+	}
+
+	// Half the interval later the check is not due: if the seam ran it would
+	// answer down, so a reused result is distinguishable from a fresh one.
+	clock.Advance(30 * time.Second)
+	seam.answer = func(check probe.Check) probe.Result {
+		return probe.Result{Name: check.Name, Status: probe.StatusDown}
+	}
+	second := c.inferServices(context.Background(), inv)
+	if len(seam.batches) != 1 {
+		t.Errorf("probe seam ran %d times within the check's interval, want the remembered result reused", len(seam.batches))
+	}
+	secondGeneric := serviceBySignature(t, second, serviceSignatureGeneric)
+	if got, want := checkNames(secondGeneric.Checks), []string{"absent-process"}; !slices.Equal(got, want) {
+		t.Errorf("services[generic].checks = %v, want the check list still complete as %v", got, want)
+	}
+	secondCheck, ok := checkByName(secondGeneric.Checks, "absent-process")
+	if !ok || secondCheck != firstCheck {
+		t.Errorf("services[generic] check absent-process = %+v, want the first run's %+v repeated", secondCheck, firstCheck)
+	}
+
+	// The interval has elapsed, so the check is due again and its fresh result
+	// replaces the remembered one.
+	clock.Advance(30 * time.Second)
+	third := c.inferServices(context.Background(), inv)
+	if len(seam.batches) != 2 {
+		t.Errorf("probe seam ran %d times after the interval elapsed, want the check probed again", len(seam.batches))
+	}
+	thirdCheck, ok := checkByName(serviceBySignature(t, third, serviceSignatureGeneric).Checks, "absent-process")
+	if !ok || thirdCheck.Status != probe.StatusDown {
+		t.Errorf("services[generic] check absent-process = %+v, want the fresh %q result", thirdCheck, probe.StatusDown)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // One report, end to end: the assembly, the wire contract and the degradation
 // rules (plan 0.4.2, 0.3.3, 0.7.1)
@@ -118,16 +870,14 @@ func TestInferServicesSkipsSandboxListenersAndAttributesCataloguePorts(t *testin
 // 30 seconds, so a report's interval_seconds is that value made observable in
 // the payload rather than read back off the configuration that asked for it.
 //
-// The tick wait is how long a test lets the host's own CPU and network counters
-// advance between two collections: both families are differences between two
-// reads of a counter the kernel owns, so they have no seam to fake and a real
-// pair of reads is the only honest source. The attempt bound keeps that robust
-// on a loaded build host — a cycle that saw no tick tries again instead of
-// turning into a flake.
+// A rate is the difference between two reads of a cumulative counter, so a test
+// that states one injects both halves: the clock advances by
+// snapshotReportInterval between two collections and the counters step a fixed
+// amount per read (see snapshotCounterDeps), which makes the share and the
+// throughput the test's own numbers rather than whatever the build host's /proc
+// counted while the test ran (plan 0.14.2).
 const (
-	snapshotReportInterval  = 30 * time.Second
-	snapshotTickWait        = 50 * time.Millisecond
-	snapshotCollectAttempts = 8
+	snapshotReportInterval = 30 * time.Second
 
 	// snapshotCancelOnRead is the clock read at which the mid-collection
 	// cancellation test cancels its context. Collect reads the clock once for
@@ -219,11 +969,74 @@ func cpuTotal(cpu CPU) float64 {
 	return cpu.UsageUser + cpu.UsageSystem + cpu.UsageIdle + cpu.UsageIowait + cpu.UsageSteal
 }
 
+// steppingCPUTimes is the Deps.CPUTimes seam of a Collect test: it returns one
+// aggregate cpu.TimesStat whose cumulative fields advance a fixed 1000 ticks on
+// every call — user by 400 and idle by 600, with the other tracked modes left
+// at zero — so two collections measure the same 40% user and 60% idle share on
+// an idle build host and on a loaded one (plan 0.14.2). The counter is atomic,
+// so concurrent Collect calls cannot share a read, and nothing here touches
+// /proc/stat.
+type steppingCPUTimes struct {
+	calls atomic.Int64
+}
+
+func (s *steppingCPUTimes) times(_ context.Context, _ bool) ([]cpu.TimesStat, error) {
+	call := float64(s.calls.Add(1))
+	return []cpu.TimesStat{{
+		CPU:  "cpu",
+		User: 400 * call,
+		Idle: 600 * call,
+	}}, nil
+}
+
+// steppingIOCounters is the Deps.IOCounters seam of a Collect test: it returns
+// one eth0 row whose cumulative byte counters advance 30720 bytes received and
+// 15360 bytes sent on every call, with the error counters at zero. Measured
+// over the injected 30 s report interval that states 1024 B/s received and
+// 512 B/s sent — numbers the test chose, where the live /proc/net/dev this seam
+// replaces holds whatever the build host happened to transfer (plan 0.14.2).
+// The counter is atomic, so concurrent Collect calls cannot share a read, and
+// nothing here touches host state.
+type steppingIOCounters struct {
+	calls atomic.Int64
+}
+
+func (s *steppingIOCounters) counters(_ context.Context, _ bool) ([]gopsnet.IOCountersStat, error) {
+	call := uint64(s.calls.Add(1))
+	return []gopsnet.IOCountersStat{{
+		Name:      "eth0",
+		BytesRecv: 30720 * call,
+		BytesSent: 15360 * call,
+	}}, nil
+}
+
+// snapshotCounterDeps fills in the CPU and network counter seams of deps when
+// the caller left them nil and returns it. A Collect test that observes a CPU
+// share or a network rate must observe it from counters it chose, never from
+// the build host's own /proc/stat and /proc/net/dev advancing between two
+// collections: with the elapsed time and the counter step both injected, the
+// same two collections report the same families wherever the test runs, so a
+// failure is a defect rather than a flake (plan 0.14.2). A caller that supplies
+// its own seam keeps it.
+func snapshotCounterDeps(deps Deps) Deps {
+	if deps.CPUTimes == nil {
+		source := &steppingCPUTimes{}
+		deps.CPUTimes = source.times
+	}
+	if deps.IOCounters == nil {
+		source := &steppingIOCounters{}
+		deps.IOCounters = source.counters
+	}
+	return deps
+}
+
 // collectMeasured runs the two collections a rate needs: the first records the
 // collector's CPU and network baselines, and the second states a share and a
 // throughput measured against them. It advances the injected clock by one report
-// interval per attempt, so the elapsed time is a number the test chose, and
-// returns the first snapshot whose CPU and network families carry measurements.
+// interval, so the elapsed time is a number the test chose, and it reads the
+// counters the test injected through snapshotCounterDeps, so the share and the
+// throughput are the test's numbers too rather than the build host's activity
+// between the two calls.
 //
 // It returns the error rather than failing the test, because the error is itself
 // an assertion in the degradation subtests: Collect must answer nil for a host
@@ -232,20 +1045,8 @@ func collectMeasured(c *Collector, clock *advancingClock) (Snapshot, error) {
 	if _, err := c.Collect(context.Background()); err != nil {
 		return Snapshot{}, err
 	}
-	var snap Snapshot
-	for range snapshotCollectAttempts {
-		time.Sleep(snapshotTickWait)
-		clock.Advance(snapshotReportInterval)
-		next, err := c.Collect(context.Background())
-		if err != nil {
-			return Snapshot{}, err
-		}
-		snap = next
-		if cpuTotal(snap.Metrics.Cpu) > 0 && len(snap.Metrics.Net) > 0 {
-			return snap, nil
-		}
-	}
-	return snap, nil
+	clock.Advance(snapshotReportInterval)
+	return c.Collect(context.Background())
 }
 
 // assertReportIsStillUseful is the headline assertion of plan 0.3.3 and of this
@@ -502,12 +1303,12 @@ func TestCollect(t *testing.T) {
 			State:  "running",
 			Labels: map[string]string{},
 		}}}
-		c, err := New(cfg, Deps{
+		c, err := New(cfg, snapshotCounterDeps(Deps{
 			Containers: lister,
 			Probe:      okProbe,
 			Clock:      clock.Now,
 			LookPath:   noSystemctl,
-		})
+		}))
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -826,7 +1627,7 @@ func TestCollect(t *testing.T) {
 		t.Run("container_runtime_unavailable", func(t *testing.T) {
 			cfg, _ := snapshotTestConfig(t)
 			clock := &advancingClock{at: snapshotTestInstant()}
-			c, err := New(cfg, Deps{
+			c, err := New(cfg, snapshotCounterDeps(Deps{
 				Containers: &fakeLister{err: &docker.Error{
 					Code: docker.CodeRuntimeUnavailable,
 					Verb: docker.VerbContainerList,
@@ -835,7 +1636,7 @@ func TestCollect(t *testing.T) {
 				Probe:    okProbe,
 				Clock:    clock.Now,
 				LookPath: noSystemctl,
-			})
+			}))
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -857,14 +1658,14 @@ func TestCollect(t *testing.T) {
 		t.Run("systemctl_absent", func(t *testing.T) {
 			cfg, _ := snapshotTestConfig(t)
 			clock := &advancingClock{at: snapshotTestInstant()}
-			c, err := New(cfg, Deps{
+			c, err := New(cfg, snapshotCounterDeps(Deps{
 				Containers: &fakeLister{},
 				Probe:      okProbe,
 				Clock:      clock.Now,
 				LookPath: func(name string) (string, error) {
 					return "", errors.New(`exec: "` + name + `": executable file not found in $PATH`)
 				},
-			})
+			}))
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -896,12 +1697,12 @@ func TestCollect(t *testing.T) {
 		t.Run("probes_down", func(t *testing.T) {
 			cfg, _ := snapshotTestConfig(t)
 			clock := &advancingClock{at: snapshotTestInstant()}
-			c, err := New(cfg, Deps{
+			c, err := New(cfg, snapshotCounterDeps(Deps{
 				Containers: &fakeLister{},
 				Probe:      downProbe,
 				Clock:      clock.Now,
 				LookPath:   noSystemctl,
-			})
+			}))
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}

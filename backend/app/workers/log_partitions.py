@@ -22,15 +22,20 @@ Why the run is claimed in ``job_runs`` before the work
 The idempotency key is ``partition:<today>`` — the UTC day the tick acts on — and the
 claim is a single ``INSERT ... ON CONFLICT DO NOTHING`` against the table's unique key.
 A zero row count means the day's run is already recorded, so a repeat tick inside the
-same UTC day is a no-op: it creates nothing and drops nothing. The tick after UTC
-midnight writes a key of its own and is the new day's run. Recording the claim first
-is what makes that decision atomic: two ticks cannot both believe they were the first.
+same UTC day creates nothing and drops nothing; it still repairs a day partition it
+finds missing beside the recorded row, because waiting for the next UTC day would
+refuse every log batch for the rest of this one. The tick after UTC midnight writes a
+key of its own and is the new day's run. Recording the claim first is what makes that
+decision atomic: two ticks cannot both believe they were the first.
 
-A failure is the one case a recorded run is repeated. The failed tick's marker starts
-with :data:`_FAILURE_PREFIX`, and a tick that finds such a row runs the work again
-rather than skipping the day — otherwise a transient failure at ``00:00`` would leave
-the fleet with no partition for the whole of tomorrow, and every log batch after
-midnight would be refused until an operator intervened.
+A failure is the one recorded outcome whose work is repeated, and a claim left
+unfinished is not mistaken for one: a row whose ``result`` is still NULL is a tick
+that is still in flight, so a second tick skips the day until ``started_at`` has aged
+past the cadence and the claim is treated as abandoned. The failed tick's marker
+starts with :data:`_FAILURE_PREFIX`, and a tick that finds such a row runs the work
+again rather than skipping the day — otherwise a transient failure at ``00:00`` would
+leave the fleet with no partition for the whole of tomorrow, and every log batch
+after midnight would be refused until an operator intervened.
 
 Where the names and the work come from
 --------------------------------------
@@ -108,6 +113,11 @@ _NONE: Final[str] = "-"
 #: allowed to grow the row (a failed DDL error can be thousands of characters).
 _MAX_RESULT_CHARS: Final[int] = 512
 
+#: How long a result-NULL claim is read as a tick still in flight: one tick's cadence.
+#: A claim older than this is treated as abandoned — its tick never wrote a result — so
+#: the work is retried rather than skipped.
+_IN_FLIGHT_WINDOW: Final[timedelta] = timedelta(seconds=INTERVAL_SECONDS)
+
 
 def partition_name(day: date) -> str:
     """Return the name PostgreSQL gives the day partition covering ``day``.
@@ -126,9 +136,10 @@ def partition_run_key(day: date) -> str:
     """Return the ``job_runs.run_key`` naming the tick that acts on ``day``.
 
     The key carries the UTC day rather than the hour of the tick, which is what makes a
-    second tick inside the same day a no-op: it finds the row the first tick wrote and
-    does no work. An ISO date is used so two days can never share a key and a human
-    reading ``job_runs`` can see which day the row is about.
+    second tick inside the same day do no create or drop work: it finds the row the
+    first tick wrote and only repairs a missing day partition. An ISO date is used so
+    two days can never share a key and a human reading ``job_runs`` can see which day
+    the row is about.
     """
     return f"{_RUN_KEY_PREFIX}{day.isoformat()}"
 
@@ -138,15 +149,30 @@ class MaintenanceResult:
     """What one tick of the log partition maintenance worker did.
 
     ``created`` names every partition the tick ensured, tomorrow's first and then
-    today's; ``dropped`` names the expired day partitions the tick dropped;
-    ``skipped`` is ``True`` when the day's run was already recorded and the tick did no
-    work at all; and ``ran_at`` is the UTC instant the tick started.
+    today's — or, on a skipped tick, the day partitions it repaired because they were
+    missing beside the recorded row; ``dropped`` names the expired day partitions the
+    tick dropped; ``skipped`` is ``True`` when the day's run was already recorded or is
+    in flight, so the tick ran none of the create/drop work; and ``ran_at`` is the UTC
+    instant the tick started.
     """
 
     created: tuple[str, ...]
     dropped: tuple[str, ...]
     skipped: bool
     ran_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordedRun:
+    """The ``job_runs`` fields a repeat tick's decision depends on.
+
+    ``result`` is the outcome string the finishing tick wrote, or ``None`` when the
+    row was only claimed and its work has not finished; ``started_at`` is when the
+    claim was written, which is what tells a tick still in flight from one abandoned.
+    """
+
+    result: str | None
+    started_at: datetime | None
 
 
 def _as_utc(moment: datetime) -> datetime:
@@ -185,11 +211,26 @@ def _completed(result: str | None) -> bool:
 
     Anything but a failure marker is read as completed: a tick whose row says
     ``created=…;dropped=…`` has done the day's work, and the only record that invites a
-    repeat is the one :func:`_record_failure` writes. A missing row reads as not
-    completed, so a claim that vanished between the insert and this lookup is retried
-    rather than mistaken for finished work.
+    repeat is the one :func:`_record_failure` writes. ``None`` is decided by the row's
+    age rather than here: a missing row and a result-NULL claim both read as not
+    completed, and :func:`maintain` checks whether the claim is still in flight before
+    repeating the work.
     """
     return result is not None and not result.startswith(_FAILURE_PREFIX)
+
+
+def _in_flight(recorded: _RecordedRun, moment: datetime) -> bool:
+    """Whether ``recorded`` is a claim still inside its cadence with no result yet.
+
+    A row whose ``result`` is still NULL is a tick that claimed the day's key and has
+    not finished, so another tick must treat the work as running rather than repeat it.
+    ``started_at`` is read as UTC; a future timestamp gives a negative age, which is
+    inside the window. A row with no ``started_at`` cannot be aged, so it is never in
+    flight.
+    """
+    if recorded.result is not None or recorded.started_at is None:
+        return False
+    return moment - _as_utc(recorded.started_at) < _IN_FLIGHT_WINDOW
 
 
 async def _claim(session: AsyncSession, run_key: str, moment: datetime) -> bool:
@@ -216,11 +257,23 @@ async def _claim(session: AsyncSession, run_key: str, moment: datetime) -> bool:
     return await session.scalar(statement) is not None
 
 
-async def _recorded_result(session: AsyncSession, run_key: str) -> str | None:
-    """Return the ``result`` recorded for ``run_key``, or ``None`` when no row exists."""
-    return await session.scalar(
-        select(JobRun.result).where(JobRun.job == JOB_NAME, JobRun.run_key == run_key)
-    )
+async def _recorded_run(session: AsyncSession, run_key: str) -> _RecordedRun | None:
+    """Return the ``job_runs`` fields recorded for ``run_key``, or ``None`` when no row exists.
+
+    One statement reads both columns the repeat-tick decision needs: ``result`` says
+    whether the day's work finished or failed, and ``started_at`` says how old an
+    unfinished claim is.
+    """
+    row = (
+        await session.execute(
+            select(JobRun.result, JobRun.started_at).where(
+                JobRun.job == JOB_NAME, JobRun.run_key == run_key
+            )
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    return _RecordedRun(result=row[0], started_at=row[1])
 
 
 async def _finish(
@@ -308,26 +361,56 @@ async def _skip(
 ) -> MaintenanceResult:
     """Return the outcome of a tick whose run is already recorded for ``today``.
 
-    Nothing is created and nothing is dropped — a repeat tick inside the same UTC day is
-    a no-op. The catalog is still read once, because a day partition missing beside a
-    row that says it was ensured is a defect an operator has to hear about: every log
-    batch for a day without its partition is refused (plan 0.7.4).
+    No expired partition is dropped — the drop belongs to the run that claimed the day
+    — and a day partition that is present is left alone. The catalog is still read
+    once, because a day partition missing beside a row that says it was ensured is a
+    defect an operator has to hear about: every log batch for a day without its
+    partition is refused (plan 0.7.4). A missing partition is repaired here, in a
+    savepoint of its own so one failing day cannot roll back another's repair, because
+    waiting for the next UTC day would refuse every log batch for the rest of this one.
     """
     present = frozenset(await logs.partition_names(session))
-    missing = [
-        partition_name(day) for day in (today, tomorrow) if partition_name(day) not in present
-    ]
-    if missing:
-        logger.error(
-            "Log partition maintenance %s is recorded for UTC day %s but partition(s) %s are "
-            "missing: every log batch for a day without its partition is refused",
-            run_key,
-            today.isoformat(),
-            ", ".join(missing),
-        )
-    else:
+    missing = [day for day in (today, tomorrow) if partition_name(day) not in present]
+    if not missing:
         logger.debug("Log partition maintenance %s already recorded; nothing to do", run_key)
-    return MaintenanceResult(created=(), dropped=(), skipped=True, ran_at=ran_at)
+        return MaintenanceResult(created=(), dropped=(), skipped=True, ran_at=ran_at)
+
+    logger.error(
+        "Log partition maintenance %s is recorded for UTC day %s but partition(s) %s are "
+        "missing: every log batch for such a day is refused; repairing them now",
+        run_key,
+        today.isoformat(),
+        ", ".join(partition_name(day) for day in missing),
+    )
+    repaired: list[str] = []
+    failures: list[str] = []
+    for day in missing:
+        name = partition_name(day)
+        try:
+            async with session.begin_nested():
+                await logs.ensure_partition(session, day)
+        except Exception as error:
+            text = _failure_text(error)
+            logger.error(
+                "Log partition %s for UTC day %s could not be repaired: %s",
+                name,
+                day.isoformat(),
+                text,
+            )
+            failures.append(f"{name} ({day.isoformat()}): {text}")
+            continue
+        repaired.append(name)
+
+    await session.commit()
+    if repaired:
+        logger.info(
+            "Log partition maintenance %s repaired missing partition(s) %s",
+            run_key,
+            ", ".join(repaired),
+        )
+    if failures:
+        raise RuntimeError("could not repair missing log partition(s): " + "; ".join(failures))
+    return MaintenanceResult(created=tuple(repaired), dropped=(), skipped=True, ran_at=ran_at)
 
 
 async def maintain(
@@ -345,10 +428,14 @@ async def maintain(
     taken from it in UTC — and ``retention_days`` overrides
     ``settings.log_retention_days`` for the drop.
 
-    In order, the tick claims the day's run key (a repeat tick returns ``skipped``
-    without doing anything), ensures tomorrow's partition ahead of the midnight
-    boundary, repairs today's partition when the catalog lacks it, and drops the
-    partitions past the retention window. A failure at either step is logged at
+    In order, the tick claims the day's run key, ensures tomorrow's partition ahead of
+    the midnight boundary, repairs today's partition when the catalog lacks it, and
+    drops the partitions past the retention window. A repeat tick inside the same UTC
+    day runs none of that create/drop work: it returns ``skipped`` and only repairs a
+    day partition it finds missing beside the recorded row. A claim whose result is
+    still NULL and whose start is inside the cadence is a tick still in flight, so the
+    tick returns ``skipped`` without reading the catalog; a failed marker or a claim
+    older than the cadence repeats the work. A failure at either step is logged at
     ``error`` with the day and the step, recorded as a redacted failure marker and
     re-raised so the scheduler reports the job's ``last_error``.
     """
@@ -358,18 +445,39 @@ async def maintain(
     run_key = partition_run_key(today)
 
     if not await _claim(session, run_key, started):
-        previous = await _recorded_result(session, run_key)
-        if _completed(previous):
+        recorded = await _recorded_run(session, run_key)
+        if recorded is not None and _completed(recorded.result):
             return await _skip(
                 session, today=today, tomorrow=tomorrow, run_key=run_key, ran_at=started
             )
-        # The day's run failed before: retry it, keeping the one row the key allows. A
-        # partition this tick prepares is what every log batch after midnight needs, so
-        # a failed tick must not silence the rest of the day's attempts.
+        if recorded is not None and _in_flight(recorded, started):
+            claimed_at = (
+                _as_utc(recorded.started_at).isoformat()
+                if recorded.started_at is not None
+                else _NONE
+            )
+            logger.info(
+                "Log partition maintenance %s is still in flight (claimed %s); skipping",
+                run_key,
+                claimed_at,
+            )
+            return MaintenanceResult(created=(), dropped=(), skipped=True, ran_at=started)
+        # The day's run failed or its claim was left unfinished past the cadence: retry
+        # it, keeping the one row the key allows. A partition this tick prepares is what
+        # every log batch after midnight needs, so a failed tick must not silence the
+        # rest of the day's attempts.
+        if recorded is None:
+            reason = "no row recorded"
+        elif recorded.result is not None:
+            reason = recorded.result
+        elif recorded.started_at is not None:
+            reason = f"claim started {_as_utc(recorded.started_at).isoformat()} never finished"
+        else:
+            reason = "claim with no result and no start time"
         logger.info(
-            "Log partition maintenance %s failed on an earlier tick (%s); retrying",
+            "Log partition maintenance %s did not complete on an earlier tick (%s); retrying",
             run_key,
-            previous or "no result recorded",
+            reason,
         )
 
     created: list[str] = []

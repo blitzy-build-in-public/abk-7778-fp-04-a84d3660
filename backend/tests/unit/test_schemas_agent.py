@@ -473,6 +473,30 @@ def test_interval_seconds_refuses_values_outside_1_to_3600(interval: int, error_
     ]
 
 
+@pytest.mark.parametrize("clock_offset_ms", [-(2**31), 0, 2**31 - 1])
+def test_clock_offset_ms_accepts_the_int32_column_range(clock_offset_ms: int) -> None:
+    """The whole int32 range is accepted, including the extremes the agent clamps to."""
+    report = AgentReport.model_validate(_report(clock_offset_ms=clock_offset_ms))
+
+    assert report.clock_offset_ms == clock_offset_ms
+
+
+@pytest.mark.parametrize(
+    ("clock_offset_ms", "error_type"),
+    [(-(2**31) - 1, "greater_than_equal"), (2**31, "less_than_equal")],
+)
+def test_clock_offset_ms_refuses_values_outside_the_int32_column_range(
+    clock_offset_ms: int, error_type: str
+) -> None:
+    """A value ``hosts.clock_offset_ms`` cannot store is refused at validation."""
+    with pytest.raises(ValidationError) as excinfo:
+        AgentReport.model_validate(_report(clock_offset_ms=clock_offset_ms))
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [
+        (error_type, ("clock_offset_ms",))
+    ]
+
+
 def test_sequence_starts_at_zero_and_refuses_a_negative_value() -> None:
     assert AgentReport.model_validate(_report(sequence=0)).sequence == 0
 

@@ -52,12 +52,12 @@ bucket's 730-day retention caps every metric query.
 These tables never expire, and the retention worker declares each with no window so the
 never-expiring half of the contract is stated rather than implied: `users`, `sessions`,
 `hosts`, `host_tokens`, `host_labels`, `log_sources`, `deployment_targets`,
-`service_checks`, `alert_rules`, `alert_rule_overrides` and `alert_rule_state`. `sessions`
-is on that list deliberately: an expired refresh row is refused at verification whether or
-not the row is still present, so the worker leaves session rows to the operator. The
-discovered-service inventory (`services`) is never pruned by age either: the retention
-worker has no window for it and no code path deletes its rows — they leave only with the
-host they belong to.
+`service_checks`, `alert_rules`, `alert_rule_overrides`, `alert_rule_state` and `services`.
+`sessions` is on that list deliberately: an expired refresh row is refused at verification
+whether or not the row is still present, so the worker leaves session rows to the operator.
+The discovered-service inventory (`services`) is there for the same reason: a row is
+current inventory rather than history, no code path deletes it by age, and it leaves the
+database only with the host it belongs to (`ON DELETE CASCADE`).
 
 ### How retention is enforced
 
@@ -80,7 +80,8 @@ host they belong to.
   `FLEETVIEW_LOG_RETENTION_DAYS`, and repairs today's partition when it has gone missing.
   Every child name is checked against `^log_entries_[0-9]{8}$` before it is dropped. The
   tick records `job_runs.run_key = 'partition:<date>'` for the UTC day it acts on, so a
-  repeat within the same UTC day is a no-op.
+  repeat within the same UTC day does no create/drop work except repairing a day
+  partition found missing beside the recorded row.
 - **Metric buckets.** The three InfluxDB buckets enforce their own retention and shard
   groups; no worker deletes metric points.
 
@@ -482,10 +483,12 @@ a partition that exists. The `log_partitions` worker runs hourly: it creates tom
 partition ahead of midnight, drops the partitions whose day has fallen past
 `FLEETVIEW_LOG_RETENTION_DAYS`, and repairs today's partition when it has gone missing —
 a repair is logged loudly. It records `job_runs.run_key = 'partition:<date>'` for the UTC
-day it acts on, so a repeat inside the same UTC day is a no-op. A tick that fails part-way
-rolls its partition change back, commits a redacted `failed step=… day=…` marker in that
-row, and retries on the next hourly tick. Rows for a day whose partition has been dropped
-by retention cannot be inserted again: the drop is the retention enforcement, not a fault.
+day it acts on, so a repeat inside the same UTC day does no create/drop work except
+repairing a day partition found missing beside the recorded row. A tick that fails
+part-way rolls its partition change back, commits a redacted `failed step=… day=…` marker
+in that row, and retries on the next hourly tick. Rows for a day whose partition has been
+dropped by retention cannot be inserted again: the drop is the retention enforcement, not
+a fault.
 
 **Action.**
 1. Read the failing job's `last_error` in `GET /api/v1/system/health`.

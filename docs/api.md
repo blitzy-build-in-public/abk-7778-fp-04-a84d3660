@@ -776,7 +776,7 @@ The body is `AgentReport` (`app.schemas.agent`), open to unknown fields (`extra=
 | `sequence` | integer ≥ 0 | Monotonic per host; the idempotency key with `host_id` |
 | `collected_at` | `UtcDatetime` | Host-side sample time; stored shifted by `clock_offset_ms` |
 | `interval_seconds` | integer 1–3600, default 30 | The interval the agent actually used |
-| `clock_offset_ms` | integer, default 0 | Host clock offset; beyond 60 s it is stored on the host and drives the `clock_skew` warning |
+| `clock_offset_ms` | integer −2147483648 to 2147483647, default 0 | Host clock offset, bounded to the int32 range of the `hosts.clock_offset_ms` column that stores it whole, so a value past that range is refused `422`; beyond 60 s it drives the `clock_skew` warning |
 | `agent_version` | string, max 64 | Stored on the host |
 | `metrics` | `MetricsBlock` | `cpu`, `mem`, `disk[]`, `net[]` |
 | `inventory` | `InventoryBlock` | Host facts below |

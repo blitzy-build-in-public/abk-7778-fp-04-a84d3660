@@ -310,18 +310,18 @@ func TestCollectMemJSONKeys(t *testing.T) {
 func TestCollectMemLeavesTheRestOfTheReportIntact(t *testing.T) {
 	cfg := &config.Config{ReportInterval: config.Duration(30 * time.Second)}
 	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
-	c, err := New(cfg, Deps{Probe: okProbe, Clock: clock.Now, LookPath: noSystemctl})
+	c, err := New(cfg, snapshotCounterDeps(Deps{Probe: okProbe, Clock: clock.Now, LookPath: noSystemctl}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
 	// The first collection has no counters to diff against, so the CPU and
 	// network families are empty on it by design (see collectCPU and collectNet);
-	// the second report is the one that shows every family measured on one cycle.
+	// the second report is the one that shows every family measured on one cycle,
+	// against the counters snapshotCounterDeps injects and the clock advance below.
 	if _, err := c.Collect(context.Background()); err != nil {
 		t.Fatalf("first Collect: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 	clock.Advance(30 * time.Second)
 
 	snap, err := c.Collect(context.Background())

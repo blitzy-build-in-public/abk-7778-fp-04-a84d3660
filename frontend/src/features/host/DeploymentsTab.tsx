@@ -488,8 +488,9 @@ export function DeploymentsTab(): ReactElement {
   // The history read has no host-id guard of its own, so the caller holds it
   // back on a route that names no host: an empty filter is a fleet-wide query.
   const deploymentsQuery = useDeployments(filters, { enabled: hostId !== '' });
-  // Read for the display name the deploy form puts in its confirmation copy.
-  // The layout route already holds this query, so it costs no extra request.
+  // Read for the host's display name: the deploy form and the history's
+  // rollback confirmation both put it in their copy. The layout route already
+  // holds this query, so it costs no extra request.
   const hostQuery = useHost(hostId);
 
   const [tracked, setTracked] = useState<TrackedDeployment | null>(null);
@@ -590,6 +591,7 @@ export function DeploymentsTab(): ReactElement {
             deployments={deployments}
             loading={deploymentsQuery.isLoading}
             emptyMessage={NO_DEPLOYMENTS_MESSAGE}
+            hostName={hostName}
             onRolledBack={handleRolledBack}
           />
         )}

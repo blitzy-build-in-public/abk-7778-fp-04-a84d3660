@@ -626,7 +626,7 @@ async def test_retention_keeps_every_rollback_target_rollback_target_reads(
 
 
 async def test_never_expiring_tables_keep_every_row_at_any_age(database: _Database) -> None:
-    """Configuration, identity and rule state are never deleted, however old they are."""
+    """Configuration, identity, rule state and service inventory are never deleted by age."""
     session = database.session
     host_id = database.host_id
     await session.execute(
@@ -650,6 +650,10 @@ async def test_never_expiring_tables_keep_every_row_at_any_age(database: _Databa
     await session.execute(
         sa.insert(ServiceCheck),
         [{"host_id": host_id, "kind": "tcp", "target": "127.0.0.1", "port": 80}],
+    )
+    await session.execute(
+        sa.insert(Service),
+        [{"host_id": host_id, "signature": "nginx", "display_name": "nginx"}],
     )
     await session.execute(
         sa.insert(AlertRuleOverride),
@@ -687,6 +691,7 @@ async def test_never_expiring_tables_keep_every_row_at_any_age(database: _Databa
         LogSource: await _count(session, LogSource),
         DeploymentTarget: await _count(session, DeploymentTarget),
         ServiceCheck: await _count(session, ServiceCheck),
+        Service: await _count(session, Service),
         AlertRule: await _count(session, AlertRule),
         AlertRuleOverride: await _count(session, AlertRuleOverride),
         AlertRuleState: await _count(session, AlertRuleState),
@@ -708,6 +713,7 @@ async def test_never_expiring_tables_keep_every_row_at_any_age(database: _Databa
         "alert_rules",
         "alert_rule_overrides",
         "alert_rule_state",
+        "services",
     }
     for model, before in expected.items():
         assert await _count(session, model) == before, model.__tablename__

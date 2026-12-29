@@ -59,6 +59,7 @@ _PLAN_WINDOWS: list[tuple[str, int | None]] = [
     ("alert_rules", None),
     ("alert_rule_overrides", None),
     ("alert_rule_state", None),
+    ("services", None),
 ]
 
 _NEVER_EXPIRING = [

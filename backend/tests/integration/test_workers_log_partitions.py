@@ -24,7 +24,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -405,6 +405,100 @@ async def test_a_second_tick_in_the_same_day_is_skipped_and_adds_no_row(
         TODAY_NAME,
         TOMORROW_NAME,
     ]
+
+
+async def test_a_partition_dropped_after_the_days_claim_is_repaired_by_the_next_tick(
+    store: _Store,
+    monkeypatch: pytest.MonkeyPatch,
+    retention_settings: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A day partition that vanishes beside the recorded row is repaired within the same UTC day."""
+    await _attach(store.session, TODAY)
+    _patch_session_scope(monkeypatch, store.session)
+    first = await maintain(store.session, now=NOW)
+
+    await store.session.execute(sa.text(f'DROP TABLE "{TOMORROW_NAME}"'))
+    await store.session.commit()
+
+    with caplog.at_level(logging.ERROR, logger="app.workers.log_partitions"):
+        second = await maintain(store.session, now=NOW)
+
+    assert first.skipped is False
+    assert second == MaintenanceResult(
+        created=(TOMORROW_NAME,), dropped=(), skipped=True, ran_at=NOW
+    )
+    assert await _partitions(store.session) == [TODAY_NAME, TOMORROW_NAME]
+    rows = await _job_runs(store.session)
+    assert len(rows) == 1
+    assert rows[0].result == f"created={TOMORROW_NAME},{TODAY_NAME};dropped=-"
+    errors = _errors(caplog)
+    assert len(errors) == 1
+    assert TOMORROW_NAME in errors[0]
+    assert "partition:2026-05-04" in errors[0]
+
+
+async def test_a_job_run_claim_in_flight_is_skipped_and_left_untouched(
+    store: _Store,
+    monkeypatch: pytest.MonkeyPatch,
+    retention_settings: SimpleNamespace,
+) -> None:
+    """A result-NULL claim started inside the cadence is a running tick, so this tick skips."""
+    started_at = NOW - timedelta(minutes=30)
+    await store.session.execute(
+        sa.insert(JobRun).values(
+            job="log_partitions",
+            run_key="partition:2026-05-04",
+            started_at=started_at,
+            finished_at=None,
+            result=None,
+        )
+    )
+    await _attach(store.session, date(2026, 4, 19))
+    await store.session.commit()
+    _patch_session_scope(monkeypatch, store.session)
+
+    outcome = await maintain(store.session, now=NOW)
+
+    assert outcome == MaintenanceResult(created=(), dropped=(), skipped=True, ran_at=NOW)
+    assert await _partitions(store.session) == ["log_entries_20260419"]
+    rows = await _job_runs(store.session)
+    assert len(rows) == 1
+    assert rows[0].started_at == started_at
+    assert rows[0].finished_at is None
+    assert rows[0].result is None
+
+
+async def test_a_job_run_claim_older_than_the_cadence_is_retried_and_completed(
+    store: _Store,
+    monkeypatch: pytest.MonkeyPatch,
+    retention_settings: SimpleNamespace,
+) -> None:
+    """A result-NULL claim older than the cadence is abandoned, so the tick runs again."""
+    started_at = NOW - timedelta(hours=2)
+    await store.session.execute(
+        sa.insert(JobRun).values(
+            job="log_partitions",
+            run_key="partition:2026-05-04",
+            started_at=started_at,
+            finished_at=None,
+            result=None,
+        )
+    )
+    await store.session.commit()
+    _patch_session_scope(monkeypatch, store.session)
+
+    outcome = await maintain(store.session, now=NOW)
+
+    assert outcome.skipped is False
+    assert outcome.created == (TOMORROW_NAME, TODAY_NAME)
+    assert outcome.dropped == ()
+    assert await _partitions(store.session) == [TODAY_NAME, TOMORROW_NAME]
+    rows = await _job_runs(store.session)
+    assert len(rows) == 1
+    assert rows[0].started_at == NOW
+    assert rows[0].finished_at == NOW
+    assert rows[0].result == f"created={TOMORROW_NAME},{TODAY_NAME};dropped=-"
 
 
 async def test_a_failed_tick_is_retried_on_the_next_tick_and_leaves_one_row(

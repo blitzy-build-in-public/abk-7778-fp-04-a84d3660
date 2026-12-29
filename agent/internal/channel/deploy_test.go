@@ -289,11 +289,22 @@ func TestRunDeploysTheBranchHeadAndRestartsTheComposeService(t *testing.T) {
 			t.Errorf("a command ran in %q, want %q", dir, fx.checkout)
 		}
 	}
-	// The relayed output names the fetch, the reset and the restart.
+	// The relayed output names the resolution, the fetch of the resolved sha,
+	// the reset and the restart — never the branch name (plan 0.4.3).
 	text := lines.joined()
-	for _, want := range []string{"+ git fetch --prune origin main", "+ git reset --hard " + fx.second, "+ docker compose"} {
+	for _, want := range []string{
+		"+ git ls-remote --heads --tags origin",
+		"+ git fetch --prune origin " + fx.second,
+		"+ git reset --hard " + fx.second,
+		"+ docker compose",
+	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("relayed output does not contain %q:\n%s", want, text)
+		}
+	}
+	for _, argv := range rec.argv {
+		if strings.Contains(strings.Join(argv, " "), "main") {
+			t.Errorf("argv %v carries the configured branch name; only the resolved sha reaches git", argv)
 		}
 	}
 }
@@ -578,6 +589,206 @@ func TestRunDeploysANamedRevisionOrFullSha(t *testing.T) {
 	}
 }
 
+// TestRunResolvesBranchAndTagNamesWithoutGivingTheRefToGit checks plan 0.4.3's
+// ref contract: a requested branch, a requested annotated tag and the target's
+// configured branch are each resolved in the agent against the remote's
+// advertisement, and every command at the process boundary carries only the
+// resolved commit sha — never the ref name that was asked for.
+func TestRunResolvesBranchAndTagNamesWithoutGivingTheRefToGit(t *testing.T) {
+	fx := newFixture(t)
+	rec := newRecorder()
+	const (
+		branchName = "feature/deploy-ref"
+		tagName    = "release/deploy-tag"
+	)
+	runGit(t, fx.checkout, "branch", branchName, fx.second)
+	runGit(t, fx.checkout, "push", "origin", branchName)
+	runGit(t, fx.checkout, "tag", "-a", tagName, "-m", "release 1", fx.first)
+	runGit(t, fx.checkout, "push", "origin", tagName)
+	tagObjSHA := runGit(t, fx.checkout, "rev-parse", tagName)
+
+	target := fx.composeTarget()
+	configuredBranch := target
+	configuredBranch.Branch = branchName
+	configuredSHA := target
+	configuredSHA.Branch = fx.first
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = rec.exec
+
+	cases := []struct {
+		name     string
+		revision string
+		target   config.DeploymentTarget
+		want     string
+	}{
+		{name: "branch", revision: branchName, target: target, want: fx.second},
+		{name: "annotated-tag", revision: tagName, target: target, want: fx.first},
+		{name: "configured-branch", revision: "", target: configuredBranch, want: fx.second},
+		{name: "configured-sha", revision: "", target: configuredSHA, want: fx.first},
+	}
+	lines := &sink{}
+	for _, tc := range cases {
+		result, err := d.Run(context.Background(), tc.target, DeployRequest{
+			TargetID: "1", Revision: tc.revision, RequestID: "resolve-" + tc.name,
+		}, lines.emit)
+		if err != nil {
+			t.Fatalf("Run(%s): %v", tc.name, err)
+		}
+		if !result.Succeeded() {
+			t.Fatalf("Run(%s) = %+v, want succeeded", tc.name, result)
+		}
+		if result.ToSHA != tc.want {
+			t.Errorf("Run(%s) to_sha = %q, want %q", tc.name, result.ToSHA, tc.want)
+		}
+	}
+
+	rec.mu.Lock()
+	argvs := append([][]string(nil), rec.argv...)
+	rec.mu.Unlock()
+	for _, argv := range argvs {
+		joined := strings.Join(argv, " ")
+		for _, ref := range []string{branchName, tagName} {
+			if strings.Contains(joined, ref) {
+				t.Errorf("argv %v carries the ref name %q; only the resolved sha may reach git", argv, ref)
+			}
+		}
+	}
+	text := lines.joined()
+	for _, want := range []string{
+		"+ git ls-remote --heads --tags origin",
+		"+ git fetch --prune origin " + fx.second,
+		// An annotated tag is fetched by its own advertised tag-object sha; the
+		// peeled commit is what the reset lands on.
+		"+ git fetch --prune origin " + tagObjSHA,
+		"+ git reset --hard " + fx.first,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("relayed output does not contain %q:\n%s", want, text)
+		}
+	}
+	for _, ref := range []string{branchName, tagName} {
+		if strings.Contains(text, ref) {
+			t.Errorf("relayed output carries the ref name %q:\n%s", ref, text)
+		}
+	}
+}
+
+// TestRunRedactsRemoteCredentialsFromRelayedOutput checks a remote URL that
+// embeds credentials: the real URL reaches git in argv, while every line
+// relayed to the stream — the agent's own command echoes and a command's output
+// quoting the remote — shows the userinfo redacted, because those lines become
+// the deployment's persisted output excerpt.
+func TestRunRedactsRemoteCredentialsFromRelayedOutput(t *testing.T) {
+	fx := newFixture(t)
+	rec := newRecorder()
+	const secret = "secret-deploy-token"
+	target := fx.composeTarget()
+	target.Remote = "file://alice:" + secret + "@" + fx.remote
+	redacted := "file://***@" + fx.remote
+
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = func(ctx context.Context, dir string, extraEnv []string, argv []string, emit emitter) error {
+		// git repeats the URL it talked to in its own messages; this stands in
+		// for such a line, carrying the configured remote verbatim.
+		if emit != nil {
+			_ = emit("stderr", "From "+target.Remote)
+		}
+		return rec.exec(ctx, dir, extraEnv, argv, emit)
+	}
+
+	lines := &sink{}
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", RequestID: "redact-success",
+	}, lines.emit)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !result.Succeeded() {
+		t.Fatalf("result = %+v, want succeeded", result)
+	}
+	if result.ToSHA != fx.second {
+		t.Errorf("to_sha = %q, want %q", result.ToSHA, fx.second)
+	}
+
+	text := lines.joined()
+	for _, want := range []string{
+		"+ git ls-remote --heads --tags " + redacted,
+		"+ git fetch --prune " + redacted + " " + fx.second,
+		"From " + redacted,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("relayed output does not contain %q:\n%s", want, text)
+		}
+	}
+	for _, leak := range []string{secret, "alice:"} {
+		if strings.Contains(text, leak) {
+			t.Errorf("relayed output leaks %q:\n%s", leak, text)
+		}
+	}
+	// The real remote, credential included, is what git was given.
+	sawRawRemote := false
+	for _, argv := range rec.argv {
+		if strings.Contains(strings.Join(argv, " "), target.Remote) {
+			sawRawRemote = true
+		}
+	}
+	if !sawRawRemote {
+		t.Errorf("git never received the configured remote; argv = %v", rec.argv)
+	}
+}
+
+// TestRunRedactsRemoteCredentialsFromFailureText checks the failure path: an
+// unreachable remote with an embedded credential produces a failed result whose
+// error names the remote redacted and never carries the secret.
+func TestRunRedactsRemoteCredentialsFromFailureText(t *testing.T) {
+	fx := newFixture(t)
+	rec := newRecorder()
+	const (
+		secret   = "token-at-least-7-chars"
+		redacted = "https://***@127.0.0.1:1/repo.git"
+	)
+	target := fx.composeTarget()
+	// Port 1 is closed, so the connection is refused at once.
+	target.Remote = "https://alice:" + secret + "@127.0.0.1:1/repo.git"
+
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = rec.exec
+
+	lines := &sink{}
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", RequestID: "redact-failure",
+	}, lines.emit)
+	if err != nil {
+		t.Fatalf("Run returned a protocol error for an unreachable remote: %v", err)
+	}
+	if result.Status != "failed" {
+		t.Fatalf("status = %q, want failed", result.Status)
+	}
+	if result.FromSHA != fx.first {
+		t.Errorf("from_sha = %q, want %q", result.FromSHA, fx.first)
+	}
+	if !strings.Contains(result.Error, redacted) {
+		t.Errorf("error = %q, want it to name the remote as %q", result.Error, redacted)
+	}
+	for _, leak := range []string{secret, "alice:"} {
+		if strings.Contains(result.Error, leak) {
+			t.Errorf("error text leaks %q: %q", leak, result.Error)
+		}
+	}
+	text := lines.joined()
+	if !strings.Contains(text, "+ git ls-remote --heads --tags "+redacted) {
+		t.Errorf("relayed output does not contain the redacted ls-remote echo:\n%s", text)
+	}
+	for _, leak := range []string{secret, "alice:"} {
+		if strings.Contains(text, leak) {
+			t.Errorf("relayed output leaks %q:\n%s", leak, text)
+		}
+	}
+	if got := len(rec.argvFor("docker")); got != 0 {
+		t.Errorf("the service was restarted %d times for an unreachable remote, want 0", got)
+	}
+}
+
 // TestRunFailsWhenTheRevisionDoesNotExist checks that a deploy aimed at an
 // unknown ref ends as a failed result with the checkout untouched.
 func TestRunFailsWhenTheRevisionDoesNotExist(t *testing.T) {
@@ -714,6 +925,171 @@ func TestRestartArgvRefusesUnsafeFields(t *testing.T) {
 		if argv, err := restartArgv(target); err == nil {
 			t.Errorf("restartArgv(%+v) = %v, want a refusal", target, argv)
 		}
+	}
+}
+
+// TestParseRefAdvertisementAndMatchRemoteRef checks the advertisement reader and
+// the name matcher against the shape `git ls-remote --heads --tags` prints: a
+// branch and a lightweight tag name their commit directly, an annotated tag adds
+// a `^{}` line whose sha is the commit its tag object peels to, and matching
+// follows git's expansion order with a tag winning over a same-named branch.
+func TestParseRefAdvertisementAndMatchRemoteRef(t *testing.T) {
+	const (
+		commitA = "1111111111111111111111111111111111111111"
+		commitB = "2222222222222222222222222222222222222222"
+		commitC = "3333333333333333333333333333333333333333"
+		tagObjD = "4444444444444444444444444444444444444444"
+		tagObjE = "5555555555555555555555555555555555555555"
+	)
+	advertisement := strings.Join([]string{
+		commitA + "\trefs/heads/feature/deploy-ref",
+		commitB + "\trefs/heads/main",
+		commitC + "\trefs/tags/light",
+		tagObjD + "\trefs/tags/release",
+		commitB + "\trefs/tags/release^{}",
+		tagObjE + "\trefs/tags/dual",
+		commitB + "\trefs/tags/dual^{}",
+		commitC + "\trefs/heads/dual",
+	}, "\n") + "\n"
+
+	refs, err := parseRefAdvertisement(advertisement)
+	if err != nil {
+		t.Fatalf("parseRefAdvertisement: %v", err)
+	}
+	if len(refs) != 6 {
+		t.Fatalf("parsed %d refs, want 6 (the two `^{}` lines fold into their tags): %+v", len(refs), refs)
+	}
+	for _, ref := range refs {
+		if strings.HasSuffix(ref.name, "^{}") {
+			t.Errorf("a peeled line was kept as a ref of its own: %+v", ref)
+		}
+	}
+
+	cases := []struct {
+		ask        string
+		wantFound  bool
+		wantName   string
+		wantSHA    string
+		wantCommit string
+	}{
+		{ask: "main", wantFound: true, wantName: "refs/heads/main", wantSHA: commitB, wantCommit: commitB},
+		{ask: "feature/deploy-ref", wantFound: true, wantName: "refs/heads/feature/deploy-ref", wantSHA: commitA, wantCommit: commitA},
+		{ask: "light", wantFound: true, wantName: "refs/tags/light", wantSHA: commitC, wantCommit: commitC},
+		{ask: "release", wantFound: true, wantName: "refs/tags/release", wantSHA: tagObjD, wantCommit: commitB},
+		{ask: "refs/tags/release", wantFound: true, wantName: "refs/tags/release", wantSHA: tagObjD, wantCommit: commitB},
+		{ask: "refs/heads/main", wantFound: true, wantName: "refs/heads/main", wantSHA: commitB, wantCommit: commitB},
+		{ask: "heads/main", wantFound: true, wantName: "refs/heads/main", wantSHA: commitB, wantCommit: commitB},
+		{ask: "dual", wantFound: true, wantName: "refs/tags/dual", wantSHA: tagObjE, wantCommit: commitB},
+		{ask: "refs/heads/dual", wantFound: true, wantName: "refs/heads/dual", wantSHA: commitC, wantCommit: commitC},
+		{ask: "does-not-exist"},
+		{ask: "refs/heads/does-not-exist"},
+		{ask: "release^{}"},
+	}
+	for _, tc := range cases {
+		ref, ok := matchRemoteRef(refs, tc.ask)
+		if ok != tc.wantFound {
+			t.Errorf("matchRemoteRef(%q) found = %v, want %v", tc.ask, ok, tc.wantFound)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if ref.name != tc.wantName || ref.sha != tc.wantSHA {
+			t.Errorf("matchRemoteRef(%q) = %+v, want %s at %s", tc.ask, ref, tc.wantName, tc.wantSHA)
+		}
+		if got := ref.commit(); got != tc.wantCommit {
+			t.Errorf("matchRemoteRef(%q).commit() = %q, want %q", tc.ask, got, tc.wantCommit)
+		}
+	}
+
+	// Empty output is an empty advertisement, and a line that is not a sha and a
+	// refname is refused rather than silently skipped.
+	empty, err := parseRefAdvertisement("")
+	if err != nil || len(empty) != 0 {
+		t.Errorf("parseRefAdvertisement(\"\") = %v, %v, want no refs and no error", empty, err)
+	}
+	for _, bad := range []string{"nonsense\n", "deadbeef\trefs/heads/main\n", commitA + " refs/heads/main\n"} {
+		if got, err := parseRefAdvertisement(bad); err == nil {
+			t.Errorf("parseRefAdvertisement(%q) = %+v, want an error", bad, got)
+		}
+	}
+}
+
+// TestRemoteRedactionHelpers checks the remote redaction: a URL's userinfo is
+// the part that can carry a credential, so it is the part that is masked,
+// wherever it appears — in a rendered remote, in a line of command output, or
+// in an error message that quoted the value.
+func TestRemoteRedactionHelpers(t *testing.T) {
+	rems := []struct {
+		remote       string
+		wantUserinfo string
+		wantRedacted string
+	}{
+		{remote: "https://alice:token@example.com/org/repo.git", wantUserinfo: "alice:token@", wantRedacted: "https://***@example.com/org/repo.git"},
+		{remote: "https://token@example.com/repo.git", wantUserinfo: "token@", wantRedacted: "https://***@example.com/repo.git"},
+		{remote: "ssh://git@example.com/repo.git", wantUserinfo: "git@", wantRedacted: "ssh://***@example.com/repo.git"},
+		{remote: "file://alice:secret@/srv/git/demo.git", wantUserinfo: "alice:secret@", wantRedacted: "file://***@/srv/git/demo.git"},
+		// A password carrying an unescaped '@' stays whole inside the redacted
+		// part, and an empty userinfo is nothing to redact.
+		{remote: "https://alice:p@ss@example.com/repo.git", wantUserinfo: "alice:p@ss@", wantRedacted: "https://***@example.com/repo.git"},
+		{remote: "https://@example.com/repo.git", wantUserinfo: "", wantRedacted: "https://@example.com/repo.git"},
+		{remote: "origin", wantUserinfo: "", wantRedacted: "origin"},
+		{remote: "/srv/git/demo.git", wantUserinfo: "", wantRedacted: "/srv/git/demo.git"},
+		{remote: "git@example.com:org/repo.git", wantUserinfo: "", wantRedacted: "git@example.com:org/repo.git"},
+		{remote: "https://example.com/@scope/repo.git", wantUserinfo: "", wantRedacted: "https://example.com/@scope/repo.git"},
+	}
+	for _, tc := range rems {
+		if got := remoteUserinfo(tc.remote); got != tc.wantUserinfo {
+			t.Errorf("remoteUserinfo(%q) = %q, want %q", tc.remote, got, tc.wantUserinfo)
+		}
+		if got := redactRemote(tc.remote); got != tc.wantRedacted {
+			t.Errorf("redactRemote(%q) = %q, want %q", tc.remote, got, tc.wantRedacted)
+		}
+	}
+
+	const remote = "https://alice:token@example.com/org/repo.git"
+	in := []struct {
+		text string
+		want string
+	}{
+		{
+			text: "fatal: unable to access 'https://alice:token@example.com/org/repo.git/': refused",
+			want: "fatal: unable to access 'https://***@example.com/org/repo.git/': refused",
+		},
+		{
+			text: "remote \"https://alice:token@example.com/org/repo.git\" is unusable",
+			want: "remote \"https://***@example.com/org/repo.git\" is unusable",
+		},
+		{text: "nothing to redact here", want: "nothing to redact here"},
+	}
+	for _, tc := range in {
+		if got := redactRemoteIn(tc.text, remote); got != tc.want {
+			t.Errorf("redactRemoteIn(%q) = %q, want %q", tc.text, got, tc.want)
+		}
+	}
+
+	// A control character in the userinfo is escaped when the value is quoted
+	// with %q, so the escaped spelling has to be scrubbed as well.
+	escaped := "https://alice:sec\nret@example.com/repo.git"
+	if got := redactRemoteIn(fmt.Sprintf("%q", escaped), escaped); strings.Contains(got, "sec") || !strings.Contains(got, "https://***@example.com/repo.git") {
+		t.Errorf("redactRemoteIn of a quoted remote = %q, want the userinfo scrubbed", got)
+	}
+
+	// The validation error for a remote that cannot be an argv word reports it
+	// redacted too: a URL with a whitespace-bearing password never echoes it.
+	target := config.DeploymentTarget{
+		ID: "1", RepoPath: "/srv/app", Remote: escaped, Branch: "main",
+		ServiceKind: "systemd", ServiceName: "demo",
+	}
+	err := validateTargetForRun(target)
+	if err == nil {
+		t.Fatal("validateTargetForRun accepted a remote containing a control character")
+	}
+	if strings.Contains(err.Error(), "alice") || strings.Contains(err.Error(), "sec") {
+		t.Errorf("validateTargetForRun error leaks the credential: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "https://***@example.com/repo.git") {
+		t.Errorf("validateTargetForRun error = %q, want the remote redacted", err.Error())
 	}
 }
 

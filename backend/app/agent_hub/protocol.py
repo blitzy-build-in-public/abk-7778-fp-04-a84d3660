@@ -127,11 +127,16 @@ class FrameType(StrEnum):
 # Both hold at once because they are two different layers: application-level
 # liveness is the agent's inbound ``ping`` answered with an outbound ``pong``
 # (see :func:`pong_frame`), and the backend's own 20s/10s ping is the ASGI
-# server's protocol-level WebSocket keepalive — uvicorn is started with
-# ``--ws-ping-interval 20 --ws-ping-timeout 10`` in ``app/cli.py`` — which emits
-# no application frame at all. Do not add a PING member to OUTBOUND_TYPES: the
-# agent's router has no inbound ping handler, and the two constants below are
-# the single source of those numbers for both uses.
+# server's protocol-level WebSocket keepalive, which emits no application frame
+# at all. Both startup paths set that keepalive at 20s/10s: ``python -m app.cli
+# serve`` passes the two constants below to ``uvicorn.run`` as
+# ``ws_ping_interval`` and ``ws_ping_timeout`` (``app/cli.py``), and the
+# ``backend/Dockerfile`` ENTRYPOINT passes ``--ws-ping-interval 20
+# --ws-ping-timeout 10`` to ``python -m uvicorn``, whose own defaults would leave
+# the pong timeout at 20s. Do not add a PING member to OUTBOUND_TYPES: the
+# agent's router has no inbound ping handler. The two constants below are what
+# the CLI passes to uvicorn and what the registry's liveness deadline reads; the
+# Dockerfile's two literals repeat them and move with any change here.
 INBOUND_TYPES: frozenset[FrameType] = frozenset(
     {
         FrameType.HELLO,

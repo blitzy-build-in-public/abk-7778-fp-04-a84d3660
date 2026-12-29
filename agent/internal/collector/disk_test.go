@@ -945,18 +945,18 @@ func TestCollectDisksEmptyHostMarshalsEmptyArray(t *testing.T) {
 func TestCollectDisksCarriedByCollect(t *testing.T) {
 	cfg := &config.Config{ReportInterval: config.Duration(30 * time.Second)}
 	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
-	c, err := New(cfg, Deps{Probe: okProbe, Clock: clock.Now, LookPath: noSystemctl})
+	c, err := New(cfg, snapshotCounterDeps(Deps{Probe: okProbe, Clock: clock.Now, LookPath: noSystemctl}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
 	// The first collection has no counters to compare against, so the network
 	// family emits nothing on it by design (see collectNet): the second report
-	// is the one that shows the other families still being measured.
+	// is the one that shows the other families still being measured, against the
+	// counters snapshotCounterDeps injects and the clock advance below.
 	if _, err := c.Collect(context.Background()); err != nil {
 		t.Fatalf("first Collect() error = %v, want nil", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 	clock.Advance(30 * time.Second)
 
 	snap, err := c.Collect(context.Background())
@@ -1000,6 +1000,9 @@ func TestCollectDisksCarriedByCollect(t *testing.T) {
 	}
 	if len(snap.Metrics.Net) == 0 {
 		t.Error("metrics.net is empty, want at least one interface")
+	} else if first := snap.Metrics.Net[0]; first.RecvBPS == nil || *first.RecvBPS != 1024 ||
+		first.SentBPS == nil || *first.SentBPS != 512 {
+		t.Errorf("metrics.net[0] = %+v, want the 1024/512 bps the injected counter step (30720/15360 bytes) over the injected 30s interval produces", first)
 	}
 	if snap.IntervalSeconds != 30 {
 		t.Errorf("interval_seconds = %d, want 30 from the configuration", snap.IntervalSeconds)

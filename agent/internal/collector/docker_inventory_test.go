@@ -535,12 +535,12 @@ func TestCollectDegradesWhenTheDockerDaemonIsUnreachable(t *testing.T) {
 		Err:  errors.New("dial unix /var/run/docker.sock: connect: connection refused"),
 	}}
 	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
-	c, err := New(cfg, Deps{
+	c, err := New(cfg, snapshotCounterDeps(Deps{
 		Containers: lister,
 		Probe:      okProbe,
 		Clock:      clock.Now,
 		LookPath:   noSystemctl,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -548,11 +548,11 @@ func TestCollectDegradesWhenTheDockerDaemonIsUnreachable(t *testing.T) {
 	// The first collection has no counters to compare against, so the CPU and
 	// network families are zero on it by design (see collectCPU and collectNet):
 	// the second report is the one that shows those families still being
-	// measured while the container surface is marked unavailable.
+	// measured, from the counters snapshotCounterDeps injects, while the
+	// container surface is marked unavailable.
 	if _, err := c.Collect(context.Background()); err != nil {
 		t.Fatalf("first Collect: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 	clock.Advance(30 * time.Second)
 
 	snap, err := c.Collect(context.Background())
@@ -634,22 +634,22 @@ func TestCollectDegradesWhenTheDockerSocketIsAbsent(t *testing.T) {
 		},
 	}
 	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
-	c, err := New(cfg, Deps{
+	c, err := New(cfg, snapshotCounterDeps(Deps{
 		Containers: cli,
 		Probe:      okProbe,
 		Clock:      clock.Now,
 		LookPath:   noSystemctl,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
-	// The first collection establishes the CPU and network baselines; the
-	// second is the report that carries measured rates alongside the marker.
+	// The first collection establishes the CPU and network baselines from the
+	// injected counters; the second is the report that carries measured rates
+	// alongside the marker.
 	if _, err := c.Collect(context.Background()); err != nil {
 		t.Fatalf("first Collect: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 	clock.Advance(30 * time.Second)
 
 	snap, err := c.Collect(context.Background())

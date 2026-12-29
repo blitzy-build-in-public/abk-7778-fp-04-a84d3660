@@ -360,6 +360,10 @@ class AgentReport(BaseModel):
     * The stored point timestamp is ``collected_at`` shifted by
       ``clock_offset_ms``, which is what lands a host with a drifting clock on
       the fleet clock instead of opening a phantom gap in its charts.
+      ``clock_offset_ms`` is bounded to the int32 range of the
+      ``hosts.clock_offset_ms`` column that stores it verbatim, so a value past
+      the column's width is refused here instead of failing the host-row UPDATE
+      at commit.
     * ``interval_seconds`` is the interval the agent actually used, not the one
       it was configured with, so measured cadence drift is observable.
     * ``spool_dropped`` counts reports the agent dropped from its bounded spool
@@ -373,7 +377,13 @@ class AgentReport(BaseModel):
     sequence: int = Field(ge=0)
     collected_at: UtcDatetime
     interval_seconds: int = Field(default=30, ge=1, le=3600)
-    clock_offset_ms: int = 0
+    # Bounded to the int32 range of ``hosts.clock_offset_ms``: ingest stores the value
+    # verbatim in that column and shifts every point timestamp by it, so an
+    # out-of-range report would fail the host-row UPDATE at commit (a 500, and every
+    # later report from that host fails the same way) instead of being refused here.
+    # The bound is the column's own width and no tighter: the shipped agent reports
+    # its offset clamped to ±(2**31 - 1), which a narrower bound would refuse.
+    clock_offset_ms: int = Field(default=0, ge=-(2**31), le=2**31 - 1)
     agent_version: str = Field(default="", max_length=64)
     metrics: MetricsBlock
     inventory: InventoryBlock

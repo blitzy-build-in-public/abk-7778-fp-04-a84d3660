@@ -34,12 +34,15 @@ log_entries               14 days default        whole day partitions, via
 ========================  =====================  ==========================================
 
 ``users``, ``sessions``, ``hosts``, ``host_tokens``, ``host_labels``, ``log_sources``,
-``deployment_targets``, ``service_checks``, ``alert_rules``, ``alert_rule_overrides`` and
-``alert_rule_state`` never expire, and are listed in :data:`RETENTION_WINDOWS` with
-``days=None`` so the module states the whole answer rather than only the pruning half.
-``sessions`` is among them deliberately: plan 0.4.4 lists it with the tables that never
-expire, and an expired refresh row is refused at verification (plan 0.7.2) whether or not
-the row is still there, so the worker leaves session rows to the operator.
+``deployment_targets``, ``service_checks``, ``alert_rules``, ``alert_rule_overrides``,
+``alert_rule_state`` and ``services`` never expire, and are listed in
+:data:`RETENTION_WINDOWS` with ``days=None`` so the module states the whole answer rather
+than only the pruning half. ``sessions`` is among them deliberately: plan 0.4.4 lists it
+with the tables that never expire, and an expired refresh row is refused at verification
+(plan 0.7.2) whether or not the row is still there, so the worker leaves session rows to
+the operator. ``services`` is current discovered-service inventory rather than history:
+the worker never deletes a row by age, and a service row leaves the database only with
+the host it belongs to, through the ``ON DELETE CASCADE`` on ``services.host_id``.
 
 How the work is bounded and isolated (plan 0.7.4)
 -------------------------------------------------
@@ -66,11 +69,12 @@ statement text that a request or a database row could influence. The only bound 
 are the cutoff timestamp and the batch size. This is the database counterpart of the
 no-shell-text rule in plan 0.4.3.
 
-``job_runs`` is the only durable record of a run: one row per table per UTC hour, keyed
+``job_runs`` is the only durable record of a run: one row per pruned table per UTC hour —
+every table with a row window plus the delegated ``log_entries`` — keyed
 ``('retention:<table>', 'retention:<table>:<YYYY-MM-DDTHH>')`` and upserted, so a re-run
 in the same hour refreshes the row instead of failing on the unique key and a partially
-completed hour is diagnosable. Those rows are themselves aged out by this worker after
-30 days. Nothing here writes a progress file.
+completed hour is diagnosable; a never-expiring table is skipped without a row. Those rows
+are themselves aged out by this worker after 30 days. Nothing here writes a progress file.
 """
 
 from __future__ import annotations
@@ -107,6 +111,7 @@ from app.db.models import (
     LogSource,
     NotificationDelivery,
     NotificationState,
+    Service,
     ServiceCheck,
     ServiceHealthEvent,
     Session,
@@ -330,6 +335,10 @@ RETENTION_WINDOWS: Final[tuple[RetentionWindow, ...]] = (
         table="alert_rule_overrides", model=AlertRuleOverride, timestamp_column="", days=None
     ),
     RetentionWindow(table="alert_rule_state", model=AlertRuleState, timestamp_column="", days=None),
+    # Current discovered-service inventory written by app.services.discovery, not history, so
+    # no age window applies: the worker never prunes a services row, and a row leaves the
+    # database only with its host, through the ON DELETE CASCADE on services.host_id.
+    RetentionWindow(table="services", model=Service, timestamp_column="", days=None),
 )
 
 
@@ -597,8 +606,8 @@ async def enforce(
     The testable core of the tick. ``now`` defaults to the current UTC time and is the
     moment every cutoff is measured from, so a test can drive the windows with a fixed
     clock. Each table's work runs in its own savepoint and is committed before the next
-    table starts: no transaction is held open across the eleven windows, and a failure
-    late in the run cannot roll back a table already pruned.
+    table starts: no transaction is held open across the tables, and a failure late in the
+    run cannot roll back a table already pruned.
 
     A window with ``days=None`` and no delegate never expires, so nothing is executed
     for it and it is reported as ``skipped``: the result list still covers the whole

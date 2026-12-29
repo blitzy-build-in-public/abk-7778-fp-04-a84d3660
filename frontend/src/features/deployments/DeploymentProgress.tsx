@@ -422,7 +422,13 @@ function ShaValue({ sha }: { readonly sha: string | null }): ReactElement {
 
 /** Props of {@link DeploymentProgress}. */
 export interface DeploymentProgressProps {
-  deploymentId: string;
+  /**
+   * The deployment to follow. Both forms are accepted: the number the API
+   * returns (`Deployment.id`, `DeploymentAccepted.deployment_id`, plan 0.7.3)
+   * and a pre-formatted string id. The component normalises it to a string
+   * once, so either form resolves the same row and opens the same socket.
+   */
+  deploymentId: string | number;
   /** The row the caller already holds (from `DeploymentAccepted` + the list query), used until the list catches up. */
   initial?: Deployment;
   /** Called once when a terminal status (`succeeded` | `failed`) is observed. */
@@ -448,10 +454,18 @@ export function DeploymentProgress({
   // (plan 0.4.5).
   const { data, isPending } = useDeployments(NO_FILTERS);
 
+  // `Deployment.id` and `DeploymentAccepted.deployment_id` are numbers on the
+  // wire (plan 0.7.3) while the row match, the stream panel's React key and the
+  // `deploy:<id>` topic are all strings, so the id is normalised once here and
+  // every use below reads this one value. Comparing the raw prop against the
+  // row's stringified id would miss a numeric id and land on the not-found
+  // state instead of the deployment.
+  const id = String(deploymentId);
+
   const row = useMemo<Deployment | null>(() => {
-    const match = data?.find((candidate) => String(candidate.id) === deploymentId);
+    const match = data?.find((candidate) => String(candidate.id) === id);
     return match ?? initial ?? null;
-  }, [data, deploymentId, initial]);
+  }, [data, id, initial]);
 
   if (row === null) {
     return (
@@ -469,8 +483,8 @@ export function DeploymentProgress({
   // deployment's state.
   return (
     <DeploymentOutputStream
-      key={deploymentId}
-      deploymentId={deploymentId}
+      key={id}
+      deploymentId={id}
       row={row}
       onFinished={onFinished}
     />

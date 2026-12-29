@@ -543,7 +543,7 @@ describe('LogsPage: cursor paging', () => {
 
   it('keeps the retained page beside a failed page and re-reads the same cursor on Retry', async () => {
     let failedPages = 0;
-    installStub({
+    const stub = installStub({
       'GET /api/v1/logs': (call: FetchCall) => {
         const cursor = new URL(call.url).searchParams.get('cursor');
         if (cursor === null) {
@@ -573,15 +573,18 @@ describe('LogsPage: cursor paging', () => {
 
     const error = await screen.findByRole('alert');
     expect(error).toHaveTextContent('The log store is unavailable.');
-    // The failed page has no rows of its own to show, so the panel states the
-    // failure rather than an empty table — and keeps the pager, so the operator
-    // can step back to the page they had even before Retry succeeds.
-    expect(
-      screen.queryByRole('table', { name: 'Log search results' }),
-    ).not.toBeInTheDocument();
+    // The rows already read stay beside the error: a failed page keeps the
+    // retained result visible rather than blanking the table (AAP 0.7.5), and
+    // `keepPrevious` alone cannot do it because TanStack Query 5 applies
+    // `placeholderData` only while a request is pending.
+    const retained = screen.getByRole('table', { name: 'Log search results' });
+    expect(within(retained).getByText(FIRST_ROW.message)).toBeInTheDocument();
     expect(screen.queryByText('Loading page…')).not.toBeInTheDocument();
     expect(screen.getByTestId('log-search-summary')).toHaveTextContent('Page 2');
     expect(screen.getByRole('button', { name: 'Newer results' })).toBeEnabled();
+    // The retained page's cursor is the one the failed request carried, so the
+    // forward pager waits for Retry to answer that page.
+    expect(screen.getByRole('button', { name: 'Older results' })).toBeDisabled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 
@@ -590,7 +593,49 @@ describe('LogsPage: cursor paging', () => {
     });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(failedPages).toBe(2);
+    // Retry asked for the same page again, with the cursor the failed request
+    // carried rather than the first page's absent one.
+    expect(latestSearch(stub).get('cursor')).toBe(CURSOR_1);
     expect(screen.getByTestId('log-search-summary')).toHaveTextContent('Page 2');
+    expect(screen.queryByText(FIRST_ROW.message)).not.toBeInTheDocument();
+  });
+
+  it('shows a first page that fails for a new search on its own, not the previous search rows', async () => {
+    const stub = installStub({
+      'GET /api/v1/logs': (call: FetchCall) => {
+        if (new URL(call.url).searchParams.get('q') === null) {
+          return pageResponse([FIRST_ROW], CURSOR_1);
+        }
+        return {
+          status: 503,
+          body: {
+            error: {
+              code: 'store_unavailable',
+              message: 'The log store is unavailable.',
+              details: {},
+            },
+          },
+        };
+      },
+    });
+
+    renderWithProviders(<LogsPage />);
+    expect(await screen.findByText(FIRST_ROW.message)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Query'), { target: { value: 'payment-gateway' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+
+    const error = await screen.findByRole('alert');
+    expect(error).toHaveTextContent('The log store is unavailable.');
+    // The retained page belongs to the search that produced it: nothing was read
+    // for these filters yet, so the error stands on its own with its Retry rather
+    // than showing rows this query did not return.
+    expect(
+      screen.queryByRole('table', { name: 'Log search results' }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(FIRST_ROW.message)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('log-search-summary')).not.toBeInTheDocument();
+    expect(latestSearch(stub).get('q')).toBe('payment-gateway');
   });
 });
 

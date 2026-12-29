@@ -7,9 +7,10 @@
  * live tail follows. `LogSearch` renders the form, the chrome, the pager and the
  * results table from props; `LiveTailPanel` renders the pushed stream. Neither
  * row on screen is copied out of the query cache — the search rows come from
- * `useLogSearch`, the tail rows from the socket that panel owns.
+ * `useLogSearch`, the last response it gave being the page kept beside a failed
+ * request, and the tail rows from the socket that panel owns.
  *
- * Four decisions shape the file:
+ * Five decisions shape the file:
  *
  * - **The window is frozen at submit, not at render.** The range-to-window
  *   mapping is the shared one (`rangeToWindow`, AAP 0.6.4 gap 2), but it is
@@ -36,6 +37,15 @@
  *   the tail and drops its pick: the source it named is not on the new host.
  *   With no host chosen the card says why the tail is unavailable instead of
  *   showing a dead control (AAP 0.7.5).
+ * - **A failed page keeps the page already read.** TanStack Query 5 applies
+ *   `placeholderData` only while a request is pending, so a page request that
+ *   fails leaves `data` absent for the key it asked for. The page therefore
+ *   keeps the last response its current search produced — one search being its
+ *   filters and frozen window, cursor excluded — and hands it to `LogSearch` as
+ *   the retained `result` its contract promises beside the error and its Retry
+ *   (AAP 0.7.5). Retention is display-only: the request's own data, loading and
+ *   error stay TanStack Query's, and a first page that fails for a new search
+ *   shows the error alone rather than the previous search's rows.
  *
  * The two delivery models are stated on screen in words, because they differ:
  * search is a one-off query of the retained window, the tail is live and
@@ -53,7 +63,12 @@ import type { ChangeEvent, CSSProperties, ReactElement } from 'react';
 
 import { ApiRequestError } from '../../api/client';
 import { useHosts, useLogSearch, useLogSources } from '../../api/queries';
-import type { HostSummary, LogSearchParams, LogSource } from '../../api/types';
+import type {
+  HostSummary,
+  LogSearchParams,
+  LogSearchResponse,
+  LogSource,
+} from '../../api/types';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { Field, Select } from '../../components/ui/Field';
@@ -96,6 +111,18 @@ interface TailSource {
   sourceId: string;
   /** Display name of the source, for the panel's label. */
   name: string;
+}
+
+/**
+ * The page a search keeps on screen when a later request has no answer: the
+ * last response a page request produced, with the request that produced it so
+ * that retention stays inside that one search.
+ */
+interface RetainedPage {
+  /** The request the response answered; its cursor is not part of the match. */
+  search: LogSearchParams;
+  /** The response, shown while the current request has no answer of its own. */
+  response: LogSearchResponse;
 }
 
 /**
@@ -212,12 +239,12 @@ function parseSourceId(value: string): number | null {
 }
 
 /**
- * Field-by-field equality of two page requests, so a submit that produces the
- * request already on screen is recognised instead of being assumed — an object
- * identity check could never answer that, because every submit builds a fresh
- * object.
+ * Field-by-field equality of the search two requests name: every parameter that
+ * selects the result set, with the cursor left out. Requests that agree on the
+ * search are pages of one result, so the response one of them produced is the
+ * page the other retains.
  */
-function sameParams(left: LogSearchParams, right: LogSearchParams): boolean {
+function sameSearch(left: LogSearchParams, right: LogSearchParams): boolean {
   return (
     left.host_id === right.host_id &&
     left.source_id === right.source_id &&
@@ -225,9 +252,18 @@ function sameParams(left: LogSearchParams, right: LogSearchParams): boolean {
     left.level === right.level &&
     left.from === right.from &&
     left.to === right.to &&
-    left.limit === right.limit &&
-    left.cursor === right.cursor
+    left.limit === right.limit
   );
+}
+
+/**
+ * Field-by-field equality of two page requests, so a submit that produces the
+ * request already on screen is recognised instead of being assumed — an object
+ * identity check could never answer that, because every submit builds a fresh
+ * object.
+ */
+function sameParams(left: LogSearchParams, right: LogSearchParams): boolean {
+  return sameSearch(left, right) && left.cursor === right.cursor;
 }
 
 /**
@@ -333,9 +369,10 @@ const TAIL_ACTIONS_STYLE: CSSProperties = {
  * live tail over `WS /api/v1/logs/tail`.
  *
  * Every server value on screen belongs to TanStack Query or to the tail's own
- * socket; this component keeps only the query's parameters (submitted filters,
- * frozen window, cursor stack), the source picked in the tail's select and the
- * source the tail is following.
+ * socket; this component keeps the query's parameters (submitted filters, frozen
+ * window, cursor stack), the last page that search answered with — shown while
+ * the current request has no answer of its own and never ahead of `data` — the
+ * source picked in the tail's select and the source the tail is following.
  */
 export function LogsPage(): ReactElement {
   const sourceSelectId = useId();
@@ -372,12 +409,39 @@ export function LogsPage(): ReactElement {
   // `Loading page…` line while the next cursor's page is on the wire: every
   // page is its own query key, so without it `data` is absent for the whole of
   // each page request and the table would empty on every press of the pager.
-  const { data, error: queryError, isFetching, refetch } = useLogSearch(params, {
+  const { data, error: queryError, isFetching, isPlaceholderData, refetch } = useLogSearch(params, {
     keepPrevious: true,
   });
 
   const page = cursorStack.length;
   const canGoBack = cursorStack.length > 1;
+
+  /*
+   * TanStack Query applies `placeholderData` only while a request is pending, so
+   * `keepPrevious` cannot cover a page that fails: a key that never loaded has no
+   * `data` at all once its request is an error. The page keeps the last response
+   * its current search produced and hands it to `LogSearch` as the retained
+   * `result` its contract promises beside the error and its Retry (AAP 0.7.5).
+   *
+   * Only a response that really answers this request is kept. While another page
+   * loads, `data` is the placeholder — the page already on screen, which the
+   * state below holds — and a page retained for another search does not match, so
+   * a first page that fails for a new search shows the error alone rather than
+   * rows those filters did not return.
+   *
+   * The state is adjusted during render rather than in an effect: the
+   * repository's `react-hooks/set-state-in-effect` rule refuses a setState in an
+   * effect (AAP 0.14.2 requires ESLint to pass with zero warnings), and this is
+   * React's pattern for state derived from a changing value, guarded so the pass
+   * after the update is a no-op.
+   */
+  const [retained, setRetained] = useState<RetainedPage | null>(null);
+  const retainedForSearch =
+    retained !== null && sameSearch(retained.search, params) ? retained.response : null;
+  if (data !== undefined && !isPlaceholderData && retainedForSearch !== data) {
+    setRetained({ search: params, response: data });
+  }
+  const result = data ?? retainedForSearch;
 
   /** A submit replaces the whole query: new filters, a freshly measured window, no cursor. */
   const handleSubmit = (nextFilters: LogSearchFilters): void => {
@@ -537,7 +601,7 @@ export function LogsPage(): ReactElement {
         hostsLoading={hostsQuery.isLoading}
         sources={sources}
         sourcesLoading={sourcesQuery.isLoading}
-        result={data ?? null}
+        result={result}
         searching={isFetching}
         error={toSearchError(queryError)}
         onRetry={handleRetry}

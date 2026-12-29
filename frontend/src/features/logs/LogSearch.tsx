@@ -586,11 +586,12 @@ export function LogSearch({
   const counts = buildPageCounts(result, hostNames);
   const nextCursor = result?.next_cursor ?? null;
   const hasNextCursor = nextCursor !== null && nextCursor !== '';
-  // While a page request is in flight the page passes its retained previous
-  // page as `result` (its own `keepPrevious`), so `nextCursor` is the cursor
-  // that request already carries rather than a page beyond it: offering it
-  // would push the same cursor a second time and misnumber the page on screen.
-  const pageInFlight = searching;
+  // `nextCursor` names a page beyond the one on screen only while that page is
+  // the answer to the current request. While a page request is in flight, and
+  // after one failed, `result` is the retained earlier page whose `next_cursor`
+  // is the cursor that request carries: offering it would push the same cursor a
+  // second time and misnumber the page on screen.
+  const pageUnanswered = searching || error !== null;
 
   const hostOptions = buildHostOptions(hosts, draft.hostId);
   const sourceOptions = buildSourceOptions(sources, draft.sourceId);
@@ -887,7 +888,7 @@ export function LogSearch({
                 variant="secondary"
                 size="sm"
                 onClick={handleNextPage}
-                disabled={!hasNextCursor || pageInFlight}
+                disabled={!hasNextCursor || pageUnanswered}
               >
                 Older results
               </Button>

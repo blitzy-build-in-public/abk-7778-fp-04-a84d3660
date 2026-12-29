@@ -705,6 +705,11 @@ export function useDeployments(
  * of each page request and the table blanks. It is opt-in rather than always
  * on because the host log tab appends each page to the ones it has already
  * read — a placeholder there would repeat the page it keeps.
+ *
+ * One limit is TanStack Query's rather than this option's: version 5 applies
+ * `placeholderData` only while a request is pending, so a page that fails leaves
+ * `data` absent for the key it asked for, and a screen that promises the rows
+ * already read beside the error keeps them itself (`LogsPage`).
  */
 export function useLogSearch(
   params: LogSearchParams | null,

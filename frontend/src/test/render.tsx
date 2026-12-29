@@ -45,10 +45,16 @@ import { vi } from 'vitest'
  *
  * `options.route` seeds `MemoryRouter` with `initialEntries` set to a one
  * element array created for this call, so no route state survives a render.
+ *
+ * `options.seed` runs once against the fresh cache before `ui` renders, so a
+ * case can start from a cache entry an earlier read left behind — the state a
+ * screen meets when a mutation invalidated the list and its refetch is still in
+ * flight. It is the only way a case gets pre-existing cache data: nothing else
+ * writes to the client before the first render.
  */
 export function renderWithProviders(
   ui: ReactElement,
-  options?: { route?: string },
+  options?: { route?: string; seed?: (queryClient: QueryClient) => void },
 ): RenderResult & { queryClient: QueryClient } {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -71,6 +77,8 @@ export function renderWithProviders(
       },
     },
   })
+
+  options?.seed?.(queryClient)
 
   const result = render(
     <QueryClientProvider client={queryClient}>

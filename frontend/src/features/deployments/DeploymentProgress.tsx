@@ -112,13 +112,20 @@ const STREAM_LOST_TOAST = 'Live output disconnected — status still polling';
 /** Toast when the deployment reaches `failed` (plan 0.6.2, 0.7.5). */
 const FAILED_TOAST = 'Deployment failed';
 
-/** State message before the first frame of a stream that is still connecting. */
+/**
+ * State message while the panel is waiting: for the first frame of a stream
+ * that is still connecting, and for a row the list has not delivered yet.
+ */
 const WAITING_MESSAGE = 'Waiting for output…';
 
 /** State message for a finished deployment that printed nothing at all. */
 const EMPTY_MESSAGE = 'The deploy finished without output.';
 
-/** State message for a deployment id neither the list nor the caller's row holds. */
+/**
+ * State message for a deployment id neither the list nor the caller's row
+ * holds, shown only once a read that completed after this panel mounted found
+ * no such row.
+ */
 const NOT_FOUND_MESSAGE = 'This deployment could not be loaded.';
 
 /** Label of the manual reconnect that leaves poll-only mode. */
@@ -441,6 +448,21 @@ export interface DeploymentProgressProps {
  * panel below once a row exists. Without a row there is nothing to stream and
  * nothing to show, so the panel names that state instead of drawing an empty
  * one (plan 0.7.5).
+ *
+ * A missing row is either a list that has not answered yet or a deployment the
+ * list really does not hold, and the panel distinguishes the two from the
+ * query's own lifecycle rather than from `isPending` alone (plan 0.14.1). The
+ * unfiltered list this component reads is shared with whoever read it last: a
+ * deploy or a rollback starts a new row and invalidates `['deployments']`, so a
+ * panel mounted right afterwards can meet a cached list that does not hold the
+ * new row yet while its refetch is in flight. `isPending` is false there —
+ * data is cached — and reading that as "not found" showed the error card for a
+ * deployment that was about to load. The loading state therefore holds while
+ * the absent row is unproven: while the first read is pending, or while the
+ * list has not completed a read since this observer mounted and is either
+ * fetching or stale. `isStale` covers the render before the mount refetch has
+ * started, and `isFetchedAfterMount` keeps a later background poll from
+ * flipping a confirmed not-found back to loading.
  */
 export function DeploymentProgress({
   deploymentId,
@@ -452,7 +474,7 @@ export function DeploymentProgress({
   // none is. This component therefore owns no timer and no manual refetch —
   // one here would double the request rate and race the hook's cache
   // (plan 0.4.5).
-  const { data, isPending } = useDeployments(NO_FILTERS);
+  const { data, isPending, isFetching, isFetchedAfterMount, isStale } = useDeployments(NO_FILTERS);
 
   // `Deployment.id` and `DeploymentAccepted.deployment_id` are numbers on the
   // wire (plan 0.7.3) while the row match, the stream panel's React key and the
@@ -467,12 +489,20 @@ export function DeploymentProgress({
     return match ?? initial ?? null;
   }, [data, id, initial]);
 
+  // The absent row is still unproven until a read completes after this
+  // observer mounted: `isPending` is the first-load case, and the second clause
+  // is the cached-but-not-yet-refetched list a deploy or a rollback leaves
+  // behind. Once a post-mount read has finished, the row's absence is a fact —
+  // a later background poll must not turn the error card back into the loading
+  // one, which is what gating on `isFetchedAfterMount` holds.
+  const awaitingRow = isPending || (!isFetchedAfterMount && (isFetching || isStale));
+
   if (row === null) {
     return (
       <Card title="Deployment output">
         <StateMessage
-          kind={isPending ? 'loading' : 'error'}
-          message={isPending ? WAITING_MESSAGE : NOT_FOUND_MESSAGE}
+          kind={awaitingRow ? 'loading' : 'error'}
+          message={awaitingRow ? WAITING_MESSAGE : NOT_FOUND_MESSAGE}
         />
       </Card>
     );

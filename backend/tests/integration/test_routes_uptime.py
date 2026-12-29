@@ -16,7 +16,9 @@ asserted here is the contract a client sees over ASGI against the real tables:
   figure, never a count of intervals.
 * **Window refusals.** An unparseable ``from``, an inverted window and a window wider than
   the 400-day retention of ``host_status_events`` are ``422 invalid_range`` in the uniform
-  error envelope, never an empty answer that reads as complete availability.
+  error envelope, never an empty answer that reads as complete availability. A window
+  holding more than ``uptime.MAX_INTERVALS`` intervals is refused the same way rather than
+  truncated, while a window holding exactly that many is answered in full.
 * **Incidents, merged and ordered.** ``host_down`` and ``host_up`` come from the availability
   intervals (a first ``up`` interval is an enrolment, not a recovery; a recovery in the
   window of an outage that began before it is still a ``host_up``), ``alert_firing`` /
@@ -82,7 +84,7 @@ from app.db.session import get_session
 from app.schemas.common import AppError
 from app.security import jwt as jwt_module
 from app.security.jwt import create_access_token
-from app.services import sla
+from app.services import sla, uptime
 
 pytestmark = pytest.mark.integration
 
@@ -582,6 +584,50 @@ async def test_uptime_accepts_a_relative_window_of_the_retention_width(
         "availability_percent",
     }
     assert body["totals"]["total_seconds"] > 0.0
+
+
+UPTIME_INTERVAL_CEILING = [
+    pytest.param(2, 200, id="at-the-ceiling"),
+    pytest.param(3, 422, id="over-the-ceiling"),
+]
+
+
+@pytest.mark.parametrize(("interval_count", "expected_status"), UPTIME_INTERVAL_CEILING)
+async def test_the_uptime_answer_is_bounded_to_max_intervals(
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+    interval_count: int,
+    expected_status: int,
+) -> None:
+    """Exactly ``uptime.MAX_INTERVALS`` intervals is answered; one more is refused, not cut."""
+    ceiling = 2
+    for index in range(interval_count):
+        start = _at(index * 60)
+        _status(database, HOST_A, "up", start, ended_at=start + timedelta(seconds=30))
+    await database.session.commit()
+    monkeypatch.setattr(uptime, "MAX_INTERVALS", ceiling)
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        body = response.json()
+        assert len(body["intervals"]) == ceiling
+        assert body["totals"]["up_seconds"] == float(ceiling * 30)
+        return
+
+    error = _assert_error_envelope(response, "invalid_range")
+    assert error["details"] == {"max_intervals": ceiling}
+    assert error["message"] == (
+        "the requested window holds more availability intervals than one response "
+        "carries; narrow the window or select a host"
+    )
 
 
 # --------------------------------------------------------------------------- incidents

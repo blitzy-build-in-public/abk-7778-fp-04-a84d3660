@@ -104,6 +104,15 @@ class SlaHostReport(BaseModel):
     and ``incident_count`` counts the alert instances overlapping the window; a
     silenced instance still counts its downtime (plan 0.4.8).
 
+    ``incident_downtime_seconds`` is the alert-instance-derived downtime the plan
+    derives from ``alert_instances`` overlapping the window (plan 0.4.6): the sum
+    of the seconds each overlapping instance covers inside it, from its
+    ``started_at`` to its ``resolved_at`` or the window end, clipped at both ends.
+    It is published beside the interval-derived ``downtime_seconds``, which stays
+    the contractual figure (plan 0.4.4): a host that stopped reporting with no
+    alert instance still shows its downtime minutes and zero incidents, with
+    ``incident_downtime_seconds`` of ``0.0``.
+
     ``mtta_seconds`` and ``mttr_seconds`` are the mean time to acknowledge and
     to resolve over those incidents. Each is ``None`` when nothing was
     acknowledged or resolved in the window, never ``0``, so the UI can say "not
@@ -132,6 +141,7 @@ class SlaHostReport(BaseModel):
     availability_percent: float
     downtime_seconds: float
     incident_count: int
+    incident_downtime_seconds: float = 0.0
     mtta_seconds: float | None = None
     mttr_seconds: float | None = None
     reconciled_sample_count: int | None = None
@@ -153,11 +163,13 @@ class SlaFleetReport(BaseModel):
     ``available_seconds / total_seconds * 100``: time-weighted, not a mean of
     the per-host percentages, so a hundred healthy hosts do not outvote one
     that was down. ``incident_count`` is the total over the hosts,
-    ``host_count`` how many hosts the report covers and ``hosts_below_target``
-    how many of them fell short of the requested ``target``, which is the
-    number an operator reports upward. ``mtta_seconds`` and ``mttr_seconds`` are
-    ``None`` when no incident in the window was acknowledged or resolved, for
-    the same reason as on a host row.
+    ``incident_downtime_seconds`` the sum of the per-host alert-instance-derived
+    downtimes published beside the interval-derived ``downtime_seconds`` for the
+    same reason as on a host row (plan 0.4.6), ``host_count`` how many hosts the
+    report covers and ``hosts_below_target`` how many of them fell short of the
+    requested ``target``, which is the number an operator reports upward.
+    ``mtta_seconds`` and ``mttr_seconds`` are ``None`` when no incident in the
+    window was acknowledged or resolved, for the same reason as on a host row.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -167,6 +179,7 @@ class SlaFleetReport(BaseModel):
     availability_percent: float
     downtime_seconds: float
     incident_count: int
+    incident_downtime_seconds: float = 0.0
     host_count: int
     hosts_below_target: int
     mtta_seconds: float | None = None

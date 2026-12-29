@@ -10,11 +10,14 @@ the report truthful, and each one is the reason a line below exists.
   contract: available time is the sum of the host's ``up`` intervals clipped to the
   window, and downtime is the rest of the window. InfluxDB is never the reported figure —
   the hourly ``count()`` from :func:`app.influx.queries.availability_query` is a
-  reconciliation number displayed beside it and never in its place. A store that is down
-  leaves that one figure ``None`` (rendered as ``null``) instead of failing the report;
-  the contractual numbers come from PostgreSQL and survive an InfluxDB outage. A store
-  that does not answer its ping is asked nothing at all, so an outage costs the report one
-  bounded probe instead of a ten-second query per host.
+  reconciliation number displayed beside it and never in its place. One grouped query
+  answers the whole report: the builder takes every selected host id, groups by
+  ``host_id`` and returns each record with the host it counts, so a fleet-wide report
+  costs one store read however many hosts it covers. A store that is down leaves every
+  host's figure ``None`` (rendered as ``null``) instead of failing the report; the
+  contractual numbers come from PostgreSQL and survive an InfluxDB outage. A store that
+  does not answer its ping is asked nothing at all, so an outage costs the report one
+  bounded probe instead of a ten-second query.
 * **The window is half-open, ``[begin, end)``, capped at 400 days and cut at now.** Both
   ends are read as UTC, a naive value being UTC rather than the server's local time. A
   window that is empty, inverted or wider than :data:`app.services.uptime.MAX_WINDOW`
@@ -42,24 +45,34 @@ the report truthful, and each one is the reason a line below exists.
   dashboard can say "not measured" instead of reporting an instant response. The fleet's
   two means are pooled over every incident of the selected hosts, never a mean of the
   per-host means: a host with one incident and a host with ten must not count the same.
-* **The fleet availability is time-weighted.** ``available_seconds``, ``total_seconds``
-  and ``downtime_seconds`` are sums of the per-host rows and the percentage is their
-  ratio, so a hundred healthy hosts do not outvote one that was down. ``hosts_below_target``
-  counts the rows whose explicit ``meets_target`` flag is false, and each row's flag is
-  set here against the ``target`` of the report the row belongs to — the schema's default
-  would compare against :data:`app.schemas.reports.DEFAULT_SLA_TARGET` and silently judge
-  every custom-target report against 99.9 %.
+  ``incident_downtime_seconds`` is the downtime the plan derives from those same
+  ``alert_instances`` rows (plan 0.4.6): the sum, over the instances overlapping the
+  window, of the seconds each covers inside it — ``started_at`` to ``resolved_at`` or the
+  window end, clipped at both ends. It is published beside the interval-derived
+  ``downtime_seconds`` and never replaces it: the contractual figure stays interval-derived
+  (plan 0.4.4), so a host down with no alert instance still shows its downtime minutes and
+  zero incidents.
+* **The fleet availability is time-weighted.** ``available_seconds``, ``total_seconds``,
+  ``downtime_seconds`` and ``incident_downtime_seconds`` are sums of the per-host rows and
+  the percentage is the ratio of the first two, so a hundred healthy hosts do not outvote
+  one that was down. ``hosts_below_target`` counts the rows whose explicit ``meets_target``
+  flag is false, and each row's flag is set here against the ``target`` of the report the
+  row belongs to — the schema's default would compare against
+  :data:`app.schemas.reports.DEFAULT_SLA_TARGET` and silently judge every custom-target
+  report against 99.9 %.
 * **The timeline is one chronological list from three sources, built once.** Host status
   boundaries (``app.services.uptime.status_transitions``: every ``down`` interval, and an
   ``up`` interval only when it recovers from a ``down`` one), alert transitions
   (``alert_events`` created inside the window for an instance of a selected host) and
-  failed deployments (``coalesce(finished_at, started_at)`` inside the window) are merged
-  in ascending time order with a deterministic tiebreak, bounded to the newest
-  :data:`MAX_INCIDENTS` rows, so the same window always answers the same order. The same
-  projection answers ``GET /api/v1/incidents`` and ``SlaReportResponse.incidents``, so the
-  timeline endpoint and the report cannot disagree. A summary is one sentence assembled
-  here from the rule name, the verb and the host: no alert value, payload or credential is
-  read or rendered (plan 0.4.7).
+  failed deployments (``coalesce(finished_at, started_at)`` inside the window) are each
+  bounded in SQL to the newest :data:`MAX_INCIDENTS` rows of the window before they are
+  merged in ascending time order with a deterministic tiebreak, and the merge keeps the
+  newest :data:`MAX_INCIDENTS` of all three, so the same window always answers the same
+  order and a 400-day window reads thousands of rows rather than the whole retained
+  history. The same projection answers ``GET /api/v1/incidents`` and
+  ``SlaReportResponse.incidents``, so the timeline endpoint and the report cannot
+  disagree. A summary is one sentence assembled here from the rule name, the verb and
+  the host: no alert value, payload or credential is read or rendered (plan 0.4.7).
 
 Selection and refusal
 ---------------------
@@ -74,14 +87,13 @@ An unexpected ``host_status_events.status`` value is an invariant failure
 ``down``, and inventing availability for a row nobody can read would overstate uptime.
 
 Every statement here is an SQLAlchemy 2.0 typed ``select()`` with bind parameters and no
-string interpolation. The only I/O is the session the caller hands in plus the InfluxDB
-read for the reconciliation, bounded to :data:`RECONCILE_CONCURRENCY` queries in flight so
-one report over a large fleet cannot open an unbounded number of store connections.
+string interpolation. The only I/O is the session the caller hands in plus the one grouped
+InfluxDB read for the reconciliation, so a report over a large fleet opens one store query
+rather than one per host.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
@@ -120,7 +132,6 @@ from app.services.uptime import MAX_WINDOW, status_transitions
 
 __all__ = [
     "MAX_INCIDENTS",
-    "RECONCILE_CONCURRENCY",
     "availability_percent",
     "incidents",
     "mean_seconds",
@@ -131,11 +142,6 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-# The ceiling on reconciliation queries in flight for one report. A fleet of 200 hosts
-# would otherwise open 200 store queries at once; eight keeps one report from crowding
-# the dashboard's own chart reads (plan 0.3.3).
-RECONCILE_CONCURRENCY: Final[int] = 8
-
 # The most incident rows one timeline carries: the newest of the window. ``GET
 # /api/v1/incidents`` and ``SlaReportResponse.incidents`` are the same projection, so both
 # apply the same bound; a transition record even for a busy 200-host fleet over a month sits
@@ -143,8 +149,10 @@ RECONCILE_CONCURRENCY: Final[int] = 8
 # response into the browser.
 MAX_INCIDENTS: Final[int] = 1_000
 
-# The one column the availability reconciliation reads out of a record (plan 0.7.2): the
-# hourly count of cpu samples. A column name, never query text.
+# The two columns the availability reconciliation reads out of a record (plan 0.7.2): the
+# host the grouped query counted, and that host's hourly count of cpu samples. Column names,
+# never query text.
+_HOST_ID_COLUMN: Final[str] = "host_id"
 _VALUE_COLUMN: Final[str] = "_value"
 
 # The availability of a window that holds no judged time at all: an empty window, or a host
@@ -390,11 +398,14 @@ class _HostIncidents:
     ``count`` counts every instance overlapping the window whatever its state. The two
     duration lists hold the samples whose acknowledgement or resolution instant fell
     inside the window, so a mean over either is over measured incidents only.
+    ``downtime_seconds`` is the alert-instance-derived downtime: the sum of the seconds
+    each overlapping instance covers inside the window (plan 0.4.6).
     """
 
     count: int = 0
     acknowledge_durations: list[float] = field(default_factory=list)
     resolve_durations: list[float] = field(default_factory=list)
+    downtime_seconds: float = 0.0
 
 
 async def _selected_hosts(session: AsyncSession, host_ids: Sequence[str] | None) -> list[_HostRef]:
@@ -498,6 +509,13 @@ async def _incidents_by_host(
     ``incident_count`` whatever its state, because a silenced instance still counts its
     downtime (plan 0.4.8).
 
+    ``downtime_seconds`` accumulates, for every overlapping instance, the part of it that
+    lies inside the window — ``max(started_at, begin)`` to ``min(resolved_at or end,
+    end)`` — which is the alert-instance-derived downtime the plan's SLA report derives
+    from ``alert_instances`` (plan 0.4.6). It is published beside the interval-derived
+    downtime and never replaces it (plan 0.4.4), and it costs no extra query: the two
+    bounds are columns this statement already selects.
+
     The two duration samples are taken only from instances whose acknowledgement or
     resolution instant lies inside ``[begin, end)``: an incident acknowledged before the
     window was not acknowledged in this period, and counting it would drag this period's
@@ -522,6 +540,10 @@ async def _incidents_by_host(
         bucket = per_host[host_id]
         bucket.count += 1
         started = _as_utc(started_at)
+        # An instance that began before the window, or is still open, is clipped at both
+        # ends; the statement already excludes one starting at or after the window end.
+        instance_end = end if resolved_at is None else min(_as_utc(resolved_at), end)
+        bucket.downtime_seconds += max(0.0, (instance_end - max(started, begin)).total_seconds())
         if acknowledged_at is not None:
             acknowledged = _as_utc(acknowledged_at)
             if begin <= acknowledged < end:
@@ -564,30 +586,27 @@ def _finite_number(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _summed_count(records: Iterable[object]) -> int:
-    """Return the sum of the finite ``_value`` column over ``records``, as an integer.
+def _summed_counts(records: Iterable[object], host_ids: Sequence[str]) -> dict[str, int]:
+    """Return each selected host's sum of the finite ``_value`` column over ``records``.
 
-    ``availability_query`` counts cpu samples per hour, so each record's value is a count
-    and the host's reconciliation figure is their sum. A host whose query returned no
-    record reports ``0``: the store answered, and it holds no samples for that window.
+    ``availability_query`` groups the reconciliation count by ``host_id``, so each record
+    names the host its hourly count belongs to and a host's figure is the sum of its
+    records, as an integer. A host with no record reports ``0``: the store answered, and
+    it holds no samples for that window. A record whose ``host_id`` column is absent, is
+    not a string or names a host outside the selection is ignored rather than inventing a
+    row for a host the report does not carry, and a record whose value is null,
+    non-numeric or non-finite carries no count and is skipped.
     """
-    total = 0.0
+    totals: dict[str, float] = dict.fromkeys(host_ids, 0.0)
     for record in records:
-        number = _finite_number(_record_values(record).get(_VALUE_COLUMN))
+        values = _record_values(record)
+        host_id = values.get(_HOST_ID_COLUMN)
+        if not isinstance(host_id, str) or host_id not in totals:
+            continue
+        number = _finite_number(values.get(_VALUE_COLUMN))
         if number is not None:
-            total += number
-    return int(total)
-
-
-async def _reconcile_host(
-    store: influx_client.InfluxStore,
-    semaphore: asyncio.Semaphore,
-    flux: str,
-) -> int:
-    """Run one host's reconciliation query under the module's concurrency bound."""
-    async with semaphore:
-        records = await store.query(flux)
-    return _summed_count(records)
+            totals[host_id] += number
+    return {host_id: int(total) for host_id, total in totals.items()}
 
 
 async def _reconciled_sample_counts(
@@ -600,22 +619,23 @@ async def _reconciled_sample_counts(
 
     The figure reconciles the contractual availability the report computes from
     ``host_status_events``; it is displayed beside that figure and never reported in its
-    place (plan 0.4.4). Each host's query comes from
-    :func:`app.influx.queries.availability_query` and runs through the process-wide store
-    from :func:`app.influx.client.get_influx`.
+    place (plan 0.4.4). The whole selection is asked in one grouped query from
+    :func:`app.influx.queries.availability_query`, run through the process-wide store from
+    :func:`app.influx.client.get_influx`, so a fleet-wide report costs one store query
+    rather than one per host (plan 0.4.6).
 
-    An ``AppError(storage_unavailable)`` means the store could not answer, so that host's
+    An ``AppError(storage_unavailable)`` means the store could not answer, so every host's
     reconciliation figure is ``None`` and one warning is logged for the report: the
     contractual numbers are in PostgreSQL and an InfluxDB outage must not fail the SLA
     screen (plan 0.4.6). Any other failure propagates — it is not an outage this module
     knows how to report around, and swallowing it would hide a defect. The caller passes
     the selected hosts, so a selection that names none issues no query at all.
 
-    The store is pinged once before any query is issued: a store that is down answers
-    nothing, and asking it once per host would cost a ten-second timeout per host to learn
-    the same thing. :meth:`app.influx.client.InfluxStore.ping` never raises and is bounded
-    by a short timeout, so the whole reconciliation of an unreachable store costs the
-    report one probe and one warning.
+    The store is pinged once before the query is issued: a store that is down answers
+    nothing, and querying it would cost its full timeout to learn the same thing.
+    :meth:`app.influx.client.InfluxStore.ping` never raises and is bounded by a short
+    timeout, so the whole reconciliation of an unreachable store costs the report one probe
+    and one warning.
     """
     store = influx_client.get_influx()
     if not await store.ping():
@@ -625,31 +645,21 @@ async def _reconciled_sample_counts(
             len(host_ids),
         )
         return dict.fromkeys(host_ids)
-    semaphore = asyncio.Semaphore(RECONCILE_CONCURRENCY)
-    outcomes = await asyncio.gather(
-        *(
-            _reconcile_host(store, semaphore, availability_query(host_id, begin, end))
-            for host_id in host_ids
-        ),
-        return_exceptions=True,
-    )
-    counts: dict[str, int | None] = {}
-    missing = 0
-    for host_id, outcome in zip(host_ids, outcomes, strict=True):
-        if isinstance(outcome, BaseException):
-            if isinstance(outcome, AppError) and outcome.code is ErrorCode.storage_unavailable:
-                counts[host_id] = None
-                missing += 1
-                continue
-            raise outcome
-        counts[host_id] = outcome
-    if missing:
+    flux = availability_query(list(host_ids), begin, end)
+    try:
+        records = await store.query(flux)
+    except AppError as error:
+        if error.code is not ErrorCode.storage_unavailable:
+            raise
         logger.warning(
-            "availability reconciliation unavailable for %d of %d host(s): "
+            "availability reconciliation unavailable for %d host(s): "
             "reconciled_sample_count reported as null",
-            missing,
             len(host_ids),
         )
+        return dict.fromkeys(host_ids)
+    counts: dict[str, int | None] = {}
+    for host_id, total in _summed_counts(records, host_ids).items():
+        counts[host_id] = total
     return counts
 
 
@@ -728,14 +738,24 @@ async def _collect_incidents(
     * A failed deployment whose ``coalesce(finished_at, started_at)`` falls in the window
       becomes a ``deployment_failed`` row naming the action, the target's service and the
       host, falling back to a sentence without the service when the target names none.
+
+    Each source is bounded in SQL to the newest :data:`MAX_INCIDENTS` rows of the window
+    before the three are merged — the alert events and the failed deployments by a
+    descending ``ORDER BY`` with ``LIMIT``, the boundaries by ``limit=`` on
+    :func:`app.services.uptime.status_transitions` — so a 400-day window, the widest one
+    :func:`_resolve_window` admits, reads at most three thousand rows instead of the whole
+    retained history. The merged newest :data:`MAX_INCIDENTS` is unchanged: a source's
+    dropped rows are older than the rows it kept, so they would be cut from the merged
+    list anyway.
     """
     names = {host.host_id: host.name for host in hosts}
     keys = list(names)
     rows: list[IncidentRead] = []
 
     # The boundary rule is ``app.services.uptime.status_transitions``'s, never re-derived
-    # here: both incident surfaces must agree on what a host's intervals mean.
-    boundaries = await status_transitions(session, begin, end, host_ids=keys)
+    # here: both incident surfaces must agree on what a host's intervals mean. The limit
+    # is the same bound the merge applies, so the bound is enforced in SQL, not memory.
+    boundaries = await status_transitions(session, begin, end, host_ids=keys, limit=MAX_INCIDENTS)
     for boundary in boundaries:
         host_name = names[boundary.host_id]
         if boundary.status == "down":
@@ -777,6 +797,10 @@ async def _collect_incidents(
             AlertEvent.created_at >= begin,
             AlertEvent.created_at < end,
         )
+        # Newest first in SQL so the LIMIT keeps the rows the merged timeline keeps: a
+        # 400-day window over a busy fleet holds far more events than one response carries.
+        .order_by(AlertEvent.created_at.desc(), AlertEvent.id.desc())
+        .limit(MAX_INCIDENTS)
     )
     for event_type, created_at, instance_id, host_id, target, rule_name in (
         await session.execute(alert_statement)
@@ -815,6 +839,10 @@ async def _collect_incidents(
             happened_at >= begin,
             happened_at < end,
         )
+        # Ordered by the same coalesce the window filters on, so the newest failures are
+        # the ones the LIMIT keeps.
+        .order_by(happened_at.desc(), Deployment.id.desc())
+        .limit(MAX_INCIDENTS)
     )
     for dkind, host_id, started_at, finished_at, service_name in (
         await session.execute(deployment_statement)
@@ -855,9 +883,11 @@ def _fleet_report(
     time-weighted, so a hundred healthy hosts do not outvote one that was down (plan
     0.7.3) — and the two means are pooled over every incident of the selected hosts
     rather than averaged from the per-host means, so a host with one incident does not
-    weigh as much as a host with ten. ``hosts_below_target`` counts the rows the report
-    marked as missing its target. A roll-up over no hosts has no width and therefore
-    reads ``100.0`` percent, matching the per-host rule for an empty window.
+    weigh as much as a host with ten. ``incident_downtime_seconds`` is the sum of the
+    per-host alert-instance-derived downtimes, matching the interval-derived
+    ``downtime_seconds`` it sits beside (plan 0.4.6). ``hosts_below_target`` counts the
+    rows the report marked as missing its target. A roll-up over no hosts has no width and
+    therefore reads ``100.0`` percent, matching the per-host rule for an empty window.
     """
     available = math.fsum(row.available_seconds for row in rows)
     total = math.fsum(row.total_seconds for row in rows)
@@ -867,6 +897,7 @@ def _fleet_report(
         availability_percent=availability_percent(available, total),
         downtime_seconds=math.fsum(row.downtime_seconds for row in rows),
         incident_count=sum(row.incident_count for row in rows),
+        incident_downtime_seconds=math.fsum(row.incident_downtime_seconds for row in rows),
         host_count=len(rows),
         hosts_below_target=sum(1 for row in rows if not row.meets_target),
         mtta_seconds=mean_seconds(acknowledge_durations),
@@ -897,7 +928,10 @@ async def report(
     Each per-host row pairs the interval-derived availability with the incidents that
     overlap the window, the two mean response times measured inside it and the optional
     InfluxDB reconciliation count — ``None`` when the store is unavailable, never
-    substituted for the contractual figure. ``meets_target`` is set here against this
+    substituted for the contractual figure. ``downtime_seconds`` stays the interval-derived
+    figure (plan 0.4.4); ``incident_downtime_seconds`` publishes the alert-instance-derived
+    downtime beside it (plan 0.4.6), so a host down with no alert instance still reports
+    its downtime minutes and zero incidents. ``meets_target`` is set here against this
     request's ``target`` rather than left to the schema's default, and the fleet row
     rolls the hosts up by time and pools their response times. ``incidents`` is the same
     chronological timeline :func:`incidents` returns for the same window and selection.
@@ -946,6 +980,7 @@ async def report(
                 availability_percent=percent,
                 downtime_seconds=downtime_seconds,
                 incident_count=bucket.count,
+                incident_downtime_seconds=bucket.downtime_seconds,
                 mtta_seconds=mean_seconds(bucket.acknowledge_durations),
                 mttr_seconds=mean_seconds(bucket.resolve_durations),
                 reconciled_sample_count=reconciled[host.host_id],

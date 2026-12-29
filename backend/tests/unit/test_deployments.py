@@ -20,7 +20,9 @@ This suite pins that contract without a database, a network or a socket:
   untouched;
 * the output excerpt keeps the tail of a long run and never exceeds 8 192 characters,
   and ``stream()`` replays a finished run's excerpt plus one terminal status frame,
-  relays a live run's lines, and counts the frames a slow reader lost;
+  replays a subscriber attaching mid-run the bounded tail of the lines the run printed
+  before it attached (including lines printed before any subscriber existed), relays a
+  live run's lines, and counts the frames a slow reader lost;
 * ``cancel_all()`` cancels a running task and records the shutdown marker.
 
 The session is a fake that records the rows and the ``UPDATE`` statements it is
@@ -193,6 +195,25 @@ def _literal(sql: str, statement: Any) -> str:
     return " ".join(str(compiled).split())
 
 
+class _Pause:
+    """A mid-stream pause the test releases when it has set the state it wants.
+
+    A preloaded ``_FakeStream`` hands its frames out without suspending, so the run
+    would drain it in one step. A pause is the deterministic point where the run stops
+    still — after the frames before it were published and before those after it are —
+    so a test can attach a subscriber and check what was replayed.
+    """
+
+    def __init__(self) -> None:
+        self._open = asyncio.Event()
+
+    async def wait(self) -> None:
+        await self._open.wait()
+
+    def release(self) -> None:
+        self._open.set()
+
+
 class _FakeStream:
     """One stream handle: a scripted sequence of frames and a record of closes."""
 
@@ -204,12 +225,16 @@ class _FakeStream:
     async def recv(self) -> Frame | None:
         if self.blocks:
             await asyncio.Event().wait()
-        if not self.items:
-            return None
-        item = self.items.pop(0)
-        if isinstance(item, BaseException):
-            raise item
-        return item
+        while True:
+            if not self.items:
+                return None
+            item = self.items.pop(0)
+            if isinstance(item, _Pause):
+                await item.wait()
+                continue
+            if isinstance(item, BaseException):
+                raise item
+            return item
 
     async def aclose(self, *, notify_agent: bool = True) -> None:
         self.closes.append(notify_agent)
@@ -327,6 +352,17 @@ async def _wait_for_subscriber(deployment_id: int) -> None:
             return
         await asyncio.sleep(0)
     raise AssertionError("stream() never attached to the broadcast")
+
+
+async def _wait_for_published(deployment_id: int, line: str) -> None:
+    """Wait until the run's broadcast holds ``line`` as the last line it has printed."""
+    for _ in range(1_000):
+        channel = deployments._channels.get(deployment_id)
+        text = None if channel is None else channel.excerpt_text()
+        if text is not None and text.split("\n")[-1] == line:
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("the run never published its output to the broadcast")
 
 
 async def _collect(stream: AsyncIterator[Any]) -> list[Any]:
@@ -1402,6 +1438,120 @@ async def test_output_lines_reach_the_stream_reader_and_never_the_realtime_hub(
     ]
     assert [call[1] for call in published] == ["deployment.status"]
     await _release_runner(7, runner)
+
+
+async def test_a_subscriber_attaching_mid_run_replays_the_lines_published_before_it(
+    fake_session: _FakeSession, store: _Store
+) -> None:
+    """A socket that opens mid-run is replayed what the run printed, then the live lines."""
+    store.deployments[17] = _deployment_row(ident=17, status="running")
+    runner = _hold_runner(17)
+    channel = deployments._channel_for(17)
+    deployments._publish_output(17, "fetch origin", "stdout")
+    deployments._publish_output(17, "reset --hard", "stderr")
+
+    consumer = asyncio.create_task(_collect(deployments.stream(fake_session, 17, now=NOW)))
+    await _wait_for_subscriber(17)
+    deployments._publish_output(17, "restart service", "stdout")
+    deployments._publish_terminal(
+        17, HOST_ID, deployments._Outcome(status="succeeded", to_sha=SHA_TWO)
+    )
+
+    frames = await consumer
+
+    assert [(frame.type, frame.line) for frame in frames] == [
+        ("output", "fetch origin"),
+        ("output", "reset --hard"),
+        ("output", "restart service"),
+        ("status", None),
+    ]
+    # The replayed lines carry ``stream`` and are attributed to stdout: the excerpt buffer
+    # keeps lines only, and the frame contract requires the member on every output frame.
+    assert [frame.stream for frame in frames[:3]] == ["stdout", "stdout", "stdout"]
+    assert (frames[-1].status, frames[-1].to_sha) == ("succeeded", SHA_TWO)
+    assert channel.subscriber_count == 0
+    await _release_runner(17, runner)
+
+
+async def test_a_run_started_with_no_subscriber_keeps_its_output_for_a_later_stream(
+    fake_registry: _FakeRegistry,
+    fake_session: _FakeSession,
+    fake_hub: _FakeHub,
+    host: Host,
+    target: DeploymentTarget,
+    actor: User,
+    store: _Store,
+) -> None:
+    """The broadcast opens with the run, so output printed before any socket exists survives."""
+    fake_registry.connected.add(HOST_ID)
+    pause = _Pause()
+    fake_registry.stream = _FakeStream(
+        _stream_data({"line": "fetch origin"}, seq=1),
+        _stream_data({"line": "reset --hard", "stream": "stderr"}, seq=2),
+        pause,
+        _stream_data({"line": "restart service"}, seq=3),
+        _result_frame("succeeded", from_sha=SHA_ONE, to_sha=SHA_TWO),
+    )
+
+    accepted = await deployments.start_deploy(
+        fake_session, host, target, None, actor, REQUEST_ID, now=NOW
+    )
+    await _wait_for_published(accepted.deployment_id, "reset --hard")
+
+    channel = deployments._channels[accepted.deployment_id]
+    assert channel.subscriber_count == 0
+    row = store.deployments[accepted.deployment_id]
+    assert row.status == "running"
+    assert row.output_excerpt is None
+
+    consumer = asyncio.create_task(
+        _collect(deployments.stream(fake_session, accepted.deployment_id, now=NOW))
+    )
+    await _wait_for_subscriber(accepted.deployment_id)
+    pause.release()
+
+    frames = await consumer
+    await _drain_tasks()
+
+    assert [(frame.type, frame.line) for frame in frames] == [
+        ("output", "fetch origin"),
+        ("output", "reset --hard"),
+        ("output", "restart service"),
+        ("status", None),
+    ]
+    assert (frames[-1].status, frames[-1].to_sha) == ("succeeded", SHA_TWO)
+    assert row.status == "succeeded"
+    assert row.output_excerpt == "fetch origin\nreset --hard\nrestart service"
+
+
+async def test_a_live_replay_is_bounded_to_the_excerpt_tail(
+    fake_session: _FakeSession, store: _Store
+) -> None:
+    """A run that printed past the bound replays its tail, never the whole history."""
+    store.deployments[18] = _deployment_row(ident=18, status="running")
+    runner = _hold_runner(18)
+    deployments._channel_for(18)
+    lines = [f"line {index:04d} {'x' * 20}" for index in range(2_000)]
+    for line in lines:
+        deployments._publish_output(18, line, "stdout")
+
+    consumer = asyncio.create_task(_collect(deployments.stream(fake_session, 18, now=NOW)))
+    await _wait_for_subscriber(18)
+    deployments._publish_terminal(
+        18, HOST_ID, deployments._Outcome(status="succeeded", to_sha=SHA_TWO)
+    )
+
+    frames = await consumer
+    replayed = [frame.line for frame in frames[:-1]]
+
+    assert frames[-1].type == "status"
+    assert replayed[-1] == lines[-1]
+    assert lines[0] not in replayed
+    assert len("\n".join(replayed)) <= deployments.MAX_EXCERPT_CHARS
+    # What is replayed is one contiguous tail of what the run printed: nothing skipped,
+    # nothing repeated.
+    assert replayed == lines[len(lines) - len(replayed) :]
+    await _release_runner(18, runner)
 
 
 async def test_stream_reports_the_lines_a_reader_fell_behind_on(

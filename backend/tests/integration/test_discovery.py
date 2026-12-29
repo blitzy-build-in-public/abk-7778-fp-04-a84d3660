@@ -546,6 +546,102 @@ async def test_a_database_error_rolls_back_to_the_callers_savepoint(database: _D
     assert status == "up"
 
 
+async def test_apply_inventory_reads_every_touched_services_latest_event_once(
+    database: _Database,
+) -> None:
+    """One health-event read covers the whole report: candidates and stale rows alike.
+
+    The previous status of every service the report touches comes out of one
+    batched newest-event read over the union of the candidates and the host's
+    stale rows — taken before any event is appended — rather than one statement
+    per existing candidate plus one per stale row. The report below has two
+    candidates (nginx unchanged, postgres newly discovered with no event yet) and
+    three stale rows (redis, mysql and a generic listener), and must still record
+    exactly what the per-service reads recorded: unchanged nginx appends nothing,
+    new postgres opens its first event from ``unknown``, and each stale row that
+    was not already ``down`` takes one ``down`` event.
+    """
+    await _report(
+        database,
+        _inventory(
+            processes=[
+                ProcessInfo(pid=21, name="nginx"),
+                ProcessInfo(pid=55, name="redis-server"),
+                ProcessInfo(pid=66, name="mysqld"),
+                ProcessInfo(pid=90, name="mysteryd"),
+            ],
+            ports=[
+                _port(80, "nginx", 21),
+                _port(6379, "redis-server", 55),
+                _port(3306, "mysqld", 66),
+                _port(9999, "mysteryd", 90),
+            ],
+        ),
+        now=NOW,
+    )
+    database.published()
+
+    statements: list[str] = []
+
+    def _record(
+        conn: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        statements.append(statement)
+
+    inventory = _inventory(
+        processes=[ProcessInfo(pid=21, name="nginx"), ProcessInfo(pid=77, name="postgres")],
+        ports=[_port(80, "nginx", 21), _port(5432, "postgres", 77)],
+    )
+    event.listen(database.engine.sync_engine, "before_cursor_execute", _record)
+    try:
+        transitions = await _report(database, inventory, now=NOW + timedelta(seconds=30))
+    finally:
+        event.remove(database.engine.sync_engine, "before_cursor_execute", _record)
+
+    health_reads = [
+        statement
+        for statement in statements
+        if statement.lstrip().upper().startswith("SELECT")
+        and "FROM services_health_events" in statement
+    ]
+    assert len(health_reads) == 1
+    assert health_reads[0].lstrip().upper().startswith("SELECT DISTINCT ON")
+
+    assert [(item.signature, item.from_status, item.to_status) for item in transitions] == [
+        ("postgres", "unknown", "ok"),
+        ("redis", "ok", "down"),
+        ("mysql", "ok", "down"),
+        ("generic", "ok", "down"),
+    ]
+    stored = {service.signature: service for service in await _services(database.session)}
+    assert {
+        signature: [event.status for event in await _events(database.session, service.id)]
+        for signature, service in stored.items()
+    } == {
+        "nginx": ["ok"],
+        "postgres": ["ok"],
+        "redis": ["ok", "down"],
+        "mysql": ["ok", "down"],
+        "generic": ["ok", "down"],
+    }
+    assert stored["generic"].display_name == "mysteryd"
+    assert (await _events(database.session, stored["redis"].id))[-1].detail == "process missing"
+    assert (await _events(database.session, stored["redis"].id))[-1].latency_ms is None
+
+    published = database.published()
+    assert [(kind, data["signature"], data["status"]) for kind, data in published] == [
+        ("service.health", "postgres", "ok"),
+        ("service.health", "redis", "down"),
+        ("service.health", "mysql", "down"),
+        ("service.health", "generic", "down"),
+    ]
+
+
 # --------------------------------------------------------------------------- read path
 
 
@@ -628,8 +724,8 @@ async def test_list_services_reads_the_later_event_when_two_share_an_instant(
     """Two transitions at one instant still resolve to the newest event, by identity.
 
     ``created_at`` alone cannot order two transitions recorded with the same
-    injected clock, so the read breaks the tie on the identity — the rule
-    ``_latest_event`` applies to a single service — and reports the later row.
+    injected clock, so the read breaks the tie on the identity, as every
+    latest-event read in the module does, and reports the later row.
     """
     await _report(database, _sim_inventory(redis=True), now=NOW)
     await _report(database, _sim_inventory(redis=False), now=NOW)

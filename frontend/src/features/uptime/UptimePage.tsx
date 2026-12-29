@@ -3,11 +3,12 @@
  *
  * The route element `router.tsx` mounts inside `AppShell` and `RequireAuth`. It
  * owns the three report parameters — the window, the host scope and the
- * availability target — and the three on-demand report queries; the panels it
- * composes (`UptimeSummary`, `SlaReportTable`, `IncidentTimeline`) are
- * presentational and receive everything as props. Every dashboard role may read
- * this screen (`viewer+`, plan 0.7.3), so no role gate is rendered here, and the
- * page renders no shell, sidebar or header of its own.
+ * availability target — the export action that serialises the SLA table, and
+ * the three on-demand report queries; the panels it composes (`UptimeSummary`,
+ * `SlaReportTable`, `IncidentTimeline`) are presentational and receive
+ * everything as props. Every dashboard role may read this screen (`viewer+`,
+ * plan 0.7.3), so no role gate is rendered here, and the page renders no shell,
+ * sidebar or header of its own.
  *
  * The rules the screen keeps:
  *
@@ -36,19 +37,24 @@
  *   `availability_percent`, so the summary's incident count is read from the
  *   SLA report's `fleet.incident_count` — the same interval-derived source
  *   (plan 0.4.6). No field is fabricated to fill the gap.
- * - **Nothing is exported from this screen.** Plan 0.7.5 lists "export the
- *   table" among the screen's actions, but no export endpoint exists (plan
- *   0.9.2) and nothing is serialised on the client: there is no CSV, no
- *   download, no print control and no client-side rendering of the table.
- *   Maintenance windows, escalation policies and notification preferences are
- *   excluded for the same reason; silencing an alert lives on the Alerts page,
- *   and this screen only reports.
+ * - **The SLA table exports to CSV in the browser (plan 0.7.5).** The export
+ *   action beside the three parameters serialises the report already on screen
+ *   with `SlaReportTable.slaReportCsv` — the table's own rows, figures and
+ *   units — into a `Blob` downloaded through an object URL, named by
+ *   `slaCsvFilename` from the report's window. No endpoint is involved and the
+ *   server is asked for nothing: the rows are already client-side, and plan
+ *   0.9.2 excludes no such capability. The control is disabled, with the reason
+ *   stated beside it, while the SLA report failed to load, while it is still in
+ *   flight, and while it carries no host in scope. Maintenance windows,
+ *   escalation policies and notification preferences are excluded; silencing an
+ *   alert lives on the Alerts page, and this screen only reports.
  *
  * Every colour, spacing, radius, shadow, font size and line height comes from
  * `theme.ts` (plan 0.6.5), and no raw `<button>`, `<input>`, `<select>` or
  * `<table>` appears here: the window is the `TimeRangePicker`, the host scope is
- * the shared `HostScopeSelector`, the target is a `Field` + `TextInput`, and the
- * three panels own their `Card`s — this page wraps none of them in a second one.
+ * the shared `HostScopeSelector`, the target is a `Field` + `TextInput`, the
+ * export is a `Button`, and the three panels own their `Card`s — this page wraps
+ * none of them in a second one.
  */
 import { useId, useState } from 'react';
 import type { ChangeEvent, CSSProperties, KeyboardEvent, ReactElement } from 'react';
@@ -58,6 +64,7 @@ import { useIncidents, useSlaReport, useUptime } from '../../api/queries';
 import type { TimeWindow } from '../../api/queries';
 import type { Incident, SlaReportResponse } from '../../api/types';
 import { TimeRangePicker } from '../../components/charts/TimeRangePicker';
+import { Button } from '../../components/ui/Button';
 import { Field, TextInput } from '../../components/ui/Field';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { RANGE_OPTIONS, useMetricRange } from '../../hooks/useMetricRange';
@@ -65,7 +72,7 @@ import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 import { EMPTY_FLEET_HOST_SCOPE, HostScopeSelector } from '../fleet/HostScopeSelector';
 import type { FleetHostScope } from '../fleet/HostScopeSelector';
 import { IncidentTimeline } from './IncidentTimeline';
-import { SlaReportTable } from './SlaReportTable';
+import { SlaReportTable, slaCsvFilename, slaReportCsv } from './SlaReportTable';
 import { UptimeSummary, formatPercent } from './UptimeSummary';
 
 /* ============================================================================
@@ -78,7 +85,7 @@ const PAGE_TITLE = 'Uptime & SLA';
 /** Accessible name of the page region, which holds the heading and the panels. */
 const PAGE_LABEL = 'Uptime and SLA';
 
-/** Accessible name of the group holding the three report parameters. */
+/** Accessible name of the group holding the report parameters and the export action. */
 const PARAMETERS_LABEL = 'Report parameters';
 
 /** Visible label of the window control's group, and its accessible name. */
@@ -106,6 +113,24 @@ const DEFAULT_TARGET = 99.9;
 const TARGET_MIN = 0;
 const TARGET_MAX = 100;
 const TARGET_STEP = 0.1;
+
+/** Visible label of the export slot's group, which names the action beside it. */
+const EXPORT_LABEL = 'Export';
+
+/** The export action's own text: what it writes is the SLA table (plan 0.7.5). */
+const EXPORT_ACTION = 'Export CSV';
+
+/**
+ * Why the export is unavailable, in the order an operator meets the three
+ * cases: a report that failed cannot be written, a report still in flight has
+ * no rows yet, and a report with no host in scope has nothing to write.
+ */
+const EXPORT_FAILED_REASON = 'The SLA report could not be loaded';
+const EXPORT_LOADING_REASON = 'Waiting for the SLA report to load';
+const EXPORT_EMPTY_REASON = 'No hosts in scope for this window';
+
+/** MIME type of the downloaded file: UTF-8 CSV, so a host name outside ASCII survives. */
+const CSV_MIME_TYPE = 'text/csv;charset=utf-8';
 
 /** The scope name the summary panel falls back to when no host is selected. */
 const FLEET_LABEL = 'Fleet';
@@ -138,6 +163,29 @@ const WINDOW_BOUND_FORMAT = new Intl.DateTimeFormat('en-US', {
 /* ============================================================================
  * Display helpers
  * ========================================================================== */
+
+/**
+ * Hand a text file to the browser as a download.
+ *
+ * The file never leaves the page: the CSV is built from the report already on
+ * screen, wrapped in a `Blob`, and reached through one object URL that an
+ * anchor's `download` attribute names. The anchor is inserted, clicked and
+ * removed in the same turn, and the URL is revoked on the next tick rather than
+ * immediately, so the download the click started still finds the blob. No
+ * endpoint is asked for anything and nothing is added to the page's state.
+ */
+function downloadCsv(csv: string, filename: string): void {
+  const url = URL.createObjectURL(new Blob([csv], { type: CSV_MIME_TYPE }));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 0);
+}
 
 /** One window bound in UTC; a bound that cannot be parsed is shown as given. */
 function formatWindowBound(value: string): string {
@@ -344,6 +392,12 @@ const SLOT_LABEL_STYLE: CSSProperties = {
   lineHeight: lineHeight.tight,
 };
 
+/**
+ * The export slot: the same label-over-control column the window slot uses, so
+ * the two controls sit on one baseline inside the parameters row.
+ */
+const EXPORT_SLOT_STYLE: CSSProperties = WINDOW_SLOT_STYLE;
+
 /** The host scope grows into the space the window and the target leave. */
 const HOST_SLOT_STYLE: CSSProperties = {
   flex: '1 1 auto',
@@ -382,6 +436,7 @@ const ERROR_DETAIL_STYLE: CSSProperties = {
  */
 export function UptimePage(): ReactElement {
   const windowLabelId = useId();
+  const exportLabelId = useId();
 
   // The window: the dashboard's one range control, with no `initialRange` so
   // the one-hour default the acceptance walkthrough uses stays the default.
@@ -460,6 +515,16 @@ export function UptimePage(): ReactElement {
     void incidentsQuery.refetch();
   };
 
+  // The export writes the report on screen and nothing else: the rows are
+  // already here, so no request is issued and no state changes.
+  const handleExport = (): void => {
+    const report = slaQuery.data;
+    if (report === undefined) {
+      return;
+    }
+    downloadCsv(slaReportCsv(report), slaCsvFilename(report));
+  };
+
   const targetError = draftError ?? serverTargetMessage(slaQuery.error);
   const hostLabel = selectedHostLabel(hostId, slaQuery.data, incidentsQuery.data);
   const scopeLabel = hostLabel ?? FLEET_LABEL;
@@ -474,6 +539,19 @@ export function UptimePage(): ReactElement {
   const incidentsError = errorText(incidentsQuery.error);
   const firstError = uptimeError ?? slaError ?? incidentsError;
   const allFailed = uptimeQuery.isError && slaQuery.isError && incidentsQuery.isError;
+
+  // What blocks the export, in precedence order: a failed report, a report
+  // still in flight (a refetch over visible rows included — the window may have
+  // moved under them), then a report with no host in scope. `undefined` leaves
+  // the control enabled.
+  let exportBlockedReason: string | undefined;
+  if (slaError !== null) {
+    exportBlockedReason = EXPORT_FAILED_REASON;
+  } else if (slaQuery.isFetching) {
+    exportBlockedReason = EXPORT_LOADING_REASON;
+  } else if (slaQuery.data === undefined || slaQuery.data.per_host.length === 0) {
+    exportBlockedReason = EXPORT_EMPTY_REASON;
+  }
 
   return (
     <section aria-label={PAGE_LABEL} style={PAGE_STYLE}>
@@ -515,6 +593,21 @@ export function UptimePage(): ReactElement {
               onKeyDown={handleDraftKeyDown}
             />
           </Field>
+        </div>
+
+        <div role="group" aria-labelledby={exportLabelId} style={EXPORT_SLOT_STYLE}>
+          <span id={exportLabelId} style={SLOT_LABEL_STYLE}>
+            {EXPORT_LABEL}
+          </span>
+          <Button
+            variant="secondary"
+            size="sm"
+            type="button"
+            disabledReason={exportBlockedReason}
+            onClick={handleExport}
+          >
+            {EXPORT_ACTION}
+          </Button>
         </div>
       </div>
 

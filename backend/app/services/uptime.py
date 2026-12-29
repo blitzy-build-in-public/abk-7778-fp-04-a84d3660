@@ -26,6 +26,13 @@ rules keep an interval truthful.
   envelope on topic ``fleet`` per actual change, never one per accepted report
   (plan 0.4.5).
 
+A read is bounded rather than truncated. ``GET /api/v1/uptime`` answers a flat array with
+no pagination (plan 0.7.3's ``{intervals, totals}`` body), so :func:`intervals` carries at
+most :data:`MAX_INTERVALS` intervals into one response and refuses a window holding more
+with ``invalid_range`` instead of shortening the list: a truncated interval list would
+understate availability while the totals summed from it would agree with the shortened
+list and disagree with the truth the table holds.
+
 Nothing here sleeps, polls, spawns a process or opens a socket: the only I/O is the
 session the caller hands in plus a synchronous publish that cannot fail into its
 caller. Every function takes the instant it acts on (``at``) and the reference clock
@@ -41,8 +48,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, NoReturn
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.db.models import Host, HostStatus, HostStatusEvent, HostStatusEventStatus
@@ -51,6 +59,7 @@ from app.schemas.uptime import AvailabilityIntervalRead, UptimeStatus
 from app.services import realtime
 
 __all__ = [
+    "MAX_INTERVALS",
     "MAX_WINDOW",
     "OPEN_REASONS",
     "StatusTransition",
@@ -86,6 +95,15 @@ OPEN_REASONS: Final[tuple[str, ...]] = (
 # dropped the older intervals — so it is refused instead of answered with a partial
 # history that reads as complete availability.
 MAX_WINDOW: Final[timedelta] = timedelta(days=400)
+
+# The ceiling on one interval read. ``GET /api/v1/uptime`` answers a flat array with no
+# pagination (plan 0.7.3's ``{intervals, totals}`` body), so one request has to bound what
+# it reads and serialises: a 200-host fleet holding 25 intervals each sits well inside it,
+# while a fleet whose hosts flap across the 400-day retention would otherwise put tens of
+# thousands of rows into one list and one response. A window holding a row more is refused
+# rather than shortened — a truncated list would understate availability, and the totals
+# summed from it would disagree with the truth the table holds.
+MAX_INTERVALS: Final[int] = 5_000
 
 _REASON_REPORT: Final[str] = "report"
 _REASON_HOST_DOWN: Final[str] = "host_down"
@@ -519,28 +537,51 @@ async def intervals(
     reference clock — the dashboard renders that row as ongoing rather than inventing a
     future end time for it.
 
+    The statement reads the six columns an interval is built from — ``id``, ``host_id``,
+    ``status``, ``started_at``, ``ended_at`` and ``reason`` — instead of hydrating whole
+    entities, and it asks for one row more than :data:`MAX_INTERVALS`. That extra row is
+    what tells a window holding more than the ceiling apart from one that fits inside it.
+
     A window that is empty, inverted or wider than :data:`MAX_WINDOW` raises
-    ``invalid_range`` instead of answering with a partial history. Intervals are ordered
-    ``started_at ASC``, and a host (or a fleet) with no interval in the window returns an
-    empty list — that is the truth for a host that has not reported yet, and it is not an
-    error.
+    ``invalid_range`` instead of answering with a partial history, and so does a window
+    holding more than :data:`MAX_INTERVALS` intervals: a shortened interval list would
+    understate availability, and the totals a caller sums from the rows returned would
+    then agree with the shortened list and disagree with the truth the table holds. An
+    accepted answer therefore always carries every interval of its window. Intervals are
+    ordered ``started_at ASC``, and a host (or a fleet) with no interval in the window
+    returns an empty list — that is the truth for a host that has not reported yet, and it
+    is not an error.
     """
     begin, end = _check_window(start, stop)
     reference = _reference_now(now)
-    statement = select(HostStatusEvent).where(
+    statement = select(
+        HostStatusEvent.id,
+        HostStatusEvent.host_id,
+        HostStatusEvent.status,
+        HostStatusEvent.started_at,
+        HostStatusEvent.ended_at,
+        HostStatusEvent.reason,
+    ).where(
         HostStatusEvent.started_at < end,
         or_(HostStatusEvent.ended_at.is_(None), HostStatusEvent.ended_at > begin),
     )
     if host_id is not None:
         statement = statement.where(HostStatusEvent.host_id == host_id)
-    statement = statement.order_by(HostStatusEvent.started_at.asc(), HostStatusEvent.id.asc())
-    result = await session.execute(statement)
-    rows = result.scalars().all()
+    statement = statement.order_by(
+        HostStatusEvent.started_at.asc(), HostStatusEvent.id.asc()
+    ).limit(MAX_INTERVALS + 1)
+    rows = (await session.execute(statement)).all()
+    if len(rows) > MAX_INTERVALS:
+        _invalid_range(
+            "the requested window holds more availability intervals than one response "
+            "carries; narrow the window or select a host",
+            {"max_intervals": MAX_INTERVALS},
+        )
 
     clipped: list[AvailabilityIntervalRead] = []
-    for row in rows:
-        row_start = _as_utc(row.started_at)
-        row_end = None if row.ended_at is None else _as_utc(row.ended_at)
+    for event_id, row_host_id, row_status, row_started_at, row_ended_at, row_reason in rows:
+        row_start = _as_utc(row_started_at)
+        row_end = None if row_ended_at is None else _as_utc(row_ended_at)
         window_start = row_start if row_start > begin else begin
         if row_end is None:
             # Still open: an end exists only when the window itself closed in the past.
@@ -549,12 +590,12 @@ async def intervals(
             window_end = row_end if row_end < end else end
         clipped.append(
             AvailabilityIntervalRead(
-                id=row.id,
-                host_id=row.host_id,
-                status=_uptime_status(row.status),
+                id=event_id,
+                host_id=row_host_id,
+                status=_uptime_status(row_status),
                 started_at=window_start,
                 ended_at=window_end,
-                reason=row.reason,
+                reason=row_reason,
             )
         )
     return clipped
@@ -672,11 +713,18 @@ async def status_transitions(
     two can never disagree about what a host did (plan 0.4.6). A boundary is the start of
     an interval: a ``down`` interval opens a downtime event, and an ``up`` interval opens a
     recovery only when the host's preceding interval was ``down`` — the first ``up``
-    interval after enrolment is not a recovery and is left out of the timeline. The
-    preceding status is read with ``lag()`` over the host's intervals ordered
-    ``started_at, id``, including the intervals that began before the window, so a
-    recovery inside the window from an outage that began before it is still read as a
-    recovery.
+    interval after enrolment is not a recovery and is left out of the timeline.
+
+    The preceding status is one index-backed lookup per returned row rather than a
+    ``lag()`` window over the host's intervals: for each row a correlated scalar subquery
+    reads the single interval immediately before it on
+    ``ix_host_status_events_host_started`` (``host_id, started_at DESC, id DESC``), so the
+    work is bounded by the rows the window selects instead of by every interval the host
+    ever had over the 400-day retention. The lookup still sees the intervals that began
+    before the window — the subquery is not restricted to it — so a recovery inside the
+    window from an outage that began before it is still read as a recovery. The row
+    comparison ``(started_at, id) < (started_at, id)`` keeps the composite index condition
+    that an OR of two predicates would lose.
 
     ``host_id`` scopes the read to one host and ``host_ids`` to a selection of hosts
     (``None`` reads the whole fleet). ``limit`` caps the answer at the newest ``limit``
@@ -685,37 +733,41 @@ async def status_transitions(
     raises ``invalid_range`` exactly as the interval reads do.
     """
     begin, end = _check_window(start, stop)
-    inner = select(
-        HostStatusEvent.id.label("id"),
-        HostStatusEvent.host_id.label("host_id"),
-        HostStatusEvent.status.label("status"),
-        HostStatusEvent.started_at.label("started_at"),
-        HostStatusEvent.reason.label("reason"),
-        func.lag(HostStatusEvent.status)
-        .over(
-            partition_by=HostStatusEvent.host_id,
-            order_by=(HostStatusEvent.started_at.asc(), HostStatusEvent.id.asc()),
+    # The previous interval is read per row from the composite index, with the row
+    # comparison written as a tuple so PostgreSQL keeps it as an index condition; the
+    # alias is the only table the subquery selects from, which makes the outer row the
+    # one correlation.
+    previous = aliased(HostStatusEvent)
+    previous_status = (
+        select(previous.status)
+        .where(
+            previous.host_id == HostStatusEvent.host_id,
+            tuple_(previous.started_at, previous.id)
+            < tuple_(HostStatusEvent.started_at, HostStatusEvent.id),
         )
-        .label("previous_status"),
-    ).where(HostStatusEvent.started_at < end)
-    if host_id is not None:
-        inner = inner.where(HostStatusEvent.host_id == host_id)
-    if host_ids is not None:
-        inner = inner.where(HostStatusEvent.host_id.in_(list(host_ids)))
-    boundaries = inner.subquery()
+        .order_by(previous.started_at.desc(), previous.id.desc())
+        .limit(1)
+        .correlate(HostStatusEvent)
+        .scalar_subquery()
+        .label("previous_status")
+    )
     statement = (
         select(
-            boundaries.c.host_id,
+            HostStatusEvent.host_id,
             Host.name,
-            boundaries.c.status,
-            boundaries.c.started_at,
-            boundaries.c.reason,
-            boundaries.c.previous_status,
+            HostStatusEvent.status,
+            HostStatusEvent.started_at,
+            HostStatusEvent.reason,
+            previous_status,
         )
-        .join(Host, Host.id == boundaries.c.host_id)
-        .where(boundaries.c.started_at >= begin)
-        .order_by(boundaries.c.started_at.desc(), boundaries.c.id.desc())
+        .join(Host, Host.id == HostStatusEvent.host_id)
+        .where(HostStatusEvent.started_at >= begin, HostStatusEvent.started_at < end)
     )
+    if host_id is not None:
+        statement = statement.where(HostStatusEvent.host_id == host_id)
+    if host_ids is not None:
+        statement = statement.where(HostStatusEvent.host_id.in_(list(host_ids)))
+    statement = statement.order_by(HostStatusEvent.started_at.desc(), HostStatusEvent.id.desc())
     if limit is not None:
         statement = statement.limit(limit)
     rows = (await session.execute(statement)).all()

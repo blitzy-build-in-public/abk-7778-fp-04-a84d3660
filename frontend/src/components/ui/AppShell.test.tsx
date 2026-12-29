@@ -1,0 +1,531 @@
+/**
+ * Behavioural tests for `AppShell.tsx` — the frame around every signed-in
+ * screen (plan 0.6.2, 0.7.5, 0.14.2).
+ *
+ * The shell owns the one piece of chrome every route shares, so the cases below
+ * pin the two contracts the header carries for the whole application:
+ *
+ * - The host scope is driven by the URL. The header's picker renders the host
+ *   the pathname names, picking another host navigates to that host's route and
+ *   keeps the section the operator was reading, "All hosts" returns to the fleet
+ *   overview, and a pick made from a route that names no host opens
+ *   `/hosts/<id>`. Only the Host control renders here: the label filter and the
+ *   host search belong to the screens that apply them, so a header copy of
+ *   either would be a control whose value nothing reads.
+ * - The live-updates notice reports the shared stream. `useStream()` opens the
+ *   one socket for the session and this header is the one place that says what
+ *   it is doing — connecting, reconnecting after a dropped socket, the sentence
+ *   the hook records for a refused ticket, and the count a `stream.lagged`
+ *   envelope dropped — while an open socket with nothing dropped says nothing at
+ *   all.
+ *
+ * Every case runs the real component over the repository's own doubles —
+ * `test/render.tsx`'s fetch stub and fake WebSocket (plan 0.5.4 pins no mocking
+ * library) — with the clock pinned and the timers faked, so the session
+ * bootstrap, the ticket mint and the reconnect backoff never depend on the wall
+ * clock and a failure is a defect rather than a flake (plan 0.14.2).
+ */
+import type { QueryClient } from '@tanstack/react-query';
+import { act, fireEvent, screen, within } from '@testing-library/react';
+import { useEffect } from 'react';
+import type { ReactElement, ReactNode } from 'react';
+import { useLocation } from 'react-router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { AuthUser, HostSummary, StreamEnvelope } from '../../api/types';
+import { resetAuthForTests } from '../../hooks/useAuth';
+import { resetStreamForTests, useStream } from '../../hooks/useStream';
+import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import type { FetchStub, FetchStubHandlers, WebSocketFakeRegistry } from '../../test/render';
+import { AppShell } from './AppShell';
+
+/* ============================================================================
+ * Fixtures
+ * ========================================================================== */
+
+/** The fixed instant every case works from. */
+const NOW = Date.parse('2026-05-04T10:15:30.000Z');
+
+/** The same instant as the wire spells it. */
+const NOW_ISO = '2026-05-04T10:15:30.000Z';
+
+/** The 15-minute access token lifetime plan 0.3.2 sets. */
+const ACCESS_TTL_SECONDS = 900;
+
+/** Host ids in the ULID form `hosts.id` carries. */
+const WEB_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1W';
+const DB_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1X';
+
+/**
+ * The signed-in identity. Both halves of the address are assembled at run time
+ * so no secret scanner reads the fixture as a credential.
+ */
+const OPERATOR: AuthUser = {
+  id: 1,
+  email: ['operator', 'fleetview.local'].join('@'),
+  role: 'operator',
+};
+
+/** The one-use ticket the stubbed `POST /api/v1/stream/tickets` hands back. */
+const STREAM_TICKET = { ticket: 'stream-ticket-1', expires_at: '2026-05-04T10:16:30Z' };
+
+/** One `HostSummary` row for the stubbed fleet list. */
+function hostSummary(id: string, name: string): HostSummary {
+  return {
+    id,
+    name,
+    status: 'up',
+    last_report_at: NOW_ISO,
+    report_interval_seconds: 30,
+    clock_offset_ms: 0,
+    agent_version: '1.0.0',
+    open_alerts: 0,
+    labels: {},
+  };
+}
+
+/** The two hosts every case's fleet list carries. */
+const HOSTS: readonly HostSummary[] = [hostSummary(WEB_ID, 'web-1'), hostSummary(DB_ID, 'db-1')];
+
+/** Text the shell renders inside `<main>`, so a case can find its children. */
+const CHILD_WITNESS = 'routed screen';
+
+/** Wording the shell owns, asserted verbatim so a reworded notice fails its case. */
+const CONNECTING_MESSAGE = 'Connecting live updates…';
+const RECONNECTING_MESSAGE = 'Live updates disconnected — reconnecting…';
+const STOPPED_MESSAGE = 'Live updates stopped — reload the page to reconnect.';
+const TICKET_REJECTED_MESSAGE = 'Your stream ticket was rejected — sign in again.';
+
+/** The sentence the stream hook records when a subscription would pass the topic cap. */
+const TOPIC_LIMIT_MESSAGE = 'stream topic limit reached (50) — close another panel';
+
+/** One topic past the connection's 50-topic cap (plan 0.4.5). */
+const TOPICS_OVER_LIMIT: readonly string[] = Array.from(
+  { length: 51 },
+  (_, index) => `host:over-limit-${String(index)}`,
+);
+
+/* ============================================================================
+ * Doubles
+ * ========================================================================== */
+
+/** The session bootstrap, the identity read, the stream ticket and the fleet list. */
+function sessionHandlers(): FetchStubHandlers {
+  return {
+    'POST /api/v1/auth/refresh': () => ({
+      body: { access_token: 'test-access-token', expires_in: ACCESS_TTL_SECONDS },
+    }),
+    'GET /api/v1/auth/me': () => ({ body: OPERATOR }),
+    'POST /api/v1/stream/tickets': () => ({ body: STREAM_TICKET }),
+    'GET /api/v1/hosts': () => ({ body: HOSTS }),
+  };
+}
+
+/** The router's current path, printed so a navigation case reads where it landed. */
+function LocationWitness(): ReactElement {
+  const location = useLocation();
+  return <p>{`path ${location.pathname}`}</p>;
+}
+
+/**
+ * A panel that asks for more topics than one connection may hold. It stands in
+ * for a dashboard with too many panels open: the refusal is recorded in the
+ * hook's `lastError` while the socket stays open, and the shell is the only
+ * component that reads it, so this is how that refusal reaches the header.
+ */
+function TopicFlood(): null {
+  const { status, subscribe } = useStream();
+
+  useEffect(() => {
+    if (status !== 'open') {
+      return;
+    }
+    return subscribe(TOPICS_OVER_LIMIT);
+  }, [status, subscribe]);
+
+  return null;
+}
+
+/** What one mounted case holds on to: its doubles, its cache and its unmount. */
+interface ShellHarness {
+  readonly stub: FetchStub;
+  readonly registry: WebSocketFakeRegistry;
+  readonly queryClient: QueryClient;
+  readonly unmount: () => void;
+}
+
+let stub: FetchStub | undefined;
+let registry: WebSocketFakeRegistry | undefined;
+
+/**
+ * Install the fetch and WebSocket doubles and render the shell at `route`,
+ * without waiting for anything: a case that asserts the first notice has to read
+ * the tree before the stub answers. `extra` renders beside the routed child, for
+ * a case that needs a second stream consumer inside the shell.
+ */
+function mountShell(
+  route: string,
+  handlers: FetchStubHandlers = {},
+  extra?: ReactNode,
+): ShellHarness {
+  const fetchStub = createFetchStub({ ...sessionHandlers(), ...handlers });
+  fetchStub.install();
+  const socketRegistry = installWebSocketFake();
+  const { queryClient, unmount } = renderWithProviders(
+    <>
+      <AppShell>
+        <p>{CHILD_WITNESS}</p>
+        {extra}
+      </AppShell>
+      <LocationWitness />
+    </>,
+    { route },
+  );
+  stub = fetchStub;
+  registry = socketRegistry;
+  return { stub: fetchStub, registry: socketRegistry, queryClient, unmount };
+}
+
+/**
+ * Let the promise chains the shell started settle without moving the clock: the
+ * stub answers immediately, so zero-length advances drain the microtask queue
+ * and TanStack Query's zero-delay notify timer (plan 0.14.2).
+ */
+async function settle(): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
+}
+
+/**
+ * Poll `assert` across zero-length clock advances until it stops throwing, so a
+ * case waits for the state it describes rather than for a duration. The
+ * assertion's own failure is re-thrown once the passes run out.
+ */
+async function waitUntil(assert: () => void, passes = 50): Promise<void> {
+  for (let pass = 0; ; pass += 1) {
+    try {
+      assert();
+      return;
+    } catch (error) {
+      if (pass >= passes) {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    await settle();
+  }
+}
+
+/** The header landmark, which is the one region every notice and control belongs to. */
+function header(): HTMLElement {
+  return screen.getByRole('banner');
+}
+
+/** The header's host picker, named the way compact mode names it. */
+function hostSelect(): HTMLElement {
+  return screen.getByRole('combobox', { name: 'Host' });
+}
+
+/**
+ * Waits until the picker has listed every host in the fleet fixture. The option
+ * count is not asserted here: a case whose URL names a host the fleet list does
+ * not carry gets one extra option for it, and that case checks it itself.
+ */
+async function waitForHostOptions(): Promise<void> {
+  await waitUntil(() => {
+    expect(within(hostSelect()).getByRole('option', { name: 'All hosts' })).toBeInTheDocument();
+    expect(within(hostSelect()).getByRole('option', { name: 'web-1 (up)' })).toBeInTheDocument();
+    expect(within(hostSelect()).getByRole('option', { name: 'db-1 (up)' })).toBeInTheDocument();
+  });
+}
+
+/** Waits for the shared socket the stream hook opens once the session resolves. */
+async function waitForSocket(): Promise<void> {
+  await waitUntil(() => {
+    expect(harnessSocketRegistry().instances).toHaveLength(1);
+  });
+}
+
+/** The registry of the mounted case, which every live-updates case reads its socket from. */
+function harnessSocketRegistry(): WebSocketFakeRegistry {
+  if (registry === undefined) {
+    throw new Error('no shell is mounted: mountShell() has not run in this case');
+  }
+  return registry;
+}
+
+/**
+ * Opens the shared socket the way the server does, so the cases below start from
+ * a live connection rather than from the connecting notice.
+ */
+async function openStream(): Promise<void> {
+  await waitForSocket();
+  const socket = harnessSocketRegistry().last();
+  act(() => {
+    socket.emitOpen();
+  });
+}
+
+/** A `stream.lagged` envelope carrying the count the server reported dropped. */
+function laggedEnvelope(dropped: number): StreamEnvelope {
+  return {
+    v: 1,
+    type: 'stream.lagged',
+    topic: 'fleet',
+    ts: NOW_ISO,
+    seq: 1,
+    data: { dropped, topics: ['fleet'] },
+  };
+}
+
+beforeEach(() => {
+  resetAuthForTests();
+  resetStreamForTests();
+  // Plan 0.14.2: no wall clock. The clock pins "now" and the fake timers hold
+  // back the reconnect backoff, so a broken socket stays in `reconnecting`
+  // unless a case advances the clock.
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+});
+
+afterEach(() => {
+  resetStreamForTests();
+  resetAuthForTests();
+  registry?.uninstall();
+  stub?.uninstall();
+  registry = undefined;
+  stub = undefined;
+  vi.useRealTimers();
+});
+
+/* ============================================================================
+ * The host scope the header drives from the URL
+ * ========================================================================== */
+
+/** One case of the section-preservation rule: where the shell starts and where a pick lands. */
+interface HostPickCase {
+  readonly name: string;
+  readonly route: string;
+  readonly expectedPath: string;
+}
+
+describe('AppShell — the host scope picker', () => {
+  it('shows the host the URL names and switches host on the same section', async () => {
+    mountShell(`/hosts/${WEB_ID}/terminal`);
+    await waitForHostOptions();
+
+    // The path is the only source of the selection: nothing was clicked yet.
+    expect(hostSelect()).toHaveValue(WEB_ID);
+    expect(screen.getByText(`path /hosts/${WEB_ID}/terminal`)).toBeInTheDocument();
+
+    fireEvent.change(hostSelect(), { target: { value: DB_ID } });
+
+    await waitUntil(() => {
+      expect(screen.getByText(`path /hosts/${DB_ID}/terminal`)).toBeInTheDocument();
+    });
+    // The picker now renders the host the new path names, so the control and the
+    // screen underneath cannot disagree.
+    expect(hostSelect()).toHaveValue(DB_ID);
+    expect(within(header()).getByRole('option', { name: 'db-1 (up)' })).toBeInTheDocument();
+  });
+
+  it('returns to the fleet overview when "All hosts" is chosen on a host route', async () => {
+    mountShell(`/hosts/${WEB_ID}/metrics`);
+    await waitForHostOptions();
+    expect(hostSelect()).toHaveValue(WEB_ID);
+
+    fireEvent.change(hostSelect(), { target: { value: '' } });
+
+    await waitUntil(() => {
+      expect(screen.getByText('path /')).toBeInTheDocument();
+    });
+    expect(hostSelect()).toHaveValue('');
+  });
+
+  it('opens a host at its index route when the current route names no host', async () => {
+    mountShell('/alerts');
+    await waitForHostOptions();
+    expect(hostSelect()).toHaveValue('');
+    expect(screen.getByText('path /alerts')).toBeInTheDocument();
+
+    fireEvent.change(hostSelect(), { target: { value: WEB_ID } });
+
+    await waitUntil(() => {
+      expect(screen.getByText(`path /hosts/${WEB_ID}`)).toBeInTheDocument();
+    });
+    expect(hostSelect()).toHaveValue(WEB_ID);
+  });
+
+  it.each<HostPickCase>([
+    {
+      name: 'keeps a known section the operator is on',
+      route: `/hosts/${WEB_ID}/deployments`,
+      expectedPath: `/hosts/${DB_ID}/deployments`,
+    },
+    {
+      name: 'drops a segment that names no section, so the host opens at its index route',
+      route: `/hosts/${WEB_ID}/console`,
+      expectedPath: `/hosts/${DB_ID}`,
+    },
+  ])('$name', async ({ route, expectedPath }) => {
+    mountShell(route);
+    await waitForHostOptions();
+
+    fireEvent.change(hostSelect(), { target: { value: DB_ID } });
+
+    await waitUntil(() => {
+      expect(screen.getByText(`path ${expectedPath}`)).toBeInTheDocument();
+    });
+  });
+
+  it.each<{
+    readonly name: string;
+    readonly route: string;
+    readonly hostId: string;
+    readonly optionName: string;
+  }>([
+    {
+      name: 'decodes a percent-encoded host id',
+      route: '/hosts/01JQZX%39K3M4N5P6Q7R8S9T0V1W/metrics',
+      hostId: WEB_ID,
+      // The decoded id matches a fleet host, so the picker names that host.
+      optionName: 'web-1 (up)',
+    },
+    {
+      // A malformed escape would throw out of `decodeURIComponent` mid-render;
+      // the raw segment is what the picker shows instead of the shell crashing.
+      name: 'falls back to the raw segment when the escape is malformed',
+      route: '/hosts/%ZZ/metrics',
+      hostId: '%ZZ',
+      // A host the fleet list does not carry still gets its own option, so the
+      // control shows the host the path names instead of falling back to "All
+      // hosts" and silently changing the scope.
+      optionName: '%ZZ',
+    },
+  ])('$name', async ({ route, hostId, optionName }) => {
+    mountShell(route);
+    await waitForHostOptions();
+
+    expect(hostSelect()).toHaveValue(hostId);
+    expect(within(hostSelect()).getByRole('option', { name: optionName })).toBeInTheDocument();
+  });
+
+  it('renders only the Host control — no label filter and no host search', async () => {
+    mountShell('/');
+    await waitForHostOptions();
+
+    expect(screen.getByRole('combobox', { name: 'Host' })).toBeInTheDocument();
+    // Both controls are applied by the screens that own them (`GET /hosts?label=`
+    // on the fleet overview, a client-side host search in its table), so a
+    // header copy would be a field whose value nothing consumes.
+    expect(screen.queryByRole('combobox', { name: 'Label' })).toBeNull();
+    expect(screen.queryByRole('searchbox')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(within(header()).getAllByRole('combobox')).toHaveLength(1);
+  });
+});
+
+/* ============================================================================
+ * The live-updates notice the header renders
+ * ========================================================================== */
+
+describe('AppShell — the live-updates notice', () => {
+  it('says it is connecting until the socket opens, then says nothing', async () => {
+    mountShell('/');
+
+    await waitUntil(() => {
+      expect(within(header()).getByRole('status')).toHaveTextContent(CONNECTING_MESSAGE);
+    });
+    expect(within(header()).queryByRole('alert')).toBeNull();
+
+    await openStream();
+
+    // An open socket with nothing dropped has nothing to report: no notice at
+    // all, so a quiet header means live data rather than a silent failure.
+    await waitUntil(() => {
+      expect(within(header()).queryByRole('status')).toBeNull();
+    });
+    expect(within(header()).queryByRole('alert')).toBeNull();
+    expect(within(header()).queryByText(CONNECTING_MESSAGE)).toBeNull();
+  });
+
+  it('reports a dropped socket as reconnecting', async () => {
+    mountShell('/');
+    await openStream();
+
+    const socket = harnessSocketRegistry().last();
+    act(() => {
+      socket.emitClose(1006);
+    });
+
+    await waitUntil(() => {
+      expect(within(header()).getByRole('status')).toHaveTextContent(RECONNECTING_MESSAGE);
+    });
+    // The backoff is still pending under the fake clock, and the notice is a
+    // status rather than an alert: the hook is healing this one by itself.
+    expect(within(header()).queryByRole('alert')).toBeNull();
+  });
+
+  it('reports a refused ticket in the sentence the hook recorded', async () => {
+    mountShell('/');
+    await openStream();
+
+    const socket = harnessSocketRegistry().last();
+    act(() => {
+      socket.emitClose(4401);
+    });
+
+    await waitUntil(() => {
+      expect(within(header()).getByRole('alert')).toHaveTextContent(TICKET_REJECTED_MESSAGE);
+    });
+    // A refused ticket will not retry, so the notice is the one alert in the
+    // header and it repeats the hook's own wording rather than inventing one.
+    expect(within(header()).queryByRole('status')).toBeNull();
+  });
+
+  it('reports a socket the server closed for good', async () => {
+    mountShell('/');
+    await openStream();
+
+    const socket = harnessSocketRegistry().last();
+    act(() => {
+      socket.emitClose(1000);
+    });
+
+    await waitUntil(() => {
+      expect(within(header()).getByRole('status')).toHaveTextContent(STOPPED_MESSAGE);
+    });
+    expect(within(header()).queryByRole('alert')).toBeNull();
+  });
+
+  it.each<{ readonly dropped: number; readonly sentence: string }>([
+    { dropped: 12, sentence: 'View may be stale — 12 updates dropped' },
+    { dropped: 1, sentence: 'View may be stale — 1 update dropped' },
+  ])('reports the count a stream.lagged envelope dropped ($dropped)', async ({ dropped, sentence }) => {
+    mountShell('/');
+    await openStream();
+
+    const socket = harnessSocketRegistry().last();
+    act(() => {
+      socket.emitMessage(laggedEnvelope(dropped));
+    });
+
+    await waitUntil(() => {
+      expect(within(header()).getByRole('status')).toHaveTextContent(sentence);
+    });
+    expect(within(header()).queryByRole('alert')).toBeNull();
+  });
+
+  it('reports a subscribe the topic cap refused while the socket stays open', async () => {
+    mountShell('/', {}, <TopicFlood />);
+    await openStream();
+
+    // The refusal leaves the link up and records its reason in the hook's
+    // `lastError`; the header shows it rather than letting the panel that asked
+    // believe it holds a subscription it never got.
+    await waitUntil(() => {
+      expect(within(header()).getByRole('status')).toHaveTextContent(TOPIC_LIMIT_MESSAGE);
+    });
+    expect(within(header()).queryByRole('alert')).toBeNull();
+  });
+});

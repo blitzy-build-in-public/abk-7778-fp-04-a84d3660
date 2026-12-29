@@ -10,6 +10,14 @@ module nor the route that calls it accepts a step, a bucket or a window
 override: :func:`choose_resolution` takes a window and returns the bucket, and
 :func:`metric_query` takes that bucket as the resolution it renders.
 
+The availability reconciliation (:func:`availability_query`) draws the same raw
+boundary: a window of at most six hours (:data:`RAW_MAX_WINDOW`) is counted on
+the raw bucket and anything wider on the hourly bucket, where the plan's SLA and
+long-range availability reads land (plan 0.4.4). Six hours sits far inside the
+raw bucket's 30-day retention, so the oldest hours of a long window are never
+asked of a bucket the store is already dropping, and reusing the one boundary
+:func:`choose_resolution` sets is what keeps the two from disagreeing.
+
 The module is pure: it performs no I/O, opens no client, starts no query and
 touches no session. ``app.influx.client`` runs the strings built here. It
 imports ``app.settings`` inside :func:`bucket_for` only, so importing this
@@ -18,9 +26,10 @@ configuration.
 
 Two rules bound what may be interpolated into a Flux string. Flux has no bind
 parameters, so every value in a rendered query arrives as text. ``host_id`` is
-the only value that varies per call, and it is validated against the shared
-ULID type before it reaches a string; the measurement, the aggregate tag value
-and every column name come from constants in this module. A bucket name is
+the only value that varies per call — one id for a chart, a set of them for the
+availability reconciliation — and each is validated against the shared ULID type
+before it reaches a string; the measurement, the aggregate tag value and every
+column name come from constants in this module. A bucket name is
 configuration, and it is validated where it is configured rather than escaped
 here: ``app.settings.validate_influx_bucket_name`` admits only 1 to 64
 characters of letters, digits, ``_``, ``-`` and ``.`` (plan 0.4.7), so a name
@@ -39,9 +48,10 @@ field name taken from a report must not be accepted.
 The failures raised here are the caller's mistakes and nothing else:
 ``invalid_range`` for a window that is inverted, empty or wider than the hourly
 bucket's 730-day retention, ``invalid_host_id`` for an id that is not a ULID,
-and ``validation_error`` for a family, a resolution, a bucket mapping outside
-the closed sets or a configured bucket name that cannot be rendered into a Flux
-string literal. A store that cannot be reached is ``storage_unavailable`` from
+and ``validation_error`` for a family, a resolution, an empty host-id set, a
+bucket mapping outside the closed sets or a configured bucket name that cannot
+be rendered into a Flux string literal. A store that cannot be reached is
+``storage_unavailable`` from
 ``app.influx.client``, and is never converted here into an empty series: an
 empty series reads as a quiet host (plan 0.3.3).
 
@@ -66,6 +76,7 @@ derived field name or empty-window aggregate in this file.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Final
@@ -445,36 +456,56 @@ def metric_query(
     return "\n".join(lines)
 
 
-def availability_query(host_id: str, start: datetime, stop: datetime) -> str:
-    """Return the availability reconciliation series for one host over a window.
+def availability_query(host_ids: Sequence[str], start: datetime, stop: datetime) -> str:
+    """Return the availability reconciliation series for a set of hosts over a window.
 
     The figure reconciles the contractual uptime the SLA report computes from
     ``host_status_events``: it is displayed beside that figure and never
     reported in its place (plan 0.4.6). The query is an hourly ``count()`` of
-    the host's cpu samples. A window of at most 30 days is counted on the raw
-    bucket, where raw samples are still retained; a wider window is counted on
-    the hourly bucket, which is where those samples still exist. On the raw
-    bucket each point is the number of samples in that hour — about 120 at a
-    30-second cadence — and on the hourly bucket each point is itself an hourly
-    mean, so a count of 1 means the hour has data.
+    each host's cpu samples, and one query answers the whole report: the hosts
+    are filtered together with ``contains(value: r.host_id, set: [...])`` and
+    the records are grouped by ``host_id``, so every record carries the host its
+    hourly count belongs to and a fleet-wide report costs one store query
+    however many hosts it covers.
+
+    A window of at most :data:`RAW_MAX_WINDOW` (six hours) is counted on the raw
+    bucket, where each point is the number of samples in that hour — about 120
+    at a 30-second cadence — and a wider window is counted on the hourly bucket,
+    where each point is itself an hourly mean, so a count of 1 means the hour has
+    data. The plan's SLA and long-range availability reads are expected on the
+    hourly bucket (plan 0.4.4); capping the raw path at six hours — the boundary
+    :func:`choose_resolution` already draws — keeps the read far inside the raw
+    bucket's 30-day retention, so the oldest hours of a long window cannot be
+    missing from the count while the store is dropping them.
 
     ``count()`` rather than ``mean()`` is the point of the query: an hour the
     host was silent produces a missing point, never a zero, so a gap in
     availability cannot be mistaken for a quiet host. The ``createEmpty: false``
     window is what leaves the silent hour out instead of writing a zero into it.
 
-    The host id is validated exactly as :func:`metric_query` validates it, and
-    the window as :func:`choose_resolution` does, including the 730-day ceiling
-    of the hourly bucket.
+    Every host id is validated exactly as :func:`metric_query` validates its one,
+    and the window as :func:`choose_resolution` does, including the 730-day
+    ceiling of the hourly bucket. A selection that names no host is
+    ``validation_error``: a query over an empty set would read as "every host has
+    no samples", which is not a reconciliation of anything.
     """
-    validated_host = _validated_host_id(host_id)
+    if not host_ids:
+        raise AppError(
+            code=ErrorCode.validation_error,
+            message="at least one host id is required to build the availability query",
+            status_code=422,
+        )
+    # Flux has no bind parameters, so every value in this query is text. Each host
+    # id is validated here, before it reaches the string; the measurement, the
+    # field name and every column name below are constants of this module.
+    validated_hosts = tuple(_validated_host_id(host_id) for host_id in host_ids)
     begin = _as_utc(start)
     end = _as_utc(stop)
     span = _check_window(begin, end)
-    resolution = Resolution.raw if span <= FIVE_MINUTES_MAX_WINDOW else Resolution.one_hour
+    resolution = Resolution.raw if span <= RAW_MAX_WINDOW else Resolution.one_hour
     condition = (
         f'r._measurement == "{_CPU_FAMILY}"'
-        f' and r.{_HOST_ID_COLUMN} == "{validated_host}"'
+        f" and contains(value: r.{_HOST_ID_COLUMN}, set: {_flux_string_list(validated_hosts)})"
         f' and r.{_FIELD_COLUMN} == "{_CPU_SAMPLE_FIELD}"'
     )
     return "\n".join(
@@ -482,11 +513,15 @@ def availability_query(host_id: str, start: datetime, stop: datetime) -> str:
             f'from(bucket: "{bucket_for(resolution)}")',
             f"    |> range(start: {_rfc3339(begin)}, stop: {_rfc3339_ceiling(end)})",
             f"    |> filter(fn: (r) => {condition})",
+            f"    |> group(columns: {_flux_string_list((_HOST_ID_COLUMN,))})",
             (
                 f"    |> aggregateWindow(every: {_AVAILABILITY_WINDOW}, "
                 "fn: count, createEmpty: false)"
             ),
-            f"    |> keep(columns: {_flux_string_list((_TIME_COLUMN, _VALUE_COLUMN))})",
+            (
+                f"    |> keep(columns: "
+                f"{_flux_string_list((_HOST_ID_COLUMN, _TIME_COLUMN, _VALUE_COLUMN))})"
+            ),
             f'    |> sort(columns: ["{_TIME_COLUMN}"])',
         ]
     )

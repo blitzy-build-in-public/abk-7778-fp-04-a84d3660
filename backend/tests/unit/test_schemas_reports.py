@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
-from app.schemas.reports import SlaReportResponse, SlaWindow
+from app.schemas.reports import SlaHostReport, SlaReportResponse, SlaWindow
 
 WINDOW_FROM = datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
 WINDOW_TO = datetime(2026, 3, 1, 10, 0, tzinfo=UTC)
@@ -37,6 +37,7 @@ def _fleet() -> dict[str, object]:
         "downtime_seconds": 60.0,
         "availability_percent": 98.33333333333333,
         "incident_count": 1,
+        "incident_downtime_seconds": 0.0,
         "host_count": 1,
         "hosts_below_target": 1,
         "mtta_seconds": 12.0,
@@ -124,3 +125,22 @@ def test_a_valid_report_serialises_the_window_with_iso_from_and_to() -> None:
 
     serialised = json.loads(report.model_dump_json(by_alias=True))
     assert serialised["window"] == {"from": WINDOW_FROM_ISO, "to": WINDOW_TO_ISO}
+
+
+def test_incident_downtime_defaults_to_zero_and_is_serialised_on_both_rows() -> None:
+    report = SlaReportResponse.model_validate(_report())
+
+    assert report.fleet.incident_downtime_seconds == 0.0
+    assert "incident_downtime_seconds" in report.model_dump(by_alias=True)["fleet"]
+
+    host = SlaHostReport(
+        host_id="01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        host_name="web-1",
+        available_seconds=3600.0,
+        total_seconds=3600.0,
+        availability_percent=100.0,
+        downtime_seconds=0.0,
+        incident_count=0,
+    )
+    assert host.incident_downtime_seconds == 0.0
+    assert host.model_dump()["incident_downtime_seconds"] == 0.0

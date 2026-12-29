@@ -34,7 +34,10 @@ and the request that started it is long gone by the time it ends. Progress is pu
 over the realtime hub on ``deploy:<deployment_id>`` (the lifecycle
 ``deployment.status`` transitions) and over the in-process broadcast ``stream()``
 reads (the streamed lines and the terminal frame), with the plan's 10-second poll as
-the client's fallback (plan 0.4.5).
+the client's fallback (plan 0.4.5). That broadcast opens with the run rather than
+with its first reader and keeps a bounded tail of the lines the run has printed, so
+a progress socket that attaches mid-run is replayed what it missed before the live
+frames follow.
 
 Both rows this module commits are committed deliberately: the deployment before its
 task is created, and the failed row an offline host leaves behind before the
@@ -185,9 +188,9 @@ _MIN_LIMIT: Final[int] = 1
 _MAX_LIMIT: Final[int] = 500
 _DEFAULT_LIMIT: Final[int] = 100
 
-# At most this many per-deployment broadcasts are kept. A closed one holds only its
-# terminal frame, and evicting it is harmless: a late subscriber reads the terminal
-# state from the deployment row. The cap exists so a long-running process that starts
+# At most this many per-deployment broadcasts are kept. A closed one holds its output
+# tail and its terminal frame, and evicting it is harmless: a late subscriber reads
+# both from the deployment row. The cap exists so a long-running process that starts
 # deployments forever cannot grow its memory without limit.
 _MAX_CHANNELS: Final[int] = 512
 
@@ -263,9 +266,10 @@ _NOT_FOUND_RULE: Final[str] = "deployment not found"
 # process inherited after a restart (plan 0.7.4, plan 0.4.5).
 _tasks: dict[int, asyncio.Task[None]] = {}
 
-# The per-deployment frame broadcasts that have at least one attached reader or a
-# terminal frame a subscriber still has to be told about. Bounded, and closed entries
-# are evicted first: a late subscriber reads the terminal state from the row.
+# The per-deployment frame broadcasts of the runs this process is driving, each with
+# the bounded tail of the lines it has published, plus the closed ones a subscriber
+# still has to be told about. Bounded, and closed entries are evicted first: a late
+# subscriber reads the excerpt and the terminal state from the row.
 _channels: OrderedDict[int, _Channel] = OrderedDict()
 
 
@@ -556,15 +560,24 @@ class _Channel:
     generator reading the hub's fan-out would have to be a hub subscriber with a role
     and a ticket.
 
+    The broadcast is created when its run starts, not when the first reader attaches,
+    and it accumulates the output lines it is given in a bounded tail of its own: the
+    deployment row's ``output_excerpt`` is written only once the run ends, so without
+    this buffer a socket that opens mid-run has nothing to replay and the lines printed
+    before it attached are lost to it. The tail is held to the same
+    :data:`MAX_EXCERPT_CHARS` bound the stored excerpt uses, so a run printing megabytes
+    cannot grow this process's memory however few readers are attached.
+
     Once the terminal ``status`` frame has been broadcast the channel is closed: the
     frame is remembered so a reader that attaches a moment later still receives it
     (the row's status answers for a later one), and no further frame is offered.
     """
 
-    __slots__ = ("_subscribers", "closed", "terminal")
+    __slots__ = ("_excerpt", "_subscribers", "closed", "terminal")
 
     def __init__(self) -> None:
         self._subscribers: set[_SubscriberQueue] = set()
+        self._excerpt = _Excerpt()
         self.closed = False
         self.terminal: DeploymentStreamFrame | None = None
 
@@ -584,15 +597,31 @@ class _Channel:
         self._subscribers.discard(queue)
 
     def publish(self, frame: DeploymentStreamFrame) -> None:
-        """Offer ``frame`` to every attached reader and close on a terminal status."""
+        """Offer ``frame`` to every attached reader and close on a terminal status.
+
+        An output frame also joins the bounded replay tail, so a reader that attaches
+        after it was published is shown the line before the live frames follow. Nothing
+        is accumulated once the channel is closed: the row's stored excerpt is then the
+        authoritative record of the run.
+        """
         if self.closed:
             return
+        if frame.type == "output" and frame.line is not None:
+            self._excerpt.add(frame.line)
         if frame.type == "status" and frame.status in _TERMINAL_STATUSES:
             self.closed = True
             self.terminal = frame
         # A snapshot: closing a reader removes its queue, and this loop holds no lock.
         for queue in tuple(self._subscribers):
             _offer(queue, frame)
+
+    def excerpt_text(self) -> str | None:
+        """Return the output lines published so far as one excerpt, or ``None`` if empty.
+
+        The result is bounded to the same tail :data:`MAX_EXCERPT_CHARS` gives the
+        stored excerpt, and :func:`stream` replays it to a reader attaching to a live run.
+        """
+        return self._excerpt.text()
 
 
 def _channel_for(deployment_id: int) -> _Channel:
@@ -631,7 +660,10 @@ def _publish_output(
     """Broadcast one output line to the :func:`stream` readers attached to the run.
 
     Only the in-process broadcast is written: per-line output belongs to the deployment
-    progress socket (plan 0.7.3), not to the dashboard stream.
+    progress socket (plan 0.7.3), not to the dashboard stream. The line joins the
+    broadcast's bounded replay tail as well, so a reader that attaches later still sees
+    it; the broadcast exists for the whole run (:func:`_execute` opens it before the run
+    prints anything).
     """
     text = line[:_MAX_LINE_CHARS]
     frame = DeploymentStreamFrame(type="output", line=text, stream=stream_kind)
@@ -1184,17 +1216,21 @@ async def _execute(
     """Run one deployment on its host and record how it ended.
 
     This is the task :func:`start_deploy` and :func:`rollback` create. It opens the
-    stream on the host's control channel, publishes each output line to the attached
-    :func:`stream` readers (the realtime hub carries only ``deployment.status``), and
-    stops at the agent's terminal frame — or at the
-    end of the stream, an agent failure, or this process shutting down, each of which
-    is recorded as a failure rather than left to hang.
+    run's broadcast, opens the stream on the host's control channel, publishes each
+    output line to that broadcast — every attached :func:`stream` reader and its bounded
+    replay tail (the realtime hub carries only ``deployment.status``) — and stops at the
+    agent's terminal frame, or at the end of the stream, an agent failure, or this
+    process shutting down, each of which is recorded as a failure rather than left to hang.
 
     It never lets an exception escape: a task nobody awaits must not fail silently and
     must not hold a deployment in ``running`` forever. The one exception it re-raises
     is ``CancelledError``, after recording the run as failed with the shutdown marker
     — a cancelled task is expected to end cancelled, and :func:`cancel_all` awaits it.
     """
+    # The run's broadcast opens here, before the first await: it exists for the whole
+    # run so the lines printed before any reader attaches still join its replay tail
+    # (:func:`stream` replays them), and nothing this task publishes can precede it.
+    _channel_for(deployment_id)
     excerpt = _Excerpt()
     outcome: _Outcome
     try:
@@ -1594,10 +1630,15 @@ async def stream(
     """Yield one deployment's output and its terminal status frame.
 
     A late subscriber is not shown an empty screen: what the run printed so far is
-    yielded first, read from the stored ``output_excerpt``, and the live frames follow
-    from the in-process broadcast. A run that has already finished yields its excerpt
-    and one terminal ``status`` frame and returns, so the socket the router serves ends
-    with the answer rather than waiting for frames that will never come.
+    yielded first, and the live frames follow from the in-process broadcast. A run that
+    has already finished yields its stored ``output_excerpt`` — the authoritative record
+    once the run ended — and one terminal ``status`` frame and returns, so the socket
+    the router serves ends with the answer rather than waiting for frames that will
+    never come. A run still in flight has no stored excerpt yet (the column is written
+    when the run ends), so its replay is the broadcast's own bounded tail of the lines
+    it has published so far, falling back to the stored excerpt when the buffer holds
+    none. The replay is read and the subscription taken with no await between them, so
+    no line can be published in the gap and be lost or shown twice.
 
     Every ``output`` frame carries a ``stream`` member, as the published frame contract
     requires (plan 0.7.3): a live frame carries the stream the agent reported, while a
@@ -1641,6 +1682,7 @@ async def stream(
     # open channel is itself one of the things _runner_present counts, so asking after
     # creating it would always answer yes.
     orphan = status == DeploymentStatus.running.value and not _runner_present(deployment_id)
+    live = False
     if orphan:
         excerpt_text, outcome = await _close_orphan(deployment_id, moment)
         channel = _channel_for(deployment_id)
@@ -1655,6 +1697,14 @@ async def stream(
                     to_sha=to_sha,
                 )
             )
+        live = status == DeploymentStatus.running.value and not channel.closed
+    # A live run's replay comes from the broadcast's tail, which holds every line the run
+    # has published so far. The snapshot and the subscription below run with no await
+    # between them: ``publish`` is synchronous on this loop, so no line can slip into the
+    # gap between the replay and the queue. When the buffer is still empty the stored
+    # excerpt is replayed, which is also what a finished run's reader is given.
+    if live:
+        excerpt_text = channel.excerpt_text() or excerpt_text
     queue = None if channel.closed else channel.subscribe()
     terminal_frame = channel.terminal
     try:

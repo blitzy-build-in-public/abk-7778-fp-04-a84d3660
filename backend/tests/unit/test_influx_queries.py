@@ -23,6 +23,12 @@ What the suite pins, and why each pin matters:
   module constants; ``host_id`` is the only interpolated value and is validated as a ULID
   first. A tag value a host reports — a device name, a mount path, an interface — stays a
   filter result and a kept column, never query text.
+* **The availability reconciliation: one grouped query over a host-id set.** The builder
+  filters with ``contains(value: r.host_id, set: [...])`` and groups by ``host_id`` so one
+  query answers a whole report, validates every id in the set as a ULID, refuses an empty
+  set, and reads the raw bucket only for a window of at most six hours — the boundary
+  :func:`choose_resolution` draws, far inside the raw bucket's 30-day retention — and the
+  hourly bucket beyond it (plan 0.4.4).
 * **The rounding of the two range bounds.** The start is floored to the whole second and the
   stop is rounded up whenever it carries a fraction. Flux's ``range`` stop excludes the
   bound it renders, so a truncated stop drops every sample inside the window's final
@@ -71,6 +77,7 @@ from app.schemas.common import AppError, ErrorCode
 
 NOW = datetime(2026, 3, 1, 10, 0, tzinfo=UTC)
 HOST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+OTHER_HOST_ID = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
 
 # The bucket mapping a deployment configures through FLEETVIEW_INFLUX_BUCKET_*; a second
 # mapping proves nothing under test depends on the local stack's bucket names.
@@ -146,25 +153,27 @@ CPU_ONE_HOUR_QUERY = (
     '    |> sort(columns: ["_time"])'
 )
 
-# The availability series over a 7-day window (raw bucket) and a 90-day window (hourly).
+# The availability series over a 3-hour window (raw bucket) and a 90-day window (hourly).
 AVAILABILITY_RAW_QUERY = (
     'from(bucket: "site_raw")\n'
-    "    |> range(start: 2026-02-22T10:00:00Z, stop: 2026-03-01T10:00:00Z)\n"
+    "    |> range(start: 2026-03-01T07:00:00Z, stop: 2026-03-01T10:00:00Z)\n"
     '    |> filter(fn: (r) => r._measurement == "cpu"'
-    f' and r.host_id == "{HOST_ID}"'
+    f' and contains(value: r.host_id, set: ["{HOST_ID}"])'
     ' and r._field == "usage_idle")\n'
+    '    |> group(columns: ["host_id"])\n'
     "    |> aggregateWindow(every: 1h, fn: count, createEmpty: false)\n"
-    '    |> keep(columns: ["_time", "_value"])\n'
+    '    |> keep(columns: ["host_id", "_time", "_value"])\n'
     '    |> sort(columns: ["_time"])'
 )
 AVAILABILITY_ONE_HOUR_QUERY = (
     'from(bucket: "site_1h")\n'
     "    |> range(start: 2025-12-01T10:00:00Z, stop: 2026-03-01T10:00:00Z)\n"
     '    |> filter(fn: (r) => r._measurement == "cpu"'
-    f' and r.host_id == "{HOST_ID}"'
+    f' and contains(value: r.host_id, set: ["{HOST_ID}"])'
     ' and r._field == "usage_idle")\n'
+    '    |> group(columns: ["host_id"])\n'
     "    |> aggregateWindow(every: 1h, fn: count, createEmpty: false)\n"
-    '    |> keep(columns: ["_time", "_value"])\n'
+    '    |> keep(columns: ["host_id", "_time", "_value"])\n'
     '    |> sort(columns: ["_time"])'
 )
 
@@ -348,7 +357,7 @@ def test_no_builder_renders_a_query_from_an_unrenderable_bucket_name(
     with pytest.raises(AppError) as metric_error:
         metric_query("cpu", HOST_ID, NOW - timedelta(hours=1), NOW, Resolution.raw)
     with pytest.raises(AppError) as availability_error:
-        availability_query(HOST_ID, NOW - timedelta(days=7), NOW)
+        availability_query([HOST_ID], NOW - timedelta(hours=1), NOW)
 
     for error in (metric_error.value, availability_error.value):
         assert error.code is ErrorCode.validation_error
@@ -821,16 +830,17 @@ def test_availability_query_renders_the_hourly_count_pipeline(
     """Assertion 8: the reconciliation series is an hourly count of usage_idle samples."""
     _patch_buckets(monkeypatch, BUCKETS)
 
-    rendered = availability_query(HOST_ID, NOW - timedelta(days=7), NOW)
+    rendered = availability_query([HOST_ID], NOW - timedelta(hours=3), NOW)
 
     assert rendered == AVAILABILITY_RAW_QUERY
     assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS["raw"]}")'
     assert "aggregateWindow(every: 1h, fn: count, createEmpty: false)" in rendered
     assert 'r._field == "usage_idle"' in rendered
-    assert 'keep(columns: ["_time", "_value"])' in rendered
+    assert 'keep(columns: ["host_id", "_time", "_value"])' in rendered
     assert rendered.count("aggregateWindow(") == 1
     positions = [
         rendered.index('r._measurement == "cpu"'),
+        rendered.index('group(columns: ["host_id"])'),
         rendered.index("aggregateWindow("),
         rendered.index("keep(columns:"),
         rendered.index('sort(columns: ["_time"])'),
@@ -838,13 +848,31 @@ def test_availability_query_renders_the_hourly_count_pipeline(
     assert positions == sorted(positions)
 
 
-def test_availability_query_renders_the_hourly_bucket_pipeline_beyond_thirty_days(
+def test_availability_query_groups_a_host_id_set_into_one_query(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Assertion 8: past 30 days the count reads the hourly bucket, byte for byte."""
+    """Assertion 8: one grouped query answers several hosts and keeps the host column."""
     _patch_buckets(monkeypatch, BUCKETS)
 
-    rendered = availability_query(HOST_ID, NOW - timedelta(days=90), NOW)
+    rendered = availability_query([HOST_ID, OTHER_HOST_ID], NOW - timedelta(hours=3), NOW)
+
+    assert f'contains(value: r.host_id, set: ["{HOST_ID}", "{OTHER_HOST_ID}"])' in rendered
+    assert '    |> group(columns: ["host_id"])' in rendered
+    assert '    |> keep(columns: ["host_id", "_time", "_value"])' in rendered
+    # The host id is the only per-call value and appears once per host, quoted.
+    assert rendered.count(HOST_ID) == 1
+    assert rendered.count(OTHER_HOST_ID) == 1
+    assert rendered.count("aggregateWindow(") == 1
+    assert rendered.splitlines()[-1] == '    |> sort(columns: ["_time"])'
+
+
+def test_availability_query_renders_the_hourly_bucket_pipeline_beyond_six_hours(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Assertion 8: past six hours the count reads the hourly bucket, byte for byte."""
+    _patch_buckets(monkeypatch, BUCKETS)
+
+    rendered = availability_query([HOST_ID], NOW - timedelta(days=90), NOW)
 
     assert rendered == AVAILABILITY_ONE_HOUR_QUERY
     assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS["1h"]}")'
@@ -854,10 +882,10 @@ def test_availability_query_renders_the_hourly_bucket_pipeline_beyond_thirty_day
     ("start", "stop", "bucket_key", "range_line"),
     [
         pytest.param(
-            datetime(2026, 2, 22, 10, 0, 0, 500_000, tzinfo=UTC),
+            datetime(2026, 3, 1, 7, 0, 0, 500_000, tzinfo=UTC),
             datetime(2026, 3, 1, 10, 0, 0, 900_000, tzinfo=UTC),
             "raw",
-            "    |> range(start: 2026-02-22T10:00:00Z, stop: 2026-03-01T10:00:01Z)",
+            "    |> range(start: 2026-03-01T07:00:00Z, stop: 2026-03-01T10:00:01Z)",
             id="raw-bucket",
         ),
         pytest.param(
@@ -883,7 +911,7 @@ def test_availability_query_rounds_a_sub_second_window_outward(
     """
     _patch_buckets(monkeypatch, BUCKETS)
 
-    rendered = availability_query(HOST_ID, start, stop)
+    rendered = availability_query([HOST_ID], start, stop)
 
     assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS[bucket_key]}")'
     assert range_line in rendered.splitlines()
@@ -893,19 +921,21 @@ def test_availability_query_rounds_a_sub_second_window_outward(
     ("width", "bucket_key"),
     [
         pytest.param(timedelta(hours=1), "raw", id="one-hour"),
-        pytest.param(timedelta(days=7), "raw", id="seven-days"),
-        pytest.param(timedelta(days=30), "raw", id="exactly-thirty-days"),
-        pytest.param(timedelta(days=30, seconds=1), "1h", id="thirty-days-one-second"),
+        pytest.param(timedelta(hours=6), "raw", id="exactly-six-hours"),
+        pytest.param(timedelta(hours=6, seconds=1), "1h", id="six-hours-one-second"),
+        pytest.param(timedelta(hours=24), "1h", id="twenty-four-hours"),
+        pytest.param(timedelta(days=30), "1h", id="thirty-days"),
+        pytest.param(timedelta(days=400), "1h", id="four-hundred-days"),
         pytest.param(timedelta(days=730), "1h", id="exactly-730-days"),
     ],
 )
 def test_availability_query_picks_the_bucket_from_the_window_width(
     monkeypatch: pytest.MonkeyPatch, width: timedelta, bucket_key: str
 ) -> None:
-    """Assertion 8: the switch is the 30-day mark — raw at 30 days, hourly past it."""
+    """Assertion 8: the switch is the six-hour mark — raw at 6 h, hourly past it."""
     _patch_buckets(monkeypatch, BUCKETS)
 
-    rendered = availability_query(HOST_ID, NOW - width, NOW)
+    rendered = availability_query([HOST_ID], NOW - width, NOW)
 
     assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS[bucket_key]}")'
 
@@ -925,11 +955,26 @@ def test_availability_query_refuses_an_empty_inverted_or_too_wide_window(
     _patch_buckets(monkeypatch, BUCKETS)
 
     with pytest.raises(AppError) as excinfo:
-        availability_query(HOST_ID, start, stop)
+        availability_query([HOST_ID], start, stop)
 
     error = excinfo.value
     assert error.code is ErrorCode.invalid_range
     assert error.status_code == 422
+
+
+def test_availability_query_refuses_an_empty_host_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Assertion 8: a query over no host would read as "every host has no samples"."""
+    _patch_buckets(monkeypatch, BUCKETS)
+
+    with pytest.raises(AppError) as excinfo:
+        availability_query([], NOW - timedelta(hours=1), NOW)
+
+    error = excinfo.value
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 422
+    assert "at least one host id is required" in error.message
 
 
 @pytest.mark.parametrize("host_id", BAD_HOST_IDS)
@@ -944,7 +989,7 @@ def test_a_non_ulid_host_id_is_refused_by_every_builder(host_id: str) -> None:
     with pytest.raises(AppError) as metric_error:
         metric_query("cpu", host_id, start, NOW, Resolution.raw)
     with pytest.raises(AppError) as availability_error:
-        availability_query(host_id, start, NOW)
+        availability_query([host_id], start, NOW)
 
     for error in (metric_error.value, availability_error.value):
         assert error.code is ErrorCode.invalid_host_id
@@ -953,6 +998,21 @@ def test_a_non_ulid_host_id_is_refused_by_every_builder(host_id: str) -> None:
         assert error.message == "host_id must be a 26-character uppercase ULID"
         if host_id:
             assert host_id not in error.message
+
+
+@pytest.mark.parametrize("host_id", BAD_HOST_IDS)
+def test_availability_query_refuses_a_non_ulid_id_beside_a_valid_one(host_id: str) -> None:
+    """Assertion 7: every id in the set is validated, not only the first."""
+    start = NOW - timedelta(hours=1)
+
+    with pytest.raises(AppError) as excinfo:
+        availability_query([HOST_ID, host_id], start, NOW)
+
+    error = excinfo.value
+    assert error.code is ErrorCode.invalid_host_id
+    assert error.status_code == 422
+    if host_id:
+        assert host_id not in error.message
 
 
 def test_every_rendered_query_keeps_balanced_quotes_and_no_unconditional_true(
@@ -970,8 +1030,8 @@ def test_every_rendered_query_keeps_balanced_quotes_and_no_unconditional_true(
         for family in ("cpu", "mem", "disk", "net")
         for resolution in Resolution
     ]
-    rendered.append(availability_query(HOST_ID, NOW - timedelta(days=7), NOW))
-    rendered.append(availability_query(HOST_ID, NOW - timedelta(days=90), NOW))
+    rendered.append(availability_query([HOST_ID], NOW - timedelta(hours=3), NOW))
+    rendered.append(availability_query([HOST_ID], NOW - timedelta(days=90), NOW))
 
     for query in rendered:
         assert query.count('"') % 2 == 0

@@ -655,29 +655,13 @@ def _aware(moment: datetime | None) -> datetime:
     return moment.astimezone(UTC)
 
 
-async def _latest_event(session: AsyncSession, service_id: int) -> ServiceHealthEvent | None:
-    """Return the newest health event of ``service_id``, if it has one.
-
-    The identity breaks a tie inside one instant so the "latest" event is always
-    one definite row: two transitions recorded with the same injected ``now``
-    still order by insertion.
-    """
-    statement = (
-        select(ServiceHealthEvent)
-        .where(ServiceHealthEvent.service_id == service_id)
-        .order_by(ServiceHealthEvent.created_at.desc(), ServiceHealthEvent.id.desc())
-        .limit(1)
-    )
-    return (await session.execute(statement)).scalar_one_or_none()
-
-
 async def _upsert_service(
     session: AsyncSession,
     host_id: str,
     detected: DetectedService,
     moment: datetime,
-) -> tuple[int, ServiceStatus]:
-    """Return the host's row for ``detected`` and the status it was last recorded at.
+) -> int:
+    """Return the id of the host's row for ``detected``, inserting it when absent.
 
     The lookup compares the unit with ``IS NOT DISTINCT FROM``: a host without
     systemd reports no unit and ``NULL = NULL`` is not true in SQL, so an equality
@@ -685,6 +669,11 @@ async def _upsert_service(
     multiplying the host's services by its report count. ``first_seen_at`` is set
     once and never rewritten; ``last_seen_at`` and the display name follow what
     the host reported.
+
+    The status the row was last recorded at is not read here: the caller resolves
+    the newest health event of every service the report touches in one batched
+    read over the upserted rows, so a report costs one health-event query rather
+    than one per candidate.
     """
     statement = select(Service).where(
         Service.host_id == host_id,
@@ -705,14 +694,13 @@ async def _upsert_service(
             )
             .returning(Service.id)
         )
-        return int(created.scalar_one()), "unknown"
+        return int(created.scalar_one())
 
     service_id = int(existing.id)
     existing.last_seen_at = moment
     if existing.display_name != detected.display_name:
         existing.display_name = detected.display_name
-    latest = await _latest_event(session, service_id)
-    return service_id, _status_of(latest.status if latest is not None else None)
+    return service_id
 
 
 async def _other_services(
@@ -830,8 +818,10 @@ async def apply_inventory(
     2. Upsert one ``services`` row per detection, comparing the unit with
        ``IS NOT DISTINCT FROM`` so a systemd-less host keeps one row per service
        and ``first_seen_at`` is never rewritten.
-    3. Compute the health and append a ``services_health_events`` row **only when
-       the status differs from the service's latest event** — health history is a
+    3. Read the newest ``services_health_events`` row of every service the report
+       touches — the candidates and the host's stale rows — in one batched query,
+       then compute each candidate's health and append an event **only when the
+       status differs from that service's latest event** — health history is a
        transition log, not a sample log (plan 0.7.2).
     4. For a service the host no longer shows at all, append one ``down`` event
        and keep its row, so the health history stays continuous and the Services
@@ -866,11 +856,12 @@ async def apply_inventory(
     transitions: list[Transition] = []
     handled: set[int] = set()
     ports: dict[tuple[str, str | None], tuple[int, ...]] = {}
+    evaluated: list[tuple[int, DetectedService, ServiceStatus, int | None, str]] = []
 
     for candidate in candidates:
         detected = candidate.detected
         ports[(detected.signature, detected.unit)] = detected.ports
-        service_id, previous = await _upsert_service(session, host.id, detected, moment)
+        service_id = await _upsert_service(session, host.id, detected, moment)
         handled.add(service_id)
         status, latency, detail = health_status(
             signal=candidate.signal,
@@ -879,6 +870,21 @@ async def apply_inventory(
             processes=processes,
             checks=candidate.checks,
         )
+        evaluated.append((service_id, detected, status, latency, detail))
+
+    stale = await _other_services(session, host.id, handled)
+    touched = handled | {int(row.id) for row in stale}
+    # One read for the whole report, taken before any health event is appended so
+    # every service's previous status comes from the state the report arrived on:
+    # a report costs one health-event query rather than one per candidate plus one
+    # per stale row.
+    latest: dict[int, ServiceHealthEvent] = (
+        await _latest_events(session, sorted(touched)) if touched else {}
+    )
+
+    for service_id, detected, status, latency, detail in evaluated:
+        event = latest.get(service_id)
+        previous = _status_of(event.status if event is not None else None)
         if status == previous:
             continue
         await _append_event(session, service_id, status, latency, detail, moment)
@@ -893,9 +899,9 @@ async def apply_inventory(
             )
         )
 
-    for row in await _other_services(session, host.id, handled):
-        latest = await _latest_event(session, int(row.id))
-        previous = _status_of(latest.status if latest is not None else None)
+    for row in stale:
+        event = latest.get(int(row.id))
+        previous = _status_of(event.status if event is not None else None)
         if previous == "down":
             continue
         detail = _DETAIL_UNIT_INACTIVE if row.unit is not None else _DETAIL_PROCESS_MISSING
@@ -941,15 +947,15 @@ async def _latest_events(
 ) -> dict[int, ServiceHealthEvent]:
     """Return the newest health event of every service id that has one.
 
-    One query for the whole page, and PostgreSQL returns one row per service — its
-    newest event — instead of every transition the service recorded inside the
-    30-day window ``services_health_events`` is kept for (plan 0.4.4): a page holds
-    up to ``MAX_LIST_LIMIT`` services and a flapping one accumulates thousands of
-    events, so fetching them all would make ``GET /api/v1/services`` grow with the
-    table rather than with the fleet. ``DISTINCT ON`` is what moves that reduction
-    into the database; the order inside each service is newest-first with the
-    identity as tie-break, the same one :func:`_latest_event` uses, so the newest
-    event is one definite row even when two transitions share an instant.
+    One query for every service in hand, and PostgreSQL returns one row per
+    service — its newest event — instead of every transition the service recorded
+    inside the 30-day window ``services_health_events`` is kept for (plan 0.4.4):
+    a list page holds up to ``MAX_LIST_LIMIT`` services and a report touches every
+    service of one host, and a flapping service accumulates thousands of events,
+    so fetching them all would grow with the table rather than with the fleet.
+    ``DISTINCT ON`` is what moves that reduction into the database; the order
+    inside each service is newest-first with the identity as tie-break, so the
+    newest event is one definite row even when two transitions share an instant.
     """
     statement = (
         select(ServiceHealthEvent)

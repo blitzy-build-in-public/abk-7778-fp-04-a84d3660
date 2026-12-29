@@ -45,13 +45,16 @@ exists because a simpler rule would page wrongly:
 
 Who commits
 -----------
-Nothing here commits and nothing here opens a session: every function takes the
-session its caller owns and **flushes, never commits**. The caller — the alerts
-routes, the ingest path, or ``session_scope`` in ``app.workers.evaluation`` —
-owns the transaction boundary. That ordering is not incidental:
-``notifications.enqueue`` only hands a job to its channel queue once the
-transaction that wrote the delivery rows commits, so a rolled-back evaluation
-delivers nothing.
+Nothing here opens a session: every function takes the session its caller owns.
+Every function except :func:`sweep` **flushes, never commits** — the caller, the
+alerts routes or the ingest path, owns the transaction boundary. That ordering is
+not incidental: ``notifications.enqueue`` only hands a job to its channel queue
+once the transaction that wrote the delivery rows commits, so a rolled-back
+evaluation delivers nothing. :func:`sweep` is the one exception: it commits each
+batch of due hosts as it goes, so the ``FOR UPDATE`` row locks a batch takes are
+released before the next batch's rows are read instead of being held for the
+whole fleet until the worker's transaction ends. The caller's own commit after
+it is a harmless no-op.
 
 A report is the only source of observations. No function here reads a host clock:
 every timestamp is the ``now`` the caller supplies (defaulting to the receipt
@@ -62,6 +65,7 @@ ingest and the backend's own clock is what orders breaches (plan 0.4.6).
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final
@@ -69,7 +73,7 @@ from typing import Final
 from pydantic import ValidationError
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import lazyload
+from sqlalchemy.orm import lazyload, selectinload
 
 from app.db.models import (
     AlertEvent,
@@ -155,6 +159,13 @@ _IDLE_STATE: Final[str] = RESOLVED
 # dead host's last stored value would keep firing alerts for a host nobody can
 # measure.
 SWEEP_SILENT_INTERVALS: Final[int] = 3
+
+# How many due hosts one sweep batch claims, judges and commits together. A
+# batch bounds how long a tick holds the ``FOR UPDATE`` row locks of the hosts
+# it read: the batch commits before the next batch's rows are read, so an ingest
+# evaluation for any host waits for one batch rather than for the whole fleet's
+# tick (plan 0.4.6), while the commit is still amortized over many hosts.
+SWEEP_BATCH_SIZE: Final[int] = 25
 
 # The bound on one ``GET /alerts`` page. The table has no cursor (plan 0.7.3),
 # and 2,000 sits in the same order of magnitude as
@@ -330,9 +341,9 @@ def effective_rule(rule: AlertRule, override: AlertRuleOverride | None) -> Effec
 def _override_for(rule: AlertRule, host_id: str) -> AlertRuleOverride | None:
     """Return the override ``rule`` carries for ``host_id``, if any.
 
-    ``AlertRule.overrides`` is loaded with ``selectin`` by every query that reads
-    a rule, so this walks a list already in memory rather than issuing a query
-    per host.
+    ``AlertRule.overrides`` is loaded with ``selectin`` for the hosts an
+    evaluation judges, so this walks a list already in memory rather than
+    issuing a query per host.
     """
     for override in rule.overrides:
         if str(override.host_id) == host_id:
@@ -682,6 +693,38 @@ async def _notify(
 # ----------------------------------------------------------------------- evaluation
 
 
+def _write_state(
+    state_row: AlertRuleState,
+    *,
+    breach_count: int,
+    state: str,
+    last_value: float | None,
+    moment: datetime,
+) -> None:
+    """Write the judged fields onto ``state_row`` only when one of them changes.
+
+    ``alert_rule_state`` is written only when a state changes (plan 0.3.2):
+    re-judging the same value against the same rule leaves the row untouched —
+    no ``UPDATE`` and no ``last_evaluated_at`` stamp — which is what keeps the
+    15-second sweep a read-only pass over an unchanged fleet (plan 0.7.4). A row
+    that has never been evaluated carries no ``last_evaluated_at`` yet and is
+    always stamped, so its first evaluation is recorded even when the judged
+    values match the defaults the row was created with.
+    """
+    changed = (
+        int(state_row.breach_count or 0) != breach_count
+        or str(state_row.state) != state
+        or state_row.last_value != last_value
+        or state_row.last_evaluated_at is None
+    )
+    if not changed:
+        return
+    state_row.breach_count = breach_count
+    state_row.state = state
+    state_row.last_value = last_value
+    state_row.last_evaluated_at = moment
+
+
 async def _advance(
     session: AsyncSession,
     *,
@@ -701,6 +744,13 @@ async def _advance(
     evaluation does; the 15-second sweep passes ``False`` because it re-judges a
     value that was already counted, against the rule's current definition.
 
+    The state row is written through :func:`_write_state` only when a judged
+    field changes, and nothing here flushes a state row: the one flush of an
+    evaluation is the caller's, so a multi-target report costs one batched
+    ``UPDATE`` rather than one round trip per target. The two places that open a
+    new instance do flush, because the instance's generated id is needed for its
+    event row, its realtime payload and its deliveries before this returns.
+
     Returns the transition taken, or ``None`` when the state did not change.
     """
     host_id = str(host.id)
@@ -709,12 +759,16 @@ async def _advance(
         count = int(state_row.breach_count or 0)
         if advance:
             count += 1
-            state_row.breach_count = count
-        state_row.last_value = value
-        state_row.last_evaluated_at = moment
         needed = int(effective.consecutive_breaches)
         if instance is None:
             if count >= needed:
+                _write_state(
+                    state_row,
+                    breach_count=count,
+                    state=FIRING,
+                    last_value=value,
+                    moment=moment,
+                )
                 opened = AlertInstance(
                     host_id=host_id,
                     rule_id=rule_id,
@@ -724,7 +778,6 @@ async def _advance(
                     started_at=moment,
                 )
                 session.add(opened)
-                state_row.state = FIRING
                 await session.flush()
                 _add_event(session, opened, EVENT_FIRING, value, None, moment)
                 await session.flush()
@@ -740,6 +793,13 @@ async def _advance(
             # Breaching under the count: the instance is visible as ``pending``
             # on breach one (plan 0.10.2 #4) but nothing is recorded as an
             # incident and nothing is sent, because the alert has not fired.
+            _write_state(
+                state_row,
+                breach_count=count,
+                state=PENDING,
+                last_value=value,
+                moment=moment,
+            )
             opened = AlertInstance(
                 host_id=host_id,
                 rule_id=rule_id,
@@ -749,7 +809,6 @@ async def _advance(
                 started_at=moment,
             )
             session.add(opened)
-            state_row.state = PENDING
             await session.flush()
             _publish_state(opened, moment)
             return _transition(
@@ -759,8 +818,13 @@ async def _advance(
         if current == PENDING:
             if count >= needed:
                 await transition(session, instance, FIRING, value=value, now=moment)
-                state_row.state = FIRING
-                await session.flush()
+                _write_state(
+                    state_row,
+                    breach_count=count,
+                    state=FIRING,
+                    last_value=value,
+                    moment=moment,
+                )
                 await _notify(
                     session, instance, rule, effective, host, _NOTIFY_FIRING, value, moment
                 )
@@ -771,31 +835,48 @@ async def _advance(
                     event_type=EVENT_FIRING,
                     value=value,
                 )
-            state_row.state = PENDING
-            await session.flush()
+            _write_state(
+                state_row,
+                breach_count=count,
+                state=PENDING,
+                last_value=value,
+                moment=moment,
+            )
             return None
         if current == FIRING:
             # Already firing: re-enqueue so the dispatcher's own
             # ``notification_state`` suppression decides whether the repeat
             # interval has elapsed. Dedup lives in exactly one place.
-            state_row.state = FIRING
-            await session.flush()
+            _write_state(
+                state_row,
+                breach_count=count,
+                state=FIRING,
+                last_value=value,
+                moment=moment,
+            )
             await _notify(session, instance, rule, effective, host, _NOTIFY_FIRING, value, moment)
             return None
         # The three open states are pending, firing and acknowledged: a resolved
         # row is never loaded as open and the CHECK constraint closes the set.
         # An acknowledged alert must not re-page, so nothing is enqueued.
-        state_row.state = ACKNOWLEDGED
-        await session.flush()
+        _write_state(
+            state_row,
+            breach_count=count,
+            state=ACKNOWLEDGED,
+            last_value=value,
+            moment=moment,
+        )
         return None
-    state_row.last_value = value
-    state_row.last_evaluated_at = moment
     if instance is not None:
         previous = str(instance.state)
         await transition(session, instance, RESOLVED, value=value, now=moment)
-        state_row.breach_count = 0
-        state_row.state = RESOLVED
-        await session.flush()
+        _write_state(
+            state_row,
+            breach_count=0,
+            state=RESOLVED,
+            last_value=value,
+            moment=moment,
+        )
         if previous in (FIRING, ACKNOWLEDGED):
             # Only a state the channels were told about has a resolution to
             # announce: a pending instance never sent a firing, so closing it is
@@ -809,9 +890,13 @@ async def _advance(
             event_type=EVENT_RESOLVED,
             value=value,
         )
-    state_row.breach_count = 0
-    state_row.state = RESOLVED
-    await session.flush()
+    _write_state(
+        state_row,
+        breach_count=0,
+        state=RESOLVED,
+        last_value=value,
+        moment=moment,
+    )
     return None
 
 
@@ -902,16 +987,28 @@ async def _open_instances_for(
     return _group_instances(list(rows))
 
 
-async def _load_rules(session: AsyncSession) -> dict[int, AlertRule]:
-    """Load every rule with its overrides, keyed by id.
+async def _load_rules(session: AsyncSession, host_ids: Sequence[str]) -> dict[int, AlertRule]:
+    """Load every rule with the overrides of ``host_ids``, keyed by id.
 
-    ``AlertRule.overrides`` is loaded with ``selectin``, so one statement plus
-    its selectin companion covers every override; nothing here issues a query per
-    rule or per host. Disabled rules are loaded too: whether a rule applies to a
-    host is decided by :func:`effective_rule`, because a host override may switch
-    a rule that is off globally on for that one host (plan 0.4.6).
+    ``AlertRule.overrides`` is loaded with ``selectin``, and its companion
+    statement is filtered to the hosts being judged, so one report or one sweep
+    tick transfers only the overrides that can apply to those hosts instead of
+    every host's override row; nothing here issues a query per rule or per host.
+    ``populate_existing`` makes that filtered collection the one the rule row
+    carries: a session re-uses the identity-mapped row across loads, and without
+    it a later load for other hosts would keep the first load's overrides.
+    Disabled rules are loaded too: whether a rule applies to a host is decided by
+    :func:`effective_rule`, because a host override may switch a rule that is off
+    globally on for that one host (plan 0.4.6).
     """
-    stmt = select(AlertRule).order_by(AlertRule.id)
+    stmt = (
+        select(AlertRule)
+        .options(
+            selectinload(AlertRule.overrides.and_(AlertRuleOverride.host_id.in_(list(host_ids))))
+        )
+        .order_by(AlertRule.id)
+        .execution_options(populate_existing=True)
+    )
     rows = (await session.execute(stmt)).scalars().all()
     return {int(rule.id): rule for rule in rows}
 
@@ -956,12 +1053,13 @@ async def _evaluate(
 ) -> list[Transition]:
     """Evaluate every rule that applies to this host against one report at ``moment``."""
     host_id = str(host.id)
-    rules = await _load_rules(session)
+    rules = await _load_rules(session, [host_id])
     states = await _state_rows_for(session, [host_id])
     instances = await _open_instances_for(session, [host_id])
     host_states = states.get(host_id, {})
     host_instances = instances.get(host_id, {})
     transitions: list[Transition] = []
+    judged = False
     for rule_id, rule in rules.items():
         effective = effective_rule(rule, _override_for(rule, host_id))
         if not effective.enabled:
@@ -988,6 +1086,7 @@ async def _evaluate(
         # instance can recover, and a target only ever seen before must too.
         targets = sorted(set(observations) | set(rule_states) | set(rule_instances))
         for target in targets:
+            judged = True
             state_row = rule_states.get(target)
             if state_row is None:
                 state_row = AlertRuleState(
@@ -1014,6 +1113,11 @@ async def _evaluate(
             )
             if transition is not None:
                 transitions.append(transition)
+    if judged:
+        # One flush for the whole evaluation: the dirty state rows of every
+        # target go to PostgreSQL as a single batched statement, never one per
+        # target. Nothing judged means nothing was written, so no flush runs.
+        await session.flush()
     return transitions
 
 
@@ -1025,24 +1129,27 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
     effective definition and takes every transition that still applies — a
     lowered threshold promotes a pending instance to firing, a raised threshold
     or a vanished value resolves an open one — without counting a breach of its
-    own, so re-evaluating an unchanged value produces no transition. It then
-    touches nothing but ``last_evaluated_at``, except that a firing instance
-    re-enqueues its repeat firing just as ingest does, which
-    :func:`app.services.notifications.enqueue` suppresses through
-    ``notification_state`` — incrementing ``suppressed_count`` and writing no
-    delivery row — until ``repeat_interval_seconds`` elapses.
+    own, so re-evaluating an unchanged value produces no transition and writes no
+    state row. A firing instance still re-enqueues its repeat firing just as
+    ingest does, which :func:`app.services.notifications.enqueue` suppresses
+    through ``notification_state`` — incrementing ``suppressed_count`` and
+    writing no delivery row — until ``repeat_interval_seconds`` elapses.
 
     A host is skipped when it has never reported (there is nothing to judge) and
     when its last report is more than :data:`SWEEP_SILENT_INTERVALS` report
     intervals old: from that point the liveness sweep owns the host and its
     metric alerts are left intact but not re-evaluated (plan 0.4.6). A host
     whose evaluation is in flight is skipped for the same reason ingest skips
-    one, and the claim every due host holds is taken before its state rows are
-    read, so a report that lands mid-tick is never judged against the copy of
-    the state it has already advanced.
+    one, and the claim a host holds is taken before its state rows are read, so a
+    report that lands mid-tick is never judged against the copy of the state it
+    has already advanced.
 
-    Flushes and **does not commit**: the caller — ``app.workers.evaluation``
-    through ``session_scope`` — owns the transaction.
+    The due hosts are judged in batches of :data:`SWEEP_BATCH_SIZE`, and each
+    batch **commits** before the next one is claimed: the ``FOR UPDATE`` locks a
+    batch takes are held for that batch alone, so an ingest evaluation for any
+    host waits for one batch rather than for the whole fleet's tick. No host in a
+    later batch holds an in-flight claim while an earlier batch runs, so a report
+    for it is evaluated normally. The caller's own commit afterwards is a no-op.
     """
     moment = _moment(now)
     host_ids_with_state = select(AlertRuleState.host_id).distinct()
@@ -1073,67 +1180,74 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
         due.append(host)
     if not due:
         return []
-    claimed: list[Host] = []
-    for host in due:
-        host_id = str(host.id)
-        if host_id in _in_flight:
-            logger.info(
-                "alert sweep skipped host %s: an evaluation for it is still running",
-                host_id,
-            )
-            continue
-        _in_flight.add(host_id)
-        claimed.append(host)
-    if not claimed:
-        return []
-    try:
-        # The claim is taken before the rows are read, not after: an ingest
-        # evaluation that ran between the read and the judgement would leave this
-        # tick judging a copy of the state it has already advanced, and the two
-        # could take the same transition twice.
-        due_ids = [str(host.id) for host in claimed]
-        rules = await _load_rules(session)
-        states = await _state_rows_for(session, due_ids)
-        instances = await _open_instances_for(session, due_ids)
-        transitions: list[Transition] = []
-        for host in claimed:
+    rules = await _load_rules(session, [str(host.id) for host in due])
+    transitions: list[Transition] = []
+    for start in range(0, len(due), SWEEP_BATCH_SIZE):
+        batch = due[start : start + SWEEP_BATCH_SIZE]
+        claimed: list[Host] = []
+        for host in batch:
             host_id = str(host.id)
-            host_states = states.get(host_id, {})
-            host_instances = instances.get(host_id, {})
-            for rule_id in sorted(host_states):
-                rule = rules.get(rule_id)
-                if rule is None:
-                    continue
-                effective = effective_rule(rule, _override_for(rule, host_id))
-                if not effective.enabled:
-                    continue
-                if (
-                    str(rule.metric) == Metric.process_present.value
-                    and not effective.target.strip()
-                ):
-                    logger.warning(_BLANK_TARGET_MESSAGE, rule_id, host_id)
-                    continue
-                rule_instances = host_instances.get(rule_id, {})
-                for target in sorted(host_states[rule_id]):
-                    state_row = host_states[rule_id][target]
-                    transition = await _advance(
-                        session,
-                        host=host,
-                        rule=rule,
-                        effective=effective,
-                        target=target,
-                        value=state_row.last_value,
-                        state_row=state_row,
-                        instance=rule_instances.get(target),
-                        moment=moment,
-                        advance=False,
-                    )
-                    if transition is not None:
-                        transitions.append(transition)
-        return transitions
-    finally:
-        for host in claimed:
-            _in_flight.discard(str(host.id))
+            if host_id in _in_flight:
+                logger.info(
+                    "alert sweep skipped host %s: an evaluation for it is still running",
+                    host_id,
+                )
+                continue
+            _in_flight.add(host_id)
+            claimed.append(host)
+        if not claimed:
+            continue
+        try:
+            # The claim is taken before the rows are read, not after: an ingest
+            # evaluation that ran between the read and the judgement would leave
+            # this tick judging a copy of the state it has already advanced, and
+            # the two could take the same transition twice.
+            batch_ids = [str(host.id) for host in claimed]
+            states = await _state_rows_for(session, batch_ids)
+            instances = await _open_instances_for(session, batch_ids)
+            for host in claimed:
+                host_id = str(host.id)
+                host_states = states.get(host_id, {})
+                host_instances = instances.get(host_id, {})
+                for rule_id in sorted(host_states):
+                    rule = rules.get(rule_id)
+                    if rule is None:
+                        continue
+                    effective = effective_rule(rule, _override_for(rule, host_id))
+                    if not effective.enabled:
+                        continue
+                    if (
+                        str(rule.metric) == Metric.process_present.value
+                        and not effective.target.strip()
+                    ):
+                        logger.warning(_BLANK_TARGET_MESSAGE, rule_id, host_id)
+                        continue
+                    rule_instances = host_instances.get(rule_id, {})
+                    for target in sorted(host_states[rule_id]):
+                        state_row = host_states[rule_id][target]
+                        transition = await _advance(
+                            session,
+                            host=host,
+                            rule=rule,
+                            effective=effective,
+                            target=target,
+                            value=state_row.last_value,
+                            state_row=state_row,
+                            instance=rule_instances.get(target),
+                            moment=moment,
+                            advance=False,
+                        )
+                        if transition is not None:
+                            transitions.append(transition)
+            await session.flush()
+            # Committing the batch releases its ``FOR UPDATE`` locks before the
+            # next batch's rows are read, so an ingest evaluation waits for one
+            # batch rather than for the whole fleet's tick.
+            await session.commit()
+        finally:
+            for host in claimed:
+                _in_flight.discard(str(host.id))
+    return transitions
 
 
 # ------------------------------------------------------------------- operator actions
@@ -1160,6 +1274,55 @@ async def _load_instance(session: AsyncSession, alert_id: int) -> AlertInstance:
             {"alert_id": alert_id},
         )
     return instance
+
+
+async def _instance_key(session: AsyncSession, alert_id: int) -> tuple[str, int, str]:
+    """Return the ``(host_id, rule_id, target)`` of ``alert_id`` without locking it.
+
+    :func:`resolve` needs the triple to lock the rule-state row before the
+    instance. Evaluation takes ``alert_rule_state`` locks first, ordered by their
+    whole key, and ``alert_instances`` locks second, ordered by id; a resolve
+    that took the instance first could deadlock against an evaluation holding
+    the state row while it waits for the instance. The read is plain — every
+    column of the key is immutable once inserted — and an unknown id is the same
+    404 :func:`_load_instance` raises.
+    """
+    row = (
+        await session.execute(
+            select(AlertInstance.host_id, AlertInstance.rule_id, AlertInstance.target).where(
+                AlertInstance.id == alert_id
+            )
+        )
+    ).first()
+    if row is None:
+        raise AppError(
+            ErrorCode.not_found,
+            _ALERT_NOT_FOUND_MESSAGE,
+            404,
+            {"alert_id": alert_id},
+        )
+    return str(row.host_id), int(row.rule_id), str(row.target)
+
+
+async def _lock_state_row(
+    session: AsyncSession, host_id: str, rule_id: int, target: str
+) -> AlertRuleState | None:
+    """Load the rule-state row of one ``(host, rule, target)`` triple under ``FOR UPDATE``.
+
+    ``None`` when the triple has no state row: a state row is only created by an
+    evaluation, so an operator resolving an instance that never had one leaves it
+    absent rather than inventing a zero count for it.
+    """
+    stmt = (
+        select(AlertRuleState)
+        .where(
+            AlertRuleState.host_id == host_id,
+            AlertRuleState.rule_id == rule_id,
+            AlertRuleState.target == target,
+        )
+        .with_for_update()
+    )
+    return (await session.execute(stmt)).scalars().first()
 
 
 async def _stored_state(
@@ -1285,21 +1448,34 @@ async def resolve(
     An unknown id is a 404 and an instance already resolved is a 409 conflict.
     The transition records ``alert_resolved`` with the acting user, sets
     ``resolved_at`` and announces the change; it sends nothing, because the
-    evaluation path is the only caller that enqueues notifications. Flushes and
-    **does not commit**: the route owns the transaction.
+    evaluation path is the only caller that enqueues notifications.
+
+    The rule-state row of the instance's ``(host_id, rule_id, target)`` is reset
+    to ``breach_count = 0`` and ``state = resolved`` in the same transaction: the
+    operator closed the incident, so a still-breaching rule has to count a fresh
+    consecutive sequence before it can fire again, instead of finding a stale
+    count past ``consecutive_breaches`` and opening a firing instance at once.
+    ``last_value`` keeps the last reading an evaluation stored, and an absent
+    state row stays absent. Flushes and **does not commit**: the route owns the
+    transaction.
     """
     moment = _moment(now)
     _check_note(note)
+    host_id, rule_id, target = await _instance_key(session, alert_id)
+    state_row = await _lock_state_row(session, host_id, rule_id, target)
     instance = await _load_instance(session, alert_id)
     await transition(
         session,
         instance,
         RESOLVED,
         actor=actor_id,
-        value=await _stored_value(session, instance),
+        value=None if state_row is None else state_row.last_value,
         note=note,
         now=moment,
     )
+    if state_row is not None:
+        state_row.breach_count = 0
+        state_row.state = RESOLVED
     return await _instance_read(session, instance)
 
 

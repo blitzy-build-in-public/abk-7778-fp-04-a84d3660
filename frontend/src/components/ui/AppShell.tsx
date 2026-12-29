@@ -5,8 +5,8 @@
  * `router.tsx` mounts this as the guarded layout element around its `<Outlet/>`
  * and passes the fleet-wide firing banner through `alertBanner`, so the shell
  * owns the one piece of chrome every signed-in screen shares: the primary
- * navigation, the shared host scope selector, the session block and the `<main>`
- * landmark.
+ * navigation, the shared host scope selector, the live-updates notice, the
+ * session block and the `<main>` landmark.
  *
  * What the shell gets right, and why:
  *
@@ -21,6 +21,26 @@
  * - **The logout control stays in place while the session resolves** and is
  *   disabled through the primitive's own `disabledReason`, so it explains itself
  *   instead of looking dead (plan 0.7.5).
+ * - **The host scope comes from the URL, and a pick is a navigation.** The
+ *   header's selector is controlled: its value is the host and section the
+ *   current pathname names, and choosing a host navigates to that host's route
+ *   rather than storing a selection no screen reads. The URL is therefore the
+ *   single source of truth for "which host is this screen about" — a refresh or
+ *   a shared link reopens the same host, and switching host from
+ *   `/hosts/<id>/terminal` keeps the section, landing on the new host's
+ *   terminal. Only the Host control renders in the header: the label filter and
+ *   the host search are controls the screens that apply them own
+ *   (`FleetOverviewPage` sends a label as `GET /hosts?label=` and filters its
+ *   own rows by the search term), so a header copy of either would be a field
+ *   whose value nothing consumes.
+ * - **The shell opens the one shared stream, so every screen can be told live
+ *   from stale.** `useStream()` connects while a session is signed in, and this
+ *   header renders what it reports — the first connect, a reconnect in
+ *   progress, a refused ticket, a socket the server closed for good, or an
+ *   overflow the server announced with `stream.lagged` — as one sentence beside
+ *   the session block. Screens keep only subscribing topics, and an operator on
+ *   any route can tell whether the numbers in front of them are pushed or
+ *   fallback-polled (plan 0.4.5, 0.7.5).
  *
  * Styling is inline `CSSProperties` built from `theme.ts` tokens only (plan
  * 0.6.5): no colour, length, radius, shadow or font literal is written here, and
@@ -33,16 +53,21 @@
  * `HostScopeSelector` is the one feature module this file imports. It is a
  * deliberate folder-level cycle (features/fleet imports `components/ui`
  * primitives), kept at module scope and used only at render time: the selector is
- * never re-implemented here, and `AlertBanner` arrives through the `alertBanner`
- * prop rather than an import so this file's dependency surface stays at the
- * primitives it renders.
+ * never re-implemented here — the shell supplies its controlled `value` and
+ * `onChange` — and `AlertBanner` arrives through the `alertBanner` prop rather
+ * than an import so this file's dependency surface stays at the primitives it
+ * renders. The host section names are mirrored rather than imported from
+ * `HostDetailPage` for the same reason (see {@link HOST_ROUTE_SECTIONS}).
  */
 import { useState } from 'react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
-import { NavLink } from 'react-router';
+import { NavLink, useLocation, useNavigate } from 'react-router';
 
 import { HostScopeSelector } from '../../features/fleet/HostScopeSelector';
+import type { FleetHostScope } from '../../features/fleet/HostScopeSelector';
 import { useAuth } from '../../hooks/useAuth';
+import { useStream } from '../../hooks/useStream';
+import type { StreamLagState, StreamStatus } from '../../hooks/useStream';
 import {
   colors,
   fonts,
@@ -136,6 +161,168 @@ const LINK_WEIGHT_ACTIVE = 600;
 
 /** The brand label is the one heavier heading in the sidebar. */
 const BRAND_WEIGHT = 600;
+
+/* ============================================================================
+ * Host scope derived from the location
+ * ========================================================================== */
+
+/** First segment of every host detail route: `/hosts/<id>[/<section>]`. */
+const HOST_ROUTE_ROOT = 'hosts';
+
+/**
+ * The six host sections, mirroring `TAB_SEGMENTS` in
+ * `features/host/HostDetailPage.tsx`, which is where they are declared. The list
+ * is repeated rather than imported because that module is the whole host screen
+ * — its queries, its tabs and their panels — and importing it would pull all of
+ * it into the shell's dependency surface.
+ *
+ * Drift is benign by construction: this set only decides whether a section
+ * survives a host switch, and a segment it does not know sends the operator to
+ * `/hosts/<id>`, which the route table serves as that host's index section — the
+ * same fallback `HostDetailPage` applies to a segment it does not recognise.
+ */
+const HOST_ROUTE_SECTIONS: ReadonlySet<string> = new Set([
+  'metrics',
+  'containers',
+  'services',
+  'logs',
+  'deployments',
+  'terminal',
+]);
+
+/** What the current pathname says about the host the operator is looking at. */
+interface HostLocationScope {
+  /** Decoded host id of `/hosts/<id>[/<section>]`, or `null` off a host route. */
+  readonly hostId: string | null;
+  /** The validated section segment, or `null` when the path names none. */
+  readonly section: string | null;
+}
+
+/**
+ * Decode one path segment. A hand-edited or truncated URL can carry a malformed
+ * escape (`%ZZ`), which `decodeURIComponent` throws on: an exception here would
+ * take the whole shell down mid-render, so the raw segment stands in instead —
+ * it is still the identity the path names.
+ */
+function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+/**
+ * The host scope the current pathname names. The URL is the only input, so a
+ * refresh, a shared link and a browser back step all show the host the path
+ * names and no component state can drift out of step with the screen below.
+ */
+function hostLocationScope(pathname: string): HostLocationScope {
+  const [root, rawHostId, rawSection] = pathname.split('/').filter((segment) => segment !== '');
+  if (root !== HOST_ROUTE_ROOT || rawHostId === undefined) {
+    return { hostId: null, section: null };
+  }
+  const decodedSection = rawSection === undefined ? null : decodePathSegment(rawSection);
+  return {
+    hostId: decodePathSegment(rawHostId),
+    section:
+      decodedSection !== null && HOST_ROUTE_SECTIONS.has(decodedSection) ? decodedSection : null,
+  };
+}
+
+/* ============================================================================
+ * Live-updates notice wording
+ * ========================================================================== */
+
+/** Shown while the first connection attempt is still minting its ticket. */
+const STREAM_CONNECTING_MESSAGE = 'Connecting live updates…';
+
+/** Shown while the socket is down and a backoff timer is pending. */
+const STREAM_RECONNECTING_MESSAGE = 'Live updates disconnected — reconnecting…';
+
+/**
+ * The floor of the stopped-stream wording: the hook explains every stop it
+ * causes itself, so this sentence only stands in if a stopped stream ever
+ * arrives without one.
+ */
+const STREAM_UNAVAILABLE_MESSAGE = 'Live updates are unavailable.';
+
+/**
+ * A `1000` close ends the socket for good — a logout or a revoked session — and
+ * the hook stops reconnecting, so the sentence names the only path back rather
+ * than promising a reconnect that will not come.
+ */
+const STREAM_STOPPED_MESSAGE = 'Live updates stopped — reload the page to reconnect.';
+
+/** What every overflow sentence opens with: the data on screen may be wrong. */
+const STREAM_STALE_PREFIX = 'View may be stale';
+
+/**
+ * The sentence for the server's `stream.lagged` report, or `null` while nothing
+ * has been dropped.
+ *
+ * A `stream.lagged` envelope carries the count the server dropped, so the
+ * operator sees the size of the gap rather than a generic warning. The hook
+ * still records an overflow whose `dropped` count was missing or not a finite
+ * number, so the count-less case says that updates were dropped without
+ * inventing a number for them.
+ */
+function lagNoticeMessage(lagged: StreamLagState): string | null {
+  if (lagged.count === 0) {
+    return null;
+  }
+  if (lagged.dropped > 0) {
+    const unit = lagged.dropped === 1 ? 'update' : 'updates';
+    return `${STREAM_STALE_PREFIX} — ${lagged.dropped} ${unit} dropped`;
+  }
+  return `${STREAM_STALE_PREFIX} — live updates were dropped`;
+}
+
+/**
+ * The one sentence the header shows about the shared stream, or `null` when the
+ * operator has nothing to be told: no session is signed in (idle), or the
+ * socket is open and has dropped nothing.
+ *
+ * The switch is exhaustive over `StreamStatus`, so a status the hook gains
+ * later fails to compile here rather than falling through to silence — a state
+ * the operator cannot see is exactly the silent failure this notice exists to
+ * prevent (plan 0.14.1).
+ */
+function streamNoticeMessage(
+  status: StreamStatus,
+  error: string | null,
+  lagged: StreamLagState,
+): string | null {
+  switch (status) {
+    case 'idle':
+      return null;
+    case 'connecting':
+      return STREAM_CONNECTING_MESSAGE;
+    case 'reconnecting':
+      return STREAM_RECONNECTING_MESSAGE;
+    case 'open': {
+      const lagNotice = lagNoticeMessage(lagged);
+      if (lagNotice !== null) {
+        return lagNotice;
+      }
+      // An open socket can still refuse a request: a subscribe past the
+      // connection's topic cap is recorded in `lastError` while the link stays
+      // up. It is shown rather than swallowed, because the screen that asked
+      // would otherwise believe it holds a subscription it never got.
+      return error;
+    }
+    case 'closed':
+      return STREAM_STOPPED_MESSAGE;
+    case 'error':
+      return error ?? STREAM_UNAVAILABLE_MESSAGE;
+    default: {
+      // The switch is exhaustive over the union, so a new stream status is a
+      // compile error until it has a sentence of its own.
+      const exhaustiveCheck: never = status;
+      return exhaustiveCheck;
+    }
+  }
+}
 
 /* ============================================================================
  * Styles — token references only (plan 0.6.5)
@@ -275,6 +462,19 @@ const EMAIL_STYLE: CSSProperties = {
 };
 
 /*
+ * The typography every one-line notice in the header shares. The session's own
+ * fault and the live-updates notice sit side by side in the same row, so they
+ * wrap identically and neither can push the header's flex row past the viewport.
+ */
+const HEADER_NOTICE_STYLE: CSSProperties = {
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  maxWidth: '100%',
+  overflowWrap: 'break-word',
+};
+
+/*
  * A refresh fault keeps the session signed in and records the sentence in
  * `lastError` (useAuth). It is shown inline here, in `colors.criticalText`: the
  * token file documents that tone as the readable critical tone on the dark
@@ -285,12 +485,33 @@ const EMAIL_STYLE: CSSProperties = {
  * `logout` here would end a session that is still valid.
  */
 const SESSION_ERROR_STYLE: CSSProperties = {
+  ...HEADER_NOTICE_STYLE,
   color: colors.criticalText,
-  fontFamily: fonts.body,
-  fontSize: fontSizes.xs,
-  lineHeight: lineHeight.normal,
-  maxWidth: '100%',
-  overflowWrap: 'break-word',
+};
+
+/*
+ * The live-updates notice while the stream is degraded — the first connect, a
+ * reconnect in flight, or an overflow the server reported. Live data is not
+ * arriving, so the tone is the readable warning tone: the token file documents
+ * `colors.warningText` as the warning tone for text on these dark surfaces
+ * (10.69:1 on `bg`, 8.76:1 on `surface`), where the status fill
+ * `colors.warning` measures 3.56:1 as text.
+ */
+const STREAM_DEGRADED_STYLE: CSSProperties = {
+  ...HEADER_NOTICE_STYLE,
+  color: colors.warningText,
+};
+
+/*
+ * The live-updates notice once the stream has stopped — a refused ticket, an
+ * expired session or a `1000` close: nothing more will arrive without the
+ * operator, so the tone is critical. `colors.criticalText` is the readable
+ * critical tone on these dark surfaces (5.29:1 on `surface`), where the status
+ * fill `colors.critical` measures 2.76:1 as text.
+ */
+const STREAM_STOPPED_STYLE: CSSProperties = {
+  ...HEADER_NOTICE_STYLE,
+  color: colors.criticalText,
 };
 
 /**
@@ -358,10 +579,18 @@ function SidebarLink({ to, label }: SidebarLinkProps): ReactElement {
 
 /**
  * The frame around every signed-in screen: the primary navigation, the shared
- * host scope selector, the session block, the fleet banner and `<main>`.
+ * host scope selector, the live-updates notice, the session block, the fleet
+ * banner and `<main>`.
  */
 export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactElement {
   const { status, user, logout, isAdmin, lastError } = useAuth();
+  const {
+    status: streamStatus,
+    lastError: streamError,
+    lagged: streamLagged,
+  } = useStream();
+  const location = useLocation();
+  const navigate = useNavigate();
   const [skipLinkVisible, setSkipLinkVisible] = useState(false);
 
   // Only an authenticated session has an identity to show: `user` can carry the
@@ -369,6 +598,32 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
   // and the shell must never paint a signed-out visitor as signed in.
   const signedInUser = status === 'authenticated' ? user : null;
   const authenticated = signedInUser !== null;
+
+  // The URL is the single source of truth for the host scope: the selector
+  // renders the host this path names and a pick is a navigation, so nothing
+  // here holds a selection that could disagree with the screen underneath.
+  const hostScope = hostLocationScope(location.pathname);
+
+  const handleHostScopeChange = (next: FleetHostScope): void => {
+    if (next.hostId === null) {
+      // "All hosts" is the fleet overview: no host route names a fleet-wide
+      // scope, so the picker returns to the root.
+      void navigate('/');
+      return;
+    }
+    const encodedHostId = encodeURIComponent(next.hostId);
+    // The section the operator is on travels with the host, so switching host
+    // from one host's Terminal tab lands on the next host's Terminal tab rather
+    // than back at its index section. An unknown section resolved to `null`
+    // above, and `/hosts/<id>` opens the host's index section.
+    void navigate(
+      hostScope.section === null
+        ? `/hosts/${encodedHostId}`
+        : `/hosts/${encodedHostId}/${hostScope.section}`,
+    );
+  };
+
+  const streamNotice = streamNoticeMessage(streamStatus, streamError, streamLagged);
 
   // Settings is hidden from a role that cannot open it rather than rendered as a
   // link the route guard would refuse (plan 0.7.5).
@@ -412,7 +667,22 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
 
       <div style={CONTENT_STYLE}>
         <header style={HEADER_STYLE}>
-          <HostScopeSelector compact />
+          {/*
+           * Only the Host control renders in the header. The label filter and
+           * the host search are applied by the screens that own them
+           * (`FleetOverviewPage` sends a label as `GET /hosts?label=` and
+           * filters its own rows by the search term), so a header copy of
+           * either would be a control whose value nothing consumes. The scope
+           * itself is controlled from the location: the picker renders the host
+           * the URL names, and a pick navigates.
+           */}
+          <HostScopeSelector
+            compact
+            showLabel={false}
+            showSearch={false}
+            value={{ hostId: hostScope.hostId, label: null, search: '' }}
+            onChange={handleHostScopeChange}
+          />
           <div style={HEADER_SPACER_STYLE} />
           <div style={SESSION_STYLE}>
             {status === 'unknown' ? (
@@ -437,6 +707,30 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
             {lastError === null ? null : (
               <span role="alert" style={SESSION_ERROR_STYLE}>
                 {lastError}
+              </span>
+            )}
+
+            {/*
+             * The shared stream's state, when there is something to say. Only
+             * the refused states — a rejected ticket, an expired session — are
+             * an alert: they will not recover on their own and the operator has
+             * to act. A connect, a reconnect in flight, an overflow the server
+             * reported and the clean close that follows a logout are announced
+             * politely, so a notice arriving mid-sentence does not interrupt.
+             * The tone follows how far the stream has fallen: critical once it
+             * has stopped, the readable warning tone while it is degraded.
+             */}
+            {streamNotice === null ? null : (
+              <span
+                role={streamStatus === 'error' ? 'alert' : 'status'}
+                aria-live={streamStatus === 'error' ? undefined : 'polite'}
+                style={
+                  streamStatus === 'error' || streamStatus === 'closed'
+                    ? STREAM_STOPPED_STYLE
+                    : STREAM_DEGRADED_STYLE
+                }
+              >
+                {streamNotice}
               </span>
             )}
 

@@ -16,6 +16,10 @@
  *   draft shows the field message and requests nothing.
  * - Retry a failed report from its panel, and retry all three from the
  *   page-level error state when every report failed.
+ * - Export the SLA table (`Export CSV`) — the report already on screen is
+ *   serialised to CSV in the browser and named from the report's window,
+ *   issuing no request; the control states why it is disabled while the report
+ *   failed, is still loading, or carries no host in scope.
  *
  * Two rules the cases pin beyond the actions themselves:
  *
@@ -27,7 +31,9 @@
  *
  * Every case installs its own fetch stub, renders inside a fresh query cache
  * and pins the clock to one fixed instant, so no cache entry, request or timer
- * outlives it (AAP 0.14.2).
+ * outlives it (AAP 0.14.2). The export cases additionally stub the two object
+ * URL functions and the anchor's `click` — jsdom implements none of them — and
+ * restore them in their own `afterEach`.
  */
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -78,6 +84,42 @@ const EMPTY_TIMELINE = 'No incidents in this window.';
 
 /** The SLA table's empty sentence (the `Table` primitive's `empty` prop). */
 const EMPTY_SLA = 'No hosts in scope for this window';
+
+/** The export action's visible text, and the label of the group it sits in. */
+const EXPORT_ACTION = 'Export CSV';
+const EXPORT_LABEL = 'Export';
+
+/**
+ * The three reasons the export states when it is unavailable, in the
+ * precedence the page applies: a failed report, a report in flight, then a
+ * report with no host in scope — the last the same sentence the table's empty
+ * surface prints.
+ */
+const EXPORT_FAILED_REASON = 'The SLA report could not be loaded';
+const EXPORT_LOADING_REASON = 'Waiting for the SLA report to load';
+const EXPORT_EMPTY_REASON = 'No hosts in scope for this window';
+
+/** The export's header row: the table's ten columns, in the table's own order. */
+const CSV_HEADER_LINE =
+  'Host,Available (duration),Total (duration),Downtime (duration),Availability (intervals),' +
+  'Incidents,MTTA (duration),MTTR (duration),Target,Reconciliation (samples)';
+
+/**
+ * The file the default fixtures export: the header, the fleet roll-up, then the
+ * hosts worst availability first, each record terminated with CRLF — the same
+ * order, figures and units the table renders.
+ */
+const EXPECTED_CSV =
+  `${CSV_HEADER_LINE}\r\n` +
+  'Fleet — time-weighted,1h 59m,2h,9s,99.88%,1,2m,10m,below target,not totalled\r\n' +
+  'web-1,59m 51s,1h,9s,99.75%,1,2m,10m,below target,120\r\n' +
+  'db-1,1h,1h,0s,100.00%,0,not measured,not measured,meets target,120\r\n';
+
+/** The filename those fixtures produce: both window bounds with punctuation dropped. */
+const EXPECTED_FILENAME = 'fleetview-sla-20260504T091530000Z-20260504T101530000Z.csv';
+
+/** A host name carrying both characters RFC 4180 quoting exists for. */
+const QUOTED_HOST_NAME = 'web, "edge" 1';
 
 /* ============================================================================
  * Display helpers — what the context line must read for a window and target
@@ -366,6 +408,84 @@ function slaPanel(): HTMLElement {
 /** The incident timeline panel. */
 function timelinePanel(): HTMLElement {
   return screen.getByRole('region', { name: 'Incident timeline' });
+}
+
+/* ============================================================================
+ * The download path — APIs jsdom does not implement
+ * ========================================================================== */
+
+/**
+ * `URL.createObjectURL` and `URL.revokeObjectURL` do not exist in jsdom, and a
+ * real anchor click would ask jsdom to navigate, which it refuses. The export
+ * cases install both statics and a `click` spy, and restore them afterwards.
+ */
+const ORIGINAL_CREATE_OBJECT_URL = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+const ORIGINAL_REVOKE_OBJECT_URL = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+
+/** What one case's download handed the browser. */
+interface DownloadCapture {
+  readonly blobs: Blob[];
+  readonly createdUrls: string[];
+  readonly revokedUrls: string[];
+  readonly anchorDownloads: string[];
+}
+
+/** Installs the download APIs for one case and returns what they capture. */
+function installDownloadCapture(): DownloadCapture {
+  const capture: DownloadCapture = {
+    blobs: [],
+    createdUrls: [],
+    revokedUrls: [],
+    anchorDownloads: [],
+  };
+  URL.createObjectURL = (blob: Blob): string => {
+    capture.blobs.push(blob);
+    const url = `blob:http://localhost/sla-export-${String(capture.blobs.length)}`;
+    capture.createdUrls.push(url);
+    return url;
+  };
+  URL.revokeObjectURL = (url: string): void => {
+    capture.revokedUrls.push(url);
+  };
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+    this: HTMLAnchorElement,
+  ): void {
+    capture.anchorDownloads.push(this.download);
+  });
+  return capture;
+}
+
+/** Puts `URL` and the anchor prototype back exactly as jsdom had them. */
+function uninstallDownloadCapture(): void {
+  if (ORIGINAL_CREATE_OBJECT_URL === undefined) {
+    Reflect.deleteProperty(URL, 'createObjectURL');
+  } else {
+    Object.defineProperty(URL, 'createObjectURL', ORIGINAL_CREATE_OBJECT_URL);
+  }
+  if (ORIGINAL_REVOKE_OBJECT_URL === undefined) {
+    Reflect.deleteProperty(URL, 'revokeObjectURL');
+  } else {
+    Object.defineProperty(URL, 'revokeObjectURL', ORIGINAL_REVOKE_OBJECT_URL);
+  }
+  vi.restoreAllMocks();
+}
+
+/** The one Blob the export created, throwing when it created none. */
+function exportedBlob(capture: DownloadCapture): Blob {
+  const blob = capture.blobs[0];
+  if (blob === undefined) {
+    throw new Error('expected the export action to create a Blob, saw none');
+  }
+  return blob;
+}
+
+/** The `download` name of the anchor the export clicked, throwing when it clicked none. */
+function exportedFilename(capture: DownloadCapture): string {
+  const download = capture.anchorDownloads[0];
+  if (download === undefined) {
+    throw new Error('expected the export action to click an anchor, saw none');
+  }
+  return download;
 }
 
 /* ============================================================================
@@ -906,5 +1026,149 @@ describe('UptimePage — an empty window', () => {
     expect(await within(timeline).findByText(EMPTY_TIMELINE)).toBeInTheDocument();
     expect(within(timeline).queryByRole('list')).toBeNull();
     expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+  });
+});
+
+/* ============================================================================
+ * The export action (plan 0.7.5: "export the table")
+ * ========================================================================== */
+
+describe('UptimePage — the SLA table export', () => {
+  let capture: DownloadCapture;
+
+  beforeEach(() => {
+    capture = installDownloadCapture();
+  });
+
+  afterEach(() => {
+    uninstallDownloadCapture();
+  });
+
+  /** The export slot's group: the visible "Export" label and the button beneath it. */
+  function exportSlot(): HTMLElement {
+    return screen.getByRole('group', { name: EXPORT_LABEL });
+  }
+
+  /** The export action itself. */
+  function exportButton(): HTMLElement {
+    return within(exportSlot()).getByRole('button', { name: EXPORT_ACTION });
+  }
+
+  /**
+   * Runs the object-URL revoke the export defers to the next tick, so no timer
+   * outlives the case and no callback runs after the stubs are restored.
+   */
+  async function runRevokeTimer(): Promise<void> {
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 0);
+      });
+    });
+  }
+
+  it('downloads the table on screen as CSV named from the report window', async () => {
+    const stub = installStub();
+    renderWithProviders(<UptimePage />);
+    const table = await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+
+    const button = exportButton();
+    expect(button).toBeEnabled();
+
+    fireEvent.click(button);
+
+    // The file is the table: the header row, the fleet roll-up, then the hosts
+    // worst availability first, every record terminated with CRLF.
+    const blob = exportedBlob(capture);
+    expect(blob.type).toBe('text/csv;charset=utf-8');
+    expect(await blob.text()).toBe(EXPECTED_CSV);
+
+    // The header row is the rendered table's own column headers, in order, so
+    // the file and the screen cannot state different columns.
+    const headerCells = within(table)
+      .getAllByRole('columnheader')
+      .map((cell) => cell.textContent);
+    expect(headerCells.join(',')).toBe(CSV_HEADER_LINE);
+
+    // The download is named from the report's window, and the object URL the
+    // click used is released on the tick after the click.
+    expect(exportedFilename(capture)).toBe(EXPECTED_FILENAME);
+    expect(capture.createdUrls).toHaveLength(1);
+    await runRevokeTimer();
+    expect(capture.revokedUrls).toEqual(capture.createdUrls);
+
+    // The rows were already on screen: the export asked the server for nothing.
+    expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+  });
+
+  it('is disabled with its reason while the SLA report is still loading', () => {
+    installStub({
+      'GET /api/v1/reports/sla': () => new Promise<StubResponse>(() => undefined),
+    });
+    renderWithProviders(<UptimePage />);
+
+    const button = exportButton();
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription(EXPORT_LOADING_REASON);
+    expect(within(exportSlot()).getByText(EXPORT_LOADING_REASON)).toBeInTheDocument();
+    expect(capture.blobs).toHaveLength(0);
+  });
+
+  it('is disabled with its reason when the report carries no host in scope', async () => {
+    installStub({
+      'GET /api/v1/reports/sla': (call) => ({
+        body: { ...slaReportFor(call), per_host: [], fleet: fleetRollup([]) },
+      }),
+    });
+    renderWithProviders(<UptimePage />);
+
+    // The table states the empty scope itself, and the export states why it has
+    // nothing to write.
+    await within(slaPanel()).findByText(EMPTY_SLA);
+    const button = exportButton();
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription(EXPORT_EMPTY_REASON);
+  });
+
+  it('is disabled with its reason when the SLA report failed to load', async () => {
+    installStub({
+      'GET /api/v1/reports/sla': () =>
+        errorEnvelope(500, 'internal_error', 'The SLA report is unavailable.'),
+    });
+    renderWithProviders(<UptimePage />);
+
+    await within(slaPanel()).findByRole('alert');
+    const button = exportButton();
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription(EXPORT_FAILED_REASON);
+
+    // A disabled export writes nothing, even when it is clicked.
+    fireEvent.click(button);
+    expect(capture.blobs).toHaveLength(0);
+  });
+
+  it('quotes a host name carrying a comma and a double quote per RFC 4180', async () => {
+    const quotedRow: SlaHostReport = { ...WEB_ROW, host_name: QUOTED_HOST_NAME };
+    installStub({
+      'GET /api/v1/reports/sla': (call) => ({
+        body: {
+          ...slaReportFor(call),
+          per_host: [quotedRow],
+          fleet: fleetRollup([quotedRow]),
+        },
+      }),
+    });
+    renderWithProviders(<UptimePage />);
+    await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+
+    fireEvent.click(exportButton());
+
+    expect(await exportedBlob(capture).text()).toBe(
+      `${CSV_HEADER_LINE}\r\n` +
+        'Fleet — time-weighted,59m 51s,1h,9s,99.75%,1,2m,10m,below target,not totalled\r\n' +
+        `"web, ""edge"" 1",59m 51s,1h,9s,99.75%,1,2m,10m,below target,120\r\n`,
+    );
+    await runRevokeTimer();
   });
 });

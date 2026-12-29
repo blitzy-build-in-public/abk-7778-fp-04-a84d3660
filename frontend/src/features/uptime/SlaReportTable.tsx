@@ -28,6 +28,14 @@
  * sentence and the retry handler down. Nothing here polls, subscribes or talks
  * to a socket: the SLA report is per-query by design (AAP 0.4.5).
  *
+ * The table is also the screen's export projection. `slaReportCsv` serialises
+ * the report as RFC 4180 CSV from the very rows and figures the cells render —
+ * the fleet roll-up first, then each host worst availability first — so the
+ * file and the screen cannot state different rows, figures or units, and
+ * `slaCsvFilename` names the download from the report's window. `UptimePage`
+ * owns the control that downloads it, and nothing is exported from the server:
+ * the rows are already here.
+ *
  * Four states, in order of precedence: a failed request, a first load with no
  * report yet, a report whose `per_host` is empty (through the `Table`
  * primitive's own empty surface, so the table never shows an empty body), and
@@ -35,9 +43,11 @@
  * visible rather than blanking them.
  *
  * Every colour, spacing, font size and line height comes from `theme.ts`
- * (AAP 0.6.5); this file writes no design literal of its own and no raw
- * table, button, input or select element — those live in the UI
- * primitives under `components/ui/`.
+ * (AAP 0.6.5), and this file writes no raw table, button, input or select
+ * element — those live in the UI primitives under `components/ui/`. The one
+ * design value it carries is the font weight `FLEET_LABEL_STYLE` gives the fleet
+ * row's name, annotated there as a `DESIGN_SYSTEM_GAP` because `theme.ts`
+ * exports no font-weight token.
  */
 import type { CSSProperties, ReactElement } from 'react';
 import { useMemo } from 'react';
@@ -118,6 +128,14 @@ const NOT_AVAILABLE_LABEL = 'not available';
  */
 const NOT_TOTALLED_LABEL = 'not totalled — a per-host cross-check only';
 
+/**
+ * The fleet row's reconciliation text in the CSV projection. The cell on screen
+ * draws a muted `—` explained by `NOT_TOTALLED_LABEL`; a CSV cell carries no
+ * accessible name, so the file states the verdict itself, and still emits no
+ * total: the count is per host by construction and is never summed (AAP 0.4.4).
+ */
+const CSV_NOT_TOTALLED = 'not totalled';
+
 /** Target verdict labels, passed to `StatusBadge` which draws them in its status tone. */
 const MEETS_TARGET_LABEL = 'meets target';
 const BELOW_TARGET_LABEL = 'below target';
@@ -185,16 +203,6 @@ function figuresOf(row: SlaRow): SlaFigures {
  * Styles — every value is a `theme.ts` token (AAP 0.6.5)
  * ========================================================================== */
 
-/**
- * The table's scroll region: ten columns cannot always fit the card's width, so
- * the table scrolls inside the panel instead of widening the page. `auto` is a
- * keyword, not a design value.
- */
-const REGION_STYLE: CSSProperties = {
-  minWidth: 0,
-  overflowX: 'auto',
-};
-
 /** A cell holding a value over a muted detail line, e.g. downtime and its minutes. */
 const STACK_STYLE: CSSProperties = {
   display: 'flex',
@@ -223,6 +231,11 @@ const MUTED_DETAIL_STYLE: CSSProperties = {
  * The fleet row's name: muted, in the body stack, and weighted so the first row
  * reads as the aggregate rather than as another host's name while staying
  * distinguishable at a glance.
+ *
+ * DESIGN_SYSTEM_GAP: plan 0.6.5 keeps font values out of components, and
+ * `theme.ts` exports no font-weight token, so the weight below cannot be
+ * referenced. `600` is the deliberate local weight for the fleet row's name —
+ * the same value `AppShell` names for its active link and its brand label.
  */
 const FLEET_LABEL_STYLE: CSSProperties = {
   color: colors.textMuted,
@@ -338,15 +351,34 @@ function renderDowntimeCell(row: SlaRow): ReactElement {
 }
 
 /**
- * MTTA and MTTR share one rule: a measured duration, or the words "not
- * measured" when the report carries `null`. Zero seconds is deliberately never
- * substituted — it would claim an instant acknowledgement nobody performed.
+ * MTTA and MTTR share one rule, for the table cell and the CSV projection
+ * alike: a measured duration, or the words "not measured" when the report
+ * carries `null`. Zero seconds is deliberately never substituted — it would
+ * claim an instant acknowledgement nobody performed.
  */
+function meanTimeText(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined) {
+    return NOT_MEASURED;
+  }
+  return formatDurationSeconds(seconds);
+}
+
+/** The MTTA/MTTR cell: the measured duration in tabular figures, or the muted words. */
 function renderMeanTimeCell(seconds: number | null | undefined): ReactElement {
   if (seconds === null || seconds === undefined) {
-    return <span style={MUTED_DETAIL_STYLE}>{NOT_MEASURED}</span>;
+    return <span style={MUTED_DETAIL_STYLE}>{meanTimeText(seconds)}</span>;
   }
-  return renderFigure(formatDurationSeconds(seconds));
+  return renderFigure(meanTimeText(seconds));
+}
+
+/**
+ * Whether a row meets the report's target. This is the one comparison the
+ * target column and the CSV projection both make, so neither can judge a host
+ * differently: a non-finite percentage never meets a target.
+ */
+function isMeetingTarget(row: SlaRow, target: number): boolean {
+  const percent = figuresOf(row).availability_percent;
+  return Number.isFinite(percent) && percent >= target;
 }
 
 /**
@@ -357,8 +389,7 @@ function renderMeanTimeCell(seconds: number | null | undefined): ReactElement {
  * the fleet's `hosts_below_target` are judged by the identical rule.
  */
 function renderTargetCell(row: SlaRow, target: number): ReactElement {
-  const percent = figuresOf(row).availability_percent;
-  const meetsTarget = Number.isFinite(percent) && percent >= target;
+  const meetsTarget = isMeetingTarget(row, target);
   return (
     <StatusBadge
       tone={meetsTarget ? 'up' : 'warning'}
@@ -396,11 +427,20 @@ function renderReconciliationCell(row: SlaRow): ReactElement {
  * ========================================================================== */
 
 /**
+ * The text of a column's heading: its name, followed by its unit in
+ * parentheses when it has one. Shared with the CSV projection's header row, so
+ * the file and the screen qualify a column the same way.
+ */
+function columnLabel(name: string, unit?: string): string {
+  return unit === undefined ? name : `${name} (${unit})`;
+}
+
+/**
  * A column header: the column's name followed by its unit, allowed to wrap onto
  * a second line so the table stays inside the panel (see HEADER_WRAP_STYLE).
  */
 function header(name: string, unit?: string): ReactElement {
-  return <span style={HEADER_WRAP_STYLE}>{unit === undefined ? name : `${name} (${unit})`}</span>;
+  return <span style={HEADER_WRAP_STYLE}>{columnLabel(name, unit)}</span>;
 }
 
 /**
@@ -521,6 +561,121 @@ function rowKeyOf(row: SlaRow): string {
 }
 
 /* ============================================================================
+ * CSV projection — the table on screen as the file UptimePage downloads
+ * ========================================================================== */
+
+/**
+ * One CSV field per RFC 4180: double-quoted only when it carries a comma, a
+ * double quote or a line break, with every inner quote doubled. A field that
+ * needs none of that is written bare, so a host name and a duration read in a
+ * text editor exactly as they read on screen.
+ */
+function csvField(value: string): string {
+  if (!/[\r\n",]/.test(value)) {
+    return value;
+  }
+  return `"${value.replace(/"/g, '""')}"`;
+}
+
+/** One CSV record: its escaped fields joined by commas and terminated with CRLF (RFC 4180). */
+function csvRecord(fields: readonly string[]): string {
+  return `${fields.map(csvField).join(',')}\r\n`;
+}
+
+/**
+ * The CSV projection's header row: the ten columns `buildColumns` declares, in
+ * the same order and with the same unit qualifiers. `columnLabel` formats both,
+ * so the file cannot head a column differently from the screen.
+ */
+const CSV_HEADER_FIELDS: readonly string[] = [
+  columnLabel('Host'),
+  columnLabel('Available', 'duration'),
+  columnLabel('Total', 'duration'),
+  columnLabel('Downtime', 'duration'),
+  columnLabel('Availability', 'intervals'),
+  columnLabel('Incidents'),
+  columnLabel('MTTA', 'duration'),
+  columnLabel('MTTR', 'duration'),
+  columnLabel('Target'),
+  columnLabel('Reconciliation', 'samples'),
+];
+
+/**
+ * The reconciliation column's CSV text: the count for a host, and the words the
+ * screen's own gap labels carry when the store did not answer or the row is the
+ * fleet roll-up, which is never totalled. The cells draw a muted `—` explained
+ * through `title` and `aria-label`; a CSV cell holds no such affordance, so the
+ * file states the words.
+ */
+function reconciliationText(row: SlaRow): string {
+  if (row.kind === 'fleet') {
+    return CSV_NOT_TOTALLED;
+  }
+  const count = row.host.reconciled_sample_count;
+  if (count === null || count === undefined || !Number.isFinite(count)) {
+    return NOT_AVAILABLE_LABEL;
+  }
+  return formatCount(count);
+}
+
+/**
+ * One CSV record's fields: the figures the table renders for that row, in the
+ * table's column order. The fleet row names itself with `FLEET_LABEL`, exactly
+ * as its host cell does.
+ */
+function csvRowFields(row: SlaRow, target: number): string[] {
+  const figures = figuresOf(row);
+  return [
+    row.kind === 'fleet' ? FLEET_LABEL : row.host.host_name,
+    formatDurationSeconds(figures.available_seconds),
+    formatDurationSeconds(figures.total_seconds),
+    formatDurationSeconds(figures.downtime_seconds),
+    formatPercent(figures.availability_percent),
+    formatCount(figures.incident_count),
+    meanTimeText(figures.mtta_seconds),
+    meanTimeText(figures.mttr_seconds),
+    isMeetingTarget(row, target) ? MEETS_TARGET_LABEL : BELOW_TARGET_LABEL,
+    reconciliationText(row),
+  ];
+}
+
+/**
+ * The SLA report as the CSV file `UptimePage`'s export action downloads: the
+ * table already on screen, serialised in the browser.
+ *
+ * Every record comes from the same `buildRows` and `figuresOf` the cells use —
+ * the fleet roll-up first, then each host worst availability first — so the
+ * file and the screen cannot disagree. A report with no host in scope yields
+ * the header row alone, and `UptimePage` disables the export for that case. No
+ * request is made and no endpoint is involved: the rows are already here.
+ */
+export function slaReportCsv(report: SlaReportResponse): string {
+  const records = [csvRecord(CSV_HEADER_FIELDS)];
+  for (const row of buildRows(report.per_host, report.fleet)) {
+    records.push(csvRecord(csvRowFields(row, report.target)));
+  }
+  return records.join('');
+}
+
+/** A window bound reduced to the characters a filename carries plainly. */
+function compactWindowBound(bound: string): string {
+  return bound.replace(/[^0-9A-Za-z]/g, '');
+}
+
+/**
+ * The download's filename, taken from the window the report covers:
+ * `fleetview-sla-20260504T091530000Z-20260504T101530000Z.csv`. Every
+ * non-alphanumeric character of each ISO bound is dropped, so the name stays
+ * valid on every filesystem, keeps the window in one glance, and sorts
+ * chronologically.
+ */
+export function slaCsvFilename(report: SlaReportResponse): string {
+  const from = compactWindowBound(report.window.from);
+  const to = compactWindowBound(report.window.to);
+  return `fleetview-sla-${from}-${to}.csv`;
+}
+
+/* ============================================================================
  * The table
  * ========================================================================== */
 
@@ -556,13 +711,20 @@ export function SlaReportTable(props: SlaReportTableProps): ReactElement {
     );
   } else {
     body = (
-      <div style={REGION_STYLE} aria-busy={loading ? true : undefined}>
+      // Not a scroll container: the `Table` primitive owns the focusable
+      // horizontal scroll region (`components/ui/Table.tsx`), and an ancestor
+      // with `overflow-x: auto` would be a second scroller that clips that
+      // region's own focus ring — so this wrapper sets no style at all. It
+      // carries `aria-busy` and nothing else, because the primitive takes no
+      // busy prop and its loading row is deliberately suppressed while rows
+      // exist (`loading={loading && !hasRows}`).
+      <div aria-busy={loading ? true : undefined}>
         <Table<SlaRow>
           columns={view.columns}
           rows={view.rows}
           rowKey={rowKeyOf}
           // The report on screen carries its own in-flight affordance — the
-          // region's `aria-busy` and the header's `Updating…` note — so the
+          // `aria-busy` above and the header's `Updating…` note — so the
           // primitive's loading row is suppressed while rows exist and
           // `loading` is passed only when there is nothing to show yet.
           loading={loading && !hasRows}

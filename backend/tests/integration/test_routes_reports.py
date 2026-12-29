@@ -14,6 +14,9 @@ The seeded scenario (all instants fixed, never the wall clock):
   so its 3000-second window holds 900 available seconds.
 * Three alert instances: two on ``web-1`` (one resolved, one acknowledged inside the
   window) and one firing on ``web-2`` with a ``/var/lib`` target and no acknowledgement.
+  They cover 3900 seconds of ``web-1``'s window and 2400 of ``web-2``'s, so the
+  alert-instance-derived ``incident_downtime_seconds`` is 6300 seconds fleet-wide beside
+  the 2700 seconds of interval-derived ``downtime_seconds``.
 * Alert events including one before the window, one exactly at the exclusive window end
   and firing events carrying a value that must never reach a summary.
 * A failed deploy and a failed rollback inside the window, plus a succeeded deploy and a
@@ -136,10 +139,12 @@ class _Seeded:
 
 
 class _FakeInfluxStore:
-    """A store double answering each host's reconciliation query from prepared records.
+    """A store double answering the report's one grouped reconciliation query.
 
-    ``records`` maps a host id to the records its query returns; ``failure``, when set, is
-    raised by every query, which is how the ``storage_unavailable`` path is exercised;
+    ``records`` maps a host id to the records the grouped query returns for it, each
+    carrying its host id in the ``host_id`` column as InfluxDB's grouping returns it, and a
+    query answers every host whose id rides in its filter set. ``failure``, when set, is
+    raised by the query, which is how the ``storage_unavailable`` path is exercised;
     ``answering`` is what ``ping`` reports, which is how the path where the store does not
     answer its probe at all is exercised.
     """
@@ -159,8 +164,12 @@ class _FakeInfluxStore:
         self.queries.append(flux)
         if self.failure is not None:
             raise self.failure
-        host_id = next((key for key in self.records if key in flux), None)
-        return list(self.records.get(host_id, [])) if host_id is not None else []
+        return [
+            record
+            for host_id, records in self.records.items()
+            if f'"{host_id}"' in flux
+            for record in records
+        ]
 
 
 @pytest.fixture(autouse=True)
@@ -505,6 +514,7 @@ async def test_report_returns_the_seeded_numbers_timeline_and_window(
         "availability_percent": pytest.approx(3000.0 / 3600.0 * 100.0),
         "downtime_seconds": pytest.approx(600.0),
         "incident_count": 2,
+        "incident_downtime_seconds": pytest.approx(3900.0),
         "mtta_seconds": pytest.approx(750.0),
         "mttr_seconds": pytest.approx(1800.0),
         "reconciled_sample_count": 0,
@@ -518,6 +528,7 @@ async def test_report_returns_the_seeded_numbers_timeline_and_window(
         "availability_percent": pytest.approx(30.0),
         "downtime_seconds": pytest.approx(2100.0),
         "incident_count": 1,
+        "incident_downtime_seconds": pytest.approx(2400.0),
         "mtta_seconds": None,
         "mttr_seconds": None,
         "reconciled_sample_count": 0,
@@ -530,6 +541,7 @@ async def test_report_returns_the_seeded_numbers_timeline_and_window(
         "availability_percent": pytest.approx(3900.0 / 6600.0 * 100.0),
         "downtime_seconds": pytest.approx(2700.0),
         "incident_count": 3,
+        "incident_downtime_seconds": pytest.approx(6300.0),
         "host_count": 2,
         "hosts_below_target": 1,
         "mtta_seconds": pytest.approx(750.0),
@@ -780,7 +792,7 @@ async def test_unavailable_store_leaves_the_reconciliation_null(
     web1 = body["per_host"][0]
     assert web1["available_seconds"] == pytest.approx(3000.0)
     assert web1["availability_percent"] == pytest.approx(3000.0 / 3600.0 * 100.0)
-    assert len(influx_store.queries) == 2
+    assert len(influx_store.queries) == 1
 
 
 async def test_store_that_does_not_answer_its_ping_is_never_queried(
@@ -810,8 +822,11 @@ async def test_store_that_does_not_answer_its_ping_is_never_queried(
 async def test_store_count_records_become_the_reconciled_sample_count(
     seeded: _Seeded, influx_store: _FakeInfluxStore
 ) -> None:
-    influx_store.records[seeded.web1_id] = [{"_value": 2.0}, {"_value": 3.0}]
-    influx_store.records[seeded.web2_id] = [{"_value": 4.0}]
+    influx_store.records[seeded.web1_id] = [
+        {"host_id": seeded.web1_id, "_value": 2.0},
+        {"host_id": seeded.web1_id, "_value": 3.0},
+    ]
+    influx_store.records[seeded.web2_id] = [{"host_id": seeded.web2_id, "_value": 4.0}]
     app = _build_app(seeded.session)
 
     response = await _get(
@@ -827,4 +842,8 @@ async def test_store_count_records_become_the_reconciled_sample_count(
     # The reconciliation sits beside the contractual figure and never replaces it.
     assert body["per_host"][0]["availability_percent"] == pytest.approx(3000.0 / 3600.0 * 100.0)
     assert body["per_host"][1]["availability_percent"] == pytest.approx(30.0)
-    assert len(influx_store.queries) == 2
+    # One grouped query answers the whole report and names both hosts.
+    assert len(influx_store.queries) == 1
+    query = influx_store.queries[0]
+    assert f'contains(value: r.host_id, set: ["{seeded.web1_id}", "{seeded.web2_id}"])' in query
+    assert 'group(columns: ["host_id"])' in query

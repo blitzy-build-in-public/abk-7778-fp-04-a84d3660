@@ -3,10 +3,13 @@
  * free-text host search, rendered by the app shell header and by every screen
  * that needs a host scope (plan 0.7.1, 0.7.5).
  *
- * The props are a cross-folder contract: the app shell renders
- * `<HostScopeSelector />` with no props, while the uptime screen and the deploy
- * form pass `value` and `onChange` to pick a host. Both modes therefore work
- * from the same component:
+ * The props are a cross-folder contract: the app shell renders the host picker
+ * only — controlled from the URL, with `showLabel={false}` and
+ * `showSearch={false}`, because a label filter and a host search belong to the
+ * screens that apply them — while the fleet overview, the uptime screen and the
+ * deploy form pass `value` and `onChange` to pick a host and, where the screen
+ * consumes them, a label and a search term. Both modes therefore work from the
+ * same component:
  *
  * - Uncontrolled (no `value`): the scope lives in this component's own state.
  * - Controlled (`value`): the selector renders from `value` and never from the

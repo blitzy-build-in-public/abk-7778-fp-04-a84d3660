@@ -20,7 +20,10 @@ width to ``total_seconds`` — so ``availability_percent`` stays the time-weight
 figure and can never exceed 100 %. Every interval is clipped to the window, and a window
 wider than the 400-day retention of ``host_status_events`` is refused with
 ``invalid_range`` rather than answered with a partial history that reads as complete
-availability.
+availability. The answer carries at most :data:`app.services.uptime.MAX_INTERVALS`
+intervals: a window holding more is refused with the same ``invalid_range`` rather than
+truncated, because a shortened list would understate availability while the totals summed
+from it disagreed with the truth the table holds.
 
 ``GET /api/v1/incidents``
 -------------------------
@@ -128,8 +131,9 @@ def _refuse_wide_window(start: datetime, stop: datetime) -> None:
         422: {
             "model": ErrorEnvelope,
             "description": (
-                "The window is inverted, unparseable or wider than the 400-day retention "
-                "of the availability intervals."
+                "The window is inverted, unparseable, wider than the 400-day retention "
+                "of the availability intervals or holds more intervals than one "
+                "response carries."
             ),
         },
     },
@@ -164,10 +168,12 @@ async def read_uptime(
     The rows and the totals both come from ``app.services.uptime`` — the module that owns
     ``host_status_events`` — and the totals are taken from the very rows the list carries,
     so one read of the window answers both halves of the response and the figures cannot
-    describe a different interval set from the list beside them. An empty interval list is
-    never an error: a host that has not reported yet (or a window before it was enrolled)
-    answers ``200`` with ``intervals: []`` and its totals, and the dashboard says "no
-    availability data" rather than showing downtime.
+    describe a different interval set from the list beside them. A window holding more than
+    :data:`app.services.uptime.MAX_INTERVALS` intervals is refused ``422 invalid_range``
+    rather than truncated, so an accepted answer always carries every interval of its
+    window. An empty interval list is never an error: a host that has not reported yet (or
+    a window before it was enrolled) answers ``200`` with ``intervals: []`` and its totals,
+    and the dashboard says "no availability data" rather than showing downtime.
     """
     start, stop = parse_window(from_, to)
     scope = _filter_value(host_id)

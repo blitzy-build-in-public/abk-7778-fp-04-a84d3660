@@ -445,6 +445,20 @@ An alert instance (`GET /api/v1/alerts`, `{instance}`) is `AlertInstance`
 `POST /alerts/{id}/silence` takes `{until, reason}`: `until` must be in the future and
 `reason` is stored in `silence_reason`. `ack` and `resolve` take an optional `{note?}`.
 
+Every alert transition appends an `alert_events` row — `alert_firing`,
+`alert_acknowledged`, `alert_resolved` or `alert_silenced`, carrying its type, value, actor
+and timestamp — and those rows plus `host_status_events` are the incident timeline
+(plan 0.4.6). The one stated exemption is the opening of a `pending` instance on the first
+breaching evaluation: it writes no `alert_events` row and is announced on the `alerts` topic
+by the `alert.state` envelope alone, because the incident vocabulary `IncidentKind`
+(`app.schemas.reports.IncidentKind`, the `kind` values listed under [Uptime, SLA reports and
+incidents](#uptime-sla-reports-and-incidents)) has no `pending` member, and a pending row
+would put a value outside that vocabulary into the timeline for a single-sample spike that
+never fired. The instance is visible on `GET /api/v1/alerts` from its opening, with `state`
+`pending`, and its `alert_firing` row is written when the breach count promotes it to
+`firing`; a pending instance closed by recovery or by a manual resolve records its
+`alert_resolved` row like any other open instance.
+
 ### Services
 
 `GET /api/v1/services` answers `[{service, status, last_check}]`
@@ -543,6 +557,14 @@ restart a service twice, and no request id is stored on the `deployments` row.
   `availability_percent` — always all four keys; `availability_percent` is
   `up_seconds / total_seconds * 100`, and `100.0` when `total_seconds` is zero.
 
+The interval list is a flat array with no pagination, so one answer carries at most
+`app.services.uptime.MAX_INTERVALS` (5,000) intervals: a window holding more — a fleet
+whose hosts flapped across the 400-day retention — is refused `422 invalid_range` with
+`details: {"max_intervals": 5000}` rather than truncated, because a shortened list would
+understate availability while the totals summed from it agreed with the shortened list. An
+accepted answer therefore always carries every interval of its window and the totals beside
+them describe the same rows.
+
 `GET /api/v1/reports/sla` answers `SlaReportResponse`
 (`app.schemas.reports.SlaReportResponse`; TS `SlaReportResponse`) — `{per_host, fleet,
 incidents, window, target}`. `window` is the required closed `SlaWindow`
@@ -551,17 +573,21 @@ incidents, window, target}`. `window` is the required closed `SlaWindow`
 [Additive contract members](#additive-contract-members).
 
 A `SlaHostReport` row is `{host_id, host_name, available_seconds, total_seconds,
-downtime_seconds, availability_percent, incident_count, mtta_seconds, mttr_seconds,
-reconciled_sample_count, meets_target}`: availability is interval-derived from
-`host_status_events`; `total_seconds` is the window clipped to the host's `registered_at`;
-`mtta_seconds` and `mttr_seconds` are `null` when nothing was acknowledged or resolved in
-the window (never `0`); `reconciled_sample_count` is the optional InfluxDB `count()` of
-`cpu` points at 1 h resolution, `null` when the store is unavailable, shown beside the
-contractual figure and never in its place; `meets_target` compares
-`availability_percent` with the report's `target`. `SlaFleetReport` is
-`{available_seconds, total_seconds, downtime_seconds, availability_percent,
-incident_count, host_count, hosts_below_target, mtta_seconds, mttr_seconds}`, its
-availability time-weighted rather than a mean of percentages.
+downtime_seconds, availability_percent, incident_count, incident_downtime_seconds,
+mtta_seconds, mttr_seconds, reconciled_sample_count, meets_target}`: availability is
+interval-derived from `host_status_events`; `total_seconds` is the window clipped to the
+host's `registered_at`; `downtime_seconds` is the rest of the window (the contractual
+figure, §0.4.4) and `incident_downtime_seconds` is the alert-instance-derived downtime
+published beside it (§0.4.6) — the seconds each `alert_instances` row overlapping the
+window covers inside it, `0.0` for a host down with no alert instance; `mtta_seconds` and
+`mttr_seconds` are `null` when nothing was acknowledged or resolved in the window (never
+`0`); `reconciled_sample_count` is the optional InfluxDB `count()` of `cpu` points at 1 h
+resolution, `null` when the store is unavailable, shown beside the contractual figure and
+never in its place; `meets_target` compares `availability_percent` with the report's
+`target`. `SlaFleetReport` is `{available_seconds, total_seconds, downtime_seconds,
+availability_percent, incident_count, incident_downtime_seconds, host_count,
+hosts_below_target, mtta_seconds, mttr_seconds}`, its availability time-weighted rather
+than a mean of percentages and both of its downtime figures sums of the per-host rows.
 
 An incident row (`GET /api/v1/incidents` and `SlaReportResponse.incidents`) is
 `IncidentRead` (`app.schemas.reports.IncidentRead`; TS `Incident`):
@@ -635,6 +661,7 @@ mirror).
 | 20 | `AlertInstance.value` | `number \| null` | `app.schemas.alerts.AlertInstanceRead` · TS `AlertInstance` | `alert_rule_state.last_value` is the only stored copy — `alert_instances` has no `value` column — and the service fills the instance's `value` from it: the breaching value while the alert is open, `null` when the instance was resolved and the state row has moved on to a later evaluation. Kept because the plan's alert shape and the dashboard type carry the observed value (§0.4.6, §0.10.2) |
 | 21 | `ContainerLogFrame.dropped` | `integer \| null`, default `null` | `app.schemas.containers.ContainerLogFrame` · TS `ContainerLogFrame` | Additive to the plan's `{type: "log", line}` frame shape (§0.7.3). The "N lines dropped" notice the plan's backpressure rule requires (§0.4.5): a `log` frame carrying `dropped` and no `line`, emitted ahead of the next line — or of the `end` frame — for the lines the host stream's bounded queue discarded while the browser was paused, mirroring `LogTailFrame.dropped` on `WS /api/v1/logs/tail`. `ContainerLogDrawer` adds the count to the tally its notice renders for the lines its own buffer trim discarded, so one notice accounts for both; an `end` frame excludes the member |
 | 22 | `AlertInstance.breach_count` | `integer \| null` | `app.schemas.alerts.AlertInstanceRead` · TS `AlertInstance` | `alert_rule_state.breach_count` is the only stored copy — `alert_instances` has no `breach_count` column — and the service fills the instance's `breach_count` from it: the consecutive breaching evaluations the evaluator counted for the instance's `(host_id, rule_id, target)` triple while the alert is open (§0.4.6, §0.7.2), `null` when the instance was resolved — recovery resets the count to 0 — or when no state row exists, never a fabricated `0`. Kept because the alert queue shows a per-instance breach count and the dashboard type carries the member beside `value` |
+| 23 | `SlaHostReport.incident_downtime_seconds` and `SlaFleetReport.incident_downtime_seconds` | number, default `0.0` | `app.schemas.reports.SlaHostReport`, `app.schemas.reports.SlaFleetReport` · backend-only: no dashboard type carries it | Additive to the plan's SLA report shape. §0.4.6 derives the report's downtime "from `alert_instances` overlapping the window", while the contractual `downtime_seconds` stays interval-derived (§0.4.4: contractual uptime is computed from `host_status_events`, and a host down with a silenced or absent alert still counts its downtime). This carries the alert-instance-derived figure beside it: per host, the seconds each overlapping instance covers inside the window (`started_at` to `resolved_at` or the window end, clipped at both ends); on the fleet row, the sum of the per-host figures. Backend-only — the dashboard type is not changed and the screen keeps rendering `downtime_seconds` |
 
 ### Notes on individual members
 

@@ -24,14 +24,21 @@ What the suite pins:
   MTTA/MTTR are means over the acknowledgement and resolution instants inside the window
   (clamped at zero, rounded to whole seconds) and each is ``None`` — never ``0.0`` — when
   nothing was measured.
+* **The incident-derived downtime.** ``incident_downtime_seconds`` is the seconds each
+  overlapping alert instance covers inside the window — clipped at both ends and counted to
+  the window end while unresolved — summed per host and rolled up across the fleet, while
+  the contractual ``downtime_seconds`` stays interval-derived so a host down with no alert
+  instance still reports its downtime minutes and zero incidents.
 * **The fleet roll-up.** Availability is time-weighted and the two response-time means are
   pooled over every incident of the selected hosts, not averaged from the per-host means.
-* **The reconciliation.** Records are summed from ``.values`` (a ``FluxRecord`` shape) and
-  from plain mappings alike, a host with no record reports ``0``, a
-  ``storage_unavailable`` store leaves that host's figure ``None`` with one warning and
-  never fails the report or replaces the contractual availability, any other failure
-  propagates, a store that does not answer its ping is asked nothing at all, and an empty
-  selection issues no query at all.
+* **The reconciliation.** One grouped query answers the whole report and every record names
+  its host in the ``host_id`` column; records are summed from ``.values`` (a ``FluxRecord``
+  shape) and from plain mappings alike, a host with no record reports ``0``, a record whose
+  value is null, non-numeric or non-finite or whose ``host_id`` is missing or outside the
+  selection is ignored, a ``storage_unavailable`` store leaves every host's figure ``None``
+  with one warning and never fails the report or replaces the contractual availability, any
+  other failure propagates, a store that does not answer its ping is asked nothing at all,
+  and an empty selection issues no query at all.
 * **The window's end.** It is clamped to the current instant, so a request that ends in
   the future is answered over the time that has elapsed, and a window lying wholly in the
   future is refused as ``invalid_range``.
@@ -44,12 +51,14 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy.dialects import postgresql
 
 from app.influx import client as influx_client
 from app.schemas.common import AppError, ErrorCode
@@ -147,23 +156,25 @@ class _FakeSession:
 
 
 class _FakeStore:
-    """A store double that answers each host's reconciliation query from prepared data.
+    """A store double that answers the report's one grouped reconciliation query.
 
-    ``query`` finds the host id its Flux text carries, so a per-host refusal or record set
-    is answered for that host alone and the test can prove the report kept going for the
-    others. ``ping`` answers :attr:`ping_ok`, the switch the outage test flips to prove
+    ``records`` is the whole record set the grouped query returns: each record names its
+    host in the ``host_id`` column, as InfluxDB's ``group(columns: ["host_id"])`` returns
+    it, so one answer covers every selected host. ``error``, when set, is raised by the
+    query, which is how the ``storage_unavailable`` path and an unexpected failure are
+    exercised. ``ping`` answers :attr:`ping_ok`, the switch the outage test flips to prove
     that a store which is not answering is asked nothing at all.
     """
 
     def __init__(
         self,
-        records: dict[str, list[object]] | None = None,
-        errors: dict[str, BaseException] | None = None,
+        records: list[object] | None = None,
         *,
+        error: BaseException | None = None,
         ping_ok: bool = True,
     ) -> None:
-        self.records = records or {}
-        self.errors = errors or {}
+        self.records: list[object] = list(records or [])
+        self.error = error
         self.ping_ok = ping_ok
         self.pings = 0
         self.queries: list[str] = []
@@ -174,13 +185,9 @@ class _FakeStore:
 
     async def query(self, flux: str) -> list[object]:
         self.queries.append(flux)
-        host_id = next(
-            (key for key in (*self.records, *self.errors) if key in flux),
-            None,
-        )
-        if host_id is not None and host_id in self.errors:
-            raise self.errors[host_id]
-        return list(self.records.get(host_id, [])) if host_id is not None else []
+        if self.error is not None:
+            raise self.error
+        return list(self.records)
 
 
 @pytest.fixture(autouse=True)
@@ -542,6 +549,76 @@ async def test_incident_metrics_count_overlaps_and_measure_only_in_window_instan
     assert row.mttr_seconds == pytest.approx((1800.0 + 2400.0) / 2.0)
 
 
+async def test_incident_downtime_sums_each_instance_overlap_inside_the_window(
+    store: _FakeStore,
+) -> None:
+    """The alert-instance-derived downtime is the part of each instance inside the window."""
+    data = _window_data(
+        instances=[
+            # Began before the window and resolved inside it: only its in-window part counts.
+            (
+                HOST_A,
+                START - timedelta(minutes=10),
+                START + timedelta(minutes=5),
+                START + timedelta(minutes=20),
+            ),
+            # Still open at the window end: counted up to the window end.
+            (HOST_A, START + timedelta(minutes=15), None, None),
+            # Resolved after the window: clipped back to the window end.
+            (
+                HOST_A,
+                START + timedelta(minutes=30),
+                STOP + timedelta(minutes=30),
+                STOP + timedelta(hours=1),
+            ),
+        ]
+    )
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    row = result.per_host[0]
+    # 20 min + 45 min + 30 min = 5700 s, beside the hour of interval-derived downtime.
+    assert row.incident_count == 3
+    assert row.incident_downtime_seconds == pytest.approx(5700.0)
+    assert row.downtime_seconds == pytest.approx(3600.0)
+    assert result.fleet.incident_downtime_seconds == pytest.approx(5700.0)
+
+
+async def test_a_host_down_with_no_alert_instance_keeps_its_interval_downtime(
+    store: _FakeStore,
+) -> None:
+    """The contractual downtime stays interval-derived; incident downtime stays at 0.0."""
+    data = _window_data(intervals=[(HOST_A, "down", START, STOP)])
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    row = result.per_host[0]
+    assert row.downtime_seconds == pytest.approx(3600.0)
+    assert row.availability_percent == pytest.approx(0.0)
+    assert row.incident_count == 0
+    assert row.incident_downtime_seconds == 0.0
+    assert result.fleet.downtime_seconds == pytest.approx(3600.0)
+    assert result.fleet.incident_count == 0
+    assert result.fleet.incident_downtime_seconds == 0.0
+
+
+async def test_fleet_incident_downtime_sums_the_per_host_figures(store: _FakeStore) -> None:
+    data = _Data(
+        hosts=[(HOST_A, "web-1", ENROLLED), (HOST_B, "web-2", ENROLLED)],
+        instances=[
+            (HOST_A, START + timedelta(minutes=10), None, None),
+            (HOST_B, START, START + timedelta(minutes=5), START + timedelta(minutes=25)),
+        ],
+    )
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    web1, web2 = result.per_host
+    assert web1.incident_downtime_seconds == pytest.approx(3000.0)
+    assert web2.incident_downtime_seconds == pytest.approx(1500.0)
+    assert result.fleet.incident_downtime_seconds == pytest.approx(4500.0)
+
+
 @pytest.mark.parametrize(
     ("instances", "expected_count"),
     [
@@ -630,17 +707,21 @@ async def test_fleet_rollup_is_time_weighted_and_pools_response_times(store: _Fa
 async def test_reconciled_sample_count_sums_flux_records_of_both_shapes(
     store: _FakeStore,
 ) -> None:
-    store.records[HOST_A] = [
-        SimpleNamespace(values={"_value": 3.0}),
-        {"_value": 4.0},
-        {"_value": None},
-        {"_value": float("nan")},
-        {"_value": "12"},
-        {"_value": True},
-        {"other": 9.0},
+    store.records = [
+        SimpleNamespace(values={"host_id": HOST_A, "_value": 3.0}),
+        {"host_id": HOST_A, "_value": 4.0},
+        {"host_id": HOST_A, "_value": None},
+        {"host_id": HOST_A, "_value": float("nan")},
+        {"host_id": HOST_A, "_value": "12"},
+        {"host_id": HOST_A, "_value": True},
+        {"host_id": HOST_A, "other": 9.0},
+        {"host_id": HOST_A},
+        {"_value": 11.0},
+        {"host_id": None, "_value": 13.0},
+        {"host_id": 42, "_value": 15.0},
+        {"host_id": UNKNOWN_A, "_value": 17.0},
         object(),
     ]
-    store.records[HOST_B] = []
     data = _Data(hosts=[(HOST_A, "web-1", ENROLLED), (HOST_B, "web-2", ENROLLED)])
 
     result = await sla.report(_FakeSession(data), start=START, stop=STOP)
@@ -650,17 +731,18 @@ async def test_reconciled_sample_count_sums_flux_records_of_both_shapes(
     assert web2.reconciled_sample_count == 0
     # The reconciliation is displayed beside the contractual figure and never replaces it.
     assert web1.availability_percent == pytest.approx(0.0)
-    assert len(store.queries) == 2
-    assert HOST_A in store.queries[0]
-    assert HOST_B in store.queries[1]
+    # One grouped query covers both hosts, and each id rides in its filter set.
+    assert len(store.queries) == 1
+    assert f'contains(value: r.host_id, set: ["{HOST_A}", "{HOST_B}"])' in store.queries[0]
+    assert 'group(columns: ["host_id"])' in store.queries[0]
     assert "aggregateWindow" in store.queries[0]
 
 
 async def test_unavailable_store_reports_null_reconciliation_without_failing(
     store: _FakeStore, caplog: pytest.LogCaptureFixture
 ) -> None:
-    store.records[HOST_B] = [{"_value": 5.0}]
-    store.errors[HOST_A] = AppError(
+    store.records = [{"host_id": HOST_B, "_value": 5.0}]
+    store.error = AppError(
         code=ErrorCode.storage_unavailable, message="time-series store down", status_code=503
     )
     data = _Data(
@@ -673,8 +755,9 @@ async def test_unavailable_store_reports_null_reconciliation_without_failing(
 
     web1, web2 = result.per_host
     assert web1.reconciled_sample_count is None
+    assert web2.reconciled_sample_count is None
     assert web1.availability_percent == pytest.approx(100.0)
-    assert web2.reconciled_sample_count == 5
+    assert len(store.queries) == 1
     warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert len(warnings) == 1
 
@@ -682,9 +765,9 @@ async def test_unavailable_store_reports_null_reconciliation_without_failing(
 async def test_a_store_that_does_not_answer_its_ping_is_never_queried(
     store: _FakeStore, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """One probe replaces a ten-second timeout per host when the store is down."""
+    """One probe replaces a ten-second timeout when the store is down."""
     store.ping_ok = False
-    store.records[HOST_A] = [{"_value": 60.0}]
+    store.records = [{"host_id": HOST_A, "_value": 60.0}]
     data = _Data(
         hosts=[(HOST_A, "web-1", ENROLLED), (HOST_B, "web-2", ENROLLED)],
         intervals=[(HOST_A, "up", START, STOP)],
@@ -712,7 +795,7 @@ async def test_a_store_that_does_not_answer_its_ping_is_never_queried(
 async def test_any_other_reconciliation_failure_propagates(
     store: _FakeStore, failure: BaseException
 ) -> None:
-    store.errors[HOST_A] = failure
+    store.error = failure
 
     with pytest.raises(type(failure)):
         await sla.report(_FakeSession(_window_data()), start=START, stop=STOP)
@@ -954,6 +1037,78 @@ def test_incident_sort_key_orders_none_alert_id_last() -> None:
     assert sorted([without_alert, with_alert], key=sla._incident_sort_key) == [
         with_alert,
         without_alert,
+    ]
+
+
+async def test_each_timeline_source_is_bounded_in_sql(store: _FakeStore) -> None:
+    """Every timeline source orders and limits its rows in SQL before the merge.
+
+    Without the SQL bound a 400-day window loads the whole retained history, builds one
+    ``IncidentRead`` per row and only then keeps the newest ``MAX_INCIDENTS``. Each source
+    is bounded to the newest ``MAX_INCIDENTS`` instead — by ``ORDER BY ... LIMIT`` for the
+    alert events and the failed deployments, and by an index-backed correlated lookup for
+    the boundary rows, which no longer computes ``lag()`` over the host's whole history.
+    """
+
+    class _StatementSession(_FakeSession):
+        """A fake session that keeps each statement object beside its SQL text."""
+
+        def __init__(self, data: _Data) -> None:
+            super().__init__(data)
+            self.issued: list[Any] = []
+
+        async def execute(self, statement: Any) -> _FakeResult:
+            self.issued.append(statement)
+            return await super().execute(statement)
+
+    session = _StatementSession(_window_data())
+    await sla.incidents(session, start=START, stop=STOP)
+
+    def _literal_sql(fragment: str) -> str:
+        statement = next(stmt for stmt in session.issued if fragment in str(stmt))
+        compiled = statement.compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )
+        return " ".join(str(compiled).split())
+
+    alert_sql = _literal_sql("FROM alert_events")
+    assert (
+        "ORDER BY alert_events.created_at DESC, alert_events.id DESC "
+        f"LIMIT {sla.MAX_INCIDENTS}" in alert_sql
+    )
+
+    deployment_sql = _literal_sql("FROM deployments")
+    assert (
+        "ORDER BY coalesce(deployments.finished_at, deployments.started_at) DESC, "
+        f"deployments.id DESC LIMIT {sla.MAX_INCIDENTS}" in deployment_sql
+    )
+
+    boundary_sql = _literal_sql("FROM host_status_events")
+    assert "lag(" not in boundary_sql
+    assert re.search(
+        r"\(host_status_events_\d+\.started_at, host_status_events_\d+\.id\) "
+        r"< \(host_status_events\.started_at, host_status_events\.id\)",
+        boundary_sql,
+    )
+    assert boundary_sql.endswith(f"LIMIT {sla.MAX_INCIDENTS}")
+
+
+async def test_the_boundary_source_is_bounded_to_the_newest_incidents(
+    store: _FakeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The boundary read is given ``limit=MAX_INCIDENTS``, not only the merge's cut."""
+    seen: list[dict[str, Any]] = []
+
+    async def _spy(session: Any, start: datetime, stop: datetime, **kwargs: Any) -> list[Any]:
+        seen.append({"start": start, "stop": stop, **kwargs})
+        return []
+
+    monkeypatch.setattr(sla, "status_transitions", _spy)
+
+    await sla.incidents(_FakeSession(_window_data()), start=START, stop=STOP)
+
+    assert seen == [
+        {"start": START, "stop": STOP, "host_ids": [HOST_A], "limit": sla.MAX_INCIDENTS}
     ]
 
 

@@ -572,6 +572,14 @@ class AlertInstanceRead(BaseModel):
     resolved and the state row has moved on to a later evaluation, because a
     number copied from a row that has since changed would be a stale reading
     presented as this instance's.
+
+    ``breach_count`` is not a column of this table either. The service fills it
+    from ``alert_rule_state.breach_count`` — the count of consecutive breaching
+    evaluations the evaluator has recorded for this instance's triple while the
+    instance is open (plan 0.4.6) — and it is ``None`` when the instance is
+    resolved, because the recovery that closed it reset the count to 0, and when
+    no state row exists for the triple, because no count was ever recorded for
+    it.
     """
 
     model_config = ConfigDict(extra="forbid", from_attributes=True)
@@ -589,6 +597,7 @@ class AlertInstanceRead(BaseModel):
     silenced_until: UtcDatetime | None = None
     silence_reason: str | None = None
     value: float | None = None
+    breach_count: int | None = None
 
 
 class AlertInstanceResponse(BaseModel):

@@ -49,7 +49,16 @@ from sqlalchemy.pool import NullPool
 
 import app.settings as settings_module
 from app.api import routes_alerts
-from app.db.models import AlertEvent, AlertInstance, AlertRule, AlertRuleOverride, Base, Host, User
+from app.db.models import (
+    AlertEvent,
+    AlertInstance,
+    AlertRule,
+    AlertRuleOverride,
+    AlertRuleState,
+    Base,
+    Host,
+    User,
+)
 from app.db.session import get_session
 from app.schemas.agent import (
     AgentReport,
@@ -413,6 +422,14 @@ async def _events(database: _Database, instance_id: int) -> list[AlertEvent]:
             )
         ).scalars()
         return list(rows)
+
+
+async def _state_breach_count(database: _Database) -> int:
+    """Read the single ``alert_rule_state`` row's ``breach_count`` through a fresh session."""
+    async with database.factory() as session:
+        rows = list((await session.execute(sa.select(AlertRuleState))).scalars())
+    assert len(rows) == 1, f"expected one alert_rule_state row, found {len(rows)}"
+    return int(rows[0].breach_count)
 
 
 # -------------------------------------------------------------------------- rule reads
@@ -939,6 +956,8 @@ async def test_a_firing_instance_is_listed_with_its_rule_and_host(
     assert instance["target"] == ""
     assert instance["severity"] == "critical"
     assert instance["value"] == 95.0
+    # The count the evaluator recorded for the two breaching reports.
+    assert instance["breach_count"] == 2
     assert instance["resolved_at"] is None
     assert datetime.fromisoformat(instance["started_at"]) == NOW
     host = row["host"]
@@ -960,7 +979,65 @@ async def test_a_pending_instance_is_listed_before_it_fires(database: _Database)
     rows = response.json()
     assert [row["instance"]["state"] for row in rows] == ["pending"]
     assert rows[0]["instance"]["value"] == 95.0
+    assert rows[0]["instance"]["breach_count"] == 1
     assert rows[0]["host"]["open_alerts"] == 1
+
+
+async def test_a_recovered_instance_is_listed_without_a_breach_count(
+    database: _Database,
+) -> None:
+    """Recovery resets the state row to 0; the resolved instance reports ``None``, not 0."""
+    app = _build_app(database.session)
+    await _create_rule(app, database, channels=[])
+    await _evaluate(database, _report(usage_idle=5.0))
+    await _evaluate(database, _report(usage_idle=5.0, sequence=1))
+    await _evaluate(database, _report(usage_idle=90.0, sequence=2), now=NOW + timedelta(seconds=60))
+
+    # The count the instance had while open is gone from the state row.
+    assert await _state_breach_count(database) == 0
+
+    response = await _request(
+        app,
+        "GET",
+        "/api/v1/alerts",
+        headers=_bearer(database, "viewer"),
+        params={"state": "resolved"},
+    )
+
+    assert response.status_code == 200
+    instance = response.json()[0]["instance"]
+    assert instance["state"] == "resolved"
+    assert instance["breach_count"] is None
+    assert instance["value"] is None
+
+
+async def test_an_open_instance_without_a_state_row_reports_no_breach_count(
+    database: _Database,
+) -> None:
+    """A missing state row is reported as ``None``: the count is never fabricated as 0."""
+    app = _build_app(database.session)
+    await _create_rule(app, database, channels=[])
+    await _evaluate(database, _report(usage_idle=5.0))
+    await _evaluate(database, _report(usage_idle=5.0, sequence=1))
+    await database.session.execute(sa.delete(AlertRuleState))
+    await database.session.commit()
+
+    listed = await _request(app, "GET", "/api/v1/alerts", headers=_bearer(database, "viewer"))
+    assert listed.status_code == 200
+    instance = listed.json()[0]["instance"]
+    assert instance["state"] == "firing"
+    assert instance["breach_count"] is None
+    assert instance["value"] is None
+
+    acked = await _request(
+        app,
+        "POST",
+        f"/api/v1/alerts/{instance['id']}/ack",
+        headers=_bearer(database, "operator"),
+    )
+    assert acked.status_code == 200
+    assert acked.json()["instance"]["breach_count"] is None
+    assert acked.json()["instance"]["value"] is None
 
 
 async def test_the_alert_list_filters_by_state_and_host(database: _Database) -> None:
@@ -1166,6 +1243,7 @@ async def test_acknowledge_records_the_actor_once(database: _Database) -> None:
     assert datetime.fromisoformat(instance["acknowledged_at"]) is not None
     assert instance["rule_id"] == rule["id"]
     assert instance["value"] == 95.0
+    assert instance["breach_count"] == await _state_breach_count(database)
 
     again = await _request(app, "POST", f"/api/v1/alerts/{alert_id}/ack", headers=operator)
     assert again.status_code == 200
@@ -1199,6 +1277,7 @@ async def test_silence_suppresses_without_changing_the_state(database: _Database
     instance = silenced.json()["instance"]
     assert instance["state"] == "firing"
     assert instance["silence_reason"] == "planned maintenance"
+    assert instance["breach_count"] == await _state_breach_count(database)
     assert abs((datetime.fromisoformat(instance["silenced_until"]) - until).total_seconds()) < 1.0
 
     events = await _events(database, alert_id)
@@ -1272,6 +1351,7 @@ async def test_resolve_closes_the_instance_and_later_actions_conflict(
     assert instance["state"] == "resolved"
     assert instance["resolved_at"] is not None
     assert instance["value"] is None
+    assert instance["breach_count"] is None
 
     for action, body in (
         ("ack", {}),

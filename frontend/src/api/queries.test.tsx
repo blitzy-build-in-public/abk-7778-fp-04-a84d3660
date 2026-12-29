@@ -246,6 +246,7 @@ const ALERT_INSTANCE: AlertInstance = {
   silenced_until: null,
   silence_reason: null,
   value: 97.4,
+  breach_count: 2,
 };
 
 const ALERT_RULE: AlertRule = {

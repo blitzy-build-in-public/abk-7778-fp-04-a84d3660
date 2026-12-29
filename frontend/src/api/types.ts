@@ -706,6 +706,15 @@ export interface AlertRuleWithOverrides {
  * `alert_rule_state.last_value`, and it is `null` when the instance was
  * resolved and that state row has since moved on to a later evaluation, because
  * a copied number would present a stale reading as this instance's own.
+ *
+ * `breach_count` is the count of consecutive breaching evaluations the
+ * evaluator recorded for this instance while it is open (plan 0.4.6). It is not
+ * an `alert_instances` column either: the control plane fills it from
+ * `alert_rule_state.breach_count`, and it is `null` once the instance is
+ * resolved — the recovery that closed it reset the count to 0 — or when no
+ * state row exists, which is a count nobody recorded rather than a count of 0.
+ * The response model always serialises the key, so the member is required here
+ * and `null` is how the API says there is none.
  */
 export interface AlertInstance {
   id: number;
@@ -721,6 +730,7 @@ export interface AlertInstance {
   silenced_until: string | null;
   silence_reason: string | null;
   value: number | null;
+  breach_count: number | null;
 }
 
 /**

@@ -10,7 +10,9 @@
  * states the pull stream's `progress`, `done` and `error` frames with the
  * resolved digest on `done` (`backend/app/schemas/containers.py`),
  * `AlertInstance` carries the observed `value` the control plane fills from
- * `alert_rule_state.last_value` (`backend/app/schemas/alerts.py`),
+ * `alert_rule_state.last_value` and the `breach_count` it fills from
+ * `alert_rule_state.breach_count`, both nullable because a resolved instance
+ * carries neither (`backend/app/schemas/alerts.py`),
  * `HostStatusPayload` carries only the `host_id`, `status` and `since` the
  * `host.status` producer publishes (`backend/app/services/uptime.py`),
  * `ServiceHealthPayload` carries only the `service_id`, `signature`, `status`
@@ -79,8 +81,9 @@ describe('dashboard wire contract', () => {
     expectTypeOf<keyof LogSourceUpdateRequest>().toEqualTypeOf<'enabled' | 'path'>();
   });
 
-  it('carries the observed value on an alert instance', () => {
+  it('carries the observed value and the breach count on an alert instance', () => {
     expectTypeOf<AlertInstance['value']>().toEqualTypeOf<number | null>();
+    expectTypeOf<AlertInstance['breach_count']>().toEqualTypeOf<number | null>();
   });
 
   it('states the pull stream frame set the control plane streams', () => {

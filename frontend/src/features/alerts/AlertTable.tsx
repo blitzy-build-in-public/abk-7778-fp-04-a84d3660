@@ -413,12 +413,15 @@ export function alertTargetLabel(row: AlertWithContext): string {
 /* ============================================================================
  * Observed value, breach count and silence
  *
- * Plan 0.7.5 asks the queue for the observed value and the breach count; plan
- * 0.7.2 keeps both in `alert_rule_state` and no endpoint of plan 0.7.3 returns
- * that row. The two columns are declared as the queue needs them and rendered
- * defensively: a field the payload does not carry is an em dash — never a
- * fabricated `0`, never a threshold pressed into service as a reading — which is
- * the honest rendering of a value the API did not send (plan 0.14.1).
+ * The queue shows the observed value (plan 0.10.2 row 4) and the breach count
+ * the evaluator counted for the instance (plan 0.4.6); plan 0.7.2 keeps both in
+ * `alert_rule_state`, and the control plane fills them onto the instance from
+ * that row — `GET /api/v1/alerts` and the three operator-action responses carry
+ * `value` and `breach_count` while the instance is open and `null` once it is
+ * resolved. The two columns are still rendered defensively: a field the payload
+ * does not carry is an em dash — never a fabricated `0`, never a threshold
+ * pressed into service as a reading — which is the honest rendering of a value
+ * the API did not send (plan 0.14.1).
  * ========================================================================== */
 
 /**
@@ -462,12 +465,14 @@ function readObservedValue(instance: AlertInstance): number | null {
 /**
  * Breaches counted so far for this instance, when the payload carries them.
  *
- * Neither `alert_instances` (plan 0.7.2) nor `GET /alerts` (plan 0.7.3) exposes
- * `alert_rule_state.breach_count`, so the member is optional here and the column
- * renders an em dash when it is absent. It is never defaulted to `0`, which
- * would claim the evaluator had counted no breach, and never replaced by
- * `rule.consecutive_breaches`, which is the window the rule fires after rather
- * than this instance's own count.
+ * `AlertInstance.breach_count` is the consecutive-breaching count the control
+ * plane fills from `alert_rule_state.breach_count` while the instance is open
+ * (plan 0.4.6); it is `null` once the instance is resolved, because the state
+ * row's count has been reset to 0, and when no state row exists. The member is
+ * read defensively all the same: a payload that omits it, or carries a
+ * non-number, renders an em dash — never a defaulted `0`, which would claim the
+ * evaluator had counted no breach, and never `rule.consecutive_breaches`, which
+ * is the window the rule fires after rather than this instance's own count.
  */
 function readBreachCount(instance: AlertInstance): number | null {
   if (!('breach_count' in instance)) {
@@ -747,11 +752,12 @@ function buildColumns(
         </time>
       ),
     },
-    // Plan 0.7.5 asks the queue view for the observed value and the breach
-    // count; plan 0.7.2 keeps both in `alert_rule_state` and no endpoint of plan
-    // 0.7.3 returns that row. Each cell renders what the payload actually
-    // carries and an em dash when it carries nothing, because a fabricated zero
-    // would read as a measurement (plan 0.14.1).
+    // The observed value and the breach count both come from the instance's
+    // `alert_rule_state` row (plan 0.7.2): the control plane carries them while
+    // the instance is open and sends `null` once it is resolved. Each cell
+    // renders what the payload actually carries and an em dash when it carries
+    // nothing, because a fabricated zero would read as a measurement (plan
+    // 0.14.1).
     {
       key: 'observed',
       header: COLUMN_HEADERS.observed,

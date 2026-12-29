@@ -78,6 +78,7 @@ const INSTANCE: AlertInstance = {
   silenced_until: null,
   silence_reason: null,
   value: 93.4,
+  breach_count: 2,
 };
 
 /** An alert with the fixture host and rule, overridable per case. */

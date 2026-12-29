@@ -1045,6 +1045,16 @@ async def test_disk_rule_opens_one_instance_per_mount_and_resolves_a_vanished_mo
     assert by_target["/var"].resolved_at == NOW + timedelta(minutes=1)
     _drain_jobs()
 
+    # Each mount carries its own count (plan 0.4.6): /data breached all three reports,
+    # while /var recovered on the third and its state row was reset to 0, so the
+    # resolved instance reports no count rather than that reset 0.
+    async with db.factory() as session:
+        listed = await alerting.list_alerts(session)
+    assert {row.instance.target: row.instance.breach_count for row in listed} == {
+        "/data": 3,
+        "/var": None,
+    }
+
 
 # ----------------------------------------------------------------------------- sweep
 
@@ -1512,9 +1522,15 @@ async def test_list_alerts_filters_window_order_and_host_context(db: _Db) -> Non
 
     by_id = {row.instance.id: row for row in everything}
     assert by_id[cpu_latest.id].instance.value == 95.0
+    # The open instance carries the count of the state row that leads to it.
+    assert by_id[cpu_latest.id].instance.breach_count == 1
     # A resolved instance has no observed value to report (plan 0.7.2).
     assert by_id[cpu_first.id].instance.value is None
     assert by_id[mem_instance.id].instance.value is None
+    # Nor a breach count: both were resolved by a recovery that reset their state
+    # row to 0, and that 0 is not a count either instance held.
+    assert by_id[cpu_first.id].instance.breach_count is None
+    assert by_id[mem_instance.id].instance.breach_count is None
     assert by_id[cpu_first.id].instance.resolved_at == t1
     for row in everything:
         assert row.rule.id in {cpu_rule.id, mem_rule.id}

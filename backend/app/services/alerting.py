@@ -1141,32 +1141,84 @@ async def _load_instance(session: AsyncSession, alert_id: int) -> AlertInstance:
     return instance
 
 
-async def _stored_value(session: AsyncSession, instance: AlertInstance) -> float | None:
-    """Return ``alert_rule_state.last_value`` for the instance's triple, if any.
+async def _stored_state(
+    session: AsyncSession, instance: AlertInstance
+) -> tuple[float | None, int] | None:
+    """Return ``(last_value, breach_count)`` of the instance's state row, if any.
 
-    ``AlertInstanceRead.value`` is not a column: the sample that mattered lives
-    in the state row, which is why an operator action reports it while the
-    instance is open and reports ``None`` once it is resolved.
+    ``AlertInstanceRead.value`` and ``AlertInstanceRead.breach_count`` are not
+    columns of ``alert_instances``: the sample that mattered and the count of
+    consecutive breaching evaluations both live in the state row keyed by the
+    instance's ``(host_id, rule_id, target)`` triple, which is why an operator
+    action reports them while the instance is open and reports ``None`` once it
+    is resolved. ``None`` is returned only when no state row exists for the
+    triple at all — the caller then leaves both members unset rather than
+    reporting a count of 0 that no evaluation ever recorded.
     """
     result = await session.execute(
-        select(AlertRuleState.last_value).where(
+        select(AlertRuleState.last_value, AlertRuleState.breach_count).where(
             AlertRuleState.host_id == instance.host_id,
             AlertRuleState.rule_id == instance.rule_id,
             AlertRuleState.target == instance.target,
         )
     )
-    return result.scalar_one_or_none()
+    row = result.first()
+    if row is None:
+        return None
+    return row.last_value, int(row.breach_count)
+
+
+async def _stored_value(session: AsyncSession, instance: AlertInstance) -> float | None:
+    """Return ``alert_rule_state.last_value`` for the instance's triple, if any.
+
+    The value an operator action records on its ``alert_events`` row, read from
+    the same state row that supplies :attr:`AlertInstanceRead.value` — ``None``
+    when the row is absent or carries no observed value.
+    """
+    state = await _stored_state(session, instance)
+    if state is None:
+        return None
+    return state[0]
+
+
+def _with_stored_state(
+    read: AlertInstanceRead,
+    *,
+    last_value: float | None,
+    breach_count: int | None,
+) -> AlertInstanceRead:
+    """Copy a state row's observed value and breach count onto ``read``.
+
+    Both members are optional on the wire and both stay ``None`` when the state
+    row holds nothing for them: an absent ``last_value`` is no reading and an
+    absent ``breach_count`` is no count, so neither is replaced by a default.
+    """
+    update: dict[str, float | int | None] = {}
+    if last_value is not None:
+        update["value"] = last_value
+    if breach_count is not None:
+        update["breach_count"] = breach_count
+    if not update:
+        return read
+    return read.model_copy(update=update)
 
 
 async def _instance_read(session: AsyncSession, instance: AlertInstance) -> AlertInstanceRead:
-    """Build the wire read model of ``instance`` with its observed value filled in."""
+    """Build the wire read model of ``instance`` with its observed value and count filled in.
+
+    A resolved instance carries neither member: the state row has moved on and
+    the recovery that resolved it reset the count to 0, so both are reported as
+    ``None`` rather than as another instance's reading. An open instance with no
+    state row for its triple keeps both ``None`` for the same reason.
+    """
     read = AlertInstanceRead.model_validate(instance)
     if str(instance.state) == RESOLVED:
         return read
-    value = await _stored_value(session, instance)
-    if value is None:
+    state = await _stored_state(session, instance)
+    if state is None:
         return read
-    return read.model_copy(update={"value": value})
+    last_value, breach_count = state
+    return _with_stored_state(read, last_value=last_value, breach_count=breach_count)
 
 
 async def acknowledge(
@@ -1512,6 +1564,12 @@ async def list_alerts(
     second request. The queries are batched — instances, then their rules, then
     their hosts with that count, then their state rows — so a page of alerts
     costs the same statements whatever its size.
+
+    An open instance carries the observed ``value`` and the ``breach_count`` of
+    its ``alert_rule_state`` row; a resolved instance carries neither, because
+    the row has moved on to a later evaluation and recovery reset the count to 0
+    (plan 0.4.6). An open instance whose state row is absent keeps both ``None``:
+    a fabricated 0 would claim the evaluator had counted no breach.
     """
     stmt = select(AlertInstance)
     if state is not None:
@@ -1577,8 +1635,12 @@ async def list_alerts(
         .scalars()
         .all()
     )
-    values: dict[tuple[str, int, str], float | None] = {
-        (str(row.host_id), int(row.rule_id), str(row.target)): row.last_value for row in state_rows
+    stored: dict[tuple[str, int, str], tuple[float | None, int]] = {
+        (str(row.host_id), int(row.rule_id), str(row.target)): (
+            row.last_value,
+            int(row.breach_count),
+        )
+        for row in state_rows
     }
 
     alerts: list[AlertWithContext] = []
@@ -1596,9 +1658,10 @@ async def list_alerts(
         read = AlertInstanceRead.model_validate(instance)
         if str(instance.state) != RESOLVED:
             key = (str(instance.host_id), int(instance.rule_id), str(instance.target))
-            value = values.get(key)
-            if value is not None:
-                read = read.model_copy(update={"value": value})
+            entry = stored.get(key)
+            if entry is not None:
+                last_value, breach_count = entry
+                read = _with_stored_state(read, last_value=last_value, breach_count=breach_count)
         alerts.append(AlertWithContext(instance=read, rule=rule_read, host=host_read))
     return alerts
 

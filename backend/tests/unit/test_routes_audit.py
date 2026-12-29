@@ -21,7 +21,11 @@ What the suite pins, and why each pin matters:
   numeric offset (normalised to UTC) and a naive value (read as UTC); an inverted window
   is ``422 invalid_range`` before any statement runs; an unparseable moment is
   ``422 invalid_range`` naming the parameter and never echoing the rejected text; a
-  non-integer ``user_id`` is ``422 validation_error`` the same way.
+  non-integer ``user_id`` is ``422 validation_error`` the same way. ``from`` also takes the
+  relative look-backs the rest of the API takes (``-30m``, ``-1h``, ``-24h``, ``-7d``),
+  resolved through ``app.influx.queries.parse_window`` against the current instant, while
+  ``to`` stays an instant and a look-back outside that function's vocabulary or ceiling is
+  refused before any statement runs.
 * **Who may read it.** Admin reaches ``200``; viewer and operator are refused ``403
   forbidden`` before the audit query runs; a request with no bearer token, a malformed
   token or a credential-free scheme is refused ``401 unauthorized``.
@@ -335,6 +339,112 @@ async def test_from_and_to_are_parsed_as_iso_8601(window: dict[str, str], clause
 
     assert response.status_code == 200
     assert clause in _literal_sql(session)
+
+
+def _window_bound(session: FakeSession, operator: str = ">=") -> datetime:
+    """Return the instant the statement compares ``started_at`` against, as UTC.
+
+    The relative look-back is resolved against the wall clock, so a test cannot name the
+    bound it expects; it reads the instant the statement carried and brackets it instead.
+    """
+    sql = _literal_sql(session)
+    prefix = f"host_actions.started_at {operator} '"
+    assert prefix in sql, sql
+    open_quote = sql.index(prefix) + len(prefix)
+    text = sql[open_quote : sql.index("'", open_quote)]
+    return datetime.fromisoformat(text).astimezone(UTC)
+
+
+@pytest.mark.parametrize(
+    ("lookback", "delta"),
+    [
+        pytest.param("-30m", timedelta(minutes=30), id="thirty-minutes"),
+        pytest.param("-1h", timedelta(hours=1), id="one-hour"),
+        pytest.param("-24h", timedelta(hours=24), id="one-day"),
+        pytest.param("-7d", timedelta(days=7), id="seven-days"),
+    ],
+)
+async def test_a_relative_from_opens_the_window_at_that_look_back(
+    lookback: str, delta: timedelta
+) -> None:
+    """``from=-1h`` bounds the window an hour back and leaves its end open."""
+    session = FakeSession()
+    app = _build_app(session)
+
+    before = datetime.now(UTC)
+    response = await _get(
+        app, "/api/v1/host-actions", params={"from": lookback}, headers=_bearer("admin")
+    )
+    after = datetime.now(UTC)
+
+    assert response.status_code == 200
+    assert response.json() == []
+    bound = _window_bound(session)
+    # Bracketed by the clock either side of the request rather than pinned to a value: the
+    # look-back is applied to the instant the route read, which lies inside the bracket.
+    assert before - delta <= bound <= after - delta
+    assert "host_actions.started_at <" not in _literal_sql(session)
+
+
+@pytest.mark.parametrize(
+    ("rejected", "message", "details"),
+    [
+        pytest.param(
+            "-731d",
+            "the from look-back must be greater than zero and at most 730 days",
+            {"parameter": "from", "max_days": 730},
+            id="past-the-look-back-ceiling",
+        ),
+        pytest.param(
+            "-0h",
+            "the from look-back must be greater than zero and at most 730 days",
+            {"parameter": "from", "max_days": 730},
+            id="zero-look-back",
+        ),
+        pytest.param(
+            "-1w",
+            "the from parameter is not an ISO-8601 timestamp",
+            {"parameter": "from"},
+            id="unit-outside-the-look-back-vocabulary",
+        ),
+    ],
+)
+async def test_a_look_back_out_of_range_is_refused_before_any_statement_is_run(
+    rejected: str, message: str, details: dict[str, object]
+) -> None:
+    """A look-back past the ceiling, zero, or in an unknown unit never reaches SQL."""
+    session = FakeSession()
+    app = _build_app(session)
+
+    response = await _get(
+        app, "/api/v1/host-actions", params={"from": rejected}, headers=_bearer("admin")
+    )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert set(body) == {"error"}
+    assert body["error"]["code"] == "invalid_range"
+    assert body["error"]["message"] == message
+    assert body["error"]["details"] == details
+    assert rejected not in response.text
+    assert session.statements == []
+
+
+async def test_a_relative_to_is_refused_because_only_from_takes_a_look_back() -> None:
+    """A look-back on ``to`` would anchor the window at neither end, so it is refused."""
+    session = FakeSession()
+    app = _build_app(session)
+
+    response = await _get(
+        app, "/api/v1/host-actions", params={"to": "-1h"}, headers=_bearer("admin")
+    )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"]["code"] == "invalid_range"
+    assert body["error"]["message"] == "the to parameter is not an ISO-8601 timestamp"
+    assert body["error"]["details"] == {"parameter": "to"}
+    assert session.statements == []
 
 
 async def test_an_inverted_window_is_refused_before_any_statement_is_run() -> None:

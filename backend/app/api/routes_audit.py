@@ -40,14 +40,24 @@ naming the parameter, and so is a decimal integer too wide for the ``BIGINT`` co
 ``host_actions.user_id`` — the driver refuses to bind such a parameter, which would answer
 a ``500`` for a caller's typo, and no integer outside that range can name a user either
 way. Neither refusal is a ``500`` from a comparison that reached PostgreSQL and neither
-repeats the rejected text. ``from`` and ``to`` are ISO-8601 timestamps: a trailing ``Z`` or a
-numeric offset is honoured and a naive value is read as UTC rather than as the server's
-local time, the rule ``app.influx.queries.parse_window`` applies to the same two parameter
-names. A value that is not a timestamp is ``422 invalid_range`` naming the parameter, and
-a window that ends before it starts is refused the same way before the service is called
-— ``app.services.audit.list_actions`` states that the router rejects an inverted window
-with ``invalid_range`` before it gets there. A window whose ends are equal is not
-inverted: the half-open ``[from, to)`` interval simply matches nothing.
+repeats the rejected text.
+
+A window bound is a timestamp: a trailing ``Z`` or a numeric offset is honoured and a
+naive value is read as UTC rather than as the server's local
+time, the rule ``app.influx.queries.parse_window`` applies to the same two parameter
+names. ``from`` additionally accepts the plan's relative look-backs (``-30m``, ``-1h``,
+``-24h``, ``-7d``) because "what happened in the last hour" is the question an audit trail
+is read to answer; that grammar, its units and its 730-day ceiling are
+``app.influx.queries.parse_window``'s, and the router resolves the form through that
+function rather than restating it. ``to`` is an instant only, as it is there: a relative
+end would anchor the window at neither end an operator could predict. Neither bound
+supplied leaves that end open — this route applies no default window width, so an
+unfiltered read is the whole retained trail. A value that is neither an instant nor a
+look-back is ``422 invalid_range`` naming the parameter, and a window that ends before it
+starts is refused the same way before the service is called — ``app.services.audit.
+list_actions`` states that the router rejects an inverted window with ``invalid_range``
+before it gets there. A window whose ends are equal is not inverted: the half-open
+``[from, to)`` interval simply matches nothing.
 
 Errors
 ------
@@ -73,6 +83,7 @@ from typing import Annotated, Final
 from fastapi import APIRouter, Query
 
 from app.api.deps import AdminDep, SessionDep
+from app.influx.queries import parse_window
 from app.schemas.audit import HostActionRead
 from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
 from app.services import audit
@@ -158,8 +169,8 @@ def _parse_moment(raw: str | None, parameter: str) -> datetime | None:
     ``invalid_range`` at ``422`` naming the parameter; the rejected text is never echoed,
     because it is attacker-supplied and its only other destination would be a log line.
     """
-    text = None if raw is None else raw.strip()
-    if not text:
+    text = _filter_value(raw)
+    if text is None:
         return None
     try:
         parsed = datetime.fromisoformat(text)
@@ -175,6 +186,36 @@ def _parse_moment(raw: str | None, parameter: str) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+def _parse_lower_bound(raw: str | None) -> datetime | None:
+    """Parse the ``from`` filter: an ISO-8601 instant or one of the plan's relative forms.
+
+    "What happened in the last hour" is the question an audit trail is read to answer, so
+    ``from`` takes the relative look-backs the rest of the API takes (``-30m``, ``-1h``,
+    ``-24h``, ``-7d``) as well as an instant. :func:`app.influx.queries.parse_window` owns
+    that vocabulary — its grammar, its unit table and its 730-day ceiling — for every other
+    ``from`` parameter, so a look-back is resolved through that function instead of a second
+    copy of the table here, and the two cannot drift apart.
+
+    The ISO attempt runs first so that an instant keeps its own reading, and a value that is
+    neither an instant nor a look-back is refused with the ``invalid_range`` the ISO attempt
+    raised — or, when the look-back itself is out of range, with ``parse_window``'s refusal,
+    which names the ceiling. A blank value is an absent bound, leaving that end of the window
+    open; this route applies no default window width, unlike the chart reads.
+    """
+    text = _filter_value(raw)
+    if text is None:
+        return None
+    try:
+        return _parse_moment(text, "from")
+    except AppError:
+        # ``parse_window`` resolves the look-back against its reference instant and also
+        # owns the ceiling; the pair it answers is not this route's window, which leaves the
+        # end the caller did not name open, so only its start is taken.
+        reference = datetime.now(UTC)
+        start, _stop = parse_window(text, reference.isoformat(), now=reference)
+        return start
+
+
 @router.get(
     "/host-actions",
     response_model=list[HostActionRead],
@@ -186,8 +227,9 @@ def _parse_moment(raw: str | None, parameter: str) -> datetime | None:
             "model": ErrorEnvelope,
             "description": (
                 "A filter failed validation: `user_id` is not an integer or does not fit the "
-                "range of a user id, or `from`/`to` is not an ISO-8601 timestamp or names a "
-                "window that ends before it starts."
+                "range of a user id, `from` is neither an ISO-8601 timestamp nor a relative "
+                "look-back such as `-1h`, `to` is not an ISO-8601 timestamp, or the window "
+                "ends before it starts."
             ),
         },
     },
@@ -209,7 +251,13 @@ async def list_host_actions(
     ] = None,
     from_: Annotated[
         str | None,
-        Query(alias="from", description="Oldest start of the window, as an ISO-8601 timestamp."),
+        Query(
+            alias="from",
+            description=(
+                "Oldest start of the window, as an ISO-8601 timestamp or a relative look-back "
+                "such as -1h or -24h."
+            ),
+        ),
     ] = None,
     to: Annotated[
         str | None,
@@ -223,13 +271,14 @@ async def list_host_actions(
     half-open ``[from, to)`` window on ``started_at`` and the default row bound are that
     function's, and this handler returns its items without the cursor because the contract
     here is a plain list with no paging parameter. A blank filter value is read as absent,
-    ``user_id`` as an integer that fits the ``BIGINT`` column it filters, ``from``/``to`` as
-    ISO-8601 timestamps, and a window that ends before it starts is refused ``422`` before
-    the service is asked. An unknown host id, user id or verb answers ``200`` with an empty
-    list — nothing matching the filters is a valid answer, and ``action`` is not held to a
-    vocabulary here because the service compares the column as it was given it.
+    ``user_id`` as an integer that fits the ``BIGINT`` column it filters, ``from`` as an
+    ISO-8601 instant or a relative look-back such as ``-1h``, ``to`` as an ISO-8601 instant,
+    and a window that ends before it starts is refused ``422`` before the service is asked.
+    An unknown host id, user id or verb answers ``200`` with an empty list — nothing matching
+    the filters is a valid answer, and ``action`` is not held to a vocabulary here because
+    the service compares the column as it was given it.
     """
-    lower = _parse_moment(from_, "from")
+    lower = _parse_lower_bound(from_)
     upper = _parse_moment(to, "to")
     if lower is not None and upper is not None and lower > upper:
         # The refusal ``app.services.audit.list_actions`` expects the router to make before

@@ -30,8 +30,6 @@ package collector
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -54,7 +52,6 @@ import (
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
 	gopsnet "github.com/shirou/gopsutil/v4/net"
-	"github.com/shirou/gopsutil/v4/process"
 
 	"github.com/fleetview/fleetview/agent/internal/config"
 	"github.com/fleetview/fleetview/agent/internal/docker"
@@ -90,15 +87,6 @@ const (
 	// is far above that and still bounds the payload a compromised or
 	// pathological host can make the agent serialise every 30 seconds.
 	maxReportUnits = 512
-
-	// maxReportProcesses is a memory guard rather than a policy: the process
-	// table is reported whole because a process the report omits reads in the
-	// backend's `process.present` rule as a process that is not running (plan
-	// 0.4.6), and its size is bounded by the host's own pid count. The rows are
-	// kept in ascending pid order, so a fork storm — whose children take the
-	// highest pids — is what the ceiling drops first, leaving the host's
-	// long-running daemons in the report.
-	maxReportProcesses = 4096
 
 	// maxReportListeningPorts and maxReportConnections bound the two socket
 	// lists. Listening ports are sorted by port before the cut, so the
@@ -793,7 +781,7 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 	if v, err := c.collectInterfaces(ctx, gopsnet.InterfacesWithContext); err == nil {
 		snap.Inventory.Interfaces = v
 	}
-	if v, err := c.collectProcesses(ctx, processesWithContext); err == nil {
+	if v, err := c.collectProcesses(ctx, c.processesWithContext); err == nil {
 		snap.Inventory.Processes = v
 	}
 	if ctx.Err() != nil {
@@ -821,7 +809,16 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 		}
 	}
 
-	containers, runtimeErr := c.collectContainers(ctx)
+	// The container section degrades on its own (plan 0.3.3): an unreachable
+	// daemon sets Inventory.ContainerRuntimeError and leaves every other family
+	// intact, so a host without Docker still reports its metrics.
+	containers, runtimeErr, containerErr := c.collectContainers(ctx, c.containers, c.containerLabelMatcher())
+	if containerErr != nil {
+		// collectContainers returns an error only for this package's own misuse
+		// (a nil label matcher), which the section still degrades rather than
+		// discarding a report that carries every other family.
+		containers, runtimeErr = []Container{}, string(docker.CodeRuntimeUnavailable)
+	}
 	snap.Inventory.Containers = containers
 	snap.Inventory.ContainerRuntimeError = runtimeErr
 
@@ -1076,62 +1073,6 @@ func inodeOf(info os.FileInfo) uint64 {
 	return 0
 }
 
-// collectContainers copies the allowlisted container inventory into the
-// report's container list, and reports the one failure the wire has a code for:
-// a daemon that is not there becomes Inventory.ContainerRuntimeError =
-// "runtime_unavailable" (plan 0.3.3), so the dashboard renders "runtime
-// unavailable" for that host instead of an empty panel and the rest of the
-// host's monitoring carries on.
-//
-// Any other failure leaves the list empty and the code empty. The daemon
-// answered, and its answer is not this package's to reinterpret: an action that
-// needs to name a daemon error names it from the same internal/docker error
-// (CodeDaemonError) on the path that attempted it.
-//
-// Labels are never a nil map on the wire: the backend types them as a dict, and
-// a null would fail validation of the whole report.
-func (c *Collector) collectContainers(ctx context.Context) ([]Container, string) {
-	if c.containers == nil {
-		return []Container{}, ""
-	}
-	listed, err := c.containers.List(ctx)
-	if err != nil {
-		if docker.IsUnavailable(err) {
-			return []Container{}, string(docker.CodeRuntimeUnavailable)
-		}
-		return []Container{}, ""
-	}
-	out := make([]Container, 0, len(listed))
-	for _, item := range listed {
-		ports := make([]ContainerPort, 0, len(item.Ports))
-		for _, port := range item.Ports {
-			ports = append(ports, ContainerPort{
-				PrivatePort: port.Private,
-				PublicPort:  port.Public,
-				Protocol:    port.Type,
-				IP:          port.IP,
-			})
-		}
-		labels := maps.Clone(item.Labels)
-		if labels == nil {
-			labels = map[string]string{}
-		}
-		out = append(out, Container{
-			ID:             item.ID,
-			Name:           item.Name,
-			Image:          item.Image,
-			ImageDigest:    item.ImageDigest,
-			State:          item.State,
-			Status:         item.Status,
-			Ports:          ports,
-			Labels:         labels,
-			ComposeProject: item.ComposeProject,
-		})
-	}
-	slices.SortFunc(out, func(a, b Container) int { return strings.Compare(a.Name, b.Name) })
-	return out, ""
-}
-
 // execSystemctl runs the resolved systemctl binary with an argv array and no
 // shell (plan 0.4.3). Every argument is a constant from this file: no request
 // payload, host name or threshold ever reaches this command line.
@@ -1152,182 +1093,6 @@ func (c *Collector) execSystemctl(ctx context.Context, args ...string) ([]byte, 
 // startup probe found no systemctl. It is a condition, not a failure of the
 // command: the caller reports an empty unit list.
 var errSystemdUnavailable = errors.New("collector: systemctl is not available on this host")
-
-// collectCPU turns two consecutive CPU time snapshots into the five usage
-// percentages of plan 0.4.2.
-//
-// gopsutil reports cumulative jiffy counters since boot, not percentages, so a
-// percentage is only defined as the difference between two collections — which
-// is why the previous counters live on the Collector as cpuBaseline and must
-// survive between reports. times is passed in so a test can hand this method
-// literal TimesStat values: every percentage rule below is then testable
-// without depending on what the build machine's CPU happened to do.
-//
-// The first call records the baseline and returns the zero CPU: no interval
-// exists to average over yet. Two counters that did not advance — a stopped
-// clock, a virtualised /proc — also return zero instead of dividing by zero.
-// Each field's delta is floored at zero because /proc can move a counter
-// backwards when a CPU is taken offline, which would otherwise turn one
-// negative tick into a negative percentage.
-func (c *Collector) collectCPU(
-	ctx context.Context,
-	times func(context.Context, bool) ([]cpu.TimesStat, error),
-) (CPU, error) {
-	// percpu=false asks gopsutil for the aggregate entry only: per-core series
-	// are deliberately excluded (plan 0.4.4).
-	stats, err := times(ctx, false)
-	if err != nil {
-		return CPU{}, fmt.Errorf("collector: cpu times: %w", err)
-	}
-	if len(stats) == 0 {
-		return CPU{}, errors.New("collector: cpu times: empty answer")
-	}
-	current := stats[0]
-
-	c.mu.Lock()
-	previous := c.cpuBaseline
-	c.cpuBaseline = &current
-	c.mu.Unlock()
-	if previous == nil {
-		return CPU{}, nil
-	}
-
-	total := cpuDeltaTotal(*previous, current)
-	if total <= 0 {
-		return CPU{}, nil
-	}
-	return CPU{
-		UsageUser:   deltaPercent(current.User, previous.User, total),
-		UsageSystem: deltaPercent(current.System, previous.System, total),
-		UsageIdle:   deltaPercent(current.Idle, previous.Idle, total),
-		UsageIowait: deltaPercent(current.Iowait, previous.Iowait, total),
-		UsageSteal:  deltaPercent(current.Steal, previous.Steal, total),
-	}, nil
-}
-
-// cpuDeltaTotal is the tick count the percentages are taken against: every
-// counter gopsutil reports, not only the five named fields. Acknowledging the
-// remainder (nice, irq, softirq, guest) is what keeps the five percentages
-// honest — measuring them against their own sum would report 100% idle on a
-// host spending half its time in interrupt handlers. Each field's delta is
-// floored at zero for the reason collectCPU gives.
-func cpuDeltaTotal(previous, current cpu.TimesStat) float64 {
-	pairs := [...][2]float64{
-		{previous.User, current.User},
-		{previous.System, current.System},
-		{previous.Idle, current.Idle},
-		{previous.Nice, current.Nice},
-		{previous.Iowait, current.Iowait},
-		{previous.Irq, current.Irq},
-		{previous.Softirq, current.Softirq},
-		{previous.Steal, current.Steal},
-		{previous.Guest, current.Guest},
-		{previous.GuestNice, current.GuestNice},
-	}
-	var total float64
-	for _, pair := range pairs {
-		if delta := pair[1] - pair[0]; delta > 0 {
-			total += delta
-		}
-	}
-	return total
-}
-
-// deltaPercent is one field's share of the interval, as a percentage.
-func deltaPercent(current, previous, total float64) float64 {
-	delta := current - previous
-	if delta <= 0 || total <= 0 {
-		return 0
-	}
-	return clampPercent(100 * delta / total)
-}
-
-// collectDisks reads one entry per filesystem.
-//
-// Two partition reads are combined, and the reason is a filesystem type, not a
-// preference. gopsutil's all=false keeps the filesystems backed by a block
-// device and drops everything the kernel marks "nodev" — which drops both
-// tmpfs, which plan 0.4.4 stores while excluding it from alert evaluation, and
-// overlay, which is the root filesystem of every container including the
-// simulated hosts this agent is verified against. So the physical set comes
-// from all=false and the two nodev filesystems that matter are added from
-// all=true. squashfs, proc, sysfs and the rest stay out: a read-only image mount
-// is always 100% full and would fire a disk threshold on every host that has
-// one.
-//
-// A mount whose usage cannot be read is skipped: a zeroed filesystem would look
-// like an empty disk and read as healthy. The list is sorted by mount path —
-// which is the target a disk rule matches — and cut at maxReportFilesystems.
-func (c *Collector) collectDisks(
-	ctx context.Context,
-	partitions func(context.Context, bool) ([]disk.PartitionStat, error),
-	usage func(context.Context, string) (*disk.UsageStat, error),
-) ([]Disk, error) {
-	physical, err := partitions(ctx, false)
-	if err != nil {
-		return nil, fmt.Errorf("collector: disk partitions: %w", err)
-	}
-	selected := slices.Clone(physical)
-	// The second read is additive: failing it costs the nodev filesystems and
-	// nothing else, so it is not an error for the family.
-	if all, err := partitions(ctx, true); err == nil {
-		selected = append(selected, nodevFilesystems(all, physical)...)
-	}
-
-	out := make([]Disk, 0, len(selected))
-	seen := make(map[string]struct{}, len(selected))
-	for _, part := range selected {
-		if _, duplicate := seen[part.Mountpoint]; duplicate {
-			continue
-		}
-		seen[part.Mountpoint] = struct{}{}
-		used, err := usage(ctx, part.Mountpoint)
-		if err != nil || used == nil {
-			continue
-		}
-		out = append(out, Disk{
-			Device:      part.Device,
-			Path:        part.Mountpoint,
-			Fstype:      part.Fstype,
-			UsedPercent: clampPercent(used.UsedPercent),
-			UsedBytes:   used.Used,
-			FreeBytes:   used.Free,
-			TotalBytes:  used.Total,
-			InodesFree:  used.InodesFree,
-		})
-	}
-	slices.SortFunc(out, func(a, b Disk) int {
-		if order := strings.Compare(a.Path, b.Path); order != 0 {
-			return order
-		}
-		return strings.Compare(a.Device, b.Device)
-	})
-	if len(out) > maxReportFilesystems {
-		out = out[:maxReportFilesystems]
-	}
-	return out, nil
-}
-
-// nodevFilesystems picks the nodev mounts plan 0.4.4 stores — tmpfs and the
-// overlay root of a container — out of the all=true partition list, skipping
-// any mount point the physical read already reported.
-func nodevFilesystems(all, physical []disk.PartitionStat) []disk.PartitionStat {
-	known := make(map[string]struct{}, len(physical))
-	for _, part := range physical {
-		known[part.Mountpoint] = struct{}{}
-	}
-	out := make([]disk.PartitionStat, 0, len(all))
-	for _, part := range all {
-		if part.Fstype != "tmpfs" && part.Fstype != "overlay" {
-			continue
-		}
-		if _, duplicate := known[part.Mountpoint]; duplicate {
-			continue
-		}
-		out = append(out, part)
-	}
-	return out
-}
 
 // collectNet turns cumulative interface byte counters into the per-interface
 // rates of plan 0.4.2.
@@ -1390,154 +1155,6 @@ func (c *Collector) collectNet(
 		out = out[:maxReportNetInterfaces]
 	}
 	return out, nil
-}
-
-// processSample is the subset of one process this collector reads, taken from
-// gopsutil's process.Process by processesWithContext.
-//
-// The argument vector is carried as a slice only until collectProcesses hashes
-// it: nothing between the two ever puts it in a Process, which is what keeps a
-// credential on a command line out of the report (plan 0.4.2).
-//
-// CpuSeconds is the process's cumulative CPU time since it started, not a
-// percentage: gopsutil's CPUPercent divides by the process's *lifetime*, which
-// for a table re-enumerated every report would report an average since boot
-// rather than what the process is doing now. collectProcesses turns this
-// counter into a percentage over the report interval, the same way the CPU
-// family is turned from counters into percentages.
-type processSample struct {
-	pid        int32
-	ppid       int32
-	name       string
-	user       string
-	cpuSeconds float64
-	rssBytes   uint64
-	startTime  time.Time
-	cmdline    []string
-}
-
-// processesWithContext walks the host's process table through gopsutil, reading
-// each field with its context-aware accessor so a cancelled collection stops
-// reading /proc instead of finishing the walk.
-//
-// A field that cannot be read is left at its zero value rather than failing the
-// table: a process that exits while the table is walked, or a /proc entry the
-// agent's user may not read, still has a pid worth reporting.
-func processesWithContext(ctx context.Context) ([]processSample, error) {
-	procs, err := process.ProcessesWithContext(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("listing processes: %w", err)
-	}
-	out := make([]processSample, 0, len(procs))
-	for _, p := range procs {
-		if p == nil {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		sample := processSample{pid: p.Pid}
-		sample.name, _ = p.NameWithContext(ctx)
-		sample.ppid, _ = p.PpidWithContext(ctx)
-		sample.user, _ = p.UsernameWithContext(ctx)
-		if times, err := p.TimesWithContext(ctx); err == nil {
-			sample.cpuSeconds = times.Total()
-		}
-		if info, err := p.MemoryInfoWithContext(ctx); err == nil && info != nil {
-			sample.rssBytes = info.RSS
-		}
-		if created, err := p.CreateTimeWithContext(ctx); err == nil && created > 0 {
-			sample.startTime = time.UnixMilli(created).UTC()
-		}
-		if argv, err := p.CmdlineSliceWithContext(ctx); err == nil {
-			sample.cmdline = argv
-		}
-		out = append(out, sample)
-	}
-	return out, nil
-}
-
-// collectProcesses turns process samples into the report's process table,
-// hashing each argument vector here so it never leaves this package.
-//
-// CPUPercent is the share of one core the process used over the interval since
-// the previous collection, computed from the cumulative CPU seconds in the
-// sample against the per-pid baseline kept on the Collector — the same
-// counters-to-percentage step the CPU family takes. A pid seen for the first
-// time has no baseline and reports 0 for that one report; a pid whose counter
-// went backwards (a recycled pid) also reports 0 rather than a negative share.
-// The baseline map is rebuilt every collection, so a process that exits leaves
-// nothing behind.
-//
-// The table is sorted by pid and cut at maxReportProcesses — a memory guard,
-// not a policy (see the constant): sorting by pid keeps the host's long-running
-// daemons and drops the newest children of a fork storm first.
-func (c *Collector) collectProcesses(
-	ctx context.Context,
-	source func(context.Context) ([]processSample, error),
-) ([]Process, error) {
-	samples, err := source(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("collector: process table: %w", err)
-	}
-	now := c.now()
-
-	c.mu.Lock()
-	previous := c.processBaseline
-	next := make(map[int32]processBaseline, len(samples))
-	out := make([]Process, 0, len(samples))
-	for _, sample := range samples {
-		percent := 0.0
-		if base, seen := previous[sample.pid]; seen {
-			if elapsed := now.Sub(base.at).Seconds(); elapsed > 0 {
-				percent = nonNegativeRate(100 * floatDelta(sample.cpuSeconds, base.cpuSeconds) / elapsed)
-			}
-		}
-		next[sample.pid] = processBaseline{at: now, cpuSeconds: sample.cpuSeconds}
-		out = append(out, Process{
-			PID:         sample.pid,
-			PPID:        sample.ppid,
-			Name:        sample.name,
-			User:        sample.user,
-			CPUPercent:  percent,
-			RSSBytes:    sample.rssBytes,
-			StartTime:   sample.startTime,
-			CmdlineHash: hashArgv(sample.cmdline),
-		})
-	}
-	c.processBaseline = next
-	c.mu.Unlock()
-
-	slices.SortFunc(out, func(a, b Process) int { return cmp.Compare(a.PID, b.PID) })
-	if len(out) > maxReportProcesses {
-		out = out[:maxReportProcesses]
-	}
-	return out, nil
-}
-
-// floatDelta is the increase between two cumulative float counters, floored at
-// zero so a counter that moved backwards reports no change instead of a
-// negative rate.
-func floatDelta(current, previous float64) float64 {
-	if current <= previous {
-		return 0
-	}
-	return current - previous
-}
-
-// hashArgv is the SHA-256 hex of an argument vector joined with NUL bytes, or
-// the empty string for a process with no vector (every kernel thread).
-//
-// The vector is hashed rather than reported because a command line routinely
-// carries a password, a token or a connection string (plan 0.4.2). Joining with
-// a byte that cannot appear inside an argument is what keeps ("a", "bc") and
-// ("ab", "c") from hashing alike.
-func hashArgv(argv []string) string {
-	if len(argv) == 0 {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(strings.Join(argv, "\x00")))
-	return hex.EncodeToString(sum[:])
 }
 
 // processNamesByPID indexes a process table by pid, so a socket's owner is a

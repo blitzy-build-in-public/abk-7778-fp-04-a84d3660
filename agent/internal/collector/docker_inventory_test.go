@@ -1,0 +1,590 @@
+package collector
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"go/parser"
+	"go/token"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fleetview/fleetview/agent/internal/config"
+	"github.com/fleetview/fleetview/agent/internal/docker"
+	"github.com/fleetview/fleetview/agent/internal/probe"
+)
+
+// fakeLister is a hand-written ContainerLister: plan 0.10.1 rules out a mocking
+// framework, and a struct holding the answer — or the failure — one List should
+// produce covers everything these tests need, including the count of how often
+// the inventory was asked for.
+type fakeLister struct {
+	containers []docker.Container
+	err        error
+	calls      int
+}
+
+func (f *fakeLister) List(_ context.Context) ([]docker.Container, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.containers, nil
+}
+
+// advancingClock is the Deps.Clock seam: a fixed base that each Advance moves,
+// so a report's elapsed time is a number the test chose rather than the wall
+// clock's.
+type advancingClock struct {
+	at time.Time
+}
+
+func (c *advancingClock) Now() time.Time { return c.at }
+
+func (c *advancingClock) Advance(d time.Duration) { c.at = c.at.Add(d) }
+
+// okProbe answers every health check as healthy without touching the network,
+// so the services section of a Collect under test costs nothing and dials
+// nothing.
+func okProbe(_ context.Context, checks []probe.Check) []probe.Result {
+	results := make([]probe.Result, len(checks))
+	for i, check := range checks {
+		results[i] = probe.Result{Name: check.Name, Status: probe.StatusOK}
+	}
+	return results
+}
+
+// noSystemctl is the Deps.LookPath seam of a host without systemd — the
+// simulated hosts' shape (plan 0.10.1) — so no test shells out to systemctl.
+func noSystemctl(string) (string, error) {
+	return "", errors.New("systemctl is not on this host")
+}
+
+// TestCollectContainersFiltersToThisHostsContainers is the assertion the
+// simulated fleet depends on: the three simulated hosts share one outer Docker
+// daemon and each sets container_label_filter to fleetview.host=<name> (plan
+// 0.10.1), so a client that reported every container must still yield only this
+// host's own.
+func TestCollectContainersFiltersToThisHostsContainers(t *testing.T) {
+	lister := &fakeLister{containers: []docker.Container{
+		{ID: "b", Name: "db", Labels: map[string]string{"fleetview.host": "sim-host-b"}},
+		{ID: "a", Name: "web", Labels: map[string]string{"fleetview.host": "sim-host-a"}},
+		{ID: "c", Name: "unlabelled"},
+	}}
+
+	got, runtimeErr, err := (&Collector{}).collectContainers(
+		context.Background(),
+		lister,
+		labelFilterMatcher(map[string]string{"fleetview.host": "sim-host-a"}),
+	)
+	if err != nil {
+		t.Fatalf("collectContainers: unexpected error: %v", err)
+	}
+	if runtimeErr != "" {
+		t.Errorf("runtimeErr = %q, want empty", runtimeErr)
+	}
+	if len(got) != 1 {
+		t.Fatalf("containers = %d entries, want 1: %+v", len(got), got)
+	}
+	if got[0].Name != "web" || got[0].ID != "a" {
+		t.Errorf("container = %s/%s, want web/a", got[0].Name, got[0].ID)
+	}
+	if lister.calls != 1 {
+		t.Errorf("List called %d times, want 1", lister.calls)
+	}
+}
+
+// TestCollectContainersCopiesEveryField checks the docker.Container →
+// report Container mapping the backend reads: identity, image and digest, the
+// two state strings, the ports, the labels and the compose project.
+func TestCollectContainersCopiesEveryField(t *testing.T) {
+	original := map[string]string{
+		"fleetview.host":             "sim-host-a",
+		composeProjectLabel:          "fleetview-demo",
+		"com.docker.compose.service": "web",
+	}
+	item := docker.Container{
+		ID:          "9f1c2d",
+		Name:        "web",
+		Image:       "nginx:1.27",
+		ImageDigest: "sha256:6a1b",
+		State:       "running",
+		Status:      "Up 3 hours",
+		Ports: []docker.Port{
+			{Private: 80, Public: 8080, Type: "tcp", IP: "0.0.0.0"},
+			{Private: 443, Type: "tcp"},
+		},
+		Labels: original,
+	}
+	lister := &fakeLister{containers: []docker.Container{item}}
+
+	got, _, err := (&Collector{}).collectContainers(context.Background(), lister, labelFilterMatcher(nil))
+	if err != nil {
+		t.Fatalf("collectContainers: unexpected error: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("containers = %d entries, want 1", len(got))
+	}
+	c := got[0]
+	if c.ID != item.ID || c.Name != item.Name || c.Image != item.Image || c.ImageDigest != item.ImageDigest {
+		t.Errorf("identity fields = %+v, want %+v", c, item)
+	}
+	if c.State != "running" || c.Status != "Up 3 hours" {
+		t.Errorf("state/status = %q/%q, want running/Up 3 hours", c.State, c.Status)
+	}
+	if c.ComposeProject != "fleetview-demo" {
+		t.Errorf("ComposeProject = %q, want fleetview-demo", c.ComposeProject)
+	}
+	wantPorts := []ContainerPort{
+		{PrivatePort: 80, PublicPort: 8080, Protocol: "tcp", IP: "0.0.0.0"},
+		{PrivatePort: 443, PublicPort: 0, Protocol: "tcp", IP: ""},
+	}
+	if !slices.Equal(c.Ports, wantPorts) {
+		t.Errorf("Ports = %+v, want %+v", c.Ports, wantPorts)
+	}
+	if !sameLabels(c.Labels, original) {
+		t.Errorf("Labels = %v, want %v", c.Labels, original)
+	}
+
+	// The labels map in the snapshot is the collector's own: changing it must
+	// not reach the map the client handed over.
+	c.Labels["injected"] = "1"
+	if _, leaked := original["injected"]; leaked {
+		t.Error("the snapshot's labels alias the client's map")
+	}
+}
+
+// TestCollectContainersNeverEmitsNilCollections pins the two JSON shapes the
+// backend validates: labels as a dict and ports as a list, both present even
+// when the daemon reported nothing.
+func TestCollectContainersNeverEmitsNilCollections(t *testing.T) {
+	lister := &fakeLister{containers: []docker.Container{{ID: "x", Name: "bare"}}}
+
+	got, _, err := (&Collector{}).collectContainers(context.Background(), lister, labelFilterMatcher(nil))
+	if err != nil {
+		t.Fatalf("collectContainers: unexpected error: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("containers = %d entries, want 1", len(got))
+	}
+	if got[0].Labels == nil {
+		t.Error("Labels = nil, want an empty map")
+	}
+	if got[0].Ports == nil {
+		t.Error("Ports = nil, want an empty slice")
+	}
+	if got[0].ComposeProject != "" {
+		t.Errorf("ComposeProject = %q, want empty for a container started outside compose", got[0].ComposeProject)
+	}
+}
+
+// TestCollectContainersSortsByNameThenID makes two reports of an unchanged host
+// compare equal whatever order the daemon listed its containers in.
+func TestCollectContainersSortsByNameThenID(t *testing.T) {
+	lister := &fakeLister{containers: []docker.Container{
+		{ID: "z9", Name: "web"},
+		{ID: "b2", Name: "api"},
+		{ID: "a1", Name: "api"},
+	}}
+
+	got, _, err := (&Collector{}).collectContainers(context.Background(), lister, labelFilterMatcher(nil))
+	if err != nil {
+		t.Fatalf("collectContainers: unexpected error: %v", err)
+	}
+	want := []string{"api/a1", "api/b2", "web/z9"}
+	names := make([]string, 0, len(got))
+	for _, c := range got {
+		names = append(names, c.Name+"/"+c.ID)
+	}
+	if !slices.Equal(names, want) {
+		t.Errorf("order = %v, want %v", names, want)
+	}
+}
+
+// TestCollectContainersEmptyAnswerIsAnEmptySlice checks the return is [] and
+// never null when the daemon answered with no containers.
+func TestCollectContainersEmptyAnswerIsAnEmptySlice(t *testing.T) {
+	got, runtimeErr, err := (&Collector{}).collectContainers(context.Background(), &fakeLister{}, labelFilterMatcher(nil))
+	if err != nil {
+		t.Fatalf("collectContainers: unexpected error: %v", err)
+	}
+	if runtimeErr != "" {
+		t.Errorf("runtimeErr = %q, want empty", runtimeErr)
+	}
+	if got == nil {
+		t.Fatal("containers = nil, want an empty slice")
+	}
+	if len(got) != 0 {
+		t.Errorf("containers = %d entries, want 0", len(got))
+	}
+}
+
+// TestCollectContainersWithoutDockerConfigured covers a host that has no Docker
+// at all: an empty list and, crucially, no runtime_unavailable marker — the
+// operator has to be able to tell "not configured" from "configured but
+// unreachable" (plan 0.3.3).
+func TestCollectContainersWithoutDockerConfigured(t *testing.T) {
+	got, runtimeErr, err := (&Collector{}).collectContainers(context.Background(), nil, labelFilterMatcher(nil))
+	if err != nil {
+		t.Fatalf("collectContainers: unexpected error: %v", err)
+	}
+	if runtimeErr != "" {
+		t.Errorf("runtimeErr = %q, want empty when no Docker is configured", runtimeErr)
+	}
+	if len(got) != 0 {
+		t.Errorf("containers = %d entries, want 0", len(got))
+	}
+	if got == nil {
+		t.Error("containers = nil, want an empty slice")
+	}
+}
+
+// TestCollectContainersNilMatcherIsAnError covers the one failure that stays an
+// error: a nil predicate is this package's own misuse, not a fact about the
+// host, and cannot be degraded into a truthful report.
+func TestCollectContainersNilMatcherIsAnError(t *testing.T) {
+	lister := &fakeLister{containers: []docker.Container{{ID: "a", Name: "web"}}}
+
+	got, runtimeErr, err := (&Collector{}).collectContainers(context.Background(), lister, nil)
+	if err == nil {
+		t.Fatal("collectContainers with a nil matcher: err = nil, want an error")
+	}
+	if runtimeErr != "" {
+		t.Errorf("runtimeErr = %q, want empty alongside the error", runtimeErr)
+	}
+	if len(got) != 0 || got == nil {
+		t.Errorf("containers = %v, want an empty non-nil slice", got)
+	}
+	if lister.calls != 0 {
+		t.Errorf("List called %d times, want 0 when the call is refused before it is made", lister.calls)
+	}
+}
+
+// TestCollectContainersDegradesOnDaemonFailure covers every failure a List can
+// produce: an unreachable socket, a daemon that answered with an error and a
+// cancelled read. All three leave the list empty, set the marker and return no
+// error, so the report carries its other families (plan 0.3.3).
+func TestCollectContainersDegradesOnDaemonFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "socket unreachable",
+			err: &docker.Error{
+				Code: docker.CodeRuntimeUnavailable,
+				Verb: docker.VerbContainerList,
+				Err:  errors.New("dial unix /var/run/docker.sock: connect: no such file or directory"),
+			},
+		},
+		{
+			name: "daemon answered with an error",
+			err: &docker.Error{
+				Code: docker.CodeDaemonError,
+				Verb: docker.VerbContainerList,
+				Err:  errors.New("500 Internal Server Error"),
+			},
+		},
+		{
+			name: "read cancelled",
+			err:  context.Canceled,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lister := &fakeLister{err: tc.err}
+
+			got, runtimeErr, err := (&Collector{}).collectContainers(context.Background(), lister, labelFilterMatcher(nil))
+			if err != nil {
+				t.Fatalf("collectContainers: unexpected error: %v", err)
+			}
+			if runtimeErr != string(docker.CodeRuntimeUnavailable) {
+				t.Errorf("runtimeErr = %q, want %q", runtimeErr, docker.CodeRuntimeUnavailable)
+			}
+			if got == nil || len(got) != 0 {
+				t.Errorf("containers = %v, want an empty non-nil slice", got)
+			}
+		})
+	}
+}
+
+// TestCollectDegradesWhenTheDockerDaemonIsUnreachable is the headline check
+// (plan 0.3.3): with the container runtime gone the snapshot still carries
+// every other family, the host's identity and the runtime_unavailable marker,
+// and Collect returns no error at all.
+func TestCollectDegradesWhenTheDockerDaemonIsUnreachable(t *testing.T) {
+	cfg := &config.Config{ReportInterval: config.Duration(30 * time.Second)}
+	lister := &fakeLister{err: &docker.Error{
+		Code: docker.CodeRuntimeUnavailable,
+		Verb: docker.VerbContainerList,
+		Err:  errors.New("dial unix /var/run/docker.sock: connect: connection refused"),
+	}}
+	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
+	c, err := New(cfg, Deps{
+		Containers: lister,
+		Probe:      okProbe,
+		Clock:      clock.Now,
+		LookPath:   noSystemctl,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// The first collection has no counters to compare against, so the CPU and
+	// network families are zero on it by design (see collectCPU and collectNet):
+	// the second report is the one that shows those families still being
+	// measured while the container surface is marked unavailable.
+	if _, err := c.Collect(context.Background()); err != nil {
+		t.Fatalf("first Collect: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	clock.Advance(30 * time.Second)
+
+	snap, err := c.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect returned an error for an unreachable daemon: %v", err)
+	}
+	if snap.Inventory.ContainerRuntimeError != string(docker.CodeRuntimeUnavailable) {
+		t.Errorf("inventory.container_runtime_error = %q, want %q", snap.Inventory.ContainerRuntimeError, docker.CodeRuntimeUnavailable)
+	}
+	if len(snap.Inventory.Containers) != 0 {
+		t.Errorf("inventory.containers = %d entries, want 0", len(snap.Inventory.Containers))
+	}
+	if snap.Inventory.Hostname == "" {
+		t.Error("inventory.hostname is empty, want the host's name")
+	}
+	if snap.Metrics.Mem.TotalBytes == 0 {
+		t.Error("metrics.mem.total_bytes = 0, want the host's memory")
+	}
+	if len(snap.Metrics.Disk) == 0 {
+		t.Error("metrics.disk is empty, want at least one filesystem")
+	}
+	if len(snap.Metrics.Net) == 0 {
+		t.Error("metrics.net is empty, want at least one interface")
+	}
+	if busy := snap.Metrics.Cpu.UsageUser + snap.Metrics.Cpu.UsageSystem + snap.Metrics.Cpu.UsageIdle +
+		snap.Metrics.Cpu.UsageIowait + snap.Metrics.Cpu.UsageSteal; busy <= 0 {
+		t.Errorf("metrics.cpu = %+v, want at least one non-zero field", snap.Metrics.Cpu)
+	}
+	if lister.calls != 2 {
+		t.Errorf("List called %d times, want once per report", lister.calls)
+	}
+}
+
+// TestCollectCarriesTheFilteredContainerList runs the same path with a daemon
+// that answers: the report carries this host's containers, filtered by the
+// configured label filter, and no runtime marker.
+func TestCollectCarriesTheFilteredContainerList(t *testing.T) {
+	cfg := &config.Config{
+		ReportInterval: config.Duration(30 * time.Second),
+		Docker:         config.Docker{ContainerLabelFilter: "fleetview.host=sim-host-a"},
+	}
+	lister := &fakeLister{containers: []docker.Container{
+		{ID: "b", Name: "db", Labels: map[string]string{"fleetview.host": "sim-host-b"}},
+		{ID: "a", Name: "web", State: "running", Labels: map[string]string{"fleetview.host": "sim-host-a"}},
+	}}
+	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
+	c, err := New(cfg, Deps{
+		Containers: lister,
+		Probe:      okProbe,
+		Clock:      clock.Now,
+		LookPath:   noSystemctl,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	snap, err := c.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if snap.Inventory.ContainerRuntimeError != "" {
+		t.Errorf("inventory.container_runtime_error = %q, want empty for a daemon that answered", snap.Inventory.ContainerRuntimeError)
+	}
+	if len(snap.Inventory.Containers) != 1 || snap.Inventory.Containers[0].Name != "web" {
+		t.Errorf("inventory.containers = %+v, want only this host's web container", snap.Inventory.Containers)
+	}
+}
+
+// TestContainerLabelMatcherReadsTheConfiguredFilter covers the config side: the
+// "k=v,k2=v2" string is parsed through config.Docker.Allowlist, an empty filter
+// matches the whole daemon and a filter that cannot be parsed matches nothing.
+func TestContainerLabelMatcherReadsTheConfiguredFilter(t *testing.T) {
+	cases := []struct {
+		name   string
+		filter string
+		labels map[string]string
+		want   bool
+	}{
+		{
+			name:   "empty filter matches the whole daemon",
+			filter: "",
+			labels: map[string]string{"fleetview.host": "sim-host-a"},
+			want:   true,
+		},
+		{
+			name:   "empty filter matches a container with no labels",
+			filter: "",
+			labels: nil,
+			want:   true,
+		},
+		{
+			name:   "configured pair matches",
+			filter: "fleetview.host=sim-host-a",
+			labels: map[string]string{"fleetview.host": "sim-host-a", "role": "web"},
+			want:   true,
+		},
+		{
+			name:   "another host's container is refused",
+			filter: "fleetview.host=sim-host-a",
+			labels: map[string]string{"fleetview.host": "sim-host-b"},
+			want:   false,
+		},
+		{
+			name:   "every configured pair is required",
+			filter: "fleetview.host=sim-host-a, role=web",
+			labels: map[string]string{"fleetview.host": "sim-host-a", "role": "db"},
+			want:   false,
+		},
+		{
+			name:   "unparsable filter matches nothing",
+			filter: "novalue",
+			labels: map[string]string{"fleetview.host": "sim-host-a"},
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Collector{cfg: &config.Config{Docker: config.Docker{ContainerLabelFilter: tc.filter}}}
+			if got := c.containerLabelMatcher()(tc.labels); got != tc.want {
+				t.Errorf("match(%v) with filter %q = %t, want %t", tc.labels, tc.filter, got, tc.want)
+			}
+		})
+	}
+
+	// A Collector with no configuration at all still answers: the whole daemon.
+	if got := (&Collector{}).containerLabelMatcher()(map[string]string{"k": "v"}); !got {
+		t.Error("a Collector with no configuration matched nothing, want the whole daemon")
+	}
+}
+
+// TestLabelFilterMatcherOwnsItsInput pins the copy: the caller's map cannot
+// change what an already-built predicate matches.
+func TestLabelFilterMatcherOwnsItsInput(t *testing.T) {
+	pairs := map[string]string{"fleetview.host": "sim-host-a"}
+	match := labelFilterMatcher(pairs)
+	pairs["fleetview.host"] = "sim-host-b"
+
+	if !match(map[string]string{"fleetview.host": "sim-host-a"}) {
+		t.Error("the predicate followed a change to the caller's map, want the set it was built with")
+	}
+}
+
+// TestContainerMarshalsTheWireKeys pins the JSON contract the backend's
+// InventoryBlock reads. The port object carries its protocol under "type",
+// which is the key internal/collector's ContainerPort declares and the dashboard
+// and app.schemas.containers.ContainerPort both read; it is also what
+// internal/docker's Port marshals under, so a port reads the same in a report
+// and on the control channel.
+func TestContainerMarshalsTheWireKeys(t *testing.T) {
+	raw, err := json.Marshal([]Container{{
+		ID:             "9f1c2d",
+		Name:           "web",
+		Image:          "nginx:1.27",
+		ImageDigest:    "sha256:6a1b",
+		State:          "running",
+		Status:         "Up 3 hours",
+		Ports:          []ContainerPort{{PrivatePort: 80, PublicPort: 8080, Protocol: "tcp", IP: "0.0.0.0"}},
+		Labels:         map[string]string{"fleetview.host": "sim-host-a"},
+		ComposeProject: "fleetview-demo",
+	}})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	var decoded []map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(decoded) != 1 {
+		t.Fatalf("payload = %s, want one container", raw)
+	}
+	keys := sortedKeys(decoded[0])
+	want := []string{"compose_project", "id", "image", "image_digest", "labels", "name", "ports", "state", "status"}
+	if !slices.Equal(keys, want) {
+		t.Errorf("container keys = %v, want %v", keys, want)
+	}
+
+	ports, ok := decoded[0]["ports"].([]any)
+	if !ok || len(ports) != 1 {
+		t.Fatalf("ports = %v, want one port object", decoded[0]["ports"])
+	}
+	port, ok := ports[0].(map[string]any)
+	if !ok {
+		t.Fatalf("port = %v, want an object", ports[0])
+	}
+	wantPortKeys := []string{"ip", "private_port", "public_port", "type"}
+	if got := sortedKeys(port); !slices.Equal(got, wantPortKeys) {
+		t.Errorf("port keys = %v, want %v", got, wantPortKeys)
+	}
+}
+
+// TestCollectorPackageImportsNoDockerSDK is the mechanical form of the rule in
+// this file's header: the collector reaches a Docker daemon only through
+// internal/docker's ContainerLister, so no file of this package may import the
+// Docker SDK itself (plan 0.4.3). A second import here would be a second,
+// unallowlisted way to reach the daemon.
+func TestCollectorPackageImportsNoDockerSDK(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read package directory: %v", err)
+	}
+	// The needle is assembled from its two halves so that a grep of the
+	// repository for the SDK's import path finds only files that really import
+	// it, and not this check.
+	sdkPath := strings.Join([]string{"moby", "moby"}, "/")
+
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, spec := range file.Imports {
+			path := strings.Trim(spec.Path.Value, `"`)
+			if strings.Contains(path, sdkPath) {
+				t.Errorf("%s imports %q, want the daemon reachable only through internal/docker", name, path)
+			}
+		}
+	}
+}
+
+// sortedKeys returns a map's keys in ascending order for comparison.
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// sameLabels reports whether two label maps hold the same pairs.
+func sameLabels(got, want map[string]string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for key, value := range want {
+		if gotValue, ok := got[key]; !ok || gotValue != value {
+			return false
+		}
+	}
+	return true
+}

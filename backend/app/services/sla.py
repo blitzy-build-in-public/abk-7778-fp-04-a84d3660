@@ -12,14 +12,20 @@ the report truthful, and each one is the reason a line below exists.
   the hourly ``count()`` from :func:`app.influx.queries.availability_query` is a
   reconciliation number displayed beside it and never in its place. A store that is down
   leaves that one figure ``None`` (rendered as ``null``) instead of failing the report;
-  the contractual numbers come from PostgreSQL and survive an InfluxDB outage.
-* **The window is half-open, ``[begin, end)``, and capped at 400 days.** Both ends are
-  read as UTC, a naive value being UTC rather than the server's local time. A window
-  that is empty, inverted or wider than :data:`app.services.uptime.MAX_WINDOW` raises
-  ``invalid_range`` (422) rather than answering from a table whose retention worker has
-  already dropped the older rows: a shortened history reads as complete availability,
+  the contractual numbers come from PostgreSQL and survive an InfluxDB outage. A store
+  that does not answer its ping is asked nothing at all, so an outage costs the report one
+  bounded probe instead of a ten-second query per host.
+* **The window is half-open, ``[begin, end)``, capped at 400 days and cut at now.** Both
+  ends are read as UTC, a naive value being UTC rather than the server's local time. A
+  window that is empty, inverted or wider than :data:`app.services.uptime.MAX_WINDOW`
+  raises ``invalid_range`` (422) rather than answering from a table whose retention worker
+  has already dropped the older rows: a shortened history reads as complete availability,
   which is the one thing an SLA screen must never show (plan 0.4.4: ``alert_instances``,
-  ``alert_events`` and ``host_status_events`` are retained 400 days).
+  ``alert_events`` and ``host_status_events`` are retained 400 days). The end is then
+  clamped to the current instant, because a window reaching into the future holds no
+  measured time: without the clamp a request ending tomorrow would charge every host a day
+  of downtime it has not had. A window lying wholly in the future is left with no width
+  and refused as ``invalid_range`` like any other empty one.
 * **A host is judged only over the time it existed.** ``total_seconds`` is the window
   clipped to ``hosts.registered_at``, so a host enrolled yesterday is not charged for a
   month it was not in the fleet, and an ``up`` interval that started before enrolment
@@ -112,7 +118,16 @@ from app.schemas.reports import (
 )
 from app.services.uptime import MAX_WINDOW, status_transitions
 
-__all__ = ["MAX_INCIDENTS", "RECONCILE_CONCURRENCY", "incidents", "report", "timeline"]
+__all__ = [
+    "MAX_INCIDENTS",
+    "RECONCILE_CONCURRENCY",
+    "availability_percent",
+    "incidents",
+    "mean_seconds",
+    "overlap_seconds",
+    "report",
+    "timeline",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +146,16 @@ MAX_INCIDENTS: Final[int] = 1_000
 # The one column the availability reconciliation reads out of a record (plan 0.7.2): the
 # hourly count of cpu samples. A column name, never query text.
 _VALUE_COLUMN: Final[str] = "_value"
+
+# The availability of a window that holds no judged time at all: an empty window, or a host
+# that was enrolled after the window closed. It carries no unavailable time to report, so
+# it reads full rather than unknown.
+_FULL_AVAILABILITY: Final[float] = 100.0
+
+# A percentage is rounded here and a duration to whole seconds in :func:`mean_seconds`, so
+# two reports over the same rows serialise byte for byte the same (plan 0.14.2: a report is
+# evidence, and evidence that moves in the eighth decimal between two calls is not).
+_PERCENT_DECIMALS: Final[int] = 4
 
 # One adapter for the ULID pattern, shared by every request: building it per call would
 # recompile the pattern on every report.
@@ -192,6 +217,59 @@ def _as_utc(moment: datetime) -> datetime:
     return moment.astimezone(UTC)
 
 
+def overlap_seconds(
+    start: datetime,
+    stop: datetime,
+    *,
+    host_registered_at: datetime,
+    now: datetime,
+) -> float:
+    """Return the seconds of ``[start, stop)`` the host is judged over.
+
+    That is the window cut at both ends: it cannot begin before the host was enrolled, so
+    a host added yesterday is not charged for a month it did not exist for, and it cannot
+    extend past ``now``, so a window reaching into the future cannot invent downtime. The
+    result is never negative: a host enrolled after the window closed, or a window that
+    has not started, has no judged width at all and returns ``0.0``.
+
+    All four arguments are read as UTC, a naive value being UTC rather than the server's
+    local time, matching :func:`app.influx.queries.parse_window`.
+    """
+    begin = _as_utc(start)
+    end = min(_as_utc(stop), _as_utc(now))
+    host_begin = max(begin, _as_utc(host_registered_at))
+    if end <= host_begin:
+        return 0.0
+    return (end - host_begin).total_seconds()
+
+
+def availability_percent(available: float, total: float) -> float:
+    """Return ``available / total`` as a percentage on the ``0`` to ``100`` scale.
+
+    A ``total`` of zero or less means the host was judged over no time at all — a window
+    that closed before it was enrolled, or one that has not started — and reads
+    :data:`_FULL_AVAILABILITY`, because an empty window holds no unavailable time to
+    report. The result is rounded to four decimals so the same row always serialises the
+    same way.
+    """
+    if total <= 0.0:
+        return _FULL_AVAILABILITY
+    return round(available / total * 100.0, _PERCENT_DECIMALS)
+
+
+def mean_seconds(values: Sequence[float]) -> float | None:
+    """Return the mean of ``values`` in whole seconds, or ``None`` when there are none.
+
+    ``None`` rather than ``0.0`` is the point (plan 0.4.6): an empty set means nothing was
+    acknowledged or resolved in the window, which the dashboard renders as "not measured",
+    while ``0.0`` would report a perfect instant response. ``math.fsum`` sums the samples
+    exactly, so the mean of a long list does not drift with the order they arrived in.
+    """
+    if not values:
+        return None
+    return float(round(math.fsum(values) / len(values)))
+
+
 def _check_window(start: datetime, stop: datetime) -> tuple[datetime, datetime]:
     """Return ``(start, stop)`` in UTC, refusing an empty, inverted or too wide window.
 
@@ -220,6 +298,35 @@ def _check_window(start: datetime, stop: datetime) -> tuple[datetime, datetime]:
             status_code=_INVALID_RANGE_STATUS,
         )
     return begin, end
+
+
+def _resolve_window(
+    start: datetime,
+    stop: datetime,
+    now: datetime | None,
+) -> tuple[datetime, datetime]:
+    """Return the ``(begin, end)`` a report is computed over, cut at the current instant.
+
+    :func:`_check_window` judges the window as it was requested; this then clamps its end
+    to ``now``, because a window that reaches into the future holds no measured time and
+    charging a host for it would report downtime that has not happened. ``now`` is passed
+    in by the entry point rather than read here, so a caller may inject it and no test
+    depends on the wall clock; ``None`` means the wall clock is the reference.
+
+    A window that lies wholly in the future has nothing left once its end is clamped and
+    is refused as ``invalid_range``, exactly like any other window with no width: a report
+    over no time is not an answer to the question that was asked.
+    """
+    begin, end = _check_window(start, stop)
+    reference = datetime.now(UTC) if now is None else _as_utc(now)
+    clamped = min(end, reference)
+    if clamped <= begin:
+        _fail(
+            ErrorCode.invalid_range,
+            "the requested window has not started yet",
+            status_code=_INVALID_RANGE_STATUS,
+        )
+    return begin, clamped
 
 
 def _validated_target(target: float) -> float:
@@ -428,18 +535,6 @@ async def _incidents_by_host(
     return per_host
 
 
-def _mean(values: Sequence[float]) -> float | None:
-    """Return the mean of ``values``, or ``None`` when there is nothing to average.
-
-    ``None`` rather than ``0.0`` is the whole point: an empty set means nothing was
-    acknowledged or resolved in the window, which the dashboard renders as "not measured"
-    (plan 0.4.6); ``0.0`` would read as an instant response.
-    """
-    if not values:
-        return None
-    return math.fsum(values) / len(values)
-
-
 def _record_values(record: object) -> Mapping[str, object]:
     """Return the columns of one query record as a mapping.
 
@@ -515,8 +610,21 @@ async def _reconciled_sample_counts(
     screen (plan 0.4.6). Any other failure propagates — it is not an outage this module
     knows how to report around, and swallowing it would hide a defect. The caller passes
     the selected hosts, so a selection that names none issues no query at all.
+
+    The store is pinged once before any query is issued: a store that is down answers
+    nothing, and asking it once per host would cost a ten-second timeout per host to learn
+    the same thing. :meth:`app.influx.client.InfluxStore.ping` never raises and is bounded
+    by a short timeout, so the whole reconciliation of an unreachable store costs the
+    report one probe and one warning.
     """
     store = influx_client.get_influx()
+    if not await store.ping():
+        logger.warning(
+            "availability reconciliation skipped: the time-series store is not answering, "
+            "so reconciled_sample_count is reported as null for %d host(s)",
+            len(host_ids),
+        )
+        return dict.fromkeys(host_ids)
     semaphore = asyncio.Semaphore(RECONCILE_CONCURRENCY)
     outcomes = await asyncio.gather(
         *(
@@ -756,13 +864,13 @@ def _fleet_report(
     return SlaFleetReport(
         available_seconds=available,
         total_seconds=total,
-        availability_percent=100.0 if total <= 0.0 else available / total * 100.0,
+        availability_percent=availability_percent(available, total),
         downtime_seconds=math.fsum(row.downtime_seconds for row in rows),
         incident_count=sum(row.incident_count for row in rows),
         host_count=len(rows),
         hosts_below_target=sum(1 for row in rows if not row.meets_target),
-        mtta_seconds=_mean(acknowledge_durations),
-        mttr_seconds=_mean(resolve_durations),
+        mtta_seconds=mean_seconds(acknowledge_durations),
+        mttr_seconds=mean_seconds(resolve_durations),
     )
 
 
@@ -773,6 +881,7 @@ async def report(
     stop: datetime,
     host_ids: Sequence[str] | None = None,
     target: float = DEFAULT_SLA_TARGET,
+    now: datetime | None = None,
 ) -> SlaReportResponse:
     """Return the SLA report of ``[start, stop)`` for the selected hosts (plan 0.7.3).
 
@@ -780,7 +889,10 @@ async def report(
     window is ``invalid_range`` at 422 and a ``target`` outside ``(0, 100]`` is
     ``validation_error`` at 422. ``host_ids`` absent or empty selects every host ordered
     by name then id; a malformed entry is ``invalid_host_id`` at 422 and a well-formed id
-    naming no host is ``not_found`` at 404.
+    naming no host is ``not_found`` at 404. The window's end is clamped to ``now`` — the
+    wall clock unless a caller injects one — so a request that ends in the future is
+    answered over the time that has actually elapsed; a window wholly in the future has
+    no width left and is ``invalid_range``.
 
     Each per-host row pairs the interval-derived availability with the incidents that
     overlap the window, the two mean response times measured inside it and the optional
@@ -792,7 +904,7 @@ async def report(
     ``window`` echoes the two instants the report was computed over, so a relative
     request is answered with concrete timestamps the client can display and re-request.
     """
-    begin, end = _check_window(start, stop)
+    begin, end = _resolve_window(start, stop, now)
     resolved_target = _validated_target(target)
     hosts = await _selected_hosts(session, _validated_host_ids(host_ids))
     if not hosts:
@@ -816,15 +928,14 @@ async def report(
     resolve_pool: list[float] = []
     for host in hosts:
         # The host is judged only over the window it existed for: an up interval that
-        # predates enrolment must not add time the host did not have, and a host enrolled
-        # before the window is judged over the whole window.
-        host_begin = max(begin, host.registered_at)
-        total_seconds = max(0.0, (end - host_begin).total_seconds())
+        # predates enrolment must not add time the host did not have, and a window that
+        # reaches past the current instant is not charged for time that has not happened.
+        # ``end`` is already the window cut at the present instant, so passing it as
+        # ``now`` asks for the host's judged width, not the width of the requested window.
+        total_seconds = overlap_seconds(begin, end, host_registered_at=host.registered_at, now=end)
         available_seconds = available_by_host[host.host_id]
         downtime_seconds = max(0.0, total_seconds - available_seconds)
-        availability_percent = (
-            100.0 if total_seconds <= 0.0 else available_seconds / total_seconds * 100.0
-        )
+        percent = availability_percent(available_seconds, total_seconds)
         bucket = incidents_by_host[host.host_id]
         per_host.append(
             SlaHostReport(
@@ -832,15 +943,17 @@ async def report(
                 host_name=host.name,
                 available_seconds=available_seconds,
                 total_seconds=total_seconds,
-                availability_percent=availability_percent,
+                availability_percent=percent,
                 downtime_seconds=downtime_seconds,
                 incident_count=bucket.count,
-                mtta_seconds=_mean(bucket.acknowledge_durations),
-                mttr_seconds=_mean(bucket.resolve_durations),
+                mtta_seconds=mean_seconds(bucket.acknowledge_durations),
+                mttr_seconds=mean_seconds(bucket.resolve_durations),
                 reconciled_sample_count=reconciled[host.host_id],
                 # Passed explicitly so the schema's default — which compares against
-                # 99.9 % — cannot judge a report that asked for another target.
-                meets_target=availability_percent >= resolved_target,
+                # 99.9 % — cannot judge a report that asked for another target. It is
+                # judged against the percentage the row reports, so the flag and the
+                # figure beside it cannot disagree.
+                meets_target=percent >= resolved_target,
             )
         )
         acknowledge_pool.extend(bucket.acknowledge_durations)
@@ -861,6 +974,7 @@ async def timeline(
     start: datetime,
     stop: datetime,
     host_ids: Sequence[str] | None = None,
+    now: datetime | None = None,
 ) -> list[IncidentRead]:
     """Return the incident timeline of ``[start, stop)`` for a host selection.
 
@@ -871,8 +985,12 @@ async def timeline(
     unknown-host refusal. ``host_ids`` is taken as given — ``None`` is the whole fleet —
     and a selection that matches no host answers ``[]`` rather than a refusal, which is
     what the incident endpoint documents for an id nothing matches.
+
+    The window is resolved exactly as :func:`report` resolves it — refused when empty,
+    inverted or wider than the interval retention, and cut at ``now`` — so the timeline a
+    report carries is the timeline this returns for the same window.
     """
-    begin, end = _check_window(start, stop)
+    begin, end = _resolve_window(start, stop, now)
     statement = select(Host.id, Host.name, Host.registered_at).order_by(
         Host.name.asc(), Host.id.asc()
     )
@@ -893,6 +1011,7 @@ async def incidents(
     start: datetime,
     stop: datetime,
     host_ids: Sequence[str] | None = None,
+    now: datetime | None = None,
 ) -> list[IncidentRead]:
     """Return the incident timeline of ``[start, stop)`` oldest first (plan 0.7.3).
 
@@ -905,7 +1024,7 @@ async def incidents(
     endpoints cannot disagree about what a bad request means. An empty selection and a
     window with no event both answer ``[]``.
     """
-    begin, end = _check_window(start, stop)
+    begin, end = _resolve_window(start, stop, now)
     hosts = await _selected_hosts(session, _validated_host_ids(host_ids))
     if not hosts:
         return []

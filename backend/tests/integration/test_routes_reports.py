@@ -139,13 +139,21 @@ class _FakeInfluxStore:
     """A store double answering each host's reconciliation query from prepared records.
 
     ``records`` maps a host id to the records its query returns; ``failure``, when set, is
-    raised by every query, which is how the ``storage_unavailable`` path is exercised.
+    raised by every query, which is how the ``storage_unavailable`` path is exercised;
+    ``answering`` is what ``ping`` reports, which is how the path where the store does not
+    answer its probe at all is exercised.
     """
 
     def __init__(self) -> None:
         self.records: dict[str, list[object]] = {}
         self.failure: BaseException | None = None
+        self.answering = True
+        self.pings = 0
         self.queries: list[str] = []
+
+    async def ping(self) -> bool:
+        self.pings += 1
+        return self.answering
 
     async def query(self, flux: str) -> list[object]:
         self.queries.append(flux)
@@ -773,6 +781,30 @@ async def test_unavailable_store_leaves_the_reconciliation_null(
     assert web1["available_seconds"] == pytest.approx(3000.0)
     assert web1["availability_percent"] == pytest.approx(3000.0 / 3600.0 * 100.0)
     assert len(influx_store.queries) == 2
+
+
+async def test_store_that_does_not_answer_its_ping_is_never_queried(
+    seeded: _Seeded, influx_store: _FakeInfluxStore
+) -> None:
+    """One failed probe answers for the whole report instead of one timeout per host."""
+    influx_store.answering = False
+    app = _build_app(seeded.session)
+
+    response = await _get(
+        app,
+        "/api/v1/reports/sla",
+        params=_params(),
+        headers=_bearer(seeded),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [row["reconciled_sample_count"] for row in body["per_host"]] == [None, None]
+    assert influx_store.pings == 1
+    assert influx_store.queries == []
+    # The contractual, interval-derived figures do not depend on the store at all.
+    assert body["per_host"][0]["available_seconds"] == pytest.approx(3000.0)
+    assert body["per_host"][1]["availability_percent"] == pytest.approx(30.0)
 
 
 async def test_store_count_records_become_the_reconciled_sample_count(

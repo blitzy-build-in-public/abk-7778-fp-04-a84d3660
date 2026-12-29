@@ -22,14 +22,19 @@ What the suite pins:
   missed it.
 * **Incident metrics.** Instances overlapping the window are counted whatever their state,
   MTTA/MTTR are means over the acknowledgement and resolution instants inside the window
-  (clamped at zero) and each is ``None`` — never ``0.0`` — when nothing was measured.
+  (clamped at zero, rounded to whole seconds) and each is ``None`` — never ``0.0`` — when
+  nothing was measured.
 * **The fleet roll-up.** Availability is time-weighted and the two response-time means are
   pooled over every incident of the selected hosts, not averaged from the per-host means.
 * **The reconciliation.** Records are summed from ``.values`` (a ``FluxRecord`` shape) and
   from plain mappings alike, a host with no record reports ``0``, a
   ``storage_unavailable`` store leaves that host's figure ``None`` with one warning and
   never fails the report or replaces the contractual availability, any other failure
-  propagates, and an empty selection issues no query at all.
+  propagates, a store that does not answer its ping is asked nothing at all, and an empty
+  selection issues no query at all.
+* **The window's end.** It is clamped to the current instant, so a request that ends in
+  the future is answered over the time that has elapsed, and a window lying wholly in the
+  future is refused as ``invalid_range``.
 * **The timeline.** Kinds and one-sentence summaries for host status changes, alert events
   and failed deployments; ascending order with a deterministic tiebreak; and the wire body
   carrying the window under ``{"from", "to"}``.
@@ -146,17 +151,26 @@ class _FakeStore:
 
     ``query`` finds the host id its Flux text carries, so a per-host refusal or record set
     is answered for that host alone and the test can prove the report kept going for the
-    others.
+    others. ``ping`` answers :attr:`ping_ok`, the switch the outage test flips to prove
+    that a store which is not answering is asked nothing at all.
     """
 
     def __init__(
         self,
         records: dict[str, list[object]] | None = None,
         errors: dict[str, BaseException] | None = None,
+        *,
+        ping_ok: bool = True,
     ) -> None:
         self.records = records or {}
         self.errors = errors or {}
+        self.ping_ok = ping_ok
+        self.pings = 0
         self.queries: list[str] = []
+
+    async def ping(self) -> bool:
+        self.pings += 1
+        return self.ping_ok
 
     async def query(self, flux: str) -> list[object]:
         self.queries.append(flux)
@@ -269,6 +283,56 @@ async def test_window_of_exactly_the_retention_is_accepted(store: _FakeStore) ->
     assert result.per_host == []
     assert result.window.from_ == STOP - timedelta(days=400)
     assert result.window.to == STOP
+
+
+async def test_a_stop_past_the_current_instant_is_clamped_to_it(store: _FakeStore) -> None:
+    """A window reaching into the future is judged only over the time that has elapsed.
+
+    Without the clamp the hour would be charged in full: the host was up for the half that
+    happened and would be reported at 50 % for a silence it has not yet had.
+    """
+    now = START + timedelta(minutes=30)
+    data = _window_data(intervals=[(HOST_A, "up", START, None)])
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP, now=now)
+
+    assert result.window.from_ == START
+    assert result.window.to == now
+    row = result.per_host[0]
+    assert row.total_seconds == pytest.approx(1800.0)
+    assert row.available_seconds == pytest.approx(1800.0)
+    assert row.downtime_seconds == 0.0
+    assert row.availability_percent == 100.0
+
+
+async def test_a_window_wholly_in_the_future_has_no_width_and_is_refused(
+    store: _FakeStore,
+) -> None:
+    session = _FakeSession(_Data())
+
+    with pytest.raises(AppError) as raised:
+        await sla.report(session, start=START, stop=STOP, now=START - timedelta(minutes=1))
+
+    error = _error(raised)
+    assert error.code is ErrorCode.invalid_range
+    assert error.status_code == 422
+    assert "has not started yet" in error.message
+    assert session.statements == []
+
+
+async def test_a_future_stop_is_clamped_to_the_wall_clock_when_no_now_is_injected(
+    store: _FakeStore,
+) -> None:
+    start = datetime.now(UTC) - timedelta(hours=1)
+    stop = datetime.now(UTC) + timedelta(hours=1)
+    data = _window_data(intervals=[(HOST_A, "up", start, None)])
+
+    result = await sla.report(_FakeSession(data), start=start, stop=stop)
+
+    assert start < result.window.to <= datetime.now(UTC)
+    row = result.per_host[0]
+    assert row.downtime_seconds == 0.0
+    assert row.availability_percent == 100.0
 
 
 @pytest.mark.parametrize(
@@ -554,8 +618,9 @@ async def test_fleet_rollup_is_time_weighted_and_pools_response_times(store: _Fa
     assert fleet.availability_percent == pytest.approx(4500.0 / 5400.0 * 100.0)
     assert fleet.incident_count == 3
     assert fleet.hosts_below_target == 1
-    # Pooled over the three incidents, not the mean of the per-host means (which is 400).
-    assert fleet.mtta_seconds == pytest.approx((100.0 + 300.0 + 600.0) / 3.0)
+    # Pooled over the three incidents, not the mean of the per-host means (which is 400),
+    # and reported in whole seconds so the figure does not move in the decimal places.
+    assert fleet.mtta_seconds == 333.0
     assert fleet.mttr_seconds == pytest.approx(600.0)
 
 
@@ -610,6 +675,28 @@ async def test_unavailable_store_reports_null_reconciliation_without_failing(
     assert web1.reconciled_sample_count is None
     assert web1.availability_percent == pytest.approx(100.0)
     assert web2.reconciled_sample_count == 5
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+async def test_a_store_that_does_not_answer_its_ping_is_never_queried(
+    store: _FakeStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One probe replaces a ten-second timeout per host when the store is down."""
+    store.ping_ok = False
+    store.records[HOST_A] = [{"_value": 60.0}]
+    data = _Data(
+        hosts=[(HOST_A, "web-1", ENROLLED), (HOST_B, "web-2", ENROLLED)],
+        intervals=[(HOST_A, "up", START, STOP)],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.services.sla"):
+        result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    assert store.pings == 1
+    assert store.queries == []
+    assert [row.reconciled_sample_count for row in result.per_host] == [None, None]
+    assert result.per_host[0].availability_percent == pytest.approx(100.0)
     warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert len(warnings) == 1
 
@@ -932,3 +1019,80 @@ async def test_report_serialises_the_window_under_from_and_to(store: _FakeStore)
     assert datetime.fromisoformat(body["window"]["to"]) == STOP
     assert body["target"] == 99.5
     assert math.isclose(body["fleet"]["availability_percent"], 100.0)
+
+
+# -------------------------------------------------------------------------- pure helpers
+
+
+def test_overlap_seconds_clips_the_window_to_enrolment_and_now() -> None:
+    assert sla.overlap_seconds(START, STOP, host_registered_at=ENROLLED, now=STOP) == 3600.0
+    assert (
+        sla.overlap_seconds(START, STOP, host_registered_at=START + timedelta(minutes=15), now=STOP)
+        == 2700.0
+    )
+    assert (
+        sla.overlap_seconds(START, STOP, host_registered_at=STOP + timedelta(days=1), now=STOP)
+        == 0.0
+    )
+    assert sla.overlap_seconds(START, STOP, host_registered_at=ENROLLED, now=START) == 0.0
+    # A naive instant is UTC, the rule every timestamp in this module follows.
+    assert (
+        sla.overlap_seconds(
+            _naive(START), _naive(STOP), host_registered_at=_naive(ENROLLED), now=_naive(STOP)
+        )
+        == 3600.0
+    )
+
+
+@pytest.mark.parametrize(
+    ("available", "total", "expected"),
+    [
+        (0.0, 0.0, 100.0),
+        (0.0, -5.0, 100.0),
+        (0.0, 3600.0, 0.0),
+        (3600.0, 3600.0, 100.0),
+        (3480.0, 3600.0, 96.6667),
+        (3900.0, 6600.0, 59.0909),
+    ],
+    ids=[
+        "no-width",
+        "negative-width",
+        "never-available",
+        "fully-available",
+        "two-minutes",
+        "mixed",
+    ],
+)
+def test_availability_percent_rounds_to_four_decimals(
+    available: float, total: float, expected: float
+) -> None:
+    assert sla.availability_percent(available, total) == expected
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ((), None),
+        ((0.0,), 0.0),
+        ((900.0, 1200.0, 0.0), 700.0),
+        ((100.0, 300.0, 600.0), 333.0),
+    ],
+    ids=["empty", "instant", "exact-mean", "fractional-rounded"],
+)
+def test_mean_seconds_rounds_to_whole_seconds_and_none_is_not_zero(
+    values: tuple[float, ...], expected: float | None
+) -> None:
+    assert sla.mean_seconds(values) == expected
+
+
+async def test_two_reports_of_the_same_window_serialise_identically(store: _FakeStore) -> None:
+    """Same rows and same injected clock, byte for byte the same report."""
+    now = START + timedelta(minutes=45)
+    first = await sla.report(
+        _FakeSession(_full_availability_data()), start=START, stop=STOP, now=now
+    )
+    second = await sla.report(
+        _FakeSession(_full_availability_data()), start=START, stop=STOP, now=now
+    )
+
+    assert first.model_dump_json() == second.model_dump_json()

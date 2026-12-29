@@ -5,19 +5,21 @@
  * The one screen that answers "is anything wrong right now?" in one glance. It
  * composes the pieces the fleet folder owns — the summary cards, the host
  * table, the shared host scope selector and the comparison bars — around the
- * three insights no sibling covers: the hosts that stopped reporting, the top
- * CPU, memory and disk consumers, and the most recent deployments.
+ * four insights no sibling covers: the firing alerts an operator acknowledges
+ * or silences here, the hosts that stopped reporting, the top CPU, memory and
+ * disk consumers, and the most recent deployments.
  *
  * Four rules shape the file:
  *
  * - **Push is primary and the polls already exist.** The screen holds the
  *   `fleet` topic for its lifetime through `useStream`, whose handler
- *   invalidates `['hosts']`; the 15-second fleet fallback lives in `useHosts`
- *   and the 30-second alert poll in `useAlerts` (plan 0.4.5). Nothing here
- *   opens a socket, schedules an interval or declares a cadence of its own, and
- *   the `alerts` topic stays with `AlertBanner`: the shell mounts the banner
- *   once for the whole session, so a second subscription would double-count the
- *   same envelopes.
+ *   invalidates `['hosts']`; the 15-second fleet fallback lives in `useHosts`,
+ *   the 15-second host-detail fallback in `hostDetailQueryOptions` — which the
+ *   consumer fan-out shares with `useHost` — and the 30-second alert poll in
+ *   `useAlerts` (plan 0.4.5). Nothing here opens a socket, schedules an
+ *   interval or declares a cadence of its own, and the `alerts` topic stays
+ *   with `AlertBanner`: the shell mounts the banner once for the whole session,
+ *   so a second subscription would double-count the same envelopes.
  * - **The fleet, not the filter, is what the summary says.** `GET /hosts`
  *   filters by `?label=` on the server, so the table reads a label-scoped query
  *   while the summary cards, the "hosts not reporting" card and the host-name
@@ -35,9 +37,21 @@
  * Top consumers is the one read the screen has to assemble: `GET /hosts` carries
  * no metric field and plan 0.7.3 defines no fleet-wide metric endpoint, so the
  * panels read `latest_metrics` from `GET /hosts/{id}` for at most
- * `CONSUMER_HOST_LIMIT` hosts, under the same `['host', id]` cache key `useHost`
- * uses, so a pushed invalidation refreshes them and the cache holds one entry
- * per host.
+ * `CONSUMER_HOST_LIMIT` hosts, through `hostDetailQueryOptions` — the same
+ * options `useHost` spreads — so the fan-out shares that read's `['host', id]`
+ * cache key, path encoding, fetcher and 15-second fallback poll: a pushed
+ * invalidation refreshes them, the cache holds one entry per host, and the
+ * charts keep refreshing when the stream is down.
+ *
+ * The host row's CPU sparkline is the second read the screen assembles, bounded
+ * the same way: the very same `CONSUMER_HOST_LIMIT` slice the consumer panels
+ * read, requested through `hostMetricsQueryOptions` — which `useHostMetrics`
+ * also spreads — so each sparkline shares the host detail screen's
+ * `['host', id, 'metrics', …]` cache entry, path encoding, wire parameters and
+ * 30-second poll, under the `['host', id]` prefix a pushed invalidation already
+ * reaches. Its window comes from `useMetricRange` at the 1 h default, which the
+ * server serves from the raw bucket, so the points are the host's own reports
+ * (plan 0.6.4, 0.7.3).
  *
  * Styling obeys the design-layer contract (plan 0.6.5): every colour, length and
  * font value below comes from `theme.ts`, the raw controls and tables live only
@@ -49,16 +63,26 @@ import type { CSSProperties, ReactElement } from 'react';
 import { useQueries } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router';
 
-import { ApiRequestError, request } from '../../api/client';
-import { queryKeys, useAlerts, useDeployments, useHosts } from '../../api/queries';
+import { ApiRequestError } from '../../api/client';
+import {
+  hostDetailQueryOptions,
+  hostMetricsQueryOptions,
+  useAlerts,
+  useDeployments,
+  useHosts,
+} from '../../api/queries';
 import type { HostFilters } from '../../api/queries';
 import type {
+  AlertSeverity,
   AlertWithContext,
   Deployment,
   DeploymentStatus,
   HostDetailResponse,
   HostLabels,
   HostSummary,
+  MetricResponse,
+  MetricSeries,
+  SeriesPoint,
 } from '../../api/types';
 import { FleetBar } from '../../components/charts/FleetBar';
 import type { FleetBarRow, FleetBarSpec } from '../../components/charts/FleetBar';
@@ -69,8 +93,11 @@ import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
+import { useMetricRange } from '../../hooks/useMetricRange';
 import { useStream } from '../../hooks/useStream';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { AlertActions } from '../alerts/AlertActions';
+import { alertSeverityTone, formatAlertAge } from '../alerts/AlertTable';
 import { FleetSummaryCards } from './FleetSummaryCards';
 import { EMPTY_FLEET_HOST_SCOPE, HostScopeSelector } from './HostScopeSelector';
 import type { FleetHostScope } from './HostScopeSelector';
@@ -96,6 +123,13 @@ import {
  */
 export const CONSUMER_HOST_LIMIT = 50;
 
+/**
+ * Most firing instances the panel lists before counting the rest. The summary
+ * cards and the Alerts page carry the whole set, so the overview stays a
+ * glanceable panel however many alerts fire at once.
+ */
+export const FIRING_ALERTS_LIMIT = 5;
+
 /* ============================================================================
  * Wording, routes and limits — text, not design values (plan 0.6.5)
  * ========================================================================== */
@@ -116,6 +150,17 @@ const CLEAR_FILTERS_LABEL = 'Clear filters';
 const ALERTS_UNAVAILABLE_MESSAGE = 'Alert summary unavailable.';
 const DEPLOYMENTS_UNAVAILABLE_MESSAGE = 'Deployment history unavailable.';
 
+const FIRING_ALERTS_TITLE = 'Firing alerts';
+/**
+ * The table's own accessible name. It says how the rows are ordered rather than
+ * repeating the card heading printed directly above it.
+ */
+const FIRING_ALERTS_CAPTION = 'Firing alerts, worst first';
+const FIRING_ALERTS_EMPTY_MESSAGE = 'No alerts are firing.';
+/** The Alerts page the overflow notice sends the operator to (plan 0.7.5). */
+const ALERTS_PATH = '/alerts';
+const ALERTS_PAGE_LABEL = 'Alerts page';
+
 const NOT_REPORTING_TITLE = 'Hosts not reporting';
 const NOT_REPORTING_EMPTY_MESSAGE = 'Every host is reporting on schedule.';
 /** Most silent hosts the card lists before counting the rest. */
@@ -125,6 +170,17 @@ const CLOCK_SKEW_TITLE = 'derived from clock_offset_ms';
 const CONSUMERS_EMPTY_MESSAGE = 'No metric reported yet.';
 /** Most hosts a consumer chart draws: a longer bar list stops being readable. */
 const TOP_CONSUMERS_LIMIT = 10;
+
+/**
+ * The CPU family's fields of `GET /hosts/{id}/metrics` (plan 0.4.2, 0.7.2): the
+ * agent reports `usage_user`, `usage_system`, `usage_idle`, `usage_iowait` and
+ * `usage_steal`, and `usage_total` is derived as `100 - usage_idle` rather than
+ * stored (backend/app/schemas/agent.py `CpuMetrics`).
+ */
+const CPU_FIELD_TOTAL = 'usage_total';
+const CPU_FIELD_IDLE = 'usage_idle';
+/** Whole-host CPU utilisation is a percentage, so the idle complement sums to 100. */
+const CPU_TOTAL_BASE = 100;
 
 const RECENT_DEPLOYMENTS_TITLE = 'Recent deployments';
 /**
@@ -152,6 +208,7 @@ const MINUTES_PER_HOUR = 60;
 const NO_HOSTS: HostSummary[] = [];
 const NO_ALERTS: AlertWithContext[] = [];
 const NO_DEPLOYMENTS: Deployment[] = [];
+const NO_SERIES: MetricSeries[] = [];
 
 /* ============================================================================
  * Routes and helpers
@@ -211,6 +268,34 @@ function compareReportAge(left: HostSummary, right: HostSummary, now: number): n
     return 1;
   }
   return rightAge - leftAge;
+}
+
+/** Severity rank of the firing list: critical before warning, worst first (plan 0.7.5). */
+const SEVERITY_RANK: Record<AlertSeverity, number> = { critical: 0, warning: 1 };
+
+/**
+ * Worst first for the firing list: `critical` before `warning`, then the
+ * instance that has been firing longest (earliest `started_at`) first. An
+ * unparseable start instant sorts after a readable one, and equal rows keep
+ * the order the alert read returned them in.
+ */
+function compareFiringAlerts(left: AlertWithContext, right: AlertWithContext): number {
+  const rank = SEVERITY_RANK[left.instance.severity] - SEVERITY_RANK[right.instance.severity];
+  if (rank !== 0) {
+    return rank;
+  }
+  const leftStarted = parseTimestamp(left.instance.started_at);
+  const rightStarted = parseTimestamp(right.instance.started_at);
+  if (leftStarted === null && rightStarted === null) {
+    return 0;
+  }
+  if (leftStarted === null) {
+    return 1;
+  }
+  if (rightStarted === null) {
+    return -1;
+  }
+  return leftStarted - rightStarted;
 }
 
 /**
@@ -375,6 +460,66 @@ function fleetBarRows(points: readonly ConsumerPoint[], metric: ConsumerMetric):
     row[metric] = value;
     return row;
   });
+}
+
+/**
+ * The one field the trend fan-out reads from a metrics read. Structural rather
+ * than `UseQueryResult`, so the helper takes the array `useQueries` returns
+ * without pinning its error generic.
+ */
+interface TrendReadResult {
+  readonly data: MetricResponse | undefined;
+}
+
+/**
+ * The whole-host CPU utilisation points of one `GET /hosts/{id}/metrics`
+ * response, in the shape `Sparkline` draws.
+ *
+ * The agent reports `usage_idle` and stores no `usage_total`: the API derives
+ * whole-host utilisation as `100 - usage_idle` (backend/app/schemas/agent.py
+ * `CpuMetrics`, plan 0.4.2 / 0.7.2). So a response carrying `usage_total` is
+ * read as it stands, one carrying only `usage_idle` is complemented point by
+ * point, a response holding exactly one series is taken as the whole-host
+ * figure, and anything else yields no trend rather than a guess. Mirrors
+ * `cpuTotalPoints` on the host detail screen.
+ */
+function cpuTotalPoints(response: MetricResponse | undefined): SeriesPoint[] {
+  const series = response?.series ?? NO_SERIES;
+  const total = series.find((entry) => entry.field === CPU_FIELD_TOTAL);
+  if (total !== undefined) {
+    return total.points;
+  }
+  const idle = series.find((entry) => entry.field === CPU_FIELD_IDLE);
+  if (idle !== undefined) {
+    return idle.points.map(([timestamp, value]): SeriesPoint => [
+      timestamp,
+      CPU_TOTAL_BASE - value,
+    ]);
+  }
+  const only = series.length === 1 ? series[0] : undefined;
+  return only?.points ?? [];
+}
+
+/**
+ * Host id → the CPU trend its row's sparkline draws. A host whose metrics read
+ * has not landed or failed — or one beyond the fan-out cap — is left out of the
+ * map, so its row shows the "no series" placeholder rather than a chart: only a
+ * landed read that holds no drawable point yields the empty list, which
+ * `Sparkline` reports as `no data` (plan 0.7.5).
+ */
+function hostTrends(
+  hosts: readonly HostSummary[],
+  results: readonly TrendReadResult[],
+): ReadonlyMap<string, SeriesPoint[]> {
+  const trends = new Map<string, SeriesPoint[]>();
+  hosts.forEach((host, index) => {
+    const data = results[index]?.data;
+    if (data === undefined) {
+      return;
+    }
+    trends.set(host.id, cpuTotalPoints(data));
+  });
+  return trends;
 }
 
 /* ============================================================================
@@ -568,6 +713,131 @@ function NotReportingCard({ hosts, now }: NotReportingCardProps): ReactElement {
           ) : null}
         </div>
       )}
+    </Card>
+  );
+}
+
+/* ============================================================================
+ * Firing alerts
+ * ========================================================================== */
+
+/** Column widths as percentages of the table; they sum to the full width. */
+const FIRING_ALERT_WIDTHS = {
+  host: '18%',
+  rule: '28%',
+  severity: '12%',
+  age: '14%',
+  actions: '28%',
+} as const;
+
+/** Props of {@link FiringAlertsCard}. */
+interface FiringAlertsCardProps {
+  /** The firing instances the page's alert read returned, in the API's order. */
+  alerts: AlertWithContext[];
+  /** True while the firing read is in flight and has no rows cached yet. */
+  loading: boolean;
+  /** True when an alert read failed; the card says so instead of "none firing". */
+  unavailable: boolean;
+  /** The client clock `useNow` produced, passed in so the page runs one tick. */
+  now: number;
+}
+
+/**
+ * The firing-alert panel: the worst `FIRING_ALERTS_LIMIT` instances, worst
+ * first, each row a host link, its rule, its severity, how long it has fired
+ * and the operator-gated acknowledge / resolve / silence controls of
+ * `AlertActions` — which is how plan 0.7.5's "acknowledge or silence an alert"
+ * is reachable from the overview. `alertSeverityTone` and `formatAlertAge` are
+ * `AlertTable`'s own helpers, so the panel and the queue can never disagree
+ * about a row's tone or its age; the role gate is `AlertActions`' own.
+ *
+ * An unreadable alert read is never "no alerts are firing" (plan 0.14.1): the
+ * card states that with a muted line in place of the empty message, and still
+ * lists any firing rows the cache holds.
+ */
+function FiringAlertsCard({
+  alerts,
+  loading,
+  unavailable,
+  now,
+}: FiringAlertsCardProps): ReactElement {
+  const worst = useMemo(
+    () => [...alerts].sort(compareFiringAlerts).slice(0, FIRING_ALERTS_LIMIT),
+    [alerts],
+  );
+  const hidden = alerts.length - worst.length;
+
+  const columns: TableColumn<AlertWithContext>[] = [
+    {
+      key: 'host',
+      header: 'Host',
+      width: FIRING_ALERT_WIDTHS.host,
+      render: (alert) => (
+        <Link to={hostPath(alert.host.id)} style={styles.hostLink}>
+          {alert.host.name}
+        </Link>
+      ),
+    },
+    {
+      key: 'rule',
+      header: 'Rule',
+      width: FIRING_ALERT_WIDTHS.rule,
+      render: (alert) => alert.rule.name,
+    },
+    {
+      key: 'severity',
+      header: 'Severity',
+      width: FIRING_ALERT_WIDTHS.severity,
+      render: (alert) => (
+        <StatusBadge
+          tone={alertSeverityTone(alert.instance.severity)}
+          label={alert.instance.severity}
+        />
+      ),
+    },
+    {
+      key: 'age',
+      header: 'Firing for',
+      width: FIRING_ALERT_WIDTHS.age,
+      render: (alert) => (
+        <span style={styles.age}>{formatAlertAge(alert.instance.started_at, now)}</span>
+      ),
+    },
+    {
+      key: 'actions',
+      header: 'Actions',
+      width: FIRING_ALERT_WIDTHS.actions,
+      render: (alert) => <AlertActions alert={alert} />,
+    },
+  ];
+
+  const showTable = !(unavailable && alerts.length === 0);
+
+  return (
+    <Card title={FIRING_ALERTS_TITLE}>
+      {unavailable ? (
+        <p role="status" style={styles.notice}>
+          {ALERTS_UNAVAILABLE_MESSAGE}
+        </p>
+      ) : null}
+      {showTable ? (
+        <Table
+          columns={columns}
+          rows={worst}
+          rowKey={(alert) => String(alert.instance.id)}
+          empty={FIRING_ALERTS_EMPTY_MESSAGE}
+          loading={loading}
+          caption={FIRING_ALERTS_CAPTION}
+        />
+      ) : null}
+      {hidden > 0 ? (
+        <p style={styles.notice}>
+          {`and ${hidden} more — see the `}
+          <Link to={ALERTS_PATH} style={styles.hostLink}>
+            {ALERTS_PAGE_LABEL}
+          </Link>
+        </p>
+      ) : null}
     </Card>
   );
 }
@@ -783,7 +1053,8 @@ export function FleetOverviewPage(): ReactElement {
   const hostsQuery = useHosts(hostFilters);
 
   // Firing and acknowledged instances both feed the summary cards, which count
-  // each state itself. Resolved instances are history and are not requested.
+  // each state itself, and the firing read also feeds the firing-alert panel
+  // below. Resolved instances are history and are not requested.
   const firingAlertsQuery = useAlerts({ state: 'firing' });
   const acknowledgedAlertsQuery = useAlerts({ state: 'acknowledged' });
   const deploymentsQuery = useDeployments();
@@ -830,26 +1101,41 @@ export function FleetOverviewPage(): ReactElement {
     return names;
   }, [fleetHosts]);
 
-  // Bounded fan-out: at most CONSUMER_HOST_LIMIT detail reads, under the same
-  // `['host', id]` cache key `useHost` uses, so a pushed invalidation refreshes
-  // them and the cache holds one entry per host. `api/queries.ts` exports no
-  // reusable host fetcher, so the read is the call `useHost` itself makes.
+  // Bounded fan-out: at most CONSUMER_HOST_LIMIT detail reads, through the one
+  // definition of that read — `hostDetailQueryOptions`, which `useHost` also
+  // spreads — so the key, path encoding, fetcher and 15 s fallback poll are
+  // shared with the host detail screen rather than copied here.
   const consumerHosts = useMemo(
     () => filteredHosts.slice(0, CONSUMER_HOST_LIMIT),
     [filteredHosts],
   );
   const consumerQueries = useMemo(
-    () =>
-      consumerHosts.map((host) => ({
-        queryKey: queryKeys.host(host.id),
-        queryFn: ({ signal }: { signal: AbortSignal }): Promise<HostDetailResponse> =>
-          request<HostDetailResponse>(`/hosts/${encodeURIComponent(host.id)}`, { signal }),
-      })),
+    () => consumerHosts.map((host) => hostDetailQueryOptions(host.id)),
     [consumerHosts],
   );
   const consumerResults = useQueries({ queries: consumerQueries });
   const consumerLoading = consumerResults.some((result) => result.isPending);
   const points = consumerPoints(consumerHosts, consumerResults);
+
+  // Bounded trend fan-out for the host row's sparkline (plan 0.6.2): the same
+  // capped slice the consumer panels read — no second cap — one metrics read per
+  // host through `hostMetricsQueryOptions`, which `useHostMetrics` also spreads,
+  // so each sparkline shares the host detail screen's `['host', id, 'metrics',
+  // …]` cache entry, path encoding, wire parameters and 30 s poll. The window
+  // comes from `useMetricRange` — the one range rule (plan 0.6.4) — and its 1 h
+  // default is served from the raw bucket, so the points are the host's own
+  // reports.
+  const { range, from, to } = useMetricRange({ initialRange: '1h' });
+  const trendHosts = consumerHosts;
+  const trendQueries = useMemo(
+    () =>
+      trendHosts.map((host) =>
+        hostMetricsQueryOptions(host.id, { family: 'cpu', from, to, rangeKey: range }),
+      ),
+    [trendHosts, from, to, range],
+  );
+  const trendResults = useQueries({ queries: trendQueries });
+  const trends = hostTrends(trendHosts, trendResults);
 
   const activeFilter = scope.label !== null || scope.search.trim() !== '';
   // A failed read replaces the body: an empty table on failure would read as an
@@ -912,11 +1198,17 @@ export function FleetOverviewPage(): ReactElement {
           alerts={alerts}
           loading={hostsQuery.isPending}
         />
-        {alertsUnavailable ? (
-          <p role="status" style={styles.notice}>
-            {ALERTS_UNAVAILABLE_MESSAGE}
-          </p>
-        ) : null}
+
+        {/* The firing list carries the operator-gated acknowledge / resolve /
+            silence controls, so plan 0.7.5's alert actions are reachable from
+            the overview itself. One failed alert read yields one notice: the
+            card states it rather than a second page-level line. */}
+        <FiringAlertsCard
+          alerts={firingAlertsQuery.data ?? NO_ALERTS}
+          loading={firingAlertsQuery.isPending}
+          unavailable={alertsUnavailable}
+          now={now}
+        />
 
         <NotReportingCard hosts={fleetHosts} now={now} />
 
@@ -928,7 +1220,7 @@ export function FleetOverviewPage(): ReactElement {
           </StateMessage>
         ) : (
           <>
-            <HostTable hosts={filteredHosts} loading={hostsQuery.isPending} />
+            <HostTable hosts={filteredHosts} loading={hostsQuery.isPending} trends={trends} />
             <TopConsumers
               points={points}
               hostCount={filteredHosts.length}

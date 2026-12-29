@@ -741,7 +741,7 @@ cannot see.
 | `type` | `data` members | Emitted when |
 |---|---|---|
 | `host.status` | `host_id`, `status`, `since` | A host's liveness or lifecycle state changed; `since` is the instant the new state began |
-| `host.metric_summary` | `host_id`, `cpu_percent`, `mem_percent`, `disk_percent`, `net_recv_bps`, `net_sent_bps` | A report's headline values landed |
+| `host.metric_summary` | `host_id`, `cpu_percent`, `mem_percent`, `disk_percent`, `net_recv_bps`, `net_sent_bps` | A report's headline values landed; `cpu_percent` is `null` for a report whose cycle carried no CPU measurement |
 | `alert.state` | `instance_id`, `host_id`, `rule_id`, `state`, `severity` | An alert instance changed state |
 | `alert.event` | `instance_id`, `host_id`, `event_type`, `at` | A transition was appended to the incident timeline |
 | `service.health` | `service_id`, `signature`, `status`, `latency_ms` | A discovered service's health changed; the host is the envelope topic `host:<host_id>` and the instant is the envelope `ts`, and `latency_ms` is `null` when the probed path measured none |
@@ -797,7 +797,10 @@ The body is `AgentReport` (`app.schemas.agent`), open to unknown fields (`extra=
 
 `MetricsBlock`: `cpu` is `CpuMetrics` `{usage_user, usage_system, usage_idle, usage_iowait,
 usage_steal}` (percent 0–100; `usage_total` is deliberately absent — it is derived as
-`100 − usage_idle` at evaluation, never stored twice); `mem` is `MemMetrics`
+`100 − usage_idle` at evaluation, never stored twice) and is absent on a report whose cycle
+carried no CPU measurement — an agent start or restart, backwards counters, an unreadable
+`/proc/stat` — rather than published as a zero idle share that would derive into 100% busy;
+`mem` is `MemMetrics`
 `{used_percent, used_bytes, available_bytes, total_bytes, cached_bytes, swap_used_percent}`;
 `disk` is `DiskMetrics[]` `{device, path, fstype, used_percent, used_bytes, free_bytes,
 total_bytes, inodes_free}`; `net` is `NetMetrics[]` `{interface, recv_bps, sent_bps,

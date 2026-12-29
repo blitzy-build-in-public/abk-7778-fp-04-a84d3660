@@ -316,6 +316,149 @@ func TestCollectCPUJSONKeys(t *testing.T) {
 	}
 }
 
+// TestCollectCPUUnmeasuredCycleOmitsTheCPUMember pins what the control plane
+// receives from a cycle with nothing to measure: the report's metrics object
+// carries no cpu member at all, so no consumer can derive a 100%-busy CPU from
+// a zero idle share, while a measured cycle still carries exactly the five
+// usage_* fields of plan 0.4.2.
+//
+// The three unmeasured cycles are the ones collectCPU returns the zero CPU for
+// and Collect degrades the section on: the first collection after start, a pair
+// of counters that went backwards, and a /proc/stat that cannot be read.
+func TestCollectCPUUnmeasuredCycleOmitsTheCPUMember(t *testing.T) {
+	baseline := cpu.TimesStat{User: 900, Idle: 900}
+	cases := []struct {
+		name     string
+		times    func(context.Context, bool) ([]cpu.TimesStat, error)
+		measured bool
+	}{
+		{
+			name: "first collection has no baseline",
+			times: (&cpuSequence{answers: []cpuAnswer{
+				{stats: []cpu.TimesStat{baseline}},
+			}}).times,
+		},
+		{
+			name: "counters went backwards",
+			times: (&cpuSequence{answers: []cpuAnswer{
+				{stats: []cpu.TimesStat{baseline}},
+				{stats: []cpu.TimesStat{{User: 100, Idle: 100}}},
+			}}).times,
+		},
+		{
+			name: "proc stat cannot be read",
+			times: func(context.Context, bool) ([]cpu.TimesStat, error) {
+				return nil, errors.New("/proc/stat: permission denied")
+			},
+		},
+		{
+			// user +100 and idle +1000 over the interval: 9.09% busy, 90.91% idle.
+			name: "measured cycle carries the family",
+			times: (&cpuSequence{answers: []cpuAnswer{
+				{stats: []cpu.TimesStat{baseline}},
+				{stats: []cpu.TimesStat{{User: 1000, Idle: 1900}}},
+			}}).times,
+			measured: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{ReportInterval: config.Duration(30 * time.Second)}
+			clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
+			c, err := New(cfg, Deps{
+				Probe:    okProbe,
+				CPUTimes: tc.times,
+				Clock:    clock.Now,
+				LookPath: noSystemctl,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			// Two collections: the first stores the baseline, the second is the
+			// cycle under test (the failing source has no baseline either).
+			var snap Snapshot
+			for cycle := range 2 {
+				snap, err = c.Collect(context.Background())
+				if err != nil {
+					t.Fatalf("collection %d: Collect() error = %v, want nil", cycle+1, err)
+				}
+				clock.Advance(30 * time.Second)
+			}
+
+			encoded, err := json.Marshal(snap)
+			if err != nil {
+				t.Fatalf("json.Marshal(Snapshot) error = %v, want nil", err)
+			}
+			var decoded struct {
+				Metrics map[string]any `json:"metrics"`
+			}
+			if err := json.Unmarshal(encoded, &decoded); err != nil {
+				t.Fatalf("json.Unmarshal(Snapshot) error = %v, want nil", err)
+			}
+			cpuValue, present := decoded.Metrics["cpu"]
+			if !tc.measured {
+				if present {
+					t.Fatalf("metrics.cpu = %v, want no cpu member: the cycle carried no measurement", cpuValue)
+				}
+				return
+			}
+			if !present {
+				t.Fatal("metrics.cpu is absent, want the five usage_* fields of a measured cycle")
+			}
+			object, ok := cpuValue.(map[string]any)
+			if !ok {
+				t.Fatalf("metrics.cpu = %#v, want a JSON object", cpuValue)
+			}
+			keys := make([]string, 0, len(object))
+			for key := range object {
+				keys = append(keys, key)
+			}
+			slices.Sort(keys)
+			want := []string{"usage_idle", "usage_iowait", "usage_steal", "usage_system", "usage_user"}
+			if !slices.Equal(keys, want) {
+				t.Errorf("metrics.cpu keys = %v, want %v", keys, want)
+			}
+			if object["usage_user"] != 9.09 {
+				t.Errorf("metrics.cpu.usage_user = %v, want 9.09", object["usage_user"])
+			}
+			if object["usage_idle"] != 90.91 {
+				t.Errorf("metrics.cpu.usage_idle = %v, want 90.91", object["usage_idle"])
+			}
+		})
+	}
+}
+
+// TestCPUIsZeroNamesOnlyAnUnmeasuredCycle pins the predicate the omitzero tag
+// reads: the zero CPU is unmeasured, and a measured CPU is never all-zero
+// because its five fields partition 100.
+func TestCPUIsZeroNamesOnlyAnUnmeasuredCycle(t *testing.T) {
+	cases := []struct {
+		name string
+		cpu  CPU
+		want bool
+	}{
+		{name: "zero CPU", cpu: zeroCPU, want: true},
+		{name: "usage_user set", cpu: CPU{UsageUser: 100}, want: false},
+		{name: "usage_system set", cpu: CPU{UsageSystem: 100}, want: false},
+		{name: "usage_idle set", cpu: CPU{UsageIdle: 100}, want: false},
+		{name: "usage_iowait set", cpu: CPU{UsageIowait: 100}, want: false},
+		{name: "usage_steal set", cpu: CPU{UsageSteal: 100}, want: false},
+		{
+			name: "measured partition",
+			cpu:  CPU{UsageUser: 40, UsageSystem: 20, UsageIdle: 36, UsageIowait: 2, UsageSteal: 2},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cpu.IsZero(); got != tc.want {
+				t.Errorf("CPU(%+v).IsZero() = %v, want %v", tc.cpu, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestCPUPercentStaysWithinBounds pins the two guards every field passes
 // through: a share is a percentage in [0, 100] whatever the counters did, and a
 // non-finite or absent denominator yields zero rather than a value the backend

@@ -381,8 +381,14 @@ def _process_present(report: AgentReport, target: str) -> bool:
     return False
 
 
-def _observe(effective: EffectiveRule, report: AgentReport) -> dict[str, float]:
+def _observe(effective: EffectiveRule, report: AgentReport) -> dict[str, float] | None:
     """Return the observed value per target for one effective rule.
+
+    ``None`` means the report carries no measurement for this rule's metric at
+    all, which only the CPU family can do: a cycle with nothing to measure leaves
+    the agent's zero CPU, which is omitted from the payload, so the report
+    arrives without a ``cpu`` family rather than with a zero idle share that
+    would derive into 100% busy. :func:`_evaluate` skips such a rule entirely.
 
     Targets with no observation are simply absent from the mapping: a mount that
     disappeared, or a process rule whose override moved the watched name, makes
@@ -390,8 +396,13 @@ def _observe(effective: EffectiveRule, report: AgentReport) -> dict[str, float]:
     """
     metric = str(effective.rule.metric)
     if metric == Metric.cpu_usage_total.value:
+        cpu = report.metrics.cpu
+        if cpu is None:
+            # Nothing was measured for this cycle: 100 - 0 would be a 100% busy
+            # reading nobody observed.
+            return None
         # ``usage_total`` is derived at evaluation and never stored (plan 0.7.2).
-        return {"": 100.0 - float(report.metrics.cpu.usage_idle)}
+        return {"": 100.0 - float(cpu.usage_idle)}
     if metric == Metric.mem_used_percent.value:
         return {"": float(report.metrics.mem.used_percent)}
     if metric == Metric.disk_used_percent.value:
@@ -961,6 +972,15 @@ async def _evaluate(
             logger.warning(_BLANK_TARGET_MESSAGE, rule_id, host_id)
             continue
         observations = _observe(effective, report)
+        if observations is None:
+            # This report carries no measurement for the rule's metric, so the
+            # rule is not judged at all: no breach is counted, no pending
+            # instance is opened, and an already-open instance is neither
+            # advanced nor resolved. Treating the absent value as non-breaching
+            # would resolve a firing instance whenever an agent restarts, and
+            # passing ``value=None`` to :func:`_advance` would do the same; the
+            # 15-second sweep keeps judging the stored ``last_value``.
+            continue
         rule_states = host_states.get(rule_id, {})
         rule_instances = host_instances.get(rule_id, {})
         # Observed targets, stored targets and open instances together: a target

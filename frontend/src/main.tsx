@@ -6,15 +6,16 @@
  * linked from the document, so the SPA responses stay CSP-clean with nothing inlined
  * (plan 0.14.2).
  *
- * Providers, the router and the error boundary belong to `src/App.tsx` (plan 0.7.5),
- * which is not in this tree yet: until it lands, the entry mounts the loading surface
- * through the `StateMessage` primitive so a built bundle renders a real state rather than
- * a blank document.
+ * Everything below the mount point — the query cache, the error boundary, the router and
+ * the route table — belongs to `src/App.tsx` and `src/router.tsx` (plan 0.7.5, 0.8.1),
+ * so this file does nothing but find the element and start the application. The missing
+ * `#root` guard stays here rather than in the app: an entry document without the mount
+ * point is a broken document, and failing loudly is better than rendering nothing.
  */
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 
-import { StateMessage } from './components/ui/StateMessage';
+import App from './App';
 import './styles/tokens.css';
 
 const container = document.getElementById('root');
@@ -24,6 +25,6 @@ if (container === null) {
 
 createRoot(container).render(
   <StrictMode>
-    <StateMessage kind="loading" />
+    <App />
   </StrictMode>,
 );

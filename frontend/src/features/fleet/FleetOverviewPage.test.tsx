@@ -18,6 +18,11 @@
  * - The top-consumer panels read `latest_metrics` from `GET /hosts/{id}` for
  *   the hosts in view, bounded by `CONSUMER_HOST_LIMIT`, and a host whose
  *   detail read carries no report contributes nothing rather than a zero.
+ * - Firing alerts are listed worst first with the operator-gated acknowledge /
+ *   resolve / silence controls, so AAP 0.7.5's fleet-overview alert actions are
+ *   reachable from this screen: an operator acknowledges a row and the list
+ *   refreshes from `GET /alerts`, while a viewer reads the role reason and no
+ *   request is issued.
  * - The page holds the `fleet` topic for its lifetime: a `host.status`
  *   envelope refreshes the fleet list and that host's subtree, and unmounting
  *   releases the topic (AAP 0.4.5).
@@ -46,6 +51,9 @@ import type {
   HostDetailResponse,
   HostLatestMetrics,
   HostSummary,
+  MetricResponse,
+  MetricSeries,
+  SeriesPoint,
   StreamClientMessage,
   StreamEnvelope,
 } from '../../api/types';
@@ -56,9 +64,14 @@ import { createFetchStub, installWebSocketFake, renderWithProviders } from '../.
 import type {
   FetchStub,
   FetchStubHandlers,
+  StubResponse,
   WebSocketFakeRegistry,
 } from '../../test/render';
-import { CONSUMER_HOST_LIMIT, FleetOverviewPage } from './FleetOverviewPage';
+import {
+  CONSUMER_HOST_LIMIT,
+  FIRING_ALERTS_LIMIT,
+  FleetOverviewPage,
+} from './FleetOverviewPage';
 
 /* ============================================================================
  * Fixtures
@@ -91,11 +104,21 @@ const OPERATOR: AuthUser = {
   role: 'operator',
 };
 
+/** The read-only identity: the operator-gated alert controls must stand down. */
+const VIEWER: AuthUser = {
+  id: 2,
+  email: ['viewer', 'fleetview.local'].join('@'),
+  role: 'viewer',
+};
+
 /** The one-use ticket the stubbed `POST /api/v1/stream/tickets` hands back. */
 const STREAM_TICKET = { ticket: 'stream-ticket-1', expires_at: '2026-05-04T10:16:30Z' };
 
 /** Path prefixes the stub resolves a host id out of. */
 const HOST_PATH_PREFIX = '/api/v1/hosts/';
+
+/** Path of one host's chart series, the id in the one segment before `/metrics`. */
+const HOST_METRICS_PATH = /^\/api\/v1\/hosts\/([^/]+)\/metrics$/;
 
 /** The captions the two tables render, which is how a case finds each one. */
 const FLEET_TABLE_CAPTION = 'Fleet hosts';
@@ -113,6 +136,12 @@ const TOP_CPU_TITLE = 'Top CPU consumers';
 const TOP_MEMORY_TITLE = 'Top memory consumers';
 const TOP_DISK_TITLE = 'Top disk consumers';
 const RETRY_LABEL = 'Retry';
+const FIRING_ALERTS_TITLE = 'Firing alerts';
+const FIRING_ALERTS_TABLE_CAPTION = 'Firing alerts, worst first';
+const FIRING_ALERTS_EMPTY_MESSAGE = 'No alerts are firing.';
+const ALERTS_UNAVAILABLE_MESSAGE = 'Alert summary unavailable.';
+const ALERTS_PAGE_LINK_LABEL = 'Alerts page';
+const OPERATOR_ROLE_REASON = 'Requires the operator role';
 
 /** Headings of the two stand-in routes, so a case reads the route that opened. */
 const HOST_DETAIL_WITNESS = 'host detail screen';
@@ -192,6 +221,40 @@ const TWO_HOST_DETAILS: Readonly<Record<string, HostDetailResponse>> = {
   ),
 };
 
+/**
+ * Spacing of the CPU trend fixtures' points: one report interval, the cadence
+ * inside the 1 h window the overview's sparklines request.
+ */
+const REPORT_INTERVAL_MS = 30_000;
+
+/**
+ * A CPU metrics response carrying one `usage_idle` series — the field the agent
+ * actually reports. `usage_total` is deliberately not stored: the API derives
+ * whole-host utilisation as `100 - usage_idle` (backend/app/schemas/agent.py), so
+ * this is the shape `GET /hosts/{id}/metrics` answers with (AAP 0.4.2, 0.7.2).
+ */
+function cpuIdleMetrics(idleValues: readonly number[]): MetricResponse {
+  const points = idleValues.map(
+    (value, index): SeriesPoint => [
+      new Date(NOW - (idleValues.length - index) * REPORT_INTERVAL_MS).toISOString(),
+      value,
+    ],
+  );
+  const series: MetricSeries = { field: 'usage_idle', tag: {}, points };
+  return { resolution: 'raw', series: [series] };
+}
+
+/**
+ * The chart-series reads of the two-host fleet: `web-1` reported three samples
+ * inside the window, while `db-1`'s read landed with no series at all. Both hosts
+ * therefore reach the table's Trend column — one as a sparkline, one as
+ * Sparkline's `no data` state (AAP 0.6.2, 0.7.5).
+ */
+const TWO_HOST_METRICS: Readonly<Record<string, MetricResponse>> = {
+  [WEB_ID]: cpuIdleMetrics([62, 55, 70]),
+  [DB_ID]: { resolution: 'raw', series: [] },
+};
+
 /** Rule ids and names the alert fixtures carry, so both states are distinguishable. */
 const CRITICAL_RULE: AlertRule = {
   id: 7,
@@ -238,26 +301,29 @@ function alertInstance(
   };
 }
 
+/** The firing critical instance: the row the overview's alert panel lists. */
+const FIRING_ALERT: AlertWithContext = {
+  instance: alertInstance({ id: 42, state: 'firing', severity: 'critical' }),
+  rule: CRITICAL_RULE,
+  host: WEB_HOST,
+};
+
+/** The acknowledged warning instance: counted by the summary cards only. */
+const ACKNOWLEDGED_ALERT: AlertWithContext = {
+  instance: alertInstance({
+    id: 43,
+    state: 'acknowledged',
+    severity: 'warning',
+    rule_id: WARNING_RULE.id,
+    acknowledged_at: NOW_ISO,
+    acknowledged_by: OPERATOR.id,
+  }),
+  rule: WARNING_RULE,
+  host: DB_HOST,
+};
+
 /** One firing critical instance and one acknowledged warning instance. */
-const ALERTS: readonly AlertWithContext[] = [
-  {
-    instance: alertInstance({ id: 42, state: 'firing', severity: 'critical' }),
-    rule: CRITICAL_RULE,
-    host: WEB_HOST,
-  },
-  {
-    instance: alertInstance({
-      id: 43,
-      state: 'acknowledged',
-      severity: 'warning',
-      rule_id: WARNING_RULE.id,
-      acknowledged_at: NOW_ISO,
-      acknowledged_by: OPERATOR.id,
-    }),
-    rule: WARNING_RULE,
-    host: DB_HOST,
-  },
-];
+const ALERTS: readonly AlertWithContext[] = [FIRING_ALERT, ACKNOWLEDGED_ALERT];
 
 /** One `Deployment` row, overridable per case. */
 function deployment(
@@ -310,12 +376,38 @@ interface FleetFixture {
   readonly hosts: readonly HostSummary[];
   /** Host id → the body `GET /hosts/{id}` answers with. */
   readonly details: Readonly<Record<string, unknown>>;
+  /** Host id → the body `GET /hosts/{id}/metrics` answers with, for the row sparklines. */
+  readonly metrics?: Readonly<Record<string, MetricResponse>>;
   readonly alerts?: readonly AlertWithContext[];
   readonly deployments?: readonly Deployment[];
 }
 
 /**
- * The four reads the screen composes, answered from the fixtures of one case.
+ * Answers one alert transition (`POST /alerts/{id}/{ack|resolve|silence}`) with
+ * the fixture instance it names in the state the action reaches, or `404` when
+ * no fixture carries that id. The body is the `AlertInstanceResponse` the
+ * mutation hooks type; the screens only act on the invalidation it triggers.
+ */
+function alertTransition(
+  path: string,
+  alerts: readonly AlertWithContext[],
+  state: AlertState,
+): StubResponse {
+  const match = /\/alerts\/(\d+)\/[a-z]+$/.exec(path);
+  const id = match === null ? Number.NaN : Number(match[1]);
+  const found = alerts.find((alert) => alert.instance.id === id);
+  if (found === undefined) {
+    return {
+      status: 404,
+      body: errorEnvelope('not_found', `no alert fixture with id ${String(id)}`),
+    };
+  }
+  return { body: { instance: { ...found.instance, state } } };
+}
+
+/**
+ * The four reads the screen composes, answered from the fixtures of one case,
+ * plus the three transitions `AlertActions` posts.
  *
  * The handlers mirror the server's own filtering rather than repeating it: a
  * `?label=key=value` narrows `GET /hosts` and a `?state=` narrows
@@ -352,6 +444,26 @@ function fleetHandlers(fixture: FleetFixture): FetchStubHandlers {
       }
       return { body };
     },
+    // The host row's sparkline read (AAP 0.6.2): answered from the per-host
+    // fixture of the id decoded out of the path. The page asks for the CPU
+    // family and nothing else, so an unexpected family throws rather than
+    // painting a trend from the wrong family's points.
+    'GET /api/v1/hosts/:id/metrics': (call) => {
+      const family = new URL(call.url).searchParams.get('family');
+      if (family !== 'cpu') {
+        throw new Error(`the fleet overview requested an unexpected metrics family: ${String(family)}`);
+      }
+      const match = HOST_METRICS_PATH.exec(call.path);
+      const hostId = decodeURIComponent(match?.[1] ?? '');
+      const body = fixture.metrics?.[hostId];
+      if (body === undefined) {
+        return {
+          status: 404,
+          body: errorEnvelope('not_found', `no metrics fixture for host ${hostId}`),
+        };
+      }
+      return { body };
+    },
     'GET /api/v1/alerts': (call) => {
       const state = new URL(call.url).searchParams.get('state');
       return {
@@ -359,6 +471,10 @@ function fleetHandlers(fixture: FleetFixture): FetchStubHandlers {
       };
     },
     'GET /api/v1/deployments': () => ({ body: deployments }),
+    'POST /api/v1/alerts/:id/ack': (call) => alertTransition(call.path, alerts, 'acknowledged'),
+    'POST /api/v1/alerts/:id/resolve': (call) => alertTransition(call.path, alerts, 'resolved'),
+    // A silence is an overlay: the instance keeps its state (plan 0.4.6).
+    'POST /api/v1/alerts/:id/silence': (call) => alertTransition(call.path, alerts, 'firing'),
   };
 }
 
@@ -808,6 +924,131 @@ describe('FleetOverviewPage — top consumers', () => {
     }
     expect(detailPaths).not.toContain(`/api/v1/hosts/${lastHost.id}`);
   });
+
+  it('keeps refreshing the consumer detail reads on the shared fallback poll with the stream down', async () => {
+    const harness = mountPage(
+      fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }),
+    );
+    await waitUntil(() => {
+      expect(harness.stub.callsFor('GET', '/api/v1/hosts/:id')).toHaveLength(2);
+    });
+
+    // No `host.metric_summary` envelope is sent and the socket is never opened,
+    // so the only thing that can refresh the three consumer charts is the 15 s
+    // host-detail fallback poll the fan-out now shares with `useHost` (AAP
+    // 0.4.5), which keeps them within N5's one-report-interval bound.
+    const detailReadsBefore = harness.stub.callsFor('GET', '/api/v1/hosts/:id').length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+
+    await waitUntil(() => {
+      expect(harness.stub.callsFor('GET', '/api/v1/hosts/:id')).toHaveLength(detailReadsBefore + 2);
+    });
+  });
+});
+
+/* ============================================================================
+ * Host row sparklines (AAP 0.6.2)
+ * ========================================================================== */
+
+/** Accessible name of one host row's sparkline, as the table sets it. */
+function trendLabel(hostName: string): string {
+  return `CPU last hour for ${hostName}`;
+}
+
+/** Tooltip of the "no series" placeholder cell, which is how a case finds it. */
+const NO_TREND_TITLE = 'No CPU trend series available for this host';
+
+describe('FleetOverviewPage — host row sparklines', () => {
+  it('reads each visible host CPU series for the window and draws the row trends', async () => {
+    const harness = mountPage(
+      fleetHandlers({
+        hosts: [WEB_HOST, DB_HOST],
+        details: TWO_HOST_DETAILS,
+        metrics: TWO_HOST_METRICS,
+      }),
+    );
+    await waitForTwoHostTable();
+
+    // One CPU metrics read per host in view. Only `family`, `from` and `to`
+    // reach the wire: the server picks the resolution from the window and
+    // accepts no client-supplied step, bucket or resolution (AAP 0.6.4, 0.7.3).
+    await waitUntil(() => {
+      expect(harness.stub.callsFor('GET', '/api/v1/hosts/:id/metrics')).toHaveLength(2);
+    });
+    const metricCalls = harness.stub.callsFor('GET', '/api/v1/hosts/:id/metrics');
+    expect(metricCalls.map((call) => new URL(call.url).pathname)).toEqual([
+      `/api/v1/hosts/${WEB_ID}/metrics`,
+      `/api/v1/hosts/${DB_ID}/metrics`,
+    ]);
+    for (const call of metricCalls) {
+      const query = new URL(call.url).searchParams;
+      expect(query.get('family')).toBe('cpu');
+      expect([...query.keys()].sort()).toEqual(['family', 'from', 'to']);
+      const from = Date.parse(query.get('from') ?? '');
+      const to = Date.parse(query.get('to') ?? '');
+      expect(from).toBeLessThan(to);
+      expect(to).toBe(NOW);
+    }
+
+    // The Trend column sits in the fleet table, between Status and Last report.
+    expect(within(hostTable()).getByRole('columnheader', { name: 'Trend' })).toBeInTheDocument();
+
+    // web-1's series holds three usable samples, so its row draws the sparkline;
+    // db-1's read landed with no series, so its row says `no data` rather than
+    // drawing an empty axis (AAP 0.7.5).
+    await waitUntil(() => {
+      expect(within(hostTable()).getByRole('img', { name: trendLabel('web-1') })).toBeInTheDocument();
+      expect(within(hostTable()).getByRole('group', { name: trendLabel('db-1') })).toHaveTextContent(
+        'no data',
+      );
+    });
+  });
+
+  it('bounds the trend fan-out at CONSUMER_HOST_LIMIT and leaves the host past it without a chart', async () => {
+    const fleetSize = CONSUMER_HOST_LIMIT + 1;
+    const hosts = Array.from({ length: fleetSize }, (_, index) =>
+      hostSummary(
+        `01JQTRD00000000000000000${String(index).padStart(2, '0')}`,
+        `host-${String(index)}`,
+      ),
+    );
+    const details: Record<string, unknown> = {};
+    const metrics: Record<string, MetricResponse> = {};
+    for (const [index, host] of hosts.entries()) {
+      details[host.id] = hostDetail(host, latestMetrics({ cpu_percent: index }));
+      metrics[host.id] = cpuIdleMetrics([40 + (index % 20), 55]);
+    }
+    const harness = mountPage(fleetHandlers({ hosts, details, metrics }));
+
+    await waitUntil(() => {
+      expect(bodyRows(hostTable())).toHaveLength(fleetSize);
+    });
+
+    // The fan-out reads the same capped slice the consumer panels read, and the
+    // host past the cap is never asked for (AAP 0.6.4).
+    await waitUntil(() => {
+      expect(harness.stub.callsFor('GET', '/api/v1/hosts/:id/metrics')).toHaveLength(
+        CONSUMER_HOST_LIMIT,
+      );
+    });
+    const lastHost = hosts[fleetSize - 1];
+    if (lastHost === undefined) {
+      throw new Error('the generated fleet is missing its last host');
+    }
+    const metricPaths = harness.stub
+      .callsFor('GET', '/api/v1/hosts/:id/metrics')
+      .map((call) => new URL(call.url).pathname);
+    expect(metricPaths).not.toContain(`/api/v1/hosts/${lastHost.id}/metrics`);
+
+    // The rows inside the cap carry sparklines, and the one beyond it shows the
+    // muted placeholder rather than a `no data` chart: its series was never read.
+    await waitUntil(() => {
+      expect(within(hostTable()).getAllByRole('img')).toHaveLength(CONSUMER_HOST_LIMIT);
+      expect(within(hostTable()).getAllByTitle(NO_TREND_TITLE)).toHaveLength(1);
+    });
+  });
 });
 
 /* ============================================================================
@@ -912,3 +1153,226 @@ describe('FleetOverviewPage — recent deployments', () => {
     expect(screen.getByText(`path /hosts/${WEB_ID}/deployments`)).toBeInTheDocument();
   });
 });
+
+/* ============================================================================
+ * Firing alerts
+ * ========================================================================== */
+
+/** Milliseconds in a minute: spaces the generated firing starts one minute apart. */
+const ONE_MINUTE_MS = 60_000;
+
+/** One firing instance of a rule on a host, identified by its instance id. */
+function firingAlert(
+  id: number,
+  rule: AlertRule,
+  host: HostSummary = WEB_HOST,
+  startedAt: string = NOW_ISO,
+): AlertWithContext {
+  return {
+    instance: alertInstance({
+      id,
+      state: 'firing',
+      severity: rule.severity,
+      host_id: host.id,
+      rule_id: rule.id,
+      started_at: startedAt,
+    }),
+    rule,
+    host,
+  };
+}
+
+describe('FleetOverviewPage — firing alerts', () => {
+  it('lets an operator acknowledge a firing alert and refreshes the list from GET /alerts', async () => {
+    let acknowledged = false;
+    const harness = mountPage({
+      ...fleetHandlers({
+        hosts: [WEB_HOST, DB_HOST],
+        details: TWO_HOST_DETAILS,
+        alerts: ALERTS,
+      }),
+      'GET /api/v1/alerts': (call) => {
+        const state = new URL(call.url).searchParams.get('state');
+        const rows = acknowledged ? [ACKNOWLEDGED_ALERT] : [FIRING_ALERT, ACKNOWLEDGED_ALERT];
+        return {
+          body: rows.filter((alert) => state === null || alert.instance.state === state),
+        };
+      },
+      'POST /api/v1/alerts/:id/ack': (call) => {
+        acknowledged = true;
+        return alertTransition(call.path, ALERTS, 'acknowledged');
+      },
+    });
+    await waitForTwoHostTable();
+
+    // The firing read has landed when the panel's row names its rule.
+    await waitUntil(() => {
+      expect(
+        within(panel(FIRING_ALERTS_TITLE)).getByText(CRITICAL_RULE.name),
+      ).toBeInTheDocument();
+    });
+    const rows = bodyRows(screen.getByRole('table', { name: FIRING_ALERTS_TABLE_CAPTION }));
+    expect(rows).toHaveLength(1);
+    const row = rows[0];
+    if (row === undefined) {
+      throw new Error('the firing-alert table rendered no body rows');
+    }
+    // The row opens the host, names the rule, badges the severity and states
+    // how long the instance has been firing (plan 0.7.5).
+    expect(within(row).getByRole('link', { name: 'web-1' })).toHaveAttribute(
+      'href',
+      `/hosts/${WEB_ID}`,
+    );
+    expect(within(row).getByText('critical')).toBeInTheDocument();
+    expect(within(row).getByText('0s')).toBeInTheDocument();
+
+    // `AlertActions` supplies its own operator gate: an operator reads the
+    // three controls once the session resolves.
+    await waitUntil(() => {
+      expect(within(row).getByRole('button', { name: 'Acknowledge' })).toBeInTheDocument();
+    });
+    expect(within(row).getByRole('button', { name: 'Resolve' })).toBeInTheDocument();
+    expect(within(row).getByRole('button', { name: 'Silence' })).toBeInTheDocument();
+
+    fireEvent.click(within(row).getByRole('button', { name: 'Acknowledge' }));
+
+    await waitUntil(() => {
+      expect(harness.stub.callsFor('POST', '/api/v1/alerts/42/ack')).toHaveLength(1);
+    });
+    const [ackCall] = harness.stub.callsFor('POST', '/api/v1/alerts/42/ack');
+    // No note is captured on this panel, so the body is the empty ack body.
+    expect(ackCall?.body).toEqual({});
+
+    // The mutation invalidated `['alerts']`, so the page re-read the firing
+    // state and the acknowledged instance left the panel.
+    await waitUntil(() => {
+      expect(
+        within(panel(FIRING_ALERTS_TITLE)).getByText(FIRING_ALERTS_EMPTY_MESSAGE),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it('replaces the action controls with the role reason for a viewer and issues no alert request', async () => {
+    const harness = mountPage({
+      ...fleetHandlers({
+        hosts: [WEB_HOST, DB_HOST],
+        details: TWO_HOST_DETAILS,
+        alerts: ALERTS,
+      }),
+      'GET /api/v1/auth/me': () => ({ body: VIEWER }),
+    });
+    await waitForTwoHostTable();
+
+    await waitUntil(() => {
+      expect(
+        within(panel(FIRING_ALERTS_TITLE)).getByText(CRITICAL_RULE.name),
+      ).toBeInTheDocument();
+    });
+    const rows = bodyRows(screen.getByRole('table', { name: FIRING_ALERTS_TABLE_CAPTION }));
+    expect(rows).toHaveLength(1);
+    const row = rows[0];
+    if (row === undefined) {
+      throw new Error('the firing-alert table rendered no body rows');
+    }
+
+    // The session resolves and `RoleGate` names the missing role instead of
+    // leaving dead controls the viewer could press.
+    await waitUntil(() => {
+      expect(within(row).getByText(OPERATOR_ROLE_REASON)).toBeInTheDocument();
+    });
+    expect(within(row).queryByRole('button', { name: 'Acknowledge' })).toBeNull();
+    expect(within(row).queryByRole('button', { name: 'Resolve' })).toBeNull();
+    expect(within(row).queryByRole('button', { name: 'Silence' })).toBeNull();
+    expect(harness.stub.callsFor('POST', '/api/v1/alerts/*')).toHaveLength(0);
+  });
+
+  it('says no alerts are firing when the firing read succeeded with none', async () => {
+    mountPage(
+      fleetHandlers({
+        hosts: [WEB_HOST, DB_HOST],
+        details: TWO_HOST_DETAILS,
+        alerts: [ACKNOWLEDGED_ALERT],
+      }),
+    );
+    await waitForTwoHostTable();
+
+    await waitUntil(() => {
+      expect(
+        within(panel(FIRING_ALERTS_TITLE)).getByText(FIRING_ALERTS_EMPTY_MESSAGE),
+      ).toBeInTheDocument();
+    });
+    // The acknowledged instance is not firing, so the panel lists no row at
+    // all: only the empty state's message stands in the table's body.
+    const table = screen.getByRole('table', { name: FIRING_ALERTS_TABLE_CAPTION });
+    expect(within(table).queryByRole('link')).toBeNull();
+  });
+
+  it('states the alert list is unavailable instead of claiming none are firing', async () => {
+    mountPage({
+      ...fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }),
+      'GET /api/v1/alerts': () => ({
+        status: 503,
+        body: errorEnvelope('unavailable', 'Alert store is unavailable'),
+      }),
+    });
+    await waitForTwoHostTable();
+
+    const card = panel(FIRING_ALERTS_TITLE);
+    await waitUntil(() => {
+      expect(within(card).getByRole('status')).toHaveTextContent(ALERTS_UNAVAILABLE_MESSAGE);
+    });
+    // The panel does not read as "no alerts are firing", and one failed alert
+    // read yields one notice rather than one per alert query.
+    expect(within(card).queryByText(FIRING_ALERTS_EMPTY_MESSAGE)).toBeNull();
+    expect(within(card).queryByRole('table')).toBeNull();
+    expect(screen.getAllByText(ALERTS_UNAVAILABLE_MESSAGE)).toHaveLength(1);
+  });
+
+  it('lists the worst FIRING_ALERTS_LIMIT instances and links the rest to the Alerts page', async () => {
+    const generated = Array.from({ length: FIRING_ALERTS_LIMIT + 2 }, (_, index) =>
+      firingAlert(
+        200 + index,
+        index % 2 === 0 ? CRITICAL_RULE : WARNING_RULE,
+        WEB_HOST,
+        new Date(NOW - index * ONE_MINUTE_MS).toISOString(),
+      ),
+    );
+    mountPage(
+      fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS, alerts: generated }),
+    );
+    await waitForTwoHostTable();
+
+    await waitUntil(() => {
+      const table = screen.getByRole('table', { name: FIRING_ALERTS_TABLE_CAPTION });
+      expect(bodyRows(table)).toHaveLength(FIRING_ALERTS_LIMIT);
+    });
+    const rows = bodyRows(screen.getByRole('table', { name: FIRING_ALERTS_TABLE_CAPTION }));
+    expect(rows).toHaveLength(FIRING_ALERTS_LIMIT);
+
+    // The generated fixture alternates critical/warning and starts each index
+    // one minute older (index 0 is firing for 0s, index 6 for 6m), so the five
+    // worst are the four critical instances longest-firing first, then the
+    // longest-firing warning: raw order would read critical/warning alternating
+    // and youngest first.
+    const expectedSeverities = ['critical', 'critical', 'critical', 'critical', 'warning'];
+    const expectedAges = ['6m 0s', '4m 0s', '2m 0s', '0s', '5m 0s'];
+    rows.forEach((row, index) => {
+      const severity = expectedSeverities[index];
+      const age = expectedAges[index];
+      if (severity === undefined || age === undefined) {
+        throw new Error(`no expectation for firing row ${String(index)}`);
+      }
+      expect(within(row).getByText(severity), severity).toBeInTheDocument();
+      expect(within(row).getByText(age), age).toBeInTheDocument();
+    });
+
+    const card = panel(FIRING_ALERTS_TITLE);
+    const notice = within(card).getByText(/and 2 more/);
+    expect(notice).toHaveTextContent('and 2 more — see the Alerts page');
+    expect(within(notice).getByRole('link', { name: ALERTS_PAGE_LINK_LABEL })).toHaveAttribute(
+      'href',
+      '/alerts',
+    );
+  });
+});
+

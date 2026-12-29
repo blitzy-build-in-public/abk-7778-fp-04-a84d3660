@@ -38,7 +38,9 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import NullPool
 
 from app.db.models import (
+    AlertInstance,
     AlertRule,
+    AlertRuleState,
     Base,
     Host,
     HostAction,
@@ -334,10 +336,22 @@ def _report(
     spool_dropped: int = 0,
     agent_version: str = "1.0.0",
     clock_offset_ms: int = 42,
+    cpu: bool = True,
     disks: Sequence[dict[str, Any]] = _DISKS,
     nets: Sequence[dict[str, Any]] = _NETS,
 ) -> AgentReport:
-    """One valid report for a host, on a 45-second interval and a 42 ms clock offset."""
+    """One valid report for a host, on a 45-second interval and a 42 ms clock offset.
+
+    ``cpu=False`` omits the ``cpu`` family, which is the payload an agent sends for a
+    cycle that carried no CPU measurement.
+    """
+    metrics: dict[str, Any] = {
+        "mem": dict(_MEM),
+        "disk": list(disks),
+        "net": list(nets),
+    }
+    if cpu:
+        metrics["cpu"] = dict(_CPU)
     return AgentReport.model_validate(
         {
             "schema_version": 1,
@@ -347,12 +361,7 @@ def _report(
             "interval_seconds": 45,
             "clock_offset_ms": clock_offset_ms,
             "agent_version": agent_version,
-            "metrics": {
-                "cpu": dict(_CPU),
-                "mem": dict(_MEM),
-                "disk": list(disks),
-                "net": list(nets),
-            },
+            "metrics": metrics,
             "inventory": _inventory(),
             "services": [
                 {
@@ -741,6 +750,36 @@ async def test_a_report_without_filesystems_publishes_a_null_disk_percent(
     assert summary["net_recv_bps"] == pytest.approx(0.0)
     assert summary["net_sent_bps"] == pytest.approx(0.0)
     assert store.written_points == 2
+
+
+async def test_a_report_with_no_cpu_member_is_accepted_without_storing_or_alerting_cpu(
+    database: _Database,
+    store: _FakeStore,
+) -> None:
+    """An unmeasured CPU cycle passes through ingest as no CPU figure at all.
+
+    The report is accepted, no cpu point reaches the store, ``host.metric_summary``
+    carries ``cpu_percent`` null rather than a derived 100, and the seeded CPU > 90 rule
+    counts no breach: a single unmeasured cycle opens no instance, not even pending.
+    """
+    await database.session.execute(sa.insert(AlertRule).values(**_alert_rule_values()))
+    await database.session.commit()
+
+    ack = await ingest.ingest_report(
+        _report(database.host.id, sequence=7, cpu=False),
+        database.host,
+        session=database.session,
+        received_at=NOW,
+    )
+
+    assert ack == ReportAck(accepted=True, duplicate=False)
+    assert store.written_points == DEFAULT_POINT_COUNT - 1
+    assert [line for line in store.line_protocol() if line.startswith("cpu,")] == []
+    summary = _summaries(database.published())[0]
+    assert summary["cpu_percent"] is None
+    assert summary["mem_percent"] == pytest.approx(63.4)
+    assert await _count_rows(database.factory, AlertInstance) == 0
+    assert await _count_rows(database.factory, AlertRuleState) == 0
 
 
 async def test_an_accepted_report_makes_the_hosts_topic_subscribable(

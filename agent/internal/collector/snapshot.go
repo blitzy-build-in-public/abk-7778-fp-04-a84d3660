@@ -135,8 +135,8 @@ type Snapshot struct {
 	AgentVersion string `json:"agent_version"`
 	// SpoolDropped counts the reports the agent dropped from its bounded spool
 	// since the previous accepted report; it is omitted when zero, which is the
-	// common case and the only absent-by-meaning field besides the network rates
-	// and the container runtime error.
+	// common case and the only absent-by-meaning field besides the network rates,
+	// the unmeasured CPU family and the container runtime error.
 	SpoolDropped int64 `json:"spool_dropped,omitempty"`
 
 	// CollectedAt is the sample time on the host clock, truncated to the second
@@ -168,8 +168,10 @@ type Snapshot struct {
 // series count with core, container and process count while no dashboard query
 // groups by them (plan 0.2.1, 0.4.4).
 type Metrics struct {
-	// Cpu is the aggregate CPU utilisation tagged cpu=cpu-total.
-	Cpu CPU `json:"cpu"`
+	// Cpu is the aggregate CPU utilisation tagged cpu=cpu-total. A cycle with
+	// nothing to measure leaves it at the zero value, which CPU.IsZero reports
+	// and omitzero keeps out of the payload.
+	Cpu CPU `json:"cpu,omitzero"`
 	// Mem is whole-host memory and swap.
 	Mem Mem `json:"mem"`
 	// Disk is one entry per filesystem, never nil.
@@ -186,19 +188,34 @@ type Metrics struct {
 // a derived number. Every value is in [0, 100] — the backend's CpuMetrics
 // bounds it and rejects NaN — which is what clampPercent enforces.
 //
-// The first collection after start has no baseline to subtract, so all five
-// fields are zero on that one report: nothing has been measured over an
-// interval yet, and a counter-since-boot average would be a different
-// measurement from the one every later report carries. An idle reading of zero
-// derives to a busy-looking 100%, which the evaluator's breach window of two
-// consecutive samples (plan 0.4.6) is what keeps from opening an alert on a
-// single unknown sample.
+// The zero CPU is not a measurement and is never published. A measured
+// interval has a positive total and its five fields partition 100, so at least
+// one of them is non-zero; an all-zero CPU can therefore only come from a cycle
+// with nothing to measure — the first collection after start, counters that
+// went backwards, a stationary or unreadable /proc/stat (see collectCPU).
+// Metrics.Cpu is tagged omitzero and IsZero names that case, so such a report
+// carries no cpu member at all: the backend writes no CPU point, publishes no
+// cpu_percent and judges no CPU rule for that cycle, instead of deriving a
+// busy-looking 100 − 0 = 100% from an idle share nobody measured (plan 0.4.2,
+// 0.4.6). The baseline is still recorded on that cycle, so the next report is
+// the first true measurement.
 type CPU struct {
 	UsageUser   float64 `json:"usage_user"`
 	UsageSystem float64 `json:"usage_system"`
 	UsageIdle   float64 `json:"usage_idle"`
 	UsageIowait float64 `json:"usage_iowait"`
 	UsageSteal  float64 `json:"usage_steal"`
+}
+
+// IsZero reports whether no CPU measurement exists for this cycle.
+//
+// Go's encoding/json calls it for the omitzero tag on Metrics.Cpu, which is what
+// keeps the cpu member out of a report whose cycle had nothing to measure (see
+// CPU). It cannot fire on a measurement: the five fields of a measured interval
+// partition 100, so the largest of them is at least 20 and cannot round to zero.
+func (c CPU) IsZero() bool {
+	return c.UsageUser == 0 && c.UsageSystem == 0 && c.UsageIdle == 0 &&
+		c.UsageIowait == 0 && c.UsageSteal == 0
 }
 
 // Mem is whole-host memory and swap, in percent and bytes.
@@ -753,8 +770,10 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 	}
 
 	// The CPU section degrades alone: a /proc/stat that cannot be read leaves
-	// this report's CPU zero — the first-sample value, never a counter-since-boot
-	// average — and every other family intact (plan 0.7.1).
+	// this report's CPU at the zero value collectCPU returns for a cycle with no
+	// measurement — never a counter-since-boot average — which omitzero keeps out
+	// of the payload so no consumer derives 100% busy from it, and every other
+	// family intact (plan 0.7.1).
 	cpuTimes := c.cpuTimes
 	if cpuTimes == nil {
 		cpuTimes = cpu.TimesWithContext

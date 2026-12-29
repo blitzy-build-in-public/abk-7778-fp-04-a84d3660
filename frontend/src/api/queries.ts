@@ -426,30 +426,80 @@ export function useHosts(
 }
 
 /**
+ * The one definition of the host detail read (`GET /api/v1/hosts/{id}`): key,
+ * path encoding, fetcher and cadence in a single place, so `useHost` and the
+ * fleet overview's bounded top-consumer fan-out — which spreads these options
+ * into `useQueries`, because it needs up to `CONSUMER_HOST_LIMIT` hosts in one
+ * hook call — observe the same `['host', id]` cache entry and cannot drift
+ * apart (plan 0.7.1).
+ *
+ * The 15 s interval is the host-detail fallback poll of plan 0.4.5, and the
+ * fan-out reads the same cache key `useHost` polls: one key has one cadence,
+ * where a second observer at a chart interval would double-poll the entry. 15 s
+ * is tighter than the one-report-interval staleness bound of N5 either way, so
+ * the consumer charts stay within it while the stream is down.
+ */
+export function hostDetailQueryOptions(hostId: string) {
+  return {
+    queryKey: queryKeys.host(hostId),
+    queryFn: ({ signal }: { signal: AbortSignal }): Promise<HostDetailResponse> =>
+      request<HostDetailResponse>(`/hosts/${seg(hostId)}`, { signal }),
+    refetchInterval: HOST_DETAIL_POLL_MS,
+  };
+}
+
+/**
  * One host's detail summary (`GET /api/v1/hosts/{id}`): the host row, its
  * counts and its newest sample per metric family. 15 s poll with a pushed
- * refresh, per the fleet row of plan 0.4.5.
+ * refresh, per the fleet row of plan 0.4.5; the read itself is
+ * `hostDetailQueryOptions`, which the fleet overview's consumer fan-out shares.
  */
 export function useHost(
   hostId: string,
   options?: QueryOptions,
 ): UseQueryResult<HostDetailResponse, ApiRequestError> {
   return useQuery<HostDetailResponse, ApiRequestError>({
-    queryKey: queryKeys.host(hostId),
-    queryFn: ({ signal }) =>
-      request<HostDetailResponse>(`/hosts/${seg(hostId)}`, { signal }),
+    ...hostDetailQueryOptions(hostId),
     enabled: isReadEnabled(hostId, options),
-    refetchInterval: HOST_DETAIL_POLL_MS,
   });
 }
 
 /**
- * Chart series for one host and metric family (`GET /api/v1/hosts/{id}/metrics`).
+ * The one definition of a host's chart-series read
+ * (`GET /api/v1/hosts/{id}/metrics`): key, path encoding, fetcher and cadence
+ * in a single place, so `useHostMetrics` and the fleet overview's bounded trend
+ * fan-out — which spreads these options into `useQueries`, because it needs up
+ * to `CONSUMER_HOST_LIMIT` hosts' sparklines in one hook call — observe the
+ * same `['host', id, 'metrics', family, rangeKey]` cache entry and cannot drift
+ * apart (plan 0.7.3).
  *
  * Only `family`, `from` and `to` reach the wire: the server picks the
  * resolution from the window (raw <= 6h, 5m <= 30d, 1h beyond, plan 0.4.4), so
- * no `step`, `bucket` or `resolution` parameter may ever be sent from here.
- * The 30 s poll is one report interval (plan 0.4.5, N5), and
+ * no `step`, `bucket` or `resolution` parameter may ever be sent from here. The
+ * 30 s interval is one report interval (plan 0.4.5, N5).
+ */
+export function hostMetricsQueryOptions(hostId: string, params: HostMetricParams) {
+  return {
+    queryKey: queryKeys.hostMetrics(hostId, params.family, params.rangeKey),
+    queryFn: ({ signal }: { signal: AbortSignal }): Promise<MetricResponse> =>
+      request<MetricResponse>(
+        `/hosts/${seg(hostId)}/metrics${toQueryString({
+          family: params.family,
+          from: params.from,
+          to: params.to,
+        })}`,
+        { signal },
+      ),
+    refetchInterval: CHART_POLL_MS,
+  };
+}
+
+/**
+ * Chart series for one host and metric family (`GET /api/v1/hosts/{id}/metrics`),
+ * spread from `hostMetricsQueryOptions` — the one definition of that read, which
+ * the fleet overview's trend fan-out shares — so the key, path encoding, wire
+ * parameters and the 30 s poll are shared rather than copied.
+ *
  * `keepPreviousData` keeps the current chart on screen while a newly chosen
  * range loads — a chart that blanks reads as an outage while a table of another
  * host's rows would be misleading. Two other surfaces opt in: `useSlaReport({
@@ -464,18 +514,8 @@ export function useHostMetrics(
   options?: QueryOptions,
 ): UseQueryResult<MetricResponse, ApiRequestError> {
   return useQuery<MetricResponse, ApiRequestError>({
-    queryKey: queryKeys.hostMetrics(hostId, params.family, params.rangeKey),
-    queryFn: ({ signal }) =>
-      request<MetricResponse>(
-        `/hosts/${seg(hostId)}/metrics${toQueryString({
-          family: params.family,
-          from: params.from,
-          to: params.to,
-        })}`,
-        { signal },
-      ),
+    ...hostMetricsQueryOptions(hostId, params),
     enabled: isReadEnabled(hostId, options),
-    refetchInterval: CHART_POLL_MS,
     placeholderData: keepPreviousData,
   });
 }

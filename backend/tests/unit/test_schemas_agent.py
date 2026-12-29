@@ -798,15 +798,24 @@ def test_metrics_block_defaults_disk_and_net_to_independent_empty_lists() -> Non
     assert set(block.model_dump()) == {"cpu", "mem", "disk", "net"}
 
 
-@pytest.mark.parametrize("field", ["cpu", "mem"])
-def test_metrics_block_requires_cpu_and_mem(field: str) -> None:
+def test_metrics_block_requires_mem_and_defaults_an_absent_cpu_to_none() -> None:
+    """Only ``mem`` is required: a cycle with no CPU measurement omits ``cpu``."""
     payload = _metrics()
-    del payload[field]
+    del payload["mem"]
 
     with pytest.raises(ValidationError) as excinfo:
         MetricsBlock.model_validate(payload)
 
-    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [("missing", (field,))]
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [("missing", ("mem",))]
+
+    unmeasured = _metrics()
+    del unmeasured["cpu"]
+    block = MetricsBlock.model_validate(unmeasured)
+
+    assert block.cpu is None
+    assert block.mem == MemMetrics.model_validate(_mem())
+    assert block.disk == [DiskMetrics.model_validate(_disk())]
+    assert block.net == [NetMetrics.model_validate(_net())]
 
 
 def test_interface_info_defaults_and_full_shape() -> None:

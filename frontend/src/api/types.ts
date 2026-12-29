@@ -164,12 +164,15 @@ export interface HostStatusPayload {
  * `host.metric_summary` payload: the four families' headline values for one
  * host. `disk_percent` is the fullest filesystem's `used_percent`, and the
  * backend publishes `max(..., default=None)` — a JSON `null` — for a report
- * whose host carried no filesystem, matching `HostLatestMetrics`. The other
- * five members are computed arithmetically and are never `null`.
+ * whose host carried no filesystem, matching `HostLatestMetrics`. `cpu_percent`
+ * is `null` for a report whose cycle carried no CPU measurement — an agent start
+ * or restart, a backwards counter, an unreadable `/proc/stat` — because the
+ * agent omits the family rather than publishing a zero idle share that would
+ * read as 100% busy. The remaining four members are never `null`.
  */
 export interface HostMetricSummaryPayload {
   host_id: string;
-  cpu_percent: number;
+  cpu_percent: number | null;
   mem_percent: number;
   disk_percent: number | null;
   net_recv_bps: number;

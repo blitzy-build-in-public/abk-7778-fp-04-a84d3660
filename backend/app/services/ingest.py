@@ -455,14 +455,16 @@ def _metric_summary(report: AgentReport) -> dict[str, Any]:
 
     The six headline members the dashboard stream carries once a report's samples have
     landed: ``cpu_percent`` is ``100 - usage_idle`` because the report carries the idle
-    share and never a derived total (plan 0.4.6); ``disk_percent`` is the fullest
+    share and never a derived total (plan 0.4.6), and ``None`` for a report whose cycle
+    carried no CPU measurement — the agent omits the family rather than publishing a
+    zero idle share that would read as 100% busy; ``disk_percent`` is the fullest
     filesystem's ``used_percent``, and ``None`` for a host that reported no filesystem;
     the two network rates are sums over the interfaces the host reported.
     """
     metrics = report.metrics
     return {
         "host_id": report.host_id,
-        "cpu_percent": 100.0 - metrics.cpu.usage_idle,
+        "cpu_percent": None if metrics.cpu is None else 100.0 - metrics.cpu.usage_idle,
         "mem_percent": metrics.mem.used_percent,
         "disk_percent": max((disk.used_percent for disk in metrics.disk), default=None),
         "net_recv_bps": sum((interface.recv_bps for interface in metrics.net), 0.0),

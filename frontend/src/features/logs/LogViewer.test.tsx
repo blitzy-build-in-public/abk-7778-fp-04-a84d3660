@@ -1,6 +1,7 @@
 /**
  * Behavioural tests for LogViewer (AAP 0.6.2, 0.6.5, 0.7.5, 0.10.2 row 6,
- * 0.11.1, 0.14.2).
+ * 0.11.1, 0.14.2) and for the design record the headers of `theme.ts` and
+ * `styles/tokens.css` carry.
  *
  * The viewer is where a log line becomes text an operator reads, so the suite
  * holds it to the three things the plan asks of it: a followed view keeps the
@@ -16,10 +17,15 @@
  * `colors.criticalText` for errors and `colors.warningText` for warnings, never
  * the status fills `critical` (2.76:1 on `bg`) and `warning` (3.56:1) — while
  * info keeps body text and debug, trace, empty and unrecognised levels stay
- * muted. Every rendered tone must clear the WCAG AA 4.5:1 minimum for
- * normal-size text on the surfaces it is drawn on, measured from the colour the
- * cell actually rendered rather than from the token alone; the search hit gets
- * the same floor, so its `<mark>` fill is `primary` at 22% over `surface`.
+ * muted. Every rendered tone must clear the 4.5:1 floor for normal-size text on
+ * the surfaces it is drawn on, measured from the colour the cell actually
+ * rendered rather than from the token alone; the search hit gets the same floor,
+ * so its `<mark>` fill is `primary` at 22% over `surface`. That floor is the
+ * design layer's own chosen constraint, item 6 of the record in the headers of
+ * `src/theme.ts` and `src/styles/tokens.css`, not an AAP requirement: AAP 0.9.2
+ * puts an accessibility audit out of scope, and what AAP 0.6.5 contributes to
+ * these assertions is the no-colour-literals rule — every colour they read comes
+ * from `theme.ts`.
  *
  * Inline declarations are read through `element.style` rather than
  * `toHaveStyle`: jsdom's CSSOM normalises what it stores (hex colours become
@@ -322,7 +328,7 @@ const HIGHLIGHT_PRIMARY_PERCENT = 22;
 /** The remaining share, which the hit's fill takes from `surface`. */
 const HIGHLIGHT_SURFACE_PERCENT = 100 - HIGHLIGHT_PRIMARY_PERCENT;
 
-/** Levels whose rendered colour is held to the 4.5:1 text floor. */
+/** Levels whose rendered colour is held to the design record's 4.5:1 text floor. */
 const CONTRAST_LEVELS: readonly { readonly level: string; readonly name: string }[] = [
   { level: 'error', name: 'error' },
   { level: 'warn', name: 'warning' },

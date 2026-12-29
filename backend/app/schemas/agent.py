@@ -126,11 +126,17 @@ class MetricsBlock(BaseModel):
     ``allow_inf_nan=False`` on the block and on each family rejects a NaN or an
     infinity from a broken host at the boundary, instead of letting it reach
     InfluxDB and poison every aggregate computed over the series.
+
+    ``cpu`` is the one optional family: a report whose cycle carried no CPU
+    measurement — the first collection after an agent start or restart, counters
+    that went backwards, an unreadable ``/proc/stat`` — omits the ``cpu`` object
+    from the payload and arrives here with ``cpu`` as ``None``, never as a zeroed
+    reading the backend would derive into 100% busy.
     """
 
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
-    cpu: CpuMetrics
+    cpu: CpuMetrics | None = None
     mem: MemMetrics
     disk: list[DiskMetrics] = []
     net: list[NetMetrics] = []

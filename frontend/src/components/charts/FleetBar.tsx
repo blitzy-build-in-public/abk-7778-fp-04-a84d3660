@@ -24,8 +24,12 @@
  * the caller controls the ranking and nothing here sorts or mutates the rows it
  * is given.
  *
- * A drawn bar is not keyboard focusable, so `onBarClick` is progressive
- * enhancement only: the consuming screen must offer a keyboard-reachable
+ * The `<figure>` always carries `role="img"` and its accessible name from
+ * `comparisonLabel`, so a read-only comparison chart — the fleet overview's
+ * top-consumer panels pass no `onBarClick` — reaches assistive technology with
+ * the same role and summary as a clickable one (plan 0.6.5, 0.9.2). A drawn
+ * bar is not keyboard focusable, so `onBarClick` is progressive enhancement for
+ * the click handler only: the consuming screen must offer a keyboard-reachable
  * equivalent of the same destination (the fleet host table's row or link).
  */
 import { useCallback } from 'react';
@@ -277,6 +281,8 @@ function plainValue(value: TooltipValueType | undefined): string {
 /**
  * Names the comparison for assistive technology: the bars by their legend
  * labels, the unit when the caller gives one, and how many rows are compared.
+ * Every chart carries it, whether or not the caller supplies `onBarClick`, so
+ * a read-only chart is named exactly as a clickable one.
  */
 function comparisonLabel(
   bars: readonly FleetBarSpec[],
@@ -386,11 +392,7 @@ export function FleetBar({
   const clickable = onBarClick !== undefined;
 
   return (
-    <figure
-      style={FIGURE_STYLE}
-      role={clickable ? 'img' : undefined}
-      aria-label={clickable ? comparisonLabel(bars, data, unit) : undefined}
-    >
+    <figure style={FIGURE_STYLE} role="img" aria-label={comparisonLabel(bars, data, unit)}>
       <ResponsiveContainer width="100%" height={chartHeight}>
         <BarChart data={data} margin={CHART_MARGIN}>
           <CartesianGrid {...GRID_PROPS} />

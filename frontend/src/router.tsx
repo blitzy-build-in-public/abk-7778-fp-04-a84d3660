@@ -1,0 +1,205 @@
+/**
+ * router.tsx — the dashboard's route table and role guards (plan 0.7.1, 0.8.1,
+ * 0.11.1).
+ *
+ * One component owns the whole URL surface, so the two things that decide what
+ * an address may render — the session guard and the role gate — are visible in
+ * one place rather than repeated per screen:
+ *
+ * - `/login` is public and sits outside both the guard and the shell: a visitor
+ *   without a session has no sidebar to navigate and no host scope to choose.
+ * - Every other address sits behind `RequireAuth` (which redirects an anonymous
+ *   visitor to `/login?next=<the address asked for>`) and inside `AppShell`,
+ *   whose `alertBanner` slot carries the fleet firing banner for the whole
+ *   session. `/settings` is the one admin-only screen, gated here as defence in
+ *   depth on top of the gate the page repeats.
+ * - `/hosts/:id` is a layout route whose six child segments are exactly
+ *   `HostDetailPage.TAB_SEGMENTS`. The page derives the selected tab from the
+ *   third path segment, so a segment that differs from that list would leave
+ *   the tab list with nothing selected — the two sides read one list.
+ * - Any address the table does not name renders a not-found state inside the
+ *   shell rather than a blank document, so a mistyped deep link says what
+ *   happened and offers the way back (plan 0.14.1).
+ *
+ * The table is eager rather than lazy: the bundle's chunk split (vite.config.ts)
+ * already separates the terminal, charts and graph vendors, and an eager table
+ * is what lets the error boundary and the guards decide before any screen
+ * renders.
+ */
+import type { CSSProperties, ReactElement } from 'react';
+import { Link, Outlet, Route, Routes, useParams } from 'react-router';
+
+import { AppShell } from './components/ui/AppShell';
+import { StateMessage } from './components/ui/StateMessage';
+import { AlertsPage } from './features/alerts/AlertsPage';
+import { LoginPage } from './features/auth/LoginPage';
+import { RequireAuth } from './features/auth/RequireAuth';
+import { RoleGate } from './features/auth/RoleGate';
+import { ContainerList } from './features/containers/ContainerList';
+import { DeploymentsPage } from './features/deployments/DeploymentsPage';
+import { AlertBanner } from './features/fleet/AlertBanner';
+import { FleetOverviewPage } from './features/fleet/FleetOverviewPage';
+import { DeploymentsTab } from './features/host/DeploymentsTab';
+import { HostDetailPage } from './features/host/HostDetailPage';
+import { LogsTab } from './features/host/LogsTab';
+import { MetricsTab } from './features/host/MetricsTab';
+import { ServicesTab } from './features/host/ServicesTab';
+import { TerminalTab } from './features/host/TerminalTab';
+import { LogsPage } from './features/logs/LogsPage';
+import { SettingsPage } from './features/settings/SettingsPage';
+import { TopologyPage } from './features/topology/TopologyPage';
+import { UptimePage } from './features/uptime/UptimePage';
+import { colors, fonts, fontSizes, lineHeight } from './theme';
+
+/* ============================================================================
+ * Wording and route constants — copy, not design values (plan 0.6.5)
+ * ========================================================================== */
+
+/** The public sign-in address; the one path `RequireAuth` refuses to redirect to itself. */
+const LOGIN_PATH = '/login';
+
+/** Where the not-found state sends the operator: the fleet overview. */
+const FLEET_PATH = '/';
+
+/** Says which address failed to resolve, without echoing the address back into the page. */
+const NOT_FOUND_MESSAGE = 'This screen does not exist.';
+
+/** Label of the link back to the dashboard's home screen. */
+const NOT_FOUND_LINK_LABEL = 'Back to the fleet';
+
+/** The role `/settings` requires: the screen administers accounts and credentials. */
+const SETTINGS_ROLE = 'admin';
+
+/** The host id the Containers section is scoped to when the route carries none. */
+const NO_HOST_ID = '';
+
+/* ============================================================================
+ * Styles — `theme.ts` tokens only (plan 0.6.5)
+ * ========================================================================== */
+
+/**
+ * The not-found link. It is the only control that state offers, so it is styled
+ * as a link rather than wrapped in `Button`: navigation belongs to an anchor,
+ * and the global `*:focus-visible` ring in `styles/tokens.css` supplies its
+ * keyboard focus treatment.
+ */
+const NOT_FOUND_LINK_STYLE: CSSProperties = {
+  color: colors.link,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.tight,
+  textDecoration: 'underline',
+};
+
+/* ============================================================================
+ * Route-level components
+ * ========================================================================== */
+
+/**
+ * The signed-in frame: the shell's sidebar, header and host scope selector
+ * around the matched child route.
+ *
+ * The firing-alert banner is handed to `AppShell`'s `alertBanner` slot here
+ * rather than imported inside the shell, so the shell's own dependency surface
+ * stays at the primitives it renders.
+ */
+function ShellLayout(): ReactElement {
+  return (
+    <AppShell alertBanner={<AlertBanner />}>
+      <Outlet />
+    </AppShell>
+  );
+}
+
+/**
+ * `/hosts/:id/containers`: `ContainerList` takes the host id as a prop while the
+ * other five sections read the route parameter themselves, so this element
+ * bridges the `:id` match onto the one component that asks for it. An empty id
+ * is passed through rather than guarded here, because `ContainerList` already
+ * renders its own `No host selected.` state for it.
+ */
+function HostContainersRoute(): ReactElement {
+  const { id } = useParams<{ id: string }>();
+  return <ContainerList hostId={id ?? NO_HOST_ID} />;
+}
+
+/**
+ * The fallback for an address no route names. It states that the screen does
+ * not exist and offers the link back to the fleet overview, rather than
+ * rendering an empty shell that reads as a broken application (plan 0.14.1).
+ */
+function NotFoundScreen(): ReactElement {
+  return (
+    <StateMessage kind="empty" message={NOT_FOUND_MESSAGE}>
+      <Link to={FLEET_PATH} style={NOT_FOUND_LINK_STYLE}>
+        {NOT_FOUND_LINK_LABEL}
+      </Link>
+    </StateMessage>
+  );
+}
+
+/* ============================================================================
+ * The route table
+ * ========================================================================== */
+
+/**
+ * The dashboard's URL surface: the public sign-in screen, then every signed-in
+ * screen inside `RequireAuth` and `AppShell`.
+ *
+ * `App.tsx` mounts this inside the router; a test mounts it inside a
+ * `MemoryRouter` with its own query cache, so the table is the one thing that
+ * decides which screen an address renders.
+ */
+export function AppRoutes(): ReactElement {
+  return (
+    <Routes>
+      {/* Public: no session, no shell, so the form owns the whole page. */}
+      <Route path={LOGIN_PATH} element={<LoginPage />} />
+
+      {/* Guarded: `RequireAuth` renders the loading state, redirects to sign-in,
+          or renders the matched child route through its `<Outlet/>`. */}
+      <Route element={<RequireAuth />}>
+        <Route element={<ShellLayout />}>
+          <Route index element={<FleetOverviewPage />} />
+
+          {/* The host detail layout, with the six sections its tab list names.
+              The index child is the default section, so `/hosts/:id` shows the
+              same Metrics view the Metrics tab does. */}
+          <Route path="hosts/:id" element={<HostDetailPage />}>
+            <Route index element={<MetricsTab />} />
+            <Route path="metrics" element={<MetricsTab />} />
+            <Route path="containers" element={<HostContainersRoute />} />
+            <Route path="services" element={<ServicesTab />} />
+            <Route path="logs" element={<LogsTab />} />
+            <Route path="deployments" element={<DeploymentsTab />} />
+            <Route path="terminal" element={<TerminalTab />} />
+          </Route>
+
+          <Route path="alerts" element={<AlertsPage />} />
+          <Route path="logs" element={<LogsPage />} />
+          <Route path="topology" element={<TopologyPage />} />
+          <Route path="deployments" element={<DeploymentsPage />} />
+          <Route path="uptime" element={<UptimePage />} />
+          <Route
+            path="settings"
+            element={
+              <RoleGate role={SETTINGS_ROLE}>
+                <SettingsPage />
+              </RoleGate>
+            }
+          />
+
+          {/* Any address the table does not name resolves inside the shell, so
+              the operator keeps the navigation and reads why the page is empty. */}
+          <Route path="*" element={<NotFoundScreen />} />
+        </Route>
+      </Route>
+    </Routes>
+  );
+}
+
+/**
+ * Default export alongside the named one, matching the dashboard's component
+ * convention, so either import style resolves to the same route table.
+ */
+export default AppRoutes;

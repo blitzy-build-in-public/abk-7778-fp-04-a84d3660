@@ -24,7 +24,7 @@
 import { within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 
-import type { HostSummary } from '../../api/types';
+import type { HostSummary, SeriesPoint } from '../../api/types';
 import { renderWithProviders } from '../../test/render';
 import { colors } from '../../theme';
 import { HostTable } from './HostTable';
@@ -184,5 +184,113 @@ describe('HostTable open-alert count', () => {
 
       expect(contrast(foreground, background)).toBeGreaterThanOrEqual(TEXT_CONTRAST_MIN);
     }
+  });
+});
+
+/**
+ * A usable CPU trend: three of the host's own reports inside the 1 h window the
+ * fleet overview requests, in the `[timestamp, value]` shape `GET
+ * /api/v1/hosts/{id}/metrics` answers with.
+ */
+const CPU_TREND: readonly SeriesPoint[] = [
+  ['2026-05-04T10:00:00.000Z', 21.5],
+  ['2026-05-04T10:00:30.000Z', 34.25],
+  ['2026-05-04T10:01:00.000Z', 28],
+];
+
+/** Tooltip of the "no series" placeholder cell, which is how a test finds it. */
+const NO_TREND_TITLE = 'No CPU trend series available for this host';
+
+/**
+ * A series `Sparkline` cannot draw, so the row has to say `no data` rather than
+ * paint an axis (AAP 0.7.5): fewer than the two usable samples a trend needs.
+ */
+const UNDRAWABLE_CASES: readonly { readonly name: string; readonly series: SeriesPoint[] }[] = [
+  { name: 'a single-point series', series: [['2026-05-04T10:00:00.000Z', 42]] },
+  { name: 'an empty series', series: [] },
+];
+
+/** Accessible name of one host's sparkline, as the table sets it. */
+function trendLabel(hostName: string): string {
+  return `CPU last hour for ${hostName}`;
+}
+
+/** The texts of the table's column headers, in render order. */
+function headerLabels(container: HTMLElement): (string | null)[] {
+  return Array.from(container.querySelectorAll<HTMLElement>('thead th')).map(
+    (cell) => cell.textContent,
+  );
+}
+
+/** The body rows of the table, in render order. */
+function bodyRows(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>('tbody tr'));
+}
+
+describe('HostTable trend sparkline (AAP 0.6.2)', () => {
+  it('renders the sparkline in a host row and the placeholder in a row without a series', () => {
+    const trends = new Map<string, SeriesPoint[]>([['a', [...CPU_TREND]]]);
+    const { container } = renderWithProviders(
+      <HostTable hosts={[host('a', 0), host('b', 0)]} trends={trends} />,
+    );
+
+    // The column sits between Status and Last report, and the six-column
+    // geometry still spans the full table.
+    expect(headerLabels(container)).toEqual([
+      'Name',
+      'Status',
+      'Trend',
+      'Last report',
+      'Open alerts',
+      'Clock',
+    ]);
+
+    const [withSeries, withoutSeries] = bodyRows(container);
+    if (withSeries === undefined || withoutSeries === undefined) {
+      throw new Error('the table rendered fewer than two host rows');
+    }
+
+    // Recharts draws little in jsdom; the accessible surface Sparkline always
+    // renders is the wrapper image named for the host.
+    expect(within(withSeries).getByRole('img', { name: trendLabel('host-a') })).toBeInTheDocument();
+    expect(within(withSeries).queryByTitle(NO_TREND_TITLE)).toBeNull();
+
+    // A host with no series entry gets the "nothing to show here" placeholder,
+    // never a `no data` chart that would claim the host reported nothing.
+    expect(within(withoutSeries).queryByRole('img')).toBeNull();
+    expect(within(withoutSeries).queryByRole('group')).toBeNull();
+    const placeholder = within(withoutSeries).getByTitle(NO_TREND_TITLE);
+    expect(placeholder.textContent).toBe('—');
+    expect(placeholder.getAttribute('aria-hidden')).toBe('true');
+  });
+
+  it.each(UNDRAWABLE_CASES)('shows Sparkline\'s no data state for $name', ({ series }) => {
+    const trends = new Map<string, SeriesPoint[]>([['a', series]]);
+    const { container } = renderWithProviders(
+      <HostTable hosts={[host('a', 0)]} trends={trends} />,
+    );
+    const [row] = bodyRows(container);
+    if (row === undefined) {
+      throw new Error('the table rendered no host row');
+    }
+
+    // Under two usable samples Sparkline renders a labelled group holding its
+    // `no data` state message instead of an empty axis (AAP 0.7.5).
+    const group = within(row).getByRole('group', { name: trendLabel('host-a') });
+    expect(group).toHaveTextContent('no data');
+    expect(within(row).queryByRole('img')).toBeNull();
+  });
+
+  it('renders no Trend column when the screen supplies no series', () => {
+    const { container } = renderWithProviders(<HostTable hosts={[host('a', 0)]} />);
+
+    expect(headerLabels(container)).toEqual([
+      'Name',
+      'Status',
+      'Last report',
+      'Open alerts',
+      'Clock',
+    ]);
+    expect(container.querySelector('[role="img"]')).toBeNull();
   });
 });

@@ -42,6 +42,8 @@ import { createFetchStub } from '../test/render';
 import type { FetchCall, FetchStub, StubMethod, StubResponse } from '../test/render';
 import { ApiRequestError } from './client';
 import {
+  hostDetailQueryOptions,
+  hostMetricsQueryOptions,
   queryKeys,
   useAckAlert,
   useAlertRules,
@@ -599,6 +601,79 @@ describe('queryKeys', () => {
         }
       }
     }
+  });
+});
+
+/* ============================================================================
+ * The shared host-detail query options
+ * ========================================================================== */
+
+describe('hostDetailQueryOptions', () => {
+  it('defines the one host-detail read: the shared key, the encoded path and useHost\'s 15 s poll', async () => {
+    const stub = createFetchStub({ '*': () => ({ body: {} }) });
+    stub.install();
+    const hostId = 'h1/../admin?x=1';
+
+    const options = hostDetailQueryOptions(hostId);
+
+    // `useHost` spreads these options and so does the fleet overview's consumer
+    // fan-out, so both must land on the one `['host', id]` cache entry the
+    // stream hook invalidates (AAP 0.7.1).
+    expect(options.queryKey).toEqual(queryKeys.host(hostId));
+    expect(options.queryKey).toEqual(['host', hostId]);
+
+    // The fetcher is the one `useHost` sends: the id goes through `seg()`, so
+    // no id can add a path segment or a query parameter (AAP 0.7.3).
+    await options.queryFn({ signal: new AbortController().signal });
+    const call = await firstCall(stub);
+    expect(call.method).toBe('GET');
+    expect(requestTarget(call)).toBe('/api/v1/hosts/h1%2F..%2Fadmin%3Fx%3D1');
+
+    // One cache key has one cadence: the 15 s host-detail fallback the AAP
+    // 0.4.5 delivery table gives `useHost`, which is tighter than the
+    // one-report-interval (30 s) staleness bound N5 sets for chart data.
+    expect(options.refetchInterval).toBe(15_000);
+  });
+});
+
+/* ============================================================================
+ * The shared host-metrics query options
+ * ========================================================================== */
+
+describe('hostMetricsQueryOptions', () => {
+  it('defines the one metrics read: the shared key, the encoded path, no resolution parameter and the charts\' 30 s poll', async () => {
+    const stub = createFetchStub({ '*': () => METRIC_RESPONSE });
+    stub.install();
+    const hostId = 'h1/../admin?x=1';
+
+    const options = hostMetricsQueryOptions(hostId, {
+      family: 'cpu',
+      from: FROM,
+      to: TO,
+      rangeKey: '1h',
+    });
+
+    // `useHostMetrics` spreads these options and so does the fleet overview's
+    // trend fan-out, so both land on the one
+    // `['host', id, 'metrics', family, rangeKey]` entry under the `['host', id]`
+    // prefix the stream hook invalidates (AAP 0.7.1).
+    expect(options.queryKey).toEqual(queryKeys.hostMetrics(hostId, 'cpu', '1h'));
+    expect(options.queryKey).toEqual(['host', hostId, 'metrics', 'cpu', '1h']);
+
+    // Only `family`, `from` and `to` reach the wire: the server picks the
+    // resolution from the window and accepts no client-supplied step, bucket or
+    // resolution (AAP 0.6.4, 0.7.3).
+    await options.queryFn({ signal: new AbortController().signal });
+    const call = await firstCall(stub);
+    expect(call.method).toBe('GET');
+    expect(requestTarget(call)).toBe(
+      `/api/v1/hosts/h1%2F..%2Fadmin%3Fx%3D1/metrics?family=cpu&${FROM_QS}&${TO_QS}`,
+    );
+    expect([...new URL(call.url).searchParams.keys()].sort()).toEqual(['family', 'from', 'to']);
+
+    // One report interval: the 30 s chart poll of AAP 0.4.5, the cadence
+    // `useHostMetrics` has always run at.
+    expect(options.refetchInterval).toBe(30_000);
   });
 });
 

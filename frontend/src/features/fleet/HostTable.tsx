@@ -2,8 +2,12 @@
  * HostTable — the fleet overview's table of hosts (plan 0.6.2, 0.7.1, 0.7.5).
  *
  * One row per `GET /api/v1/hosts` entry: the host's name and labels, the status
- * the backend reports, the age of its last report, its open alert count and its
- * clock skew. Three rules shape everything below.
+ * the backend reports, its CPU trend over the requested window, the age of its
+ * last report, its open alert count and its clock skew. The Trend column renders
+ * `Sparkline` (plan 0.6.2, "Sparkline in a host row") and exists only when the
+ * screen supplies the per-host series through the `trends` prop: a table mounted
+ * without it keeps the five columns that need no series. Three rules shape
+ * everything below.
  *
  * - A host that stopped reporting is named, not inferred from a colour: the
  *   status word is always the backend's `status`, and a host past 1.5 report
@@ -22,7 +26,9 @@ import { useEffect, useState } from 'react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
 import { useNavigate } from 'react-router';
 
-import type { HostLabels, HostSummary } from '../../api/types';
+import type { HostLabels, HostStatus, HostSummary, SeriesPoint } from '../../api/types';
+import { Sparkline } from '../../components/charts/Sparkline';
+import type { SparklineTone } from '../../components/charts/Sparkline';
 import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
@@ -97,6 +103,15 @@ const NEVER_REPORTED_LABEL = 'never reported';
 /** Placeholder in the clock column for a host whose offset is within tolerance. */
 const NO_CLOCK_SKEW = '—';
 
+/** Header of the trend column; rendered only when the screen supplies `trends`. */
+const TREND_HEADER = 'Trend';
+
+/** Placeholder in the trend column for a host with no series in the fan-out. */
+const NO_TREND_PLACEHOLDER = '—';
+
+/** Tooltip of the trend placeholder, saying why the cell holds no sparkline. */
+const NO_TREND_TITLE = 'No CPU trend series available for this host';
+
 /** Most labels shown on a row before the rest are counted. */
 const MAX_VISIBLE_LABELS = 2;
 
@@ -111,6 +126,20 @@ const COLUMN_WIDTHS = {
   lastReport: '24%',
   openAlerts: '14%',
   clock: '14%',
+} as const;
+
+/**
+ * The same geometry with the Trend column inserted after Status: the five
+ * columns above give up the room it takes, and these also sum to the full table
+ * width.
+ */
+const TREND_COLUMN_WIDTHS = {
+  name: '24%',
+  status: '12%',
+  trend: '20%',
+  lastReport: '19%',
+  openAlerts: '12%',
+  clock: '13%',
 } as const;
 
 /* ============================================================================
@@ -363,6 +392,70 @@ function labelSummary(labels: HostLabels | null | undefined): string | null {
 }
 
 /* ============================================================================
+ * Trend column
+ * ========================================================================== */
+
+/**
+ * The sparkline tone of a row, mapped through `hostStatusTone` — the one
+ * status → tone mapping, whose own switch is exhaustive over `HostStatus`, so a
+ * status added later fails to compile there. `SparklineTone` has no `'down'`,
+ * which folds onto `'critical'`: the same colour under the chart's name for it
+ * (plan 0.6.2, 0.7.5).
+ */
+function trendTone(status: HostStatus): SparklineTone {
+  const tone = hostStatusTone(status);
+  switch (tone) {
+    case 'up':
+    case 'warning':
+    case 'critical':
+    case 'neutral':
+      return tone;
+    case 'down':
+      return 'critical';
+  }
+}
+
+/**
+ * The Trend column (plan 0.6.2, "Sparkline in a host row"): the host's CPU trend
+ * over the window the screen requested, in the row's status tone, or a muted
+ * placeholder when the fan-out holds no series for that host — a host beyond the
+ * fan-out cap, or one whose read has not landed or failed. Never a `no data`
+ * chart in that case: it would claim the host reported nothing, which this
+ * column cannot know. `Sparkline` renders `no data` itself once a supplied
+ * series holds fewer than two usable samples (plan 0.7.5).
+ */
+function trendColumn(trends: ReadonlyMap<string, SeriesPoint[]>): TableColumn<HostSummary> {
+  return {
+    key: 'trend',
+    header: TREND_HEADER,
+    width: TREND_COLUMN_WIDTHS.trend,
+    render: (host) => {
+      const series = trends.get(host.id);
+      if (series === undefined) {
+        return (
+          // The same "nothing to show here" placeholder the clock column uses,
+          // so a row without a series reads as nothing to show rather than as an
+          // empty chart.
+          <span aria-hidden="true" style={MUTED_STYLE} title={NO_TREND_TITLE}>
+            {NO_TREND_PLACEHOLDER}
+          </span>
+        );
+      }
+      return (
+        <Sparkline
+          data={series}
+          tone={trendTone(host.status)}
+          // The fleet overview requests the 1 h window (plan 0.6.4 range rule),
+          // which the server serves from the raw bucket, so these points are the
+          // host's own reports.
+          label={`CPU last hour for ${host.name}`}
+        />
+      );
+    },
+  };
+}
+
+/* ============================================================================
  * Props
  * ========================================================================== */
 
@@ -374,6 +467,12 @@ export interface HostTableProps {
   loading?: boolean;
   /** Empty-state content; omitted, the table names the action that enrols a host. */
   empty?: ReactNode;
+  /**
+   * Per-host CPU series of the requested window, keyed by host id, as the fleet
+   * overview's bounded trend fan-out derived them. Omitted, the Trend column is
+   * not rendered at all (plan 0.6.2).
+   */
+  trends?: ReadonlyMap<string, SeriesPoint[]>;
 }
 
 /* ============================================================================
@@ -385,15 +484,18 @@ export interface HostTableProps {
  * resulting clock is passed into the column renderers, so a fleet of 200 hosts
  * runs one interval rather than 200.
  */
-export function HostTable({ hosts, loading, empty }: HostTableProps): ReactElement {
+export function HostTable({ hosts, loading, empty, trends }: HostTableProps): ReactElement {
   const navigate = useNavigate();
   const now = useNow();
+  // The six-column geometry when the screen supplied the trend series, the
+  // original five otherwise: each sum to the full table width.
+  const widths = trends === undefined ? COLUMN_WIDTHS : TREND_COLUMN_WIDTHS;
 
   const columns: TableColumn<HostSummary>[] = [
     {
       key: 'name',
       header: 'Name',
-      width: COLUMN_WIDTHS.name,
+      width: widths.name,
       render: (host) => {
         const labels = labelSummary(host.labels);
         return (
@@ -407,17 +509,21 @@ export function HostTable({ hosts, loading, empty }: HostTableProps): ReactEleme
     {
       key: 'status',
       header: 'Status',
-      width: COLUMN_WIDTHS.status,
+      width: widths.status,
       render: (host) => (
         // The status word is always the backend's own `status`; the age column
         // beside it says how fresh it is and never re-derives the state.
         <StatusBadge tone={hostStatusTone(host.status)} label={host.status} />
       ),
     },
+    // The Trend column sits between Status and Last report, and only when the
+    // screen supplied the series: without `trends` the table keeps its five
+    // columns rather than showing an empty one.
+    ...(trends === undefined ? [] : [trendColumn(trends)]),
     {
       key: 'last-report',
       header: 'Last report',
-      width: COLUMN_WIDTHS.lastReport,
+      width: widths.lastReport,
       render: (host) => (
         <span style={AGE_CELL_STYLE}>
           <time dateTime={host.last_report_at ?? undefined} style={AGE_STYLE}>
@@ -437,7 +543,7 @@ export function HostTable({ hosts, loading, empty }: HostTableProps): ReactEleme
       key: 'open-alerts',
       header: 'Open alerts',
       align: 'right',
-      width: COLUMN_WIDTHS.openAlerts,
+      width: widths.openAlerts,
       render: (host) => (
         <span
           title={OPEN_ALERTS_TITLE}
@@ -453,7 +559,7 @@ export function HostTable({ hosts, loading, empty }: HostTableProps): ReactEleme
     {
       key: 'clock',
       header: 'Clock',
-      width: COLUMN_WIDTHS.clock,
+      width: widths.clock,
       render: (host) =>
         hasClockSkew(host) ? (
           <StatusBadge tone="warning" label={clockSkewLabel(host)} title={CLOCK_SKEW_TITLE} />

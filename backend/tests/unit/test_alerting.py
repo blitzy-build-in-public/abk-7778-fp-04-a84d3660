@@ -20,7 +20,14 @@ from typing import Any, get_args
 
 import pytest
 
-from app.db.models import AlertRule, AlertRuleOverride, AlertState, Host
+from app.db.models import (
+    AlertInstance,
+    AlertRule,
+    AlertRuleOverride,
+    AlertRuleState,
+    AlertState,
+    Host,
+)
 from app.schemas.agent import (
     AgentReport,
     CpuMetrics,
@@ -108,27 +115,35 @@ def _disk(
 
 def _report(
     *,
-    usage_idle: float = 50.0,
+    usage_idle: float | None = 50.0,
     used_percent: float = 40.0,
     disks: list[DiskMetrics] | None = None,
     processes: list[ProcessInfo] | None = None,
     units: list[SystemdUnit] | None = None,
     sequence: int = 0,
 ) -> AgentReport:
-    """One valid report for the test host, with only the families a case needs."""
+    """One valid report for the test host, with only the families a case needs.
+
+    ``usage_idle=None`` omits the ``cpu`` family, which is the shape of a report whose
+    cycle carried no CPU measurement: the agent leaves the family out rather than
+    publishing a zero idle share that would derive into 100% busy.
+    """
+    cpu: CpuMetrics | None = None
+    if usage_idle is not None:
+        cpu = CpuMetrics(
+            usage_user=10.0,
+            usage_system=5.0,
+            usage_idle=usage_idle,
+            usage_iowait=0.0,
+            usage_steal=0.0,
+        )
     return AgentReport(
         schema_version=1,
         host_id=HOST_ID,
         sequence=sequence,
         collected_at=NOW,
         metrics=MetricsBlock(
-            cpu=CpuMetrics(
-                usage_user=10.0,
-                usage_system=5.0,
-                usage_idle=usage_idle,
-                usage_iowait=0.0,
-                usage_steal=0.0,
-            ),
+            cpu=cpu,
             mem=MemMetrics(
                 used_percent=used_percent,
                 used_bytes=4_000,
@@ -163,6 +178,52 @@ class _ExplodingSession:
 
     async def execute(self, *args: object, **kwargs: object) -> object:
         raise AssertionError("the in-flight guard must return before touching the session")
+
+
+class _Answers:
+    """The part of a SQLAlchemy result the evaluator reads: ``.scalars().all()``."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def scalars(self) -> _Answers:
+        return self
+
+    def all(self) -> list[Any]:
+        return self._rows
+
+
+class _ReadOnlySession:
+    """A session double that answers ``_evaluate``'s three reads and refuses every write.
+
+    ``_load_rules``, ``_state_rows_for`` and ``_open_instances_for`` execute one
+    statement each and read ``.scalars().all()``, so the answers are handed back in
+    that order. ``add`` and ``flush`` fail the test: a rule the report carries no
+    measurement for must be skipped before anything is opened or advanced.
+    """
+
+    def __init__(
+        self,
+        rules: list[Any],
+        states: list[Any] | None = None,
+        instances: list[Any] | None = None,
+    ) -> None:
+        self._answers = [
+            _Answers(list(rules)),
+            _Answers(states or []),
+            _Answers(instances or []),
+        ]
+        self.statements: list[Any] = []
+
+    async def execute(self, statement: Any) -> _Answers:
+        self.statements.append(statement)
+        return self._answers.pop(0)
+
+    def add(self, obj: Any) -> None:
+        raise AssertionError(f"add({obj!r}) called: an unobserved rule must not write a row")
+
+    async def flush(self) -> None:
+        raise AssertionError("flush() called: an unobserved rule must not write a row")
 
 
 # ------------------------------------------------------------------- public surface
@@ -326,6 +387,19 @@ def test_cpu_observation_is_one_minus_idle_as_usage_total() -> None:
     assert observed == {"": 87.5}
 
 
+def test_cpu_observation_is_none_when_the_report_carries_no_cpu_measurement() -> None:
+    """A cycle the agent measured no CPU in has no ``usage_total`` to derive."""
+    rule = _rule(metric="cpu.usage_total")
+    assert alerting._observe(_effective(rule), _report(usage_idle=None)) is None
+
+
+def test_a_report_without_cpu_still_observes_the_other_families() -> None:
+    """Only the CPU rule is unobservable: an absent cpu family touches nothing else."""
+    rule = _rule(metric="mem.used_percent", threshold=95.0)
+    report = _report(usage_idle=None, used_percent=96.5)
+    assert alerting._observe(_effective(rule), report) == {"": 96.5}
+
+
 def test_memory_observation_is_used_percent() -> None:
     rule = _rule(metric="mem.used_percent", threshold=95.0)
     observed = alerting._observe(_effective(rule), _report(used_percent=96.5))
@@ -420,6 +494,72 @@ def test_reset_alerting_clears_the_in_flight_set() -> None:
     alerting._in_flight.add(HOST_ID)
     reset_alerting()
     assert HOST_ID not in alerting._in_flight
+
+
+# ------------------------------------------------------------- unmeasured CPU cycle
+
+
+@pytest.mark.asyncio
+async def test_a_report_with_no_cpu_measurement_counts_no_breach_and_opens_no_instance() -> None:
+    """The CPU rule is skipped outright: no breach counted, no instance opened.
+
+    ``consecutive_breaches=1`` is what makes the case discriminating: a report whose
+    cpu family were read as 100% busy would open a firing instance on this one
+    evaluation, while the unmeasured cycle must leave the rule state untouched.
+    """
+    rule = _rule(id=1, metric="cpu.usage_total", threshold=90.0, consecutive_breaches=1)
+    host = Host(id=HOST_ID, name="web-1")
+    session = _ReadOnlySession([rule])
+
+    transitions = await alerting._evaluate(
+        session,  # type: ignore[arg-type]
+        host,
+        _report(usage_idle=None),
+        NOW,
+    )
+
+    assert transitions == []
+    # The three reads and nothing else: no rule was advanced.
+    assert len(session.statements) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_report_with_no_cpu_measurement_leaves_an_open_instance_untouched() -> None:
+    """Neither advanced nor resolved: an absent reading is not a recovery either."""
+    rule = _rule(id=1, metric="cpu.usage_total", threshold=90.0, consecutive_breaches=2)
+    state = AlertRuleState(
+        host_id=HOST_ID,
+        rule_id=1,
+        target="",
+        breach_count=2,
+        state=FIRING,
+        last_value=99.0,
+        last_evaluated_at=NOW,
+    )
+    instance = AlertInstance(
+        id=7,
+        host_id=HOST_ID,
+        rule_id=1,
+        target="",
+        state=FIRING,
+        severity="critical",
+        started_at=NOW,
+    )
+    host = Host(id=HOST_ID, name="web-1")
+    session = _ReadOnlySession([rule], states=[state], instances=[instance])
+
+    transitions = await alerting._evaluate(
+        session,  # type: ignore[arg-type]
+        host,
+        _report(usage_idle=None),
+        NOW + timedelta(seconds=30),
+    )
+
+    assert transitions == []
+    assert (state.breach_count, state.state) == (2, FIRING)
+    assert (state.last_value, state.last_evaluated_at) == (99.0, NOW)
+    assert (instance.state, instance.resolved_at) == (FIRING, None)
+    assert len(session.statements) == 3
 
 
 # ------------------------------------------------------------------ evaluation worker

@@ -917,6 +917,16 @@ def test_a_report_with_no_disk_or_net_entries_yields_only_cpu_and_mem() -> None:
     assert [_parts(point)[0] for point in points] == ["cpu", "mem"]
 
 
+def test_a_report_with_no_cpu_measurement_writes_no_cpu_point() -> None:
+    """A cycle with no CPU measurement writes no cpu point, and leaves the rest untouched."""
+    measured = build_points(_report())
+
+    points = build_points(_report(metrics=_metrics(cpu=None)))
+
+    assert [_parts(point)[0] for point in points] == ["mem", "disk", "net"]
+    assert [_parts(point) for point in points] == [_parts(point) for point in measured[1:]]
+
+
 # --- HTTP status helper, shared by retryability and error mapping ----------------
 
 

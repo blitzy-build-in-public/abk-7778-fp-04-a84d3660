@@ -26,7 +26,9 @@
  * never null; the deploy-start and status-transition envelopes omit it),
  * `HostMetricSummaryPayload.disk_percent` is nullable because
  * `_metric_summary` publishes `max(..., default=None)` for a report whose host
- * carried no filesystem (`backend/app/services/ingest.py`), and
+ * carried no filesystem, and its `cpu_percent` is nullable because
+ * `_metric_summary` publishes `null` for a report whose cycle carried no CPU
+ * measurement (`backend/app/services/ingest.py`), and
  * `ContainerLogFrame` carries `dropped` optional-nullable beside a nullable
  * `line` for the coalesced-frame notice of AAP 0.4.5
  * (`backend/app/schemas/containers.py`).
@@ -117,9 +119,9 @@ describe('dashboard wire contract', () => {
     expectTypeOf<DeploymentStatusPayload['rollback_of']>().toEqualTypeOf<number | undefined>();
   });
 
-  it('admits a null disk_percent on the metric summary payload', () => {
+  it('admits a null disk_percent and cpu_percent on the metric summary payload', () => {
     expectTypeOf<HostMetricSummaryPayload['disk_percent']>().toEqualTypeOf<number | null>();
-    expectTypeOf<HostMetricSummaryPayload['cpu_percent']>().toEqualTypeOf<number>();
+    expectTypeOf<HostMetricSummaryPayload['cpu_percent']>().toEqualTypeOf<number | null>();
   });
 
   it('states the container log frames, including the coalesced dropped count', () => {

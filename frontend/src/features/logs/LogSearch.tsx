@@ -27,14 +27,17 @@
  *   `keepPrevious`), whose `next_cursor` is the cursor that request already
  *   carries, so offering it would push the same cursor twice.
  * - **Counts are per page, never fleet-wide.** `GET /logs` answers with one
- *   page and no aggregates, so the per-host and per-source counts are derived
- *   from the items of the current response alone and labelled "In this page"
- *   so they cannot be misread as totals for the window. That is also why this
- *   screen has no histogram or aggregation chart (AAP 0.9.2).
+ *   page and no aggregates, so the per-host, per-source and per-level counts
+ *   are derived from the items of the current response alone and labelled "In
+ *   this page" so they cannot be misread as totals for the window. That is also
+ *   why the level distribution (AAP 0.7.5) is a count line rather than a chart:
+ *   this screen has no histogram or aggregation chart (AAP 0.9.2).
  * - **Host identity is resolved, not assumed.** A `LogEntry` carries `host_id`
  *   and no display name, so the Host column and the per-host counts resolve
  *   the identifier through the `hosts` prop and fall back to the raw id when
- *   the fleet list does not carry it.
+ *   the fleet list does not carry it. The column renders that name as a link to
+ *   `/hosts/{id}` — the screen's "open the host" action (AAP 0.7.5) — except for
+ *   a blank id, which names no host and stays inert text.
  *
  * Every state a surface without content can be in has a message rather than a
  * blank panel (AAP 0.7.5): a loading table before the first response, the
@@ -47,8 +50,9 @@
  * primitives and every button is `Button`, and the global `:focus-visible`
  * ring in `styles/tokens.css` stays the focus indicator.
  */
-import { useId, useState } from 'react';
+import { Fragment, useId, useState } from 'react';
 import type { ChangeEvent, CSSProperties, FormEvent, ReactElement } from 'react';
+import { Link } from 'react-router';
 
 import type { ApiRequestError } from '../../api/client';
 import type { HostSummary, LogEntry, LogSearchResponse, LogSource } from '../../api/types';
@@ -62,7 +66,7 @@ import type { TableColumn } from '../../components/ui/Table';
 import { DEFAULT_RANGE, RANGE_OPTIONS } from '../../hooks/useMetricRange';
 import type { TimeRange } from '../../hooks/useMetricRange';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
-import { formatLogTime, logLevelTone, logLineKey } from './LogViewer';
+import { formatLogTime, logLevelColor, logLevelTone, logLineKey } from './LogViewer';
 
 /* ============================================================================
  * The public contract — what the Logs page builds its query from
@@ -187,6 +191,9 @@ const UNKNOWN = 'unknown';
 /** The separator between the entries of one per-page count line. */
 const COUNT_SEPARATOR = ' · ';
 
+/** The lead-in of the per-level count line, beside the host and source lines. */
+const LEVEL_COUNTS_PREFIX = 'By level, in this page: ';
+
 /* ============================================================================
  * Pure helpers — filters, counts, labels
  * ========================================================================== */
@@ -249,7 +256,7 @@ function levelLabel(level: string): string {
   return level.trim() === '' ? UNKNOWN : level;
 }
 
-/** One entry of a per-page count line: a host or source name and how many rows it owns. */
+/** One entry of a per-page count line: a host, source or level and how many rows it owns. */
 interface CountEntry {
   readonly label: string;
   readonly count: number;
@@ -258,19 +265,22 @@ interface CountEntry {
 interface PageCounts {
   readonly hosts: readonly CountEntry[];
   readonly sources: readonly CountEntry[];
+  readonly levels: readonly CountEntry[];
 }
 
-const NO_COUNTS: PageCounts = { hosts: [], sources: [] };
+const NO_COUNTS: PageCounts = { hosts: [], sources: [], levels: [] };
 
 /**
- * Counts the current page's rows per host and per source. Only the items of
- * the response on screen are folded in — the API returns no aggregates — so the
- * numbers describe this page and nothing wider.
+ * Counts the current page's rows per host, per source and per level. Only the
+ * items of the response on screen are folded in — the API returns no aggregates
+ * (AAP 0.7.3) — so the numbers describe this page and nothing wider.
  *
  * The host tally is keyed by `host_id` before the label is resolved, so two
- * hosts can never be merged by a shared display name, and the rows come back
- * ordered by count (largest first) then by label, which makes the line
- * independent of the order the rows arrived in.
+ * hosts can never be merged by a shared display name; the level tally is keyed
+ * by the normalised label, so a level spelled in another case lands in the one
+ * entry its tone names and a blank level is counted as `unknown`. The rows of
+ * each tally come back ordered by count (largest first) then by label, which
+ * makes the line independent of the order the rows arrived in.
  */
 function buildPageCounts(
   result: LogSearchResponse | null,
@@ -281,6 +291,7 @@ function buildPageCounts(
   }
   const hostTotals = new Map<string, { label: string; count: number }>();
   const sourceTotals = new Map<string, number>();
+  const levelTotals = new Map<string, number>();
   for (const item of result.items) {
     const known = hostTotals.get(item.host_id);
     if (known === undefined) {
@@ -292,11 +303,16 @@ function buildPageCounts(
       known.count += 1;
     }
     sourceTotals.set(item.source, (sourceTotals.get(item.source) ?? 0) + 1);
+    const level = levelLabel(item.level).toLowerCase();
+    levelTotals.set(level, (levelTotals.get(level) ?? 0) + 1);
   }
   return {
     hosts: [...hostTotals.values()].sort(byCountThenLabel),
     sources: [...sourceTotals.entries()]
       .map(([source, count]) => ({ label: sourceLabel(source), count }))
+      .sort(byCountThenLabel),
+    levels: [...levelTotals.entries()]
+      .map(([level, count]) => ({ label: level, count }))
       .sort(byCountThenLabel),
   };
 }
@@ -318,6 +334,23 @@ function byCountThenLabel(left: CountEntry, right: CountEntry): number {
 /** `web-1 4 · web-2 2`. */
 function describeCounts(entries: readonly CountEntry[]): string {
   return entries.map((entry) => `${entry.label} ${String(entry.count)}`).join(COUNT_SEPARATOR);
+}
+
+/**
+ * The same `error 2 · info 1` wording for the level tally, each entry painted
+ * in its level's tone so the distribution reads like the level column does. The
+ * colour comes from `logLevelColor`, which returns theme tokens only (AAP
+ * 0.6.5); the separators stay plain text in the muted span around them.
+ */
+function levelCountNodes(entries: readonly CountEntry[]): ReactElement[] {
+  return entries.map((entry, index) => (
+    <Fragment key={entry.label}>
+      {index === 0 ? null : COUNT_SEPARATOR}
+      <span style={{ color: logLevelColor(entry.label) }}>
+        {`${entry.label} ${String(entry.count)}`}
+      </span>
+    </Fragment>
+  ));
 }
 
 /** `1 line` / `6 lines`. */
@@ -487,6 +520,17 @@ const TIME_CELL_STYLE: CSSProperties = {
 
 const HOST_CELL_STYLE: CSSProperties = {
   color: colors.text,
+  overflowWrap: 'break-word',
+};
+
+/**
+ * A host that names a real id is an anchor, so it is left without a colour of
+ * its own: the global `a` rule in `styles/tokens.css` paints it with
+ * `--fv-color-link` and underlines it on hover and focus, the same affordance
+ * the alert table's host column has. Only the wrapping is kept, so a link still
+ * cannot widen the column.
+ */
+const HOST_LINK_STYLE: CSSProperties = {
   overflowWrap: 'break-word',
 };
 
@@ -705,9 +749,24 @@ export function LogSearch({
       key: 'host',
       header: 'Host',
       width: COLUMN_WIDTHS.host,
-      render: (row) => (
-        <span style={HOST_CELL_STYLE}>{resolveHostName(row.host_id, hostNames)}</span>
-      ),
+      // A link rather than a row click handler: an anchor is natively focusable
+      // and answers Enter, which is this column's keyboard path (AAP 0.6.5), and
+      // it is how a search result reaches the host it names (AAP 0.7.5 "open
+      // the host"). `Link` comes from `react-router` — `react-router-dom` is not
+      // a dependency (plan 0.2.3).
+      render: (row) => {
+        const label = resolveHostName(row.host_id, hostNames);
+        // A blank id resolves to `unknown` and `/hosts/` names no host, so a row
+        // without one stays inert text instead of a link to nowhere.
+        if (row.host_id.trim() === '') {
+          return <span style={HOST_CELL_STYLE}>{label}</span>;
+        }
+        return (
+          <Link to={`/hosts/${encodeURIComponent(row.host_id)}`} style={HOST_LINK_STYLE}>
+            {label}
+          </Link>
+        );
+      },
     },
     {
       key: 'source',
@@ -864,6 +923,12 @@ export function LogSearch({
               )}
               {sourceSummary === '' ? null : (
                 <span style={SUMMARY_ITEM_STYLE}>{sourceSummary}</span>
+              )}
+              {counts.levels.length === 0 ? null : (
+                <span style={SUMMARY_ITEM_STYLE}>
+                  {LEVEL_COUNTS_PREFIX}
+                  {levelCountNodes(counts.levels)}
+                </span>
               )}
               {hasNextCursor ? (
                 <span style={SUMMARY_ITEM_STYLE}>{MESSAGE_MORE_RESULTS}</span>

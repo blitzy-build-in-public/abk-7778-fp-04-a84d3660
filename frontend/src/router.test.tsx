@@ -1,0 +1,588 @@
+/**
+ * Behavioural tests for the dashboard's route table and app shell —
+ * `src/router.tsx` and the error boundary in `src/App.tsx` (AAP 0.7.5, 0.8.1,
+ * 0.11.1; finding open25-spa-routes-absent).
+ *
+ * The route table is the only thing that decides which screen an address
+ * renders, so every case here mounts the real `AppRoutes` inside a memory
+ * router and the real query cache, drives it through the real `useAuth` store
+ * and the real API client, and asserts what an operator sees at that URL. No
+ * screen, guard or provider is replaced and no module is mocked (AAP 0.5.4 pins
+ * no mocking library).
+ *
+ * What the cases pin:
+ *
+ * - **Public and guarded split** (0.7.3, `RequireAuth`): an anonymous deep link
+ *   to `/alerts` lands on `/login?next=%2Falerts` with the sign-in form and no
+ *   shell, while `/login` itself is reachable without a session.
+ * - **The shell wraps every signed-in screen** (`AppShell`, file decisions for
+ *   `AlertBanner`): `/alerts` renders the Alerts screen inside the primary
+ *   navigation landmark, with the six links every role may reach and no
+ *   Settings link for an operator.
+ * - **The admin-only screen** (0.7.5, `RoleGate`): `/settings` tells an
+ *   operator it requires the admin role and issues none of the panel reads,
+ *   while an admin sees the page and its three panels.
+ * - **Host detail and its six sections** (file decisions for
+ *   `HostDetailPage`, `ContainerList`): `/hosts/:id` renders the layout with the
+ *   index Metrics section, and `/hosts/:id/containers` renders the Containers
+ *   card with the route's host id in the request path.
+ * - **Unknown addresses** (0.14.1): a path no route names renders the not-found
+ *   state inside the shell rather than a blank document.
+ * - **The error boundary** (`App.tsx`): a render failure is named through
+ *   `StateMessage` and the retry action remounts the guarded tree.
+ *
+ * Determinism (0.14.2): each case builds its own fetch stub, its own socket
+ * registry and its own query cache through `test/render.tsx`; the two
+ * module-scoped stores (`useAuth`, `useStream`) are reset before and after each
+ * case; fixtures are fixed ULIDs and timestamps; no case reads the wall clock
+ * and no case depends on another's order.
+ */
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { StrictMode } from 'react';
+import type { ReactElement } from 'react';
+import { useLocation } from 'react-router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type {
+  AlertRule,
+  AlertRuleWithOverrides,
+  AlertWithContext,
+  AuthUser,
+  ChannelStatus,
+  HostDetailResponse,
+  HostSummary,
+  MetricResponse,
+  StreamTicket,
+} from './api/types';
+import { App, AppErrorBoundary } from './App';
+import { resetAuthForTests } from './hooks/useAuth';
+import { resetStreamForTests } from './hooks/useStream';
+import { AppRoutes } from './router';
+import { createFetchStub, installWebSocketFake, renderWithProviders } from './test/render';
+import type {
+  FetchStub,
+  FetchStubHandlers,
+  StubResponse,
+  WebSocketFakeRegistry,
+} from './test/render';
+
+/* ============================================================================
+ * Fixtures
+ * ========================================================================== */
+
+/** A host id in the ULID form `hosts.id` carries. */
+const HOST_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1W';
+
+/** The host's name: the detail heading and the page region's label both carry it. */
+const HOST_NAME = 'sim-a';
+
+/** The 15-minute access token lifetime AAP 0.3.2 sets. */
+const ACCESS_TTL_SECONDS = 900;
+
+/** The bearer the session bootstrap hands out; assembled at run time, never a secret. */
+const ACCESS_TOKEN = ['test', 'access', 'token'].join('-');
+
+/** The two identities the cases sign in as; both addresses are assembled at run time. */
+const OPERATOR: AuthUser = {
+  id: 1,
+  email: ['operator', 'fleetview.local'].join('@'),
+  role: 'operator',
+};
+const ADMIN: AuthUser = { id: 2, email: ['admin', 'fleetview.local'].join('@'), role: 'admin' };
+
+/** The single-use ticket the stubbed `POST /api/v1/stream/tickets` hands back. */
+const STREAM_TICKET: StreamTicket = { ticket: 'stream-ticket-1', expires_at: '2026-05-04T10:16:30Z' };
+
+/** A fleet row, as `GET /api/v1/hosts` answers it. */
+const HOST: HostSummary = {
+  id: HOST_ID,
+  name: HOST_NAME,
+  status: 'up',
+  last_report_at: '2026-05-04T10:15:00.000Z',
+  report_interval_seconds: 30,
+  clock_offset_ms: 0,
+  agent_version: '1.0.0',
+  open_alerts: 1,
+  labels: {},
+};
+
+/** `GET /api/v1/hosts/:id` as a healthy host answers it. */
+const HOST_DETAIL: HostDetailResponse = {
+  host: HOST,
+  counts: { open_alerts: 1, services: 2, deployments: 1, log_sources: 2 },
+  latest_metrics: {
+    collected_at: '2026-05-04T10:15:00.000Z',
+    cpu_percent: 12.5,
+    mem_percent: 40.1,
+    disk_percent: 55,
+    net_recv_bps: 1024,
+    net_sent_bps: 512,
+  },
+};
+
+/** An empty metrics answer: the charts say the window holds no data. */
+const EMPTY_METRICS: MetricResponse = { resolution: 'raw', series: [] };
+
+/** A percentage rule the Alerts screen lists. */
+const CPU_RULE: AlertRule = {
+  id: 7,
+  name: 'CPU above 90%',
+  metric: 'cpu.usage_total',
+  comparison: 'gt',
+  threshold: 90,
+  unit: '%',
+  target: '',
+  consecutive_breaches: 2,
+  severity: 'critical',
+  channels: ['email'],
+  channel_config: { recipients: [ADMIN.email] },
+  repeat_interval_seconds: 3600,
+  enabled: true,
+};
+
+/** The rule table `GET /api/v1/alert-rules` answers with: one rule, no overrides. */
+const RULE_ROWS: readonly AlertRuleWithOverrides[] = [{ rule: CPU_RULE, overrides: [] }];
+
+/** The firing instance of that rule on the fleet's only host. */
+const FIRING_ROW: AlertWithContext = {
+  instance: {
+    id: 42,
+    host_id: HOST_ID,
+    rule_id: CPU_RULE.id,
+    target: '',
+    state: 'firing',
+    severity: 'critical',
+    started_at: '2026-05-04T10:00:00Z',
+    acknowledged_at: null,
+    acknowledged_by: null,
+    resolved_at: null,
+    silenced_until: null,
+    silence_reason: null,
+    value: 93.4,
+    breach_count: 2,
+  },
+  rule: CPU_RULE,
+  host: HOST,
+};
+
+/** The channel status `GET /api/v1/settings/channels` answers with: no secret in it. */
+const CHANNELS: ChannelStatus = {
+  email: { enabled: true, from: ADMIN.email },
+  slack: { enabled: false },
+};
+
+/** The `401` an absent refresh cookie produces: the normal anonymous cold start. */
+const UNAUTHORIZED: StubResponse = {
+  status: 401,
+  body: { error: { code: 'unauthorized', message: 'Not authenticated', details: {} } },
+};
+
+/* ============================================================================
+ * Wording the cases assert — spelled as the operator reads it
+ * ========================================================================== */
+
+/** Accessible name of the shell's primary navigation landmark. */
+const PRIMARY_NAV_LABEL = 'Primary';
+
+/** The six destinations every role sees, with the href each link carries. */
+const PRIMARY_LINKS: readonly { readonly label: string; readonly href: string }[] = [
+  { label: 'Fleet', href: '/' },
+  { label: 'Logs', href: '/logs' },
+  { label: 'Alerts', href: '/alerts' },
+  { label: 'Topology', href: '/topology' },
+  { label: 'Deployments', href: '/deployments' },
+  { label: 'Uptime', href: '/uptime' },
+];
+
+/** The admin-only destination, and the reason a role below admin reads instead. */
+const SETTINGS_LABEL = 'Settings';
+const ADMIN_REASON = 'Requires the admin role';
+
+/** The settings panels, in the order the page composes them. */
+const PANEL_HEADINGS = ['Users', 'Host agent tokens', 'Notification channels'] as const;
+
+/** Accessible name of the host detail tab list and its six labels, in screen order. */
+const TAB_LIST_LABEL = 'Host sections';
+const TAB_LABELS = ['Metrics', 'Containers', 'Services', 'Logs', 'Deployments', 'Terminal'] as const;
+
+/** The Containers section's own copy. */
+const CONTAINERS_TITLE = 'Containers';
+const CONTAINERS_CAPTION = 'Containers on this host';
+const CONTAINERS_EMPTY = 'No containers on this host.';
+
+/** The not-found state's copy. */
+const NOT_FOUND_MESSAGE = 'This screen does not exist.';
+const NOT_FOUND_LINK_LABEL = 'Back to the fleet';
+
+/** The error boundary's copy and the witness its guarded child renders once healthy. */
+const RENDER_FAILED_MESSAGE = 'This screen could not be rendered.';
+const BOUNDARY_RECOVERED_WITNESS = 'the guarded tree rendered again';
+
+/** Test id of the component that publishes the router's current location. */
+const LOCATION_TEST_ID = 'current-location';
+
+/* ============================================================================
+ * Harness
+ * ========================================================================== */
+
+let registry: WebSocketFakeRegistry;
+
+beforeEach(() => {
+  // Both stores are module-scoped singletons — the session holds the access
+  // token, the stream holds its held topics — so neither may carry over.
+  resetAuthForTests();
+  resetStreamForTests();
+  registry = installWebSocketFake();
+});
+
+afterEach(() => {
+  resetStreamForTests();
+  resetAuthForTests();
+  registry.uninstall();
+  // The application case drives the browser history through `BrowserRouter`;
+  // the address it navigated to must not outlive the case.
+  window.history.replaceState({}, '', '/');
+});
+
+/** Installs a fetch stub for one case; the registry restores globals afterwards. */
+function installStub(handlers: FetchStubHandlers): FetchStub {
+  const stub = createFetchStub(handlers);
+  stub.install();
+  return stub;
+}
+
+/** Renders the real route table at `route` with a witness of the router's location. */
+function mountRoutes(route: string): void {
+  renderWithProviders(
+    <>
+      <LocationWitness />
+      <AppRoutes />
+    </>,
+    { route },
+  );
+}
+
+/**
+ * Publishes the router's current path and query so a redirect case can assert
+ * the address the operator was sent to instead of only what rendered there.
+ */
+function LocationWitness(): ReactElement {
+  const location = useLocation();
+  return <p data-testid={LOCATION_TEST_ID}>{`${location.pathname}${location.search}`}</p>;
+}
+
+/** The anonymous session: the refresh cookie is absent, so the bootstrap is refused silently. */
+function anonymousHandlers(): FetchStubHandlers {
+  return { 'POST /api/v1/auth/refresh': () => UNAUTHORIZED };
+}
+
+/**
+ * The signed-in session: the refresh answers a token, the identity read names
+ * the user, and the shared stream mints its single-use ticket.
+ */
+function sessionHandlers(user: AuthUser): FetchStubHandlers {
+  return {
+    'POST /api/v1/auth/refresh': () => ({
+      body: { access_token: ACCESS_TOKEN, expires_in: ACCESS_TTL_SECONDS },
+    }),
+    'GET /api/v1/auth/me': () => ({ body: user }),
+    'POST /api/v1/stream/tickets': () => ({ body: STREAM_TICKET }),
+  };
+}
+
+/**
+ * The reads `AppShell` itself makes on every signed-in route: the host scope
+ * selector lists the fleet and the alert banner reads the firing instances.
+ */
+const SHELL_HANDLERS: FetchStubHandlers = {
+  'GET /api/v1/hosts': () => ({ body: [HOST] }),
+  'GET /api/v1/alerts': () => ({ body: [] }),
+};
+
+/** The reads the host detail layout, the header and the six sections make. */
+const HOST_HANDLERS: FetchStubHandlers = {
+  'GET /api/v1/hosts/:id': () => ({ body: HOST_DETAIL }),
+  'GET /api/v1/hosts/:id/metrics': () => ({ body: EMPTY_METRICS }),
+  'GET /api/v1/hosts/:id/containers': () => ({ body: [] }),
+  'GET /api/v1/alert-rules': () => ({ body: [] }),
+};
+
+/** The admin-only reads the Settings screen's three panels make. */
+const SETTINGS_HANDLERS: FetchStubHandlers = {
+  'GET /api/v1/users': () => ({ body: [] }),
+  'GET /api/v1/settings/channels': () => ({ body: CHANNELS }),
+};
+
+/** Every request a test made for `pattern`, or a failure naming the read it never made. */
+function callsForOrThrow(stub: FetchStub, pattern: string): readonly FetchStub['calls'][number][] {
+  const calls = stub.callsFor('GET', pattern);
+  if (calls.length === 0) {
+    throw new Error(`No GET ${pattern} call was made`);
+  }
+  return calls;
+}
+
+/* ============================================================================
+ * Public and guarded routes
+ * ========================================================================== */
+
+describe('AppRoutes: the public and guarded split', () => {
+  it('sends an anonymous deep link to the sign-in form, keeping the address asked for', async () => {
+    installStub(anonymousHandlers());
+
+    mountRoutes('/alerts');
+
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.getByTestId(LOCATION_TEST_ID)).toHaveTextContent('/login?next=%2Falerts');
+    // The shell is not mounted for a visitor with no session.
+    expect(screen.queryByRole('navigation', { name: PRIMARY_NAV_LABEL })).toBeNull();
+  });
+
+  it('serves the sign-in form at /login without a session and without the shell', async () => {
+    installStub(anonymousHandlers());
+
+    mountRoutes('/login');
+
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.getByTestId(LOCATION_TEST_ID)).toHaveTextContent('/login');
+    expect(screen.queryByRole('navigation', { name: PRIMARY_NAV_LABEL })).toBeNull();
+  });
+});
+
+/* ============================================================================
+ * The signed-in shell
+ * ========================================================================== */
+
+describe('AppRoutes: a signed-in screen inside the shell', () => {
+  it('renders /alerts inside AppShell with the primary navigation and the Alerts screen', async () => {
+    installStub({
+      ...sessionHandlers(OPERATOR),
+      ...SHELL_HANDLERS,
+      'GET /api/v1/alerts': () => ({ body: [FIRING_ROW] }),
+      'GET /api/v1/alert-rules': () => ({ body: RULE_ROWS }),
+    });
+
+    mountRoutes('/alerts');
+
+    const nav = await screen.findByRole('navigation', { name: PRIMARY_NAV_LABEL });
+    for (const link of PRIMARY_LINKS) {
+      const element = within(nav).getByRole('link', { name: link.label });
+      expect(element).toHaveAttribute('href', link.href);
+    }
+    // Settings is hidden from a role that cannot open it rather than offered.
+    expect(within(nav).queryByRole('link', { name: SETTINGS_LABEL })).toBeNull();
+
+    // The screen rendered into the shell's main landmark, not beside it.
+    const main = screen.getByRole('main');
+    expect(
+      await within(main).findByRole('heading', { level: 1, name: 'Alerts' }),
+    ).toBeInTheDocument();
+
+    // The Alerts screen's own content: it opens on the Active queue, so the
+    // firing instance the API answered with is the row on screen.
+    expect(screen.getByRole('tablist', { name: 'Alert views' })).toBeInTheDocument();
+    const alertTable = await screen.findByRole('table', { name: 'Alert instances' });
+    expect(await within(alertTable).findByText(CPU_RULE.name)).toBeInTheDocument();
+    expect(screen.getByTestId(LOCATION_TEST_ID)).toHaveTextContent('/alerts');
+  });
+});
+
+/* ============================================================================
+ * The application composition
+ * ========================================================================== */
+
+describe('App: the composition main.tsx mounts', () => {
+  it('serves a routed deep link through the providers with one session bootstrap', async () => {
+    window.history.pushState({}, '', '/alerts');
+    const stub = installStub({
+      ...sessionHandlers(OPERATOR),
+      ...SHELL_HANDLERS,
+      'GET /api/v1/alerts': () => ({ body: [FIRING_ROW] }),
+      'GET /api/v1/alert-rules': () => ({ body: RULE_ROWS }),
+    });
+
+    // StrictMode is what the entry mounts, so its double-invoked effects are
+    // part of the behaviour under test.
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+
+    const nav = await screen.findByRole('navigation', { name: PRIMARY_NAV_LABEL });
+    expect(within(nav).getByRole('link', { name: 'Alerts' })).toHaveAttribute('href', '/alerts');
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Alerts' }),
+    ).toBeInTheDocument();
+
+    // `App`'s mount effect, `RequireAuth` and `useAuth` share one memoised
+    // bootstrap, so the page load sends exactly one refresh even under StrictMode.
+    expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/auth/me')).toHaveLength(1);
+  });
+});
+
+/* ============================================================================
+ * The admin-only screen
+ * ========================================================================== */
+
+describe('AppRoutes: /settings is admin-only', () => {
+  it('tells an operator the screen requires the admin role and reads none of its panels', async () => {
+    const stub = installStub({
+      ...sessionHandlers(OPERATOR),
+      ...SHELL_HANDLERS,
+      ...SETTINGS_HANDLERS,
+    });
+
+    mountRoutes('/settings');
+
+    expect(await screen.findByText(ADMIN_REASON)).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { level: 1, name: SETTINGS_LABEL })).toBeNull();
+    // Neither the page nor its panels mounted, so no admin-only read left the browser.
+    expect(stub.callsFor('GET', '/api/v1/users')).toHaveLength(0);
+    expect(stub.callsFor('GET', '/api/v1/settings/channels')).toHaveLength(0);
+  });
+
+  it('renders the Settings screen and its three panels for an admin', async () => {
+    installStub({ ...sessionHandlers(ADMIN), ...SHELL_HANDLERS, ...SETTINGS_HANDLERS });
+
+    mountRoutes('/settings');
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: SETTINGS_LABEL }),
+    ).toBeInTheDocument();
+    for (const heading of PANEL_HEADINGS) {
+      expect(
+        await screen.findByRole('heading', { level: 2, name: heading }),
+      ).toBeInTheDocument();
+    }
+    // The admin also sees the Settings link in the primary navigation.
+    const nav = screen.getByRole('navigation', { name: PRIMARY_NAV_LABEL });
+    expect(within(nav).getByRole('link', { name: SETTINGS_LABEL })).toHaveAttribute(
+      'href',
+      '/settings',
+    );
+  });
+});
+
+/* ============================================================================
+ * Host detail and its section routes
+ * ========================================================================== */
+
+describe('AppRoutes: the host detail layout and its sections', () => {
+  it('renders the host layout with the index Metrics section at /hosts/:id', async () => {
+    installStub({ ...sessionHandlers(OPERATOR), ...SHELL_HANDLERS, ...HOST_HANDLERS });
+
+    mountRoutes(`/hosts/${HOST_ID}`);
+
+    const page = await screen.findByRole('region', { name: `Host ${HOST_NAME}` });
+    expect(
+      within(page).getByRole('heading', { level: 1, name: HOST_NAME }),
+    ).toBeInTheDocument();
+
+    const tablist = within(page).getByRole('tablist', { name: TAB_LIST_LABEL });
+    const tabs = within(tablist).getAllByRole('tab');
+    expect(tabs.map((tab) => tab.textContent)).toEqual([...TAB_LABELS]);
+    expect(tabs.map((tab) => tab.getAttribute('aria-selected'))).toEqual([
+      'true',
+      'false',
+      'false',
+      'false',
+      'false',
+      'false',
+    ]);
+
+    // The index child rendered the Metrics section through the outlet.
+    expect(await screen.findByRole('heading', { level: 2, name: 'CPU' })).toBeInTheDocument();
+  });
+
+  it('routes /hosts/:id/containers to the Containers card with the route host id', async () => {
+    const stub = installStub({
+      ...sessionHandlers(OPERATOR),
+      ...SHELL_HANDLERS,
+      ...HOST_HANDLERS,
+    });
+
+    mountRoutes(`/hosts/${HOST_ID}/containers`);
+
+    const page = await screen.findByRole('region', { name: `Host ${HOST_NAME}` });
+    const tablist = within(page).getByRole('tablist', { name: TAB_LIST_LABEL });
+    const selected = within(tablist)
+      .getAllByRole('tab')
+      .filter((tab) => tab.getAttribute('aria-selected') === 'true')
+      .map((tab) => tab.textContent);
+    expect(selected).toEqual(['Containers']);
+
+    expect(
+      await screen.findByRole('heading', { level: 2, name: CONTAINERS_TITLE }),
+    ).toBeInTheDocument();
+    expect(await screen.findByRole('table', { name: CONTAINERS_CAPTION })).toBeInTheDocument();
+    expect(await screen.findByText(CONTAINERS_EMPTY)).toBeInTheDocument();
+
+    // The section read the containers of the host the address names, and no other.
+    const containerCalls = callsForOrThrow(stub, '/api/v1/hosts/:id/containers');
+    expect(
+      containerCalls.every((call) => call.path === `/api/v1/hosts/${HOST_ID}/containers`),
+    ).toBe(true);
+  });
+});
+
+/* ============================================================================
+ * Unknown addresses
+ * ========================================================================== */
+
+describe('AppRoutes: an address no route names', () => {
+  it('renders the not-found state inside the shell rather than a blank screen', async () => {
+    installStub({ ...sessionHandlers(OPERATOR), ...SHELL_HANDLERS });
+
+    mountRoutes('/no-such-screen');
+
+    expect(await screen.findByText(NOT_FOUND_MESSAGE)).toBeInTheDocument();
+    const backLink = screen.getByRole('link', { name: NOT_FOUND_LINK_LABEL });
+    expect(backLink).toHaveAttribute('href', '/');
+
+    // The shell is still mounted, so the operator keeps the navigation.
+    const nav = screen.getByRole('navigation', { name: PRIMARY_NAV_LABEL });
+    expect(within(nav).getByRole('link', { name: 'Fleet' })).toHaveAttribute('href', '/');
+    expect(within(screen.getByRole('main')).getByText(NOT_FOUND_MESSAGE)).toBeInTheDocument();
+    expect(screen.getByTestId(LOCATION_TEST_ID)).toHaveTextContent('/no-such-screen');
+  });
+});
+
+/* ============================================================================
+ * The error boundary
+ * ========================================================================== */
+
+let boundaryShouldThrow = true;
+
+/** A child that fails its first render and renders once the boundary has reset. */
+function BoundaryProbe(): ReactElement {
+  if (boundaryShouldThrow) {
+    throw new Error('probe render failure');
+  }
+  return <p>{BOUNDARY_RECOVERED_WITNESS}</p>;
+}
+
+describe('AppErrorBoundary: a render failure in the routed tree', () => {
+  it('names the failure and remounts the tree when the retry action runs', () => {
+    // React reports the caught error through console.error; the case is the
+    // recovery, not the log line, so the noise is silenced for this assertion.
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    boundaryShouldThrow = true;
+
+    renderWithProviders(
+      <AppErrorBoundary>
+        <BoundaryProbe />
+      </AppErrorBoundary>,
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent(RENDER_FAILED_MESSAGE);
+    expect(screen.queryByText(BOUNDARY_RECOVERED_WITNESS)).toBeNull();
+
+    boundaryShouldThrow = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    expect(screen.getByText(BOUNDARY_RECOVERED_WITNESS)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});

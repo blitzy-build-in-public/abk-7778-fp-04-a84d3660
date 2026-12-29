@@ -357,15 +357,21 @@ def build_points(report: AgentReport) -> list[Point]:
     measurement order cpu, mem, disk, net. ``tmpfs`` filesystems are written
     like any other: plan 0.4.4 excludes them from alert evaluation, which is
     the evaluator's decision rather than a storage one.
+
+    A report whose cycle carried no CPU measurement arrives with no ``cpu``
+    family, and then no cpu point is written at all: the series gets the gap a
+    stalled sample leaves rather than a zeroed point that every chart and average
+    would read as 100% busy (plan 0.7.2).
     """
     timestamp = _point_timestamp(report)
     metrics = report.metrics
     points: list[Point] = []
 
-    cpu_point = (
-        Point(MEASUREMENT_CPU).tag(TAG_HOST_ID, report.host_id).tag(TAG_CPU, CPU_TAG_CPU_TOTAL)
-    )
-    points.append(_with_fields(cpu_point, metrics.cpu, CPU_FIELDS, timestamp))
+    if metrics.cpu is not None:
+        cpu_point = (
+            Point(MEASUREMENT_CPU).tag(TAG_HOST_ID, report.host_id).tag(TAG_CPU, CPU_TAG_CPU_TOTAL)
+        )
+        points.append(_with_fields(cpu_point, metrics.cpu, CPU_FIELDS, timestamp))
 
     mem_point = Point(MEASUREMENT_MEM).tag(TAG_HOST_ID, report.host_id)
     points.append(_with_fields(mem_point, metrics.mem, MEM_FIELDS, timestamp))

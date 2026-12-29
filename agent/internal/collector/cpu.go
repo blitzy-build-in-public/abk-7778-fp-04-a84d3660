@@ -81,11 +81,14 @@ func (i cpuInterval) total() float64 {
 // cpuPercent is one component's share of the interval's total, in percent of
 // the host's aggregate CPU capacity over the report interval.
 //
-// A zero total yields zero rather than a NaN or an infinity: the backend's
-// metric models reject both (app.schemas.agent, allow_inf_nan=False) and one
-// rejected value fails the whole report, so a stationary counter must not cost
-// the sample. clampPercent keeps the result inside the [0, 100] the wire
-// contract allows.
+// A zero, negative or non-finite total yields zero rather than a NaN or an
+// infinity: the backend's metric models reject both (app.schemas.agent,
+// allow_inf_nan=False) and one rejected value fails the whole report, so a
+// degenerate denominator must not produce a value the control plane refuses.
+// collectCPU returns the zero CPU before reaching here when the interval's total
+// is not positive, and a NaN or an infinite counter folds to zero in every field
+// and so to that same unmeasured answer; clampPercent keeps the result inside
+// the [0, 100] the wire contract allows.
 func cpuPercent(component, total float64) float64 {
 	if total <= 0 {
 		return 0
@@ -111,12 +114,17 @@ func cpuPercent(component, total float64) float64 {
 // and idle, iowait and steal stand alone. Guest and guest-nice are excluded
 // from the fold (see the top of this file).
 //
-// The first call after start has no baseline and returns the zero CPU. That is
-// the measurement-honest answer: the alternative, a since-boot average straight
-// from the counters, would describe the host's whole uptime as if it were the
-// last 30 seconds, whereas the next report — one interval later — is the first
-// true measurement. Counters that did not advance return zero too, so a stopped
-// clock or a virtualised /proc cannot divide by zero.
+// The zero CPU is this family's "nothing measured this cycle" signal. It is what
+// the first call after start returns (there is no baseline to subtract yet), what
+// a pair of counters that went backwards returns, what a total that did not
+// advance returns, and what Collect leaves in place when the source itself
+// failed. Metrics.Cpu is tagged omitzero and CPU.IsZero reads it, so the report
+// carries no cpu member at all on such a cycle. That is the measurement-honest
+// answer twice over: a since-boot average straight from the counters would
+// describe the host's whole uptime as if it were the last 30 seconds, and a
+// reported idle share of zero would derive into a fabricated 100% busy CPU at
+// the backend (plan 0.4.6). The baseline stored on that call is what makes the
+// next report — one interval later — the first true measurement.
 //
 // The baseline is replaced only after times answered, so a failed source leaves
 // the previous baseline in place and the next successful call still measures a
@@ -145,18 +153,24 @@ func (c *Collector) collectCPU(
 	previous := c.cpuBaseline
 	c.cpuBaseline = &current
 	if previous == nil {
-		// First collection: there is no interval to average over yet.
+		// First collection: there is no interval to average over yet, and the
+		// zero CPU returned here is the unmeasured signal omitzero keeps out of
+		// the payload.
 		return CPU{}, nil
 	}
 	interval, usable := cpuIntervalBetween(*previous, current)
 	if !usable {
 		// The counters went backwards. The baseline stored above is the new
 		// one, and this report carries no percentage until an interval measured
-		// from it exists.
+		// from it exists: it returns the zero CPU, which is omitted from the
+		// payload.
 		return CPU{}, nil
 	}
 	total := interval.total()
 	if total <= 0 {
+		// A stationary clock or a virtualised /proc: no tick to take a share of,
+		// so no measurement to report and the zero CPU is omitted from the
+		// payload.
 		return CPU{}, nil
 	}
 	return CPU{

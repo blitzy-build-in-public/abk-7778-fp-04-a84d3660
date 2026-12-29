@@ -26,6 +26,12 @@
  * 6. The live tail is explained rather than shown dead when no host is chosen,
  *    starts a socket for the picked enabled source (operator), refuses a viewer
  *    without minting a ticket, and ends when the host filter changes.
+ * 7. A result row's Host cell is the screen's "open the host" action: the
+ *    resolved name is an anchor to `/hosts/{id}` (AAP 0.7.5), and a row with no
+ *    host id stays inert text rather than a link to nowhere.
+ * 8. The per-page count line carries the level distribution (AAP 0.7.5): one
+ *    entry per level of the rows it counts, folding a variant-cased spelling
+ *    into one entry, beside the host and source counts.
  *
  * Determinism (AAP 0.14.2): every case installs its own fetch stub from
  * `src/test/render.tsx` and renders through `renderWithProviders`, so no query
@@ -124,6 +130,19 @@ const THIRD_ROW: LogEntry = {
   source: 'access',
   level: 'warn',
   message: 'payment-gateway slow upstream',
+};
+
+/**
+ * A row whose `host_id` is blank: the Host cell renders it `unknown`, and
+ * `/hosts/` names no host, so the row cannot carry a link.
+ */
+const ORPHAN_ROW: LogEntry = {
+  id: 8999,
+  ts: '2026-05-04T10:12:00.000Z',
+  host_id: '',
+  source: 'app',
+  level: 'info',
+  message: 'orphan line with no host id',
 };
 
 /**
@@ -445,6 +464,77 @@ describe('LogsPage: the cross-host search', () => {
     expect(screen.getByTestId('log-search-summary')).toHaveTextContent('0 lines');
     expect(screen.getByRole('button', { name: 'Older results' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Newer results' })).toBeDisabled();
+  });
+});
+
+/* ============================================================================
+ * The Host column: the "open the host" action (AAP 0.7.5)
+ * ========================================================================== */
+
+describe('LogsPage: the Host column link', () => {
+  it('links a result row to the host its id names, labelled with the resolved name', async () => {
+    installStub({ 'GET /api/v1/logs': () => pageResponse([FIRST_ROW], null) });
+
+    renderWithProviders(<LogsPage />);
+    expect(await screen.findByText(FIRST_ROW.message)).toBeInTheDocument();
+
+    const table = screen.getByRole('table', { name: 'Log search results' });
+    // The accessible name is the same resolved host name the page-count line
+    // uses, and the target is the host detail route of the row's `host_id`.
+    expect(within(table).getByRole('link', { name: 'web-1' })).toHaveAttribute(
+      'href',
+      `/hosts/${HOST_A}`,
+    );
+  });
+
+  it('renders a row with a blank host id as inert text rather than a dead link', async () => {
+    installStub({ 'GET /api/v1/logs': () => pageResponse([ORPHAN_ROW], null) });
+
+    renderWithProviders(<LogsPage />);
+    expect(await screen.findByText(ORPHAN_ROW.message)).toBeInTheDocument();
+
+    const table = screen.getByRole('table', { name: 'Log search results' });
+    expect(within(table).getByText('unknown')).toBeInTheDocument();
+    // `/hosts/` names no host, so the row offers no anchor at all.
+    expect(within(table).queryByRole('link')).not.toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * The per-page counts: the level distribution (AAP 0.7.5)
+ * ========================================================================== */
+
+describe('LogsPage: the level distribution', () => {
+  it('counts the page per level and folds a variant-cased spelling into one entry', async () => {
+    // `LogLevel` is the closed lower-case vocabulary of `log_entries.level` and
+    // the client parses a response without re-validating it, so another casing
+    // can only arrive as a raw JSON body — the payload the fold defends against.
+    const variantCase = {
+      ...FIRST_ROW,
+      id: 8998,
+      level: 'ERROR',
+      message: 'payment-gateway refused the charge',
+    };
+    installStub({
+      'GET /api/v1/logs': () => ({
+        body: { items: [FIRST_ROW, variantCase, SECOND_ROW, THIRD_ROW], next_cursor: null },
+      }),
+    });
+
+    renderWithProviders(<LogsPage />);
+    expect(await screen.findByText(FIRST_ROW.message)).toBeInTheDocument();
+
+    const table = screen.getByRole('table', { name: 'Log search results' });
+    const summary = screen.getByTestId('log-search-summary');
+
+    // One entry per level of the four rows on the page, largest count first then
+    // by label, with both error spellings in the one entry they tone the same.
+    expect(summary).toHaveTextContent('By level, in this page: error 2 · info 1 · warn 1');
+    // The counts agree with the rows rendered: four rows under the header, and
+    // the two spellings the `error 2` entry folded are both among the badges.
+    expect(within(table).getAllByRole('row')).toHaveLength(5);
+    expect(within(table).getAllByText('error')).toHaveLength(1);
+    expect(within(table).getAllByText('ERROR')).toHaveLength(1);
   });
 });
 

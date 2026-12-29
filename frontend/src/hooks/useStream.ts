@@ -536,10 +536,11 @@ function dispatch(envelope: StreamEnvelope): void {
     case 'host.metric_summary':
       invalidate(HOSTS_PREFIX);
       // A report's headline values land every interval, and they are what the
-      // fleet overview's top-consumer panels read under `['host', id]` with no
-      // poll interval of their own, so this push is the only thing that
-      // refreshes them. The host subtree goes with the fleet list or those
-      // panels show metrics older than one report interval (N5).
+      // fleet overview's top-consumer panels read under `['host', id]`. Those
+      // queries carry their own fallback poll interval for when the stream is
+      // down, and this push brings them forward the moment a report lands so
+      // the panels never show metrics older than one report interval (N5). The
+      // host subtree goes with the fleet list.
       invalidate(queryKeys.host(envelope.data.host_id));
       return;
     case 'alert.state':

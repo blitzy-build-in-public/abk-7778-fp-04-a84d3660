@@ -3,9 +3,10 @@
 What is asserted here is the wire contract of ``GET /api/v1/logs`` over the real log store:
 the ``tsvector`` search the migration's trigger indexes, the outer join that renders the
 source name, the ``ts DESC, id DESC`` order, the opaque ``(ts, id)`` cursor that pages it,
-the half-open ``[start, stop)`` window, the 1-500 page clamp and the role gate of the route.
-The router delegates all of that to ``app.services.logs.search``; the database is what proves
-the delegation answers the contract an operator reads.
+the half-open ``[start, stop)`` window, the relative ``from`` look-back resolved against the
+wall clock, the 1-500 page clamp and the role gate of the route. The router delegates all of
+that to ``app.services.logs.search``; the database is what proves the delegation answers the
+contract an operator reads.
 
 The harness follows ``tests/integration/test_routes_deployments.py``: a small FastAPI
 application carrying the router under ``/api/v1``, the project's ``AppError`` handler rendered
@@ -569,6 +570,49 @@ async def test_a_window_outside_the_rows_is_empty_and_the_window_is_half_open(
         },
     )
     assert _tokens(boundary.json()["items"]) == ["evt=0025"]
+
+
+async def test_a_relative_from_look_back_narrows_the_search_window(database: _Database) -> None:
+    """``from=-1h`` resolves against now: the last hour's line returns, the older one does not."""
+    app = _build_app(database.session)
+    now = datetime.now(UTC)
+    older = now - timedelta(hours=3)
+    # The fixture's only partition is the corpus day, far from the wall clock, so the day this
+    # case writes to gets its partition here — both days, since a run just after midnight puts
+    # the three-hour-old line on the previous one.
+    async with database.engine.begin() as connection:
+        for day in sorted({now.date(), older.date()}):
+            await connection.execute(
+                sa.text("SELECT ensure_log_partition(:day)").bindparams(
+                    sa.bindparam("day", value=day, type_=sa.Date)
+                )
+            )
+    recent_message = "recent line from the last ten minutes"
+    older_message = "older line from three hours ago"
+    await logs.store(
+        database.session,
+        database.host_id,
+        database.app_source_id,
+        [
+            LogLineIn(ts=older, level="info", message=older_message),
+            LogLineIn(ts=now - timedelta(minutes=10), level="info", message=recent_message),
+        ],
+        now=now,
+    )
+    await database.session.commit()
+
+    narrow = await _search(app, _viewer(database), {"from": "-1h"})
+
+    assert narrow.status_code == 200
+    assert [item["message"] for item in narrow.json()["items"]] == [recent_message]
+
+    refused = await _search(app, _viewer(database), {"from": "-731d"})
+
+    assert refused.status_code == 422
+    error = refused.json()["error"]
+    assert error["code"] == "invalid_range"
+    assert error["message"] == "the from look-back must be greater than zero and at most 730 days"
+    assert error["details"] == {"parameter": "from", "max_days": 730}
 
 
 @pytest.mark.parametrize(

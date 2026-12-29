@@ -74,13 +74,19 @@ Filter inputs
 -------------
 A blank or whitespace-only query value is read as an absent filter, the convention
 ``app.api.routes_services`` sets, because ``?host_id=`` is what a form or an HTTP client
-emits for a field left unset. ``from`` and ``to`` are ISO-8601 timestamps: a trailing
-``Z`` or an offset is honoured and a naive value is read as UTC, matching
-:func:`app.influx.queries.parse_window`. A value that is not a timestamp is
-``422 invalid_range`` naming the parameter and never echoing the rejected text, and a
-window that ends before it starts is refused the same way. ``status`` is held to the
-three lifecycle values before the service is called, so a typo answers ``422`` rather
-than an empty page that reads like "no deployments". No ``limit`` is passed: the
+emits for a field left unset. A window bound is a timestamp: a trailing ``Z`` or a numeric
+offset is honoured and a naive value is read as UTC rather than as the server's local
+time, the rule :func:`app.influx.queries.parse_window` applies to the same two parameter
+names. ``to`` is an instant only, because a relative end would anchor the window where no
+operator could predict it. ``from`` is an instant or one of the plan's relative look-backs
+(``-30m``, ``-1h``, ``-24h``, ``-7d``), resolved through
+``app.influx.queries.parse_window`` so that function's grammar, unit table and 730-day
+ceiling stay the only statement of them; neither bound supplied leaves that end open,
+because this route applies no default window width. A value that is neither an instant nor
+a look-back is ``422 invalid_range`` naming the parameter and never echoing the rejected
+text, and a window that ends before it starts is refused the same way. ``status`` is held
+to the three lifecycle values before the service is called, so a typo answers ``422``
+rather than an empty page that reads like "no deployments". No ``limit`` is passed: the
 service's own page bound applies.
 
 Errors
@@ -124,6 +130,7 @@ from app.api.deps import (
 from app.api.routes_hosts import push_config_sync
 from app.db.models import Deployment, DeploymentStatus, DeploymentTarget, Host
 from app.db.session import session_scope
+from app.influx.queries import parse_window
 from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
 from app.schemas.deployments import (
     DeploymentAccepted,
@@ -269,6 +276,37 @@ def _parse_moment(raw: str | None, parameter: str) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+def _parse_lower_bound(raw: str | None) -> datetime | None:
+    """Parse the ``from`` filter: an ISO-8601 instant or one of the plan's relative forms.
+
+    "What was deployed in the last hour" is the question a deployment history is read to
+    answer, so ``from`` takes the relative look-backs the rest of the API takes (``-30m``,
+    ``-1h``, ``-24h``, ``-7d``) as well as an instant. :func:`app.influx.queries.parse_window`
+    owns that vocabulary — its grammar, its unit table and its 730-day ceiling — for every
+    other ``from`` parameter, so a look-back is resolved through that function instead of a
+    second copy of the table here, and the two cannot drift apart.
+
+    The ISO attempt runs first so that an instant keeps its own reading, and a value that is
+    neither an instant nor a look-back is refused with the ``invalid_range`` the ISO attempt
+    raised — or, when the look-back itself is out of range, with ``parse_window``'s refusal,
+    which names the ceiling. A blank value is an absent bound, leaving that end of the window
+    open; this route applies no default window width, unlike the chart reads. ``to`` stays an
+    instant: a relative end would anchor the window where no operator could predict it.
+    """
+    text = _filter_value(raw)
+    if text is None:
+        return None
+    try:
+        return _parse_moment(text, "from")
+    except AppError:
+        # ``parse_window`` resolves the look-back against its reference instant and also owns
+        # the ceiling; the pair it answers is not this route's window, which leaves the end
+        # the caller did not name open, so only its start is taken.
+        reference = datetime.now(UTC)
+        start, _stop = parse_window(text, reference.isoformat(), now=reference)
+        return start
 
 
 def _host_not_found(host_id: str) -> AppError:
@@ -424,7 +462,13 @@ async def list_deployments(
     ] = None,
     from_: Annotated[
         str | None,
-        Query(alias="from", description="Oldest start of the window, as an ISO-8601 timestamp."),
+        Query(
+            alias="from",
+            description=(
+                "Oldest start of the window, as an ISO-8601 timestamp or a relative look-back "
+                "such as -1h or -24h."
+            ),
+        ),
     ] = None,
     to: Annotated[
         str | None,
@@ -436,11 +480,12 @@ async def list_deployments(
     The page itself is ``app.services.deployments.list_deployments``: ordering
     (``started_at DESC, id DESC``), the row bound and the inclusive window on
     ``started_at`` are that function's, and this handler passes no ``limit`` so its default
-    applies. A blank filter value is read as absent, ``from``/``to`` as ISO-8601
-    timestamps, and a window that ends before it starts or a status outside the lifecycle
-    vocabulary is refused ``422`` rather than answered with an empty page.
+    applies. A blank filter value is read as absent, ``from`` as an ISO-8601 instant or a
+    relative look-back such as ``-1h``, ``to`` as an ISO-8601 instant, and a window that
+    ends before it starts or a status outside the lifecycle vocabulary is refused ``422``
+    rather than answered with an empty page.
     """
-    lower = _parse_moment(from_, "from")
+    lower = _parse_lower_bound(from_)
     upper = _parse_moment(to, "to")
     if lower is not None and upper is not None and lower > upper:
         # The same refusal ``app.influx.queries.parse_window`` gives an inverted window: one

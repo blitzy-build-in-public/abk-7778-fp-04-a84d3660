@@ -31,17 +31,21 @@ than refusing the search. ``source_id`` is bounded to the positive signed 64-bit
 the query parameter, so an id asyncpg could not bind is a request-validation ``422``
 rather than a ``500``.
 
-``from`` and ``to`` are ISO-8601 timestamps and nothing else: there is no relative
-look-back and no default window, because an absent bound means unbounded and
-``app.services.logs.search`` expects ``start=None``/``stop=None`` for that. The metrics
-window parser is deliberately not called: ``app.influx.queries.parse_window``'s six-hour
-default and 730-day cap are the chart window's rules, not the log search's, and applying
-them here would silently hide retained lines. A naive timestamp is read as UTC, an
-unparseable one is ``422 invalid_range`` naming the parameter and never echoing the
-rejected text, and a window with ``stop <= start`` is refused the same way — the refusal
-``app.api.routes_deployments`` gives for its own window. ``limit`` is not validated here:
-the service clamps it to 1-500, so a larger value is clamped rather than rejected, and the
-default 100 is the service's own default.
+The window is never defaulted: an absent bound means unbounded, because
+``app.services.logs.search`` expects ``start=None``/``stop=None`` for that. ``to`` is an
+ISO-8601 timestamp and nothing else, because a relative end would anchor the window where
+no operator could predict it. ``from`` is an ISO-8601 timestamp or one of the plan's
+relative look-backs (``-30m``, ``-1h``, ``-24h``, ``-7d``), and that relative form is
+resolved through ``app.influx.queries.parse_window``, which owns the look-back grammar, its
+unit table and its 730-day ceiling. Only the look-back goes through that function:
+``parse_window``'s six-hour default and its ceiling are the chart window's rules, so a
+``to``-only search stays unbounded below and an absolute ISO ``from`` is taken as given
+rather than capped, because applying them here would silently hide retained lines. A
+naive timestamp is read as UTC, an unparseable one is ``422 invalid_range`` naming the
+parameter and never echoing the rejected text, and a window with ``stop <= start`` is
+refused the same way — the refusal ``app.api.routes_deployments`` gives for its own
+window. ``limit`` is not validated here: the service clamps it to 1-500, so a larger value
+is clamped rather than rejected, and the default 100 is the service's own default.
 
 The cursor and its status code
 ------------------------------
@@ -123,6 +127,7 @@ from app.api.deps import (
 )
 from app.db.models import LogSource
 from app.db.session import session_scope
+from app.influx.queries import parse_window
 from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
 from app.schemas.logs import LogSearchResponse, LogTailFrame
 from app.security.tickets import Ticket, TicketResource
@@ -193,6 +198,38 @@ def _parse_moment(raw: str | None, parameter: str) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+def _parse_lower_bound(raw: str | None) -> datetime | None:
+    """Parse the ``from`` filter: an ISO-8601 instant or one of the plan's relative forms.
+
+    "What was logged in the last hour" is the question a log search is read to answer, so
+    ``from`` takes the relative look-backs the rest of the API takes (``-30m``, ``-1h``,
+    ``-24h``, ``-7d``) as well as an instant. :func:`app.influx.queries.parse_window` owns
+    that vocabulary — its grammar, its unit table and its 730-day ceiling — for every other
+    ``from`` parameter, so a look-back is resolved through that function instead of a second
+    copy of the table here, and the two cannot drift apart.
+
+    The ISO attempt runs first so that an instant keeps its own reading, and a value that is
+    neither an instant nor a look-back falls through to ``parse_window``'s ``invalid_range``,
+    which for a non-relative value is the same "not an ISO-8601 timestamp" refusal the ISO
+    attempt raised — or, when the look-back itself is out of range, the refusal that names
+    the ceiling. A blank value is an absent bound, leaving that end of the window open; this
+    route applies no default window width. ``to`` remains an instant: a relative end would
+    anchor the window where no operator could predict it.
+    """
+    text = _filter_value(raw)
+    if text is None:
+        return None
+    try:
+        return _parse_moment(text, "from")
+    except AppError:
+        # ``parse_window`` resolves the look-back against its reference instant and also owns
+        # the ceiling; the pair it answers is not this route's window, which leaves the end
+        # the caller did not name open, so only its start is taken.
+        reference = datetime.now(UTC)
+        start, _stop = parse_window(text, reference.isoformat(), now=reference)
+        return start
 
 
 async def _close_quietly(websocket: WebSocket, code: int) -> None:
@@ -352,8 +389,9 @@ async def _run_tail(websocket: WebSocket, host_id: str, source_id: int, flow: _T
         422: {
             "model": ErrorEnvelope,
             "description": (
-                "The from/to window is unparseable, inverted or empty, or the cursor is not "
-                "one this API issued."
+                "The from/to window is unparseable, inverted or empty, `from` is a look-back "
+                "outside the supported vocabulary or ceiling, or the cursor is not one this "
+                "API issued."
             ),
         },
     },
@@ -384,7 +422,13 @@ async def search_logs(
     ] = None,
     from_: Annotated[
         str | None,
-        Query(alias="from", description="Oldest line of the window, as an ISO-8601 timestamp."),
+        Query(
+            alias="from",
+            description=(
+                "Oldest line of the window, as an ISO-8601 timestamp or a relative look-back "
+                "such as -1h or -24h."
+            ),
+        ),
     ] = None,
     to: Annotated[
         str | None,
@@ -406,14 +450,15 @@ async def search_logs(
     The page itself is ``app.services.logs.search``: the ``tsvector`` predicate, the
     ``ts DESC, id DESC`` order, the ``(ts, id)`` cursor and the 1-500 clamp are that
     function's, and this handler passes the caller's filters through unchanged apart from
-    reading a blank value as absent. ``level`` is not pre-validated, so an unknown
-    spelling matches no rows instead of being refused. An empty result is ``200`` with
+    reading a blank value as absent and resolving a relative ``from`` look-back against the
+    wall clock. ``level`` is not pre-validated, so an unknown spelling matches no rows
+    instead of being refused. An empty result is ``200`` with
     ``{"items": [], "next_cursor": null}``, never a 404 or a 500.
 
     The rate limit is the dependency and not a check in this body: sixty searches a minute
     per user (plan 0.7.3), refused ``429`` with ``Retry-After`` before any row is read.
     """
-    start = _parse_moment(from_, "from")
+    start = _parse_lower_bound(from_)
     stop = _parse_moment(to, "to")
     if start is not None and stop is not None and stop <= start:
         # The same refusal `app.api.routes_deployments` gives an inverted window: the

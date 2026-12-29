@@ -32,6 +32,14 @@
  *   envelope's `details` back onto the offending field; any other status shows
  *   its message; and a control plane that cannot be reached says so and offers
  *   a retry.
+ * - A session that could not be resolved is shown here rather than swallowed:
+ *   the session store records a cold-start bootstrap fault, and the end of a
+ *   live session, in `useAuth().lastError`, and `RequireAuth` sends every
+ *   anonymous visitor to this route — so this screen is the only surface the
+ *   operator can meet that sentence on (plan 0.14.1). It is painted as an error
+ *   state whose retry re-runs the session bootstrap. Once a sign-in has been
+ *   attempted the form's own notice owns the message, because `useAuth().login`
+ *   records the same failure in `lastError`.
  * - `?next=` is an open-redirect guard, not a destination (plan 0.3.2 security
  *   architecture): only a root-relative path survives sanitisation, so a
  *   crafted link naming another origin lands on `/`.
@@ -50,7 +58,7 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { Field, TextInput } from '../../components/ui/Field';
 import { StateMessage } from '../../components/ui/StateMessage';
-import { useAuth } from '../../hooks/useAuth';
+import { bootstrapAuth, useAuth } from '../../hooks/useAuth';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 
 /* ============================================================================
@@ -349,7 +357,8 @@ interface LoginNoticeProps {
  * The form-level notice, or nothing. `StateMessage` gives an error its
  * `role="alert"` live region, so the outcome is announced as well as drawn; the
  * retry action is offered only where retrying is what the operator can do — an
- * unreachable control plane, never a refused credential.
+ * unreachable control plane, or a session that could not be resolved — never a
+ * refused credential.
  */
 function LoginNotice({ notice, onRetry }: LoginNoticeProps): ReactElement | null {
   if (notice === null) {
@@ -366,7 +375,7 @@ function LoginNotice({ notice, onRetry }: LoginNoticeProps): ReactElement | null
  * it directly, and its only input is the `next` query parameter it sanitises.
  */
 export function LoginPage(): ReactElement {
-  const { status, login } = useAuth();
+  const { status, login, lastError } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const target = sanitiseNextTarget(searchParams.get('next'));
@@ -375,6 +384,11 @@ export function LoginPage(): ReactElement {
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<FormError | null>(null);
+  // Whether this screen has taken the notice over: from the first submit on,
+  // the sign-in attempt's own outcome is what the operator is answering, so the
+  // session store's `lastError` — which `login` also writes — stays out of the
+  // way (see `sessionNotice` below).
+  const [loginAttempted, setLoginAttempted] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   // Remaining seconds of a 429 wait; `0` means there is no wait. It is a
   // number rather than a nullable flag so the countdown and the "is the button
@@ -478,6 +492,7 @@ export function LoginPage(): ReactElement {
     const passwordValue = password;
 
     setSubmitting(true);
+    setLoginAttempted(true);
     // No credential stays in component state past the submit: the password is
     // cleared synchronously, before the request is awaited. The email is kept —
     // it is not a secret, and retyping it after a typo'd password is friction
@@ -525,6 +540,17 @@ export function LoginPage(): ReactElement {
     passwordRef.current?.focus();
   };
 
+  // Retries the session's own bootstrap — the request that failed before this
+  // screen was reached. `bootstrapAuth` re-runs the `POST /auth/refresh`
+  // exchange (plan 0.7.3) and shares one in-flight request, so a second press
+  // sends nothing extra. A control plane that has recovered signs the operator
+  // straight in and the effect above redirects to the target; a refused
+  // credential clears `lastError` in the store, so the notice goes away instead
+  // of outliving the fault it named.
+  const handleBootstrapRetry = (): void => {
+    void bootstrapAuth();
+  };
+
   if (status === 'authenticated') {
     // The redirect above runs in an effect; until it lands this is what the
     // screen shows, so a signed-in operator never meets a credential prompt.
@@ -537,18 +563,40 @@ export function LoginPage(): ReactElement {
     );
   }
 
+  // The session store's own fault: a cold-start bootstrap that could not reach
+  // the control plane, or a live session that ended. `RequireAuth` sends every
+  // anonymous visitor to this route and the shell that otherwise paints that
+  // sentence is not mounted, so this screen is where it becomes visible
+  // (plan 0.14.1). The wording is the store's own — never a token, a payload or
+  // a URL — and the retry re-runs the bootstrap that failed. From the first
+  // sign-in attempt on it stays out of the way, because `useAuth().login`
+  // records the very same failure in `lastError` that `applyFailure` maps onto
+  // the notice or the field: the message must not be painted twice, nor
+  // outlive the countdown or the retry that cleared it.
+  const sessionNotice: FormError | null =
+    loginAttempted || lastError === null || lastError === ''
+      ? null
+      : { text: lastError, retryable: true };
+
   // The countdown takes the place of any earlier notice while it runs: the wait
   // is what the operator can act on, and it clears itself at zero.
-  const notice: FormError | null = waiting
+  const formNotice: FormError | null = waiting
     ? { text: rateLimitMessage(rateLimitSeconds), retryable: false }
     : formError;
+
+  const notice: FormError | null = formNotice ?? sessionNotice;
+
+  // A form-level notice is the sign-in attempt's own outcome, so its retry is
+  // the one that clears it and refocuses the password field; the session's
+  // notice is retried by asking the store to resolve the session again.
+  const retryNotice = formNotice === null ? handleBootstrapRetry : handleRetry;
 
   return (
     <main style={SCREEN_STYLE}>
       <div style={COLUMN_STYLE}>
         <Card title={<h1 style={TITLE_STYLE}>{TITLE}</h1>}>
           <div style={FORM_STYLE} aria-busy={submitting ? true : undefined}>
-            <LoginNotice notice={notice} onRetry={handleRetry} />
+            <LoginNotice notice={notice} onRetry={retryNotice} />
             {/*
               No native form element wraps these controls — the primitives own
               every input and button — so the requirement is carried the way

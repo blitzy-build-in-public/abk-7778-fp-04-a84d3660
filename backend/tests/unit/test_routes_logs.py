@@ -18,7 +18,11 @@ What the suite pins, and why each pin matters:
 * **Refusals are 422 in the uniform envelope and echo nothing.** An unparseable ``from`` or
   ``to`` names the parameter and not the rejected text, a window with ``stop <= start`` is
   refused the same way, and a tampered cursor reaches the service and comes back as
-  ``422 invalid_cursor`` with the service's own message.
+  ``422 invalid_cursor`` with the service's own message. ``from`` also takes the relative
+  look-backs the rest of the API takes (``-30m``, ``-1h``, ``-24h``, ``-7d``), resolved
+  through ``app.influx.queries.parse_window`` against the wall clock, while ``to`` stays an
+  instant and a look-back outside that function's vocabulary or ceiling is refused before
+  the service is called.
 * **The page shape.** An empty page is ``200 {"items": [], "next_cursor": null}``; a page with
   rows renders each entry with its id, timestamp, host, source name, level and message.
 * **The published rate limit.** The sixty-first search inside a minute is ``429 rate_limited``
@@ -541,6 +545,86 @@ async def test_a_window_that_ends_at_or_before_its_start_is_invalid_range(
     error = response.json()["error"]
     assert error["code"] == "invalid_range"
     assert error["message"] == "the requested window ends before it starts"
+    assert recorder.calls == []
+
+
+@pytest.mark.parametrize(
+    ("lookback", "delta"),
+    [
+        pytest.param("-30m", timedelta(minutes=30), id="thirty-minutes"),
+        pytest.param("-1h", timedelta(hours=1), id="one-hour"),
+        pytest.param("-24h", timedelta(hours=24), id="one-day"),
+        pytest.param("-7d", timedelta(days=7), id="seven-days"),
+    ],
+)
+async def test_a_relative_from_opens_the_search_window_at_that_look_back(
+    monkeypatch: pytest.MonkeyPatch, lookback: str, delta: timedelta
+) -> None:
+    """``from=-1h`` reaches the service as an hour before now and leaves the stop open."""
+    recorder = SearchRecorder()
+    monkeypatch.setattr(logs, "search", recorder)
+    app = _build_app(FakeSession())
+
+    before = datetime.now(UTC)
+    response = await _get(app, headers=_bearer(), params={"from": lookback})
+    after = datetime.now(UTC)
+
+    assert response.status_code == 200
+    call = recorder.calls[0]
+    # Bracketed by the clock either side of the request rather than pinned to a value: the
+    # look-back is applied to the instant the route read, which lies inside the bracket.
+    assert before - delta <= call["start"] <= after - delta
+    assert call["stop"] is None
+
+
+@pytest.mark.parametrize(
+    ("params", "message", "details"),
+    [
+        pytest.param(
+            {"from": "-731d"},
+            "the from look-back must be greater than zero and at most 730 days",
+            {"parameter": "from", "max_days": 730},
+            id="past-the-look-back-ceiling",
+        ),
+        pytest.param(
+            {"from": "-0h"},
+            "the from look-back must be greater than zero and at most 730 days",
+            {"parameter": "from", "max_days": 730},
+            id="zero-look-back",
+        ),
+        pytest.param(
+            {"from": "-1w"},
+            "the from parameter is not an ISO-8601 timestamp",
+            {"parameter": "from"},
+            id="unit-outside-the-look-back-vocabulary",
+        ),
+        pytest.param(
+            {"to": "-1h"},
+            "the to parameter is not an ISO-8601 timestamp",
+            {"parameter": "to"},
+            id="relative-to-is-not-an-instant",
+        ),
+    ],
+)
+async def test_a_refused_look_back_or_relative_to_never_reaches_the_service(
+    monkeypatch: pytest.MonkeyPatch,
+    params: Mapping[str, str],
+    message: str,
+    details: dict[str, object],
+) -> None:
+    """A look-back past the ceiling or in an unknown unit and a relative ``to`` are each refused."""
+    recorder = SearchRecorder()
+    monkeypatch.setattr(logs, "search", recorder)
+    app = _build_app(FakeSession())
+
+    response = await _get(app, headers=_bearer(), params=params)
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "invalid_range"
+    assert error["message"] == message
+    assert error["details"] == details
+    assert next(iter(params.values())) not in response.text
     assert recorder.calls == []
 
 

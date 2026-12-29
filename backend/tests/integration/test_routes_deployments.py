@@ -16,7 +16,9 @@ Three contracts shape the cases below:
   leaves a row behind.
 * **Filter validation is the API's.** A status outside the lifecycle vocabulary and an
   unparseable or inverted ``from``/``to`` window answer ``422`` in the uniform envelope,
-  the rejected text is never echoed, and a naive timestamp is read as UTC.
+  the rejected text is never echoed, and a naive timestamp is read as UTC. ``from`` also
+  takes the relative look-backs (``-1h``) ``app.influx.queries.parse_window`` owns, resolved
+  against the wall clock, so the suite proves the narrowing through the real store.
 * **Idempotency and id resolution are the service's.** A repeated ``request_id`` returns
   the deployment the first call created and opens one stream; a rollback accepts an
   omitted body, ``{}`` or an explicit key, and the derived key collapses two bodyless
@@ -773,6 +775,70 @@ async def test_the_history_filters_by_host_and_start_window(database: _Database)
     )
     assert window.status_code == 200
     assert [row["id"] for row in window.json()] == [int(inside.id), int(earlier.id)]
+
+
+async def test_a_relative_from_look_back_narrows_the_history(database: _Database) -> None:
+    """``from=-1h`` bounds the window an hour before now, so only the recent row is returned."""
+    app = _build_app(database.session)
+    now = datetime.now(UTC)
+    older = _deployment(database, started_at=now - timedelta(hours=3))
+    recent = _deployment(database, started_at=now - timedelta(minutes=10))
+    database.session.add_all([older, recent])
+    await database.session.commit()
+
+    response = await _request(
+        app,
+        "GET",
+        "/api/v1/deployments?from=-1h",
+        headers=_viewer(database),
+    )
+
+    assert response.status_code == 200
+    assert [row["id"] for row in response.json()] == [int(recent.id)]
+
+
+@pytest.mark.parametrize(
+    ("rejected", "message", "details"),
+    [
+        pytest.param(
+            "-731d",
+            "the from look-back must be greater than zero and at most 730 days",
+            {"parameter": "from", "max_days": 730},
+            id="past-the-look-back-ceiling",
+        ),
+        pytest.param(
+            "-0h",
+            "the from look-back must be greater than zero and at most 730 days",
+            {"parameter": "from", "max_days": 730},
+            id="zero-look-back",
+        ),
+        pytest.param(
+            "-1w",
+            "the from parameter is not an ISO-8601 timestamp",
+            {"parameter": "from"},
+            id="unit-outside-the-look-back-vocabulary",
+        ),
+    ],
+)
+async def test_a_look_back_out_of_range_is_invalid_range(
+    database: _Database, rejected: str, message: str, details: dict[str, object]
+) -> None:
+    """A look-back past the ceiling, zero, or in an unknown unit is ``422`` and never echoed."""
+    app = _build_app(database.session)
+
+    response = await _request(
+        app,
+        "GET",
+        f"/api/v1/deployments?from={rejected}",
+        headers=_viewer(database),
+    )
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "invalid_range"
+    assert error["message"] == message
+    assert error["details"] == details
+    assert rejected not in response.text
 
 
 async def test_a_naive_window_timestamp_is_read_as_utc(database: _Database) -> None:

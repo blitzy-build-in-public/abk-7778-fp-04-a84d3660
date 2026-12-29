@@ -1,0 +1,1074 @@
+/**
+ * Behavioural tests for `AlertsPage.tsx` — the `/alerts` screen (AAP 0.7.5
+ * "Alerts" row, 0.7.3's alert endpoints, 0.14.2's component-test requirement
+ * for every screen that performs an action).
+ *
+ * The screen is the composing surface of the alerts feature: it owns the three
+ * reads, the view switch, the rule table and the two dialog mount points, and
+ * delegates the queue, the row controls and the two forms to `AlertTable`,
+ * `AlertActions`, `RuleEditor` and `OverrideEditor`. Every case here therefore
+ * asserts what the operator sees or what leaves the browser through the real
+ * child components — no child is replaced and no module is mocked (AAP 0.5.4
+ * pins no mocking library).
+ *
+ * What the cases pin, each a clause of the plan:
+ *
+ * - **The screen opens on the queue to work** (0.4.6, 0.7.5): the first read is
+ *   `GET /api/v1/alerts?state=firing`, and "Active" and "History" are the two
+ *   default state filters over that one query, so switching views rewrites
+ *   `state` and keeps the host and window the operator already chose.
+ * - **Each instance reads as itself** (0.7.5 "active instances with age, silence
+ *   state"): host, rule and target, the observed value and breach count, the age
+ *   as a real `<time>`, and a silenced instance still in the queue with its
+ *   expiry — silence suppresses delivery, never visibility (0.4.6).
+ * - **The rule table answers "what is effective for each host"** (0.7.5): the
+ *   Condition, Effective per host, Channels, Repeat and badge columns are read
+ *   as the operator reads them, an override whose fields are all null says
+ *   `inherits`, and an override for a host id the fleet list cannot name is
+ *   shown verbatim rather than dropped.
+ * - **Every action of the 0.7.5 row leaves the browser once**: create rule,
+ *   edit rule, override per host, acknowledge and resolve, each followed by the
+ *   dialog closing and the page's single Toast naming the outcome (0.7.5,
+ *   0.14.1).
+ * - **Nothing is silently empty or silently failed** (0.14.1): an empty rule
+ *   list and an empty queue say so, and a failed read shows the server's own
+ *   message with a retry that re-runs the query.
+ * - **Roles come from `RoleGate` and nowhere else** (0.7.3, 0.7.5): a viewer
+ *   reads both tables and is told which role each control would need.
+ * - **Push invalidates, the screen reads no payload** (0.4.5): the screen holds
+ *   the `alerts` topic for its lifetime and releases exactly that reference on
+ *   unmount.
+ *
+ * Determinism (0.14.2): every case builds its own fetch stub, its own socket
+ * registry and its own query cache through `test/render.tsx`; the two
+ * module-scoped stores (`useAuth`, `useStream`) are reset before and after each
+ * case; the fixture ids are fixed ULIDs; no case reads the wall clock (the
+ * window case asserts the span a range produces rather than the instant it was
+ * taken at, and the age is matched by its shape rather than its value) and no
+ * case depends on another's order.
+ */
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import type {
+  AlertInstance,
+  AlertRule,
+  AlertRuleCreateRequest,
+  AlertRuleUpdateRequest,
+  AlertRuleWithOverrides,
+  AlertWithContext,
+  AuthUser,
+  HostSummary,
+  StreamClientMessage,
+  StreamTicket,
+} from '../../api/types';
+import { resetAuthForTests } from '../../hooks/useAuth';
+import { resetStreamForTests } from '../../hooks/useStream';
+import {
+  createFetchStub,
+  installWebSocketFake,
+  renderWithProviders,
+} from '../../test/render';
+import type {
+  FetchCall,
+  FetchStub,
+  FetchStubHandlers,
+  StubResponse,
+  WebSocketFakeRegistry,
+} from '../../test/render';
+import { AlertsPage } from './AlertsPage';
+
+/* ============================================================================
+ * Fixtures
+ * ========================================================================== */
+
+/** The host ids, as `hosts.id` is: ULIDs, fixed so no case reads the clock. */
+const HOST_A_ID = '01JQ8Z6T9K4M2X5V7B1C3D5E7F';
+const HOST_B_ID = '01JQ8Z6T9K4M2X5V7B1C3D5E7G';
+
+/**
+ * A host id the fleet list does not hold: an override left behind by a host
+ * that has since left the fleet, which the Effective column must still show.
+ */
+const UNKNOWN_HOST_ID = '01JQ8Z6T9K4M2X5V7B1C3D5E7H';
+
+const HOST_A_NAME = 'web-1';
+const HOST_B_NAME = 'web-2';
+
+/** A fleet row, as `GET /api/v1/hosts` returns it. */
+function host(id: string, name: string): HostSummary {
+  return {
+    id,
+    name,
+    status: 'up',
+    last_report_at: '2026-05-04T10:15:30Z',
+    report_interval_seconds: 30,
+    clock_offset_ms: null,
+    agent_version: '1.0.0',
+    open_alerts: 1,
+    labels: {},
+  };
+}
+
+const HOST_A = host(HOST_A_ID, HOST_A_NAME);
+const HOST_B = host(HOST_B_ID, HOST_B_NAME);
+
+/** The fleet list the page's single `useHosts()` reads. */
+const FLEET: readonly HostSummary[] = [HOST_A, HOST_B];
+
+/** A percentage rule with overrides for two fleet hosts (plan 0.7.2). */
+const CPU_RULE: AlertRule = {
+  id: 7,
+  name: 'CPU above 90%',
+  metric: 'cpu.usage_total',
+  comparison: 'gt',
+  threshold: 90,
+  unit: '%',
+  target: '',
+  consecutive_breaches: 2,
+  severity: 'critical',
+  channels: ['email'],
+  channel_config: { recipients: ['ops@fleetview.local'] },
+  repeat_interval_seconds: 3600,
+  enabled: true,
+};
+
+/** An `absent` rule watching a systemd unit, disabled and notifying nobody. */
+const PROCESS_RULE: AlertRule = {
+  id: 8,
+  name: 'nginx running',
+  metric: 'process.present',
+  comparison: 'absent',
+  threshold: null,
+  unit: '',
+  target: 'nginx.service',
+  consecutive_breaches: 1,
+  severity: 'warning',
+  channels: [],
+  channel_config: null,
+  repeat_interval_seconds: 60,
+  enabled: false,
+};
+
+/** A rule with two recipients and no overrides: the override dialog's add case. */
+const MEMORY_RULE: AlertRule = {
+  id: 9,
+  name: 'Memory high',
+  metric: 'mem.used_percent',
+  comparison: 'gt',
+  threshold: 85,
+  unit: '%',
+  target: '',
+  consecutive_breaches: 3,
+  severity: 'critical',
+  channels: ['email', 'slack'],
+  channel_config: { recipients: ['ops@fleetview.local', 'oncall@fleetview.local'] },
+  repeat_interval_seconds: 5400,
+  enabled: true,
+};
+
+/**
+ * A `lt` rule: a reading that has fallen suspiciously low is a fault of its
+ * own, and it notifies Slack only (plan 0.4.6, 0.7.2).
+ */
+const LOW_MEMORY_RULE: AlertRule = {
+  id: 10,
+  name: 'Memory suspiciously low',
+  metric: 'mem.used_percent',
+  comparison: 'lt',
+  threshold: 5,
+  unit: '%',
+  target: '',
+  consecutive_breaches: 2,
+  severity: 'warning',
+  channels: ['slack'],
+  channel_config: null,
+  repeat_interval_seconds: 90,
+  enabled: true,
+};
+
+/** A disk rule repeating once a day, the longest interval the API accepts (plan 0.7.2). */
+const DISK_RULE: AlertRule = {
+  id: 11,
+  name: 'Disk filling up',
+  metric: 'disk.used_percent',
+  comparison: 'gt',
+  threshold: 80,
+  unit: '%',
+  target: '',
+  consecutive_breaches: 2,
+  severity: 'critical',
+  channels: ['email'],
+  channel_config: { recipients: ['ops@fleetview.local'] },
+  repeat_interval_seconds: 86_400,
+  enabled: true,
+};
+
+/**
+ * The five rule rows `GET /api/v1/alert-rules` answers with: a threshold rule
+ * with one override per fleet host (one of them all-null, so it inherits), a
+ * disabled `absent` rule carrying an override for a host the fleet no longer
+ * lists and one that overrides the breach count and the enabled flag, a rule
+ * with no override at all, a `lt` rule and a daily-repeat rule.
+ */
+const RULE_ROWS: readonly AlertRuleWithOverrides[] = [
+  {
+    rule: CPU_RULE,
+    overrides: [
+      {
+        rule_id: CPU_RULE.id,
+        host_id: HOST_A_ID,
+        threshold: 95,
+        consecutive_breaches: null,
+        target: null,
+        enabled: null,
+      },
+      {
+        rule_id: CPU_RULE.id,
+        host_id: HOST_B_ID,
+        threshold: null,
+        consecutive_breaches: null,
+        target: null,
+        enabled: null,
+      },
+    ],
+  },
+  {
+    rule: PROCESS_RULE,
+    overrides: [
+      {
+        rule_id: PROCESS_RULE.id,
+        host_id: UNKNOWN_HOST_ID,
+        threshold: null,
+        consecutive_breaches: 3,
+        target: 'worker',
+        enabled: false,
+      },
+      {
+        rule_id: PROCESS_RULE.id,
+        host_id: HOST_B_ID,
+        threshold: null,
+        consecutive_breaches: 1,
+        target: null,
+        enabled: true,
+      },
+    ],
+  },
+  { rule: MEMORY_RULE, overrides: [] },
+  { rule: LOW_MEMORY_RULE, overrides: [] },
+  { rule: DISK_RULE, overrides: [] },
+];
+
+/** The firing instance of the CPU rule on `web-1` (plan 0.4.6). */
+const FIRING_INSTANCE: AlertInstance = {
+  id: 42,
+  host_id: HOST_A_ID,
+  rule_id: CPU_RULE.id,
+  target: '',
+  state: 'firing',
+  severity: 'critical',
+  started_at: '2026-05-04T10:00:00Z',
+  acknowledged_at: null,
+  acknowledged_by: null,
+  resolved_at: null,
+  silenced_until: null,
+  silence_reason: null,
+  value: 93.4,
+  breach_count: 2,
+};
+
+/** The firing instance the queue answers with, in either instance view. */
+const FIRING_ROW: AlertWithContext = { instance: FIRING_INSTANCE, rule: CPU_RULE, host: HOST_A };
+
+/** The queue `GET /api/v1/alerts` answers with unless a case says otherwise. */
+const ALERT_ROWS: readonly AlertWithContext[] = [FIRING_ROW];
+
+/**
+ * A silenced instance of the process rule on `web-2`: silence is an overlay on
+ * the state machine, so the row stays in the queue with its state and its
+ * breach count (plan 0.4.6). The expiry is far enough out that no run can find
+ * it elapsed.
+ */
+const SILENCED_ROW: AlertWithContext = {
+  instance: {
+    id: 43,
+    host_id: HOST_B_ID,
+    rule_id: PROCESS_RULE.id,
+    target: 'worker',
+    state: 'firing',
+    severity: 'warning',
+    started_at: '2026-05-04T09:00:00Z',
+    acknowledged_at: null,
+    acknowledged_by: null,
+    resolved_at: null,
+    silenced_until: '2099-01-01T00:00:00Z',
+    silence_reason: 'planned maintenance',
+    value: 1,
+    breach_count: 3,
+  },
+  rule: PROCESS_RULE,
+  host: HOST_B,
+};
+
+/** The single-use ticket the stubbed `POST /api/v1/stream/tickets` hands back. */
+const TICKET: StreamTicket = { ticket: 't-1', expires_at: '2026-05-04T10:16:30Z' };
+
+const OPERATOR: AuthUser = { id: 1, email: 'operator@fleetview.local', role: 'operator' };
+const ADMIN: AuthUser = { id: 2, email: 'admin@fleetview.local', role: 'admin' };
+const VIEWER: AuthUser = { id: 3, email: 'viewer@fleetview.local', role: 'viewer' };
+
+/** Milliseconds in an hour, so the window case asserts the span the picker names. */
+const MS_PER_HOUR = 3_600_000;
+
+/** The sentences and labels the screen renders, spelled as the operator reads them. */
+const PAGE_INTRO = 'Thresholds evaluated against every agent report, and the instances they open.';
+const RULES_CARD_TITLE = 'Alert rules';
+const ACTIVE_CARD_TITLE = 'Active alerts';
+const HISTORY_CARD_TITLE = 'Resolved alerts';
+const EMPTY_RULES_MESSAGE = 'No alert rules yet.';
+const EMPTY_QUEUE_MESSAGE = 'No alerts match these filters.';
+const ADMIN_REASON = 'Requires the admin role';
+const OPERATOR_REASON = 'Requires the operator role';
+
+/** The two tables' accessible names: each is its own `<caption>`. */
+const RULES_TABLE_CAPTION = 'Alert rules';
+const ALERTS_TABLE_CAPTION = 'Alert instances';
+
+/** The one sentence the uniform envelope carries for a failed read (plan 0.7.3). */
+const SERVER_MESSAGE = 'Database is unavailable';
+
+/** A `500` carrying the uniform error envelope (plan 0.7.3). */
+const RULES_UNAVAILABLE: StubResponse = {
+  status: 500,
+  body: { error: { code: 'internal_error', message: SERVER_MESSAGE, details: {} } },
+};
+
+/* ============================================================================
+ * Harness
+ * ========================================================================== */
+
+let registry: WebSocketFakeRegistry;
+
+beforeEach(() => {
+  // Both stores are module-scoped singletons — the session keeps the access
+  // token and the stream keeps the held topics — so neither may carry over.
+  resetAuthForTests();
+  resetStreamForTests();
+  registry = installWebSocketFake();
+});
+
+afterEach(() => {
+  resetStreamForTests();
+  resetAuthForTests();
+  registry.uninstall();
+});
+
+/** Answers the session bootstrap `RoleGate` triggers: refresh cookie then `/auth/me`. */
+function sessionHandlers(user: AuthUser): FetchStubHandlers {
+  return {
+    'POST /api/v1/auth/refresh': () => ({
+      body: { access_token: 'test-access-token', expires_in: 900 },
+    }),
+    'GET /api/v1/auth/me': () => ({ body: user }),
+  };
+}
+
+/**
+ * The reads and the ticket mint every mount makes: the rule table, the queue,
+ * the fleet list and the dashboard stream's single-use ticket.
+ */
+const SCREEN_HANDLERS: FetchStubHandlers = {
+  'POST /api/v1/stream/tickets': () => ({ body: TICKET }),
+  'GET /api/v1/alert-rules': () => ({ body: RULE_ROWS }),
+  'GET /api/v1/alerts': () => ({ body: ALERT_ROWS }),
+  'GET /api/v1/hosts': () => ({ body: FLEET }),
+};
+
+/** Installs the fetch double for one case: the session, the screen's reads, then the case's own routes. */
+function installStub(extra: FetchStubHandlers, user: AuthUser): FetchStub {
+  const stub = createFetchStub({ ...sessionHandlers(user), ...SCREEN_HANDLERS, ...extra });
+  stub.install();
+  return stub;
+}
+
+/** Installs the screen's stub and renders the page inside its own query cache and router. */
+function mountPage(extra: FetchStubHandlers = {}, user: AuthUser = OPERATOR): FetchStub {
+  const stub = installStub(extra, user);
+  renderWithProviders(<AlertsPage />);
+  return stub;
+}
+
+/** Types `value` into the control its label names. */
+function setField(label: string, value: string): void {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+}
+
+/** The most recent `GET /api/v1/alerts` call, or a failure naming the read it never made. */
+function lastAlertsCall(stub: FetchStub): FetchCall {
+  const calls = stub.callsFor('GET', '/api/v1/alerts');
+  const last = calls[calls.length - 1];
+  if (last === undefined) {
+    throw new Error('No GET /api/v1/alerts call was made');
+  }
+  return last;
+}
+
+/** The query parameters of the most recent `GET /api/v1/alerts` call. */
+function lastAlertsParams(stub: FetchStub): URLSearchParams {
+  return new URL(lastAlertsCall(stub).url).searchParams;
+}
+
+/** Switches the screen to the named view through the tab list. */
+function openView(label: string): void {
+  fireEvent.click(screen.getByRole('tab', { name: label }));
+}
+
+/** Waits for the rule table to render its first fixture row and returns it. */
+async function findRuleTable(): Promise<HTMLElement> {
+  const table = await screen.findByRole('table', { name: RULES_TABLE_CAPTION });
+  await within(table).findByText(CPU_RULE.name);
+  return table;
+}
+
+/** Waits for the queue to render its firing row and returns the table it sits in. */
+async function findAlertTable(): Promise<HTMLElement> {
+  const table = await screen.findByRole('table', { name: ALERTS_TABLE_CAPTION });
+  await within(table).findByText(CPU_RULE.name);
+  return table;
+}
+
+/**
+ * Waits for the Toast carrying `message` and confirms it landed in the screen's
+ * polite live region. Queried by its text rather than by role: a refetch that
+ * keeps the rows on screen appends a second `role="status"` loading row, so the
+ * outcome is named by its sentence.
+ */
+async function findToast(message: string): Promise<void> {
+  const text = await screen.findByText(message);
+  expect(text.closest('[role="status"]')).not.toBeNull();
+}
+
+/* ============================================================================
+ * Default mount
+ * ========================================================================== */
+
+describe('AlertsPage: the default mount', () => {
+  it('opens on the Active queue, reads the firing instances and shows an operator the row actions', async () => {
+    const stub = mountPage(undefined, OPERATOR);
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Alerts' })).toBeInTheDocument();
+    expect(screen.getByText(PAGE_INTRO)).toBeInTheDocument();
+
+    const tablist = screen.getByRole('tablist', { name: 'Alert views' });
+    expect(within(tablist).getByRole('tab', { name: 'Active' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(within(tablist).getByRole('tab', { name: 'Rules' })).toHaveAttribute(
+      'aria-selected',
+      'false',
+    );
+    expect(within(tablist).getByRole('tab', { name: 'History' })).toHaveAttribute(
+      'aria-selected',
+      'false',
+    );
+    expect(screen.getByRole('heading', { level: 2, name: ACTIVE_CARD_TITLE })).toBeInTheDocument();
+
+    // The queue is the first read, and it carries the Active view's state default.
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('state')).toBe('firing');
+    });
+    expect(stub.callsFor('GET', '/api/v1/alerts')).toHaveLength(1);
+
+    const table = await findAlertTable();
+    expect(within(table).getByRole('link', { name: HOST_A_NAME })).toBeInTheDocument();
+    // An operator works the queue from the row: all three controls are present.
+    expect(await within(table).findByRole('button', { name: 'Acknowledge' })).toBeEnabled();
+    expect(within(table).getByRole('button', { name: 'Resolve' })).toBeInTheDocument();
+    expect(within(table).getByRole('button', { name: 'Silence' })).toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * The queue
+ * ========================================================================== */
+
+describe('AlertsPage: the queue rows', () => {
+  it('reads each instance with its host, age, observed value, breach count and silence state', async () => {
+    mountPage({ 'GET /api/v1/alerts': () => ({ body: [FIRING_ROW, SILENCED_ROW] }) });
+    const table = await findAlertTable();
+    const queue = within(table);
+
+    // The columns that answer "what is firing, for how long, and is it silenced".
+    for (const header of ['Age', 'Observed value', 'Breach count', 'Silence']) {
+      expect(queue.getByRole('columnheader', { name: header })).toBeInTheDocument();
+    }
+
+    // Both instances are firing; the second carries the silence badge beside it.
+    expect(queue.getAllByText('Firing')).toHaveLength(2);
+    expect(queue.getByText('silenced')).toBeInTheDocument();
+    expect(queue.getByText('critical')).toBeInTheDocument();
+    expect(queue.getByText('warning')).toBeInTheDocument();
+
+    // The age is a real `<time>` carrying the instant the instance opened, so the
+    // tooltip and the value cannot disagree. Its text is the compact age, which
+    // the case matches by shape rather than against the wall clock (plan 0.14.2).
+    const age = table.querySelector(`time[datetime="${FIRING_INSTANCE.started_at}"]`);
+    expect(age?.getAttribute('title')).toMatch(/^started /u);
+    expect(age?.textContent).toMatch(/^\d+[smhd]/u);
+
+    // The observed reading and the breach count the evaluator recorded, and the
+    // instance's own target beneath the rule's name.
+    expect(queue.getByText('93.4%')).toBeInTheDocument();
+    expect(queue.getByText('process worker')).toBeInTheDocument();
+    expect(queue.getByText('3')).toBeInTheDocument();
+
+    // Silence is shown, never filtered: the expiry in the column, its reason in
+    // the tooltip, and the row still in the queue.
+    const silencedUntil = queue.getByText(/^silenced until /u);
+    expect(silencedUntil).toHaveAttribute('title', 'planned maintenance');
+    expect(silencedUntil).toHaveAttribute('datetime', '2099-01-01T00:00:00Z');
+    expect(queue.getByRole('link', { name: HOST_B_NAME })).toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * The view switch
+ * ========================================================================== */
+
+describe('AlertsPage: the view switch', () => {
+  it('re-reads the queue at the History default and drops the Actions column', async () => {
+    const stub = mountPage();
+    const activeTable = await findAlertTable();
+    expect(within(activeTable).getByRole('columnheader', { name: 'Actions' })).toBeInTheDocument();
+
+    openView('History');
+
+    expect(
+      await screen.findByRole('heading', { level: 2, name: HISTORY_CARD_TITLE }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('state')).toBe('resolved');
+    });
+    // A resolved instance has nothing left to acknowledge: the History view
+    // passes no actions at all, so the column does not exist.
+    const historyTable = await findAlertTable();
+    expect(within(historyTable).queryByRole('columnheader', { name: 'Actions' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Acknowledge' })).toBeNull();
+  });
+
+  it('renders the rule table for the Rules view without re-reading the queue', async () => {
+    const stub = mountPage();
+    await findAlertTable();
+    const alertsReads = stub.callsFor('GET', '/api/v1/alerts').length;
+
+    openView('Rules');
+
+    expect(
+      await screen.findByRole('heading', { level: 2, name: RULES_CARD_TITLE }),
+    ).toBeInTheDocument();
+    const rules = within(await findRuleTable());
+    expect(rules.getByText('CPU total > 90 %')).toBeInTheDocument();
+    // The Rules view reads the rule query alone: the instance queue is untouched.
+    expect(stub.callsFor('GET', '/api/v1/alerts')).toHaveLength(alertsReads);
+  });
+
+  it('keeps the chosen host filter on the way back through Rules and rewrites the state to resolved', async () => {
+    const stub = mountPage();
+    await findAlertTable();
+
+    setField('Host', HOST_B_ID);
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('host_id')).toBe(HOST_B_ID);
+    });
+
+    // Rules leaves the filters alone, so the return trip still carries the host.
+    openView('Rules');
+    await findRuleTable();
+
+    openView('History');
+    await waitFor(() => {
+      expect(new URL(lastAlertsCall(stub).url).search).toBe(
+        `?state=resolved&host_id=${HOST_B_ID}`,
+      );
+    });
+  });
+});
+
+/* ============================================================================
+ * The queue filters
+ * ========================================================================== */
+
+describe('AlertsPage: the queue filters', () => {
+  it('re-reads the queue with each filter chosen and keeps the others', async () => {
+    const stub = mountPage();
+    await findAlertTable();
+
+    setField('State', 'acknowledged');
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('state')).toBe('acknowledged');
+    });
+
+    // Choosing a host keeps the state the operator had already chosen.
+    setField('Host', HOST_B_ID);
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('host_id')).toBe(HOST_B_ID);
+    });
+    expect(lastAlertsParams(stub).get('state')).toBe('acknowledged');
+
+    // Choosing a window adds `from` and `to` and drops neither of the other two.
+    setField('Window', '6h');
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('to')).not.toBeNull();
+    });
+    const params = lastAlertsParams(stub);
+    const from = params.get('from');
+    const to = params.get('to');
+    if (from === null || to === null) {
+      throw new Error('The window filter sent no from/to pair');
+    }
+    // The span the picker names, rather than the instant it was taken at: the
+    // case reads no wall clock (plan 0.14.2).
+    expect(Date.parse(to) - Date.parse(from)).toBe(6 * MS_PER_HOUR);
+    expect(params.get('state')).toBe('acknowledged');
+    expect(params.get('host_id')).toBe(HOST_B_ID);
+  });
+});
+
+/* ============================================================================
+ * The rule table
+ * ========================================================================== */
+
+describe('AlertsPage: the rule table', () => {
+  it('reads each rule as a condition, an effective value per host, channels, repeat and badges', async () => {
+    mountPage();
+    openView('Rules');
+    const rules = within(await findRuleTable());
+
+    // The columns the screen's "effective thresholds per host" insight needs.
+    expect(rules.getByRole('columnheader', { name: 'Effective per host' })).toBeInTheDocument();
+
+    expect(rules.getByText('CPU total > 90 %')).toBeInTheDocument();
+    expect(rules.getByText('Memory > 85 %')).toBeInTheDocument();
+    expect(rules.getByText('Memory < 5 %')).toBeInTheDocument();
+    expect(rules.getByText('Disk > 80 %')).toBeInTheDocument();
+    expect(rules.getByText('Process absent · unit nginx.service')).toBeInTheDocument();
+
+    // The global value, then one override per host: a threshold, an all-null
+    // row that inherits, an override for a host the fleet no longer lists, and
+    // one that overrides the breach count and the enabled flag.
+    expect(rules.getByText('all hosts 90 % · web-1 95 % · web-2 inherits')).toBeInTheDocument();
+    expect(
+      rules.getByText(
+        `all hosts unit nginx.service · ${UNKNOWN_HOST_ID} 3 breaches, process worker, disabled · web-2 1 breach, enabled`,
+      ),
+    ).toBeInTheDocument();
+    expect(rules.getByText('all hosts 85 %')).toBeInTheDocument();
+    expect(rules.getByText('all hosts 80 %')).toBeInTheDocument();
+    expect(rules.getByText('all hosts 5 %')).toBeInTheDocument();
+
+    // Channels carry names and a recipient count, never an address.
+    expect(rules.getAllByText('email → 1 recipient')).toHaveLength(2);
+    expect(rules.getByText('email → 2 recipients, slack')).toBeInTheDocument();
+    expect(rules.getByText('slack')).toBeInTheDocument();
+    expect(rules.getByText('none')).toBeInTheDocument();
+    expect(rules.queryByText(/fleetview\.local/u)).toBeNull();
+
+    expect(rules.getByText('1h')).toBeInTheDocument();
+    expect(rules.getByText('1m')).toBeInTheDocument();
+    expect(rules.getByText('1m 30s')).toBeInTheDocument();
+    expect(rules.getByText('1h 30m')).toBeInTheDocument();
+    expect(rules.getByText('1d')).toBeInTheDocument();
+
+    // Four rules are enabled and one disabled; three are critical and two warning.
+    expect(rules.getAllByText('enabled')).toHaveLength(4);
+    expect(rules.getByText('disabled')).toBeInTheDocument();
+    expect(rules.getAllByText('critical')).toHaveLength(3);
+    expect(rules.getAllByText('warning')).toHaveLength(2);
+  });
+});
+
+/* ============================================================================
+ * Creating and editing a rule
+ * ========================================================================== */
+
+describe('AlertsPage: creating a rule', () => {
+  it('posts the new rule once, closes the dialog and reports the save', async () => {
+    const stub = mountPage(
+      {
+        'POST /api/v1/alert-rules': (call) => {
+          const body = call.body as AlertRuleCreateRequest;
+          const rule: AlertRule = { ...CPU_RULE, id: 21, name: body.name, threshold: body.threshold };
+          return { status: 201, body: { rule } };
+        },
+      },
+      ADMIN,
+    );
+
+    openView('Rules');
+    await findRuleTable();
+    fireEvent.click(await screen.findByRole('button', { name: 'New rule' }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Create alert rule' });
+    fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'CPU high' } });
+    fireEvent.change(within(dialog).getByLabelText('Threshold'), { target: { value: '90' } });
+    fireEvent.change(within(dialog).getByLabelText('Channels'), { target: { value: 'email' } });
+    fireEvent.change(within(dialog).getByLabelText('Recipients'), {
+      target: { value: 'ops@fleetview.local' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save rule' }));
+
+    await waitFor(() => {
+      expect(stub.callsFor('POST', '/api/v1/alert-rules')).toHaveLength(1);
+    });
+    const [call] = stub.callsFor('POST', '/api/v1/alert-rules');
+    expect(call?.body).toEqual({
+      name: 'CPU high',
+      metric: 'cpu.usage_total',
+      comparison: 'gt',
+      threshold: 90,
+      unit: '%',
+      target: '',
+      consecutive_breaches: 2,
+      severity: 'critical',
+      channels: ['email'],
+      channel_config: { recipients: ['ops@fleetview.local'] },
+      repeat_interval_seconds: 3600,
+      enabled: true,
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    await findToast('Rule “CPU high” saved');
+  });
+});
+
+describe('AlertsPage: editing a rule', () => {
+  it('patches the rule once with the changed field, closes the dialog and reports the save', async () => {
+    const stub = mountPage(
+      {
+        'PATCH /api/v1/alert-rules/:id': (call) => {
+          const patch = call.body as AlertRuleUpdateRequest;
+          const rule: AlertRule = {
+            ...CPU_RULE,
+            name: patch.name ?? CPU_RULE.name,
+            threshold: patch.threshold ?? CPU_RULE.threshold,
+          };
+          return { body: { rule } };
+        },
+      },
+      ADMIN,
+    );
+
+    openView('Rules');
+    await findRuleTable();
+    fireEvent.click(await screen.findByRole('button', { name: `Edit ${CPU_RULE.name}` }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Edit alert rule' });
+    // The form opens on the rule it was given, never on a blank draft.
+    expect(within(dialog).getByLabelText('Name')).toHaveValue(CPU_RULE.name);
+    expect(within(dialog).getByLabelText('Threshold')).toHaveValue(90);
+
+    fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'CPU above 95%' } });
+    fireEvent.change(within(dialog).getByLabelText('Threshold'), { target: { value: '95' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save rule' }));
+
+    await waitFor(() => {
+      expect(stub.callsFor('PATCH', '/api/v1/alert-rules/7')).toHaveLength(1);
+    });
+    const [call] = stub.callsFor('PATCH', '/api/v1/alert-rules/7');
+    expect(call?.body).toMatchObject({
+      name: 'CPU above 95%',
+      threshold: 95,
+      metric: 'cpu.usage_total',
+      comparison: 'gt',
+    });
+    // An edit patches the rule; it never creates a second one.
+    expect(stub.callsFor('POST', '/api/v1/alert-rules')).toHaveLength(0);
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    await findToast('Rule “CPU above 95%” saved');
+  });
+});
+
+/* ============================================================================
+ * Overriding a rule for one host
+ * ========================================================================== */
+
+describe('AlertsPage: overriding a rule per host', () => {
+  it('puts one override for the host chosen, closes the dialog and reports the save', async () => {
+    const stub = mountPage(
+      {
+        'PUT /api/v1/alert-rules/:id/overrides/:host_id': () => ({
+          body: {
+            override: {
+              rule_id: MEMORY_RULE.id,
+              host_id: HOST_B_ID,
+              threshold: 95,
+              consecutive_breaches: null,
+              target: null,
+              enabled: null,
+            },
+          },
+        }),
+      },
+      ADMIN,
+    );
+
+    openView('Rules');
+    await findRuleTable();
+    fireEvent.click(await screen.findByRole('button', { name: `Override ${MEMORY_RULE.name}` }));
+
+    // The dialog opens on the first host of the fleet, and the stored override
+    // (none for this rule) decides whether it reads as an add or an edit.
+    const dialog = await screen.findByRole('dialog', {
+      name: `Add override — ${HOST_A_NAME}`,
+    });
+    fireEvent.change(within(dialog).getByLabelText('Host'), { target: { value: HOST_B_ID } });
+    expect(
+      await screen.findByRole('dialog', { name: `Add override — ${HOST_B_NAME}` }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(within(dialog).getByLabelText('Threshold'), { target: { value: '95' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save override' }));
+
+    const overridePath = `/api/v1/alert-rules/${String(MEMORY_RULE.id)}/overrides/${HOST_B_ID}`;
+    await waitFor(() => {
+      expect(stub.callsFor('PUT', overridePath)).toHaveLength(1);
+    });
+    const [call] = stub.callsFor('PUT', overridePath);
+    // An empty control means inherit, which is a null column rather than a zero.
+    expect(call?.body).toEqual({
+      threshold: 95,
+      consecutive_breaches: null,
+      target: null,
+      enabled: null,
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    await findToast(`Override for ${HOST_B_NAME} saved`);
+  });
+});
+
+/* ============================================================================
+ * Working the queue
+ * ========================================================================== */
+
+describe('AlertsPage: working the queue', () => {
+  it('acknowledges the firing instance once and reports it in the page toast', async () => {
+    const stub = mountPage(
+      {
+        'POST /api/v1/alerts/:id/ack': () => ({
+          body: {
+            instance: {
+              ...FIRING_INSTANCE,
+              state: 'acknowledged',
+              acknowledged_at: '2026-05-04T10:16:00Z',
+              acknowledged_by: OPERATOR.id,
+            },
+          },
+        }),
+      },
+      OPERATOR,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Acknowledge' }));
+
+    await waitFor(() => {
+      expect(stub.callsFor('POST', '/api/v1/alerts/42/ack')).toHaveLength(1);
+    });
+    const [call] = stub.callsFor('POST', '/api/v1/alerts/42/ack');
+    // No note is captured on this screen, so the ack body is the empty shape.
+    expect(call?.body).toEqual({});
+    const outcome = `${HOST_A_NAME} ${CPU_RULE.name} acknowledged`;
+    await findToast(outcome);
+    expect(stub.callsFor('POST', '/api/v1/alerts/42/resolve')).toHaveLength(0);
+
+    // The outcome is transient: the operator dismisses it and the sentence goes.
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    await waitFor(() => {
+      expect(screen.queryByText(outcome)).toBeNull();
+    });
+  });
+
+  it('resolves the firing instance once and reports it in the page toast', async () => {
+    const stub = mountPage(
+      {
+        'POST /api/v1/alerts/:id/resolve': () => ({
+          body: {
+            instance: {
+              ...FIRING_INSTANCE,
+              state: 'resolved',
+              resolved_at: '2026-05-04T10:20:00Z',
+            },
+          },
+        }),
+      },
+      OPERATOR,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Resolve' }));
+
+    await waitFor(() => {
+      expect(stub.callsFor('POST', '/api/v1/alerts/42/resolve')).toHaveLength(1);
+    });
+    await findToast(`${HOST_A_NAME} ${CPU_RULE.name} resolved`);
+    expect(stub.callsFor('POST', '/api/v1/alerts/42/ack')).toHaveLength(0);
+  });
+});
+
+/* ============================================================================
+ * Empty and failed reads
+ * ========================================================================== */
+
+describe('AlertsPage: empty and failed reads', () => {
+  it('says the rule list is empty rather than showing a blank panel', async () => {
+    mountPage({ 'GET /api/v1/alert-rules': () => ({ body: [] }) });
+
+    openView('Rules');
+
+    expect(await screen.findByText(EMPTY_RULES_MESSAGE)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('says the queue is empty for the filters in force', async () => {
+    mountPage({ 'GET /api/v1/alerts': () => ({ body: [] }) });
+
+    expect(await screen.findByText(EMPTY_QUEUE_MESSAGE)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('names the server message for a failed rule read and renders the table after a retry', async () => {
+    let attempts = 0;
+    const stub = mountPage({
+      'GET /api/v1/alert-rules': () => {
+        attempts += 1;
+        return attempts === 1 ? RULES_UNAVAILABLE : { body: RULE_ROWS };
+      },
+    });
+
+    openView('Rules');
+
+    const failure = await screen.findByRole('alert');
+    expect(failure).toHaveTextContent(SERVER_MESSAGE);
+    // The failure replaces the table: a header over an empty body would read as
+    // "no rules".
+    expect(screen.queryByRole('table', { name: RULES_TABLE_CAPTION })).toBeNull();
+
+    fireEvent.click(within(failure).getByRole('button', { name: 'Retry' }));
+
+    const rules = within(await findRuleTable());
+    expect(rules.getByText('CPU total > 90 %')).toBeInTheDocument();
+    expect(stub.callsFor('GET', '/api/v1/alert-rules')).toHaveLength(2);
+  });
+
+  it('names the server message for a failed queue read and renders the rows after a retry', async () => {
+    let attempts = 0;
+    const stub = mountPage({
+      'GET /api/v1/alerts': () => {
+        attempts += 1;
+        return attempts === 1 ? RULES_UNAVAILABLE : { body: ALERT_ROWS };
+      },
+    });
+
+    const failure = await screen.findByRole('alert');
+    expect(failure).toHaveTextContent(SERVER_MESSAGE);
+    expect(screen.queryByRole('table', { name: ALERTS_TABLE_CAPTION })).toBeNull();
+
+    fireEvent.click(within(failure).getByRole('button', { name: 'Retry' }));
+
+    const table = await findAlertTable();
+    expect(within(table).getByRole('link', { name: HOST_A_NAME })).toBeInTheDocument();
+    expect(stub.callsFor('GET', '/api/v1/alerts')).toHaveLength(2);
+  });
+
+  it('falls back to its own sentence when a failed rule read carries no message', async () => {
+    // The envelope is uniform but its message can be blank; an error state must
+    // still explain itself rather than render an empty box (plan 0.14.1).
+    mountPage({
+      'GET /api/v1/alert-rules': () => ({
+        status: 500,
+        body: { error: { code: 'internal_error', message: '', details: {} } },
+      }),
+    });
+
+    openView('Rules');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The alert rules could not be loaded.',
+    );
+  });
+});
+
+/* ============================================================================
+ * Role gates
+ * ========================================================================== */
+
+describe('AlertsPage: a viewer reads, and is told why they cannot act', () => {
+  it('names the admin role where the rule controls would be and still renders the rules', async () => {
+    mountPage(undefined, VIEWER);
+
+    openView('Rules');
+    const rules = within(await findRuleTable());
+    expect(rules.getByText('CPU total > 90 %')).toBeInTheDocument();
+
+    // The card's New rule control and each row's Edit/Override pair are replaced
+    // by the reason the gate renders: one for the card and one per rule row.
+    await waitFor(() => {
+      expect(screen.getAllByText(ADMIN_REASON)).toHaveLength(RULE_ROWS.length + 1);
+    });
+    expect(screen.queryByRole('button', { name: 'New rule' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Edit /u })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Override /u })).toBeNull();
+  });
+
+  it('names the operator role in the queue actions column and still renders the instances', async () => {
+    mountPage(undefined, VIEWER);
+
+    const table = await findAlertTable();
+    expect(within(table).getByRole('link', { name: HOST_A_NAME })).toBeInTheDocument();
+
+    expect(await within(table).findByText(OPERATOR_REASON)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Acknowledge' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Resolve' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Silence' })).toBeNull();
+  });
+});
+
+/* ============================================================================
+ * The alerts topic
+ * ========================================================================== */
+
+describe('AlertsPage: the alerts topic', () => {
+  it('holds the alerts topic while mounted and releases it when the screen unmounts', async () => {
+    installStub({}, OPERATOR);
+    const { unmount } = renderWithProviders(<AlertsPage />);
+
+    await waitFor(() => {
+      expect(registry.instances).toHaveLength(1);
+    });
+    const socket = registry.last();
+    socket.emitOpen();
+
+    await waitFor(() => {
+      expect(socket.sentFrames).toHaveLength(1);
+    });
+    expect(socket.sent<StreamClientMessage>()).toEqual([
+      { action: 'subscribe', topics: ['alerts'] },
+    ]);
+
+    unmount();
+
+    // The effect's cleanup releases exactly the reference it took, so the server
+    // stops pushing this screen's topic.
+    expect(socket.sent<StreamClientMessage>()).toEqual([
+      { action: 'subscribe', topics: ['alerts'] },
+      { action: 'unsubscribe', topics: ['alerts'] },
+    ]);
+  });
+});

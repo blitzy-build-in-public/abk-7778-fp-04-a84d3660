@@ -406,7 +406,7 @@ async def test_the_lifespan_installs_the_root_json_handler(
     monkeypatch.setattr(notifications, "stop", lambda: recorded("notifications-stop"))
     monkeypatch.setattr(uptime, "reconcile_open_intervals", reconcile)
     monkeypatch.setattr(scheduler_module, "scheduler", Scheduler([]))
-    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
+    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
 
     app = create_app(_settings())
     async with app.router.lifespan_context(app):

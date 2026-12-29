@@ -24,6 +24,12 @@ Role enforcement is unchanged by the wrapper: a viewer token is refused ``403`` 
 create routes and a request with no ``Authorization`` header is ``401``, and neither
 refusal writes a row. A duplicate log source name is ``409 conflict`` with one row left.
 
+The host routes also keep the realtime hub's known-host cache in step with the rows they
+touch, because a browser subscribes to ``host:<id>`` and the hub will not accept an id it
+has not been told exists. Listing, reading and creating a host mark it there and deleting
+one forgets it, asserted through the hub's own ``unknown_host_ids`` gate with
+``realtime.reset_hub`` around each test so no cache entry crosses a test boundary.
+
 The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset, so
 a unit-only run needs no database. Every test works in its own throwaway schema holding the
 whole ORM metadata, dropped on the way out, and nothing here reaches InfluxDB or a control
@@ -75,7 +81,7 @@ from app.security import tokens as tokens_module
 from app.security.jwt import create_access_token
 from app.security.tokens import auth_failures
 from app.services import logs as logs_service
-from app.services import topology
+from app.services import realtime, topology
 
 pytestmark = pytest.mark.integration
 
@@ -148,6 +154,9 @@ async def database() -> AsyncIterator[_Database]:
     schema_name = f"routes_hosts_test_{uuid.uuid4().hex[:12]}"
     admin_engine = create_async_engine(dsn, poolclass=NullPool)
     host_id = ""
+    # The realtime hub is module state: start every test from an empty known-host cache
+    # and leave none behind, so one test's marked hosts cannot decide another's outcome.
+    realtime.reset_hub()
     try:
         async with admin_engine.begin() as connection:
             await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
@@ -189,6 +198,7 @@ async def database() -> AsyncIterator[_Database]:
             if host_id:
                 topology.forget_host(host_id)
             topology.reset_topology()
+            realtime.reset_hub()
             await engine.dispose()
     finally:
         async with admin_engine.begin() as connection:
@@ -1137,3 +1147,74 @@ async def test_deleting_a_host_with_deployment_history_removes_its_rows(
     assert await _row_count(database, Host) == 0
     assert await _row_count(database, DeploymentTarget) == 0
     assert await _row_count(database, Deployment) == 0
+
+
+# ------------------------------------------------ realtime hub known-host cache
+#
+# A browser subscribes to ``host:<id>`` on the dashboard stream, and the hub accepts an id
+# only once it has been told that host exists — its known-host cache is memory only, so a
+# restarted backend starts empty. The host routes are what tell it: listing, reading and
+# creating a host mark it, and deleting one forgets it. ``unknown_host_ids`` is the gate
+# ``subscribe`` applies, so it is what these tests read to observe the cache.
+
+
+def _host_topic(host_id: str) -> str:
+    """Return the ``host:<id>`` topic a dashboard subscribes to for ``host_id``."""
+    return f"host:{host_id}"
+
+
+async def test_the_host_routes_mark_the_hosts_they_return_known_to_the_hub(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fleet list, the detail read and the create route each mark the host they answer."""
+
+    class _EmptyMetricStore:
+        """Answers each Flux read with no records, so the detail needs no InfluxDB."""
+
+        async def query(self, _flux: str) -> list[object]:
+            return []
+
+    monkeypatch.setattr(routes_hosts, "get_influx", lambda: _EmptyMetricStore())
+    app = _build_app(database.session)
+    topic = _host_topic(database.host_id)
+    assert realtime.hub.unknown_host_ids([topic]) == [database.host_id]
+
+    listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    assert listed.status_code == 200
+    assert realtime.hub.unknown_host_ids([topic]) == []
+
+    realtime.reset_hub()
+    detail = await _request(
+        app, "GET", f"/api/v1/hosts/{database.host_id}", headers=_viewer(database)
+    )
+    assert detail.status_code == 200
+    assert realtime.hub.unknown_host_ids([topic]) == []
+
+    realtime.reset_hub()
+    created = await _request(
+        app,
+        "POST",
+        "/api/v1/hosts",
+        payload={"name": "sim-host-known", "labels": {}},
+        headers=_admin(database),
+    )
+
+    assert created.status_code == 201
+    created_id = created.json()["host"]["id"]
+    assert realtime.hub.unknown_host_ids([_host_topic(created_id)]) == []
+
+
+async def test_deleting_a_host_forgets_it_from_the_realtime_hub(database: _Database) -> None:
+    """``DELETE /hosts/{id}`` leaves the hub no longer accepting the deleted host's topic."""
+    app = _build_app(database.session)
+    topic = _host_topic(database.host_id)
+    listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    assert listed.status_code == 200
+    assert realtime.hub.unknown_host_ids([topic]) == []
+
+    deleted = await _request(
+        app, "DELETE", f"/api/v1/hosts/{database.host_id}", headers=_admin(database)
+    )
+
+    assert deleted.status_code == 204
+    assert realtime.hub.unknown_host_ids([topic]) == [database.host_id]

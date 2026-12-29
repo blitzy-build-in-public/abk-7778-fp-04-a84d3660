@@ -12,6 +12,12 @@ inside ``repeat_interval_seconds`` increments that counter and writes no
 delivery row, a state change sends again immediately, and ``stop`` marks every
 still-queued row ``failed`` with ``error="shutdown"``.
 
+A failed row carries its terminal timestamp too and is pruned by the 30-day
+retention window of ``app.workers.retention`` once it is past it, and the
+recording transaction holds the parent instance row lock a host delete's cascade
+waits for, which a second connection asking for that row ``FOR UPDATE NOWAIT``
+shows while the transaction is open.
+
 The transports are a loopback SMTP sink and a loopback HTTP sink rather than
 Mailpit and the Slack stub, so the adapters also travel their real protocol
 paths for one round trip: aiosmtplib raises an SMTP 5xx for a refused recipient
@@ -42,6 +48,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import delete, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -58,12 +65,14 @@ from app.db.models import (
     DeliveryStatus,
     Host,
     HostLabel,
+    JobRun,
     NotificationDelivery,
     NotificationState,
     User,
 )
 from app.services import notifications
 from app.services.notifications import EMAIL, SLACK
+from app.workers import retention
 
 pytestmark = pytest.mark.integration
 
@@ -77,6 +86,8 @@ NOW = datetime(2026, 5, 4, 10, 15, 0, tzinfo=UTC)
 # The tables this module reads and writes plus every table an eager read pulls
 # in: the alert instance needs its host and rule, its actor column needs users,
 # and `Host.labels` and `AlertRule.overrides` are loaded with `selectin`.
+# `job_runs` is the progress row the retention worker writes for the one window
+# the aging test runs.
 _TABLES = (
     User.__table__,
     Host.__table__,
@@ -86,6 +97,7 @@ _TABLES = (
     AlertInstance.__table__,
     NotificationState.__table__,
     NotificationDelivery.__table__,
+    JobRun.__table__,
 )
 
 
@@ -709,6 +721,58 @@ async def test_an_smtp_five_hundred_fails_the_row_once_and_is_redacted(stack: _S
     assert stack.smtp.messages == []
 
 
+async def test_a_failed_delivery_carries_sent_at_and_ages_out_of_its_window(
+    stack: _Stack,
+) -> None:
+    """A failed row is stamped and pruned by the 30-day window as a sent one is.
+
+    ``sent_at`` is the delivery's terminal timestamp (plan 0.4.4): a permanent
+    SMTP refusal ends the attempt series, so the row carries the instant it was
+    recorded failed, and the hourly retention worker deletes it once it is past 30
+    days. Without the stamp the row would never satisfy ``sent_at < cutoff`` and
+    would survive until its alert instance is dropped at 400 days.
+    """
+    stack.smtp.rcpt_reply = "550 5.1.1 recipient refused"
+    await notifications.start()
+    await _enqueue(stack, channels=[EMAIL])
+    await _drain()
+    await notifications.stop()
+
+    failed = (await _deliveries(stack))[0]
+    assert failed.status == DeliveryStatus.failed
+    assert failed.sent_at is not None
+
+    # A second row two days younger, so one run of the window has a row to remove
+    # and a row to keep: the retained one is inside the 30 days measured backwards
+    # from the run's injected clock.
+    async with stack.sessionmaker() as session:
+        session.add(
+            NotificationDelivery(
+                instance_id=stack.instance_id,
+                channel=EMAIL,
+                recipient=RECIPIENT,
+                status=DeliveryStatus.failed,
+                attempts=1,
+                error="inside the window",
+                sent_at=failed.sent_at + timedelta(days=2),
+            )
+        )
+        await session.commit()
+
+    window = next(
+        entry for entry in retention.RETENTION_WINDOWS if entry.table == "notification_deliveries"
+    )
+    async with stack.sessionmaker() as session:
+        results = await retention.enforce(
+            session, now=failed.sent_at + timedelta(days=31), windows=(window,)
+        )
+
+    assert [(result.table, result.status, result.deleted) for result in results] == [
+        ("notification_deliveries", "ok", 1)
+    ]
+    assert [row.error for row in await _deliveries(stack)] == ["inside the window"]
+
+
 async def test_stop_marks_queued_rows_failed_in_the_database(stack: _Stack) -> None:
     for _ in range(3):
         await _enqueue(stack, channels=[EMAIL])
@@ -817,6 +881,61 @@ async def test_a_delivery_whose_alert_instance_was_deleted_is_recorded_quietly(
     assert await _deliveries(stack) == []
     assert await _states(stack) == []
     assert "no longer exists" in caplog.text
+    assert [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR and record.name == "app.services.notifications"
+    ] == []
+
+
+async def test_record_sent_holds_the_instance_row_lock_until_it_commits(
+    stack: _Stack, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The recording transaction locks the parent instance before it writes anything.
+
+    A host delete cascades ``hosts`` to ``alert_instances`` to
+    ``notification_deliveries`` and ``notification_state`` (plan 0.4.4), and the
+    delete takes ``FOR UPDATE`` on the instance row while the recording
+    transaction holds it ``FOR KEY SHARE``. PostgreSQL refuses that ``FOR UPDATE``
+    without waiting for as long as the recording transaction is open, which a
+    second connection asks for here from inside the recording transaction; with
+    the lock held, the delivery and its state row commit and no ERROR is logged.
+    """
+    caplog.set_level(logging.DEBUG, logger="app.services.notifications")
+    ids = await _enqueue(stack, channels=[EMAIL])
+    job = notifications._queues[EMAIL].get_nowait()
+    notifications._queues[EMAIL].task_done()
+
+    refused: list[BaseException] = []
+    read_state = notifications._find_state
+
+    async def probing_find_state(
+        session: AsyncSession, instance_id: int, channel: str
+    ) -> NotificationState | None:
+        async with stack.sessionmaker() as other:
+            try:
+                await other.execute(
+                    select(AlertInstance.id)
+                    .where(AlertInstance.id == instance_id)
+                    .with_for_update(nowait=True)
+                )
+            except DBAPIError as error:
+                refused.append(error)
+                await other.rollback()
+        return await read_state(session, instance_id, channel)
+
+    monkeypatch.setattr(notifications, "_find_state", probing_find_state)
+
+    await notifications._record_sent(job, 1, 12)
+
+    assert len(refused) == 1
+    assert "lock" in str(refused[0]).lower()
+    rows = await _deliveries(stack)
+    assert [(row.id, row.status) for row in rows] == [(ids[0], DeliveryStatus.sent)]
+    assert rows[0].sent_at is not None
+    assert [(state.channel, state.last_status) for state in await _states(stack)] == [
+        (EMAIL, "firing")
+    ]
     assert [
         record
         for record in caplog.records

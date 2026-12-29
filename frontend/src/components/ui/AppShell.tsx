@@ -72,6 +72,7 @@ import {
   colors,
   fonts,
   fontSizes,
+  fontWeights,
   lineHeight,
   radii,
   shadows,
@@ -150,17 +151,6 @@ const LOGOUT_LABEL = 'Log out';
 
 /** Why the logout control is disabled while the session has not resolved. */
 const LOGOUT_UNAVAILABLE_REASON = 'Waiting for the session to load';
-
-/*
- * DESIGN_SYSTEM_GAP: theme.ts exports no font-weight token, so the two weights a
- * system UI stack ships are named here. Weight is what separates the active link
- * from a hovered one, since both share the same fill.
- */
-const LINK_WEIGHT_RESTING = 400;
-const LINK_WEIGHT_ACTIVE = 600;
-
-/** The brand label is the one heavier heading in the sidebar. */
-const BRAND_WEIGHT = 600;
 
 /* ============================================================================
  * Host scope derived from the location
@@ -395,7 +385,7 @@ const BRAND_STYLE: CSSProperties = {
   color: colors.text,
   fontFamily: fonts.body,
   fontSize: fontSizes.md,
-  fontWeight: BRAND_WEIGHT,
+  fontWeight: fontWeights.semibold,
   lineHeight: lineHeight.tight,
   whiteSpace: 'nowrap',
 };
@@ -542,7 +532,7 @@ function navLinkStyle(isActive: boolean, hovered: boolean): CSSProperties {
     ...NAV_LINK_BASE_STYLE,
     backgroundColor: highlighted ? colors.surface : 'transparent',
     color: highlighted ? colors.text : colors.textMuted,
-    fontWeight: isActive ? LINK_WEIGHT_ACTIVE : LINK_WEIGHT_RESTING,
+    fontWeight: isActive ? fontWeights.semibold : fontWeights.regular,
   };
 }
 

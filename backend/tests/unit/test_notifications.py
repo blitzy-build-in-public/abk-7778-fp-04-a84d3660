@@ -28,7 +28,10 @@ suite pins them without a database, a network or a real sleep:
   escaped plain and HTML body and a Slack payload under the size cap;
 * no webhook URL or SMTP password reaches a log line or ``.error``;
 * ``stop`` fails every still-queued row with ``error="shutdown"`` inside its
-  budget, and the worker loop survives an unexpected exception.
+  budget, and the worker loop survives an unexpected exception;
+* every failure writer stamps ``sent_at`` — the terminal timestamp the 30-day
+  retention window ages a row out by — and every recording write takes the row
+  lock a host delete's cascade would otherwise win.
 
 The session is a fake that records rows and answers the module's two queries;
 the SMTP and Slack transports are scripted stubs. Persistence itself belongs to
@@ -58,6 +61,7 @@ import httpx
 import pytest
 
 from app.db.models import (
+    AlertInstance,
     DeliveryStatus,
     NotificationDelivery,
     NotificationState,
@@ -149,15 +153,24 @@ class _FakeSession:
     ``select(NotificationDelivery)`` from the recorded deliveries — filtered to
     the queued ones when the statement asks for a status, which is the only
     delivery query this module issues.
+
+    ``get`` answers the delivery rows and the alert instance row the recorder
+    locks: ``instance_exists=False`` is a host delete that has already committed,
+    and every call is recorded with its options so a test can assert the row lock
+    the recording transaction takes.
     """
 
-    def __init__(self, states: Sequence[NotificationState] = ()) -> None:
+    def __init__(
+        self, states: Sequence[NotificationState] = (), *, instance_exists: bool = True
+    ) -> None:
         self.deliveries: dict[int, NotificationDelivery] = {}
         self.states: list[NotificationState] = list(states)
         self.pending: list[NotificationDelivery] = []
         self.flushed_ids: set[int] = set()
         self.flushes = 0
         self.statements: list[Any] = []
+        self.instance_exists = instance_exists
+        self.get_calls: list[tuple[Any, Any, dict[str, Any]]] = []
         self._next_id = 0
 
     def add(self, row: Any) -> None:
@@ -178,9 +191,12 @@ class _FakeSession:
             self.flushed_ids.add(row.id)
         self.pending.clear()
 
-    async def get(self, model: Any, ident: Any) -> Any:
+    async def get(self, model: Any, ident: Any, **kwargs: Any) -> Any:
+        self.get_calls.append((model, ident, dict(kwargs)))
         if model is NotificationDelivery:
             return self.deliveries.get(ident)
+        if model is AlertInstance:
+            return SimpleNamespace(id=ident) if self.instance_exists else None
         raise AssertionError(f"unexpected get for {getattr(model, '__name__', model)}")
 
     async def execute(self, statement: Any) -> _Result:
@@ -439,11 +455,12 @@ def wire(monkeypatch: pytest.MonkeyPatch) -> Any:
     def _build(
         *,
         states: Sequence[NotificationState] = (),
+        instance_exists: bool = True,
         settings: SimpleNamespace | None = None,
         smtp: _SmtpStub | None = None,
         slack: _SlackStub | None = None,
     ) -> _Wiring:
-        session = _FakeSession(states=states)
+        session = _FakeSession(states=states, instance_exists=instance_exists)
 
         @asynccontextmanager
         async def scope() -> AsyncIterator[_FakeSession]:
@@ -1689,6 +1706,67 @@ async def test_email_timeout_is_retried_until_the_attempts_run_out(
     assert len(wiring.smtp.messages) == MAX_ATTEMPTS
 
 
+@pytest.mark.parametrize(
+    ("path", "expected_error"),
+    [
+        ("permanent_smtp", "smtp refused the message (550)"),
+        ("circuit_open", "circuit_open"),
+        ("queue_full_nowait", "queue_full"),
+        ("queue_full_committed", "queue_full"),
+        ("shutdown", "shutdown"),
+    ],
+)
+async def test_every_failure_path_stamps_the_failed_row_with_sent_at(
+    wire: Any, clock: _Clock, path: str, expected_error: str
+) -> None:
+    """A failed delivery carries a terminal timestamp, whichever path failed it.
+
+    ``notification_deliveries`` has one timestamp column and the 30-day retention
+    window deletes on ``sent_at < cutoff`` (plan 0.4.4), so a failure writer that
+    left it NULL would keep the row until its alert instance is dropped at 400
+    days. Each case drives one of the five failure writers and asserts the row
+    ends failed with that error and a ``sent_at`` stamped at the failure.
+    """
+    if path == "permanent_smtp":
+        wiring = wire(
+            smtp=_SmtpStub(
+                aiosmtplib.SMTPRecipientRefused(550, "5.1.1 recipient refused", RECIPIENT)
+            )
+        )
+        await notifications._process_job(await _queued_job(wiring, channel=EMAIL))
+    elif path == "circuit_open":
+        wiring = wire()
+        notifications._breakers[EMAIL].open_until = clock.now + BREAKER_COOLDOWN_SECONDS
+        await notifications._process_job(await _queued_job(wiring, channel=EMAIL))
+    elif path == "queue_full_nowait":
+        wiring = wire()
+        for _ in range(QUEUE_SIZE):
+            notifications._queues[EMAIL].put_nowait(_job())
+        await enqueue(
+            wiring.session,
+            instance=_instance(),
+            rule=_rule(),
+            host=_host(),
+            channels=[EMAIL],
+            now=NOW,
+        )
+    elif path == "queue_full_committed":
+        wiring = wire()
+        job = await _queued_job(wiring, channel=EMAIL)
+        await notifications._mark_queue_full(job.delivery_id)
+    else:
+        wiring = wire()
+        await _queued_job(wiring, channel=EMAIL)
+        await notifications._fail_queued_deliveries("shutdown")
+
+    row = wiring.session.rows[-1]
+    assert row.status == DeliveryStatus.failed
+    assert row.error == expected_error
+    assert row.sent_at is not None
+    assert row.sent_at.tzinfo is not None
+    assert abs((datetime.now(tz=UTC) - row.sent_at).total_seconds()) < 5.0
+
+
 async def test_breaker_opens_on_the_fifth_failure_and_closes_after_the_cooldown(
     wire: Any, clock: _Clock
 ) -> None:
@@ -1892,7 +1970,7 @@ async def test_recording_a_database_failure_is_logged_and_does_not_raise(wire: A
     wiring = wire()
     job = await _queued_job(wiring, channel=EMAIL)
 
-    async def broken_get(model: Any, ident: Any) -> Any:
+    async def broken_get(model: Any, ident: Any, **kwargs: Any) -> Any:
         raise RuntimeError("connection lost")
 
     async def broken_execute(statement: Any) -> Any:
@@ -1936,6 +2014,58 @@ async def test_recording_a_sent_delivery_whose_row_vanished_writes_no_state(
     assert wiring.session.states == []
     assert "no longer exists" in caplog.text
     assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []
+
+
+async def test_recording_a_sent_delivery_for_a_deleted_instance_writes_nothing(
+    wire: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A host delete that took the instance leaves no outcome to record.
+
+    The recording transaction reads the instance row first and locked, so an
+    instance that is already gone is seen as gone: nothing is written, the send is
+    reported at INFO and no ERROR is logged for a delivery that did reach the
+    recipient.
+    """
+    caplog.set_level(logging.DEBUG, logger="app.services.notifications")
+    wiring = wire(instance_exists=False)
+    job = await _queued_job(wiring, channel=EMAIL)
+
+    await notifications._record_sent(job, 1, 12)
+
+    assert wiring.session.rows[0].status == DeliveryStatus.queued
+    assert wiring.session.states == []
+    assert "no longer exists" in caplog.text
+    assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []
+
+
+async def test_the_recording_paths_lock_the_rows_a_host_delete_cascades(wire: Any) -> None:
+    """Every recording write locks the row a cascade delete would take.
+
+    ``_record_sent`` locks the parent instance ``FOR KEY SHARE`` as its session's
+    first statement — the delete's ``FOR UPDATE`` on that row then waits for the
+    commit — ``_mark_delivery`` locks its delivery row the same way, and the
+    shutdown batch locks every queued row ``FOR UPDATE`` before updating it.
+    """
+    wiring = wire()
+    job = await _queued_job(wiring, channel=EMAIL)
+
+    await notifications._record_sent(job, 1, 5)
+    await notifications._mark_delivery(
+        job.delivery_id, status=DeliveryStatus.failed, error="gone", sent_at=datetime.now(tz=UTC)
+    )
+    await notifications._fail_queued_deliveries("shutdown")
+
+    key_share = {"read": True, "key_share": True}
+    assert [(model, kwargs) for model, _ident, kwargs in wiring.session.get_calls] == [
+        (AlertInstance, {"with_for_update": key_share}),
+        (NotificationDelivery, {}),
+        (NotificationDelivery, {"with_for_update": key_share}),
+    ]
+    batch = [
+        str(statement) for statement in wiring.session.statements if "FOR UPDATE" in str(statement)
+    ]
+    assert len(batch) == 1
+    assert "notification_deliveries.status" in batch[0]
 
 
 async def test_stop_logs_a_worker_that_ended_with_an_error(

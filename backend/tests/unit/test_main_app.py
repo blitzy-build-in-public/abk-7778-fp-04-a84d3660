@@ -32,6 +32,7 @@ from sqlalchemy.orm import make_transient_to_detached
 from sqlalchemy.orm.exc import DetachedInstanceError
 
 from app import main as main_module
+from app import static_bundle
 from app.db import session as db_session
 from app.db.models import User
 from app.influx import client as influx_client
@@ -264,7 +265,12 @@ def _healthy_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A built dashboard in a temporary directory, standing in for ``/app/static``."""
+    """A built dashboard in a temporary directory, standing in for ``/app/static``.
+
+    ``STATIC_DIR`` is the first candidate the SPA searches, so pointing it at a real
+    directory keeps the test independent of whether the checkout holds a ``frontend/dist``
+    build of its own.
+    """
     root = tmp_path / "static"
     (root / "assets").mkdir(parents=True)
     (root / INDEX_DOCUMENT).write_text("<!doctype html><title>Fleetview</title>", encoding="utf-8")
@@ -496,12 +502,18 @@ async def test_an_unhandled_exception_answers_the_internal_error_envelope() -> N
 
 
 async def test_healthz_answers_503_when_postgres_is_unreachable(
-    monkeypatch: pytest.MonkeyPatch, influx: _FakeInfluxStore, idle_scheduler: Scheduler
+    monkeypatch: pytest.MonkeyPatch,
+    influx: _FakeInfluxStore,
+    idle_scheduler: Scheduler,
+    tmp_path: Path,
 ) -> None:
     async def unreachable() -> bool:
         return False
 
     monkeypatch.setattr(db_session, "check_database", unreachable)
+    # Point the bundle search at a directory that does not exist, so the bundle report is
+    # the same whether or not the checkout holds a frontend/dist build.
+    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
     influx.ping_ok = False
 
     response = await _request(_app(), "GET", HEALTHZ_PATH)
@@ -866,6 +878,49 @@ async def test_the_spa_serves_a_real_file_and_caches_hashed_assets_long(bundle: 
     assert icon.headers["cache-control"] == "no-cache"
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/", id="root"),
+        pytest.param("/login", id="login"),
+        pytest.param("/alerts", id="alerts"),
+        pytest.param("/hosts/01JQ8Z6T9K4M2X5V7B1C3D5E7H", id="host-detail"),
+    ],
+)
+async def test_a_head_request_to_a_client_route_reports_what_get_returns(
+    bundle: Path, path: str
+) -> None:
+    """``curl -sI`` on a client-side route reports the document a browser would receive.
+
+    A HEAD answer carries the status, content type, cache policy and content length of the
+    matching GET with an empty body; a GET-only catch-all answered 405 instead.
+    """
+    app = _app()
+
+    document = await _request(app, "GET", path)
+    head = await _request(app, "HEAD", path)
+
+    assert head.status_code == document.status_code == 200
+    assert head.content == b""
+    for header in ("content-type", "cache-control", "content-length"):
+        assert head.headers[header] == document.headers[header], header
+
+
+async def test_a_head_request_to_a_hashed_asset_carries_the_immutable_cache_control(
+    bundle: Path,
+) -> None:
+    """A real bundle file answers HEAD with its own cache policy and no body."""
+    app = _app()
+
+    script = await _request(app, "GET", "/assets/index-abc123.js")
+    head = await _request(app, "HEAD", "/assets/index-abc123.js")
+
+    assert head.status_code == 200
+    assert head.content == b""
+    assert head.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert head.headers["content-length"] == script.headers["content-length"]
+
+
 async def test_the_spa_never_shadows_an_api_path_even_with_a_bundle(bundle: Path) -> None:
     app = _app()
 
@@ -875,6 +930,50 @@ async def test_the_spa_never_shadows_an_api_path_even_with_a_bundle(bundle: Path
     assert response.headers["content-type"].startswith("application/json")
     assert _error_body(response)["code"] == "not_found"
     assert "<title>Fleetview</title>" not in response.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/api/v1/hosts", id="api-route"),
+        pytest.param(HEALTHZ_PATH, id="healthz"),
+    ],
+)
+async def test_a_head_request_under_the_api_keeps_the_405_and_its_allow_header(
+    bundle: Path, path: str
+) -> None:
+    """A HEAD under the API namespace keeps the answer the API's own route gives it.
+
+    The catch-all accepts HEAD for the dashboard only: were it to match here it would be
+    the only full match and would answer the SPA document with 200, hiding that these
+    paths do not implement HEAD.
+    """
+    app = _app()
+
+    head = await _request(app, "HEAD", path)
+
+    assert head.status_code == 405
+    assert "GET" in head.headers["allow"]
+
+
+async def test_a_head_request_to_an_unknown_api_path_answers_the_not_found_envelope(
+    bundle: Path,
+) -> None:
+    """An unknown API path stays a 404 envelope under HEAD, as it is under GET."""
+    app = _app()
+
+    head = await _request(app, "HEAD", "/api/v1/does-not-exist")
+    get = await _request(app, "GET", "/api/v1/does-not-exist")
+
+    assert head.status_code == get.status_code == 404
+    assert head.headers["content-type"].startswith("application/json")
+    assert _error_body(get)["code"] == "not_found"
+    assert "<title>Fleetview</title>" not in get.text
+
+    # The catch-all itself now accepts HEAD too, so a method it refuses names both.
+    post = await _request(app, "POST", "/api/v1/does-not-exist")
+    assert post.status_code == 405
+    assert set(map(str.strip, post.headers["allow"].split(","))) == {"GET", "HEAD"}
 
 
 async def test_a_path_escaping_the_bundle_serves_no_file_outside_it(bundle: Path) -> None:
@@ -916,7 +1015,14 @@ async def test_without_a_bundle_no_spa_is_served_and_one_warning_is_logged(
         return True
 
     monkeypatch.setattr(db_session, "check_database", reachable)
-    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
+    # Both candidates the SPA searches are absent, so the outcome does not depend on
+    # whether this checkout holds a frontend/dist build: the runtime image's directory and
+    # the checkout's are excluded together through the seam.
+    runtime_absent = tmp_path / "runtime-absent"
+    checkout_absent = tmp_path / "checkout-absent"
+    monkeypatch.setattr(
+        main_module, "_bundle_candidates", lambda: (runtime_absent, checkout_absent)
+    )
     app = _app()
 
     with caplog.at_level(logging.WARNING, logger="app.main"):
@@ -935,6 +1041,42 @@ async def test_without_a_bundle_no_spa_is_served_and_one_warning_is_logged(
         if record.name == "app.main" and "Dashboard bundle not found" in record.getMessage()
     ]
     assert len(warnings) == 1
+    # The one warning names every directory searched, so an operator reading the log
+    # knows where a bundle would have been picked up.
+    assert str(runtime_absent) in warnings[0].getMessage()
+    assert str(checkout_absent) in warnings[0].getMessage()
+
+
+async def test_a_native_run_serves_the_checkout_build_when_the_runtime_path_is_absent(
+    bundle: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    idle_scheduler: Scheduler,
+    influx: _FakeInfluxStore,
+) -> None:
+    """A backend started from the checkout serves ``frontend/dist`` without ``/app/static``.
+
+    The runtime image's directory does not exist on a machine the backend was started
+    from directly, so the SPA searches the repository's own Vite build second. Both the
+    catch-all and the health report must see that bundle, or the dashboard would load
+    while ``/healthz`` called it missing.
+    """
+
+    async def reachable() -> bool:
+        return True
+
+    monkeypatch.setattr(db_session, "check_database", reachable)
+    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "runtime-absent")
+    monkeypatch.setattr(static_bundle, "checkout_static_dir", lambda: bundle)
+    app = _app()
+
+    document = await _request(app, "GET", "/")
+    health = await _request(app, "GET", HEALTHZ_PATH)
+
+    assert document.status_code == 200
+    assert "<title>Fleetview</title>" in document.text
+    assert health.status_code == 200
+    assert health.json()["static_bundle"] == {"ok": True, "detail": None}
 
 
 # --------------------------------------------------------------------------- lifespan
@@ -959,7 +1101,7 @@ async def test_lifespan_keeps_the_process_up_when_postgres_is_down(
     monkeypatch.setattr(influx_client, "get_influx", lambda: store)
     monkeypatch.setattr(notifications, "start", lambda: recorded("notifications-start"))
     monkeypatch.setattr(notifications, "stop", lambda: recorded("notifications-stop"))
-    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
+    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
 
     app = create_app(_settings())
     with caplog.at_level(logging.WARNING, logger="app.main"):
@@ -996,7 +1138,7 @@ async def test_lifespan_starts_the_database_dependent_steps_when_postgres_answer
     monkeypatch.setattr(notifications, "start", lambda: recorded("notifications-start"))
     monkeypatch.setattr(notifications, "stop", lambda: recorded("notifications-stop"))
     monkeypatch.setattr(uptime, "reconcile_open_intervals", _no_reconcile)
-    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
+    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
 
     app = create_app(_settings())
     async with app.router.lifespan_context(app):
@@ -1032,7 +1174,7 @@ async def test_lifespan_shutdown_is_bounded_and_still_runs_the_later_steps(
     monkeypatch.setattr(notifications, "stop", lambda: asyncio.sleep(0))
     monkeypatch.setattr(uptime, "reconcile_open_intervals", _no_reconcile)
     monkeypatch.setattr(db_session, "dispose_engine", dispose)
-    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
+    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
     monkeypatch.setattr(main_module, "SHUTDOWN_BUDGET_SECONDS", 2.0)
     monkeypatch.setattr(main_module, "SHUTDOWN_STEP_SECONDS", 0.2)
 

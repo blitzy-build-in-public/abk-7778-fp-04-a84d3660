@@ -123,11 +123,14 @@ REFRESH_COOKIE_NAME = "fleetview_refresh"
 # token has expired can still reach it.
 _REFRESH_PATH = "/auth/refresh"
 
-# The local stack's published ports (plan 0.10.1). Every one of them is overridable,
-# because a host running several stacks publishes each on its own port.
-DEFAULT_API_URL = "http://127.0.0.1:8000"
-DEFAULT_MAILPIT_URL = "http://127.0.0.1:8025"
-DEFAULT_SLACK_URL = "http://127.0.0.1:8099"
+# The local stack's published ports (plan 0.10.1), one per service the suite calls: the port
+# each answers on when the ``FLEETVIEW_*_HOST_PORT`` key compose interpolates for it is
+# absent or blank. A host running several stacks publishes each on its own port through
+# that key, because two stacks cannot bind the same port twice, and ``load_settings``
+# follows the key rather than these defaults.
+DEFAULT_API_PORT = 8000
+DEFAULT_MAILPIT_PORT = 8025
+DEFAULT_SLACK_PORT = 8099
 
 # The three hosts the seed job creates (plan 0.10.1, fixtures/topology-expected.json).
 # Every fleet-wide assertion names them, so a host the suite enrols for one row can
@@ -234,9 +237,9 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
 def _loopback_origin(url: str) -> str | None:
     """Return ``scheme://host:port`` when ``url`` points at a loopback address.
 
-    Used to locate the Slack stub from ``FLEETVIEW_SLACK_WEBHOOK_URL``, which is the
-    only setting that names it. A webhook hosted anywhere else is a real workspace and
-    is never touched by the suite.
+    Used to locate the Slack stub from ``FLEETVIEW_SLACK_WEBHOOK_URL``, which names the stub
+    inside the compose network. A webhook hosted anywhere else is a real workspace and is
+    never touched by the suite, whose fallback is then the stub's published host port.
     """
     parts = urlsplit(url)
     if parts.hostname not in _LOOPBACK_HOSTS:
@@ -244,12 +247,41 @@ def _loopback_origin(url: str) -> str | None:
     return urlunsplit((parts.scheme or "http", parts.netloc, "", "", ""))
 
 
+def _loopback_url(port: int) -> str:
+    """Return the ``http://127.0.0.1:<port>`` URL the suite reaches a published port on."""
+    return f"http://127.0.0.1:{port}"
+
+
+def _host_port(key: str, raw: str | None, default: int) -> int:
+    """Return the host port ``key`` publishes, or the compose default when it is unset.
+
+    ``key`` is one of the ``FLEETVIEW_*_HOST_PORT`` settings compose interpolates as
+    ``${KEY:-default}``, so absent and blank both mean the port the stack publishes with no
+    key set. Anything else has to be a TCP port: a value that is not one would only become a
+    nonsense URL to probe, so it is refused, named by the key that carries it.
+    """
+    if raw is None:
+        return default
+    try:
+        port = int(raw)
+    except ValueError:
+        raise ValueError(f"{key} must be an integer port, got {raw!r}") from None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"{key} must be a port from 1 to 65535, got {raw!r}")
+    return port
+
+
 def load_settings() -> StackSettings:
     """Resolve the stack's URLs and the bootstrap login from the environment and files.
 
     Precedence is the process environment, then the repository's ``.env``, then
-    ``.env.example`` — the file an operator copies to ``.env``. ``FLEETVIEW_E2E_*``
-    overrides exist for a stack published on other ports than the compose defaults.
+    ``.env.example`` — the file an operator copies to ``.env``. Each URL has a
+    ``FLEETVIEW_E2E_*`` override over it, and its fallback is the loopback URL of the port
+    the stack publishes: ``FLEETVIEW_BACKEND_HOST_PORT`` for the API (through
+    ``FLEETVIEW_PUBLIC_URL`` when that is set, since it carries the same published port),
+    ``FLEETVIEW_MAILPIT_HTTP_HOST_PORT`` for Mailpit and ``FLEETVIEW_SLACKSTUB_HOST_PORT``
+    for the Slack stub. A second stack on one host moves its six ``FLEETVIEW_*_HOST_PORT``
+    keys in its own ``.env`` and the suite follows the ports it published, with no export.
     """
     dotenv = _parse_dotenv(REPO_ROOT / ".env")
     example = _parse_dotenv(REPO_ROOT / ".env.example")
@@ -260,14 +292,26 @@ def load_settings() -> StackSettings:
                 return candidate
         return default
 
-    api_url = value("FLEETVIEW_E2E_API_URL") or value("FLEETVIEW_PUBLIC_URL") or DEFAULT_API_URL
-    mailpit_url = value("FLEETVIEW_E2E_MAILPIT_URL", DEFAULT_MAILPIT_URL) or DEFAULT_MAILPIT_URL
+    def published_port(key: str, default: int) -> int:
+        """Return the host port ``key`` publishes, or ``default`` when it is unset."""
+        return _host_port(key, value(key), default)
+
+    # Read eagerly, so a mistyped host-port key is refused before any probe runs, whichever
+    # of the three URLs the suite would have taken it from.
+    api_port = published_port("FLEETVIEW_BACKEND_HOST_PORT", DEFAULT_API_PORT)
+    mailpit_port = published_port("FLEETVIEW_MAILPIT_HTTP_HOST_PORT", DEFAULT_MAILPIT_PORT)
+    slack_port = published_port("FLEETVIEW_SLACKSTUB_HOST_PORT", DEFAULT_SLACK_PORT)
+
+    api_url = (
+        value("FLEETVIEW_E2E_API_URL") or value("FLEETVIEW_PUBLIC_URL") or _loopback_url(api_port)
+    )
+    mailpit_url = value("FLEETVIEW_E2E_MAILPIT_URL") or _loopback_url(mailpit_port)
     slack_setting = value("FLEETVIEW_E2E_SLACK_URL")
     if slack_setting:
         slack_url = slack_setting
     else:
         webhook = value("FLEETVIEW_SLACK_WEBHOOK_URL")
-        slack_url = (_loopback_origin(webhook) if webhook else None) or DEFAULT_SLACK_URL
+        slack_url = (_loopback_origin(webhook) if webhook else None) or _loopback_url(slack_port)
     return StackSettings(
         api_url=api_url.rstrip("/"),
         mailpit_url=mailpit_url.rstrip("/"),

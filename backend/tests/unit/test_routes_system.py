@@ -35,6 +35,12 @@ What the suite pins, and why each pin matters:
   subscribe (unknown topic, unknown host, the 50-topic cap) leaves the socket open with
   nothing applied; a missing ticket closes ``4401`` and a ticket minted for another user or
   another surface closes ``4403``; and a disconnect unregisters the subscriber.
+* **A host topic is resolved against the hosts table.** The hub's known-host cache is
+  memory only, so a ``host:<id>`` it has not been told about is looked up in the table
+  before ``subscribe`` decides: a row found makes the topic accepted and its publishes
+  reach the socket, a second subscribe naming the same host runs no second lookup, and a
+  store failure during the lookup leaves the hub's ``unknown host`` refusal, the redacted
+  log line and the open socket exactly as they were.
 
 The socket is driven over the ASGI websocket protocol in the test's own event loop rather
 than through ``starlette.testclient``: driving the protocol directly is the deterministic
@@ -47,7 +53,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -67,7 +73,7 @@ from app.api.deps import get_settings_dep
 from app.db import session as db_session
 from app.db.session import get_session
 from app.influx import client as influx_client
-from app.schemas.common import AppError, ErrorCode, ErrorDetail, ErrorEnvelope
+from app.schemas.common import AppError, ErrorCode, ErrorDetail, ErrorEnvelope, new_ulid
 from app.schemas.system import WorkerStatus
 from app.security import jwt as jwt_module
 from app.security.jwt import REFRESH_COOKIE_NAME, create_access_token, format_refresh_cookie
@@ -132,11 +138,25 @@ class _Result:
         return self._row
 
 
+class _Scalars:
+    """The result of one fake scalar read: ``all()`` answers the ids a test prepared."""
+
+    def __init__(self, values: list[str]) -> None:
+        self._values = values
+
+    def all(self) -> list[str]:
+        return list(self._values)
+
+
 class FakeSession:
     """The request-scoped session as the routes and their dependencies use it.
 
-    ``get`` answers the user row ``get_current_user`` loads by primary key and ``execute``
-    answers the ``(session, user)`` join ``_socket_user`` runs for a browser socket.
+    ``get`` answers the user row ``get_current_user`` loads by primary key, ``execute``
+    answers the ``(session, user)`` join ``_socket_user`` runs for a browser socket, and
+    ``scalars`` answers the ``SELECT hosts.id`` lookup the stream route runs for a
+    ``host:<id>`` topic the hub's known-host cache has not been told about: the ids it
+    returns are ``host_ids``, which defaults to none so a lookup finds no host row unless
+    a test names one.
     """
 
     def __init__(
@@ -144,10 +164,13 @@ class FakeSession:
         *,
         role: str = "viewer",
         row: tuple[object, object] | None = None,
+        host_ids: Sequence[str] = (),
     ) -> None:
         self.user = SimpleNamespace(id=USER_ID, role=role, is_active=True)
         self.row = row
+        self.host_ids = list(host_ids)
         self.statements: list[object] = []
+        self.lookups: list[object] = []
 
     async def get(self, _entity: object, _ident: object) -> object:
         return self.user
@@ -155,6 +178,10 @@ class FakeSession:
     async def execute(self, statement: object) -> _Result:
         self.statements.append(statement)
         return _Result(self.row)
+
+    async def scalars(self, statement: object) -> _Scalars:
+        self.lookups.append(statement)
+        return _Scalars(self.host_ids)
 
 
 def _socket_row(*, role: str = "viewer") -> tuple[SimpleNamespace, SimpleNamespace]:
@@ -247,7 +274,10 @@ class _Probes:
         monkeypatch.setattr(hub_registry, "stats", lambda: {"connected": self.connected})
         monkeypatch.setattr(scheduler, "scheduler", _scheduler_reporting(self.jobs))
         monkeypatch.setattr(notifications_module, "health", lambda: self.notifications)
-        monkeypatch.setattr(routes_system, "STATIC_DIR", static_dir)
+        # The bundle search is replaced wholesale rather than the first candidate alone,
+        # so the report is deterministic whether or not the checkout holds a
+        # ``frontend/dist`` build.
+        monkeypatch.setattr(routes_system, "_bundle_candidates", lambda: (static_dir,))
 
 
 def _scheduler_reporting(jobs: list[WorkerStatus]) -> Scheduler:
@@ -363,12 +393,13 @@ def _empty_process_state() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _handshake_scope(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Point ``app.api.deps.session_scope`` at the fake session the test built its app with.
+    """Point ``session_scope`` at the fake session the test built its app with.
 
-    ``ticket_dependency`` opens its own session for the handshake lookup and releases it as
-    soon as that lookup returns, because a dashboard socket lives until it closes (plan
-    0.4.5). The fake scope commits nothing and closes nothing, so every assertion still
-    describes exactly what the handshake read.
+    Two seams open a session of their own for a browser socket, because a dashboard socket
+    outlives any request (plan 0.4.5): ``app.api.deps`` for the handshake lookup, released
+    as soon as that lookup returns, and ``app.api.routes_system`` for the host ids lookup
+    a ``host:<id>`` subscribe runs. The fake scope commits nothing and closes nothing, so
+    every assertion still describes exactly what those reads saw.
     """
 
     global _handshake_session
@@ -379,6 +410,7 @@ def _handshake_scope(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         yield _handshake_session
 
     monkeypatch.setattr(deps, "session_scope", scope)
+    monkeypatch.setattr(routes_system, "session_scope", scope)
     yield
     _handshake_session = None
 
@@ -1071,6 +1103,100 @@ async def test_stream_socket_stays_open_when_a_subscribe_is_refused(
 
     assert frame["topic"] == "fleet"
     assert frame["seq"] == 1
+
+
+@asynccontextmanager
+async def _unreachable_scope() -> AsyncIterator[FakeSession]:
+    """A ``session_scope`` whose store cannot be reached: entering it raises."""
+    raise RuntimeError(f"connection refused for {WEBHOOK_URL}")
+    yield  # pragma: no cover - unreachable: the raise above is the whole scope
+
+
+async def test_stream_socket_accepts_a_host_topic_the_hosts_table_holds() -> None:
+    """A host row makes ``host:<id>`` subscribable before the hub's cache has heard of it.
+
+    The hub's known-host cache is memory only, so a host that exists in the table but has
+    not reported since the process started would be refused; the stream route resolves the
+    missing id against the table first and marks what it finds.
+    """
+    session = FakeSession(row=_socket_row(), host_ids=[HOST_ID])
+    app = _build_app(session)
+    value = await _stream_ticket()
+    topic = f"host:{HOST_ID}"
+
+    assert realtime.hub.unknown_host_ids([topic]) == [HOST_ID]
+    async with _connected(app, query=f"ticket={value}") as socket:
+        await socket.send_json({"action": "subscribe", "topics": [topic]})
+        await _wait_until(lambda: realtime.hub.stats()["topics_total"] == 1)
+        # The cache now answers for the host, so a message naming it again runs no second
+        # lookup; the fleet topic is the sync point for the second message.
+        await socket.send_json({"action": "subscribe", "topics": [topic, "fleet"]})
+        await _wait_until(lambda: realtime.hub.stats()["topics_total"] == 2)
+        assert realtime.publish(topic, "host.status", {"host_id": HOST_ID, "status": "up"}) == 1
+        frame = await socket.next_frame()
+
+    assert frame["topic"] == topic
+    assert frame["type"] == "host.status"
+    assert frame["seq"] == 1
+    assert frame["data"] == {"host_id": HOST_ID, "status": "up"}
+    assert len(session.lookups) == 1
+    assert realtime.hub.unknown_host_ids([topic]) == []
+
+
+async def test_stream_socket_refuses_a_host_topic_when_the_host_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A store failure leaves the hub's refusal, the open socket and the redacted log."""
+    app = _build_app(FakeSession(row=_socket_row(), host_ids=[HOST_ID]))
+    monkeypatch.setattr(routes_system, "session_scope", _unreachable_scope)
+    value = await _stream_ticket()
+    topic = f"host:{HOST_ID}"
+
+    with caplog.at_level(logging.WARNING, logger="app.api.routes_system"):
+        async with _connected(app, query=f"ticket={value}") as socket:
+            await socket.send_json({"action": "subscribe", "topics": [topic]})
+            await _wait_until(
+                lambda: _logged(
+                    caplog, "stream subscribe refused: code=not_found message=unknown host"
+                )
+            )
+            await socket.send_json({"action": "subscribe", "topics": ["fleet"]})
+            await _wait_until(lambda: realtime.hub.stats()["topics_total"] == 1)
+            assert realtime.publish("fleet", "host.status", {"status": "up"}) == 1
+            frame = await socket.next_frame()
+
+            assert socket.task is not None and not socket.task.done()
+
+    assert frame["topic"] == "fleet"
+    assert frame["seq"] == 1
+    assert "stream host lookup failed: connection refused for ***" in caplog.text
+    assert "unit-webhook-credential" not in caplog.text
+
+
+async def test_stream_socket_skips_the_host_lookup_past_the_topic_cap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """More unknown host ids than a connection may hold refuses without querying the table."""
+    host_ids = [new_ulid() for _ in range(realtime.MAX_TOPICS + 1)]
+    session = FakeSession(row=_socket_row(), host_ids=host_ids)
+    app = _build_app(session)
+    value = await _stream_ticket()
+
+    with caplog.at_level(logging.WARNING, logger="app.api.routes_system"):
+        async with _connected(app, query=f"ticket={value}") as socket:
+            await socket.send_json(
+                {"action": "subscribe", "topics": [f"host:{host_id}" for host_id in host_ids]}
+            )
+            await _wait_until(
+                lambda: _logged(
+                    caplog, "stream subscribe refused: code=not_found message=unknown host"
+                )
+            )
+
+            assert socket.task is not None and not socket.task.done()
+
+    assert session.lookups == []
+    assert realtime.hub.stats()["topics_total"] == 0
 
 
 async def test_stream_socket_refuses_a_subscribe_past_the_topic_cap(

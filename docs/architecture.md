@@ -27,10 +27,11 @@ is [agent.md](agent.md).
 
 The backend routes are discovered, not listed: `app.main` mounts every `app/api/routes_*.py`
 module that publishes a `router` under `/api/v1`, so a new surface reaches the application by
-adding its module. The dashboard bundle is served from `/app/static` with an `index.html`
-fallback for client-side routes, and never shadows an API path; `GET /healthz` is the one
-unauthenticated endpoint and reports database, storage, agent channels, workers and the
-bundle separately.
+adding its module. The dashboard bundle is served from `/app/static` in the runtime image, or
+from the checkout's `frontend/dist` for a backend run natively from the repository, with an
+`index.html` fallback for client-side routes, and never shadows an API path; `GET /healthz`
+is the one unauthenticated endpoint and reports database, storage, agent channels, workers
+and the bundle separately.
 
 ```
         +---------------------------- managed host ----------------------------+

@@ -281,8 +281,10 @@ unreachable store, host or daemon reads differently on the dashboard.
 `database: {"ok": false, "detail": "database unreachable"}`, which is what fails the
 backend container's healthcheck. Every authenticated request, `GET /api/v1/system/health`
 included, answers the uniform error envelope (`500` with code `internal_error`), because
-the user, session and token lookups live in PostgreSQL too; the dashboard shows those
-failures.
+the user, session and token lookups live in PostgreSQL too — except the two agent ingest
+routes (`POST /api/v1/agent/reports`, `POST /api/v1/agent/logs`), which answer `503` with
+code `storage_unavailable` so the agent keeps its report or batch and retries; the
+dashboard shows those failures.
 
 **What the control plane does meanwhile.** A backend that starts with PostgreSQL
 unreachable stays up so the readiness probe can say why: it skips the notification workers

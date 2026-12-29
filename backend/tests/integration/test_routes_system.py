@@ -277,7 +277,9 @@ async def test_health_probes_the_real_database_and_reports_a_degraded_store(
             channels={},
         ),
     )
-    monkeypatch.setattr(routes_system, "STATIC_DIR", tmp_path)
+    # Both bundle candidates are replaced through the seam, so the report does not depend
+    # on whether the checkout holds a frontend/dist build.
+    monkeypatch.setattr(routes_system, "_bundle_candidates", lambda: (tmp_path,))
     app = _build_app(database)
 
     response = await _request(

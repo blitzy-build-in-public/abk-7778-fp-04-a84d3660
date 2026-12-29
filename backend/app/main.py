@@ -37,9 +37,12 @@ The pieces
 * **``GET /healthz``.** Unauthenticated readiness reporting database, storage, agent
   channels, workers and the dashboard bundle separately; it answers 503 only when
   PostgreSQL is unreachable (plan 0.10.1).
-* **The SPA.** The built dashboard is served from the fixed :data:`STATIC_DIR` path
-  with an ``index.html`` fallback for client-side routes, and never shadows an API
-  path.
+* **The SPA.** The built dashboard is served from the first of :func:`_bundle_candidates`
+  that holds one — :data:`STATIC_DIR`, the runtime image's ``/app/static``, with a native
+  checkout run's ``frontend/dist`` as the fallback (see :mod:`app.static_bundle`) — with
+  an ``index.html`` fallback for client-side routes. The catch-all answers ``GET`` and
+  ``HEAD`` and never shadows an API path: a ``HEAD`` under ``/api`` or to ``/healthz``
+  keeps the answer the API's own routes give it.
 """
 
 from __future__ import annotations
@@ -61,14 +64,17 @@ from typing import Final, cast
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.routing import APIRoute
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import NoInspectionAvailable
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
+from starlette.routing import Match
 from starlette.types import ASGIApp, ExceptionHandler, Message, Receive, Scope, Send
 
 from app import api as api_package
+from app import static_bundle
 from app.agent_hub import registry as hub_registry
 from app.db import session as db_session
 from app.influx import client as influx_client
@@ -118,10 +124,12 @@ HEALTHZ_PATH: Final[str] = "/healthz"
 #: :func:`_route_modules` finds the surfaces to mount by file name alone.
 _ROUTE_MODULE_PREFIX: Final[str] = "routes_"
 
-#: Where the built dashboard lives inside the runtime image. A fixed path and not a
-#: setting: plan 0.4.7 enumerates every environment variable this process reads and
-#: adds none for the bundle, so the Dockerfile copies the SPA build here.
-STATIC_DIR: Final[Path] = Path("/app/static")
+#: Where the built dashboard lives inside the runtime image: ``backend/Dockerfile`` copies
+#: ``frontend/dist`` here. A native run from the checkout finds the same build in the
+#: repository's ``frontend/dist`` instead (see :mod:`app.static_bundle`). Both locations are
+#: fixed paths and not settings: plan 0.4.7 enumerates every environment variable this
+#: process reads and adds none for the bundle.
+STATIC_DIR: Final[Path] = static_bundle.RUNTIME_STATIC_DIR
 
 #: The document served for ``/`` and for every client-side route, and the directory the
 #: hashed bundle files live in.
@@ -730,13 +738,16 @@ class RequestLogMiddleware:
 # ---------------------------------------------------------------- SPA and static files
 
 
-def _resolve_static_dir(directory: Path) -> Path | None:
-    """Return ``directory`` resolved, or ``None`` when there is no bundle there."""
-    try:
-        resolved = directory.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return resolved if resolved.is_dir() else None
+def _bundle_candidates() -> tuple[Path, ...]:
+    """Return the directories the dashboard bundle may live in, in search order.
+
+    :data:`STATIC_DIR` — the runtime image's ``/app/static`` — comes first and the
+    checkout's ``frontend/dist`` second, for a backend run natively from the repository.
+    The order is fixed rather than configurable because plan 0.4.7 adds no environment
+    variable for the bundle. ``STATIC_DIR`` is read from this module's global on every
+    call, so a test can point the search somewhere else through this seam.
+    """
+    return (STATIC_DIR, static_bundle.checkout_static_dir())
 
 
 def _bundle_file(root: Path, relative: str) -> Path | None:
@@ -765,22 +776,24 @@ def _bundle_cache_control(relative: str) -> str:
 
 
 async def _static_root(app: FastAPI) -> Path | None:
-    """Return the SPA bundle directory, resolving :data:`STATIC_DIR` once per app.
+    """Return the SPA bundle directory, resolving the candidates once per app.
 
     The factory may not read the filesystem while this module is imported, so the
     first caller — the lifespan at startup, or a request in a test that runs without
-    one — resolves the directory off the event loop and caches the outcome on the app
-    state. Every later caller reads the cached value, so the directory is resolved
-    once and never per request. A missing bundle is logged once, here, and the API is
-    served without the SPA.
+    one — resolves the directories :func:`_bundle_candidates` names off the event loop
+    and caches the outcome on the app state. Every later caller reads the cached value,
+    so the search runs once and never per request. A missing bundle is logged once,
+    here, naming every directory searched, and the API is served without the SPA.
     """
     state = app.state
     if state.static_root_resolved:
         return cast(Path | None, state.static_root)
-    root = await run_in_threadpool(_resolve_static_dir, STATIC_DIR)
+    candidates = _bundle_candidates()
+    root = await run_in_threadpool(static_bundle.find_bundle_root, candidates)
     if root is None:
         logger.warning(
-            "Dashboard bundle not found at %s: serving the API without the SPA", STATIC_DIR
+            "Dashboard bundle not found in %s: serving the API without the SPA",
+            ", ".join(str(candidate) for candidate in candidates),
         )
     state.static_root = root
     state.static_root_resolved = True
@@ -792,23 +805,51 @@ def _not_found(message: str) -> AppError:
     return AppError(code=ErrorCode.not_found, message=message, status_code=404)
 
 
+class _SpaRoute(APIRoute):
+    """The SPA catch-all route: it answers ``GET`` and ``HEAD`` outside the API namespace.
+
+    A ``HEAD`` request under ``/api``, ``/api/...`` or to ``/healthz`` belongs to the API's
+    contract rather than to the dashboard. Declining it here, ahead of the method check the
+    route would otherwise run, lets Starlette answer exactly as it did when the catch-all
+    accepted ``GET`` alone: ``405`` carrying the matched route's ``Allow`` for a known path
+    and the ``not_found`` envelope for an unknown one. Without the decline the catch-all
+    would be the only full match for such a path and would answer the SPA document with
+    ``200``, hiding that the resource does not answer ``HEAD``.
+
+    Every other path answers ``HEAD`` with the status and headers of its ``GET`` and no
+    body, so ``curl -sI`` on a client-side route reports the document a browser would
+    receive.
+    """
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if (
+            scope["type"] == "http"
+            and scope.get("method") == "HEAD"
+            and _is_api_path(str(scope.get("path", "")))
+        ):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
 def _mount_spa(app: FastAPI) -> None:
-    """Add the catch-all GET route that serves the built dashboard.
+    """Add the catch-all ``GET`` and ``HEAD`` route that serves the built dashboard.
 
     Registered last — after the API routers, ``/healthz`` and FastAPI's own docs
     routes — so it cannot shadow any of them, because Starlette matches routes in
-    registration order. A path under ``/api`` or ``/healthz`` that reaches this
-    handler matched no route and raises ``not_found``, so an unknown API path answers
-    the JSON envelope rather than the SPA document. A WebSocket handshake is a
-    different scope type and never matches a GET route.
+    registration order. The route is an :class:`_SpaRoute`, which declines a ``HEAD``
+    under the API namespace so those paths keep the answers the API's own routes give
+    them; a path under ``/api`` or ``/healthz`` that reaches this handler matched no
+    route and raises ``not_found``, so an unknown API path answers the JSON envelope
+    rather than the SPA document. A WebSocket handshake is a different scope type and
+    never matches an HTTP route.
 
     A path that names a real file inside the bundle is served as that file; anything
     else inside the bundle's namespace is a client-side route (``/fleet``,
     ``/hosts/<id>``, ``/alerts``, ``/topology``, ``/uptime``, ``/settings`` and their
-    nested paths) and answers ``index.html`` with ``Cache-Control: no-cache``.
+    nested paths) and answers ``index.html`` with ``Cache-Control: no-cache``. The
+    bundle directory is the first of :func:`_bundle_candidates` that exists.
     """
 
-    @app.get("/{full_path:path}", include_in_schema=False, response_model=None)
     async def serve_spa(full_path: str, request: Request) -> Response:
         if _is_api_path(request.url.path):
             raise _not_found("the requested resource was not found")
@@ -826,6 +867,19 @@ def _mount_spa(app: FastAPI) -> None:
         if document is None:
             raise _not_found("the dashboard bundle has no index document")
         return FileResponse(document, headers={"Cache-Control": DOCUMENT_CACHE_CONTROL})
+
+    # ``app.router`` rather than ``app.add_api_route``: only the router accepts a
+    # ``route_class_override``, and the catch-all needs the custom route class to keep the
+    # API namespace's answers under ``HEAD``. ``include_in_schema=False`` keeps the
+    # catch-all out of the OpenAPI paths the same way a ``@app.get`` would.
+    app.router.add_api_route(
+        "/{full_path:path}",
+        serve_spa,
+        methods=["GET", "HEAD"],
+        include_in_schema=False,
+        response_model=None,
+        route_class_override=_SpaRoute,
+    )
 
 
 # ------------------------------------------------------------------------ health check

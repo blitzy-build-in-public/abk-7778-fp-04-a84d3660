@@ -31,6 +31,7 @@ import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from sqlalchemy import exc as sqlalchemy_exc
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -49,6 +50,7 @@ __all__ = [
     "POOL_SIZE",
     "POOL_TIMEOUT",
     "check_database",
+    "database_unavailable",
     "dispose_engine",
     "get_engine",
     "get_session",
@@ -93,6 +95,30 @@ _POSTGRES_SCHEMES = frozenset({"postgresql", "postgres"})
 # other client. It is a PostgreSQL setting rather than a new environment
 # variable: the plan's environment contract is closed.
 _APPLICATION_NAME = "fleetview-backend"
+
+# The failures that mean PostgreSQL could not be reached or could not answer at all. The
+# SQLAlchemy classes cover a connection lost mid-session — asyncpg's
+# PostgresConnectionError arrives wrapped as OperationalError and asyncpg's InterfaceError
+# as InterfaceError — and a pool that could not lend a connection in time, which raises
+# the pool's own TimeoutError rather than the builtin. The raw OSError subclasses
+# (ConnectionRefusedError, ConnectionResetError, socket.gaierror — and the builtin
+# TimeoutError, an OSError since Python 3.10) are in the list because the asyncpg dialect
+# does not wrap a failure to connect at all: the driver's own exception escapes the engine
+# unwrapped, so a list naming only SQLAlchemy's classes would let every refused connection
+# through as an unhandled error. Nothing else is a connectivity failure: IntegrityError,
+# ProgrammingError, AppError and every ordinary defect stay outside.
+_UNAVAILABLE_ERRORS = (
+    sqlalchemy_exc.OperationalError,
+    sqlalchemy_exc.InterfaceError,
+    sqlalchemy_exc.TimeoutError,
+    sqlalchemy_exc.DisconnectionError,
+    OSError,
+    TimeoutError,
+)
+
+# The one sentence an unreachable relational store answers with. Fixed text because a
+# driver's message can name the target and the DSN holds the password (plan 0.14.1).
+_DATABASE_UNAVAILABLE_MESSAGE = "the relational store is unavailable"
 
 # One engine and one session factory per process, built on first use. The lock
 # guards both because the seed CLI and the test suite can reach this module
@@ -290,6 +316,36 @@ async def check_database() -> bool:
         )
         return False
     return True
+
+
+def database_unavailable(error: BaseException) -> AppError | None:
+    """Return the ``503 storage_unavailable`` refusal when ``error`` is a store outage.
+
+    ``error`` is whatever a session call raised. A PostgreSQL connectivity failure is
+    answered with one fixed :class:`AppError` — code ``storage_unavailable`` at ``503`` —
+    so a route reports the relational store as unavailable instead of letting a driver
+    exception reach the unhandled-error handler as ``500 internal_error`` (plan 0.3.3,
+    0.14.1: an unreachable store is a distinct, visible state, and a ``5xx`` is what sends
+    the agent back to its spool or its log ring to retry). The message is one fixed
+    sentence: a driver error can name the target and the DSN holds the password, so
+    nothing the exception said is echoed.
+
+    Every other error returns ``None`` and the caller re-raises it unchanged: an
+    :class:`AppError` a service already chose (the log store's missing partition, the
+    ``404`` for an unknown source), an ``IntegrityError`` or ``ProgrammingError`` from the
+    schema, and any programming defect (``RuntimeError``, ``ValueError``) must never be
+    reported as an outage.
+
+    :func:`check_database` is the other reader of the same failures: it asks whether the
+    store answers at all, while this classifies an error that already happened.
+    """
+    if isinstance(error, AppError) or not isinstance(error, _UNAVAILABLE_ERRORS):
+        return None
+    return AppError(
+        code=ErrorCode.storage_unavailable,
+        message=_DATABASE_UNAVAILABLE_MESSAGE,
+        status_code=503,
+    )
 
 
 async def dispose_engine() -> None:

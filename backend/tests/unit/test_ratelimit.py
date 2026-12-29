@@ -19,6 +19,14 @@ from datetime import timedelta
 
 import pytest
 
+from app.api.deps import (
+    AGENT_LOGS_LIMIT,
+    AGENT_REPORTS_LIMIT,
+    HOST_ACTION_LIMIT,
+    SEARCH_LIMIT,
+    TERMINAL_CREATE_LIMIT,
+    rate_limit_key,
+)
 from app.schemas.common import AppError, ErrorCode
 from app.security.ratelimit import (
     HOST_ACTIONS_PER_USER,
@@ -197,6 +205,48 @@ def test_keys_hold_independent_allowances_even_with_different_limits() -> None:
 
     assert limiter.retry_after_seconds(login_key) == 12
     assert limiter.retry_after_seconds(host_key) == 6
+
+
+def test_rate_limit_key_separates_each_published_limit_of_one_principal() -> None:
+    host_id = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
+    reports = rate_limit_key("host", host_id, *AGENT_REPORTS_LIMIT)
+    logs = rate_limit_key("host", host_id, *AGENT_LOGS_LIMIT)
+
+    # The same principal and limit always produce the same bucket key, carrying the
+    # principal kind, the principal, the limit and the whole window seconds.
+    assert reports == rate_limit_key("host", host_id, *AGENT_REPORTS_LIMIT)
+    assert reports == f"host:{host_id}:10:60"
+    # The other published limit of that principal lands in its own bucket.
+    assert logs == f"host:{host_id}:60:60"
+    assert reports != logs
+
+    user_id = 42
+    user_keys = {
+        rate_limit_key("user", user_id, *limit)
+        for limit in (HOST_ACTION_LIMIT, TERMINAL_CREATE_LIMIT, SEARCH_LIMIT)
+    }
+    assert len(user_keys) == 3
+    # The principal kind is part of the key, so an IP and a host id that read alike
+    # never share a bucket.
+    assert rate_limit_key("ip", host_id, *LOGIN_PER_IP) != rate_limit_key(
+        "host", host_id, *LOGIN_PER_IP
+    )
+
+
+def test_a_hosts_reports_and_log_batches_spend_two_independent_buckets() -> None:
+    limiter = Limiter(clock=FakeClock())
+    host_id = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
+    reports = rate_limit_key("host", host_id, *AGENT_REPORTS_LIMIT)
+    logs = rate_limit_key("host", host_id, *AGENT_LOGS_LIMIT)
+
+    for _ in range(AGENT_REPORTS_LIMIT[0]):
+        limiter.check(reports, *AGENT_REPORTS_LIMIT)
+    _reject(limiter, reports, *AGENT_REPORTS_LIMIT)
+
+    # The reports bucket is exhausted; the log batches still get their full allowance.
+    for _ in range(AGENT_LOGS_LIMIT[0]):
+        limiter.check(logs, *AGENT_LOGS_LIMIT)
+    _reject(limiter, logs, *AGENT_LOGS_LIMIT)
 
 
 def test_reset_clears_every_bucket_and_restores_the_full_allowance() -> None:

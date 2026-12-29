@@ -4,7 +4,7 @@
 paths every router, service, worker and CLI command reaches PostgreSQL through. Its module
 docstring is the contract this suite pins:
 
-* **The public surface.** ``__all__`` names the eleven exported symbols and the pool and
+* **The public surface.** ``__all__`` names the twelve exported symbols and the pool and
   health constants are the sizing the module documents, so a change to the pool is a
   deliberate edit here rather than a silent drift.
 * **Import purity.** Importing the module needs no ``FLEETVIEW_*`` variable, builds no
@@ -30,6 +30,12 @@ docstring is the contract this suite pins:
   ``HEALTH_TIMEOUT``, never raises, and logs a single WARNING naming the exception class and
   the redacted message; ``dispose_engine`` clears both caches under the lock and is a no-op
   when nothing was built.
+* **PostgreSQL outage classification.** ``database_unavailable`` turns a connectivity
+  failure — SQLAlchemy's ``OperationalError``, ``InterfaceError``, ``TimeoutError`` and
+  ``DisconnectionError``, and the raw ``OSError`` subclasses the asyncpg dialect lets
+  escape unwrapped — into ``AppError(storage_unavailable, 503)`` with one fixed message,
+  and returns ``None`` for every other error so a chosen ``AppError`` or a defect is never
+  reported as an outage (AAP 0.3.3, 0.14.1).
 
 Nothing here opens a socket, touches a real PostgreSQL server or sleeps on the wall clock
 beyond the 0.01-second probe timeout. The engine constructor and the health probe's
@@ -44,6 +50,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import socket
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -51,6 +58,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import exc as sqlalchemy_exc
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 import app.db.session as session_module
@@ -69,7 +77,7 @@ _UNREACHABLE_SAFE_DSN = "postgresql+asyncpg://fleetview:***@127.0.0.1:1/fleetvie
 # The refusal text ``_async_dsn`` raises for a DSN naming another store or driver.
 _DSN_REFUSAL = "FLEETVIEW_DATABASE_URL must be a PostgreSQL DSN"
 
-# The eleven exported names, in the order the module lists them.
+# The twelve exported names, in the order the module lists them.
 _EXPECTED_ALL = [
     "HEALTH_TIMEOUT",
     "MAX_OVERFLOW",
@@ -77,6 +85,7 @@ _EXPECTED_ALL = [
     "POOL_SIZE",
     "POOL_TIMEOUT",
     "check_database",
+    "database_unavailable",
     "dispose_engine",
     "get_engine",
     "get_session",
@@ -252,7 +261,7 @@ class _DisposableEngine:
 # --- The public surface ---------------------------------------------------------
 
 
-def test_dunder_all_lists_the_eleven_exported_names() -> None:
+def test_dunder_all_lists_the_twelve_exported_names() -> None:
     """Contract item 1: the module exports exactly the documented surface, in order."""
     assert session_module.__all__ == _EXPECTED_ALL
 
@@ -312,7 +321,7 @@ def test_import_needs_no_environment_and_builds_no_engine() -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "app.db.session 11"
+    assert result.stdout.strip() == "app.db.session 12"
 
 
 # --- Contract item 3: DSN normalisation -----------------------------------------
@@ -829,3 +838,75 @@ async def test_dispose_engine_disposes_clears_and_lets_the_next_call_rebuild(
     monkeypatch.setattr(session_module, "get_settings", lambda: _settings())
     assert session_module.get_engine() is fresh
     assert len(calls) == 1
+
+
+# --- PostgreSQL outage classification -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionRefusedError(111, "Connection refused"),
+        ConnectionRefusedError(f"cannot reach {_ASYNC_DSN}"),
+        ConnectionResetError(104, "Connection reset by peer"),
+        socket.gaierror(-5, "No address associated with hostname"),
+        TimeoutError("timed out waiting for the server"),
+        sqlalchemy_exc.OperationalError(
+            "SELECT 1", {}, ConnectionRefusedError(111, "Connection refused")
+        ),
+        sqlalchemy_exc.InterfaceError("SELECT 1", {}, ConnectionResetError(104, "reset")),
+        sqlalchemy_exc.TimeoutError("QueuePool limit of size 10 overflow 20 reached"),
+        sqlalchemy_exc.DisconnectionError("connection invalidated"),
+    ],
+    ids=[
+        "connection-refused",
+        "connection-refused-carrying-dsn",
+        "connection-reset",
+        "dns-failure",
+        "builtin-timeout",
+        "operational-error",
+        "interface-error",
+        "pool-timeout",
+        "disconnection-error",
+    ],
+)
+def test_database_unavailable_answers_503_for_a_connectivity_failure(
+    error: BaseException,
+) -> None:
+    """Every connectivity class the classifier names becomes one ``503 storage_unavailable``."""
+    unavailable = session_module.database_unavailable(error)
+
+    assert isinstance(unavailable, AppError)
+    assert unavailable.code is ErrorCode.storage_unavailable
+    assert unavailable.status_code == 503
+    assert unavailable.details == {}
+    # One fixed sentence, so a driver message naming the target or the DSN is never echoed.
+    assert unavailable.message == "the relational store is unavailable"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        AppError(code=ErrorCode.not_found, message="log source not found", status_code=404),
+        AppError(
+            code=ErrorCode.storage_unavailable,
+            message="log partition missing",
+            status_code=503,
+        ),
+        sqlalchemy_exc.IntegrityError("INSERT ...", {}, Exception("no partition for the row")),
+        sqlalchemy_exc.ProgrammingError("SELECT ...", {}, Exception("syntax error at or near")),
+        RuntimeError("could not connect " + _ASYNC_DSN),
+        ValueError("bad value"),
+    ],
+    ids=[
+        "chosen-404",
+        "chosen-503",
+        "integrity-error",
+        "programming-error",
+        "runtime-error",
+        "value-error",
+    ],
+)
+def test_database_unavailable_leaves_every_other_error_alone(error: BaseException) -> None:
+    """A chosen ``AppError`` and every defect stay ``None``, so no bug is masked as an outage."""
+    assert session_module.database_unavailable(error) is None

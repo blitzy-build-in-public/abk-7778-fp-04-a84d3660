@@ -6,7 +6,10 @@ administrator configures for one host. Every route is thin — it resolves the
 caller through :mod:`app.api.deps`, reads or writes PostgreSQL and answers
 through the response model of :mod:`app.schemas.hosts`. Nothing here evaluates a
 threshold, writes an audit row for a host action or publishes to the realtime
-hub: those belong to ``app.services.*`` (plan 0.7.1).
+hub: those belong to ``app.services.*`` (plan 0.7.1). It does keep the hub's
+known-host cache in step with the rows it reads and writes — a host the dashboard
+can list is one it can subscribe to, and a deleted host stops being one —
+without the hub reaching into PostgreSQL itself.
 
 Two contracts this module owns, and why they are shaped the way they are:
 
@@ -119,7 +122,7 @@ from app.schemas.hosts import (
 from app.security.allowlist import validate_log_path
 from app.security.tokens import auth_failures, mint_agent_token
 from app.services import logs as log_service
-from app.services import topology
+from app.services import realtime, topology
 
 __all__ = ["push_config_sync", "router"]
 
@@ -401,10 +404,16 @@ async def _get_host(session: AsyncSession, host_id: str) -> Host:
 
 
 async def _read_host(session: AsyncSession, host_id: str) -> HostRead | None:
-    """Read one host through the fleet projection, or ``None`` when it is gone."""
+    """Read one host through the fleet projection, or ``None`` when it is gone.
+
+    A row that was found also marks the host known to the realtime hub, so a
+    browser that has just read the host can subscribe to ``host:<id>`` without
+    waiting for the agent's next report.
+    """
     rows = (await session.execute(_fleet_statement().where(Host.id == host_id))).all()
     if not rows:
         return None
+    realtime.hub.mark_host_known(host_id)
     return _host_read(rows[0])
 
 
@@ -429,7 +438,8 @@ async def _read_host_detail(
     header shows (plan 0.7.3): ``open_alerts``, ``services``, ``deployments`` and
     ``log_sources`` — each a correlated subquery over the row's own ``host_id``,
     so a host with forty services still answers one statement. The host's token
-    metadata is read in the same statement, as the fleet list reads it.
+    metadata is read in the same statement, as the fleet list reads it. A row that
+    was found also marks the host known to the realtime hub, as ``_read_host`` does.
     """
     row = (
         await session.execute(
@@ -448,6 +458,7 @@ async def _read_host_detail(
     ).first()
     if row is None:
         return None
+    realtime.hub.mark_host_known(host_id)
     counts = {
         "open_alerts": int(row.open_alerts or 0),
         "services": int(row.services or 0),
@@ -876,7 +887,13 @@ async def list_hosts(
         statement = statement.where(Host.status == _validated_status_filter(status))
     statement = statement.order_by(Host.name, Host.id).limit(_MAX_HOST_ROWS)
     rows = (await session.execute(statement)).all()
-    return [_host_read(row) for row in rows]
+    hosts = [_host_read(row) for row in rows]
+    # Every host the list returns is one the dashboard can open, so the hub is told
+    # each exists: subscribing to ``host:<id>`` must not depend on the host having
+    # reported since the process started, whose known-host cache is memory only.
+    for host in hosts:
+        realtime.hub.mark_host_known(host.id)
+    return hosts
 
 
 @router.post("", response_model=HostCreated, status_code=201)
@@ -897,7 +914,9 @@ async def create_host(
     ``HostCreate``, which hands the value to
     ``app.security.allowlist.validate_host_name``; a name already taken is
     ``409 conflict``, checked before the insert and again if a concurrent request
-    wins the race on the unique index.
+    wins the race on the unique index. The created host is marked known to the
+    realtime hub once the row has committed, so a dashboard can subscribe to
+    ``host:<id>`` before the agent has reported.
     """
     clash = (await session.execute(select(Host.id).where(Host.name == body.name))).first()
     if clash is not None:
@@ -938,6 +957,10 @@ async def create_host(
         await session.rollback()
         raise _conflict(_HOST_NAME_CONFLICT, name=body.name) from error
 
+    # After the commit, so only a host that exists is known to the hub: the dashboard
+    # subscribes to ``host:<id>`` as soon as it shows the created host, before the
+    # agent's first report could have marked it.
+    realtime.hub.mark_host_known(host_id)
     return HostCreated(
         host=HostRead(
             id=host_id,
@@ -1062,8 +1085,8 @@ async def delete_host(
     the delete so every live tail stream following one of them ends once the
     delete has committed, yielding its ``source removed`` end frame instead of
     holding a socket for a source that no longer exists (plan 0.10.2). The live
-    control channel is closed and the topology cache forgets the host once the
-    delete has committed.
+    control channel is closed and the topology cache and the realtime hub's
+    known-host cache forget the host once the delete has committed.
     """
     host = await _get_host(session, id)
     host_id = host.id
@@ -1100,6 +1123,9 @@ async def delete_host(
     # The topology cache is the registry the graph is built from: without this the
     # deleted host would stay on the map until the process restarted.
     topology.forget_host(host_id)
+    # The hub's known-host cache names hosts that exist: a deleted one must stop
+    # being a subscribed topic the moment its row is gone.
+    realtime.hub.forget_host(host_id)
     return Response(status_code=204)
 
 

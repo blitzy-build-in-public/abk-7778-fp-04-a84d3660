@@ -18,8 +18,9 @@ alert_instances           400 days               resolved rows only: an open ins
 alert_events              400 days               the contractual record SLA reports read
 host_status_events        400 days               closed intervals only: an open interval
                                                  would break SLA arithmetic
-notification_deliveries   30 days                rows with a NULL ``sent_at`` age out with
-                                                 their instance at 400 days instead
+notification_deliveries   30 days                a NULL ``sent_at`` is only a row a crash
+                                                 left ``queued``; it ages out with its
+                                                 instance at 400 days instead
 notification_state        30 days                a NULL ``last_sent_at`` ages out with its
                                                  instance; a dedup row older than 30 days
                                                  being dropped is the stated trade-off
@@ -258,8 +259,10 @@ RETENTION_WINDOWS: Final[tuple[RetentionWindow, ...]] = (
         days=400,
         predicate="ended_at IS NOT NULL",
     ),
-    # A row with a NULL sent_at carries no timestamp to judge against; it stays until its
-    # instance is dropped at 400 days and the ON DELETE CASCADE takes it.
+    # ``sent_at`` is a delivery's terminal timestamp: the send for a sent row, the instant
+    # the failure was recorded for a failed one, so both outcomes age out here. A row with
+    # a NULL sent_at is only one a crash left ``queued``; it stays until its instance is
+    # dropped at 400 days and the ON DELETE CASCADE takes it.
     RetentionWindow(
         table="notification_deliveries",
         model=NotificationDelivery,

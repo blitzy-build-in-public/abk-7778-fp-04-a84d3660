@@ -102,10 +102,17 @@ export at all.
 
 | Setting | Default | Used for |
 | --- | --- | --- |
-| `FLEETVIEW_E2E_API_URL` | `FLEETVIEW_PUBLIC_URL`, then `http://127.0.0.1:8000` | The backend and its `/api/v1` prefix |
-| `FLEETVIEW_E2E_MAILPIT_URL` | `http://127.0.0.1:8025` | Mailpit's API |
-| `FLEETVIEW_E2E_SLACK_URL` | the origin of `FLEETVIEW_SLACK_WEBHOOK_URL`, else `http://127.0.0.1:8099` | The Slack stub's control surface |
+| `FLEETVIEW_E2E_API_URL` | `FLEETVIEW_PUBLIC_URL`, then `http://127.0.0.1:${FLEETVIEW_BACKEND_HOST_PORT:-8000}` | The backend and its `/api/v1` prefix |
+| `FLEETVIEW_E2E_MAILPIT_URL` | `http://127.0.0.1:${FLEETVIEW_MAILPIT_HTTP_HOST_PORT:-8025}` | Mailpit's API |
+| `FLEETVIEW_E2E_SLACK_URL` | the origin of `FLEETVIEW_SLACK_WEBHOOK_URL` when it is loopback, else `http://127.0.0.1:${FLEETVIEW_SLACKSTUB_HOST_PORT:-8099}` | The Slack stub's control surface |
 | `FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL`, `FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD` | the values in `.env.example` | The bootstrap administrator's sign-in |
+
+Each fallback port is the published host port `.env.example` documents for that service, read
+through the same chain, so a stack whose ports were moved is followed with nothing exported: a
+second stack on one host — `COMPOSE_PROJECT_NAME=fleetview-2 make up` with all six
+`FLEETVIEW_*_HOST_PORT` keys changed in its `.env` — is probed on the ports it published. A
+host-port value that is not an integer from 1 to 65535 fails the run with an error naming the
+key.
 
 ### What a skip means
 

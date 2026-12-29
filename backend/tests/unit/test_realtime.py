@@ -20,7 +20,9 @@ network, no event loop beyond the test's own and no configuration:
 * role filtering is silent: a viewer gets ``fleet``, ``alerts`` and ``host:<id>``
   and loses ``deploy:<id>`` without an error, while an operator gets all four;
 * an unmarked host id raises ``AppError(not_found)`` until ``mark_host_known`` has
-  seen it, and the four topic spellings are the only ones accepted;
+  seen it, the four topic spellings are the only ones accepted, and
+  ``unknown_host_ids`` names the valid host topics the cache cannot answer, once
+  each in topic order, so the stream route knows what to resolve in the hosts table;
 * ``close_user`` closes exactly one account's sockets and ``close_all`` closes
   everything with the service-restart code ``1012``;
 * ``publish`` is a plain function, not a coroutine, and a stalled consumer never
@@ -63,6 +65,7 @@ from app.services.realtime import (
 NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
 HOST_A = "01ARZ3NDEKTSV4RRFFQ69G5FA1"
 HOST_B = "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+HOST_C = "01ARZ3NDEKTSV4RRFFQ69G5FA3"
 
 
 @pytest.fixture(autouse=True)
@@ -731,6 +734,47 @@ def test_a_closed_subscriber_still_registered_is_forgotten_without_reclosing() -
 
 
 # ------------------------------------------------------------------------ known ids
+
+
+def test_unknown_host_ids_names_the_unmarked_hosts_in_topic_order_once_each() -> None:
+    """The stream route resolves exactly the valid host topics the cache cannot answer."""
+    hub = RealtimeHub()
+    hub.mark_host_known(HOST_A)
+    topics = [
+        f"host:{HOST_B}",
+        f"host:{HOST_A}",
+        f"host:{HOST_B}",
+        realtime.TOPIC_FLEET,
+        realtime.TOPIC_ALERTS,
+        "deploy:7",
+        "host:not-a-ulid",
+        f"host:{HOST_A.lower()}",
+        "not-a-topic",
+        f"host:{HOST_C}",
+    ]
+
+    assert hub.unknown_host_ids(topics) == [HOST_B, HOST_C]
+
+
+def test_unknown_host_ids_answers_nothing_for_known_hosts_other_kinds_or_no_topics() -> None:
+    hub = RealtimeHub()
+    hub.mark_host_known(HOST_A)
+    hub.mark_host_known(HOST_B)
+
+    assert hub.unknown_host_ids([f"host:{HOST_A}", f"host:{HOST_B}"]) == []
+    assert hub.unknown_host_ids([realtime.TOPIC_FLEET, realtime.TOPIC_ALERTS, "deploy:7"]) == []
+    assert hub.unknown_host_ids([]) == []
+
+
+def test_unknown_host_ids_follows_marks_and_forgets() -> None:
+    hub = RealtimeHub()
+    topic = f"host:{HOST_A}"
+
+    assert hub.unknown_host_ids([topic]) == [HOST_A]
+    hub.mark_host_known(HOST_A)
+    assert hub.unknown_host_ids([topic]) == []
+    hub.forget_host(HOST_A)
+    assert hub.unknown_host_ids([topic]) == [HOST_A]
 
 
 def test_mark_host_known_accepts_ulids_and_ignores_anything_else() -> None:

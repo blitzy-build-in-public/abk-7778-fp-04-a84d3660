@@ -702,7 +702,7 @@ async def test_the_lifespan_installs_the_listener_before_the_scheduler_and_detac
     monkeypatch.setattr(notifications, "start", start_notifications)
     monkeypatch.setattr(notifications, "stop", stop_notifications)
     monkeypatch.setattr(uptime, "reconcile_open_intervals", reconcile)
-    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "absent")
+    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
 
     install = hub_registry.set_presence_listener
 

@@ -104,8 +104,9 @@ class HealthReport(BaseModel):
     - ``workers``: the background loops and the ``notifications`` dispatcher,
       ``ok=False`` when any job's ``last_error`` is set, with the per-job detail in
       ``jobs``.
-    - ``static_bundle``: whether the built dashboard was found at the fixed
-      ``/app/static`` path.
+    - ``static_bundle``: whether the built dashboard was found — in the runtime image at
+      ``/app/static``, or in the checkout's ``frontend/dist`` for a backend run natively
+      from the repository.
 
     All five are required: a component a client had to treat as optional would read as
     healthy when it is simply missing.

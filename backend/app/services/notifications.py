@@ -27,7 +27,11 @@ and a slow channel can never slow alert evaluation down.
   of attempts and carries no dedup decision: a suppressed repeat increments the
   state row's ``suppressed_count`` and writes no delivery row, because the
   30-day retention window keys that table on ``sent_at`` and a row written with
-  no timestamp could never age out (plan 0.4.4).
+  no timestamp could never age out (plan 0.4.4). ``sent_at`` is therefore the
+  delivery's terminal timestamp — the instant its attempt series reached its
+  outcome: the send for ``status=sent``, the recording of the failure for
+  ``status=failed`` — so a row that reached either outcome ages out on that one
+  window, and only a row a crash left ``queued`` carries a NULL.
 * **Secrets never leave the process.** The SMTP password and the Slack webhook
   URL come from :mod:`app.settings` and appear in no log line, no exception
   message and no stored error: the Slack adapter reports a status code or a
@@ -68,6 +72,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.db.models import (
+    AlertInstance,
     DeliveryStatus,
     NotificationChannel,
     NotificationDelivery,
@@ -997,12 +1002,18 @@ async def _hand_off(
 async def _put_nowait_now(
     session: AsyncSession, channel: str, job: DeliveryJob, row: NotificationDelivery
 ) -> None:
-    """Put ``job`` on its queue at once, failing the row if the queue is full."""
+    """Put ``job`` on its queue at once, failing the row if the queue is full.
+
+    A full queue ends the attempt series before its first attempt, so the row is
+    stamped with the instant it failed: ``sent_at`` is the terminal timestamp the
+    30-day retention window ages the row out by, whatever the outcome (plan 0.4.4).
+    """
     try:
         _queues[channel].put_nowait(job)
     except asyncio.QueueFull:
         row.status = DeliveryStatus.failed
         row.error = "queue_full"
+        row.sent_at = datetime.now(tz=UTC)
         _note_failure(channel, "queue_full")
         await session.flush()
         logger.warning(
@@ -1105,8 +1116,18 @@ def _schedule_queue_full(delivery_id: int) -> None:
 
 
 async def _mark_queue_full(delivery_id: int) -> None:
-    """Mark one committed delivery failed with ``queue_full``."""
-    await _mark_delivery(delivery_id, status=DeliveryStatus.failed, error="queue_full")
+    """Mark one committed delivery failed with ``queue_full`` at the current instant.
+
+    This is the commit-hook path of a full queue, the counterpart of
+    :func:`_put_nowait_now`; the row is stamped with ``sent_at`` here too, so the
+    delivery ages out of its 30-day retention window whichever path failed it.
+    """
+    await _mark_delivery(
+        delivery_id,
+        status=DeliveryStatus.failed,
+        error="queue_full",
+        sent_at=datetime.now(tz=UTC),
+    )
 
 
 def _host_name(host: HostLike | str) -> str:
@@ -1499,7 +1520,12 @@ async def _process_job(job: DeliveryJob) -> None:
             job.channel,
             job.delivery_id,
         )
-        await _mark_delivery(job.delivery_id, status=DeliveryStatus.failed, error="circuit_open")
+        await _mark_delivery(
+            job.delivery_id,
+            status=DeliveryStatus.failed,
+            error="circuit_open",
+            sent_at=datetime.now(tz=UTC),
+        )
         return
 
     if job.channel == SLACK:
@@ -1604,12 +1630,32 @@ async def _record_sent(job: DeliveryJob, attempts: int, latency_ms: int) -> None
     create either. Carrying on would insert a ``notification_state`` row for an
     instance that no longer exists, which the instance foreign key rejects at
     commit; the send itself did succeed, so it is logged and nothing else.
+
+    The instance row is locked ``FOR KEY SHARE`` as this session's first statement
+    and that lock is what keeps that case quiet: a host delete's cascade takes
+    ``FOR UPDATE`` on the instance, which conflicts with ``FOR KEY SHARE``, so the
+    delete waits for this commit while an ordinary update of the instance does not
+    block. Every row read here therefore still exists when the transaction commits;
+    an instance that is already gone leaves nothing to record and takes the
+    "no longer exists" path without writing or logging an error.
     """
     sent_at = datetime.now(tz=UTC)
     _last_failures.pop(job.channel, None)
     try:
         async with session_scope() as session:
-            row = await session.get(NotificationDelivery, job.delivery_id)
+            instance = await session.get(
+                AlertInstance,
+                job.instance.id,
+                with_for_update={"read": True, "key_share": True},
+            )
+            # A deleted instance took its delivery rows with it, so there is nothing
+            # to read in that case and the vanished-row path below covers both ways
+            # the row can be gone.
+            row = (
+                None
+                if instance is None
+                else await session.get(NotificationDelivery, job.delivery_id)
+            )
             if row is None:
                 logger.info(
                     "notification delivery %d no longer exists (its alert instance was "
@@ -1660,14 +1706,31 @@ async def _record_failed(job: DeliveryJob, attempts: int, error: BaseException |
         status=DeliveryStatus.failed,
         attempts=attempts,
         error=text,
+        sent_at=datetime.now(tz=UTC),
     )
 
 
 async def _mark_delivery(delivery_id: int, **fields: Any) -> None:
-    """Write the given columns onto one delivery row in a session of its own."""
+    """Write the given columns onto one delivery row in a session of its own.
+
+    A failing caller passes ``sent_at`` with the failure: ``sent_at`` is the
+    delivery's terminal timestamp, the instant the attempt series reached its
+    outcome, and the 30-day retention window deletes a ``notification_deliveries``
+    row on it (plan 0.4.4). A failed row left with a NULL would never satisfy that
+    window and would survive until its alert instance is dropped at 400 days.
+
+    The row is read ``FOR KEY SHARE`` so a host delete's cascade — hosts to
+    ``alert_instances`` to this row — waits for this commit instead of taking the
+    row between the read and the write, which would otherwise surface as an error
+    on the update of a row that no longer exists.
+    """
     try:
         async with session_scope() as session:
-            row = await session.get(NotificationDelivery, delivery_id)
+            row = await session.get(
+                NotificationDelivery,
+                delivery_id,
+                with_for_update={"read": True, "key_share": True},
+            )
             if row is None:
                 logger.warning("notification delivery %d no longer exists", delivery_id)
                 return
@@ -1682,18 +1745,30 @@ async def _mark_delivery(delivery_id: int, **fields: Any) -> None:
 
 
 async def _fail_queued_deliveries(error_text: str) -> int:
-    """Mark every delivery still ``queued`` as failed with ``error_text``."""
+    """Mark every delivery still ``queued`` as failed with ``error_text``.
+
+    Every row the batch fails carries the one instant the batch ran as its
+    ``sent_at``: a queue drained by shutdown is the end of those attempt series,
+    and that timestamp is what ages the rows out of the 30-day retention window
+    (plan 0.4.4).
+
+    The queued rows are locked ``FOR UPDATE`` by the select so a host delete's
+    cascade waits for this commit: one row taken mid-batch would raise on the
+    update and roll the whole batch back, leaving every other queued row unfailed.
+    """
     updated = 0
+    moment = datetime.now(tz=UTC)
     try:
         async with session_scope() as session:
             result = await session.execute(
-                select(NotificationDelivery).where(
-                    NotificationDelivery.status == DeliveryStatus.queued
-                )
+                select(NotificationDelivery)
+                .where(NotificationDelivery.status == DeliveryStatus.queued)
+                .with_for_update()
             )
             for row in result.scalars().all():
                 row.status = DeliveryStatus.failed
                 row.error = error_text
+                row.sent_at = moment
                 updated += 1
     except Exception as error:
         logger.error(

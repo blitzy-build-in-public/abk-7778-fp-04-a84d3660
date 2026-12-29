@@ -34,9 +34,12 @@ Rate limits
 Both ingest routes carry the published per-host limits as a dependency, not as a check
 inside the handler (plan 0.7.3, "limits are enforced by an in-process token bucket keyed
 on the authenticated principal"): reports 10 per minute per host and log batches 60 per
-minute per host, keyed on the authenticated host id. The refusal is the limiter's own
-``429 rate_limited`` and ``app.main``'s ``AppError`` handler renders the wait as
-``Retry-After`` before any body is read or any store is touched.
+minute per host. Each limit's bucket is keyed on the authenticated host id and on the
+published limit itself (:func:`app.api.deps.rate_limit_key`), so a host's reports and
+log batches draw on separate budgets and exhausting one limit leaves the other intact.
+The refusal is the limiter's own ``429 rate_limited`` and ``app.main``'s ``AppError``
+handler renders the wait as ``Retry-After`` before any body is read or any store is
+touched.
 
 What the handlers do, and what they deliberately do not
 -------------------------------------------------------
@@ -109,9 +112,12 @@ the two ingest routes and the channel's ``1008`` close for the same refusal ther
 log source that is unknown or disabled, ``validation_error`` at ``422`` for a body the
 schema refuses and for the store's permanent rejection of a sample batch,
 ``rate_limited`` at ``429`` with ``Retry-After``, and ``storage_unavailable`` at ``503``
-when InfluxDB cannot take the samples — the answer that sends the agent back to its
-spool (plan 0.3.3). Roles are irrelevant here: an agent has no dashboard role, and no
-handler inspects one.
+when a store cannot take the work: the relational store when PostgreSQL cannot be reached
+for the credential lookup, the source lookup, the insert or the commit, and InfluxDB when
+it cannot take the samples — the answer that sends the agent back to its spool or its log
+ring to retry rather than letting a driver error answer ``500 internal_error`` (plan 0.3.3,
+0.14.1). Roles are irrelevant here: an agent has no dashboard role, and no handler inspects
+one.
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -136,6 +142,7 @@ from app.api.deps import (
     agent_host_from_websocket,
     rate_limit,
 )
+from app.db.session import database_unavailable
 from app.schemas.agent import AgentLogBatch, AgentReport, ReportAck
 from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
 from app.services import ingest, logs
@@ -168,10 +175,34 @@ _ERROR_DESCRIPTIONS: Final[dict[int, str]] = {
         "samples permanently. The uniform error envelope carries the detail in `details`."
     ),
     503: (
-        "The time-series store could not take the samples. The agent spools the report "
-        "and retries; the samples are written at their original `collected_at`."
+        "A store could not take the work: PostgreSQL could not be reached for the credential "
+        "lookup, the source lookup, the insert or the commit, or the time-series store could "
+        "not take a report's samples. The agent keeps the report or batch and retries; "
+        "samples are written at their original `collected_at`."
     ),
 }
+
+
+def _database_outage(error: Exception, *, operation: str) -> AppError | None:
+    """Return the ``503`` refusal for a PostgreSQL connectivity failure, else ``None``.
+
+    The single place these routes classify a store failure, so both ingest handlers treat a
+    dead connection exactly as :func:`app.api.deps.get_agent_host` does: an ``AppError``
+    the services already chose — the log store's missing-partition ``503``, the ``404`` for
+    an unknown source — and every non-connectivity error are left to propagate unchanged
+    (:func:`app.db.session.database_unavailable`). The warning names the operation and the
+    exception class only: a driver's message can carry the target, and the DSN holds the
+    password.
+    """
+    unavailable = database_unavailable(error)
+    if unavailable is None:
+        return None
+    logger.warning(
+        "%s could not reach PostgreSQL (%s); answering storage_unavailable",
+        operation,
+        type(error).__name__,
+    )
+    return unavailable
 
 
 def _error_responses(
@@ -248,19 +279,28 @@ async def submit_report(
     the sequence had already been evaluated, which skips evaluation only — the samples
     are still written at their original ``collected_at``.
 
-    A storage outage answers ``503 storage_unavailable`` and the agent spools; a sample
-    the store rejects permanently answers ``422 validation_error``, which the agent does
-    not retry. Both are raised by the service and rendered by the application's single
-    ``AppError`` handler.
+    A store outage — InfluxDB taking no samples, or PostgreSQL unreachable for the
+    claim, the evaluation, the host row or the commit — answers ``503
+    storage_unavailable`` and the agent spools; a sample the store rejects permanently
+    answers ``422 validation_error``, which the agent does not retry. The InfluxDB and
+    ``422`` refusals are raised by the service; the relational outage is classified here
+    through :func:`app.db.session.database_unavailable`, and every other error is
+    re-raised unchanged for the application's single unhandled-error handler.
     """
-    return await ingest.ingest_report(report, host, session=session)
+    try:
+        return await ingest.ingest_report(report, host, session=session)
+    except Exception as error:
+        unavailable = _database_outage(error, operation="agent report ingest")
+        if unavailable is None:
+            raise
+        raise unavailable from error
 
 
 @router.post(
     "/logs",
     status_code=status.HTTP_202_ACCEPTED,
     summary="Accept one batch of agent-shipped log lines",
-    responses=_error_responses(401, 403, 404, 422, 429, limit=AGENT_LOGS_LIMIT),
+    responses=_error_responses(401, 403, 404, 422, 429, 503, limit=AGENT_LOGS_LIMIT),
 )
 async def submit_log_batch(
     batch: AgentLogBatch,
@@ -284,11 +324,21 @@ async def submit_log_batch(
     together, so an operator can see what the ring lost without the control plane
     inventing a response contract nothing reads. A missing day partition surfaces from
     the store as ``503 storage_unavailable`` rather than a silently dropped batch: the
-    agent keeps the batch and retries.
+    agent keeps the batch and retries. A PostgreSQL outage anywhere in the source lookup,
+    the insert or the commit answers the same ``503 storage_unavailable`` — an
+    unreachable store is a stated cause, never an unhandled ``500`` — and the
+    request-scoped session dependency rolls the transaction back; nothing is rolled back
+    a second time here.
     """
     _refuse_host_mismatch(batch.host_id, host.id)
-    inserted = await logs.store(session, host, batch.source_id, batch.lines)
-    await session.commit()
+    try:
+        inserted = await logs.store(session, host, batch.source_id, batch.lines)
+        await session.commit()
+    except Exception as error:
+        unavailable = _database_outage(error, operation="agent log batch ingest")
+        if unavailable is None:
+            raise
+        raise unavailable from error
     logger.info(
         "log batch stored: host_id=%s source_id=%d inserted=%d dropped=%d",
         host.id,

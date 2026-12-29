@@ -389,12 +389,14 @@ class RealtimeHub:
            ``host:<ULID>`` or ``deploy:<canonical bigint>``. Anything else raises
            ``AppError(not_found, "unknown topic")``, so a client learns it asked for
            something the hub has no idea how to route.
-        2. **Existence.** A ``host:<id>`` whose id is absent from the known-host cache
-           raises ``AppError(not_found, "unknown host")``. The cache is memory only —
-           ingest marks a host on every accepted report and the host routes mark one
-           when they list or create a host — so a miss costs the client a re-subscribe
-           after its next refetch and is never a security decision: the cache grants
-           nothing, it only names what the hub has been told about.
+        2. **Existence.** A ``host:<id>`` whose id the hub has not been told exists
+           raises ``AppError(not_found, "unknown host")``. The known-host cache is the
+           fast path in front of the ``hosts`` table, which is the authority on whether
+           a host exists: the stream route resolves the ids :meth:`unknown_host_ids`
+           reports as missing against that table and marks the rows it finds before
+           calling here, so a miss at this point is a host the table does not have
+           either. The cache grants nothing, it only names what the hub has been told
+           about.
         3. **Role.** A topic the connection's role may not read is dropped *silently*:
            it is left out of the returned list and raises nothing, so a stale client
            cannot tell "you may not see this" from "there is nothing to see". ``fleet``,
@@ -612,15 +614,44 @@ class RealtimeHub:
 
     # ------------------------------------------------------------------ known ids
 
+    def unknown_host_ids(self, topics: Sequence[str]) -> list[str]:
+        """Return the host ids ``topics`` names that this hub has not been told exist.
+
+        The read side of the known-host cache, for the stream route: a ``host:<ULID>``
+        topic whose id is absent here may still name a row in the ``hosts`` table, and
+        the hub touches no store, so the route resolves these ids there and marks the
+        ones it finds before calling :meth:`subscribe`. Ids come back in topic order
+        and once each, because one subscribe message may name a host twice.
+
+        A topic that is not a topic — an unknown spelling, a ``fleet``, ``alerts`` or
+        ``deploy:<id>`` name — is ignored rather than answered: :meth:`subscribe`
+        refuses the unknown spellings as ``unknown topic`` itself, and the other three
+        kinds are never gated on this cache.
+        """
+        missing: list[str] = []
+        seen: set[str] = set()
+        for topic in topics:
+            classified = _classify_topic(topic)
+            if classified is None:
+                continue
+            kind, object_id = classified
+            if kind != _KIND_HOST or object_id is None:
+                continue
+            if object_id in self._known_hosts or object_id in seen:
+                continue
+            seen.add(object_id)
+            missing.append(object_id)
+        return missing
+
     def mark_host_known(self, host_id: str) -> None:
         """Remember that ``host_id`` exists, so ``host:<id>`` may be subscribed to.
 
-        Called from ingest on every accepted report and from the host routes when they
-        list or create a host. It is a pure in-memory cache of names the hub has seen:
-        an id it does not hold cannot be subscribed to, which costs the client one
-        failed subscribe and a retry after its refetch, and grants nothing to anyone.
-        A value that is not a ULID could never be subscribed to either, so it is
-        ignored rather than stored.
+        The marks come from ingest on every accepted report, from the liveness sweep
+        and the uptime tracker, and from the host routes when they list, read or create
+        a host. This is the fast path in front of the ``hosts`` table rather than the
+        authority on what exists: a miss is a cue for the stream route to look the id
+        up in the table, and the cache grants nothing to anyone. A value that is not a
+        ULID could never be subscribed to either, so it is ignored rather than stored.
         """
         if not _is_ulid(host_id):
             logger.debug("ignoring a known-host mark that is not a ULID")
@@ -630,10 +661,12 @@ class RealtimeHub:
     def forget_host(self, host_id: str) -> None:
         """Drop a deleted host from the cache.
 
-        Connections already subscribed to that host's topic keep it until they
-        unsubscribe or reconnect: a deleted host publishes nothing, so the stale
-        subscription carries no data, and tearing it out under a live client would
-        surprise the reconnect that is about to drop it anyway.
+        Called by the host delete route once the row has gone, so a later subscribe to
+        that id is resolved against the ``hosts`` table and refused instead of being
+        answered from a stale entry. Connections already subscribed to that host's
+        topic keep it until they unsubscribe or reconnect: a deleted host publishes
+        nothing, so the stale subscription carries no data, and tearing it out under a
+        live client would surprise the reconnect that is about to drop it anyway.
         """
         self._known_hosts.pop(host_id, None)
 

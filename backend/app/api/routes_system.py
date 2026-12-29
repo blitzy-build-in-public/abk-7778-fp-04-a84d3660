@@ -37,7 +37,10 @@ The decisions a reader would otherwise reasonably take the other way:
   Both endpoints build the same five components from the same probes — the database check,
   the InfluxDB ping plus bootstrap state, the agent registry's connection count, the job
   outcomes :func:`app.workers.scheduler.status` reports for the eight scheduled loops and
-  the ``notifications`` dispatcher job, and the fixed dashboard directory. The readiness
+  the ``notifications`` dispatcher job, and the dashboard bundle directory — resolved
+  through :func:`app.static_bundle.find_bundle_root` over the same two candidates the SPA
+  catch-all searches, so both endpoints report the bundle the SPA is actually served
+  from. The readiness
   rule is ``/healthz``'s alone: it needs no sign-in and answers ``503`` when PostgreSQL is
   unreachable because it gates the container. This endpoint never answers ``503``; when it
   is reached and its own database probe finds the store unreachable it answers ``200`` with
@@ -53,20 +56,23 @@ The decisions a reader would otherwise reasonably take the other way:
   hub has closed. An inbound ``{"action": "ping"}`` is consumed and answered with nothing:
   the published outbound message on this socket is the envelope and nothing else.
 
-A subscribe message the hub refuses — an unknown topic spelling, a host id the hub does not
-know, a connection already at the 50-topic cap — leaves the connection **open** with nothing
-applied. The refusal is logged with the hub's own fixed code and message and the socket
-stays usable for the next message, because the documented close codes for this socket are
-only ``1000`` (logout), ``1012`` (backend restart), ``4401`` (missing, spent or expired
-ticket) and ``4403`` (a ticket minted for another user, surface or parameter set); a
-subscription mistake is not one of them. This route never closes the socket itself: on the
-normal disconnect path the client is already gone, and on a server-side close the hub has
-sent the frame.
+A subscribe message the hub refuses — an unknown topic spelling, a host id that names no
+host row, a connection already at the 50-topic cap — leaves the connection **open** with
+nothing applied. A ``host:<id>`` the hub's known-host cache has not been told about is
+resolved against the ``hosts`` table first (:func:`_remember_known_hosts`), because a cache
+emptied by a restart must not refuse a host that exists. The refusal is logged with the
+hub's own fixed code and message and the socket stays usable for the next message, because
+the documented close codes for this socket are only ``1000`` (logout), ``1012`` (backend
+restart), ``4401`` (missing, spent or expired ticket) and ``4403`` (a ticket minted for
+another user, surface or parameter set); a subscription mistake is not one of them. This
+route never closes the socket itself: on the normal disconnect path the client is already
+gone, and on a server-side close the hub has sent the frame.
 
 Nothing here reads configuration, builds an engine or touches a store at import time, so
 ``app.api.routes_system`` imports with an empty environment; the settings the channel status
 reports arrive through ``SettingsDep``, so a test replaces them through
-``app.dependency_overrides`` rather than through the process environment.
+``app.dependency_overrides`` rather than through the process environment. The bundle
+candidates are likewise computed when a health request resolves them, never at import.
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -75,14 +81,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, Any, Final, cast
 
 from fastapi import APIRouter, Depends, WebSocket
 from pydantic import ValidationError
+from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketDisconnect
 
+from app import static_bundle
 from app.agent_hub import registry as hub_registry
 from app.api.deps import (
     AdminDep,
@@ -92,7 +101,8 @@ from app.api.deps import (
     ticket_dependency,
 )
 from app.db import session as db_session
-from app.db.models import User
+from app.db.models import Host, User
+from app.db.session import session_scope
 from app.influx import client as influx_client
 from app.schemas.auth import SubscribeMessage, TicketRequest, TicketResponse
 from app.schemas.common import AppError, ErrorEnvelope, HealthComponent
@@ -117,10 +127,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["system"])
 
 # Where the built dashboard lives inside the runtime image (plan 0.4.1; the backend
-# Dockerfile copies the SPA build here). A fixed path and not a setting: plan 0.4.7
-# enumerates every environment variable this process reads and adds none for the bundle,
-# so the health report probes this one directory rather than a configured location.
-STATIC_DIR: Final[Path] = Path("/app/static")
+# Dockerfile copies the SPA build here), with the checkout's frontend/dist as the fallback
+# for a native run. Fixed paths and not settings: plan 0.4.7 enumerates every environment
+# variable this process reads and adds none for the bundle, so the health report searches
+# these two directories in order rather than a configured location.
+STATIC_DIR: Final[Path] = static_bundle.RUNTIME_STATIC_DIR
 
 # The fixed detail strings the health report carries when a component is not usable. Each
 # names the component's state in words an operator can act on and none can ever carry a
@@ -155,24 +166,27 @@ def _error_responses(*codes: int) -> dict[int | str, dict[str, Any]]:
 # ------------------------------------------------------------------ health and channels
 
 
-def _resolve_static_dir(directory: Path) -> Path | None:
-    """Return ``directory`` resolved, or ``None`` when there is no bundle there.
+def _bundle_candidates() -> tuple[Path, ...]:
+    """Return the directories the dashboard bundle may live in, in search order.
 
-    The same probe ``app.main`` runs for ``GET /healthz``: resolve strictly so a missing
-    path or a dangling symlink answers ``None`` rather than a path, then confirm it is a
-    directory. It runs in a worker thread (see :func:`_static_bundle_root`) because the
-    filesystem call blocks, and plan 0.14.1 has no blocking call on the event loop.
+    ``app.main`` searches the same two directories for the SPA catch-all: :data:`STATIC_DIR`
+    — the runtime image's ``/app/static`` — first and the checkout's ``frontend/dist``
+    second, for a backend run natively from the repository. The search is shared through
+    :mod:`app.static_bundle` rather than imported from ``app.main``, because ``app.main``
+    imports this module to mount it.
     """
-    try:
-        resolved = directory.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return resolved if resolved.is_dir() else None
+    return (STATIC_DIR, static_bundle.checkout_static_dir())
 
 
 async def _static_bundle_root() -> Path | None:
-    """Return the resolved dashboard directory, or ``None``, off the event loop."""
-    return await run_in_threadpool(_resolve_static_dir, STATIC_DIR)
+    """Return the resolved dashboard directory, or ``None``, off the event loop.
+
+    The probe runs in a worker thread because the filesystem calls block, and plan 0.14.1
+    has no blocking call on the event loop. ``_bundle_candidates`` only names the two
+    directories — naming the checkout one touches no disk — so building the list here costs
+    the loop nothing.
+    """
+    return await run_in_threadpool(static_bundle.find_bundle_root, _bundle_candidates())
 
 
 async def _influx_reachable() -> bool:
@@ -335,6 +349,44 @@ async def mint_stream_ticket(
 # -------------------------------------------------------------------- dashboard stream
 
 
+async def _remember_known_hosts(topics: Sequence[str]) -> None:
+    """Mark the hosts ``topics`` names that exist, so the hub accepts their subscriptions.
+
+    ``app.services.realtime`` keeps the known host ids in memory only and touches no
+    store, so a hub whose cache was emptied by a restart would refuse ``host:<id>`` for a
+    host that exists in the ``hosts`` table — and a browser, which sends only the topics
+    it has not subscribed yet, would never ask again until its socket reconnected. The
+    ids the hub reports missing are therefore resolved here against that table, the
+    authority on whether a host exists (plan 0.4.5), and the rows it returns are marked
+    before :meth:`app.services.realtime.RealtimeHub.subscribe` decides.
+
+    The lookup opens a session of its own and releases it as soon as the statement
+    returns, rather than taking the request-scoped session: a dashboard socket outlives
+    any request, and a request-scoped session would pin a pooled connection for the
+    socket's life. A store failure is logged and answered with nothing — the hub's
+    ``unknown host`` refusal then stands and the socket stays open, so a database outage
+    can neither close the stream nor turn a subscribe into a crash.
+    """
+    unknown = realtime.hub.unknown_host_ids(topics)
+    if not unknown:
+        return
+    # A message naming more unknown host ids than one connection may ever hold cannot be
+    # applied whatever the table answers — the hub refuses it before the cap could matter,
+    # as it did before this lookup existed — so the lookup is skipped rather than spent on
+    # a query whose result cannot change the outcome.
+    if len(unknown) > realtime.MAX_TOPICS:
+        return
+    try:
+        async with session_scope() as session:
+            found = await session.scalars(select(Host.id).where(Host.id.in_(unknown)))
+            host_ids = list(found.all())
+    except Exception as error:
+        logger.warning("stream host lookup failed: %s", redact(str(error)))
+        return
+    for host_id in host_ids:
+        realtime.hub.mark_host_known(host_id)
+
+
 async def _read_stream(websocket: WebSocket, subscriber: realtime.Subscriber) -> None:
     """Read subscription messages from one browser socket until the client disconnects.
 
@@ -345,13 +397,15 @@ async def _read_stream(websocket: WebSocket, subscriber: realtime.Subscriber) ->
     caller's bytes in the operator's log. The socket stays open, because none of the
     published close codes of this socket reports a bad message.
 
-    A ``subscribe`` the hub refuses raises :class:`app.schemas.common.AppError` — an
-    unknown topic spelling, a host id the hub does not know, a connection at the topic cap
-    — and the refusal is logged with the hub's fixed code and message while the connection
-    stays open with nothing applied: the hub applies every topic of a message or none of
-    them. ``ping`` is consumed and answered with nothing (the keepalive is the ASGI
-    server's protocol-level ping), and ``unsubscribe`` drops the named topics without a
-    reply.
+    A ``subscribe`` first resolves the ``host:<id>`` topics the hub has not been told
+    about against the ``hosts`` table (:func:`_remember_known_hosts`), so a host that
+    exists is accepted even before it has reported since the process started. A subscribe
+    the hub still refuses — an unknown topic spelling, a host id that names no host row, a
+    connection at the topic cap — raises :class:`app.schemas.common.AppError`, and the
+    refusal is logged with the hub's fixed code and message while the connection stays
+    open with nothing applied: the hub applies every topic of a message or none of them.
+    ``ping`` is consumed and answered with nothing (the keepalive is the ASGI server's
+    protocol-level ping), and ``unsubscribe`` drops the named topics without a reply.
     """
     while True:
         try:
@@ -376,6 +430,7 @@ async def _read_stream(websocket: WebSocket, subscriber: realtime.Subscriber) ->
             logger.warning("stream message rejected: not a valid subscription message")
             continue
         if message.action == "subscribe":
+            await _remember_known_hosts(message.topics)
             try:
                 await realtime.hub.subscribe(subscriber, message.topics)
             except AppError as error:

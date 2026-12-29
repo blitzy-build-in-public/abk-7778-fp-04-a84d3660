@@ -62,15 +62,16 @@ from sqlalchemy.pool import NullPool
 import app.settings as settings_module
 from app.agent_hub import registry as hub_registry
 from app.agent_hub.protocol import CLOSE_AUTH_FAILED
+from app.api import deps as deps_module
 from app.api import routes_agent
-from app.api.deps import AGENT_HOST_HEADER
+from app.api.deps import AGENT_HOST_HEADER, AGENT_LOGS_LIMIT, AGENT_REPORTS_LIMIT
 from app.db.models import Base, Host, HostStatusEvent, HostToken, LogEntry, LogSource, User
 from app.db.session import get_session
 from app.schemas.common import AppError, ErrorCode
 from app.security import jwt as jwt_module
 from app.security import tokens as tokens_module
 from app.security.jwt import create_access_token
-from app.security.ratelimit import reset_limiter
+from app.security.ratelimit import Limiter, reset_limiter
 from app.security.tokens import auth_failures, mint_agent_token
 from app.services import ingest, realtime, topology
 
@@ -606,6 +607,133 @@ async def test_the_report_limit_is_ten_per_minute_per_host(
     assert int(throttled.headers["Retry-After"]) >= 1
 
 
+def _freeze_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install a limiter whose clock never advances, so one burst is judged exactly.
+
+    The limiter refills continuously — one log batch a second, one report every six
+    seconds — so a burst of sixty log batches that takes a couple of seconds over HTTP
+    refills as it runs and would never exhaust its allowance. A frozen clock makes the
+    burst the exact test of the published budget, as the unit tests do with their
+    injected clock. ``rate_limit`` reads ``app.api.deps.limiter`` at call time, so
+    replacing it here covers every route in the test.
+    """
+    monkeypatch.setattr(deps_module, "limiter", Limiter(clock=lambda: 1_000.0))
+
+
+async def test_a_host_at_its_report_ceiling_still_ships_its_log_batches(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spending the report allowance leaves the log-batch allowance intact (plan 0.7.3).
+
+    The two ingest routes are published as two budgets for one host — 10 reports/min and
+    60 log batches/min — so a host refused its eleventh report is still accepted on its
+    next log batch rather than drawing both from one bucket.
+    """
+    monkeypatch.setattr(ingest, "get_influx", lambda: _RecordingInflux())
+    ingest.set_evaluator(_RecordingEvaluator())
+    _freeze_limiter(monkeypatch)
+    app = _build_app(database.session)
+
+    for sequence in range(AGENT_REPORTS_LIMIT[0]):
+        accepted = await _request(
+            app,
+            "POST",
+            "/api/v1/agent/reports",
+            payload=_report(database.host_id, sequence),
+            headers=_agent_headers(database),
+        )
+        assert accepted.status_code == 202
+    throttled = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/reports",
+        payload=_report(database.host_id, AGENT_REPORTS_LIMIT[0]),
+        headers=_agent_headers(database),
+    )
+    assert throttled.status_code == 429
+
+    batch = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/logs",
+        payload=_log_batch(database.host_id, database.source_id),
+        headers=_agent_headers(database),
+    )
+
+    assert batch.status_code == 202
+
+
+async def test_the_log_batch_limit_is_enforced_on_its_own_budget(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sixty log batches in a minute pass; the sixty-first is ``429`` with ``Retry-After``."""
+    _freeze_limiter(monkeypatch)
+    app = _build_app(database.session)
+
+    for _ in range(AGENT_LOGS_LIMIT[0]):
+        accepted = await _request(
+            app,
+            "POST",
+            "/api/v1/agent/logs",
+            payload=_log_batch(database.host_id, database.source_id),
+            headers=_agent_headers(database),
+        )
+        assert accepted.status_code == 202
+
+    throttled = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/logs",
+        payload=_log_batch(database.host_id, database.source_id),
+        headers=_agent_headers(database),
+    )
+
+    assert throttled.status_code == 429
+    assert throttled.json()["error"]["code"] == ErrorCode.rate_limited.value
+    assert int(throttled.headers["Retry-After"]) >= 1
+
+
+async def test_a_host_that_spent_its_log_batches_can_still_report(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Draining the log-batch allowance leaves the report allowance untouched."""
+    influx = _RecordingInflux()
+    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
+    ingest.set_evaluator(_RecordingEvaluator())
+    _freeze_limiter(monkeypatch)
+    app = _build_app(database.session)
+
+    for _ in range(AGENT_LOGS_LIMIT[0]):
+        accepted = await _request(
+            app,
+            "POST",
+            "/api/v1/agent/logs",
+            payload=_log_batch(database.host_id, database.source_id),
+            headers=_agent_headers(database),
+        )
+        assert accepted.status_code == 202
+    throttled = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/logs",
+        payload=_log_batch(database.host_id, database.source_id),
+        headers=_agent_headers(database),
+    )
+    assert throttled.status_code == 429
+
+    report = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/reports",
+        payload=_report(database.host_id, 1),
+        headers=_agent_headers(database),
+    )
+
+    assert report.status_code == 202
+    assert report.json() == {"accepted": True, "duplicate": False}
+    assert len(influx.writes) == 1
+
+
 # ------------------------------------------------------------------------------ logs
 
 
@@ -981,9 +1109,217 @@ async def test_the_router_publishes_the_agent_paths(
     assert set(paths["/api/v1/agent/logs"]) == {"post"}
     assert "202" in paths["/api/v1/agent/reports"]["post"]["responses"]
     assert "202" in paths["/api/v1/agent/logs"]["post"]["responses"]
+    assert "503" in paths["/api/v1/agent/reports"]["post"]["responses"]
+    assert "503" in paths["/api/v1/agent/logs"]["post"]["responses"]
     channel = [
         route
         for route in routes_agent.router.routes
         if getattr(route, "path", None) == "/agent/channel"
     ]
     assert len(channel) == 1
+
+
+# ------------------------------------------------------------------- store outage
+#
+# While PostgreSQL is unreachable an asyncpg connect failure reaches the routes as the
+# OSError it is (ConnectionRefusedError, socket.gaierror) and a connection lost mid-session
+# as sqlalchemy.exc.OperationalError or InterfaceError: the dialect wraps neither into an
+# AppError. Both agent ingest routes classify those through
+# ``app.db.session.database_unavailable`` and answer ``503 storage_unavailable`` — the
+# answer that sends the agent back to its spool or its log ring — and never report a defect
+# as the same status (plan 0.3.3, 0.14.1).
+
+
+class _OutageSession:
+    """A session double whose PostgreSQL access fails the way an unreachable store does.
+
+    The real session is wrapped rather than replaced, so a test can let the agent
+    credential lookup succeed and fail only what follows it. ``allow_executes`` is how many
+    ``execute`` calls reach the database before every later one raises ``error``: ``0``
+    makes the credential lookup itself the failure, ``1`` lets authentication pass and
+    fails the handler's first store call. ``fail_commit`` lets every statement through and
+    raises ``error`` from ``commit`` instead, after rolling the real transaction back —
+    what ``app.db.session.get_session`` does in production when a handler raises, so the
+    rows the route inserted are not left in an open transaction for the assertions to see.
+    """
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        error: Exception,
+        *,
+        allow_executes: int = 0,
+        fail_commit: bool = False,
+    ) -> None:
+        self._session = session
+        self._error = error
+        self._allow_executes = allow_executes
+        self._fail_commit = fail_commit
+        self.executes = 0
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate everything else — ``get``, ``rollback``, ``begin_nested`` — untouched."""
+        return getattr(self._session, name)
+
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the statement while the allowance lasts, then raise the configured error."""
+        if self._fail_commit:
+            return await self._session.execute(*args, **kwargs)
+        if self.executes >= self._allow_executes:
+            raise self._error
+        self.executes += 1
+        return await self._session.execute(*args, **kwargs)
+
+    async def commit(self) -> None:
+        """Commit normally, or roll back and raise the configured error as a dead link does."""
+        if not self._fail_commit:
+            await self._session.commit()
+            return
+        await self._session.rollback()
+        raise self._error
+
+
+def _connection_refused() -> OSError:
+    """Return what an asyncpg connect attempt raises while PostgreSQL is down."""
+    return ConnectionRefusedError(111, "Connection refused")
+
+
+def _connection_lost(statement: str) -> sa.exc.OperationalError:
+    """Return what SQLAlchemy raises when the connection drops mid-session."""
+    return sa.exc.OperationalError(statement, {}, _connection_refused())
+
+
+def _assert_storage_unavailable(response: httpx.Response) -> None:
+    """Assert the one ``503`` envelope a relational-store outage answers."""
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.storage_unavailable.value
+    assert error["details"] == {}
+    assert "Connection refused" not in error["message"]
+
+
+async def _stored_log_lines(database: _Database) -> int:
+    """Return how many ``log_entries`` rows are stored."""
+    return (await database.session.execute(select(func.count()).select_from(LogEntry))).scalar_one()
+
+
+async def test_an_unreachable_database_during_authentication_answers_503(
+    database: _Database,
+) -> None:
+    """The credential lookup is the first store touch: its outage is ``503``, not ``500``.
+
+    No authentication failure is counted and no token is revoked: a refused connection
+    says nothing about the credential the agent presented.
+    """
+    app = _build_app(_OutageSession(database.session, _connection_refused()))
+
+    response = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/logs",
+        payload=_log_batch(database.host_id, database.source_id),
+        headers=_agent_headers(database),
+    )
+
+    _assert_storage_unavailable(response)
+    assert await _stored_log_lines(database) == 0
+    assert auth_failures.failures(database.host_id) == 0
+    assert (await _host_token_row(database)).revoked_at is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _connection_lost("SELECT log_sources.name, log_sources.enabled FROM log_sources"),
+        _connection_refused(),
+    ],
+    ids=["operational-error", "connection-refused"],
+)
+async def test_a_database_outage_during_the_log_store_answers_503(
+    database: _Database, error: Exception
+) -> None:
+    """Authentication passes; the handler's own store call is the failure, and nothing lands."""
+    app = _build_app(_OutageSession(database.session, error, allow_executes=1))
+
+    response = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/logs",
+        payload=_log_batch(database.host_id, database.source_id),
+        headers=_agent_headers(database),
+    )
+
+    _assert_storage_unavailable(response)
+    assert await _stored_log_lines(database) == 0
+
+
+async def test_a_database_outage_at_commit_answers_503_and_stores_no_log_row(
+    database: _Database,
+) -> None:
+    """The insert ran inside the transaction; the dead link at commit answers ``503``."""
+    session = _OutageSession(database.session, _connection_lost("COMMIT"), fail_commit=True)
+    app = _build_app(session)
+
+    response = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/logs",
+        payload=_log_batch(database.host_id, database.source_id),
+        headers=_agent_headers(database),
+    )
+
+    _assert_storage_unavailable(response)
+    assert await _stored_log_lines(database) == 0
+
+
+async def test_a_defect_during_the_log_store_is_re_raised_not_answered_503(
+    database: _Database,
+) -> None:
+    """An error that is not a connectivity failure propagates unchanged, never as an outage."""
+    app = _build_app(
+        _OutageSession(database.session, RuntimeError("bad statement"), allow_executes=1)
+    )
+
+    with pytest.raises(RuntimeError, match="bad statement"):
+        await _request(
+            app,
+            "POST",
+            "/api/v1/agent/logs",
+            payload=_log_batch(database.host_id, database.source_id),
+            headers=_agent_headers(database),
+        )
+
+    assert await _stored_log_lines(database) == 0
+
+
+async def test_a_database_outage_during_report_ingest_answers_503(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The report route answers the same ``503`` and never reaches the time-series store."""
+    influx = _RecordingInflux()
+    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
+    ingest.set_evaluator(_RecordingEvaluator())
+    session = _OutageSession(
+        database.session,
+        _connection_lost("UPDATE hosts SET last_report_at = now() WHERE id = $1"),
+        allow_executes=1,
+    )
+    app = _build_app(session)
+
+    response = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/reports",
+        payload=_report(database.host_id, 61),
+        headers=_agent_headers(database),
+    )
+
+    _assert_storage_unavailable(response)
+    assert influx.writes == []
+    # The harness holds one session for the test, so the transaction the failed request left
+    # behind is rolled back here as ``get_session`` does in production before it closes.
+    await database.session.rollback()
+    host = await database.session.get(Host, database.host_id)
+    assert host is not None
+    assert host.last_report_at is None
+    assert host.status == "pending"

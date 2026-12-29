@@ -81,7 +81,7 @@ import type {
   ReactNode,
 } from 'react';
 
-import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { colors, fonts, fontSizes, fontWeights, lineHeight, space } from '../../theme';
 import { StateMessage } from './StateMessage';
 
 /** Horizontal alignment a column may ask for; defaults to `left` for header and cell alike. */
@@ -187,7 +187,7 @@ const HEADER_CELL_STYLE: CSSProperties = {
   color: colors.textMuted,
   fontFamily: fonts.body,
   fontSize: fontSizes.xs,
-  fontWeight: 600,
+  fontWeight: fontWeights.semibold,
   lineHeight: lineHeight.tight,
   letterSpacing: '0.04em',
   textTransform: 'uppercase',

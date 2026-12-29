@@ -83,7 +83,7 @@ from starlette.websockets import WebSocketState
 
 from app.db.models import Host, HostStatus, HostToken, User
 from app.db.models import Session as SessionRow
-from app.db.session import get_session, session_scope
+from app.db.session import database_unavailable, get_session, session_scope
 from app.schemas.auth import TicketRequest
 from app.schemas.auth import TicketResource as RequestTicketResource
 from app.schemas.common import ULID, AppError, ErrorCode
@@ -133,6 +133,7 @@ __all__ = [
     "get_settings_dep",
     "log_tail_params",
     "rate_limit",
+    "rate_limit_key",
     "require_role",
     "require_ticket_surface",
     "role_satisfies",
@@ -468,12 +469,33 @@ async def get_agent_host(request: Request, session: SessionDep) -> Host:
     against the host's single ``host_tokens`` row. The returned :class:`Host` is the
     host record the route may touch, so a route can never be talked into naming another
     host: the identity comes from the credential, not from the payload.
+
+    An unreachable PostgreSQL answers ``503 storage_unavailable`` rather than escaping as
+    an unhandled error. This lookup is the first store access on both agent ingest routes,
+    so during an outage the credential check would otherwise answer ``500 internal_error``
+    — a status that sends the agent neither back to its spool nor to a stated cause (plan
+    0.3.3, 0.14.1). The classification is :func:`app.db.session.database_unavailable`,
+    and only this HTTP entry point wraps it: :func:`agent_host_from_websocket` does not,
+    because :func:`app.api.routes_agent.agent_channel` turns every ``AppError`` from this
+    verifier into the ``1008`` close, which the agent treats as a terminal authentication
+    failure and never reconnects from; a store outage must leave the channel reconnecting
+    with its own backoff.
     """
-    return await _verify_agent_host(
-        session,
-        host_id=request.headers.get(AGENT_HOST_HEADER),
-        authorization=request.headers.get("authorization"),
-    )
+    try:
+        return await _verify_agent_host(
+            session,
+            host_id=request.headers.get(AGENT_HOST_HEADER),
+            authorization=request.headers.get("authorization"),
+        )
+    except Exception as error:
+        unavailable = database_unavailable(error)
+        if unavailable is None:
+            raise
+        logger.warning(
+            "agent authentication could not reach PostgreSQL (%s); answering storage_unavailable",
+            type(error).__name__,
+        )
+        raise unavailable from error
 
 
 async def agent_host_from_websocket(websocket: WebSocket, session: SessionDep) -> Host:
@@ -517,6 +539,21 @@ def _client_ip(request: Request) -> str:
     return client.host if client is not None else "unknown"
 
 
+def rate_limit_key(kind: RateLimitKey, principal: str | int, limit: int, window: timedelta) -> str:
+    """Return the limiter key for one published limit held against one principal.
+
+    :class:`~app.security.ratelimit.Limiter` keeps one bucket per key string and never
+    looks inside the ``(limit, window)`` it is handed, so a key naming only the
+    principal would put every limit that principal is subject to into one bucket:
+    reports and log batches would drain each other's allowance for a host, and a
+    user's host actions, terminal creation and search would share one budget sized by
+    whichever of them ran first. Carrying the principal kind, the principal, the limit
+    and the whole window seconds keeps each published limit an independent budget
+    (plan 0.7.3, "rate limits: ... per host / per user").
+    """
+    return f"{kind}:{principal}:{limit}:{int(window.total_seconds())}"
+
+
 def rate_limit(
     limit: int, window: timedelta, *, key: RateLimitKey
 ) -> Callable[..., Awaitable[None]]:
@@ -527,6 +564,11 @@ def rate_limit(
     and keys the user id; ``"host"`` depends on :data:`AgentHost` and keys the host id,
     for agent ingest. FastAPI caches ``get_current_user`` per request, so declaring it
     inside a ``"user"`` limit does not verify the token a second time.
+
+    The bucket is keyed on the principal and on the published limit itself through
+    :func:`rate_limit_key`, so each limit a principal is held to is its own budget: a
+    host that has spent its ten reports in a minute can still send its sixty log
+    batches, and one user's host actions do not draw on their search allowance.
 
     The refusal is the :class:`~app.schemas.common.AppError` the limiter raises,
     unchanged: code ``rate_limited`` at ``429`` with the wait in
@@ -545,21 +587,21 @@ def rate_limit(
     if key == "ip":
 
         async def _by_ip(request: Request) -> None:
-            limiter.check(f"ip:{_client_ip(request)}", limit, window)
+            limiter.check(rate_limit_key("ip", _client_ip(request), limit, window), limit, window)
 
         return _by_ip
 
     if key == "user":
 
         async def _by_user(user: CurrentUser) -> None:
-            limiter.check(f"user:{user.id}", limit, window)
+            limiter.check(rate_limit_key("user", user.id, limit, window), limit, window)
 
         return _by_user
 
     if key == "host":
 
         async def _by_host(host: AgentHost) -> None:
-            limiter.check(f"host:{host.id}", limit, window)
+            limiter.check(rate_limit_key("host", host.id, limit, window), limit, window)
 
         return _by_host
 

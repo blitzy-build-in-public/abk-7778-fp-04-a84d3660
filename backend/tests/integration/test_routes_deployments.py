@@ -1371,12 +1371,13 @@ async def test_a_rollback_past_the_host_action_limit_is_rate_limited_before_any_
 ) -> None:
     """The thirty-first host action in a minute is ``429``; nothing is read or written.
 
-    ``app.api.deps.rate_limit(key='user')`` spends ``user:<operator id>``, so thirty calls
-    on that key are exactly the operator's own allowance. The refusal is the uniform
-    envelope with ``rate_limited``, the whole-second wait in ``details['retry_after']``
-    and the same number in the ``Retry-After`` header; no rollback row is written and an
-    id that names no row is refused the same way, which is what "before any row is read"
-    means.
+    ``app.api.deps.rate_limit(key='user')`` spends the operator's host-action bucket,
+    ``deps.rate_limit_key('user', database.operator_id, *HOST_ACTION_LIMIT)``, so thirty
+    calls on that key are exactly the operator's own allowance. The refusal is the
+    uniform envelope with ``rate_limited``, the whole-second wait in
+    ``details['retry_after']`` and the same number in the ``Retry-After`` header; no
+    rollback row is written and an id that names no row is refused the same way, which is
+    what "before any row is read" means.
     """
     app = _build_app(database.session)
     row = _deployment(database, started_at=NOW - timedelta(minutes=1))
@@ -1388,8 +1389,9 @@ async def test_a_rollback_past_the_host_action_limit_is_rate_limited_before_any_
         _result_frame("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)
     )
     limit, window = deps_module.HOST_ACTION_LIMIT
+    action_key = deps_module.rate_limit_key("user", database.operator_id, limit, window)
     for _ in range(limit):
-        deps_module.limiter.check(f"user:{database.operator_id}", limit, window)
+        deps_module.limiter.check(action_key, limit, window)
 
     response = await _request(
         app, "POST", f"/api/v1/deployments/{reversed_id}/rollback", headers=_operator(database)

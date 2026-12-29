@@ -479,13 +479,16 @@ func loadSequence(path string, logger *slog.Logger) (int64, error) {
 // into place, so a process killed mid-write leaves the previous number rather
 // than half of one. There is no fsync, for the reason spool.go gives for its own
 // writes: the failure this has to survive is a killed process, not a power cut.
+// The replace and the cleanup of the temporary file run through the spool's
+// filesystem seam, because a failed replace whose cleanup also fails is a state
+// a healthy filesystem will not produce for a test to exercise.
 func (r *Reporter) persistSequence(sequence int64) error {
 	temp := filepath.Join(r.stateDir, sequenceTempName)
 	if err := os.WriteFile(temp, []byte(strconv.FormatInt(sequence, 10)+"\n"), stateFileMode); err != nil {
 		return fmt.Errorf("reporter: write sequence file %s: %w", temp, err)
 	}
-	if err := os.Rename(temp, r.sequencePath); err != nil {
-		if rerr := os.Remove(temp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+	if err := spoolFS.rename(temp, r.sequencePath); err != nil {
+		if rerr := spoolFS.remove(temp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			return fmt.Errorf("reporter: replace sequence file %s: %w (the temporary file could not be removed: %v)",
 				r.sequencePath, err, rerr)
 		}
@@ -1006,7 +1009,7 @@ func (r *Reporter) post(ctx context.Context, body []byte) attempt {
 		got.outcome = OutcomeRejected
 		r.fillEnvelope(&got, preview)
 		if resp.StatusCode == http.StatusTooManyRequests {
-			got.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+			got.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), receivedAt)
 		}
 	}
 	return got
@@ -1152,9 +1155,14 @@ func clampOffset(ms int64) int64 {
 }
 
 // parseRetryAfter reads the Retry-After header of a 429 for the log line. Both
-// forms HTTP defines are accepted, a number of seconds and an HTTP date; a value
-// that cannot be read is zero, which the log line simply leaves out.
-func parseRetryAfter(value string) time.Duration {
+// forms HTTP defines are accepted, a number of seconds and an HTTP date. The
+// date is measured against now — the instant the response arrived, which the
+// caller reads from the reporter's clock — rather than against the wall clock,
+// so the wait is derived from the same instant as the response's clock sample
+// and a host with a skewed clock still logs a wait it can honour (AAP §0.4.2,
+// §0.14.2). A value that cannot be read, and a date that has already passed,
+// are zero, which the log line simply leaves out.
+func parseRetryAfter(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
@@ -1166,7 +1174,7 @@ func parseRetryAfter(value string) time.Duration {
 		return time.Duration(seconds) * time.Second
 	}
 	if when, err := http.ParseTime(value); err == nil {
-		if wait := time.Until(when); wait > 0 {
+		if wait := when.Sub(now); wait > 0 {
 			return wait
 		}
 	}

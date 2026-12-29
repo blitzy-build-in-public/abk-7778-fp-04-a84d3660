@@ -742,6 +742,11 @@ func TestCollectInterfaces(t *testing.T) {
 			Addrs: gopsnet.InterfaceAddrList{
 				{Addr: "172.17.0.2/16"},
 				{Addr: "fe80::42:acff:fe11:2%eth0/64"},
+				// A kernel that prints a bare address with no prefix length must
+				// keep it verbatim; the slash-less path is a separate branch of
+				// the prefix strip, covered for both families.
+				{Addr: "192.0.2.20"},
+				{Addr: "2001:db8::9"},
 				{Addr: "not-an-address"},
 			},
 		},
@@ -779,14 +784,14 @@ func TestCollectInterfaces(t *testing.T) {
 	if eth0.MAC != "02:42:ac:11:00:02" {
 		t.Errorf("eth0 mac = %q, want the address the source printed", eth0.MAC)
 	}
-	if want := []string{"172.17.0.2", "fe80::42:acff:fe11:2"}; !slices.Equal(eth0.Addresses, want) {
-		t.Errorf("eth0 addresses = %v, want %v with prefix, zone and unparseable entries dropped",
+	if want := []string{"172.17.0.2", "fe80::42:acff:fe11:2", "192.0.2.20", "2001:db8::9"}; !slices.Equal(eth0.Addresses, want) {
+		t.Errorf("eth0 addresses = %v, want %v with prefix and zone dropped, slash-less literals kept verbatim, and unparseable entries dropped",
 			eth0.Addresses, want)
 	}
-	if want := []string{"172.17.0.2"}; !slices.Equal(eth0.IPv4, want) {
+	if want := []string{"172.17.0.2", "192.0.2.20"}; !slices.Equal(eth0.IPv4, want) {
 		t.Errorf("eth0 ipv4 = %v, want %v", eth0.IPv4, want)
 	}
-	if want := []string{"fe80::42:acff:fe11:2"}; !slices.Equal(eth0.IPv6, want) {
+	if want := []string{"fe80::42:acff:fe11:2", "2001:db8::9"}; !slices.Equal(eth0.IPv6, want) {
 		t.Errorf("eth0 ipv6 = %v, want %v", eth0.IPv6, want)
 	}
 	if !eth0.Up {

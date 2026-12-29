@@ -5,8 +5,6 @@ go 1.27.5
 require (
 	github.com/creack/pty v1.1.24
 	github.com/google/uuid v1.6.0
-	// Pinned for the WSS control channel in internal/channel/client.go; kept a direct
-	// requirement while that consumer lands, so a tidy run cannot drop the pin.
 	github.com/gorilla/websocket v1.5.3
 	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4

@@ -9,9 +9,11 @@ package collector
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"os"
@@ -195,6 +197,44 @@ func TestCollectContainersCopiesEveryField(t *testing.T) {
 	}
 }
 
+// TestCollectContainersComposeProjectFallsBackToTheClientField pins both
+// sources of a container's compose project: the label when the container
+// carries it, and the client's ComposeProject field when it does not, with the
+// label winning when the two disagree.
+func TestCollectContainersComposeProjectFallsBackToTheClientField(t *testing.T) {
+	lister := &fakeLister{containers: []docker.Container{
+		{
+			ID:             "a",
+			Name:           "api",
+			Labels:         map[string]string{"fleetview.host": "sim-host-a", composeProjectLabel: "from-the-label"},
+			ComposeProject: "from-the-client-field",
+		},
+		{
+			ID:             "b",
+			Name:           "web",
+			Labels:         map[string]string{"fleetview.host": "sim-host-a"},
+			ComposeProject: "fleetview-demo",
+		},
+	}}
+
+	got, _, err := (&Collector{}).collectContainers(context.Background(), lister, labelFilterMatcher(nil))
+	if err != nil {
+		t.Fatalf("collectContainers: unexpected error: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("containers = %d entries, want 2", len(got))
+	}
+	// Sorted by name: api, then web.
+	if got[0].Name != "api" || got[0].ComposeProject != "from-the-label" {
+		t.Errorf("container %q ComposeProject = %q, want from-the-label: the label outranks the client field",
+			got[0].Name, got[0].ComposeProject)
+	}
+	if got[1].Name != "web" || got[1].ComposeProject != "fleetview-demo" {
+		t.Errorf("container %q ComposeProject = %q, want fleetview-demo: the client field is the fallback when the label is absent",
+			got[1].Name, got[1].ComposeProject)
+	}
+}
+
 // TestCollectContainersNeverEmitsNilCollections pins the two JSON shapes the
 // backend validates: labels as a dict and ports as a list, both present even
 // when the daemon reported nothing.
@@ -254,6 +294,71 @@ func TestCollectContainersSortsByNameThenID(t *testing.T) {
 	}
 	if !slices.Equal(names, want) {
 		t.Errorf("order = %v, want %v", names, want)
+	}
+}
+
+// TestCollectContainersCapsAtMaxReportContainers pins the container family's
+// bound (plan 0.1.1, N2): a host with more containers than the ceiling reports
+// the alphabetically first maxReportContainers, sorted by name then id,
+// whatever order the daemon listed them in.
+func TestCollectContainersCapsAtMaxReportContainers(t *testing.T) {
+	// Built out of name order, and with two containers sharing the name that
+	// straddles the cut — id-255-a sorting in and id-255-b out — so the sort
+	// before the cut is what decides the result, not the daemon's listing
+	// order. Eight containers sit past the ceiling in all.
+	listed := make([]docker.Container, 0, maxReportContainers+8)
+	for i := maxReportContainers - 2; i >= 0; i-- {
+		listed = append(listed, docker.Container{
+			ID:   fmt.Sprintf("id-%03d", i),
+			Name: fmt.Sprintf("container-%03d", i),
+		})
+	}
+	for _, id := range []string{"id-255-b", "id-255-a"} {
+		listed = append(listed, docker.Container{ID: id, Name: "container-255"})
+	}
+	for i := maxReportContainers + 6; i >= maxReportContainers; i-- {
+		listed = append(listed, docker.Container{
+			ID:   fmt.Sprintf("id-%03d", i),
+			Name: fmt.Sprintf("container-%03d", i),
+		})
+	}
+	if len(listed) != maxReportContainers+8 {
+		t.Fatalf("fixture = %d containers, want %d", len(listed), maxReportContainers+8)
+	}
+
+	got, runtimeErr, err := (&Collector{}).collectContainers(
+		context.Background(),
+		&fakeLister{containers: listed},
+		labelFilterMatcher(nil),
+	)
+	if err != nil {
+		t.Fatalf("collectContainers: unexpected error: %v", err)
+	}
+	if runtimeErr != "" {
+		t.Errorf("runtimeErr = %q, want empty", runtimeErr)
+	}
+	if len(got) != maxReportContainers {
+		t.Fatalf("containers = %d entries, want the list cut at %d", len(got), maxReportContainers)
+	}
+	if got[0].Name != "container-000" || got[0].ID != "id-000" {
+		t.Errorf("first container = %s/%s, want container-000/id-000", got[0].Name, got[0].ID)
+	}
+	if last := got[len(got)-1]; last.Name != "container-255" || last.ID != "id-255-a" {
+		t.Errorf("last container = %s/%s, want container-255/id-255-a: the cut keeps the sorted head",
+			last.Name, last.ID)
+	}
+	if !slices.IsSortedFunc(got, func(a, b Container) int {
+		if order := cmp.Compare(a.Name, b.Name); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.ID, b.ID)
+	}) {
+		t.Error("collectContainers output is not sorted by name then id")
+	}
+	for _, c := range got {
+		if c.ID == "id-255-b" || c.ID == "id-262" {
+			t.Errorf("container %s/%s sorts past the cut but is in the result", c.Name, c.ID)
+		}
 	}
 }
 
@@ -648,6 +753,12 @@ func TestContainerLabelMatcherReadsTheConfiguredFilter(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "a container with no labels is refused by a configured filter",
+			filter: "fleetview.host=sim-host-a",
+			labels: nil,
+			want:   false,
+		},
+		{
 			name:   "every configured pair is required",
 			filter: "fleetview.host=sim-host-a, role=web",
 			labels: map[string]string{"fleetview.host": "sim-host-a", "role": "db"},
@@ -684,6 +795,23 @@ func TestLabelFilterMatcherOwnsItsInput(t *testing.T) {
 
 	if !match(map[string]string{"fleetview.host": "sim-host-a"}) {
 		t.Error("the predicate followed a change to the caller's map, want the set it was built with")
+	}
+}
+
+// TestLabelFilterMatcherRefusesALabelLessContainer pins the other half of a
+// configured filter: a required pair can never be satisfied by a container
+// that carries no labels at all, whether the map is nil or empty (plan 0.4.3:
+// a filter must never widen what a host reports).
+func TestLabelFilterMatcherRefusesALabelLessContainer(t *testing.T) {
+	match := labelFilterMatcher(map[string]string{"k": "v"})
+	if match(nil) {
+		t.Error("match(nil) = true, want false under a configured filter")
+	}
+	if match(map[string]string{}) {
+		t.Error("match(empty) = true, want false under a configured filter")
+	}
+	if !match(map[string]string{"k": "v"}) {
+		t.Error("match(k=v) = false, want true for the configured pair")
 	}
 }
 

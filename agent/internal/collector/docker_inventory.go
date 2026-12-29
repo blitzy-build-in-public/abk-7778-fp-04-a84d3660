@@ -42,6 +42,21 @@ import (
 // only its labels.
 const composeProjectLabel = "com.docker.compose.project"
 
+// maxReportContainers bounds the container list a report carries.
+//
+// The ceiling is a memory and payload guard, not a policy: the agent runs on
+// every production server under a 50 MB resident-set ceiling (plan 0.1.1, N2)
+// and ships one report every 30 seconds (plan 0.4.2), while
+// container_label_filter defaults to empty, meaning the whole host daemon
+// (plan 0.4.2), so nothing else caps how many containers one report carries.
+// The list is sorted by name then id before the cut, so the containers that
+// survive it are the alphabetically first ones and the set does not change
+// between two reports of an unchanged host. 256 sits between the 512-unit
+// ceiling (systemd.go) and the 64-interface ceilings (snapshot.go) because a
+// container row is the fattest per-entry type in the inventory: a labels map
+// plus a ports slice on every entry.
+const maxReportContainers = 256
+
 // collectContainers builds the report's container list from the host's
 // allowlisted inventory, and answers the one failure the wire has a code for.
 //
@@ -154,6 +169,12 @@ func (c *Collector) collectContainers(
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
+
+	// Cut after the sort, so the containers kept are the alphabetically first
+	// ones rather than whichever the daemon happened to list first.
+	if len(out) > maxReportContainers {
+		out = out[:maxReportContainers]
+	}
 	return out, "", nil
 }
 

@@ -31,12 +31,15 @@ What the suite pins, and why each pin matters:
   route's query parameters are exactly the eight the API publishes, and the socket carries the
   logs ticket gate with ``required_role="operator"``. The handler itself: a missing or disabled
   source answers one ``end`` frame and closes ``1000`` without opening a tail; frames are
-  relayed verbatim with ``dropped``/``reason`` omitted when unset; ``pause`` drops the frames
-  the generator yields and ``resume`` restarts delivery; malformed or unknown client frames
-  are ignored without closing the socket; an ``end`` frame closes ``1000``; a client
-  disconnect ends the handler at once and leaves no pending task or subscription behind; and
-  an unexpected failure closes ``1011`` with a warning that names only the host id, the source
-  id and the code — never a log line's message.
+  relayed verbatim with ``dropped``/``reason`` omitted when unset; while paused the relay
+  drains the generator and coalesces every skipped line — plus any drop count the service
+  reported — into one ``{"type": "log", "lines": [], "dropped": N}`` notice that goes out as
+  soon as the browser resumes, without waiting for the next line, ahead of the next batch and
+  ahead of the terminal ``end`` frame when the stream ends while paused; malformed or unknown
+  client frames are ignored without closing the socket; an ``end`` frame closes ``1000``; a
+  client disconnect ends the handler at once and leaves no pending task or subscription
+  behind; and an unexpected failure closes ``1011`` with a warning that names only the host
+  id, the source id and the code — never a log line's message.
 """
 
 from __future__ import annotations
@@ -783,7 +786,7 @@ async def test_frames_are_relayed_verbatim_and_the_end_frame_closes_1000(
     assert script.calls == [(HOST_ID, SOURCE_ID)]
 
 
-async def test_pause_drops_frames_and_resume_restarts_delivery(
+async def test_paused_lines_are_coalesced_into_one_notice_on_resume(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _install_source(monkeypatch, present=True)
@@ -797,29 +800,110 @@ async def test_pause_drops_frames_and_resume_restarts_delivery(
     await script.wait_idle()
     script.feed(LogTailFrame(type="log", dropped=2))
     await script.wait_idle()
-    assert ws.sent == [], "frames yielded while paused are dropped, not buffered"
+    assert ws.sent == [], "frames yielded while paused are counted, not buffered"
+
+    # The notice leaves on the resume alone: nothing is fed to the generator afterwards, so
+    # a relay that waited for the next line would send nothing here at all. The count is the
+    # skipped line plus the two the service itself reported dropped.
+    ws.push_frame({"type": "resume"})
+    await _wait_until(lambda: ws.received == 2, "the reader did not take the resume")
+    await _wait_until(lambda: len(ws.sent) == 1, "the coalesced notice did not arrive on resume")
+    assert ws.sent == [{"type": "log", "lines": [], "dropped": 3}]
+    assert ws.closed == [], "the socket stays open after the notice"
+
+    script.feed(LogTailFrame(type="end", reason="source removed"))
+    await task
+    assert ws.closed == [1000]
+
+
+async def test_the_coalesced_notice_precedes_the_next_batch_after_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_source(monkeypatch, present=True)
+    script = _install_tail(monkeypatch)
+    ws = FakeWebSocket()
+    ws.push_frame({"type": "pause"})
+    task = asyncio.create_task(routes_logs.tail_logs(ws, _ticket()))
+    await _wait_until(lambda: ws.received == 1, "the reader did not take the pause")
+
+    script.feed(LogTailFrame(type="log", lines=[_entry(1, "missed"), _entry(2, "also missed")]))
+    await script.wait_idle()
 
     ws.push_frame({"type": "resume"})
     await _wait_until(lambda: ws.received == 2, "the reader did not take the resume")
-    script.feed(LogTailFrame(type="log", lines=[_entry(2, "second")]))
+    await _wait_until(lambda: len(ws.sent) == 1, "the coalesced notice did not arrive on resume")
+    script.feed(LogTailFrame(type="log", lines=[_entry(3, "delivered")]))
     await script.wait_idle()
-    assert ws.sent == [{"type": "log", "lines": [_wire(2, "second")]}]
+    assert ws.sent == [
+        {"type": "log", "lines": [], "dropped": 2},
+        {"type": "log", "lines": [_wire(3, "delivered")]},
+    ]
 
+    # A second pause re-arms the resume wait and opens a fresh count: the notice for the
+    # new gap covers only what was lost after the first one was reported.
     ws.push_frame({"type": "pause"})
     await _wait_until(lambda: ws.received == 3, "the reader did not take the second pause")
-    script.feed(LogTailFrame(type="log", lines=[_entry(3, "third")]))
+    script.feed(LogTailFrame(type="log", lines=[_entry(4, "missed again")]))
     await script.wait_idle()
-    assert ws.sent == [{"type": "log", "lines": [_wire(2, "second")]}]
+    ws.push_frame({"type": "resume"})
+    await _wait_until(lambda: ws.received == 4, "the reader did not take the second resume")
+    await _wait_until(lambda: len(ws.sent) == 3, "the second coalesced notice did not arrive")
+    assert ws.sent[2] == {"type": "log", "lines": [], "dropped": 1}
 
-    # The terminal `end` frame still reaches a paused browser: it carries no lines and is
-    # the one frame that says why the socket is about to close.
     script.feed(LogTailFrame(type="end", reason="source removed"))
     await task
+    assert ws.closed == [1000]
+
+
+async def test_lines_skipped_while_paused_are_reported_ahead_of_the_end_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_source(monkeypatch, present=True)
+    script = _install_tail(monkeypatch)
+    ws = FakeWebSocket()
+    ws.push_frame({"type": "pause"})
+    task = asyncio.create_task(routes_logs.tail_logs(ws, _ticket()))
+    await _wait_until(lambda: ws.received == 1, "the reader did not take the pause")
+
+    script.feed(
+        LogTailFrame(type="log", lines=[_entry(1, "first"), _entry(2, "second")]),
+        LogTailFrame(type="log", dropped=5),
+        # The terminal `end` frame still reaches a paused browser: it carries no lines and
+        # is the one frame that says why the socket is about to close.
+        LogTailFrame(type="end", reason="source removed"),
+    )
+    await task
+
     assert ws.sent == [
-        {"type": "log", "lines": [_wire(2, "second")]},
+        {"type": "log", "lines": [], "dropped": 7},
         {"type": "end", "lines": [], "reason": "source removed"},
     ]
     assert ws.closed == [1000]
+    assert script.closed
+
+
+async def test_a_client_disconnect_while_paused_leaves_no_task_behind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_source(monkeypatch, present=True)
+    script = _install_tail(monkeypatch)
+    ws = FakeWebSocket()
+    ws.push_frame({"type": "pause"})
+    task = asyncio.create_task(routes_logs.tail_logs(ws, _ticket()))
+    await _wait_until(lambda: ws.received == 1, "the reader did not take the pause")
+    script.feed(LogTailFrame(type="log", lines=[_entry(1, "missed")]))
+    await script.wait_idle()
+    assert ws.sent == []
+
+    # A paused relay waits on the resume event and a pending pull at once; neither may
+    # outlive the handler, and the generator is closed before it goes.
+    ws.disconnect()
+    await task
+
+    assert ws.sent == [], "no notice is owed to a browser that has already gone"
+    assert ws.closed == [], "no close frame is attempted on a peer that is already gone"
+    assert script.closed
+    assert [t for t in asyncio.all_tasks() if t is not asyncio.current_task()] == []
 
 
 async def test_malformed_and_unknown_client_frames_are_ignored_without_closing(

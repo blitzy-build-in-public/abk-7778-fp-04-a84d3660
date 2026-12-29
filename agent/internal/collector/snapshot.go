@@ -80,9 +80,10 @@ const (
 	// not change between reports.
 	maxReportNetInterfaces = 64
 
-	// maxReportListeningPorts, maxReportConnections and maxReportProcesses are
-	// declared where the family they bound lives: the two socket ceilings in
-	// ports_conns.go and the process-table ceiling in processes.go.
+	// maxReportListeningPorts, maxReportConnections, maxReportProcesses and
+	// maxReportContainers are declared where the family they bound lives: the
+	// two socket ceilings in ports_conns.go, the process-table ceiling in
+	// processes.go and the container-inventory ceiling in docker_inventory.go.
 
 	// maxReportChecks bounds the health probes one report runs. Every check
 	// costs a dial, a request or a process-table scan on the host, so a

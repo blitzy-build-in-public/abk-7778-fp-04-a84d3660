@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,6 +61,107 @@ func TestMissingConfigurationExitsNonZero(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "the agent configuration could not be loaded") {
 		t.Errorf("stderr = %q, want the configuration failure logged", stderr.String())
+	}
+}
+
+// unitFile is the systemd unit deploy/agent/install.sh installs verbatim as
+// /etc/systemd/system/fleetview-agent.service, resolved from this package's
+// directory (agent/cmd/fleetview-agent).
+const unitFile = "../../../deploy/agent/fleetview-agent.service"
+
+// TestUnitExecStartMatchesTheConfigFlagContract pins the command line in
+// deploy/agent/fleetview-agent.service to the flag parser and the default
+// configuration path in this package. The unit starts the agent with
+// --config /etc/fleetview/agent.yaml and install.sh writes that same file, so a
+// renamed flag, a different spelling of it or a moved default breaks the start
+// of every installed host at once — a breakage that would otherwise show only
+// in each host's journal.
+func TestUnitExecStartMatchesTheConfigFlagContract(t *testing.T) {
+	text, err := os.ReadFile(unitFile)
+	if err != nil {
+		t.Fatalf("read %s: %v", unitFile, err)
+	}
+	argv, err := unitExecStart(string(text))
+	if err != nil {
+		t.Fatalf("parse %s: %v", unitFile, err)
+	}
+	if got := filepath.Base(argv[0]); got != "fleetview-agent" {
+		t.Fatalf("ExecStart runs %q, want the fleetview-agent binary", argv[0])
+	}
+
+	// The unit passes the configuration path either as --config PATH or as
+	// --config=PATH; the flag package accepts both, so this test does too and
+	// holds the unit to naming the flag and this package's own default path.
+	configPath := ""
+	for i := 1; i < len(argv); i++ {
+		switch {
+		case argv[i] == "--config":
+			if i+1 >= len(argv) {
+				t.Fatalf("ExecStart's --config carries no path: %v", argv)
+			}
+			configPath = argv[i+1]
+			i++
+		case strings.HasPrefix(argv[i], "--config="):
+			configPath = strings.TrimPrefix(argv[i], "--config=")
+		}
+	}
+	if configPath == "" {
+		t.Fatalf("ExecStart passes no --config flag: %v", argv)
+	}
+	if configPath != defaultConfigPath {
+		t.Errorf("ExecStart's config path = %q, want the agent's default %q", configPath, defaultConfigPath)
+	}
+
+	// Replay the unit's own arguments with the path pointed at a file that
+	// cannot exist: exit 2 would mean the parser rejected a flag the unit
+	// passes, exit 1 is the load failing on the absent file — and the path in
+	// the log is what shows the unit's spelling was the one parsed. Nothing on
+	// this host's /etc decides the outcome.
+	absent := filepath.Join(t.TempDir(), "absent.yaml")
+	args := append([]string(nil), argv[1:]...)
+	for i, arg := range args {
+		switch {
+		case arg == configPath:
+			args[i] = absent
+		case strings.HasSuffix(arg, "="+configPath):
+			args[i] = strings.TrimSuffix(arg, configPath) + absent
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(args, &stdout, &stderr); code != 1 {
+		t.Fatalf("run(%v) = %d, want 1: the unit's flags must parse and the missing configuration must fail the load, not the parse (exit 2); stderr: %s",
+			args, code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), absent) {
+		t.Errorf("stderr = %q, want the configuration path %q named in the failure", stderr.String(), absent)
+	}
+}
+
+// unitExecStart returns the argv a systemd unit's ExecStart= lines spell.
+//
+// systemd allows several ExecStart= lines, and an empty one resets the list, so
+// the unit this agent ships must carry exactly one non-empty line: a second
+// invocation would be a command line no test here reads.
+func unitExecStart(text string) ([]string, error) {
+	var cmds [][]string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "ExecStart=") {
+			continue
+		}
+		value := strings.TrimSpace(strings.TrimPrefix(line, "ExecStart="))
+		if value == "" {
+			continue
+		}
+		cmds = append(cmds, strings.Fields(value))
+	}
+	switch len(cmds) {
+	case 0:
+		return nil, errors.New("no ExecStart= line")
+	case 1:
+		return cmds[0], nil
+	default:
+		return nil, fmt.Errorf("%d ExecStart= lines, want one", len(cmds))
 	}
 }
 

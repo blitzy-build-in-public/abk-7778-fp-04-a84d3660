@@ -63,17 +63,19 @@ type spoolFile interface {
 }
 
 // spoolFilesystem is the set of filesystem operations whose failure the spool has to handle.
-// A test replaces one field for the duration of its case and restores the whole value
-// afterwards; production never assigns it.
+// The report sequence counter replaces its file and cleans up its temporary file through the
+// same seam, for the same reason: a failed replace whose cleanup also fails cannot be produced
+// on a healthy filesystem. A test replaces one field for the duration of its case and restores
+// the whole value afterwards; production never assigns it.
 type spoolFilesystem struct {
 	openFile func(name string, flag int, perm os.FileMode) (spoolFile, error)
 	rename   func(oldpath, newpath string) error
 	remove   func(name string) error
 }
 
-// spoolFS is what the spool runs those calls through. It holds the os package's own
-// functions, so outside a test the spool performs os.OpenFile, os.Rename and os.Remove
-// exactly as it would without the seam.
+// spoolFS is what the spool and the report sequence counter run those calls through. It holds
+// the os package's own functions, so outside a test both perform os.OpenFile, os.Rename and
+// os.Remove exactly as they would without the seam.
 var spoolFS = spoolFilesystem{
 	openFile: func(name string, flag int, perm os.FileMode) (spoolFile, error) {
 		return os.OpenFile(name, flag, perm)

@@ -147,6 +147,41 @@ func TestCollectUnitsWithoutSystemctlReturnsEmpty(t *testing.T) {
 	}
 }
 
+// TestCollectUnitsNilReceiverReturnsEmpty checks the guard's nil-receiver half:
+// a nil *Collector carries no probe verdict, so collectUnits answers the same
+// empty non-nil list a host without systemctl reports — the shape the report
+// serialises as [] — and never reaches the seam it was handed. The nil-runner
+// form is covered too, because the guard must answer before the default
+// production runner is selected off the nil receiver.
+func TestCollectUnitsNilReceiverReturnsEmpty(t *testing.T) {
+	var none *Collector
+
+	units, err := none.collectUnits(context.Background(), func(context.Context, string, ...string) ([]byte, error) {
+		t.Error("collectUnits executed systemctl for a nil Collector")
+		return nil, errors.New("systemctl must not run")
+	})
+	if err != nil {
+		t.Errorf("collectUnits error = %v, want nil", err)
+	}
+	if units == nil {
+		t.Error("collectUnits units = nil, want a non-nil empty slice so the report serialises []")
+	}
+	if len(units) != 0 {
+		t.Errorf("collectUnits returned %d units, want 0", len(units))
+	}
+
+	units, err = none.collectUnits(context.Background(), nil)
+	if err != nil {
+		t.Errorf("collectUnits with a nil runner error = %v, want nil", err)
+	}
+	if units == nil {
+		t.Error("collectUnits with a nil runner units = nil, want a non-nil empty slice so the report serialises []")
+	}
+	if len(units) != 0 {
+		t.Errorf("collectUnits with a nil runner returned %d units, want 0", len(units))
+	}
+}
+
 // TestCollectUnitsRunsFixedArgv pins the one invocation this package makes: a
 // single argv array of constants with no shell (plan 0.4.3), and the parse of
 // the answer it returns.
@@ -244,6 +279,26 @@ func TestExecSystemctlPassesArgvElementWise(t *testing.T) {
 	}
 	if got, want := strings.TrimRight(string(out), "\n"), "show --all a b; $(id)"; got != want {
 		t.Errorf("stdout = %q, want %q: the arguments must reach the binary as one argv element each", got, want)
+	}
+}
+
+// TestExecSystemctlFallsBackToNameWhenPathEmpty checks the runner's path
+// fallback: a Collector whose probe found a systemctl but whose cached path is
+// empty resolves the binary from the passed name, and the argv still reaches it
+// element by element with no shell (plan 0.4.3).
+func TestExecSystemctlFallsBackToNameWhenPathEmpty(t *testing.T) {
+	echo, err := exec.LookPath("echo")
+	if err != nil {
+		t.Skipf("no echo binary on this host: %v", err)
+	}
+	c := &Collector{systemdOK: true}
+
+	out, err := c.execSystemctl(context.Background(), echo, "show", "a b")
+	if err != nil {
+		t.Fatalf("execSystemctl with an empty systemdPath: %v", err)
+	}
+	if got, want := strings.TrimRight(string(out), "\n"), "show a b"; got != want {
+		t.Errorf("stdout = %q, want %q: the passed name must resolve the binary and the arguments must reach it as one argv element each", got, want)
 	}
 }
 

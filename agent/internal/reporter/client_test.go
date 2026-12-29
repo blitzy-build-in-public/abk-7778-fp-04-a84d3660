@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -436,6 +437,28 @@ func TestNewRejectsAStatePathThatIsNotADirectory(t *testing.T) {
 	cfg := &config.Config{BackendURL: "http://backend:8000", HostID: testHostID, StateDir: path}
 	if _, err := New(cfg, Options{Token: testToken, AgentVersion: testAgentVersion}); err == nil {
 		t.Fatal("New accepted a state path that is a regular file")
+	}
+}
+
+func TestNewReportsAnUnreadableSequenceFile(t *testing.T) {
+	// A missing sequence file is the first start and means 0. Anything else that
+	// stops the file being read is not a first start — the control plane may
+	// already have seen the number it holds — so New fails with an error that
+	// names the file rather than restarting the sequence and risking a duplicate
+	// (AAP §0.4.2's idempotency key, §0.14.1's wrapped errors). A directory in
+	// the sequence file's place is the unreadable path a test can produce as root.
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, sequenceFileName), 0o700); err != nil {
+		t.Fatalf("put a directory where the sequence file belongs: %v", err)
+	}
+	cfg := &config.Config{BackendURL: "http://backend:8000", HostID: testHostID, StateDir: dir}
+	rep, err := New(cfg, Options{Token: testToken, AgentVersion: testAgentVersion, Now: testNow})
+	if err == nil {
+		_ = rep.Close()
+		t.Fatal("New accepted a sequence file it could not read")
+	}
+	if !strings.Contains(err.Error(), "read sequence file") {
+		t.Errorf("New error = %q, want it to name the sequence file it could not read", err.Error())
 	}
 }
 
@@ -1771,6 +1794,63 @@ func TestFlushAcknowledgesOnlyTheDropsTheControlPlaneAccepted(t *testing.T) {
 	}
 }
 
+func TestAcceptedReportLogsAnUnrecordableDropCount(t *testing.T) {
+	// The report was accepted, so the drops it carried are spoken for and the
+	// count is acknowledged so it is not reported a second time. Recording that
+	// acknowledgement replaces the drop counter through the filesystem seam; a
+	// counter that cannot be replaced is a warning rather than a delivery failure,
+	// because the report itself was ingested and the worst case is that the same
+	// count travels once more after a restart (AAP §0.4.2, §0.14.1).
+	stateDir := t.TempDir()
+	spoolDir := filepath.Join(stateDir, spoolDirName)
+	if err := os.MkdirAll(spoolDir, spoolDirMode); err != nil {
+		t.Fatalf("create the spool directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(spoolDir, spoolDroppedFile), []byte("1"), spoolFileMode); err != nil {
+		t.Fatalf("seed the pending drop count: %v", err)
+	}
+
+	logs := &syncBuffer{}
+	ts := newTestServer(t, acceptAll)
+	rep := newTestReporter(t, ts, stateDir, withLogger(logs))
+
+	// The counter is replaced by renaming the temporary file over it, and a
+	// healthy filesystem will not refuse that rename while the test runs as root,
+	// so the seam refuses the drop counter's own destination and leaves the
+	// sequence counter's replace alone.
+	droppedPath := filepath.Join(spoolDir, spoolDroppedFile)
+	patchSpoolFS(t, func(fs *spoolFilesystem) {
+		rename := fs.rename
+		fs.rename = func(oldpath, newpath string) error {
+			if newpath == droppedPath {
+				return errors.New("injected rename failure")
+			}
+			return rename(oldpath, newpath)
+		}
+	})
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report returned an error although the control plane accepted the report: %v", err)
+	}
+	if result.Outcome != OutcomeAccepted {
+		t.Errorf("outcome = %q, want %q: the report was accepted", result.Outcome, OutcomeAccepted)
+	}
+	if result.Dropped != 1 {
+		t.Errorf("Result.Dropped = %d, want the 1 drop the accepted report carried", result.Dropped)
+	}
+	if got := len(ts.recorded()); got != 1 {
+		t.Errorf("the server saw %d requests, want 1", got)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "spool drop count could not be recorded") {
+		t.Errorf("the unrecordable drop count was not logged: %s", out)
+	}
+	if strings.Contains(out, testToken) {
+		t.Errorf("the agent token reached the log: %s", out)
+	}
+}
+
 func TestFlushOrderAndBound(t *testing.T) {
 	var mu sync.Mutex
 	accepting := false
@@ -2085,6 +2165,54 @@ func TestReportErrorOnlyWhenUndeliverable(t *testing.T) {
 		}
 	})
 
+	t.Run("the sequence temporary file cannot be removed after a failed replace", func(t *testing.T) {
+		ts := newTestServer(t, acceptAll)
+		rep := newTestReporter(t, ts, "", nil)
+
+		// A directory where the live sequence file belongs makes the replace fail.
+		// The cleanup of the temporary file is then a second failure, and a
+		// healthy filesystem will not produce it for a test running as root, so
+		// the spool's filesystem seam refuses that one removal and leaves every
+		// other path to the real os.Remove.
+		if err := os.Mkdir(filepath.Join(rep.stateDir, sequenceFileName), 0o700); err != nil {
+			t.Fatalf("create the blocker: %v", err)
+		}
+		removeErr := errors.New("device or resource busy")
+		temp := filepath.Join(rep.stateDir, sequenceTempName)
+		patchSpoolFS(t, func(fs *spoolFilesystem) {
+			remove := fs.remove
+			fs.remove = func(name string) error {
+				if name == temp {
+					return removeErr
+				}
+				return remove(name)
+			}
+		})
+
+		result, err := rep.Report(context.Background(), testSnapshot())
+		if err == nil {
+			t.Fatal("Report succeeded although its sequence could neither be persisted nor cleaned up")
+		}
+		// The cleanup failure is reported beside the replace failure rather than
+		// swallowed: a leftover temporary file beside a sequence that could not be
+		// replaced is the state an operator has to be told about (AAP §0.14.1).
+		if msg := err.Error(); !strings.Contains(msg, "the temporary file could not be removed") {
+			t.Errorf("error = %q, want it to name the temporary file it could not remove", msg)
+		}
+		if msg := err.Error(); !strings.Contains(msg, removeErr.Error()) {
+			t.Errorf("error = %q, want it to name the cleanup failure %q", msg, removeErr.Error())
+		}
+		if result != (Result{}) {
+			t.Errorf("a failed Report returned a Result: %+v", result)
+		}
+		if got := len(ts.recorded()); got != 0 {
+			t.Errorf("the server saw %d requests, want 0: the report must not be sent without its sequence", got)
+		}
+		if got := rep.spool.Len(); got != 0 {
+			t.Errorf("the spool holds %d records, want 0: the report must not be spooled without its sequence", got)
+		}
+	})
+
 	// The converse contract, which is the one that keeps the agent running: every
 	// network outcome a report can meet is a Result and a nil error, so the
 	// report loop can log the network's state without mistaking it for a fatal
@@ -2298,65 +2426,193 @@ func TestTokenNeverReachesALogLineOrAnError(t *testing.T) {
 	}
 }
 
-func TestTruncatedResponseBodyIsUnreachable(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hijacker, ok := w.(http.Hijacker)
-		if !ok {
-			t.Errorf("the test server does not support hijacking")
-			return
-		}
-		conn, buf, err := hijacker.Hijack()
-		if err != nil {
-			t.Errorf("hijack: %v", err)
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		// The status and the declared length arrive; the body stops halfway.
-		_, _ = buf.WriteString("HTTP/1.1 202 Accepted\r\nContent-Length: 64\r\nDate: " +
-			testNow().Format(http.TimeFormat) + "\r\n\r\n{\"accepted\":")
-		_ = buf.Flush()
-	}))
-	t.Cleanup(srv.Close)
+func TestTruncatedResponseBodyClassifiesByStatus(t *testing.T) {
+	// The status line arrives and the body stops halfway, so there is no
+	// acknowledgement to read and the status family decides: a 2xx becomes
+	// unreachable and is spooled, because spooling a report that may already have
+	// been ingested costs one duplicate the control plane skips while accepting
+	// one that was not leaves a gap in the host's charts; a 5xx is a server error
+	// and takes the same spool path (AAP §0.4.2, §0.3.3); a 401 is a refused
+	// credential and any other 4xx a permanent refusal, neither of which is
+	// spooled or retried (AAP §0.14.1). No family is retried: only a partial
+	// acceptance earns the one immediate retry, so a status the control plane
+	// answered is one request.
+	cases := []struct {
+		name        string
+		status      int
+		want        Outcome
+		wantSpooled bool
+	}{
+		{
+			name:        "2xx with a broken body is unreachable and spooled",
+			status:      http.StatusAccepted,
+			want:        OutcomeUnreachable,
+			wantSpooled: true,
+		},
+		{
+			name:        "401 with a broken body is a credential refusal",
+			status:      http.StatusUnauthorized,
+			want:        OutcomeAuthFailure,
+			wantSpooled: false,
+		},
+		{
+			name:        "422 with a broken body is rejected",
+			status:      http.StatusUnprocessableEntity,
+			want:        OutcomeRejected,
+			wantSpooled: false,
+		},
+		{
+			name:        "500 with a broken body is a server error and spooled",
+			status:      http.StatusInternalServerError,
+			want:        OutcomeServerError,
+			wantSpooled: true,
+		},
+	}
 
-	cfg := &config.Config{BackendURL: srv.URL, HostID: testHostID, StateDir: t.TempDir()}
-	rep, err := New(cfg, Options{
-		Token:        testToken,
-		AgentVersion: testAgentVersion,
-		Logger:       discardLogger(),
-		Now:          testNow,
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = rep.Close() })
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			requests := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				mu.Lock()
+				requests++
+				mu.Unlock()
+				hijacker, ok := w.(http.Hijacker)
+				if !ok {
+					t.Errorf("the test server does not support hijacking")
+					return
+				}
+				conn, buf, err := hijacker.Hijack()
+				if err != nil {
+					t.Errorf("hijack: %v", err)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				// The status and the declared length arrive; the body stops halfway.
+				_, _ = buf.WriteString(fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Length: 64\r\nDate: %s\r\n\r\n{\"accepted\":",
+					tc.status, http.StatusText(tc.status), testNow().Format(http.TimeFormat)))
+				_ = buf.Flush()
+			}))
+			t.Cleanup(srv.Close)
 
-	result, err := rep.Report(context.Background(), testSnapshot())
-	if err != nil {
-		t.Fatalf("Report: %v", err)
+			cfg := &config.Config{BackendURL: srv.URL, HostID: testHostID, StateDir: t.TempDir()}
+			rep, err := New(cfg, Options{
+				Token:        testToken,
+				AgentVersion: testAgentVersion,
+				Logger:       discardLogger(),
+				Now:          testNow,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			t.Cleanup(func() { _ = rep.Close() })
+
+			result, err := rep.Report(context.Background(), testSnapshot())
+			if err != nil {
+				t.Fatalf("Report: %v", err)
+			}
+			if result.Outcome != tc.want {
+				t.Errorf("outcome = %q, want %q: a truncated body carries no acknowledgement, so the status family decides",
+					result.Outcome, tc.want)
+			}
+			if result.StatusCode != tc.status {
+				t.Errorf("StatusCode = %d, want the %d the control plane answered", result.StatusCode, tc.status)
+			}
+			if result.Spooled != tc.wantSpooled {
+				t.Errorf("Spooled = %t, want %t for a %d whose body broke", result.Spooled, tc.wantSpooled, tc.status)
+			}
+			wantLen := 0
+			if tc.wantSpooled {
+				wantLen = 1
+			}
+			if got := rep.spool.Len(); got != wantLen {
+				t.Errorf("the spool holds %d records, want %d", got, wantLen)
+			}
+			mu.Lock()
+			seen := requests
+			mu.Unlock()
+			if seen != 1 {
+				t.Errorf("the server saw %d requests, want 1: only a partial acceptance is retried", seen)
+			}
+		})
 	}
-	if result.Outcome != OutcomeUnreachable {
-		t.Errorf("outcome = %q, want %q: a truncated body carries no acknowledgement", result.Outcome, OutcomeUnreachable)
+}
+
+func TestPayloadDroppedReadsOnlyAValidCount(t *testing.T) {
+	// A record's spool_dropped field is what the flush acknowledges on the control
+	// plane's behalf, so only a count this package could have stamped is a count:
+	// a field that is absent, zero, negative, unparsable or not a number reports
+	// no drops, because telling the control plane about drops that never happened
+	// and acknowledging drops that did are both wrong (AAP §0.4.2: dropped counts
+	// are reported on the next accepted report).
+	cases := []struct {
+		name   string
+		record string
+		want   int64
+	}{
+		{name: "a stamped count is read", record: `{"spool_dropped":3}`, want: 3},
+		{name: "a record without the field carries no drops", record: `{"sequence":4}`, want: 0},
+		{name: "a zero count is no drops", record: `{"spool_dropped":0}`, want: 0},
+		{name: "a negative count is not a count", record: `{"spool_dropped":-1}`, want: 0},
+		{name: "a record that is not JSON carries no drops", record: `not-json`, want: 0},
+		{name: "a truncated record carries no drops", record: `{"spool_dropped":`, want: 0},
+		{name: "a count that is not a number is not a count", record: `{"spool_dropped":"3"}`, want: 0},
 	}
-	if !result.Spooled {
-		t.Errorf("a 2xx whose body broke was not spooled")
-	}
-	if got := rep.spool.Len(); got != 1 {
-		t.Errorf("the spool holds %d records, want 1", got)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := payloadDropped([]byte(tc.record)); got != tc.want {
+				t.Errorf("payloadDropped(%s) = %d, want %d", tc.record, got, tc.want)
+			}
+		})
 	}
 }
 
 func TestParseRetryAfterReadsBothForms(t *testing.T) {
-	if got := parseRetryAfter("45"); got != 45*time.Second {
+	// The HTTP-date form is measured against the instant the response arrived,
+	// which the caller takes from the reporter's injected clock, so the header
+	// and the expectation below are built from the same fixed instant: no pause
+	// between the two can turn a correct answer into a failure, and a wrong one
+	// is a defect rather than a flake (AAP §0.14.2). testNow is on a whole second
+	// so the HTTP date's second precision costs nothing.
+	now := testNow()
+	if got := parseRetryAfter("45", now); got != 45*time.Second {
 		t.Errorf("parseRetryAfter(45) = %v, want 45s", got)
 	}
-	when := time.Now().Add(20 * time.Second).UTC().Format(http.TimeFormat)
-	if got := parseRetryAfter(when); got <= 0 || got > 20*time.Second {
-		t.Errorf("parseRetryAfter(%q) = %v, want a positive duration within 20s", when, got)
+	when := now.Add(20 * time.Second).Format(http.TimeFormat)
+	if got := parseRetryAfter(when, now); got != 20*time.Second {
+		t.Errorf("parseRetryAfter(%q, %v) = %v, want exactly 20s", when, now, got)
+	}
+	past := now.Add(-time.Minute).Format(http.TimeFormat)
+	if got := parseRetryAfter(past, now); got != 0 {
+		t.Errorf("parseRetryAfter(%q, %v) = %v, want 0: a date that has passed leaves no wait", past, now, got)
 	}
 	for _, bad := range []string{"", "  ", "soon", "-3", "0"} {
-		if got := parseRetryAfter(bad); got != 0 {
-			t.Errorf("parseRetryAfter(%q) = %v, want 0", bad, got)
+		if got := parseRetryAfter(bad, now); got != 0 {
+			t.Errorf("parseRetryAfter(%q, %v) = %v, want 0", bad, now, got)
 		}
+	}
+}
+
+func TestRetryAfterDateIsMeasuredAgainstTheInjectedClock(t *testing.T) {
+	// The date form is measured against the instant post reads from the
+	// reporter's clock when the response arrives, so the wait in the log is
+	// reproducible from the injected clock alone (AAP §0.14.2). Measured against
+	// the wall clock the answer below would be a different value or, as here,
+	// none at all, because the fixture clock is not the runner's.
+	logs := &syncBuffer{}
+	when := testNow().Add(20 * time.Second).Format(http.TimeFormat)
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		w.Header().Set("Retry-After", when)
+		writeEnvelope(w, http.StatusTooManyRequests, "rate_limited", "the ingest limit of 10 per minute is exhausted")
+	})
+	rep := newTestReporter(t, ts, "", withLogger(logs))
+
+	if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if out := logs.String(); !strings.Contains(out, "retry_after=20s") {
+		t.Errorf("the Retry-After date was not measured against the injected clock: %s", out)
 	}
 }
 

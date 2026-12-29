@@ -1110,6 +1110,49 @@ func TestLogsNewLogBackfillDefaultsAndDuplicateSourceIDs(t *testing.T) {
 	}
 }
 
+// A source configured with no allowed_roots grants nothing, and the constructor
+// must not manufacture a root list for it: a nil list stays nil, exactly as
+// configured. allowedPath refuses an empty root list, so a logs.read naming that
+// source is answered with CodePathNotAllowed before any reader is called and
+// nothing is opened — the source is configured, which is what separates this
+// refusal from an unknown source.
+func TestLogsNewLogBackfillKeepsANilRootListNilAndRefusesItsRead(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join(t.TempDir(), "fleetview")
+	if err := os.MkdirAll(root, 0o750); err != nil {
+		t.Fatalf("create directory %s: %v", root, err)
+	}
+	configured := config.LogSource{
+		ID:           logsTestSourceID,
+		Path:         filepath.Join(root, "app.log"),
+		AllowedRoots: nil,
+	}
+
+	reader := &logsFakeReader{lines: logsLines(1)}
+	// A nil root list must survive construction without a panic and without
+	// turning into an empty non-nil slice.
+	backfill := NewLogBackfill([]config.LogSource{configured}, reader, quietLogger())
+
+	stored, ok := backfill.sources[logsTestSourceID]
+	if !ok {
+		t.Fatalf("the handler holds no source %q", logsTestSourceID)
+	}
+	if stored.AllowedRoots != nil {
+		t.Errorf("stored allowed_roots = %#v (nil=%t), want nil: a source with no roots must keep none",
+			stored.AllowedRoots, stored.AllowedRoots == nil)
+	}
+
+	count, delivered, err := logsRead(t, backfill, BackfillRequest{SourceID: logsTestSourceID})
+	logErr := logsRequireRefusal(t, err, reader, CodePathNotAllowed)
+	if !errors.Is(err, ErrLogPathNotAllowed) {
+		t.Errorf("error %v (cause %v) does not wrap ErrLogPathNotAllowed", logErr, logErr.Err)
+	}
+	if count != 0 || len(delivered) != 0 {
+		t.Errorf("Read = (%d, %d lines), want (0, 0)", count, len(delivered))
+	}
+}
+
 // LogReadError renders its code in its text as well as carrying it in the
 // struct, so a refusal shows what failed wherever the error is logged or
 // returned, and Unwrap keeps the cause reachable.
@@ -1160,6 +1203,46 @@ func TestLogsReadErrorRendersItsCodeAndCause(t *testing.T) {
 			}
 			if tc.err.Err != nil && !errors.Is(tc.err, tc.err.Err) {
 				t.Errorf("errors.Is(%v, %v) = false, want the cause unwrapped", tc.err, tc.err.Err)
+			}
+		})
+	}
+}
+
+// LogReadCode reports a channel code only when the failure carries one. The
+// router answers a failure with no code of its own using CodeInternal, so a
+// *LogReadError whose Code is empty has to read as uncoded rather than as a code
+// of "" — an empty string is not a code the control plane can map — and so does
+// any failure that is not a *LogReadError at all. Wrapping changes neither
+// answer: the code travels on the failure the chain reaches.
+func TestLogsReadCodeReportsOnlyACodeTheFailureCarries(t *testing.T) {
+	t.Parallel()
+
+	coded := &LogReadError{Code: CodePathNotAllowed, Message: "path is outside its allowed_roots"}
+	uncoded := &LogReadError{}
+	plain := errors.New("the stream is gone")
+
+	cases := []struct {
+		name     string
+		err      error
+		wantCode string
+		wantOK   bool
+	}{
+		{"a coded failure", coded, CodePathNotAllowed, true},
+		{"a failure carrying no code", uncoded, "", false},
+		{"an error that is not a LogReadError", plain, "", false},
+		{"a coded failure wrapped", fmt.Errorf("logs.read: %w", coded), CodePathNotAllowed, true},
+		{"an uncoded failure wrapped", fmt.Errorf("logs.read: %w", uncoded), "", false},
+		{"a plain error wrapped", fmt.Errorf("logs.read: %w", plain), "", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			code, ok := LogReadCode(tc.err)
+			if code != tc.wantCode || ok != tc.wantOK {
+				t.Errorf("LogReadCode(%v) = (%q, %t), want (%q, %t)",
+					tc.err, code, ok, tc.wantCode, tc.wantOK)
 			}
 		})
 	}

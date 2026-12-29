@@ -76,12 +76,16 @@ After the accept the handler:
 2. relays ``app.services.logs.tail_frames`` unchanged, serialising each frame with
    ``exclude_none`` so ``dropped`` and ``reason`` are omitted when they are not set;
 3. runs a concurrent reader for the browser's ``pause`` and ``resume`` frames. While
-   paused the relay keeps draining the generator and drops the ``log`` frames it yields
-   instead of buffering them, so a paused browser loses lines rather than growing a
-   server buffer. The terminal ``end`` frame is still sent while paused: it carries no
-   lines and is the one frame that says why the socket is closing. A client frame that
-   is not a ``LogTailFrame`` — malformed JSON, another type, an unknown member — is
-   ignored without closing the socket;
+   paused the relay keeps draining the generator instead of buffering it, so a paused
+   browser cannot grow a server buffer, and it discards nothing silently: the lines of
+   every ``log`` frame it skipped, plus any ``dropped`` count the service itself
+   reported, are coalesced into one ``log`` frame with ``lines == []`` and ``dropped``
+   set — plan 0.4.5's "N lines dropped" notice — sent as soon as the browser resumes,
+   without waiting for a next line an idle source may not send for a long time, and
+   ahead of the terminal ``end`` frame. That ``end`` frame is still sent while paused: it
+   carries no lines and is the one frame that says why the socket is closing. A client
+   frame that is not a ``LogTailFrame`` — malformed JSON, another type, an unknown
+   member — is ignored without closing the socket;
 4. invents no heartbeat: the 20 s heartbeat published for this socket is uvicorn's
    protocol-level WebSocket ping, the same rule ``app.api.routes_deployments`` records for
    its progress socket.
@@ -300,39 +304,142 @@ async def _source_is_enabled(host_id: str, source_id: int) -> bool:
 
 
 class _TailFlow:
-    """The pause flag and frame count the relay and the client reader share.
+    """The flow-control state and frame count the relay and the client reader share.
 
-    ``paused`` is set by a ``pause`` frame and cleared by ``resume``; the relay reads it
-    between frames, so a paused stream keeps draining the service's generator and drops
-    what it yields instead of buffering it. ``frames_sent`` counts the frames that reached
-    the socket, which is the only number the closing record reports.
+    ``paused`` is set by a ``pause`` frame and cleared by ``resume``, and ``resumed``
+    carries the same transition as an event the relay can wait on: the relay keeps
+    draining the service's generator while paused — a paused browser must not grow a
+    server buffer — but the event wakes it the moment the browser resumes, so the
+    coalesced notice does not wait for a line an idle source may never send.
+    ``pending_dropped`` counts the lines skipped while paused (and any drop count the
+    service reported on a frame that was skipped), which the relay reports as one
+    notice on resume or ahead of the terminal ``end`` frame. ``frames_sent`` counts the
+    frames that reached the socket, the notice included, which is the only number the
+    closing record reports.
     """
 
-    __slots__ = ("frames_sent", "paused")
+    __slots__ = ("frames_sent", "paused", "pending_dropped", "resumed")
 
     def __init__(self) -> None:
         self.paused: bool = False
+        # A stream that has never been paused is ready for frames, so the event starts
+        # set: `pause` clears it and `resume` sets it again, alongside `paused`.
+        self.resumed: asyncio.Event = asyncio.Event()
+        self.resumed.set()
+        self.pending_dropped: int = 0
         self.frames_sent: int = 0
+
+
+async def _next_frame(relay: AsyncGenerator[LogTailFrame, None]) -> LogTailFrame:
+    """Await the generator's next frame, as the coroutine a pull task wraps.
+
+    ``anext`` is awaited in a task of its own because the relay must be able to stop
+    waiting for a line the moment the browser resumes, while the pending pull stays
+    alive: cancelling it would throw into the service's generator and tear the
+    subscription down.
+    """
+    return await anext(relay)
+
+
+async def _wait_while_paused(flow: _TailFlow, pull: asyncio.Task[LogTailFrame]) -> bool:
+    """Wait while the browser is paused for ``pull`` to finish or the browser to resume.
+
+    Returns ``True`` when ``pull`` finished, so the frame it holds is a paused frame the
+    relay accounts for, and ``False`` when a ``resume`` arrived first. Racing the pending
+    pull against the resume event is what lets the coalesced notice go out the moment the
+    browser resumes, even when the source is idle and no line is on its way. The resume
+    waiter is always cancelled and awaited, so a paused relay that ends early leaves no
+    task behind.
+    """
+    resume_wait = asyncio.create_task(flow.resumed.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {pull, resume_wait}, return_when=asyncio.FIRST_COMPLETED
+        )
+    finally:
+        resume_wait.cancel()
+        await asyncio.gather(resume_wait, return_exceptions=True)
+    return pull in done
+
+
+async def _send_dropped_notice(websocket: WebSocket, flow: _TailFlow) -> None:
+    """Send the coalesced "N lines dropped" notice and reset the pending count.
+
+    One ``log`` frame with no lines and ``dropped`` set to the total the browser missed
+    while paused: the same frame ``app.services.logs.tail_frames`` emits for its own
+    queue overflow (plan 0.4.5), so the socket's message set stays the ``log`` batch
+    plan 0.7.3 publishes and the client renders one notice for the whole gap. Nothing is
+    sent when no line was lost.
+    """
+    dropped = flow.pending_dropped
+    if not dropped:
+        return
+    flow.pending_dropped = 0
+    await _send_frame(websocket, LogTailFrame(type="log", dropped=dropped), flow)
 
 
 async def _relay_frames(
     websocket: WebSocket, host_id: str, source_id: int, flow: _TailFlow
 ) -> None:
-    """Send the service's tail frames until it ends, dropping ``log`` frames while paused.
+    """Send the service's tail frames until it ends, coalescing what a pause skipped.
 
     ``app.services.logs.tail_frames`` is the whole batching and backpressure contract:
     this loop sends each frame it yields unchanged and stops after the terminal ``end``.
-    The cast names the ``aclose`` the ``aclosing`` block calls, so closing the socket —
-    a finished relay, an error or a cancelled task — unsubscribes the queue at once.
+    While the browser has paused the generator is still drained, but nothing drained is
+    discarded silently: the lines of each skipped ``log`` frame, and any ``dropped``
+    count the service reported on one, are added to ``flow.pending_dropped`` and leave
+    as a single notice (plan 0.4.5) ahead of the next frame after a resume and ahead of
+    the terminal ``end`` frame. The pending ``anext`` lives in one task across pause and
+    resume and is cancelled and awaited here — inside the ``aclosing`` block — before
+    the generator is closed, so closing the socket, a finished relay, an error or a
+    cancelled task unsubscribes the queue at once and leaves no task behind.
     """
     frames = cast(AsyncGenerator[LogTailFrame, None], logs.tail_frames(host_id, source_id))
     async with aclosing(frames) as relay:
-        async for frame in relay:
-            if flow.paused and frame.type != "end":
-                continue
-            await _send_frame(websocket, frame, flow)
-            if frame.type == "end":
-                return
+        pull: asyncio.Task[LogTailFrame] | None = None
+        try:
+            while True:
+                if pull is None:
+                    pull = asyncio.create_task(_next_frame(relay))
+                if flow.paused:
+                    # While paused a notice is owed as soon as the browser resumes, so
+                    # the pending pull is raced against the resume event rather than
+                    # waited on: an idle source must not hold the notice back.
+                    if flow.pending_dropped and not await _wait_while_paused(flow, pull):
+                        continue
+                elif flow.pending_dropped:
+                    # Resumed with lines lost: the notice goes out now, ahead of whatever
+                    # the pending pull is waiting for.
+                    await _send_dropped_notice(websocket, flow)
+                    continue
+                try:
+                    frame = await pull
+                except StopAsyncIteration:
+                    # The generator ended without an `end` frame; what was skipped while
+                    # paused is still reported before the socket closes.
+                    await _send_dropped_notice(websocket, flow)
+                    return
+                pull = None
+                if flow.paused:
+                    # A pause that arrived while the pull was in flight: the frame is
+                    # accounted rather than relayed, so no line is lost silently.
+                    if frame.type == "end":
+                        # The terminal `end` frame still reaches a paused browser: it
+                        # carries no lines and is the one frame that says why the socket
+                        # is closing, so the notice goes out ahead of it.
+                        await _send_dropped_notice(websocket, flow)
+                        await _send_frame(websocket, frame, flow)
+                        return
+                    flow.pending_dropped += len(frame.lines) + (frame.dropped or 0)
+                    continue
+                await _send_dropped_notice(websocket, flow)
+                await _send_frame(websocket, frame, flow)
+                if frame.type == "end":
+                    return
+        finally:
+            if pull is not None:
+                pull.cancel()
+                await asyncio.gather(pull, return_exceptions=True)
 
 
 async def _read_client_frames(websocket: WebSocket, flow: _TailFlow) -> None:
@@ -354,8 +461,10 @@ async def _read_client_frames(websocket: WebSocket, flow: _TailFlow) -> None:
         kind = _client_frame_type(text)
         if kind == "pause":
             flow.paused = True
+            flow.resumed.clear()
         elif kind == "resume":
             flow.paused = False
+            flow.resumed.set()
 
 
 async def _run_tail(websocket: WebSocket, host_id: str, source_id: int, flow: _TailFlow) -> None:
@@ -519,12 +628,15 @@ async def tail_logs(
     Frames come from ``app.services.logs.tail_frames``: it batches up to 200 lines or
     500 ms into a ``log`` frame, reports a queue overflow as a ``dropped`` notice and ends
     with ``source removed`` when an administrator disables or deletes the source. The
-    router adds no buffer of its own — while the browser has paused the stream the relay
-    keeps draining and drops the ``log`` frames — and sends the terminal ``end`` frame
-    before closing ``1000``. There is no application-level heartbeat: uvicorn sends the
-    protocol-level ping every 20 s, the heartbeat plan 0.7.3 publishes for this socket. A
-    client that goes away ends the handler quietly, and an unexpected failure closes
-    ``1011`` after a warning that names the host, the source and the code only.
+    router adds no buffer of its own: while the browser has paused the relay keeps
+    draining the generator and counts every line it skips, then reports the total as one
+    coalesced ``dropped`` notice when the browser resumes or ahead of the terminal ``end``
+    frame, so a paused browser loses no line silently (plan 0.4.5). The terminal ``end``
+    frame is sent before closing ``1000``. There is no application-level heartbeat:
+    uvicorn sends the protocol-level ping every 20 s, the heartbeat plan 0.7.3 publishes
+    for this socket. A client that goes away ends the handler quietly, and an unexpected
+    failure closes ``1011`` after a warning that names the host, the source and the code
+    only.
     """
     await websocket.accept()
 

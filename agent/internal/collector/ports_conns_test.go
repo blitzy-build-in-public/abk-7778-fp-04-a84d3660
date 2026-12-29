@@ -103,7 +103,15 @@ func ownerNames(pairs ...any) map[int32]string {
 // listener, an IPv6 listener, a bound UDP socket, two established connections
 // and a listener whose owner the agent may not name — with the rows that belong
 // in neither list (a UNIX socket, a TCP socket in TIME_WAIT, a connected UDP
-// socket) left out, and the sort order that makes two reports comparable.
+// socket, a TCP LISTEN row whose local port is 0 and an ESTABLISHED row with an
+// empty remote IP) left out, and the sort order that makes two reports
+// comparable.
+//
+// The last two rows are classifySocket's ignored sub-branches, and both guards
+// change the outcome rather than only a diagnostic: portRepresentable(0) is
+// true, so the nonzero-local-port guard is the only thing keeping a port-0
+// listener out of the listening list, and only the non-empty-remote-IP guard
+// keeps an ESTABLISHED row from being reported with an empty remote address.
 func TestCollectPortsClassification(t *testing.T) {
 	rows := []socketRow{
 		tcpRow(listenState, "0.0.0.0", 80, "", 0, 21),
@@ -124,6 +132,16 @@ func TestCollectPortsClassification(t *testing.T) {
 		{family: syscall.AF_INET, sockType: syscall.SOCK_RAW, status: "NONE", laddr: "10.0.0.5", pid: 1},
 		tcpRow("TIME_WAIT", "10.0.0.5", 53000, "10.0.0.9", 443, 0),
 		udpRow("10.0.0.5", 31337, "10.0.0.7", 514, 40),
+		// A TCP LISTEN row with local port 0 is not a bound port a service
+		// waits on, and portRepresentable(0) is true, so classifySocket's
+		// nonzero-local-port guard is the only thing that keeps it out of the
+		// listening list.
+		tcpRow(listenState, "0.0.0.0", 0, "", 0, 21),
+		// An ESTABLISHED row with an empty remote IP names no remote endpoint
+		// the topology map could draw, so it belongs in neither list; the
+		// remote port is set and both ports fit the report's field, so only
+		// the empty-remote-IP guard excludes it.
+		tcpRow(establishedState, "10.0.0.5", 44102, "", 8080, 30),
 	}
 
 	c := &Collector{}
@@ -150,6 +168,21 @@ func TestCollectPortsClassification(t *testing.T) {
 	}
 	if !slices.Equal(established, wantEstablished) {
 		t.Errorf("established = %+v\nwant            %+v", established, wantEstablished)
+	}
+
+	// Neither ignored row may surface in either list. The slices.Equal checks
+	// above already imply their absence; these loops say which two guards they
+	// pin, because portRepresentable(0) is true and a dropped guard would
+	// publish port 0 as a listening port or an empty remote address as an edge.
+	for _, port := range listening {
+		if port.Port == 0 {
+			t.Errorf("listening row %+v has port 0, want no listener with an unbound local port", port)
+		}
+	}
+	for _, conn := range established {
+		if conn.RemoteAddress == "" {
+			t.Errorf("connection %+v has an empty remote address, want every connection to name a remote endpoint", conn)
+		}
 	}
 
 	// The unknown owner keeps pid 0 and an empty name but stays in the report:

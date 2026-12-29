@@ -1,0 +1,500 @@
+/**
+ * Behavioural tests for the dashboard's one data-table primitive (AAP 0.6.2,
+ * 0.6.5, 0.7.5, 0.11.1, 0.14.2).
+ *
+ * `Table.tsx` makes the screens that draw through it four promises, and each is
+ * pinned here against rendered DOM rather than against the source:
+ *
+ * - A table with nothing to show says why. An empty `rows` array and a
+ *   `loading` table each put one `StateMessage` in a single spanning cell, so no
+ *   panel in the dashboard ever shows a blank grid (plan 0.7.5). `loading` wins
+ *   over rows that are already present: that is what a refresh in flight is, and
+ *   the header stays in place so the panel does not jump between states.
+ * - `rowKey` is React's `key` and nothing else, so a reorder or a refetch
+ *   reuses each row's DOM node instead of rebuilding it.
+ * - Supplying `onRowClick` makes a row operable by pointer and keyboard (Enter
+ *   and Space), gives it a tab stop, and leaves activation to an interactive
+ *   descendant inside a cell; without it a row is inert.
+ * - `caption` names the table, and `align` and `width` reach the cells as the
+ *   caller wrote them.
+ *
+ * The empty and loading assertions go through `StateMessage`'s accessible
+ * output — `role="status"`, `aria-busy` only while loading, the message text —
+ * rather than through its markup, because that is the contract the screens rely
+ * on. The fixture's `TableColumn<Row>[]` is typed out so this file also proves
+ * the generic `Table<Row>` infers from its `columns` and `rows`.
+ *
+ * Determinism (plan 0.14.2): every fixture is a module-level constant with no
+ * clock, no randomness and no network; each spied callback is created inside the
+ * case that uses it; every render goes through `renderWithProviders` so no query
+ * cache or route outlives a case; cleanup comes from `test/setup.ts`. Nothing
+ * here replaces a timer, a global or an application module, and every query is
+ * scoped to a render's own container so two tables in one case cannot answer for
+ * each other.
+ */
+import { fireEvent, within } from '@testing-library/react';
+import { useState } from 'react';
+import type { ReactElement, ReactNode } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import type { Mock } from 'vitest';
+
+import { renderWithProviders } from '../../test/render';
+import { Button } from './Button';
+import { Table } from './Table';
+import type { TableColumn } from './Table';
+
+/** What a row needs for the fixture columns: a stable key, a name and a state. */
+interface Row {
+  readonly id: string;
+  readonly name: string;
+  readonly state: string;
+}
+
+/** The three hosts the populated cases render, in display order. */
+const ROW_A: Row = { id: 'a', name: 'web-1', state: 'up' };
+const ROW_B: Row = { id: 'b', name: 'db-1', state: 'degraded' };
+const ROW_C: Row = { id: 'c', name: 'cache-1', state: 'down' };
+
+/** Those rows in the order the fleet screen hands them to the table. */
+const ROWS: readonly Row[] = [ROW_A, ROW_B, ROW_C];
+
+/** Prefix of the per-row marker the identity assertions follow. */
+const ROW_MARKER_PREFIX = 'row-';
+
+/** Width the name column asks for, forwarded verbatim to its header and body cells. */
+const NAME_COLUMN_WIDTH = '12rem';
+
+/** Width the state column asks for. */
+const STATE_COLUMN_WIDTH = '8rem';
+
+/** Accessible name the caption cases give the table. */
+const CAPTION = 'Monitored hosts';
+
+/** Message `StateMessage` carries for an empty table given no `empty` prop. */
+const DEFAULT_EMPTY_MESSAGE = 'No data in this window.';
+
+/** Message `StateMessage` carries while the table is loading. */
+const LOADING_MESSAGE = 'Loading…';
+
+/** Empty sentence a caller supplies in place of the primitive's default. */
+const CUSTOM_EMPTY_MESSAGE = 'No hosts match this label.';
+
+/** Empty explanation a caller supplies when a sentence is not enough. */
+const CUSTOM_EMPTY_DETAIL = 'Clear the label filter to see the whole fleet.';
+
+/** Label of the control the rowKey cases use to replace a table's rows in place. */
+const SWAP_LABEL = 'Apply rows';
+
+/** The `rowKey` the fixture tables use: the row's own id and nothing else. */
+const rowKeyOf = (row: Row): string => row.id;
+
+/**
+ * Columns shaped as the fleet and host screens declare them: the name column
+ * carries the per-row marker the identity assertions follow, the state column
+ * asks for `align: 'right'`, and both carry a `width`.
+ */
+const COLUMNS: TableColumn<Row>[] = [
+  {
+    key: 'name',
+    header: 'Host',
+    width: NAME_COLUMN_WIDTH,
+    render: (row) => <span data-testid={`${ROW_MARKER_PREFIX}${row.id}`}>{row.name}</span>,
+  },
+  {
+    key: 'state',
+    header: 'State',
+    align: 'right',
+    width: STATE_COLUMN_WIDTH,
+    render: (row) => row.state,
+  },
+];
+
+/** The same columns plus a control inside a cell, for the descendant-activation case. */
+const ACTION_COLUMNS: TableColumn<Row>[] = [
+  ...COLUMNS,
+  {
+    key: 'open',
+    header: 'Detail',
+    render: (row) => <Button variant="ghost">{`Open ${row.name}`}</Button>,
+  },
+];
+
+/* ============================================================================
+ * Query helpers
+ * ========================================================================== */
+
+/** Every `<tr>` in the body, the single state cell included. */
+function bodyRows(container: HTMLElement): HTMLTableRowElement[] {
+  return Array.from(container.querySelectorAll<HTMLTableRowElement>('tbody tr'));
+}
+
+/** The body rows that came from `rows`, recognised by the markers the fixture cells carry. */
+function dataRows(container: HTMLElement): HTMLTableRowElement[] {
+  return bodyRows(container).filter(
+    (row) => row.querySelector(`[data-testid^="${ROW_MARKER_PREFIX}"]`) !== null,
+  );
+}
+
+/** The row markers in document order, so a reorder is assertable apart from node identity. */
+function renderedMarkers(container: HTMLElement): (string | null | undefined)[] {
+  return dataRows(container).map((row) =>
+    row.querySelector('[data-testid]')?.getAttribute('data-testid'),
+  );
+}
+
+/** The markers `rows` would render, in the order given. */
+function markersInOrder(rows: readonly Row[]): string[] {
+  return rows.map((row) => `${ROW_MARKER_PREFIX}${row.id}`);
+}
+
+/** One row's `<tr>`, located through the marker its name cell renders. */
+function rowOf(container: HTMLElement, id: string): HTMLTableRowElement {
+  const marker = container.querySelector(`[data-testid="${ROW_MARKER_PREFIX}${id}"]`);
+  if (marker === null) {
+    throw new Error(`Table rendered no cell content for row ${id}`);
+  }
+  const row = marker.closest('tr');
+  if (row === null) {
+    throw new Error(`Table rendered no <tr> for row ${id}`);
+  }
+  return row;
+}
+
+/** The one spanning cell a table with nothing to show renders in its body. */
+function stateCell(container: HTMLElement): HTMLTableCellElement {
+  const cell = container.querySelector<HTMLTableCellElement>('tbody td[colspan]');
+  if (cell === null) {
+    throw new Error('Table rendered no spanning state cell');
+  }
+  return cell;
+}
+
+/* ============================================================================
+ * Render helpers and harnesses
+ * ========================================================================== */
+
+/** The props of `renderTable`, all of them the primitive's own optional ones. */
+interface PlainTableOptions {
+  readonly empty?: ReactNode;
+  readonly loading?: boolean;
+}
+
+/** Renders a table over `rows` with no interactive affordance and returns its container. */
+function renderTable(rows: readonly Row[], options: PlainTableOptions = {}): HTMLElement {
+  const { container } = renderWithProviders(
+    <Table
+      columns={COLUMNS}
+      rows={[...rows]}
+      rowKey={rowKeyOf}
+      empty={options.empty}
+      loading={options.loading}
+    />,
+  );
+  return container;
+}
+
+/** Renders a table that activates rows on click and key, with a fresh spy for `onRowClick`. */
+function renderInteractiveTable(rows: readonly Row[]): {
+  readonly container: HTMLElement;
+  readonly onRowClick: Mock<(row: Row) => void>;
+} {
+  const onRowClick = vi.fn<(row: Row) => void>();
+  const { container } = renderWithProviders(
+    <Table columns={COLUMNS} rows={[...rows]} rowKey={rowKeyOf} onRowClick={onRowClick} />,
+  );
+  return { container, onRowClick };
+}
+
+/** The rows a {@link RowSwapHarness} starts with and the rows its control swaps in. */
+interface RowSwapHarnessProps {
+  readonly initialRows: readonly Row[];
+  readonly nextRows: readonly Row[];
+}
+
+/**
+ * A table whose rows are replaced in place when its control is activated.
+ *
+ * The swap is driven from state rather than from a second render of the test's
+ * own element because "each row's DOM node is reused" is only observable inside
+ * one React tree: a fresh root would recreate every node and prove nothing.
+ */
+function RowSwapHarness({ initialRows, nextRows }: RowSwapHarnessProps): ReactElement {
+  const [rows, setRows] = useState<Row[]>(() => [...initialRows]);
+
+  return (
+    <>
+      <Button onClick={() => setRows([...nextRows])}>{SWAP_LABEL}</Button>
+      <Table columns={COLUMNS} rows={rows} rowKey={rowKeyOf} />
+    </>
+  );
+}
+
+/** Renders the swap harness and returns its container. */
+function renderSwapHarness(initialRows: readonly Row[], nextRows: readonly Row[]): HTMLElement {
+  const { container } = renderWithProviders(
+    <RowSwapHarness initialRows={initialRows} nextRows={nextRows} />,
+  );
+  return container;
+}
+
+/** Activates the swap harness's control, replacing the table's rows in place. */
+function applySwappedRows(container: HTMLElement): void {
+  fireEvent.click(within(container).getByRole('button', { name: SWAP_LABEL }));
+}
+
+/* ============================================================================
+ * Cases
+ * ========================================================================== */
+
+describe('Table', () => {
+  describe('empty state', () => {
+    it('renders the default empty state message with no data rows', () => {
+      const container = renderTable([]);
+      const view = within(container);
+
+      const status = view.getByRole('status');
+      expect(status).toHaveTextContent(DEFAULT_EMPTY_MESSAGE);
+      expect(status).not.toHaveAttribute('aria-busy');
+      expect(view.getByRole('table')).not.toHaveAttribute('aria-busy');
+
+      expect(dataRows(container)).toHaveLength(0);
+      // The one body row left is the state cell spanning every column.
+      expect(bodyRows(container)).toHaveLength(1);
+      expect(stateCell(container)).toHaveTextContent(DEFAULT_EMPTY_MESSAGE);
+    });
+
+    it("uses the string a caller passes as `empty` in place of the default message", () => {
+      const container = renderTable([], { empty: CUSTOM_EMPTY_MESSAGE });
+      const status = within(container).getByRole('status');
+
+      expect(status).toHaveTextContent(CUSTOM_EMPTY_MESSAGE);
+      expect(status).not.toHaveTextContent(DEFAULT_EMPTY_MESSAGE);
+      expect(dataRows(container)).toHaveLength(0);
+    });
+
+    it('renders a non-string `empty` node verbatim inside the state cell', () => {
+      const container = renderTable([], { empty: <p>{CUSTOM_EMPTY_DETAIL}</p> });
+      const view = within(container);
+
+      expect(view.queryByRole('status')).toBeNull();
+      expect(stateCell(container)).toHaveTextContent(CUSTOM_EMPTY_DETAIL);
+      expect(view.getByText(CUSTOM_EMPTY_DETAIL)).toBeInTheDocument();
+      expect(dataRows(container)).toHaveLength(0);
+    });
+  });
+
+  describe('loading state', () => {
+    it('renders StateMessage loading with aria-busy and no data rows', () => {
+      const container = renderTable([], { loading: true });
+      const view = within(container);
+
+      const status = view.getByRole('status');
+      expect(status).toHaveTextContent(LOADING_MESSAGE);
+      expect(status).toHaveAttribute('aria-busy', 'true');
+      // The table itself announces the refresh to assistive technology too.
+      expect(view.getByRole('table')).toHaveAttribute('aria-busy', 'true');
+
+      expect(dataRows(container)).toHaveLength(0);
+      expect(bodyRows(container)).toHaveLength(1);
+    });
+
+    it('shows the loading state in place of rows that are already present', () => {
+      const container = renderTable(ROWS, { loading: true });
+
+      // `loading` is a refresh in flight, so it takes the body ahead of the rows
+      // it was handed rather than rendering both.
+      expect(within(container).getByRole('status')).toHaveAttribute('aria-busy', 'true');
+      expect(bodyRows(container)).toHaveLength(1);
+      expect(dataRows(container)).toHaveLength(0);
+      expect(within(container).queryByText(ROW_A.name)).toBeNull();
+    });
+  });
+
+  describe('column headers', () => {
+    it('keeps the header row and a matching colSpan in the empty and loading states', () => {
+      const emptyContainer = renderTable([]);
+      const emptyView = within(emptyContainer);
+      expect(
+        emptyView.getAllByRole('columnheader').map((cell) => cell.textContent),
+      ).toEqual(['Host', 'State']);
+      expect(stateCell(emptyContainer).getAttribute('colspan')).toBe(String(COLUMNS.length));
+
+      const loadingContainer = renderTable([], { loading: true });
+      const loadingView = within(loadingContainer);
+      expect(
+        loadingView.getAllByRole('columnheader').map((cell) => cell.textContent),
+      ).toEqual(['Host', 'State']);
+      expect(stateCell(loadingContainer).getAttribute('colspan')).toBe(String(COLUMNS.length));
+    });
+  });
+
+  describe('populated state', () => {
+    it("renders one body row per row and each cell through its column's render", () => {
+      const container = renderTable(ROWS);
+      const view = within(container);
+
+      expect(view.queryByRole('status')).toBeNull();
+      expect(view.getByRole('table')).not.toHaveAttribute('aria-busy');
+      expect(bodyRows(container)).toHaveLength(3);
+      expect(dataRows(container)).toHaveLength(3);
+      expect(renderedMarkers(container)).toEqual(markersInOrder(ROWS));
+
+      for (const row of ROWS) {
+        const rendered = within(rowOf(container, row.id));
+        expect(rendered.getByText(row.name)).toHaveTextContent(row.name);
+        expect(rendered.getByText(row.state)).toHaveTextContent(row.state);
+      }
+    });
+
+    it("forwards each column's align and width to its header and body cells", () => {
+      const container = renderTable(ROWS);
+      const view = within(container);
+
+      const nameHeader = view.getByRole('columnheader', { name: 'Host' });
+      expect(nameHeader.style.width).toBe(NAME_COLUMN_WIDTH);
+      // `left` is stated rather than left to the browser, so the header sits over
+      // the cell it names (a `<th>` centers its text natively).
+      expect(nameHeader.style.textAlign).toBe('left');
+
+      const stateHeader = view.getByRole('columnheader', { name: 'State' });
+      expect(stateHeader.style.width).toBe(STATE_COLUMN_WIDTH);
+      expect(stateHeader.style.textAlign).toBe('right');
+
+      const stateCellOfRow = within(rowOf(container, ROW_A.id)).getByText(ROW_A.state);
+      expect(stateCellOfRow.style.width).toBe(STATE_COLUMN_WIDTH);
+      expect(stateCellOfRow.style.textAlign).toBe('right');
+    });
+  });
+
+  describe('rowKey stability', () => {
+    it("reuses each row's DOM node when the rows are reordered", () => {
+      const reordered: readonly Row[] = [ROW_C, ROW_A, ROW_B];
+      const container = renderSwapHarness(ROWS, reordered);
+
+      const beforeA = rowOf(container, ROW_A.id);
+      const beforeB = rowOf(container, ROW_B.id);
+      const beforeC = rowOf(container, ROW_C.id);
+
+      applySwappedRows(container);
+
+      // The rows moved, and each kept the node it had: the key, not the
+      // position, is what React matched on.
+      expect(renderedMarkers(container)).toEqual(markersInOrder(reordered));
+      expect(rowOf(container, ROW_A.id)).toBe(beforeA);
+      expect(rowOf(container, ROW_B.id)).toBe(beforeB);
+      expect(rowOf(container, ROW_C.id)).toBe(beforeC);
+    });
+
+    it("reuses a row's DOM node and updates its cells when only its content changes", () => {
+      const renamed: Row = { ...ROW_A, name: 'web-2' };
+      const container = renderSwapHarness(ROWS, [renamed, ROW_B, ROW_C]);
+      const before = rowOf(container, ROW_A.id);
+
+      applySwappedRows(container);
+
+      const after = rowOf(container, ROW_A.id);
+      expect(after).toBe(before);
+      expect(within(after).getByTestId(`${ROW_MARKER_PREFIX}${ROW_A.id}`)).toHaveTextContent(
+        renamed.name,
+      );
+      expect(within(after).queryByText(ROW_A.name)).toBeNull();
+    });
+  });
+
+  describe('onRowClick', () => {
+    it('passes the row to the callback on a mouse click', () => {
+      const { container, onRowClick } = renderInteractiveTable(ROWS);
+
+      fireEvent.click(rowOf(container, ROW_B.id));
+
+      expect(onRowClick).toHaveBeenCalledTimes(1);
+      expect(onRowClick).toHaveBeenCalledWith(ROW_B);
+    });
+
+    it('activates the row on Enter and on Space but not on other keys', () => {
+      const { container, onRowClick } = renderInteractiveTable(ROWS);
+      const row = rowOf(container, ROW_A.id);
+
+      fireEvent.keyDown(row, { key: 'Tab' });
+      expect(onRowClick).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(row, { key: 'Enter' });
+      expect(onRowClick).toHaveBeenCalledTimes(1);
+      expect(onRowClick).toHaveBeenLastCalledWith(ROW_A);
+
+      // Space activates the row and claims the key, so the page does not scroll
+      // the way it would have without a handler.
+      expect(fireEvent.keyDown(row, { key: ' ' })).toBe(false);
+      expect(onRowClick).toHaveBeenCalledTimes(2);
+      expect(onRowClick).toHaveBeenLastCalledWith(ROW_A);
+    });
+
+    it('gives every row a tab stop only while onRowClick is supplied', () => {
+      const interactive = renderInteractiveTable(ROWS);
+      expect(rowOf(interactive.container, ROW_A.id)).toHaveAttribute('tabindex', '0');
+
+      const inert = renderTable(ROWS);
+      expect(dataRows(inert)).toHaveLength(3);
+      for (const row of dataRows(inert)) {
+        expect(row).not.toHaveAttribute('tabindex');
+        expect(row.tabIndex).toBe(-1);
+      }
+    });
+
+    it('leaves a row inert when onRowClick is absent', () => {
+      const container = renderTable(ROWS);
+      const row = rowOf(container, ROW_A.id);
+
+      fireEvent.click(row);
+      fireEvent.keyDown(row, { key: 'Enter' });
+      // Nothing claims Space either, so the key's default is left untouched.
+      expect(fireEvent.keyDown(row, { key: ' ' })).toBe(true);
+
+      // The table is exactly as it was: no selection, no reorder, no data change.
+      expect(renderedMarkers(container)).toEqual(markersInOrder(ROWS));
+    });
+
+    it('leaves activation to a control inside a cell', () => {
+      const onRowClick = vi.fn<(row: Row) => void>();
+      const { container } = renderWithProviders(
+        <Table
+          columns={ACTION_COLUMNS}
+          rows={[...ROWS]}
+          rowKey={rowKeyOf}
+          onRowClick={onRowClick}
+        />,
+      );
+      const row = rowOf(container, ROW_A.id);
+      const action = within(row).getByRole('button', { name: `Open ${ROW_A.name}` });
+
+      fireEvent.click(action);
+      fireEvent.keyDown(action, { key: 'Enter' });
+      expect(onRowClick).not.toHaveBeenCalled();
+
+      // The row itself is still operable, so the guard rejects only the
+      // descendant's own activation and not the row's.
+      fireEvent.click(row);
+      expect(onRowClick).toHaveBeenCalledTimes(1);
+      expect(onRowClick).toHaveBeenCalledWith(ROW_A);
+    });
+  });
+
+  describe('caption', () => {
+    it('names the table from its caption when one is supplied', () => {
+      const { container } = renderWithProviders(
+        <Table columns={COLUMNS} rows={[...ROWS]} rowKey={rowKeyOf} caption={CAPTION} />,
+      );
+
+      expect(within(container).getByRole('table')).toHaveAccessibleName(CAPTION);
+      expect(container.querySelector('caption')).toHaveTextContent(CAPTION);
+    });
+
+    it('leaves the table unnamed and renders no caption element when none is supplied', () => {
+      const container = renderTable(ROWS);
+
+      expect(within(container).getByRole('table')).not.toHaveAccessibleName();
+      expect(container.querySelector('caption')).toBeNull();
+    });
+  });
+});
+

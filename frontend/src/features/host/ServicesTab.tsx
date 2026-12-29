@@ -1,0 +1,713 @@
+/**
+ * Services tab — what one host serves, how it was discovered and whether it is
+ * healthy (plan 0.7.1 `features/host/*`, 0.7.3 services endpoints, 0.7.5
+ * "Host detail → Services", 0.10.2 feature 5).
+ *
+ * It reads `GET /api/v1/services?host_id=` — the 30 s cadence plan 0.4.5 pairs
+ * with the pushed `host:<id>` invalidation — and, once a service is selected,
+ * that service's transition history from `GET /api/v1/services/{id}/health`.
+ * Two rules shape everything below:
+ *
+ * - An empty service list is an empty state, never an error (plan 0.7.5): a
+ *   host with no recognised service says so and names why a service appears.
+ * - A host without systemd reports `unit: null` (plan 0.4.3, 0.10.1). Every
+ *   simulated host is one, so the Unit / process column names the process from
+ *   the service's own `display_name` alongside its listening ports instead of
+ *   leaving the cell blank, and the table says once that the host has no units.
+ *
+ * No host action lives here: the plan exposes no probe trigger through this
+ * screen and signatures are code rather than rows (plan 0.4.4), so the tab has
+ * no button, no form and no edit affordance at all.
+ *
+ * Every colour, length, radius, shadow and font comes from `theme.ts` (plan
+ * 0.6.5), and colour reaches the screen only through `StatusBadge` tones, so a
+ * red badge still means something is wrong (plan 0.7.5).
+ */
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, ReactElement } from 'react';
+import { useParams } from 'react-router';
+
+import type { ApiRequestError } from '../../api/client';
+import { useServiceHealth, useServices } from '../../api/queries';
+import type { TimeWindow } from '../../api/queries';
+import type { ServiceHealthEvent, ServiceStatus, ServiceWithStatus } from '../../api/types';
+import { StatusBadge } from '../../components/ui/Badge';
+import type { StatusTone } from '../../components/ui/Badge';
+import { Card } from '../../components/ui/Card';
+import { StateMessage } from '../../components/ui/StateMessage';
+import { Table } from '../../components/ui/Table';
+import type { TableColumn } from '../../components/ui/Table';
+import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+
+/* ============================================================================
+ * Wording — copy, not design: every visual value is a `theme.ts` token below.
+ * ========================================================================== */
+
+/** Panel headings; `Card` renders each as the section's `<h2>`. */
+const SERVICES_TITLE = 'Discovered services';
+const HEALTH_TITLE = 'Health history';
+
+/** Accessible name of the services table when no row is selected. */
+const SERVICES_CAPTION = 'Discovered services';
+
+/** Column headers of the two tables. */
+const SERVICE_HEADERS = {
+  service: 'Service',
+  unit: 'Unit / process',
+  ports: 'Ports',
+  health: 'Health',
+  lastCheck: 'Last check',
+} as const;
+
+const HEALTH_HEADERS = {
+  time: 'Time',
+  status: 'Status',
+  latency: 'Latency',
+  detail: 'Detail',
+} as const;
+
+/** Shown in place of the tab when the route carries no host id. */
+const NO_HOST_MESSAGE = 'No host selected.';
+
+/**
+ * Empty-state sentence of the services table (plan 0.7.5): it names why the
+ * list is empty rather than restating that it is, so a host with no recognised
+ * service reads as unmonitored rather than broken.
+ */
+const EMPTY_MESSAGE =
+  'No services detected on this host yet. Discovery runs with every agent report; ' +
+  'a service appears once its process, unit or listening port is recognised.';
+
+/** Empty-state sentence of the health history: a service that never changed status has no transitions. */
+const HEALTH_EMPTY_MESSAGE = 'No health events yet.';
+
+/** Calm fallbacks for a failed request that carried no message of its own. */
+const SERVICES_ERROR_FALLBACK = 'Could not load services for this host.';
+const HEALTH_ERROR_FALLBACK = "Could not load this service's health history.";
+
+/** Said once under the table when every row reports no systemd unit (plan 0.10.1). */
+const NO_SYSTEMD_NOTICE =
+  'This host reports no systemd units; services are matched from running processes and listening ports.';
+
+/** Second line of the Unit / process cell on a systemd-less host. */
+const NO_SYSTEMD_UNIT_LABEL = 'no systemd unit';
+
+/** Marks the selected row in the services table's caption. */
+const SELECTED_LABEL = 'selected';
+
+/** Placeholder for an absent value: never a blank cell, never the word "null". */
+const PLACEHOLDER = '—';
+
+/** Unit suffix of a probe latency, which the backend publishes as whole milliseconds. */
+const LATENCY_UNIT = 'ms';
+
+/** Separates the absolute time from its age in the Last check cell. */
+const TIME_AGE_SEPARATOR = ' · ';
+
+/* ============================================================================
+ * Constants — units, cadence and geometry, none of them a design value
+ * ========================================================================== */
+
+/** Milliseconds in a second: a unit conversion, not a design token. */
+const MS_PER_SECOND = 1_000;
+
+/** Unit conversions for the age label. */
+const SECONDS_PER_MINUTE = 60;
+const SECONDS_PER_HOUR = 3_600;
+const SECONDS_PER_DAY = 86_400;
+const HOURS_PER_DAY = 24;
+
+/**
+ * The health history spans the retention window of `services_health_events`
+ * (30 days, plan 0.4.4), so the panel shows every transition the store still
+ * holds.
+ *
+ * `from` is the relative look-back the route documents (`GET
+ * /api/v1/services/{id}/health`, plan 0.7.3), resolved by the backend against
+ * its own clock — no browser clock enters the request, and the window stays one
+ * stable cache entry for the life of the selection.
+ *
+ * `to` is left empty on purpose: `toQueryString` omits an empty value, so the
+ * backend anchors the window at its own `now` on each read. A `to` fixed in the
+ * browser would exclude the very transition that triggered the refetch below.
+ */
+const HEALTH_HISTORY_DAYS = 30;
+const HEALTH_HISTORY_WINDOW: TimeWindow = { from: `-${HEALTH_HISTORY_DAYS}d`, to: '' };
+
+/**
+ * How often the age labels are redrawn. A display tick, not a poll: the rows
+ * come from the 30 s services query and its pushed invalidations (plan 0.4.5),
+ * and this tick starts no request — the same pattern `HostHeader` uses for the
+ * last-report age.
+ */
+const DISPLAY_TICK_MS = 1_000;
+
+/**
+ * Column widths, as percentages of the table: the caller's own geometry,
+ * forwarded verbatim by `Table` to the header and body cells. Widths are layout
+ * rather than design values.
+ */
+const SERVICE_COLUMN_WIDTHS = {
+  service: '26%',
+  unit: '26%',
+  ports: '16%',
+  health: '14%',
+  lastCheck: '18%',
+} as const;
+
+const HEALTH_COLUMN_WIDTHS = {
+  time: '24%',
+  status: '14%',
+  latency: '14%',
+  detail: '48%',
+} as const;
+
+/**
+ * One `Intl.DateTimeFormat` per shape, with an explicit locale: the browser's
+ * default locale changes field order and separators, so leaving it unset would
+ * let one machine lay a time out differently from the next. Times stay in the
+ * viewer's own zone, which is what an operator comparing a check against a log
+ * expects, and use a 24-hour clock to match `14:02:11` in the plan's example.
+ */
+const CLOCK_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+/**
+ * Transition timestamps span up to the 30-day window, so the history names the
+ * day as well as the second.
+ */
+const EVENT_TIME_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  day: '2-digit',
+  month: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+/** One shared empty array, so a loading render does not hand `Table` a new identity. */
+const EMPTY_SERVICES: ServiceWithStatus[] = [];
+const EMPTY_HEALTH_ROWS: HealthRow[] = [];
+
+/* ============================================================================
+ * Styles — `theme.ts` tokens only (plan 0.6.5)
+ * ========================================================================== */
+
+const styles = {
+  /** The tab stacks its two panels; `Card` carries its own padding. */
+  root: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+    minWidth: 0,
+  },
+  /** A card body that holds a table and the sentence beneath it. */
+  body: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    minWidth: 0,
+  },
+  /** Two stacked lines in one cell: the value, then what it means. */
+  stacked: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    minWidth: 0,
+  },
+  /** Secondary text in the cell's own size: signatures, placeholders, detail prose. */
+  muted: {
+    color: colors.textMuted,
+    fontFamily: fonts.body,
+    overflowWrap: 'break-word',
+  },
+  /** The smaller muted line: the signature under a name, the "no systemd unit" note. */
+  secondary: {
+    color: colors.textMuted,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.xs,
+    lineHeight: lineHeight.tight,
+    overflowWrap: 'break-word',
+  },
+  /** Identifiers, port lists, unit names and timestamps: the monospace stack. */
+  mono: {
+    color: colors.text,
+    fontFamily: fonts.mono,
+    overflowWrap: 'break-word',
+  },
+  /** A sentence beneath the table, set apart from the rows without a rule. */
+  notice: {
+    margin: 0,
+    color: colors.textMuted,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.sm,
+    lineHeight: lineHeight.normal,
+    overflowWrap: 'break-word',
+    minWidth: 0,
+  },
+} as const satisfies Record<string, CSSProperties>;
+
+/* ============================================================================
+ * Formatting helpers
+ * ========================================================================== */
+
+/**
+ * Epoch milliseconds of a timestamp the API sent, or `null` when the string is
+ * not a date. Every formatter below falls back to the placeholder on `null`
+ * rather than printing `Invalid Date` or `NaN s`.
+ */
+function parseTimestamp(value: string): number | null {
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * A compact age: the two largest units that apply, so `12 s`, `4 m 12 s`,
+ * `2 h 5 m` or `3 d 2 h`. No date library is installed and no locale may change
+ * what a cell reads, so the arithmetic and the wording are inline.
+ */
+function formatAge(ms: number): string {
+  const totalSeconds = Math.floor(ms / MS_PER_SECOND);
+  if (totalSeconds < SECONDS_PER_MINUTE) {
+    return `${totalSeconds} s`;
+  }
+  const totalMinutes = Math.floor(totalSeconds / SECONDS_PER_MINUTE);
+  if (totalMinutes < SECONDS_PER_MINUTE) {
+    return `${totalMinutes} m ${totalSeconds % SECONDS_PER_MINUTE} s`;
+  }
+  const totalHours = Math.floor(totalSeconds / SECONDS_PER_HOUR);
+  if (totalHours < HOURS_PER_DAY) {
+    return `${totalHours} h ${totalMinutes % SECONDS_PER_MINUTE} m`;
+  }
+  const totalDays = Math.floor(totalSeconds / SECONDS_PER_DAY);
+  return `${totalDays} d ${totalHours % HOURS_PER_DAY} h`;
+}
+
+/**
+ * Listening ports as one cell: the numbers joined with a comma, or the
+ * placeholder when the service is listening on none — a service that stopped
+ * listening reads `[]` (plan 0.7.3), which is a fact rather than a blank.
+ */
+function portsText(ports: readonly number[]): string {
+  return ports.length === 0 ? PLACEHOLDER : ports.join(', ');
+}
+
+/** Whole milliseconds as the Latency cell reads them; absent stays a placeholder. */
+function latencyText(latencyMs: number | null): string {
+  if (latencyMs === null || !Number.isFinite(latencyMs)) {
+    return PLACEHOLDER;
+  }
+  return `${latencyMs} ${LATENCY_UNIT}`;
+}
+
+/**
+ * The sentence the error state shows: the failed request's own message when it
+ * carries one, so the operator reads what happened (a `503`, a `404` for a
+ * service that no longer exists, the client's "Network request failed" when the
+ * backend is stopped) rather than a generic line; the calm fallback otherwise.
+ */
+function errorMessage(error: ApiRequestError | null, fallback: string): string {
+  const message = error?.message.trim() ?? '';
+  return message === '' ? fallback : message;
+}
+
+/* ============================================================================
+ * Status tone
+ * ========================================================================== */
+
+/**
+ * The badge tone a discovered service's health is drawn in (plan 0.7.5):
+ * `ok` is up, `degraded` is a warning, `down` is critical and `unknown` — a
+ * service seen in the inventory but not yet probed (plan 0.7.2) — is neutral.
+ *
+ * The mapping lives here so the services table and its health history show one
+ * status in one colour. The `switch` is exhaustive over `ServiceStatus`: a
+ * status added to the union fails the build until it is given a tone. A value
+ * outside the union can only arrive at runtime, from a backend newer than this
+ * bundle, and is drawn neutral rather than borrowing a health colour it has not
+ * earned — the same rule `hostStatusTone` keeps in `Badge.tsx`.
+ */
+function serviceStatusTone(status: ServiceStatus): StatusTone {
+  switch (status) {
+    case 'ok':
+      return 'up';
+    case 'degraded':
+      return 'warning';
+    case 'down':
+      return 'critical';
+    case 'unknown':
+      return 'neutral';
+    default: {
+      // `status` is `never` here, so a `ServiceStatus` member with no case
+      // above cannot compile. The explicit read keeps the exhaustiveness check
+      // load-bearing, and `neutral` keeps an unrecognised runtime value off the
+      // status fills (`plan 0.7.5`: colour always means status).
+      const exhaustiveCheck: never = status;
+      void exhaustiveCheck;
+      return 'neutral';
+    }
+  }
+}
+
+/* ============================================================================
+ * Client clock
+ * ========================================================================== */
+
+/**
+ * The browser's clock, redrawn every second so the age beside a last check
+ * keeps counting between two 30 s reads. It is a display tick and not server
+ * state: it starts no request and holds nothing `TanStack Query` owns (plan
+ * 0.14.1). The interval is cleared on unmount, and the first value is read once
+ * through `useState`'s initialiser so a re-render never re-reads the clock.
+ */
+function useDisplayClock(): number {
+  const [now, setNow] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const handle = setInterval(() => {
+      setNow(Date.now());
+    }, DISPLAY_TICK_MS);
+    return () => {
+      clearInterval(handle);
+    };
+  }, []);
+
+  return now;
+}
+
+/* ============================================================================
+ * Cells
+ * ========================================================================== */
+
+/** Props of {@link LastCheckCell}: the raw timestamp and the display clock. */
+interface LastCheckCellProps {
+  lastCheck: string | null;
+  now: number;
+}
+
+/**
+ * The Last check cell: the absolute local time of the service's latest health
+ * event followed by its age, e.g. `14:02:11 · 12 s ago` (plan 0.7.5). A service
+ * that has never been probed carries `last_check: null` (plan 0.7.3) and reads
+ * the placeholder. A check time ahead of the browser's clock — skew, not
+ * silence — is clamped to an age of zero rather than printed negative.
+ */
+function LastCheckCell({ lastCheck, now }: LastCheckCellProps): ReactElement {
+  const at = lastCheck === null ? null : parseTimestamp(lastCheck);
+  if (at === null) {
+    return <span style={styles.muted}>{PLACEHOLDER}</span>;
+  }
+  const age = Math.max(0, now - at);
+  return (
+    <time dateTime={lastCheck ?? undefined} style={styles.mono}>
+      {`${CLOCK_FORMATTER.format(new Date(at))}${TIME_AGE_SEPARATOR}${formatAge(age)} ago`}
+    </time>
+  );
+}
+
+/* ============================================================================
+ * Health history
+ * ========================================================================== */
+
+/**
+ * One row of the health history table. A transition carries no id of its own
+ * (`ServiceHealthEvent`), so the row wraps the event with the key `Table` needs.
+ */
+interface HealthRow {
+  key: string;
+  event: ServiceHealthEvent;
+}
+
+/**
+ * The transitions as the panel reads them: newest first, the reverse of the
+ * oldest-first order the API answers in. The list is reversed before a stable
+ * sort so two transitions sharing a timestamp keep the reverse of the order the
+ * backend wrote them in, which is the newest one first. An unparseable
+ * timestamp sorts to the bottom instead of poisoning the comparison with `NaN`.
+ */
+function healthRows(events: readonly ServiceHealthEvent[]): HealthRow[] {
+  const sorted = [...events]
+    .reverse()
+    .sort(
+      (left, right) =>
+        (parseTimestamp(right.created_at) ?? 0) - (parseTimestamp(left.created_at) ?? 0),
+    );
+  return sorted.map((event, index) => ({ key: `${event.created_at}#${index}`, event }));
+}
+
+/** Props of {@link ServiceHealthHistory}: the selected service and its latest check. */
+interface ServiceHealthHistoryProps {
+  serviceId: number;
+  serviceName: string;
+  /**
+   * `last_check` of the selected row as the services list reported it. A health
+   * event exists only on a status change (plan 0.4.4), so a changed value is
+   * exactly the news that a transition was recorded — the trigger the history
+   * refetches on.
+   */
+  lastCheck: string | null;
+}
+
+/**
+ * One service's transition history, rendered in the second card of the tab.
+ *
+ * It is mounted only for the selected service, so exactly one health query runs
+ * at a time. The list is a transition history rather than a sample series (plan
+ * 0.4.4, 0.4.6): it is rendered as a table of events and never charted or
+ * interpolated.
+ *
+ * The read is on demand (plan 0.4.5): there is no poll of its own. It refreshes
+ * when the services list above reports a new `last_check` for this service —
+ * the 30 s cadence plan 0.4.5 pairs services and health with, driven by the
+ * list's own poll rather than by a second timer — and when a pushed `host:<id>`
+ * envelope invalidates the `['services']` prefix the stream hook invalidates.
+ */
+function ServiceHealthHistory({
+  serviceId,
+  serviceName,
+  lastCheck,
+}: ServiceHealthHistoryProps): ReactElement {
+  const health = useServiceHealth(serviceId, HEALTH_HISTORY_WINDOW);
+  const events = health.data?.events;
+  const rows = useMemo(
+    () => (events === undefined ? EMPTY_HEALTH_ROWS : healthRows(events)),
+    [events],
+  );
+
+  // Refetch when the list reports a transition this history has not read yet.
+  // The ref starts at the value it mounted with, so the first effect run does
+  // not re-issue the request the query has already started.
+  const { refetch } = health;
+  const observedLastCheck = useRef<string | null>(lastCheck);
+  useEffect(() => {
+    if (observedLastCheck.current === lastCheck) {
+      return;
+    }
+    observedLastCheck.current = lastCheck;
+    void refetch();
+  }, [lastCheck, refetch]);
+
+  const columns: TableColumn<HealthRow>[] = [
+    {
+      key: 'time',
+      header: HEALTH_HEADERS.time,
+      width: HEALTH_COLUMN_WIDTHS.time,
+      render: (row) => {
+        const at = parseTimestamp(row.event.created_at);
+        if (at === null) {
+          return <span style={styles.muted}>{PLACEHOLDER}</span>;
+        }
+        return (
+          <time dateTime={row.event.created_at} style={styles.mono}>
+            {EVENT_TIME_FORMATTER.format(new Date(at))}
+          </time>
+        );
+      },
+    },
+    {
+      key: 'status',
+      header: HEALTH_HEADERS.status,
+      width: HEALTH_COLUMN_WIDTHS.status,
+      render: (row) => (
+        <StatusBadge tone={serviceStatusTone(row.event.status)} label={row.event.status} />
+      ),
+    },
+    {
+      key: 'latency',
+      header: HEALTH_HEADERS.latency,
+      width: HEALTH_COLUMN_WIDTHS.latency,
+      align: 'right',
+      render: (row) => <span style={styles.mono}>{latencyText(row.event.latency_ms)}</span>,
+    },
+    {
+      key: 'detail',
+      header: HEALTH_HEADERS.detail,
+      width: HEALTH_COLUMN_WIDTHS.detail,
+      render: (row) => {
+        const detail = row.event.detail;
+        if (detail === null || detail.trim() === '') {
+          return <span style={styles.muted}>{PLACEHOLDER}</span>;
+        }
+        return <span style={styles.muted}>{detail}</span>;
+      },
+    },
+  ];
+
+  return (
+    <Card title={HEALTH_TITLE}>
+      <div style={styles.body}>
+        <p style={styles.notice}>
+          {`Health transitions recorded for ${serviceName} over the last ${HEALTH_HISTORY_DAYS} days.`}
+        </p>
+        {health.isError ? (
+          // `isError` first: a failed read is shown as a failure with a retry,
+          // never as a service that simply had no transitions (plan 0.7.5).
+          <StateMessage
+            kind="error"
+            message={errorMessage(health.error, HEALTH_ERROR_FALLBACK)}
+            onRetry={() => {
+              void health.refetch();
+            }}
+          />
+        ) : (
+          <Table<HealthRow>
+            columns={columns}
+            rows={rows}
+            rowKey={(row) => row.key}
+            empty={HEALTH_EMPTY_MESSAGE}
+            loading={health.isLoading}
+            caption={`Health history for ${serviceName}`}
+          />
+        )}
+      </div>
+    </Card>
+  );
+}
+
+/* ============================================================================
+ * Services tab
+ * ========================================================================== */
+
+/**
+ * The `services` child route of `/hosts/:id`.
+ *
+ * It reads the host id from the route and the services from
+ * `GET /api/v1/services?host_id=`; the tab holds no server state of its own
+ * (plan 0.14.1) — the only local state is which row is selected, and the only
+ * timer is the display clock above.
+ *
+ * The states are mutually exclusive and each is visible (plan 0.7.5): a failed
+ * read is an error with a retry, the first load is the table's loading state, an
+ * empty list is an explanation of why no service has been recognised, and a
+ * populated list is the table plus the selected service's history beneath it.
+ */
+export function ServicesTab(): ReactElement {
+  const { id } = useParams<{ id: string }>();
+  const hostId = typeof id === 'string' ? id : '';
+  // Held back until the route has an id, so the request never asks for every
+  // host's services.
+  const services = useServices({ host_id: hostId }, { enabled: hostId !== '' });
+  const [selectedServiceId, setSelectedServiceId] = useState<number | null>(null);
+  const now = useDisplayClock();
+
+  const rows = services.data ?? EMPTY_SERVICES;
+  const selectedService =
+    selectedServiceId === null
+      ? null
+      : (rows.find((row) => row.service.id === selectedServiceId) ?? null);
+  // Plan 0.10.1: a host without systemd reports every `unit` as null. Saying so
+  // once keeps each Unit / process cell from reading like a missing value.
+  const hasNoSystemd = rows.length > 0 && rows.every((row) => row.service.unit === null);
+
+  if (hostId === '') {
+    return <StateMessage kind="error" message={NO_HOST_MESSAGE} />;
+  }
+
+  const caption =
+    selectedService === null
+      ? SERVICES_CAPTION
+      : `${SERVICES_CAPTION} — ${selectedService.service.display_name} ${SELECTED_LABEL}`;
+
+  const columns: TableColumn<ServiceWithStatus>[] = [
+    {
+      key: 'service',
+      header: SERVICE_HEADERS.service,
+      width: SERVICE_COLUMN_WIDTHS.service,
+      render: (row) => (
+        <span style={styles.stacked}>
+          <span>{row.service.display_name}</span>
+          <span style={styles.secondary}>{row.service.signature}</span>
+        </span>
+      ),
+    },
+    {
+      key: 'unit',
+      header: SERVICE_HEADERS.unit,
+      width: SERVICE_COLUMN_WIDTHS.unit,
+      render: (row) =>
+        row.service.unit === null ? (
+          // Plan 0.4.3/0.10.1: no systemd unit to name, so the cell names the
+          // process the service was matched from and says why there is no unit.
+          <span style={styles.stacked}>
+            <span style={styles.mono}>{row.service.display_name}</span>
+            <span style={styles.secondary}>{NO_SYSTEMD_UNIT_LABEL}</span>
+          </span>
+        ) : (
+          <span style={styles.mono}>{row.service.unit}</span>
+        ),
+    },
+    {
+      key: 'ports',
+      header: SERVICE_HEADERS.ports,
+      width: SERVICE_COLUMN_WIDTHS.ports,
+      render: (row) => <span style={styles.mono}>{portsText(row.service.ports)}</span>,
+    },
+    {
+      key: 'health',
+      header: SERVICE_HEADERS.health,
+      width: SERVICE_COLUMN_WIDTHS.health,
+      render: (row) => <StatusBadge tone={serviceStatusTone(row.status)} label={row.status} />,
+    },
+    {
+      key: 'last-check',
+      header: SERVICE_HEADERS.lastCheck,
+      width: SERVICE_COLUMN_WIDTHS.lastCheck,
+      render: (row) => <LastCheckCell lastCheck={row.last_check} now={now} />,
+    },
+  ];
+
+  return (
+    <div style={styles.root}>
+      <Card title={SERVICES_TITLE}>
+        {services.isError ? (
+          // `isError` first: a background refetch that fails leaves the previous
+          // rows in `data`, and an operator has to see the failure instead of
+          // stale rows presented as current.
+          <StateMessage
+            kind="error"
+            message={errorMessage(services.error, SERVICES_ERROR_FALLBACK)}
+            onRetry={() => {
+              void services.refetch();
+            }}
+          />
+        ) : (
+          <div style={styles.body}>
+            <Table<ServiceWithStatus>
+              columns={columns}
+              rows={rows}
+              rowKey={(row) => String(row.service.id)}
+              empty={EMPTY_MESSAGE}
+              loading={services.isLoading}
+              onRowClick={(row) => {
+                setSelectedServiceId(row.service.id);
+              }}
+              caption={caption}
+            />
+            {hasNoSystemd ? <p style={styles.notice}>{NO_SYSTEMD_NOTICE}</p> : null}
+          </div>
+        )}
+      </Card>
+      {selectedService === null || services.isError ? null : (
+        <ServiceHealthHistory
+          // One mounted history per selected service: the query belongs to the
+          // row, so selecting another row starts that row's history rather than
+          // patching the previous one's.
+          key={selectedService.service.id}
+          serviceId={selectedService.service.id}
+          serviceName={selectedService.service.display_name}
+          lastCheck={selectedService.last_check}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Default export alongside the named one: the folder's modules are named
+ * exports, and a default import resolves to the same component.
+ */
+export default ServicesTab;

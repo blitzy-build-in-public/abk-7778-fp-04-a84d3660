@@ -79,8 +79,8 @@ host they belong to.
   tomorrow's partition ahead of midnight, drops the partitions whose day has fallen past
   `FLEETVIEW_LOG_RETENTION_DAYS`, and repairs today's partition when it has gone missing.
   Every child name is checked against `^log_entries_[0-9]{8}$` before it is dropped. The
-  tick records `job_runs.run_key = 'partition:<date>'`, so a repeat within the same UTC day
-  is a no-op.
+  tick records `job_runs.run_key = 'partition:<date>'` for the UTC day it acts on, so a
+  repeat within the same UTC day is a no-op.
 - **Metric buckets.** The three InfluxDB buckets enforce their own retention and shard
   groups; no worker deletes metric points.
 
@@ -478,11 +478,11 @@ tick that succeeds after the store returns.
 a partition that exists. The `log_partitions` worker runs hourly: it creates tomorrow's
 partition ahead of midnight, drops the partitions whose day has fallen past
 `FLEETVIEW_LOG_RETENTION_DAYS`, and repairs today's partition when it has gone missing —
-a repair is logged loudly. It records `job_runs.run_key = 'partition:<date>'` for the day
-it prepares, so a repeat inside the same UTC day is a no-op; a tick that fails part-way
-commits neither the partition change nor its `job_runs` row and retries next hour. Rows
-for a day whose partition has been dropped by retention cannot be inserted again: the drop
-is the retention enforcement, not a fault.
+a repair is logged loudly. It records `job_runs.run_key = 'partition:<date>'` for the UTC
+day it acts on, so a repeat inside the same UTC day is a no-op. A tick that fails part-way
+rolls its partition change back, commits a redacted `failed step=… day=…` marker in that
+row, and retries on the next hourly tick. Rows for a day whose partition has been dropped
+by retention cannot be inserted again: the drop is the retention enforcement, not a fault.
 
 **Action.**
 1. Read the failing job's `last_error` in `GET /api/v1/system/health`.

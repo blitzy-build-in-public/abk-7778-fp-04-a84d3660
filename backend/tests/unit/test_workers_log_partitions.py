@@ -1,226 +1,336 @@
 """Unit tests for ``app.workers.log_partitions``: the hourly partition maintenance tick.
 
-The worker is driven here without a database and without settings: the log store's
-partition helpers are replaced by doubles that record the calls and answer with the
-day names and the catalog the test decides, and the session is a fake that records
-the ``job_runs`` rows the tick adds. What the cases pin is the tick's decision
-logic — which partitions it creates, when it writes its ``job_runs`` row, what it
-logs loudly, and that a failure writes nothing — rather than any PostgreSQL
-behaviour, which the integration suite covers.
+The worker is driven here without a database: the log store's partition helpers are
+replaced by doubles that record their calls and answer with the catalog the test
+decides, the settings stub supplies the retention window, and the session is a fake that
+records every statement the tick issues and scripts the two answers its decisions depend
+on — whether the ``job_runs`` claim was inserted and what result an existing row already
+carries. What the cases pin is the tick's decision logic: which partitions it ensures,
+when it writes its ``job_runs`` row, when a repeated or failed run is skipped or retried,
+what it logs loudly and that a failure records a redacted marker. PostgreSQL's own
+behaviour — the partitioned table, the conflict clause and the whole-day drop — is
+covered by the integration suite.
 """
 
 from __future__ import annotations
 
-import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import UTC, date, datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy.dialects import postgresql
 
-from app.db.models import JobRun
-from app.services import logs
 from app.workers import log_partitions
 from app.workers.log_partitions import (
     INTERVAL_SECONDS,
     JOB_NAME,
-    RUN_KEY_PREFIX,
-    PartitionMaintenance,
-    maintain_once,
+    MaintenanceResult,
+    maintain,
+    partition_name,
     partition_run_key,
     run,
 )
 
 NOW = datetime(2026, 5, 4, 10, 0, tzinfo=UTC)
+TODAY = date(2026, 5, 4)
+TOMORROW = date(2026, 5, 5)
 TODAY_NAME = "log_entries_20260504"
 TOMORROW_NAME = "log_entries_20260505"
-
-
-def _day_name(day: date) -> str:
-    """Answer the partition name the way the database's ``log_partition_name`` does."""
-    return f"log_entries_{day:%Y%m%d}"
+OLD_NAME = "log_entries_20260419"
+DEFAULT_WINDOW = 14
 
 
 class _FakeSession:
-    """A session double that answers the ``job_runs`` lookup and records what was added."""
+    """A session double that records the tick's statements and scripts their answers.
 
-    def __init__(self, *, existing_run: JobRun | None = None) -> None:
-        self.existing_run = existing_run
-        self.added: list[Any] = []
-        self.flushes = 0
-        self.lookups = 0
+    Only two answers are scripted, because only those two drive a decision: the
+    ``INSERT ... ON CONFLICT DO NOTHING`` claim returns an id when ``claimed`` and nothing
+    when the day's run is already recorded, and the ``job_runs`` lookup answers with
+    ``previous``. Compiling each statement against the PostgreSQL dialect gives the bound
+    values the real driver would receive, so a test can assert the run key, the job name
+    and the result string without a database.
+    """
 
-    def add(self, instance: Any) -> None:
-        self.added.append(instance)
+    def __init__(
+        self,
+        *,
+        claimed: bool = True,
+        previous: str | None = None,
+        events: list[str] | None = None,
+        fail_on: str | None = None,
+    ) -> None:
+        self.claimed = claimed
+        self.previous = previous
+        self.events = events if events is not None else []
+        self.fail_on = fail_on
+        self.statements: list[tuple[str, dict[str, Any]]] = []
+        self.commits = 0
+        self.rollbacks = 0
 
-    async def flush(self) -> None:
-        self.flushes += 1
+    def _record(self, kind: str, statement: Any) -> dict[str, Any]:
+        params: dict[str, Any] = dict(statement.compile(dialect=postgresql.dialect()).params)
+        self.statements.append((kind, params))
+        return params
 
     async def scalar(self, statement: Any) -> Any:
-        self.lookups += 1
-        return self.existing_run
+        if statement.is_insert:
+            self.events.append("claim")
+            self._record("claim", statement)
+            return 1 if self.claimed else None
+        self.events.append("recorded_result")
+        self._record("select", statement)
+        return self.previous
+
+    async def execute(self, statement: Any) -> None:
+        if statement.is_insert:
+            self.events.append("record_failure")
+            self._record("upsert", statement)
+            if self.fail_on == "upsert":
+                raise RuntimeError("job_runs is unreachable")
+            return
+        self.events.append("finish")
+        self._record("update", statement)
+
+    async def commit(self) -> None:
+        self.events.append("commit")
+        self.commits += 1
+
+    async def rollback(self) -> None:
+        self.events.append("rollback")
+        self.rollbacks += 1
 
 
 @dataclass
-class _ServiceCalls:
+class _Calls:
     """The calls the tick made on the log store, and the answers it was given."""
 
     catalog: list[str]
-    drop_count: int = 0
-    fail_on: date | None = None
-    named: list[date] = field(default_factory=list)
+    events: list[str]
+    window: int | None = None
+    dropped_now: datetime | None = None
     ensured: list[date] = field(default_factory=list)
-    dropped_now: list[datetime | None] = field(default_factory=list)
-    dropped_window: list[int | None] = field(default_factory=list)
 
 
-def _patch_service(
+def _patch_logs(
     monkeypatch: pytest.MonkeyPatch,
     *,
     catalog: list[str],
-    drop_count: int = 0,
-    fail_on: date | None = None,
-) -> _ServiceCalls:
-    """Replace the log store's partition helpers with doubles that record their calls."""
-    calls = _ServiceCalls(catalog=list(catalog), drop_count=drop_count, fail_on=fail_on)
+    events: list[str],
+    default_window: int = DEFAULT_WINDOW,
+    drop_removes: tuple[str, ...] = (),
+    ensure_error: BaseException | None = None,
+    drop_error: BaseException | None = None,
+) -> _Calls:
+    """Replace the log store's partition helpers and the settings with recording doubles."""
+    calls = _Calls(catalog=list(catalog), events=events)
 
     async def partition_names(session: Any) -> tuple[str, ...]:
         return tuple(calls.catalog)
 
-    async def partition_name(session: Any, day: date) -> str:
-        calls.named.append(day)
-        return _day_name(day)
-
     async def ensure_partition(session: Any, day: date) -> None:
+        events.append(f"ensure:{day.isoformat()}")
         calls.ensured.append(day)
-        if calls.fail_on == day:
-            raise RuntimeError("ensure_log_partition refused the day")
-        calls.catalog.append(_day_name(day))
+        if ensure_error is not None:
+            raise ensure_error
+        name = partition_name(day)
+        if name not in calls.catalog:
+            calls.catalog.append(name)
 
     async def drop_expired(
-        session: Any, retention_days: int | None = None, *, now: datetime | None = None
+        session: Any, days: int | None = None, *, now: datetime | None = None
     ) -> int:
-        calls.dropped_window.append(retention_days)
-        calls.dropped_now.append(now)
-        return calls.drop_count
+        events.append("drop")
+        calls.window = days
+        calls.dropped_now = now
+        for name in drop_removes:
+            if name in calls.catalog:
+                calls.catalog.remove(name)
+        if drop_error is not None:
+            raise drop_error
+        return len(drop_removes)
 
-    monkeypatch.setattr(logs, "partition_names", partition_names)
-    monkeypatch.setattr(logs, "partition_name", partition_name)
-    monkeypatch.setattr(logs, "ensure_partition", ensure_partition)
-    monkeypatch.setattr(logs, "drop_expired", drop_expired)
+    monkeypatch.setattr(log_partitions.logs, "partition_names", partition_names)
+    monkeypatch.setattr(log_partitions.logs, "ensure_partition", ensure_partition)
+    monkeypatch.setattr(log_partitions.logs, "drop_expired", drop_expired)
+    monkeypatch.setattr(
+        log_partitions,
+        "get_settings",
+        lambda: SimpleNamespace(log_retention_days=default_window),
+    )
     return calls
 
 
-def _recorded_run(day: date) -> JobRun:
-    """Return the ``job_runs`` row a tick for ``day``'s partition would have written."""
-    return JobRun(
-        job=JOB_NAME,
-        run_key=partition_run_key(day),
-        started_at=NOW,
-        finished_at=NOW,
-        result=f"ensured {_day_name(day)}; dropped 0",
-    )
+def _only(session: _FakeSession, kind: str) -> dict[str, Any]:
+    """Return the bound values of the one statement of ``kind`` the tick issued."""
+    matches = [params for name, params in session.statements if name == kind]
+    assert len(matches) == 1, f"expected one {kind} statement, found {len(matches)}"
+    return matches[0]
 
 
 def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:
     """Return the ERROR records the tick logged, as formatted messages."""
-    return [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    return [record.getMessage() for record in caplog.records if record.levelno == 40]
 
 
 # --- The module surface ------------------------------------------------------------
 
 
-def test_the_module_exposes_its_public_surface() -> None:
-    """The cadence, the job name, the key prefix and the tick are the published names."""
-    assert INTERVAL_SECONDS == 3600.0
+def test_the_module_exposes_the_published_surface() -> None:
+    """The job name, cadence, naming helpers, result type and tick are the published names."""
     assert JOB_NAME == "log_partitions"
-    assert RUN_KEY_PREFIX == "partition:"
-    assert partition_run_key(date(2026, 5, 5)) == "partition:2026-05-05"
-    assert log_partitions.__all__ == [
+    assert INTERVAL_SECONDS == 3600.0
+    assert partition_name(TODAY) == TODAY_NAME
+    assert partition_run_key(TODAY) == "partition:2026-05-04"
+    assert set(log_partitions.__all__) == {
         "INTERVAL_SECONDS",
         "JOB_NAME",
-        "RUN_KEY_PREFIX",
-        "PartitionMaintenance",
-        "maintain_once",
+        "MaintenanceResult",
+        "maintain",
+        "partition_name",
         "partition_run_key",
         "run",
+    }
+
+
+def test_the_result_type_carries_the_four_fields_and_cannot_be_mutated() -> None:
+    """``MaintenanceResult`` names what was created and dropped, whether it skipped, and when."""
+    assert [field.name for field in fields(MaintenanceResult)] == [
+        "created",
+        "dropped",
+        "skipped",
+        "ran_at",
     ]
+    outcome = MaintenanceResult(created=(TOMORROW_NAME,), dropped=(), skipped=False, ran_at=NOW)
+    assert not hasattr(outcome, "__dict__")
+    with pytest.raises(AttributeError):
+        outcome.skipped = True  # type: ignore[misc]
 
 
 # --- One tick ----------------------------------------------------------------------
 
 
-async def test_the_first_tick_creates_tomorrows_partition_and_records_one_job_run(
+async def test_a_first_tick_claims_the_day_ensures_both_partitions_and_drops_expired(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unrecorded day is ensured, expired days are dropped and the tick is recorded."""
-    calls = _patch_service(monkeypatch, catalog=[TODAY_NAME], drop_count=2)
-    session = _FakeSession()
-
-    outcome = await maintain_once(session, now=NOW)
-
-    assert outcome == PartitionMaintenance(
-        today=date(2026, 5, 4),
-        tomorrow=date(2026, 5, 5),
-        run_key="partition:2026-05-05",
-        created=(TOMORROW_NAME,),
-        dropped=2,
-        recorded=True,
+    """The claim comes first, tomorrow is ensured before today, and the row records both."""
+    events: list[str] = []
+    calls = _patch_logs(
+        monkeypatch,
+        catalog=[TODAY_NAME, OLD_NAME],
+        events=events,
+        drop_removes=(OLD_NAME,),
     )
-    # Both day names came from the store's own naming helper, never from formatting here.
-    assert calls.named == [date(2026, 5, 4), date(2026, 5, 5)]
-    assert calls.ensured == [date(2026, 5, 5)]
-    # The retention window is the configured default and the clock is the tick's own.
-    assert calls.dropped_window == [None]
-    assert calls.dropped_now == [NOW]
-    assert len(session.added) == 1
-    row = session.added[0]
-    assert isinstance(row, JobRun)
-    assert row.job == "log_partitions"
-    assert row.run_key == "partition:2026-05-05"
-    assert row.started_at == NOW
-    assert row.finished_at is not None
-    assert "log_entries_20260505" in (row.result or "")
-    assert "2" in (row.result or "")
-    assert session.flushes == 1
-    assert session.lookups == 1
+    session = _FakeSession(events=events)
+
+    outcome = await maintain(session, now=NOW)
+
+    assert outcome == MaintenanceResult(
+        created=(TOMORROW_NAME, TODAY_NAME),
+        dropped=(OLD_NAME,),
+        skipped=False,
+        ran_at=NOW,
+    )
+    # The claim is inserted before any partition work, and tomorrow comes first.
+    assert events[:4] == [
+        "claim",
+        "ensure:2026-05-05",
+        "ensure:2026-05-04",
+        "drop",
+    ]
+    assert calls.ensured == [TOMORROW, TODAY]
+    # The retention window defaults to the configured setting and the clock is the tick's.
+    assert calls.window == DEFAULT_WINDOW
+    assert calls.dropped_now == NOW
+    claim = _only(session, "claim")
+    assert claim["job"] == "log_partitions"
+    assert claim["run_key"] == "partition:2026-05-04"
+    assert claim["started_at"] == NOW
+    update = _only(session, "update")
+    assert update["job_1"] == "log_partitions"
+    assert update["run_key_1"] == "partition:2026-05-04"
+    assert update["finished_at"] == NOW
+    assert update["result"] == (
+        "created=log_entries_20260505,log_entries_20260504;dropped=log_entries_20260419"
+    )
+    assert session.rollbacks == 0
+    assert session.commits == 1
 
 
-async def test_a_second_tick_for_the_same_day_changes_nothing(
+async def test_a_tick_that_drops_nothing_writes_a_dash_in_place_of_the_dropped_list(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With its row written and the partition present, a repeat tick creates and drops nothing."""
-    calls = _patch_service(monkeypatch, catalog=[TODAY_NAME, TOMORROW_NAME], drop_count=3)
-    session = _FakeSession(existing_run=_recorded_run(date(2026, 5, 5)))
+    """An empty list stays readable in the row instead of leaving a dangling key."""
+    events: list[str] = []
+    _patch_logs(monkeypatch, catalog=[TODAY_NAME, TOMORROW_NAME], events=events)
+    session = _FakeSession(events=events)
 
-    outcome = await maintain_once(session, now=NOW)
+    outcome = await maintain(session, now=NOW)
 
-    assert outcome == PartitionMaintenance(
-        today=date(2026, 5, 4),
-        tomorrow=date(2026, 5, 5),
-        run_key="partition:2026-05-05",
-        created=(),
-        dropped=0,
-        recorded=False,
+    assert outcome.dropped == ()
+    assert outcome.created == (TOMORROW_NAME, TODAY_NAME)
+    assert _only(session, "update")["result"] == (
+        "created=log_entries_20260505,log_entries_20260504;dropped=-"
     )
-    assert calls.ensured == []
-    assert calls.dropped_now == []
-    assert session.added == []
-    assert session.flushes == 0
-    assert session.lookups == 1
+
+
+async def test_a_missing_todays_partition_is_logged_at_error_and_ensured(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With today's partition absent every log batch for the day is refused, so the tick says so."""
+    events: list[str] = []
+    _patch_logs(monkeypatch, catalog=[], events=events)
+    session = _FakeSession(events=events)
+
+    with caplog.at_level(40, logger="app.workers.log_partitions"):
+        outcome = await maintain(session, now=NOW)
+
+    assert outcome.created == (TOMORROW_NAME, TODAY_NAME)
+    errors = _errors(caplog)
+    assert len(errors) == 1
+    assert TODAY_NAME in errors[0]
+    assert "2026-05-04" in errors[0]
+    assert "refused" in errors[0]
+
+
+async def test_an_explicit_retention_window_reaches_the_drop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``retention_days`` overrides the configured window for the whole-day drop."""
+    events: list[str] = []
+    calls = _patch_logs(monkeypatch, catalog=[TODAY_NAME], events=events)
+    session = _FakeSession(events=events)
+
+    await maintain(session, now=NOW, retention_days=1)
+
+    assert calls.window == 1
+
+
+async def test_a_naive_clock_is_read_as_utc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A clock without a zone names the UTC day, never the server's local day."""
+    events: list[str] = []
+    _patch_logs(monkeypatch, catalog=[TODAY_NAME, TOMORROW_NAME], events=events)
+    session = _FakeSession(events=events)
+
+    outcome = await maintain(session, now=datetime(2026, 5, 4, 23, 30))
+
+    assert outcome.ran_at == datetime(2026, 5, 4, 23, 30, tzinfo=UTC)
+    assert outcome.created == (TOMORROW_NAME, TODAY_NAME)
+    assert _only(session, "claim")["run_key"] == "partition:2026-05-04"
 
 
 @pytest.mark.parametrize(
     ("now", "expected_today", "expected_tomorrow"),
     [
-        # Late on the 4th in UTC: the tick is preparing the 5th.
+        # Late on the 4th in UTC: the tick prepares the 5th under the 4th's key.
         (datetime(2026, 5, 4, 23, 30, tzinfo=UTC), date(2026, 5, 4), date(2026, 5, 5)),
         # Just after UTC midnight: the 6th is now the partition to prepare.
         (datetime(2026, 5, 5, 0, 30, tzinfo=UTC), date(2026, 5, 5), date(2026, 5, 6)),
-        # A naive clock is read as UTC rather than as the server's local day.
-        (datetime(2026, 5, 4, 23, 30), date(2026, 5, 4), date(2026, 5, 5)),
         # An aware clock in another zone is converted to UTC before its day is taken.
         (
             datetime(2026, 5, 4, 23, 30, tzinfo=timezone(timedelta(hours=-5))),
@@ -229,87 +339,198 @@ async def test_a_second_tick_for_the_same_day_changes_nothing(
         ),
     ],
 )
-async def test_the_run_key_names_the_partition_day_across_utc_midnight(
+async def test_the_run_key_and_both_days_follow_the_utc_day(
     monkeypatch: pytest.MonkeyPatch,
     now: datetime,
     expected_today: date,
     expected_tomorrow: date,
 ) -> None:
-    """The key follows the UTC day being prepared, so the tick after midnight is a new key."""
-    _patch_service(monkeypatch, catalog=[])
-    session = _FakeSession()
+    """The key names the UTC day the tick acts on, so the tick after midnight is a new run."""
+    events: list[str] = []
+    calls = _patch_logs(monkeypatch, catalog=[], events=events)
+    session = _FakeSession(events=events)
 
-    outcome = await maintain_once(session, now=now)
+    outcome = await maintain(session, now=now)
 
-    assert outcome.today == expected_today
-    assert outcome.tomorrow == expected_tomorrow
-    assert outcome.run_key == partition_run_key(expected_tomorrow)
-    assert outcome.run_key == f"partition:{expected_tomorrow.isoformat()}"
-    row = session.added[0]
-    assert row.run_key == outcome.run_key
+    assert outcome.created == (partition_name(expected_tomorrow), partition_name(expected_today))
+    assert calls.ensured == [expected_tomorrow, expected_today]
+    assert _only(session, "claim")["run_key"] == partition_run_key(expected_today)
+    assert _only(session, "update")["run_key_1"] == partition_run_key(expected_today)
 
 
-async def test_a_missing_todays_partition_is_logged_loudly_and_recreated(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+# --- Idempotency -------------------------------------------------------------------
+
+
+async def test_a_repeat_tick_in_the_same_day_is_skipped_without_creating_or_dropping(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Batches for today are being refused until the partition exists, so the tick says so."""
-    calls = _patch_service(monkeypatch, catalog=[])
-    session = _FakeSession()
-
-    with caplog.at_level(logging.ERROR, logger="app.workers.log_partitions"):
-        outcome = await maintain_once(session, now=NOW)
-
-    assert outcome.created == (TODAY_NAME, TOMORROW_NAME)
-    assert calls.ensured == [date(2026, 5, 4), date(2026, 5, 5)]
-    errors = _errors(caplog)
-    assert len(errors) == 1
-    assert TODAY_NAME in errors[0]
-    assert "2026-05-04" in errors[0]
-    assert "refused" in errors[0]
-
-
-async def test_a_recorded_partition_that_has_vanished_is_recreated_without_a_second_row(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A row that says the partition was ensured beside a catalog that lacks it is an error."""
-    calls = _patch_service(monkeypatch, catalog=[TODAY_NAME], drop_count=4)
-    session = _FakeSession(existing_run=_recorded_run(date(2026, 5, 5)))
-
-    with caplog.at_level(logging.ERROR, logger="app.workers.log_partitions"):
-        outcome = await maintain_once(session, now=NOW)
-
-    assert outcome == PartitionMaintenance(
-        today=date(2026, 5, 4),
-        tomorrow=date(2026, 5, 5),
-        run_key="partition:2026-05-05",
-        created=(TOMORROW_NAME,),
-        dropped=0,
-        recorded=False,
+    """A claimed day's run is never repeated: the second tick writes nothing at all."""
+    events: list[str] = []
+    calls = _patch_logs(
+        monkeypatch, catalog=[TODAY_NAME, TOMORROW_NAME], events=events, drop_removes=(OLD_NAME,)
     )
-    assert calls.ensured == [date(2026, 5, 5)]
-    # No drop and no second row: the recorded tick keeps its single job_runs entry.
-    assert calls.dropped_now == []
-    assert session.added == []
-    assert session.flushes == 0
+    session = _FakeSession(
+        claimed=False,
+        previous=f"created={TOMORROW_NAME},{TODAY_NAME};dropped=-",
+        events=events,
+    )
+
+    outcome = await maintain(session, now=NOW)
+
+    assert outcome == MaintenanceResult(created=(), dropped=(), skipped=True, ran_at=NOW)
+    assert calls.ensured == []
+    assert calls.window is None
+    assert [kind for kind, _ in session.statements] == ["claim", "select"]
+    assert session.commits == 0
+    assert session.rollbacks == 0
+
+
+async def test_a_recorded_day_whose_partition_has_vanished_is_logged_without_creating_it(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A row that outlived its partition is an operator problem; the repeat tick does no work."""
+    events: list[str] = []
+    calls = _patch_logs(monkeypatch, catalog=[TODAY_NAME], events=events)
+    session = _FakeSession(
+        claimed=False,
+        previous=f"created={TOMORROW_NAME},{TODAY_NAME};dropped=-",
+        events=events,
+    )
+
+    with caplog.at_level(40, logger="app.workers.log_partitions"):
+        outcome = await maintain(session, now=NOW)
+
+    assert outcome.skipped is True
+    assert outcome.created == ()
+    assert calls.ensured == []
     errors = _errors(caplog)
     assert len(errors) == 1
     assert TOMORROW_NAME in errors[0]
-    assert "2026-05-05" in errors[0]
-    assert "partition:2026-05-05" in errors[0]
+    assert "partition:2026-05-04" in errors[0]
 
 
-async def test_a_failed_tick_propagates_and_records_nothing(
+async def test_a_day_whose_recorded_run_failed_is_retried_on_the_next_tick(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The error reaches the scheduler for last_error; neither the work nor the row lands."""
-    _patch_service(monkeypatch, catalog=[TODAY_NAME], fail_on=date(2026, 5, 5))
-    session = _FakeSession()
+    """A failure marker is the one recorded outcome that invites the work again."""
+    events: list[str] = []
+    calls = _patch_logs(monkeypatch, catalog=[TODAY_NAME], events=events)
+    session = _FakeSession(
+        claimed=False,
+        previous=("failed step=create day=2026-05-05: RuntimeError: ensure_log_partition refused"),
+        events=events,
+    )
 
-    with pytest.raises(RuntimeError, match="refused the day"):
-        await maintain_once(session, now=NOW)
+    outcome = await maintain(session, now=NOW)
 
-    assert session.added == []
-    assert session.flushes == 0
+    assert outcome.skipped is False
+    assert outcome.created == (TOMORROW_NAME, TODAY_NAME)
+    assert calls.ensured == [TOMORROW, TODAY]
+    # The retry completes the one row the unique key allows rather than inserting another.
+    assert [kind for kind, _ in session.statements] == ["claim", "select", "update"]
+    assert _only(session, "update")["result"].startswith("created=")
+    assert session.commits == 1
+
+
+# --- Failure handling --------------------------------------------------------------
+
+
+async def test_a_failure_at_the_create_step_logs_records_a_redacted_marker_and_raises(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The error propagates, the DSN survives redaction, and the marker names the day and step."""
+    events: list[str] = []
+    error = RuntimeError(
+        "could not connect postgresql://fleetview:not-a-real-db-password@db:5432/fleetview"
+    )
+    _patch_logs(monkeypatch, catalog=[TODAY_NAME], events=events, ensure_error=error)
+    session = _FakeSession(events=events)
+
+    with (
+        caplog.at_level(40, logger="app.workers.log_partitions"),
+        pytest.raises(RuntimeError, match="could not connect"),
+    ):
+        await maintain(session, now=NOW)
+
+    errors = _errors(caplog)
+    assert len(errors) == 1
+    assert "step=create" in errors[0] or "step create" in errors[0]
+    assert "2026-05-05" in errors[0]
+    assert "not-a-real-db-password" not in errors[0]
+    marker = _only(session, "upsert")["result"]
+    assert marker.startswith("failed step=create day=2026-05-05: RuntimeError: ")
+    assert "not-a-real-db-password" not in marker
+    assert "***" in marker
+    # The work is rolled back first, and only the marker is committed.
+    assert session.rollbacks == 1
+    assert session.commits == 1
+    assert [kind for kind, _ in session.statements] == ["claim", "upsert"]
+
+
+async def test_a_failure_at_the_drop_step_names_the_drop_step_and_the_tick_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The marker distinguishes the step that failed, so an operator knows what is missing."""
+    events: list[str] = []
+    _patch_logs(
+        monkeypatch,
+        catalog=[TODAY_NAME],
+        events=events,
+        drop_error=RuntimeError("lock timeout on log_entries_20260419"),
+    )
+    session = _FakeSession(events=events)
+
+    with pytest.raises(RuntimeError, match="lock timeout"):
+        await maintain(session, now=NOW)
+
+    marker = _only(session, "upsert")["result"]
+    assert marker.startswith("failed step=drop day=2026-05-04: RuntimeError: lock timeout")
+    assert session.rollbacks == 1
+
+
+async def test_a_long_failure_message_is_cut_to_the_row_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A driver message cannot grow the ``job_runs`` row without bound."""
+    events: list[str] = []
+    _patch_logs(
+        monkeypatch,
+        catalog=[TODAY_NAME],
+        events=events,
+        ensure_error=RuntimeError("x" * 4000),
+    )
+    session = _FakeSession(events=events)
+
+    with pytest.raises(RuntimeError):
+        await maintain(session, now=NOW)
+
+    marker = _only(session, "upsert")["result"]
+    assert len(marker) == 512
+    assert marker.endswith("…")
+
+
+async def test_a_failure_to_record_the_marker_does_not_mask_the_original_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A second failure while recording the marker is logged, and the original error wins."""
+    events: list[str] = []
+    _patch_logs(
+        monkeypatch,
+        catalog=[TODAY_NAME],
+        events=events,
+        ensure_error=RuntimeError("ensure_log_partition refused the day"),
+    )
+    session = _FakeSession(events=events, fail_on="upsert")
+
+    with (
+        caplog.at_level(40, logger="app.workers.log_partitions"),
+        pytest.raises(RuntimeError, match="refused the day"),
+    ):
+        await maintain(session, now=NOW)
+
+    errors = _errors(caplog)
+    assert any("could not record its failure" in message for message in errors)
+    assert any("step=create" in message or "step create" in message for message in errors)
 
 
 # --- run(): the scheduler's zero-argument tick -------------------------------------
@@ -326,30 +547,34 @@ def _scope_recorder(session: _FakeSession, entered: list[int]) -> Any:
     return _scope
 
 
-async def test_run_opens_one_session_scope_and_returns_the_tick_outcome(
+async def test_run_opens_one_session_scope_and_returns_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The tick opens exactly one scope of its own and hands its outcome back."""
-    _patch_service(monkeypatch, catalog=[TODAY_NAME])
-    session = _FakeSession()
+    """The tick opens exactly one scope of its own and hands the scheduler no value."""
+    events: list[str] = []
+    _patch_logs(monkeypatch, catalog=[TODAY_NAME], events=events)
+    session = _FakeSession(events=events)
     entered: list[int] = []
     monkeypatch.setattr(log_partitions, "session_scope", _scope_recorder(session, entered))
 
     outcome = await run(now=NOW)
 
+    assert outcome is None
     assert entered == [1]
-    assert outcome.recorded is True
-    assert outcome.created == (TOMORROW_NAME,)
-    assert len(session.added) == 1
-    assert isinstance(session.added[0], JobRun)
+    assert _only(session, "claim")["run_key"] == "partition:2026-05-04"
+    assert _only(session, "update")["result"].startswith("created=")
 
 
-async def test_run_propagates_a_failed_tick_and_adds_no_job_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``run`` catches nothing: the scheduler owns last_error and the next hour retries."""
-    _patch_service(monkeypatch, catalog=[TODAY_NAME], fail_on=date(2026, 5, 5))
-    session = _FakeSession()
+async def test_run_propagates_a_failed_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``run`` catches nothing: the scheduler owns ``last_error`` and the next hour retries."""
+    events: list[str] = []
+    _patch_logs(
+        monkeypatch,
+        catalog=[TODAY_NAME],
+        events=events,
+        ensure_error=RuntimeError("ensure_log_partition refused the day"),
+    )
+    session = _FakeSession(events=events)
     entered: list[int] = []
     monkeypatch.setattr(log_partitions, "session_scope", _scope_recorder(session, entered))
 
@@ -357,4 +582,4 @@ async def test_run_propagates_a_failed_tick_and_adds_no_job_run(
         await run(now=NOW)
 
     assert entered == [1]
-    assert session.added == []
+    assert _only(session, "upsert")["result"].startswith("failed step=create")

@@ -266,7 +266,7 @@ type agent struct {
 	interval   time.Duration
 	httpClient *http.Client
 
-	reporter *reporter.Client
+	reporter *reporter.Reporter
 	channel  *channel.Client
 	router   *channel.Router
 	tailer   *tailer.Tailer
@@ -327,14 +327,10 @@ func newAgent(cfg *config.Config, token string, synth *synthetic.Source, logger 
 		return nil, fmt.Errorf("build the log tailer: %w", err)
 	}
 
-	rep, err := reporter.NewClient(reporter.ClientOptions{
-		BackendURL:    cfg.BackendURL,
-		HostID:        cfg.HostID,
-		Token:         token,
-		AgentVersion:  version,
-		StateDir:      cfg.StateDir,
-		SpoolMaxBytes: cfg.SpoolMaxBytes,
-		Logger:        logger,
+	rep, err := reporter.New(cfg, reporter.Options{
+		Token:        token,
+		AgentVersion: version,
+		Logger:       logger,
 	})
 	if err != nil {
 		tl.Close()
@@ -479,6 +475,7 @@ func (a *agent) runWithContext(ctx context.Context) int {
 	}
 
 	a.tailer.Close()
+	_ = a.reporter.Close()
 	if authFailed.Load() {
 		return 1
 	}
@@ -664,17 +661,23 @@ func (a *agent) sendReport(ctx context.Context, cycle time.Time, used time.Durat
 			slog.Time("collected_at", snap.CollectedAt),
 			slog.String("error", reportErr.Error()),
 		)
-	case result.Rejected:
+	case result.Outcome == reporter.OutcomeAuthFailure:
+		a.logger.Error("the control plane refused this host's agent token; rotate it in the dashboard",
+			slog.Time("collected_at", snap.CollectedAt),
+		)
+	case result.Outcome == reporter.OutcomeRejected:
 		a.logger.Error("the control plane refused the report; it was dropped",
 			slog.Time("collected_at", snap.CollectedAt),
 		)
 	case result.Spooled:
 		a.logger.Warn("the report was spooled for a later attempt",
 			slog.Time("collected_at", snap.CollectedAt),
+			slog.String("outcome", string(result.Outcome)),
 		)
-	case result.Accepted:
-		a.logger.Debug("report accepted",
+	default:
+		a.logger.Debug("report delivered",
 			slog.Time("collected_at", snap.CollectedAt),
+			slog.String("outcome", string(result.Outcome)),
 			slog.Bool("duplicate", result.Duplicate),
 		)
 	}

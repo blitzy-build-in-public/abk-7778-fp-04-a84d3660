@@ -28,7 +28,6 @@
 package collector
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -37,7 +36,6 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -82,19 +80,9 @@ const (
 	// not change between reports.
 	maxReportNetInterfaces = 64
 
-	// maxReportUnits bounds the systemd unit list, which is sorted by name
-	// before the cut. A typical Linux host runs a few dozen service units; 512
-	// is far above that and still bounds the payload a compromised or
-	// pathological host can make the agent serialise every 30 seconds.
-	maxReportUnits = 512
-
-	// maxReportListeningPorts and maxReportConnections bound the two socket
-	// lists. Listening ports are sorted by port before the cut, so the
-	// well-known service ports survive it. Connections are sorted by remote
-	// endpoint, and a host past this many established connections is describing
-	// a load pattern the topology map could not draw anyway.
-	maxReportListeningPorts = 512
-	maxReportConnections    = 512
+	// maxReportListeningPorts, maxReportConnections and maxReportProcesses are
+	// declared where the family they bound lives: the two socket ceilings in
+	// ports_conns.go and the process-table ceiling in processes.go.
 
 	// maxReportChecks bounds the health probes one report runs. Every check
 	// costs a dial, a request or a process-table scan on the host, so a
@@ -104,11 +92,6 @@ const (
 	// completes in one probe timeout rather than in several.
 	maxReportChecks = 32
 
-	// establishedState and listenState are the kernel's spellings, as gopsutil
-	// reports them for a TCP socket.
-	establishedState = "ESTABLISHED"
-	listenState      = "LISTEN"
-
 	// interfaceUpFlag is the flag name gopsutil reports for an interface that
 	// is administratively up (net.FlagUp's spelling).
 	interfaceUpFlag = "up"
@@ -116,12 +99,6 @@ const (
 	// resolvConfPath is read for a search domain when the hostname is a bare
 	// label, so the report's fqdn is a real name rather than an invented one.
 	resolvConfPath = "/etc/resolv.conf"
-
-	// systemctlShowProperties is the property list requested from
-	// `systemctl show`: the unit's id, its two states and its enablement.
-	// Asking for exactly these four keeps the answer small and its parse total
-	// — no field is inferred from a missing line.
-	systemctlShowProperties = "Id,ActiveState,SubState,UnitFileState"
 
 	// serviceSignatureGeneric is the fallback signature for a listening port
 	// whose owning process matched no catalogue row (plan 0.8.1's catalogue).
@@ -418,19 +395,6 @@ type Process struct {
 	CmdlineHash string    `json:"cmdline_hash"`
 }
 
-// Unit is one systemd service unit's state, as `systemctl show` reports it.
-//
-// Enabled is true only for a unit that starts with the system: "enabled" and
-// "enabled-runtime" in systemd's UnitFileState. "static" has no [Install]
-// section to enable and "disabled" or "masked" do not start, and all three are
-// false here.
-type Unit struct {
-	Name        string `json:"name"`
-	ActiveState string `json:"active_state"`
-	SubState    string `json:"sub_state"`
-	Enabled     bool   `json:"enabled"`
-}
-
 // Container is one container on the host, running or stopped (plan 0.4.2).
 // Its fields mirror internal/docker's Container: this package makes no daemon
 // call, it copies what the allowlisted client listed.
@@ -600,9 +564,9 @@ type Collector struct {
 	// seconds to answer a question whose answer cannot change.
 	systemdPath  string
 	systemdOK    bool
-	runSystemctl func(ctx context.Context, args ...string) ([]byte, error)
+	runSystemctl systemctlRunner
 
-	// mu guards the collection baselines below. Collect runs its families
+	// mu guards the collection state below. Collect runs its families
 	// sequentially on the caller's goroutine, so the mutex is not for the normal
 	// path: it is what makes two concurrent Collect calls on one Collector
 	// correct rather than merely unlikely.
@@ -611,6 +575,15 @@ type Collector struct {
 	netBaseline     map[string]netBaselineSample
 	processBaseline map[int32]processBaseline
 	checkRuns       map[string]checkRun
+
+	// portsSkipped counts the socket-table rows dropped since New because
+	// their port could not be represented in the report's uint16 port fields
+	// (see collectPorts in ports_conns.go). It is a diagnostic and not report
+	// content — the payload has no field for it — so it is read under the same
+	// mutex and nowhere else: a non-zero count says the host's socket table is
+	// answering with rows this agent cannot publish, which is a different fact
+	// from a host that listens on nothing.
+	portsSkipped uint64
 }
 
 // New builds the collector for one host from its validated configuration.
@@ -790,9 +763,10 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 
 	// The socket families are read after the processes so a socket's owner can
 	// be named from the table already in hand instead of reading /proc again
-	// per socket.
+	// per socket. Both lists come from one read of the kernel's socket table
+	// (see socketTable in ports_conns.go).
 	owners := processNamesByPID(snap.Inventory.Processes)
-	if listening, established, err := c.collectPorts(ctx, gopsnet.ConnectionsWithContext, owners); err == nil {
+	if listening, established, err := c.collectPorts(ctx, socketTable, owners); err == nil {
 		snap.Inventory.ListeningPorts = listening
 		snap.Inventory.Connections = established
 	}
@@ -1073,27 +1047,6 @@ func inodeOf(info os.FileInfo) uint64 {
 	return 0
 }
 
-// execSystemctl runs the resolved systemctl binary with an argv array and no
-// shell (plan 0.4.3). Every argument is a constant from this file: no request
-// payload, host name or threshold ever reaches this command line.
-func (c *Collector) execSystemctl(ctx context.Context, args ...string) ([]byte, error) {
-	if !c.systemdOK || c.systemdPath == "" {
-		return nil, errSystemdUnavailable
-	}
-	cmd := exec.CommandContext(ctx, c.systemdPath, args...)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("collector: %s %s: %w",
-			filepath.Base(c.systemdPath), strings.Join(args, " "), err)
-	}
-	return out, nil
-}
-
-// errSystemdUnavailable is the reason execSystemctl refuses on a host whose
-// startup probe found no systemctl. It is a condition, not a failure of the
-// command: the caller reports an empty unit list.
-var errSystemdUnavailable = errors.New("collector: systemctl is not available on this host")
-
 // collectNet turns cumulative interface byte counters into the per-interface
 // rates of plan 0.4.2.
 //
@@ -1168,201 +1121,6 @@ func processNamesByPID(processes []Process) map[int32]string {
 		owners[proc.PID] = proc.Name
 	}
 	return owners
-}
-
-// collectPorts reads the host's TCP and UDP socket tables and splits them into
-// the two lists the inventory carries: the sockets a service listens on and the
-// established connections the topology map draws edges from (plan 0.4.8).
-//
-// kind is passed to the source because gopsutil reads one protocol per call,
-// and "tcp" covers both address families on Linux while "udp" covers the other
-// two. The protocol recorded is the one the socket belongs to — "tcp" or "udp",
-// the two values the backend's Literal admits — and the address carries the
-// literal, so an IPv6 listener stays distinguishable by its address.
-//
-// What counts as listening differs by protocol and is the kernel's own rule: a
-// TCP socket in LISTEN state, and a UDP socket with no remote end, since an
-// unconnected UDP socket is how a UDP service waits. A connected UDP socket has
-// no state the kernel reports to gopsutil (it answers "NONE"), so it is reported
-// in neither list rather than with an invented state: only an established TCP
-// connection is what plan 0.4.2 means by an established connection.
-//
-// Sockets whose owner could not be resolved keep PID 0 and an empty process name
-// (see ListeningPort). Only established TCP connections are reported, because
-// TIME_WAIT and CLOSE_WAIT sockets sit in the tens of thousands on a busy host
-// and describe no connection a topology could draw. One protocol failing leaves
-// the other's rows in place.
-func (c *Collector) collectPorts(
-	ctx context.Context,
-	conns func(context.Context, string) ([]gopsnet.ConnectionStat, error),
-	owners map[int32]string,
-) ([]ListeningPort, []Connection, error) {
-	listening := make([]ListeningPort, 0, 32)
-	established := make([]Connection, 0, 32)
-	var firstErr error
-	for _, protocol := range [...]string{"tcp", "udp"} {
-		stats, err := conns(ctx, protocol)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("collector: %s sockets: %w", protocol, err)
-			}
-			continue
-		}
-		for _, stat := range stats {
-			listeningSocket := protocol == "udp" && stat.Raddr.Port == 0
-			if protocol == "tcp" && stat.Status == listenState {
-				listeningSocket = true
-			}
-			if listeningSocket {
-				listening = append(listening, ListeningPort{
-					Protocol:    protocol,
-					Address:     stat.Laddr.IP,
-					Port:        uint16(stat.Laddr.Port),
-					PID:         stat.Pid,
-					ProcessName: owners[stat.Pid],
-				})
-				continue
-			}
-			if protocol == "tcp" && stat.Status == establishedState && stat.Raddr.Port != 0 {
-				established = append(established, Connection{
-					Protocol:      protocol,
-					LocalAddress:  stat.Laddr.IP,
-					LocalPort:     uint16(stat.Laddr.Port),
-					RemoteAddress: stat.Raddr.IP,
-					RemotePort:    uint16(stat.Raddr.Port),
-					State:         stat.Status,
-					PID:           stat.Pid,
-					ProcessName:   owners[stat.Pid],
-				})
-			}
-		}
-	}
-	if len(listening) == 0 && len(established) == 0 && firstErr != nil {
-		return nil, nil, firstErr
-	}
-
-	// Sorted by port so a cut at the ceiling keeps the service ports, then by
-	// the rest of the row so two collections of an unchanged host compare equal.
-	slices.SortFunc(listening, func(a, b ListeningPort) int {
-		if order := cmp.Compare(a.Port, b.Port); order != 0 {
-			return order
-		}
-		if order := strings.Compare(a.Protocol, b.Protocol); order != 0 {
-			return order
-		}
-		if order := strings.Compare(a.Address, b.Address); order != 0 {
-			return order
-		}
-		return cmp.Compare(a.PID, b.PID)
-	})
-	if len(listening) > maxReportListeningPorts {
-		listening = listening[:maxReportListeningPorts]
-	}
-	slices.SortFunc(established, func(a, b Connection) int {
-		if order := strings.Compare(a.RemoteAddress, b.RemoteAddress); order != 0 {
-			return order
-		}
-		if order := cmp.Compare(a.RemotePort, b.RemotePort); order != 0 {
-			return order
-		}
-		if order := strings.Compare(a.LocalAddress, b.LocalAddress); order != 0 {
-			return order
-		}
-		if order := cmp.Compare(a.LocalPort, b.LocalPort); order != 0 {
-			return order
-		}
-		return cmp.Compare(a.PID, b.PID)
-	})
-	if len(established) > maxReportConnections {
-		established = established[:maxReportConnections]
-	}
-	return listening, established, nil
-}
-
-// collectUnits reads the host's systemd service units.
-//
-// run is `systemctl` behind the one-time probe: on a host without systemd the
-// caller never reaches here, and the inventory reports an empty unit list with
-// systemd: false (plan 0.4.3). The command is `systemctl show --all --no-pager
-// --property=...` with an argv array — no shell, and every argument a constant
-// of this file (plan 0.4.3).
-func (c *Collector) collectUnits(
-	ctx context.Context,
-	run func(context.Context, ...string) ([]byte, error),
-) ([]Unit, error) {
-	out, err := run(ctx, "show", "--all", "--no-pager", "--property="+systemctlShowProperties)
-	if err != nil {
-		return nil, fmt.Errorf("collector: systemd units: %w", err)
-	}
-	return parseSystemctlShow(out), nil
-}
-
-// parseSystemctlShow reads the Key=Value blocks `systemctl show` prints, one
-// block per unit separated by a blank line, and keeps the service units.
-//
-// Only .service units are reported: every consumer of this list — the signature
-// catalogue's unit names, the "what this host serves" view — reads service
-// units, while targets, mounts, slices and sockets would multiply the payload
-// with rows nothing reads. A block without an Id is not a unit and is skipped,
-// and a property missing from a block leaves its field empty rather than
-// inventing a value. Output that is not key-value blocks at all yields no
-// units, which is the same degradation as a host without systemd.
-func parseSystemctlShow(data []byte) []Unit {
-	units := make([]Unit, 0, 64)
-	var current *Unit
-	flush := func() {
-		if current != nil && strings.HasSuffix(current.Name, ".service") {
-			units = append(units, *current)
-		}
-		current = nil
-	}
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimRight(raw, "\r")
-		if strings.TrimSpace(line) == "" {
-			flush()
-			continue
-		}
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		if key == "Id" {
-			flush()
-			current = &Unit{Name: value}
-			continue
-		}
-		if current == nil {
-			continue
-		}
-		switch key {
-		case "ActiveState":
-			current.ActiveState = value
-		case "SubState":
-			current.SubState = value
-		case "UnitFileState":
-			current.Enabled = unitFileEnabled(value)
-		}
-	}
-	flush()
-
-	slices.SortFunc(units, func(a, b Unit) int { return strings.Compare(a.Name, b.Name) })
-	if len(units) > maxReportUnits {
-		units = units[:maxReportUnits]
-	}
-	return units
-}
-
-// unitFileEnabled maps systemd's UnitFileState to the report's boolean. Only
-// "enabled" and "enabled-runtime" mean the unit starts with the system:
-// "static" has no [Install] section to enable, and "disabled", "masked" and
-// "indirect" do not start.
-func unitFileEnabled(state string) bool {
-	switch state {
-	case "enabled", "enabled-runtime":
-		return true
-	default:
-		return false
-	}
 }
 
 // clampPercent makes a percentage safe for the wire. The backend's metric

@@ -185,6 +185,7 @@ _REASON_BACKEND_ERROR: Final[str] = "backend_error"
 _REASON_HOST_NOT_FOUND: Final[str] = "host_not_found"
 _REASON_CONTAINER_NOT_FOUND: Final[str] = "container_not_found"
 _REASON_INVALID_CONTAINER_ID: Final[str] = "invalid_container_id"
+_REASON_SERVICE_SHUTDOWN: Final[str] = "service_shutdown"
 
 # The three flow-control frames a browser may send on the container-log socket (plan 0.4.5).
 # One spelling per verb: a frame naming anything else is ignored, not interpreted.
@@ -751,28 +752,44 @@ async def stream_container_log(
     failure the browser cannot act on closes ``1011``. The socket keeps no heartbeat of
     its own: uvicorn sends the protocol-level ping every 20 s, which is the heartbeat
     plan 0.7.3 gives this surface.
+
+    The stream and the read's ``host_actions`` row are closed in a ``finally``, so a
+    socket the server cancels on shutdown still ends the agent's tail reader and records
+    the row's duration, with ``service_shutdown`` as the row's reason.
     """
     await websocket.accept()
     actor: User = websocket.state.user
     log_session: actions.ContainerLogSession | None = None
+    # The reason the read's audit row records, for the exits that reach the ``finally``
+    # before an outcome sets one: a browser that went away closes the socket with the
+    # default, and the branches below name the rest.
+    reason: str = _REASON_CLIENT_DISCONNECTED
     try:
         log_session, outcome = await _open_container_log_session(
             actor, id, cid, tail=tail, follow=follow
         )
         if log_session is not None:
             outcome = await _relay_container_log(websocket, log_session)
+            reason = outcome.reason
         if outcome.end_frame and not await _send_frame(websocket, _end_frame(outcome.reason)):
             outcome = _SocketOutcome(_CLOSE_NORMAL, outcome.reason, end_frame=False)
-        if log_session is not None:
-            await log_session.aclose(outcome.reason)
         logger.info("container log stream ended: reason=%s", outcome.reason)
         await _close_quietly(websocket, outcome.close_code)
     except (WebSocketDisconnect, WebSocketDisconnected):
-        if log_session is not None:
-            await log_session.aclose(_REASON_CLIENT_DISCONNECTED)
         return
+    except asyncio.CancelledError:
+        # The server cancels this task when it shuts down and the browser is gone with it,
+        # so there is no socket left to close — but the stream and the audit row are still
+        # completed, and the cancellation itself keeps propagating.
+        reason = _REASON_SERVICE_SHUTDOWN
+        raise
     except Exception as error:
+        reason = _REASON_BACKEND_ERROR
         logger.warning("container log socket ended unexpectedly (%s)", type(error).__name__)
-        if log_session is not None:
-            await log_session.aclose(_REASON_BACKEND_ERROR)
         await _close_quietly(websocket, _CLOSE_UNEXPECTED)
+    finally:
+        # In a ``finally`` so the agent's stream is closed and the ``host_actions`` row
+        # is completed with its duration on every exit path, including a task the
+        # server cancels on shutdown (plan 0.4.3).
+        if log_session is not None:
+            await log_session.aclose(reason)

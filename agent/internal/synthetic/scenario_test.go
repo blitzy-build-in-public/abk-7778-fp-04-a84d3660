@@ -3,8 +3,10 @@ package synthetic
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -307,22 +309,32 @@ steps:
 %s%s`, name, interval, startValue, repeat, steps, trailer)
 }
 
-const validStep = `  - metrics:
-      cpu:
+// The metric blocks of one complete, valid step: the four filesystems and three
+// interfaces every scenario carries (plan 0.4.4's 1 cpu + 1 mem + 4 disk + 3
+// net series), each with its own path, device and interface name. They are
+// separate constants so a failure case can drop one family outright.
+//
+// cpuBlock carries a %s after its last field, which a case fills with an extra
+// key (possibly nothing) to prove the decoder is strict.
+const cpuBlock = `      cpu:
         usage_user: 10
         usage_system: 5
         usage_idle: 85
         usage_iowait: 0
         usage_steal: 0
 %s
-      mem:
+`
+
+const memBlock = `      mem:
         used_percent: 40
         used_bytes: 100
         available_bytes: 100
         total_bytes: 200
         cached_bytes: 10
         swap_used_percent: 0
-      disk:
+`
+
+const diskBlock = `      disk:
         - device: /dev/vda1
           path: /
           fstype: ext4
@@ -331,13 +343,99 @@ const validStep = `  - metrics:
           free_bytes: 100
           total_bytes: 200
           inodes_free: 10
-      net:
+        - device: /dev/vda3
+          path: /var
+          fstype: ext4
+          used_percent: 40
+          used_bytes: 100
+          free_bytes: 100
+          total_bytes: 200
+          inodes_free: 10
+        - device: /dev/vda2
+          path: /boot
+          fstype: ext4
+          used_percent: 20
+          used_bytes: 100
+          free_bytes: 100
+          total_bytes: 200
+          inodes_free: 10
+        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 5
+          used_bytes: 100
+          free_bytes: 100
+          total_bytes: 200
+          inodes_free: 10
+`
+
+const netBlock = `      net:
         - interface: eth0
           recv_bps: 10.5
           sent_bps: 5.5
           recv_errors: 0
           sent_errors: 0
+        - interface: lo
+          recv_bps: 1.5
+          sent_bps: 1.5
+          recv_errors: 0
+          sent_errors: 0
+        - interface: docker0
+          recv_bps: 3.25
+          sent_bps: 2.75
+          recv_errors: 1
+          sent_errors: 2
 `
+
+// validStep is the whole of a valid step: every metric family present.
+const validStep = "  - metrics:\n" + cpuBlock + memBlock + diskBlock + netBlock
+
+// runDiskEntry and docker0Entry are the entries a series-count case removes or
+// repeats, so a step carries three or five filesystems or two interfaces.
+const (
+	runDiskEntry = `        - device: tmpfs
+          path: /run
+          fstype: tmpfs
+          used_percent: 5
+          used_bytes: 100
+          free_bytes: 100
+          total_bytes: 200
+          inodes_free: 10
+`
+	extraDiskEntry = `        - device: /dev/vdb1
+          path: /srv
+          fstype: ext4
+          used_percent: 10
+          used_bytes: 100
+          free_bytes: 100
+          total_bytes: 200
+          inodes_free: 10
+`
+	docker0Entry = `        - interface: docker0
+          recv_bps: 3.25
+          sent_bps: 2.75
+          recv_errors: 1
+          sent_errors: 2
+`
+	extraNetEntry = `        - interface: ens5
+          recv_bps: 7.5
+          sent_bps: 6.5
+          recv_errors: 0
+          sent_errors: 0
+`
+)
+
+// stepFromBlocks renders one step from the metric blocks it is given, in the
+// order the fixtures use, so a case can leave a family out altogether.
+func stepFromBlocks(blocks ...string) string {
+	return "  - metrics:\n" + strings.Join(blocks, "")
+}
+
+// validStepWith returns a valid step with the first occurrence of old replaced
+// by new, so a failure case differs from a valid file in exactly one place.
+func validStepWith(old, new string) string {
+	return replaceOnce(fmt.Sprintf(validStep, ""), old, new)
+}
 
 func validScenario(name string) string {
 	return scenarioBody(name, 30, "", "", fmt.Sprintf(validStep, ""), "")
@@ -463,5 +561,357 @@ func TestSampleNeverReturnsNilSlices(t *testing.T) {
 	first := src.steps[0].metrics
 	if metrics.Cpu != first.Cpu {
 		t.Errorf("Sample(zero time) cpu = %+v, want step 0 %+v", metrics.Cpu, first.Cpu)
+	}
+}
+
+// cpuStep is the valid cpu block with its optional extra-key slot left empty,
+// ready to be composed into a step.
+func cpuStep() string { return fmt.Sprintf(cpuBlock, "") }
+
+func TestIntervalBoundsAreEnforced(t *testing.T) {
+	steps := fmt.Sprintf(validStep, "")
+	for _, interval := range []int{5, 30, 300} {
+		path := writeScenario(t, fmt.Sprintf("interval-%d", interval),
+			scenarioBody("interval", interval, "", "", steps, ""))
+		if _, err := New(path, 0, nil); err != nil {
+			t.Errorf("interval_seconds %d rejected: %v", interval, err)
+		}
+	}
+	for _, interval := range []int{-1, 0, 4, 301} {
+		path := writeScenario(t, fmt.Sprintf("interval-%d", interval),
+			scenarioBody("interval", interval, "", "", steps, ""))
+		if _, err := New(path, 0, nil); err == nil || !errors.Is(err, ErrInvalidScenario) {
+			t.Errorf("interval_seconds %d: error = %v, want ErrInvalidScenario", interval, err)
+		}
+	}
+}
+
+func TestRepeatLoopWrapsTheStepIndex(t *testing.T) {
+	steps := fmt.Sprintf(validStep, "") + fmt.Sprintf(validStep, "")
+	path := writeScenario(t, "loop", scenarioBody("loop", 30, "", "loop", steps, ""))
+	src, err := New(path, 0, nil)
+	if err != nil {
+		t.Fatalf("New(repeat loop): %v", err)
+	}
+	if src.Steps() != 2 {
+		t.Fatalf("Steps() = %d, want 2", src.Steps())
+	}
+	start := fixtureStart(t)
+	cases := []struct {
+		elapsed time.Duration
+		want    int
+	}{
+		{0, 0},
+		{29 * time.Second, 0},
+		{30 * time.Second, 1},
+		{60 * time.Second, 0},
+		{90 * time.Second, 1},
+		// A day holds 2880 intervals, an even count, so the day itself wraps to
+		// step 0 and one interval past it lands on step 1.
+		{24 * time.Hour, 0},
+		{24*time.Hour + 30*time.Second, 1},
+	}
+	for _, tc := range cases {
+		if got := src.StepIndex(start.Add(tc.elapsed)); got != tc.want {
+			t.Errorf("StepIndex(start+%s) = %d, want %d", tc.elapsed, got, tc.want)
+		}
+	}
+}
+
+func TestStepIndexAndIntervalAccessors(t *testing.T) {
+	src := loadFixture(t, "steady")
+	if got := src.Interval(); got != 30*time.Second {
+		t.Errorf("Interval() = %s, want 30s", got)
+	}
+	start := fixtureStart(t)
+	last := src.Steps() - 1
+	cases := []struct {
+		name string
+		at   time.Time
+		want int
+	}{
+		{name: "before start", at: start.Add(-time.Hour), want: 0},
+		{name: "at start", at: start, want: 0},
+		{name: "one tick less", at: start.Add(29*time.Second + 999*time.Millisecond), want: 0},
+		{name: "one interval", at: start.Add(30 * time.Second), want: 1},
+		{name: "three intervals", at: start.Add(90 * time.Second), want: 3},
+		{name: "far future holds the last", at: start.Add(10 * 365 * 24 * time.Hour), want: last},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := src.StepIndex(tc.at); got != tc.want {
+				t.Errorf("StepIndex() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTrailingSecondDocumentAndEmptyFileAreRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "second document", body: validScenario("trailing") + "---\nschema_version: 1\n"},
+		{name: "empty file", body: ""},
+		{name: "comments only", body: "# nothing but a comment\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeScenario(t, "trailing", tc.body)
+			if _, err := New(path, 0, nil); err == nil || !errors.Is(err, ErrInvalidScenario) {
+				t.Errorf("New(%s) error = %v, want ErrInvalidScenario", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestSeriesCountsAreEnforced(t *testing.T) {
+	step := fmt.Sprintf(validStep, "")
+	cases := []struct {
+		name string
+		step string
+	}{
+		{name: "three filesystems", step: replaceOnce(step, runDiskEntry, "")},
+		{name: "five filesystems", step: replaceOnce(step, runDiskEntry, runDiskEntry+extraDiskEntry)},
+		{name: "two interfaces", step: replaceOnce(step, docker0Entry, "")},
+		{name: "four interfaces", step: replaceOnce(step, docker0Entry, docker0Entry+extraNetEntry)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeScenario(t, "series", scenarioBody("series", 30, "", "", tc.step, ""))
+			_, err := New(path, 0, nil)
+			if err == nil || !errors.Is(err, ErrInvalidScenario) {
+				t.Fatalf("New(%s) error = %v, want ErrInvalidScenario", tc.name, err)
+			}
+			// The step index and the expected count are what makes the failure
+			// actionable without re-reading the file.
+			if !strings.Contains(err.Error(), "step 0") {
+				t.Errorf("error %q does not name the step index", err)
+			}
+		})
+	}
+}
+
+func TestEveryMetricFamilyBlockIsRequired(t *testing.T) {
+	cases := []struct {
+		name string
+		step string
+	}{
+		{name: "no metrics block", step: "  - remove_processes:\n      - redis-server\n"},
+		{name: "no cpu", step: stepFromBlocks(memBlock, diskBlock, netBlock)},
+		{name: "no mem", step: stepFromBlocks(cpuStep(), diskBlock, netBlock)},
+		{name: "no disk", step: stepFromBlocks(cpuStep(), memBlock, netBlock)},
+		{name: "no net", step: stepFromBlocks(cpuStep(), memBlock, diskBlock)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeScenario(t, "missing", scenarioBody("missing", 30, "", "", tc.step, ""))
+			_, err := New(path, 0, nil)
+			if err == nil || !errors.Is(err, ErrInvalidScenario) {
+				t.Fatalf("New(%s) error = %v, want ErrInvalidScenario", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestRepeatedSeriesIdentitiesAreRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		step string
+	}{
+		{name: "repeated mount path", step: validStepWith("path: /var", "path: /")},
+		{name: "repeated device", step: validStepWith("device: /dev/vda3", "device: /dev/vda1")},
+		{name: "repeated interface", step: validStepWith("interface: docker0", "interface: eth0")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeScenario(t, "duplicate", scenarioBody("duplicate", 30, "", "", tc.step, ""))
+			if _, err := New(path, 0, nil); err == nil || !errors.Is(err, ErrInvalidScenario) {
+				t.Errorf("New(%s) error = %v, want ErrInvalidScenario", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestUnusableMetricValuesAreRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		step string
+	}{
+		{name: "nan percentage", step: validStepWith("usage_user: 10", "usage_user: .nan")},
+		{name: "inf percentage", step: validStepWith("used_percent: 40", "used_percent: .inf")},
+		{name: "nan rate", step: validStepWith("recv_bps: 10.5", "recv_bps: .nan")},
+		{name: "negative bytes", step: validStepWith("used_bytes: 100", "used_bytes: -1")},
+		{name: "negative inodes", step: validStepWith("inodes_free: 10", "inodes_free: -1")},
+		{name: "negative rate", step: validStepWith("recv_bps: 10.5", "recv_bps: -0.5")},
+		{name: "blank interface name", step: validStepWith("interface: lo", "interface: ''")},
+		{name: "blank mount path", step: validStepWith("path: /boot", "path: ''")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeScenario(t, "unusable", scenarioBody("unusable", 30, "", "", tc.step, ""))
+			if _, err := New(path, 0, nil); err == nil || !errors.Is(err, ErrInvalidScenario) {
+				t.Errorf("New(%s) error = %v, want ErrInvalidScenario", tc.name, err)
+			}
+		})
+	}
+}
+
+// jitterScenario renders a valid one-step scenario carrying jitter_percent.
+func jitterScenario(name, jitter string) string {
+	return fmt.Sprintf(`schema_version: 1
+name: %s
+description: jittered fixture
+seed: 7
+interval_seconds: 30
+start_at: %q
+repeat: hold
+jitter_percent: %s
+steps:
+%s`, name, startLiteral, jitter, fmt.Sprintf(validStep, ""))
+}
+
+func TestJitterPercentBoundsAreEnforced(t *testing.T) {
+	path := writeScenario(t, "jitter-ok", jitterScenario("jitter", "5"))
+	if _, err := New(path, 0, nil); err != nil {
+		t.Errorf("jitter_percent 5 rejected: %v", err)
+	}
+	for _, bad := range []string{"-1", "5.1", ".nan"} {
+		t.Run(bad, func(t *testing.T) {
+			p := writeScenario(t, "jitter-bad", jitterScenario("jitter", bad))
+			if _, err := New(p, 0, nil); err == nil || !errors.Is(err, ErrInvalidScenario) {
+				t.Errorf("jitter_percent %s: error = %v, want ErrInvalidScenario", bad, err)
+			}
+		})
+	}
+}
+
+func TestJitterIsDeterministicSeedDependentAndBounded(t *testing.T) {
+	jittered := writeScenario(t, "jittered", jitterScenario("jittered", "5"))
+	plain := writeScenario(t, "plain", jitterScenario("plain", "0"))
+	at := fixtureStart(t)
+
+	sameSeedA, err := New(jittered, 11, nil)
+	if err != nil {
+		t.Fatalf("load jittered scenario: %v", err)
+	}
+	sameSeedB, err := New(jittered, 11, nil)
+	if err != nil {
+		t.Fatalf("load jittered scenario again: %v", err)
+	}
+	otherSeed, err := New(jittered, 12, nil)
+	if err != nil {
+		t.Fatalf("load jittered scenario with another seed: %v", err)
+	}
+	literal, err := New(plain, 11, nil)
+	if err != nil {
+		t.Fatalf("load unjittered scenario: %v", err)
+	}
+
+	a, b, c, lit := sameSeedA.Sample(at), sameSeedB.Sample(at), otherSeed.Sample(at), literal.Sample(at)
+	if !metricsEqual(a, b) {
+		t.Error("two loads with the same seed and instant differ")
+	}
+	if metricsEqual(a, lit) {
+		t.Error("jitter_percent 5 moved no value at all")
+	}
+	if metricsEqual(a, c) {
+		t.Error("two seeds gave the same jittered replay")
+	}
+
+	// Every jittered field stays inside its valid range and within the
+	// scenario's own 5 % of the literal it was derived from.
+	percents := []struct {
+		name     string
+		got, lit float64
+	}{
+		{"cpu.usage_user", a.Cpu.UsageUser, lit.Cpu.UsageUser},
+		{"cpu.usage_system", a.Cpu.UsageSystem, lit.Cpu.UsageSystem},
+		{"cpu.usage_idle", a.Cpu.UsageIdle, lit.Cpu.UsageIdle},
+		{"cpu.usage_iowait", a.Cpu.UsageIowait, lit.Cpu.UsageIowait},
+		{"cpu.usage_steal", a.Cpu.UsageSteal, lit.Cpu.UsageSteal},
+		{"mem.used_percent", a.Mem.UsedPercent, lit.Mem.UsedPercent},
+		{"mem.swap_used_percent", a.Mem.SwapUsedPercent, lit.Mem.SwapUsedPercent},
+	}
+	for i := range a.Disk {
+		percents = append(percents, struct {
+			name     string
+			got, lit float64
+		}{fmt.Sprintf("disk[%d].used_percent", i), a.Disk[i].UsedPercent, lit.Disk[i].UsedPercent})
+	}
+	for _, f := range percents {
+		if f.got < 0 || f.got > 100 {
+			t.Errorf("%s = %v, outside 0..100", f.name, f.got)
+		}
+		if math.Abs(f.got-f.lit) > math.Abs(f.lit)*0.05+1e-9 {
+			t.Errorf("%s = %v, more than 5 %% from the literal %v", f.name, f.got, f.lit)
+		}
+	}
+	for i := range a.Net {
+		got, lit := *a.Net[i].RecvBPS, *lit.Net[i].RecvBPS
+		if got < 0 {
+			t.Errorf("net[%d].recv_bps = %v, must not be negative", i, got)
+		}
+		if math.Abs(got-lit) > math.Abs(lit)*0.05+1e-9 {
+			t.Errorf("net[%d].recv_bps = %v, more than 5 %% from the literal %v", i, got, lit)
+		}
+	}
+
+	// Totals, inode counts and error counters are never jittered: a drifting
+	// total would read as a different machine and a drifting counter would
+	// corrupt the delta the control plane computes.
+	if a.Mem.UsedBytes != lit.Mem.UsedBytes || a.Mem.TotalBytes != lit.Mem.TotalBytes {
+		t.Errorf("mem byte counts moved: %+v against %+v", a.Mem, lit.Mem)
+	}
+	for i := range a.Disk {
+		if a.Disk[i].UsedBytes != lit.Disk[i].UsedBytes ||
+			a.Disk[i].FreeBytes != lit.Disk[i].FreeBytes ||
+			a.Disk[i].TotalBytes != lit.Disk[i].TotalBytes ||
+			a.Disk[i].InodesFree != lit.Disk[i].InodesFree {
+			t.Errorf("disk[%d] byte or inode counts moved: %+v against %+v", i, a.Disk[i], lit.Disk[i])
+		}
+		if a.Disk[i].Path != lit.Disk[i].Path {
+			t.Errorf("disk[%d].path = %q, want %q", i, a.Disk[i].Path, lit.Disk[i].Path)
+		}
+	}
+	for i := range a.Net {
+		if a.Net[i].RecvErrors != lit.Net[i].RecvErrors || a.Net[i].SentErrors != lit.Net[i].SentErrors {
+			t.Errorf("net[%d] error counters moved: %+v against %+v", i, a.Net[i], lit.Net[i])
+		}
+	}
+}
+
+func TestNetRatePointersAreDistinctPerInterface(t *testing.T) {
+	src := loadFixture(t, "steady")
+	metrics := src.Sample(fixtureStart(t))
+
+	seen := make(map[*float64]string, len(metrics.Net)*2)
+	for i, n := range metrics.Net {
+		if n.RecvBPS == nil || n.SentBPS == nil {
+			t.Fatalf("net[%d] (%s) is missing a rate", i, n.Interface)
+		}
+		if n.RecvBPS == n.SentBPS {
+			t.Errorf("net[%d] (%s) shares one pointer between recv_bps and sent_bps", i, n.Interface)
+		}
+		for _, rate := range []struct {
+			field string
+			ptr   *float64
+		}{{"recv_bps", n.RecvBPS}, {"sent_bps", n.SentBPS}} {
+			if owner, taken := seen[rate.ptr]; taken {
+				t.Errorf("net[%d] (%s) %s reuses the pointer already held by %s",
+					i, n.Interface, rate.field, owner)
+			}
+			seen[rate.ptr] = fmt.Sprintf("net[%d].%s", i, rate.field)
+		}
+	}
+
+	// The three interfaces carry steady.yaml's own distinct rates; lo's recv
+	// and sent happen to be equal, which is exactly why they still need two
+	// pointers of their own.
+	wantRecv := []float64{1827341.5, 48211.3, 132904.7}
+	for i, want := range wantRecv {
+		if got := *metrics.Net[i].RecvBPS; got != want {
+			t.Errorf("net[%d].recv_bps = %v, want %v", i, got, want)
+		}
 	}
 }

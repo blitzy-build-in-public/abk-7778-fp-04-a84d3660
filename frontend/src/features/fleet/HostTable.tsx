@@ -2,24 +2,18 @@
  * HostTable — the fleet overview's table of hosts (plan 0.6.2, 0.7.1, 0.7.5).
  *
  * One row per `GET /api/v1/hosts` entry: the host's name and labels, the status
- * the backend reports, a `Sparkline` of its headline trend, the age of its last
- * report, its open alert count and its clock skew. Four rules shape everything
- * below.
+ * the backend reports, the age of its last report, its open alert count and its
+ * clock skew. Three rules shape everything below.
  *
- * - The fleet table shows a sparkline per host row, and a host that stopped
- *   reporting shows Sparkline's `no data` state rather than a flat line (plan
- *   0.6.2, 0.6.4, 0.7.5). The column therefore has a definite percentage width:
- *   a cell sized only by its content would give a 100%-wide responsive chart
- *   zero width, which would hide the very trend the column exists for.
  * - A host that stopped reporting is named, not inferred from a colour: the
  *   status word is always the backend's `status`, and a host past 1.5 report
  *   intervals gains a visible `not reporting` badge beside the age of its last
  *   report (plan 0.4.6, 0.7.5). A `down` host keeps its age too — the pairing of
  *   state and age is what an operator needs.
- * - The component is presentational. Hosts and series arrive as props from the
- *   query the screen owns (plan 0.4.5, 0.14.1); nothing here fetches, subscribes
- *   or polls. The one timer is `useNow`, a display clock tick that redraws the
- *   age labels between reports.
+ * - The component is presentational. Hosts arrive as props from the query the
+ *   screen owns (plan 0.4.5, 0.14.1); nothing here fetches, subscribes or polls.
+ *   The one timer is `useNow`, a display clock tick that redraws the age labels
+ *   between reports.
  * - Every colour, length, font and radius comes from `theme.ts` (plan 0.6.5).
  *   The table itself is the `Table` primitive and every state is a badge or a
  *   state message, so no raw `<table>` or control exists in this file.
@@ -28,14 +22,11 @@ import { useEffect, useState } from 'react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
 import { useNavigate } from 'react-router';
 
-import type { HostSummary, HostLabels, SeriesPoint } from '../../api/types';
-import { Sparkline } from '../../components/charts/Sparkline';
-import type { SparklineTone } from '../../components/charts/Sparkline';
+import type { HostLabels, HostSummary } from '../../api/types';
 import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
-import type { StatusTone } from '../../components/ui/Badge';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
-import { colors, fonts, fontSizes, lineHeight, space, spacePx } from '../../theme';
+import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 
 /* ============================================================================
  * Public constants
@@ -82,14 +73,8 @@ const SECONDS_PER_HOUR = 3_600;
 const SECONDS_PER_DAY = 86_400;
 const HOURS_PER_DAY = 24;
 
-/** Sparkline height: one `spacePx[5]` step (24px), the default the chart takes. */
-const SPARKLINE_HEIGHT = spacePx[5];
-
 /** Accessible name of the table, rendered as its `<caption>`. */
 const CAPTION = 'Fleet hosts';
-
-/** Accessible name given to a row's sparkline when the caller names none. */
-const DEFAULT_SERIES_LABEL = 'CPU last hour';
 
 /**
  * Empty-state sentence: it names the action that fixes an empty fleet rather
@@ -116,24 +101,16 @@ const NO_CLOCK_SKEW = '—';
 const MAX_VISIBLE_LABELS = 2;
 
 /**
- * One series array for every host with no samples yet. A fresh `[]` per render
- * would defeat Sparkline's `useMemo`, so the empty array is a module constant.
- */
-const EMPTY_SERIES: SeriesPoint[] = [];
-
-/**
  * Column widths, as percentages of the table: the caller's own geometry,
  * forwarded verbatim by `Table` to the header and body cells. Widths are layout
- * rather than design values, and the trend column needs a definite one so its
- * responsive chart has a width to fill.
+ * rather than design values, and they sum to the full table width.
  */
 const COLUMN_WIDTHS = {
-  name: '26%',
-  status: '12%',
-  trend: '24%',
-  lastReport: '16%',
-  openAlerts: '11%',
-  clock: '11%',
+  name: '32%',
+  status: '16%',
+  lastReport: '24%',
+  openAlerts: '14%',
+  clock: '14%',
 } as const;
 
 /* ============================================================================
@@ -311,7 +288,7 @@ export function hasClockSkew(host: HostSummary): boolean {
  * `clock_offset_ms` the warning is derived from, e.g. `clock skew +72s`.
  */
 export function clockSkewLabel(host: HostSummary): string {
-  const wholeSeconds = Math.trunc((host.clock_offset_ms ?? 0) / MS_PER_SECOND);
+  const wholeSeconds = Math.round((host.clock_offset_ms ?? 0) / MS_PER_SECOND);
   const sign = wholeSeconds < 0 ? '-' : '+';
   return `clock skew ${sign}${Math.abs(wholeSeconds)}s`;
 }
@@ -350,42 +327,6 @@ export function useNow(intervalMs: number = NOW_TICK_MS): number {
   }, [intervalMs]);
 
   return now;
-}
-
-/* ============================================================================
- * Tone mapping
- * ========================================================================== */
-
-/**
- * The sparkline tone a status tone narrows to. `SparklineTone` is
- * `StatusTone` without `down`, and `hostStatusTone` never returns `down`
- * (a silent host is `critical`), so the branch maps `down` to `critical`
- * explicitly instead of casting the tone across.
- *
- * The `switch` is exhaustive over `StatusTone`, so a tone added to the union is
- * a compile error until it is given a sparkline tone.
- */
-function sparklineTone(tone: StatusTone): SparklineTone {
-  switch (tone) {
-    case 'up':
-      return 'up';
-    case 'warning':
-      return 'warning';
-    case 'critical':
-      return 'critical';
-    case 'down':
-      return 'critical';
-    case 'neutral':
-      return 'neutral';
-    default: {
-      // `tone` is `never` here: a value outside the union can only reach the
-      // bundle from a backend newer than this build, and Sparkline's own
-      // `toneStroke` keeps its muted neutral stroke for an unknown tone rather
-      // than letting the row claim a status it has not earned.
-      const exhaustiveCheck: never = tone;
-      return exhaustiveCheck;
-    }
-  }
 }
 
 /* ============================================================================
@@ -433,10 +374,6 @@ export interface HostTableProps {
   loading?: boolean;
   /** Empty-state content; omitted, the table names the action that enrols a host. */
   empty?: ReactNode;
-  /** Headline trend per host id, e.g. CPU samples for the visible window. */
-  series?: Readonly<Record<string, SeriesPoint[] | undefined>>;
-  /** Accessible name given to each row's sparkline. Defaults to 'CPU last hour'. */
-  seriesLabel?: string;
 }
 
 /* ============================================================================
@@ -448,16 +385,9 @@ export interface HostTableProps {
  * resulting clock is passed into the column renderers, so a fleet of 200 hosts
  * runs one interval rather than 200.
  */
-export function HostTable({
-  hosts,
-  loading,
-  empty,
-  series,
-  seriesLabel,
-}: HostTableProps): ReactElement {
+export function HostTable({ hosts, loading, empty }: HostTableProps): ReactElement {
   const navigate = useNavigate();
   const now = useNow();
-  const accessibleSeriesLabel = seriesLabel ?? DEFAULT_SERIES_LABEL;
 
   const columns: TableColumn<HostSummary>[] = [
     {
@@ -482,21 +412,6 @@ export function HostTable({
         // The status word is always the backend's own `status`; the age column
         // beside it says how fresh it is and never re-derives the state.
         <StatusBadge tone={hostStatusTone(host.status)} label={host.status} />
-      ),
-    },
-    {
-      key: 'trend',
-      header: 'Trend',
-      width: COLUMN_WIDTHS.trend,
-      render: (host) => (
-        // A host with no samples gets the shared empty array, so Sparkline
-        // renders its `no data` state instead of a flat line through nothing.
-        <Sparkline
-          data={series?.[host.id] ?? EMPTY_SERIES}
-          tone={sparklineTone(hostStatusTone(host.status))}
-          height={SPARKLINE_HEIGHT}
-          label={accessibleSeriesLabel}
-        />
       ),
     },
     {

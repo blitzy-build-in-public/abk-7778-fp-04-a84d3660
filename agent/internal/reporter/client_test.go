@@ -10,14 +10,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/fleetview/fleetview/agent/internal/collector"
+	"github.com/fleetview/fleetview/agent/internal/config"
 )
 
 // The fixtures every client test draws on: the host id has the shape the
@@ -43,6 +42,32 @@ func testNow() time.Time {
 // discardLogger is a logger that writes nowhere.
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// syncBuffer collects log output. The reporter holds its mutex while it logs,
+// but a test asserts on the buffer from its own goroutine, so the buffer is
+// guarded too.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// capturingLogger returns a logger that writes every level into buffer, so a
+// test can assert what the reporter logged without a hook.
+func capturingLogger(buffer *syncBuffer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(buffer, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
 // recordedRequest is one POST the test server received, parsed enough to assert
@@ -110,6 +135,23 @@ func (ts *testServer) recorded() []recordedRequest {
 	return append([]recordedRequest(nil), ts.requests...)
 }
 
+// sequences returns the sequence number of every request the server received,
+// in arrival order.
+func (ts *testServer) sequences() []int64 {
+	recs := ts.recorded()
+	out := make([]int64, 0, len(recs))
+	for _, rec := range recs {
+		var head struct {
+			Sequence int64 `json:"sequence"`
+		}
+		if err := json.Unmarshal(rec.body, &head); err != nil {
+			ts.t.Errorf("decoding the sequence of a received report: %v", err)
+		}
+		out = append(out, head.Sequence)
+	}
+	return out
+}
+
 // writeJSON answers with a JSON body.
 func writeJSON(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", "application/json")
@@ -125,6 +167,11 @@ func writeEnvelope(w http.ResponseWriter, status int, code, message string) {
 		"error": map[string]any{"code": code, "message": message, "details": map[string]any{}},
 	})
 	writeJSON(w, status, string(payload))
+}
+
+// acceptAll answers every report with an acceptance.
+func acceptAll(w http.ResponseWriter, _ int, _ recordedRequest) {
+	writeJSON(w, http.StatusAccepted, acceptedBody)
 }
 
 // decodeReport decodes one field of a received report into T. It reports a
@@ -146,7 +193,7 @@ func decodeReport[T any](t *testing.T, rec recordedRequest, field string) T {
 }
 
 // withReporterJunk returns the fixture with values in the reporter-owned
-// fields: the client must overwrite them on its own copy of the snapshot and
+// fields: the reporter must overwrite them on its own copy of the snapshot and
 // leave the caller's value alone.
 func withReporterJunk(snap collector.Snapshot) collector.Snapshot {
 	snap.SchemaVersion = 99
@@ -221,889 +268,1490 @@ func testSnapshot() collector.Snapshot {
 	}
 }
 
-// newTestClient builds a Client against srv with the fixtures every test
-// shares; tweak adjusts the options before NewClient validates them.
-func newTestClient(t *testing.T, srv *testServer, stateDir string, tweak func(*ClientOptions)) *Client {
+// newTestReporter builds a Reporter against ts with the fixtures every test
+// shares. stateDir is the state directory to use; an empty one gets a fresh
+// temporary directory. tweak adjusts the configuration and the options before
+// New validates them.
+func newTestReporter(t *testing.T, ts *testServer, stateDir string, tweak func(*config.Config, *Options)) *Reporter {
 	t.Helper()
-	opts := ClientOptions{
-		BackendURL:   srv.srv.URL,
-		HostID:       testHostID,
+	if stateDir == "" {
+		stateDir = t.TempDir()
+	}
+	cfg := &config.Config{
+		BackendURL: ts.srv.URL,
+		HostID:     testHostID,
+		StateDir:   stateDir,
+	}
+	opts := Options{
 		Token:        testToken,
 		AgentVersion: testAgentVersion,
-		StateDir:     stateDir,
-		HTTPClient:   srv.srv.Client(),
 		Logger:       discardLogger(),
 		Now:          testNow,
+		HTTPClient:   ts.srv.Client(),
 	}
 	if tweak != nil {
-		tweak(&opts)
+		tweak(cfg, &opts)
 	}
-	client, err := NewClient(opts)
+	rep, err := New(cfg, opts)
 	if err != nil {
-		t.Fatalf("NewClient: %v", err)
+		t.Fatalf("New: %v", err)
 	}
-	return client
+	t.Cleanup(func() { _ = rep.Close() })
+	return rep
 }
 
-func TestNewClientValidatesOptions(t *testing.T) {
-	notADir := filepath.Join(t.TempDir(), "regular-file")
-	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
-		t.Fatalf("writing the file fixture: %v", err)
+// withLogger installs a capturing logger and returns the buffer it writes to.
+func withLogger(buffer *syncBuffer) func(*config.Config, *Options) {
+	return func(_ *config.Config, opts *Options) {
+		opts.Logger = capturingLogger(buffer)
 	}
+}
+
+func TestNewValidatesItsArguments(t *testing.T) {
+	dir := t.TempDir()
+	valid := func() *config.Config {
+		return &config.Config{BackendURL: "http://backend:8000", HostID: testHostID, StateDir: dir}
+	}
+	validOpts := func() Options { return Options{Token: testToken, AgentVersion: testAgentVersion} }
+
 	cases := []struct {
 		name    string
-		tweak   func(*ClientOptions)
+		cfg     func() *config.Config
+		opts    func() Options
 		wantErr string
 	}{
-		{"unparsable backend URL", func(o *ClientOptions) { o.BackendURL = "http://[::1" }, "backend URL"},
-		{"backend URL without http scheme", func(o *ClientOptions) { o.BackendURL = "ftp://backend:8000" }, "http or https"},
-		{"backend URL without host", func(o *ClientOptions) { o.BackendURL = "http://" }, "no host"},
-		{"empty host id", func(o *ClientOptions) { o.HostID = "" }, "host id"},
-		{"empty token", func(o *ClientOptions) { o.Token = "" }, "agent token"},
-		{"token with a header separator", func(o *ClientOptions) { o.Token = "two words" }, "agent token"},
-		{"empty state directory", func(o *ClientOptions) { o.StateDir = "   " }, "state directory"},
-		{"state directory is a file", func(o *ClientOptions) { o.StateDir = notADir }, "state directory"},
+		{
+			name:    "no configuration",
+			cfg:     func() *config.Config { return nil },
+			opts:    validOpts,
+			wantErr: "configuration is required",
+		},
+		{
+			name: "unparsable backend URL",
+			cfg: func() *config.Config {
+				c := valid()
+				c.BackendURL = "http://exa mple.com"
+				return c
+			},
+			opts:    validOpts,
+			wantErr: "cannot be parsed",
+		},
+		{
+			name: "backend URL with another scheme",
+			cfg: func() *config.Config {
+				c := valid()
+				c.BackendURL = "ftp://backend:8000"
+				return c
+			},
+			opts:    validOpts,
+			wantErr: "http or https",
+		},
+		{
+			name: "backend URL without a host",
+			cfg: func() *config.Config {
+				c := valid()
+				c.BackendURL = "http:///api"
+				return c
+			},
+			opts:    validOpts,
+			wantErr: "has no host",
+		},
+		{
+			name: "no host id",
+			cfg: func() *config.Config {
+				c := valid()
+				c.HostID = "   "
+				return c
+			},
+			opts:    validOpts,
+			wantErr: "host id is required",
+		},
+		{
+			name: "no token",
+			cfg:  valid,
+			opts: func() Options {
+				o := validOpts()
+				o.Token = ""
+				return o
+			},
+			wantErr: "agent token is required",
+		},
+		{
+			name: "token with a character a header cannot carry",
+			cfg:  valid,
+			opts: func() Options {
+				o := validOpts()
+				o.Token = "bad token"
+				return o
+			},
+			wantErr: "not valid in a header value",
+		},
+		{
+			name: "no agent version",
+			cfg:  valid,
+			opts: func() Options {
+				o := validOpts()
+				o.AgentVersion = ""
+				return o
+			},
+			wantErr: "agent version is required",
+		},
+		{
+			name: "no state directory",
+			cfg: func() *config.Config {
+				c := valid()
+				c.StateDir = ""
+				return c
+			},
+			opts:    validOpts,
+			wantErr: "state directory is required",
+		},
 	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := ClientOptions{
-				BackendURL: "http://127.0.0.1:1",
-				HostID:     testHostID,
-				Token:      testToken,
-				StateDir:   t.TempDir(),
-				Logger:     discardLogger(),
-			}
-			tc.tweak(&opts)
-			client, err := NewClient(opts)
+			rep, err := New(tc.cfg(), tc.opts())
 			if err == nil {
-				t.Fatalf("NewClient accepted invalid options: %+v", opts)
+				t.Fatalf("New accepted the configuration; want an error containing %q", tc.wantErr)
 			}
-			if client != nil {
-				t.Errorf("NewClient returned a client alongside the error")
+			if rep != nil {
+				t.Fatalf("New returned a reporter alongside its error")
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("error = %q, want it to name %q", err, tc.wantErr)
+				t.Fatalf("New error = %q, want it to contain %q", err.Error(), tc.wantErr)
 			}
 			if strings.Contains(err.Error(), testToken) {
-				t.Errorf("error = %q, must not contain the agent token", err)
+				t.Fatalf("the error echoes the agent token: %q", err.Error())
 			}
 		})
 	}
 }
 
-func TestNewClientCreatesStateDirectory(t *testing.T) {
-	stateDir := filepath.Join(t.TempDir(), "fleetview", "state")
-	srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-		writeJSON(w, http.StatusAccepted, acceptedBody)
-	})
-	newTestClient(t, srv, stateDir, nil)
+func TestNewRejectsAStatePathThatIsNotADirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "regular-file")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write the blocker file: %v", err)
+	}
+	cfg := &config.Config{BackendURL: "http://backend:8000", HostID: testHostID, StateDir: path}
+	if _, err := New(cfg, Options{Token: testToken, AgentVersion: testAgentVersion}); err == nil {
+		t.Fatal("New accepted a state path that is a regular file")
+	}
+}
+
+func TestNewAppliesDefaultsAndCreatesItsState(t *testing.T) {
+	// The state directory does not exist yet: New creates it and the spool
+	// inside it, so a host with a fresh state_dir needs no preparation step.
+	stateDir := filepath.Join(t.TempDir(), "state")
+	cfg := &config.Config{
+		BackendURL: "http://backend:8000/",
+		HostID:     testHostID,
+		StateDir:   stateDir,
+	}
+
+	rep, err := New(cfg, Options{Token: testToken, AgentVersion: testAgentVersion})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rep.Close() })
+
+	if rep.reportsURL != "http://backend:8000/api/v1/agent/reports" {
+		t.Errorf("reports URL = %q, want the reports path appended once", rep.reportsURL)
+	}
+	if rep.maxFlush != defaultMaxFlushPerCycle {
+		t.Errorf("maxFlush = %d, want the default of %d", rep.maxFlush, defaultMaxFlushPerCycle)
+	}
+	if rep.logger != slog.Default() {
+		t.Errorf("logger was not defaulted to slog.Default()")
+	}
+	if rep.now == nil {
+		t.Errorf("now was not defaulted")
+	}
+	if rep.httpClient == nil || rep.httpClient.Timeout != requestTimeout {
+		t.Errorf("the default HTTP client does not carry the ten-second timeout")
+	}
+	if rep.lastSequence != 0 {
+		t.Errorf("lastSequence = %d on a first start, want 0", rep.lastSequence)
+	}
+	if rep.hasClockOffset || rep.clockOffsetMS != 0 {
+		t.Errorf("the clock offset was not started at its unset state")
+	}
+	if rep.spool == nil {
+		t.Fatal("the spool was not opened")
+	}
+
 	info, err := os.Stat(stateDir)
 	if err != nil {
-		t.Fatalf("state directory was not created: %v", err)
+		t.Fatalf("stat the state directory: %v", err)
 	}
 	if !info.IsDir() {
-		t.Fatalf("state directory %s is not a directory", stateDir)
+		t.Errorf("the state directory was not created")
 	}
-	if perm := info.Mode().Perm(); perm != stateDirMode {
-		t.Errorf("state directory mode = %o, want %o", perm, stateDirMode)
+	if _, err := os.Stat(filepath.Join(stateDir, spoolDirName)); err != nil {
+		t.Errorf("the spool directory was not created: %v", err)
+	}
+	if rep.sequencePath != filepath.Join(stateDir, sequenceFileName) {
+		t.Errorf("sequencePath = %q, want it under state_dir", rep.sequencePath)
 	}
 }
 
-func TestNewClientAppliesDefaultOptions(t *testing.T) {
-	srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-		writeJSON(w, http.StatusAccepted, acceptedBody)
-	})
-	client, err := NewClient(ClientOptions{
-		// The trailing slash is trimmed, so the request still lands on the
-		// ingest path rather than on a doubled separator.
-		BackendURL: srv.srv.URL + "/",
-		HostID:     testHostID,
-		Token:      testToken,
-		StateDir:   t.TempDir(),
-	})
+func TestReportPostsTheStampedPayload(t *testing.T) {
+	ts := newTestServer(t, acceptAll)
+	rep := newTestReporter(t, ts, "", nil)
+
+	snap := withReporterJunk(testSnapshot())
+	result, err := rep.Report(context.Background(), snap)
 	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	if client.client == nil {
-		t.Fatalf("default HTTP client was not created")
-	} else if client.client.Timeout != requestTimeout {
-		t.Errorf("default HTTP client timeout = %v, want %v", client.client.Timeout, requestTimeout)
-	}
-	if client.logger != slog.Default() {
-		t.Errorf("default logger is not slog.Default()")
-	}
-	if client.now == nil {
-		t.Errorf("default clock was not filled in")
-	}
-	if client.maxDrain != defaultMaxDrain {
-		t.Errorf("default MaxDrain = %d, want %d", client.maxDrain, defaultMaxDrain)
-	}
-	if client.spool == nil {
-		t.Errorf("spool was not opened")
-	}
-	if want := srv.srv.URL + reportsPath; client.reportsURL != want {
-		t.Errorf("reports URL = %q, want %q", client.reportsURL, want)
-	}
-	if _, err := client.Report(context.Background(), testSnapshot()); err != nil {
 		t.Fatalf("Report: %v", err)
 	}
-	requests := srv.recorded()
-	if len(requests) != 1 || requests[0].path != reportsPath {
-		t.Errorf("requests = %+v, want one POST to %s", requests, reportsPath)
+
+	if result.Outcome != OutcomeAccepted {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeAccepted)
+	}
+	if result.StatusCode != http.StatusAccepted {
+		t.Errorf("status = %d, want 202", result.StatusCode)
+	}
+	if result.Spooled || result.Duplicate {
+		t.Errorf("accepted report reported spooled=%t duplicate=%t", result.Spooled, result.Duplicate)
+	}
+	if result.Attempts != 1 {
+		t.Errorf("attempts = %d, want 1", result.Attempts)
+	}
+	if result.Dropped != 0 {
+		t.Errorf("dropped = %d, want 0", result.Dropped)
+	}
+
+	recs := ts.recorded()
+	if len(recs) != 1 {
+		t.Fatalf("the server saw %d requests, want 1", len(recs))
+	}
+	rec := recs[0]
+	if rec.method != http.MethodPost {
+		t.Errorf("method = %q, want POST", rec.method)
+	}
+	if rec.path != "/api/v1/agent/reports" {
+		t.Errorf("path = %q, want /api/v1/agent/reports", rec.path)
+	}
+	if rec.contentType != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", rec.contentType)
+	}
+	if rec.authorization != "Bearer "+testToken {
+		t.Errorf("Authorization = %q, want the bearer token", rec.authorization)
+	}
+	if rec.hostHeader != testHostID {
+		t.Errorf("X-Fleetview-Host-Id = %q, want %q", rec.hostHeader, testHostID)
+	}
+
+	if got := decodeReport[int](t, rec, "schema_version"); got != reportSchemaVersion {
+		t.Errorf("schema_version = %d, want %d", got, reportSchemaVersion)
+	}
+	if got := decodeReport[string](t, rec, "host_id"); got != testHostID {
+		t.Errorf("host_id = %q, want %q", got, testHostID)
+	}
+	if got := decodeReport[int64](t, rec, "sequence"); got != 1 {
+		t.Errorf("sequence = %d, want 1", got)
+	}
+	if got := decodeReport[int64](t, rec, "clock_offset_ms"); got != 0 {
+		t.Errorf("clock_offset_ms = %d, want 0 before any response", got)
+	}
+	if got := decodeReport[string](t, rec, "agent_version"); got != testAgentVersion {
+		t.Errorf("agent_version = %q, want %q", got, testAgentVersion)
+	}
+	if _, ok := rec.report["spool_dropped"]; ok {
+		t.Errorf("the payload carries spool_dropped with nothing dropped: %s", rec.body)
+	}
+
+	// The collector's own keys survive the reporter's stamp untouched.
+	if got := decodeReport[int](t, rec, "interval_seconds"); got != 30 {
+		t.Errorf("interval_seconds = %d, want 30", got)
+	}
+	if _, ok := rec.report["collected_at"]; !ok {
+		t.Errorf("the payload lost collected_at: %s", rec.body)
+	}
+	var metrics struct {
+		Cpu struct {
+			UsageUser float64 `json:"usage_user"`
+		} `json:"cpu"`
+	}
+	if err := json.Unmarshal(rec.report["metrics"], &metrics); err != nil {
+		t.Fatalf("decoding metrics: %v", err)
+	}
+	if metrics.Cpu.UsageUser != 41.2 {
+		t.Errorf("metrics.cpu.usage_user = %v, want 41.2", metrics.Cpu.UsageUser)
+	}
+	var inventory struct {
+		Hostname string `json:"hostname"`
+	}
+	if err := json.Unmarshal(rec.report["inventory"], &inventory); err != nil {
+		t.Fatalf("decoding inventory: %v", err)
+	}
+	if inventory.Hostname != "web-1" {
+		t.Errorf("inventory.hostname = %q, want web-1", inventory.Hostname)
+	}
+
+	// The caller's snapshot is left exactly as it was handed over.
+	if snap.SchemaVersion != 99 || snap.HostID != "not-this-host" || snap.Sequence != 4242 ||
+		snap.ClockOffsetMS != -7 || snap.AgentVersion != "junk" || snap.SpoolDropped != 13 {
+		t.Errorf("Report modified the caller's snapshot: %+v", snap)
+	}
+
+	second, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("second Report: %v", err)
+	}
+	if second.Outcome != OutcomeAccepted {
+		t.Fatalf("second outcome = %q, want accepted", second.Outcome)
+	}
+	if got := ts.sequences(); len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Errorf("sequences = %v, want [1 2]", got)
 	}
 }
 
-func TestReportPostsStampedReport(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		ackBody   string
-		duplicate bool
-	}{
-		{"accepted", acceptedBody, false},
-		{"duplicate", duplicateBody, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-				writeJSON(w, http.StatusAccepted, tc.ackBody)
-			})
-			client := newTestClient(t, srv, t.TempDir(), nil)
+func TestReportClassifiesADuplicateAcknowledgement(t *testing.T) {
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		writeJSON(w, http.StatusAccepted, duplicateBody)
+	})
+	rep := newTestReporter(t, ts, "", nil)
 
-			snap := withReporterJunk(testSnapshot())
-			untouched := withReporterJunk(testSnapshot())
-
-			result, err := client.Report(context.Background(), snap)
-			if err != nil {
-				t.Fatalf("Report: %v", err)
-			}
-			wantResult := Result{Accepted: true, Duplicate: tc.duplicate}
-			if result != wantResult {
-				t.Errorf("Result = %+v, want %+v", result, wantResult)
-			}
-			if !reflect.DeepEqual(snap, untouched) {
-				t.Errorf("Report modified the caller's snapshot:\n got %+v\nwant %+v", snap, untouched)
-			}
-
-			requests := srv.recorded()
-			if len(requests) != 1 {
-				t.Fatalf("requests = %d, want 1", len(requests))
-			}
-			req := requests[0]
-			if req.method != http.MethodPost {
-				t.Errorf("method = %q, want %q", req.method, http.MethodPost)
-			}
-			if req.path != reportsPath {
-				t.Errorf("path = %q, want %q", req.path, reportsPath)
-			}
-			if req.contentType != "application/json" {
-				t.Errorf("Content-Type = %q, want application/json", req.contentType)
-			}
-			if req.authorization != "Bearer "+testToken {
-				t.Errorf("Authorization = %q, want the bearer agent token", req.authorization)
-			}
-			if req.hostHeader != testHostID {
-				t.Errorf("X-Fleetview-Host-Id = %q, want %q", req.hostHeader, testHostID)
-			}
-
-			if got := decodeReport[int](t, req, "schema_version"); got != 1 {
-				t.Errorf("schema_version = %d, want 1", got)
-			}
-			if got := decodeReport[string](t, req, "host_id"); got != testHostID {
-				t.Errorf("host_id = %q, want %q", got, testHostID)
-			}
-			if got := decodeReport[int64](t, req, "sequence"); got != 1 {
-				t.Errorf("sequence = %d, want 1", got)
-			}
-			if got := decodeReport[int64](t, req, "clock_offset_ms"); got != 0 {
-				t.Errorf("clock_offset_ms = %d, want 0 on the first report", got)
-			}
-			if got := decodeReport[string](t, req, "agent_version"); got != testAgentVersion {
-				t.Errorf("agent_version = %q, want %q", got, testAgentVersion)
-			}
-			if _, present := req.report["spool_dropped"]; present {
-				t.Errorf("spool_dropped was stamped with the caller's value: %s", req.body)
-			}
-
-			// The collector-owned half travels untouched, so the body is exactly
-			// the clean fixture with the reporter-owned fields filled in.
-			want := testSnapshot()
-			want.SchemaVersion = 1
-			want.HostID = testHostID
-			want.Sequence = 1
-			want.AgentVersion = testAgentVersion
-			wantBody, merr := json.Marshal(want)
-			if merr != nil {
-				t.Fatalf("encoding the expected report: %v", merr)
-			}
-			if !bytes.Equal(req.body, wantBody) {
-				t.Errorf("posted body =\n%s\nwant\n%s", req.body, wantBody)
-			}
-		})
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if result.Outcome != OutcomeDuplicate {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeDuplicate)
+	}
+	if !result.Duplicate {
+		t.Errorf("Duplicate = false, want true")
+	}
+	if result.Spooled {
+		t.Errorf("a duplicate acknowledgement spooled the report")
+	}
+	if len(ts.recorded()) != 1 {
+		t.Errorf("the server saw %d requests, want 1", len(ts.recorded()))
 	}
 }
 
-func TestSequenceAdvancesAndPersistsAcrossRestart(t *testing.T) {
+func TestSequenceIsPersistedBeforeTheReportIsAttempted(t *testing.T) {
 	stateDir := t.TempDir()
-	sequencePath := filepath.Join(stateDir, sequenceFileName)
-	srv := newTestServer(t, func(w http.ResponseWriter, _ int, req recordedRequest) {
-		// The sequence is persisted before the request for it is attempted, so
-		// a crash mid-send can never reuse a number.
-		sequence := decodeReport[int64](t, req, "sequence")
-		data, err := os.ReadFile(sequencePath)
-		if err != nil {
-			t.Errorf("sequence file at the request for sequence %d: %v", sequence, err)
-		} else {
-			var stored sequenceRecord
-			if err := json.Unmarshal(data, &stored); err != nil {
-				t.Errorf("sequence file at the request for sequence %d: %v", sequence, err)
-			} else if stored.NextSequence != sequence+1 {
-				t.Errorf("at the request for sequence %d the sequence file held %d, want %d",
-					sequence, stored.NextSequence, sequence+1)
-			}
+
+	var mu sync.Mutex
+	var inFlight string
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		data, err := os.ReadFile(filepath.Join(stateDir, sequenceFileName))
+		mu.Lock()
+		switch {
+		case err != nil:
+			inFlight = "read failed: " + err.Error()
+		default:
+			inFlight = strings.TrimSpace(string(data))
 		}
+		mu.Unlock()
 		writeJSON(w, http.StatusAccepted, acceptedBody)
 	})
+	rep := newTestReporter(t, ts, stateDir, nil)
 
-	client := newTestClient(t, srv, stateDir, nil)
-	for want := int64(1); want <= 2; want++ {
-		if _, err := client.Report(context.Background(), testSnapshot()); err != nil {
-			t.Fatalf("Report %d: %v", want, err)
-		}
+	if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+		t.Fatalf("Report: %v", err)
 	}
 
-	info, err := os.Stat(sequencePath)
+	mu.Lock()
+	seen := inFlight
+	mu.Unlock()
+	if seen != "1" {
+		t.Errorf("the sequence file held %q while sequence 1 was in flight, want 1", seen)
+	}
+
+	data, err := os.ReadFile(filepath.Join(stateDir, sequenceFileName))
 	if err != nil {
-		t.Fatalf("sequence file: %v", err)
+		t.Fatalf("read the sequence file: %v", err)
+	}
+	if got := strings.TrimSpace(string(data)); got != "1" {
+		t.Errorf("the sequence file holds %q after the report, want 1", got)
+	}
+	info, err := os.Stat(filepath.Join(stateDir, sequenceFileName))
+	if err != nil {
+		t.Fatalf("stat the sequence file: %v", err)
 	}
 	if perm := info.Mode().Perm(); perm != stateFileMode {
-		t.Errorf("sequence file mode = %o, want %o", perm, stateFileMode)
+		t.Errorf("the sequence file mode is %o, want %o", perm, stateFileMode)
 	}
-	data, err := os.ReadFile(sequencePath)
-	if err != nil {
-		t.Fatalf("sequence file: %v", err)
-	}
-	var stored sequenceRecord
-	if err := json.Unmarshal(data, &stored); err != nil {
-		t.Fatalf("sequence file is not JSON: %v", err)
-	}
-	if stored.NextSequence != 3 {
-		t.Errorf("stored next sequence = %d, want 3", stored.NextSequence)
+	if _, err := os.Stat(filepath.Join(stateDir, sequenceTempName)); !os.IsNotExist(err) {
+		t.Errorf("the temporary sequence file was left behind: %v", err)
 	}
 
-	restarted := newTestClient(t, srv, stateDir, nil)
+	// A second reporter over the same state directory continues from the
+	// persisted counter instead of reusing a sequence.
+	restarted := newTestReporter(t, ts, stateDir, nil)
 	if _, err := restarted.Report(context.Background(), testSnapshot()); err != nil {
-		t.Fatalf("Report after the restart: %v", err)
+		t.Fatalf("Report after restart: %v", err)
 	}
-
-	requests := srv.recorded()
-	sequences := make([]int64, 0, len(requests))
-	for _, req := range requests {
-		sequences = append(sequences, decodeReport[int64](t, req, "sequence"))
-	}
-	if want := []int64{1, 2, 3}; !reflect.DeepEqual(sequences, want) {
-		t.Errorf("sequences = %v, want %v", sequences, want)
+	if got := ts.sequences(); len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Errorf("sequences across a restart = %v, want [1 2]", got)
 	}
 }
 
-func TestCorruptSequenceFileIsRejected(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		content string
-	}{
-		{"not json", "not json"},
-		{"empty file", ""},
-		{"no sequence field", `{}`},
-		{"zero sequence", `{"next_sequence":0}`},
-		{"negative sequence", `{"next_sequence":-3}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+func TestDamagedSequenceFileRestartsAtOne(t *testing.T) {
+	for _, content := range []string{"", "   ", "not-a-number", "-5", "12.5"} {
+		t.Run("content="+content, func(t *testing.T) {
 			stateDir := t.TempDir()
-			path := filepath.Join(stateDir, sequenceFileName)
-			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
-				t.Fatalf("writing the sequence file fixture: %v", err)
+			if err := os.WriteFile(filepath.Join(stateDir, sequenceFileName), []byte(content), 0o600); err != nil {
+				t.Fatalf("seed the damaged sequence file: %v", err)
 			}
-			client, err := NewClient(ClientOptions{
-				BackendURL: "http://127.0.0.1:1",
-				HostID:     testHostID,
-				Token:      testToken,
-				StateDir:   stateDir,
-				Logger:     discardLogger(),
-			})
-			if err == nil {
-				t.Fatalf("NewClient silently reset a corrupt sequence file")
+			logs := &syncBuffer{}
+			ts := newTestServer(t, acceptAll)
+			rep := newTestReporter(t, ts, stateDir, withLogger(logs))
+
+			if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+				t.Fatalf("Report: %v", err)
 			}
-			if client != nil {
-				t.Errorf("NewClient returned a client alongside the error")
+			if got := ts.sequences(); len(got) != 1 || got[0] != 1 {
+				t.Errorf("sequences after a damaged counter = %v, want [1]", got)
 			}
-			if !strings.Contains(err.Error(), path) {
-				t.Errorf("error = %q, want it to name %q", err, path)
+			if !strings.Contains(logs.String(), "restarts at 1") {
+				t.Errorf("the damaged counter was not logged at Warn: %s", logs.String())
 			}
 		})
 	}
 }
 
-func TestTransientStatusesSpoolTheReport(t *testing.T) {
-	for _, tc := range []struct {
-		status int
-		code   string
-	}{
-		{http.StatusTooManyRequests, "rate_limited"},
-		{http.StatusInternalServerError, "internal_error"},
-		{http.StatusBadGateway, "bad_gateway"},
-		{http.StatusServiceUnavailable, "storage_unavailable"},
-		{http.StatusGatewayTimeout, "gateway_timeout"},
+func TestRejectedReportsAreNeverSpooledOrRetried(t *testing.T) {
+	for _, status := range []int{
+		http.StatusBadRequest,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusConflict,
+		http.StatusRequestEntityTooLarge,
+		http.StatusUnprocessableEntity,
+		http.StatusTooManyRequests,
 	} {
-		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
-			srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-				writeEnvelope(w, tc.status, tc.code, "the control plane cannot take the report now")
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+				writeEnvelope(w, status, "refused", "the control plane refused the report")
 			})
-			client := newTestClient(t, srv, t.TempDir(), nil)
-			result, err := client.Report(context.Background(), testSnapshot())
+			rep := newTestReporter(t, ts, "", nil)
+
+			result, err := rep.Report(context.Background(), testSnapshot())
 			if err != nil {
-				t.Fatalf("Report(%d): %v", tc.status, err)
+				t.Fatalf("a rejected report returned an error: %v", err)
 			}
-			if result != (Result{Spooled: true}) {
-				t.Errorf("Result = %+v, want Spooled", result)
+			if result.Outcome != OutcomeRejected {
+				t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeRejected)
 			}
-			if got := client.spool.Len(); got != 1 {
-				t.Errorf("spooled records = %d, want 1", got)
+			if result.StatusCode != status {
+				t.Errorf("status = %d, want %d", result.StatusCode, status)
 			}
-		})
-	}
-}
-
-func TestUnreachableBackendSpoolsTheReport(t *testing.T) {
-	srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-		writeJSON(w, http.StatusAccepted, acceptedBody)
-	})
-	client := newTestClient(t, srv, t.TempDir(), nil)
-	srv.srv.Close()
-	result, err := client.Report(context.Background(), testSnapshot())
-	if err != nil {
-		t.Fatalf("Report against an unreachable backend: %v", err)
-	}
-	if result != (Result{Spooled: true}) {
-		t.Errorf("Result = %+v, want Spooled", result)
-	}
-	if got := client.spool.Len(); got != 1 {
-		t.Errorf("spooled records = %d, want 1", got)
-	}
-}
-
-func TestSpooledReportsReplayOldestFirstAfterAcceptance(t *testing.T) {
-	srv := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
-		if call <= 2 {
-			writeEnvelope(w, http.StatusServiceUnavailable, "storage_unavailable", "influxdb is unavailable")
-			return
-		}
-		writeJSON(w, http.StatusAccepted, acceptedBody)
-	})
-	client := newTestClient(t, srv, t.TempDir(), nil)
-
-	for i := 1; i <= 2; i++ {
-		result, err := client.Report(context.Background(), testSnapshot())
-		if err != nil {
-			t.Fatalf("Report %d: %v", i, err)
-		}
-		if result != (Result{Spooled: true}) {
-			t.Errorf("Report %d Result = %+v, want Spooled", i, result)
-		}
-	}
-	if got := client.spool.Len(); got != 2 {
-		t.Fatalf("spooled records = %d, want 2", got)
-	}
-
-	result, err := client.Report(context.Background(), testSnapshot())
-	if err != nil {
-		t.Fatalf("Report 3: %v", err)
-	}
-	if result != (Result{Accepted: true}) {
-		t.Errorf("Report 3 Result = %+v, want Accepted", result)
-	}
-	if got := client.spool.Len(); got != 0 {
-		t.Errorf("spooled records after the flush = %d, want 0", got)
-	}
-
-	requests := srv.recorded()
-	if len(requests) != 5 {
-		t.Fatalf("requests = %d, want 5 (two spooled, the live report, two replayed)", len(requests))
-	}
-	sequences := make([]int64, 0, len(requests))
-	for _, req := range requests {
-		sequences = append(sequences, decodeReport[int64](t, req, "sequence"))
-	}
-	if want := []int64{1, 2, 3, 1, 2}; !reflect.DeepEqual(sequences, want) {
-		t.Errorf("request sequences = %v, want %v", sequences, want)
-	}
-	if !bytes.Equal(requests[3].body, requests[0].body) {
-		t.Errorf("replayed report is not byte-identical to the spooled one:\n got %s\nwant %s",
-			requests[3].body, requests[0].body)
-	}
-	if !bytes.Equal(requests[4].body, requests[1].body) {
-		t.Errorf("second replayed report is not byte-identical to the spooled one:\n got %s\nwant %s",
-			requests[4].body, requests[1].body)
-	}
-}
-
-func TestMaxDrainBoundsTheReplay(t *testing.T) {
-	srv := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
-		if call <= 2 {
-			writeEnvelope(w, http.StatusServiceUnavailable, "storage_unavailable", "influxdb is unavailable")
-			return
-		}
-		writeJSON(w, http.StatusAccepted, acceptedBody)
-	})
-	client := newTestClient(t, srv, t.TempDir(), func(o *ClientOptions) { o.MaxDrain = 1 })
-
-	for i := 1; i <= 2; i++ {
-		if _, err := client.Report(context.Background(), testSnapshot()); err != nil {
-			t.Fatalf("Report %d: %v", i, err)
-		}
-	}
-	if _, err := client.Report(context.Background(), testSnapshot()); err != nil {
-		t.Fatalf("Report 3: %v", err)
-	}
-	if got := client.spool.Len(); got != 1 {
-		t.Errorf("spooled records after one bounded flush = %d, want 1", got)
-	}
-	if got := len(srv.recorded()); got != 4 {
-		t.Errorf("requests after one bounded flush = %d, want 4 (two spooled, live, one replay)", got)
-	}
-
-	if _, err := client.Report(context.Background(), testSnapshot()); err != nil {
-		t.Fatalf("Report 4: %v", err)
-	}
-	if got := client.spool.Len(); got != 0 {
-		t.Errorf("spooled records after the second flush = %d, want 0", got)
-	}
-	requests := srv.recorded()
-	sequences := make([]int64, 0, len(requests))
-	for _, req := range requests {
-		sequences = append(sequences, decodeReport[int64](t, req, "sequence"))
-	}
-	if want := []int64{1, 2, 3, 1, 4, 2}; !reflect.DeepEqual(sequences, want) {
-		t.Errorf("request sequences = %v, want %v", sequences, want)
-	}
-}
-
-func TestSpoolReplayStopsAtTheFirstTransientFailure(t *testing.T) {
-	srv := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
-		switch call {
-		case 1, 2: // the two reports that fill the spool
-			writeEnvelope(w, http.StatusServiceUnavailable, "storage_unavailable", "influxdb is unavailable")
-		case 3: // the live report is accepted
-			writeJSON(w, http.StatusAccepted, acceptedBody)
-		case 4: // the oldest spooled report replays
-			writeJSON(w, http.StatusAccepted, acceptedBody)
-		default: // the next one meets the outage again
-			writeEnvelope(w, http.StatusServiceUnavailable, "storage_unavailable", "influxdb is unavailable")
-		}
-	})
-	client := newTestClient(t, srv, t.TempDir(), nil)
-	for i := 1; i <= 2; i++ {
-		if _, err := client.Report(context.Background(), testSnapshot()); err != nil {
-			t.Fatalf("Report %d: %v", i, err)
-		}
-	}
-	result, err := client.Report(context.Background(), testSnapshot())
-	if err != nil {
-		t.Fatalf("Report 3: %v", err)
-	}
-	if result != (Result{Accepted: true}) {
-		t.Errorf("Report 3 Result = %+v, want Accepted", result)
-	}
-	if got := len(srv.recorded()); got != 5 {
-		t.Errorf("requests = %d, want 5 (the flush stops at the failed replay)", got)
-	}
-	if got := client.spool.Len(); got != 1 {
-		t.Errorf("spooled records = %d, want 1 (the report that failed stays queued)", got)
-	}
-}
-
-func TestPermanentlyRejectedSpooledReportIsDropped(t *testing.T) {
-	srv := newTestServer(t, func(w http.ResponseWriter, call int, req recordedRequest) {
-		if call == 1 {
-			writeEnvelope(w, http.StatusServiceUnavailable, "storage_unavailable", "influxdb is unavailable")
-			return
-		}
-		if sequence := decodeReport[int64](t, req, "sequence"); sequence == 1 {
-			writeEnvelope(w, http.StatusUnprocessableEntity, "validation_error", "sample rejected by the store")
-			return
-		}
-		writeJSON(w, http.StatusAccepted, acceptedBody)
-	})
-	client := newTestClient(t, srv, t.TempDir(), nil)
-	if _, err := client.Report(context.Background(), testSnapshot()); err != nil {
-		t.Fatalf("Report 1: %v", err)
-	}
-	result, err := client.Report(context.Background(), testSnapshot())
-	if err == nil {
-		t.Fatalf("Report 2 returned no error although the spooled report was refused permanently")
-	}
-	if !result.Accepted {
-		t.Errorf("Result = %+v, want Accepted for the live report", result)
-	}
-	for _, want := range []string{"422", "validation_error"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error = %q, want it to contain %q", err, want)
-		}
-	}
-	if got := client.spool.Len(); got != 0 {
-		t.Errorf("spooled records = %d, want 0: a permanently rejected report must not stay queued", got)
-	}
-}
-
-func TestSpoolReplayAuthRefusalKeepsTheQueue(t *testing.T) {
-	srv := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
-		switch call {
-		case 1:
-			writeEnvelope(w, http.StatusServiceUnavailable, "storage_unavailable", "influxdb is unavailable")
-		case 2:
-			writeJSON(w, http.StatusAccepted, acceptedBody)
-		default:
-			writeEnvelope(w, http.StatusUnauthorized, "unauthorized", "agent authentication failed")
-		}
-	})
-	client := newTestClient(t, srv, t.TempDir(), nil)
-	if _, err := client.Report(context.Background(), testSnapshot()); err != nil {
-		t.Fatalf("Report 1: %v", err)
-	}
-	result, err := client.Report(context.Background(), testSnapshot())
-	if err == nil {
-		t.Fatalf("Report 2 returned no error although the replayed report was refused")
-	}
-	if !result.Accepted {
-		t.Errorf("Result = %+v, want Accepted for the live report", result)
-	}
-	for _, want := range []string{"401", "unauthorized"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error = %q, want it to contain %q", err, want)
-		}
-	}
-	if strings.Contains(err.Error(), testToken) {
-		t.Errorf("error = %q, must not contain the agent token", err)
-	}
-	if got := client.spool.Len(); got != 1 {
-		t.Errorf("spooled records = %d, want 1: an authentication refusal must not drop the queue", got)
-	}
-}
-
-// measureSpooledRecord returns the exact number of bytes the spool stores for
-// one report of snap, by letting a throwaway client spool it once against a
-// server that answers 503 and reading the records file's size. It is how a test
-// caps the spool at exactly one record without hard-coding the payload's size.
-func measureSpooledRecord(t *testing.T, snap collector.Snapshot) int64 {
-	t.Helper()
-	srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-		writeEnvelope(w, http.StatusServiceUnavailable, "storage_unavailable", "influxdb is unavailable")
-	})
-	stateDir := t.TempDir()
-	client := newTestClient(t, srv, stateDir, nil)
-	if _, err := client.Report(context.Background(), snap); err != nil {
-		t.Fatalf("measuring a spooled report: %v", err)
-	}
-	info, err := os.Stat(filepath.Join(stateDir, spoolRecordsFile))
-	if err != nil {
-		t.Fatalf("statting the spool records file: %v", err)
-	}
-	return info.Size()
-}
-
-func TestSpoolCapDropIsReportedThenCleared(t *testing.T) {
-	snap := testSnapshot()
-	recordBytes := measureSpooledRecord(t, snap)
-
-	srv := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
-		if call <= 2 {
-			writeEnvelope(w, http.StatusServiceUnavailable, "storage_unavailable", "influxdb is unavailable")
-			return
-		}
-		writeJSON(w, http.StatusAccepted, acceptedBody)
-	})
-	// A spool capped at exactly one record drops the oldest report when the
-	// second one arrives.
-	client := newTestClient(t, srv, t.TempDir(), func(o *ClientOptions) {
-		o.SpoolMaxBytes = recordBytes
-	})
-
-	for i := 1; i <= 2; i++ {
-		result, err := client.Report(context.Background(), snap)
-		if err != nil {
-			t.Fatalf("Report %d: %v", i, err)
-		}
-		if result != (Result{Spooled: true}) {
-			t.Fatalf("Report %d Result = %+v, want Spooled", i, result)
-		}
-	}
-	if got := client.spool.Len(); got != 1 {
-		t.Fatalf("spooled records = %d, want 1: the second report should have dropped the first", got)
-	}
-	if got := client.spool.PendingDropped(); got != 1 {
-		t.Fatalf("pending dropped = %d, want 1", got)
-	}
-
-	result, err := client.Report(context.Background(), snap)
-	if err != nil {
-		t.Fatalf("Report 3: %v", err)
-	}
-	if result != (Result{Accepted: true}) {
-		t.Errorf("Report 3 Result = %+v, want Accepted", result)
-	}
-	requests := srv.recorded()
-	if len(requests) != 4 {
-		t.Fatalf("requests = %d, want 4 (two spooled, the live report, the surviving record)", len(requests))
-	}
-	if got := decodeReport[int64](t, requests[2], "spool_dropped"); got != 1 {
-		t.Errorf("live report spool_dropped = %d, want 1", got)
-	}
-	if got := decodeReport[int64](t, requests[3], "sequence"); got != 2 {
-		t.Errorf("replayed record sequence = %d, want 2: the surviving record is the second report", got)
-	}
-	if got := client.spool.PendingDropped(); got != 0 {
-		t.Errorf("pending dropped after the accepted report = %d, want 0", got)
-	}
-
-	if _, err := client.Report(context.Background(), snap); err != nil {
-		t.Fatalf("Report 4: %v", err)
-	}
-	requests = srv.recorded()
-	last := requests[len(requests)-1]
-	if _, present := last.report["spool_dropped"]; present {
-		t.Errorf("spool_dropped was reported again after it had been acknowledged: %s", last.body)
-	}
-}
-
-func TestRejectedReportIsNotSpooled(t *testing.T) {
-	srv := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
-		if call == 1 {
-			writeEnvelope(w, http.StatusUnprocessableEntity, "validation_error", "sample was rejected by the store")
-			return
-		}
-		writeJSON(w, http.StatusAccepted, acceptedBody)
-	})
-	client := newTestClient(t, srv, t.TempDir(), nil)
-	result, err := client.Report(context.Background(), testSnapshot())
-	if err == nil {
-		t.Fatalf("Report returned no error for a 422 rejection")
-	}
-	if result != (Result{Rejected: true}) {
-		t.Errorf("Result = %+v, want Rejected", result)
-	}
-	for _, want := range []string{"422", "validation_error", "sample was rejected by the store"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error = %q, want it to contain %q", err, want)
-		}
-	}
-	if got := client.spool.Len(); got != 0 {
-		t.Errorf("spooled records after a rejection = %d, want 0", got)
-	}
-
-	// The rejected sequence is not reused: the next report carries the next one.
-	result, err = client.Report(context.Background(), testSnapshot())
-	if err != nil {
-		t.Fatalf("Report 2: %v", err)
-	}
-	if !result.Accepted {
-		t.Errorf("Report 2 Result = %+v, want Accepted", result)
-	}
-	requests := srv.recorded()
-	if got := decodeReport[int64](t, requests[1], "sequence"); got != 2 {
-		t.Errorf("second report sequence = %d, want 2", got)
-	}
-}
-
-func TestAuthenticationRefusalIsNotSpooled(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		status int
-		code   string
-	}{
-		{"unauthorized", http.StatusUnauthorized, "unauthorized"},
-		{"forbidden", http.StatusForbidden, "forbidden"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-				writeEnvelope(w, tc.status, tc.code, "agent authentication failed")
-			})
-			client := newTestClient(t, srv, t.TempDir(), nil)
-			result, err := client.Report(context.Background(), testSnapshot())
-			if err == nil {
-				t.Fatalf("Report returned no error for HTTP %d", tc.status)
+			if result.Spooled {
+				t.Errorf("a permanently rejected report was spooled")
 			}
-			if result != (Result{}) {
-				t.Errorf("Result = %+v, want the zero Result", result)
+			if got := len(ts.recorded()); got != 1 {
+				t.Errorf("the server saw %d requests, want 1 (a rejection is never retried)", got)
 			}
-			if !strings.Contains(err.Error(), strconv.Itoa(tc.status)) {
-				t.Errorf("error = %q, want it to name the status %d", err, tc.status)
-			}
-			if !strings.Contains(err.Error(), tc.code) {
-				t.Errorf("error = %q, want it to name the error code %q", err, tc.code)
-			}
-			if strings.Contains(err.Error(), testToken) {
-				t.Errorf("error = %q, must not contain the agent token", err)
-			}
-			if got := client.spool.Len(); got != 0 {
-				t.Errorf("spooled records after an authentication refusal = %d, want 0", got)
+			if got := rep.spool.Len(); got != 0 {
+				t.Errorf("the spool holds %d records after a rejection, want 0", got)
 			}
 		})
 	}
 }
 
-func TestTokenNeverAppearsInLogsOrErrors(t *testing.T) {
-	var logged bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	// A control-plane message that echoes the credential the agent sent: the
-	// redaction filter has to catch it before it reaches a log line or a
-	// returned error (AAP §0.14.1).
-	srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-		writeEnvelope(w, http.StatusUnprocessableEntity, "validation_error", "rejected credential "+testToken)
+func TestAnUnexpectedRedirectIsRejected(t *testing.T) {
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		w.WriteHeader(http.StatusFound)
 	})
-	client := newTestClient(t, srv, t.TempDir(), func(o *ClientOptions) { o.Logger = logger })
-	_, err := client.Report(context.Background(), testSnapshot())
-	if err == nil {
-		t.Fatalf("Report returned no error for a 422 rejection")
+	rep := newTestReporter(t, ts, "", nil)
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report: %v", err)
 	}
-	if strings.Contains(err.Error(), testToken) {
-		t.Errorf("the returned error carries the agent token: %q", err)
+	if result.Outcome != OutcomeRejected {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeRejected)
 	}
-	if strings.Contains(logged.String(), testToken) {
-		t.Errorf("the debug log carries the agent token: %s", logged.String())
+	if result.Spooled {
+		t.Errorf("an unexpected 3xx was spooled")
 	}
-	if !strings.Contains(err.Error(), "validation_error") {
-		t.Errorf("error = %q, want it to keep the error code", err)
-	}
-	if logged.Len() == 0 {
-		t.Errorf("the client logged nothing at debug level")
+	if got := len(ts.recorded()); got != 1 {
+		t.Errorf("the server saw %d requests, want 1", got)
 	}
 }
 
-func TestClockOffsetIsSmoothedAndStampedOnTheNextReport(t *testing.T) {
-	// The backend clock runs four seconds ahead of the host clock. The smoothed
-	// offset is an integer exponential moving average starting from zero:
-	//   0 + (4000-0)/4 = 1000, then 1000 + (4000-1000)/4 = 1750.
-	skew := 4 * time.Second
-	srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-		w.Header().Set("Date", testNow().Add(skew).Format(http.TimeFormat))
-		writeJSON(w, http.StatusAccepted, acceptedBody)
+func TestRateLimitIsRejectedAndLogsRetryAfter(t *testing.T) {
+	logs := &syncBuffer{}
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		w.Header().Set("Retry-After", "30")
+		writeEnvelope(w, http.StatusTooManyRequests, "rate_limited", "the ingest limit of 10 per minute is exhausted")
 	})
-	client := newTestClient(t, srv, t.TempDir(), nil)
-	for i, want := range []int64{0, 1000, 1750} {
-		if _, err := client.Report(context.Background(), testSnapshot()); err != nil {
-			t.Fatalf("Report %d: %v", i+1, err)
-		}
-		requests := srv.recorded()
-		if got := decodeReport[int64](t, requests[i], "clock_offset_ms"); got != want {
-			t.Errorf("report %d clock_offset_ms = %d, want %d", i+1, got, want)
-		}
+	rep := newTestReporter(t, ts, "", withLogger(logs))
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if result.Outcome != OutcomeRejected {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeRejected)
+	}
+	if result.Spooled {
+		t.Errorf("a 429 was spooled; the rate ceiling is a misconfiguration, not load")
+	}
+	out := logs.String()
+	if !strings.Contains(out, "retry_after=30s") {
+		t.Errorf("the Retry-After value is missing from the log: %s", out)
+	}
+	if !strings.Contains(out, "rate_limited") {
+		t.Errorf("the control plane's error code is missing from the log: %s", out)
 	}
 }
 
-func TestMissingOrUnparsableDateKeepsThePreviousOffset(t *testing.T) {
-	srv := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
-		switch call {
-		case 1:
-			w.Header().Set("Date", testNow().Add(4*time.Second).Format(http.TimeFormat))
-		case 2:
-			// A nil Date value suppresses the header entirely.
-			w.Header()["Date"] = nil
-		default:
-			w.Header().Set("Date", "not-a-date")
-		}
-		writeJSON(w, http.StatusAccepted, acceptedBody)
+func TestAuthenticationFailureIsNeverSpooled(t *testing.T) {
+	logs := &syncBuffer{}
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		writeEnvelope(w, http.StatusUnauthorized, "unauthorized", "unknown agent token")
 	})
-	client := newTestClient(t, srv, t.TempDir(), nil)
-	for i := 0; i < 4; i++ {
-		if _, err := client.Report(context.Background(), testSnapshot()); err != nil {
+	rep := newTestReporter(t, ts, "", withLogger(logs))
+
+	for i := 0; i < 2; i++ {
+		result, err := rep.Report(context.Background(), testSnapshot())
+		if err != nil {
 			t.Fatalf("Report %d: %v", i+1, err)
 		}
-	}
-	requests := srv.recorded()
-	for i, want := range []int64{0, 1000, 1000, 1000} {
-		if got := decodeReport[int64](t, requests[i], "clock_offset_ms"); got != want {
-			t.Errorf("report %d clock_offset_ms = %d, want %d", i+1, got, want)
+		if result.Outcome != OutcomeAuthFailure {
+			t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeAuthFailure)
 		}
+		if result.Spooled {
+			t.Errorf("a refused credential spooled the report")
+		}
+		if got := rep.spool.Len(); got != 0 {
+			t.Errorf("the spool holds %d records after an auth refusal, want 0", got)
+		}
+	}
+	if got := len(ts.recorded()); got != 2 {
+		t.Errorf("the server saw %d requests, want 2 (one per report, never retried)", got)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "rotate it in the dashboard") {
+		t.Errorf("the auth refusal was not logged with its remedy: %s", out)
+	}
+	if !strings.Contains(out, testHostID) {
+		t.Errorf("the auth refusal was not logged with the host id: %s", out)
+	}
+	if strings.Contains(out, testToken) {
+		t.Errorf("the agent token reached the log: %s", out)
 	}
 }
 
 func TestPartialFailureIsRetriedOnceThenSpooled(t *testing.T) {
-	const partialBody = `{"accepted":false,"duplicate":false,"error":"evaluation did not finish"}`
-
-	t.Run("the retry is accepted", func(t *testing.T) {
-		srv := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
-			if call == 1 {
-				writeJSON(w, http.StatusAccepted, partialBody)
-				return
-			}
-			writeJSON(w, http.StatusAccepted, acceptedBody)
-		})
-		client := newTestClient(t, srv, t.TempDir(), nil)
-		result, err := client.Report(context.Background(), testSnapshot())
-		if err != nil {
-			t.Fatalf("Report: %v", err)
-		}
-		if result != (Result{Accepted: true}) {
-			t.Errorf("Result = %+v, want Accepted", result)
-		}
-		requests := srv.recorded()
-		if len(requests) != 2 {
-			t.Fatalf("requests = %d, want 2 (the attempt and its one retry)", len(requests))
-		}
-		if !bytes.Equal(requests[0].body, requests[1].body) {
-			t.Errorf("the retry did not resend the same report:\n got %s\nwant %s", requests[1].body, requests[0].body)
-		}
-		if got := decodeReport[int64](t, requests[1], "sequence"); got != 1 {
-			t.Errorf("retried sequence = %d, want 1", got)
-		}
-		if got := client.spool.Len(); got != 0 {
-			t.Errorf("spooled records = %d, want 0", got)
-		}
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		writeJSON(w, http.StatusAccepted,
+			`{"accepted":false,"duplicate":false,"error":{"code":"partial","message":"evaluation deferred"}}`)
 	})
+	rep := newTestReporter(t, ts, "", nil)
 
-	t.Run("the retry is partial too", func(t *testing.T) {
-		srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-			writeJSON(w, http.StatusAccepted, partialBody)
-		})
-		client := newTestClient(t, srv, t.TempDir(), nil)
-		result, err := client.Report(context.Background(), testSnapshot())
-		if err != nil {
-			t.Fatalf("Report: %v", err)
-		}
-		if result != (Result{Spooled: true}) {
-			t.Errorf("Result = %+v, want Spooled", result)
-		}
-		if got := len(srv.recorded()); got != 2 {
-			t.Errorf("requests = %d, want 2 (one attempt and one retry)", got)
-		}
-		if got := client.spool.Len(); got != 1 {
-			t.Errorf("spooled records = %d, want 1", got)
-		}
-	})
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if result.Outcome != OutcomePartial {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomePartial)
+	}
+	if result.Attempts != 2 {
+		t.Errorf("attempts = %d, want 2 (one retry)", result.Attempts)
+	}
+	if !result.Spooled {
+		t.Errorf("a report that is still partial after its retry was not spooled")
+	}
+	if got := len(ts.recorded()); got != 2 {
+		t.Errorf("the server saw %d requests, want 2", got)
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Errorf("the spool holds %d records, want 1", got)
+	}
 }
 
-func TestUnreadableAcknowledgementIsAnError(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		body string
-	}{
-		{"not JSON", "<html>accepted</html>"},
-		{"not an object", `["accepted"]`},
-		{"missing duplicate", `{"accepted":true}`},
-		{"missing accepted", `{"duplicate":false}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-				writeJSON(w, http.StatusAccepted, tc.body)
+func TestPartialFailureThatRecoversOnTheRetryIsAccepted(t *testing.T) {
+	ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
+		if call == 1 {
+			writeJSON(w, http.StatusAccepted, `{"accepted":false,"duplicate":false,"error":"try again"}`)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, acceptedBody)
+	})
+	rep := newTestReporter(t, ts, "", nil)
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if result.Outcome != OutcomeAccepted {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeAccepted)
+	}
+	if result.Attempts != 2 {
+		t.Errorf("attempts = %d, want 2", result.Attempts)
+	}
+	if result.Spooled {
+		t.Errorf("a report accepted on its retry was spooled")
+	}
+	if got := rep.spool.Len(); got != 0 {
+		t.Errorf("the spool holds %d records, want 0", got)
+	}
+}
+
+func TestPartialFailureRefusedOnTheRetryIsRejected(t *testing.T) {
+	ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
+		if call == 1 {
+			writeJSON(w, http.StatusAccepted, `{"accepted":false,"duplicate":false,"error":"try again"}`)
+			return
+		}
+		writeEnvelope(w, http.StatusBadRequest, "validation_error", "the report does not validate")
+	})
+	rep := newTestReporter(t, ts, "", nil)
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if result.Outcome != OutcomeRejected {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeRejected)
+	}
+	if result.Spooled {
+		t.Errorf("a report refused on its retry was spooled")
+	}
+	if got := rep.spool.Len(); got != 0 {
+		t.Errorf("the spool holds %d records, want 0", got)
+	}
+}
+
+func TestServerErrorSpoolsAndTheRetryKeepsItsSequence(t *testing.T) {
+	ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
+		if call == 1 {
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the time-series store is down")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, acceptedBody)
+	})
+	rep := newTestReporter(t, ts, "", nil)
+
+	first, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("first Report: %v", err)
+	}
+	if first.Outcome != OutcomeServerError {
+		t.Errorf("outcome = %q, want %q", first.Outcome, OutcomeServerError)
+	}
+	if first.StatusCode != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", first.StatusCode)
+	}
+	if !first.Spooled {
+		t.Errorf("a 5xx did not spool the report")
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Errorf("the spool holds %d records, want 1", got)
+	}
+
+	second, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("second Report: %v", err)
+	}
+	if second.Outcome != OutcomeAccepted {
+		t.Errorf("second outcome = %q, want %q", second.Outcome, OutcomeAccepted)
+	}
+	if second.Spooled {
+		t.Errorf("the second report was spooled although the backend accepted")
+	}
+	if got := rep.spool.Len(); got != 0 {
+		t.Errorf("the spool holds %d records after recovery, want 0", got)
+	}
+
+	// The 5xx report reached the backend on the retry with its original
+	// sequence number, byte for byte.
+	recs := ts.recorded()
+	if len(recs) != 3 {
+		t.Fatalf("the server saw %d requests, want 3 (the failed one, its retry, the live report)", len(recs))
+	}
+	if got := ts.sequences(); got[0] != 1 || got[1] != 1 || got[2] != 2 {
+		t.Errorf("sequences = %v, want [1 1 2]: the retry must carry the original sequence", got)
+	}
+	if !bytes.Equal(recs[0].body, recs[1].body) {
+		t.Errorf("the spooled report was re-stamped before its retry:\n first: %s\n retry: %s", recs[0].body, recs[1].body)
+	}
+}
+
+func TestUnreachableBackendSpoolsTheReport(t *testing.T) {
+	ts := newTestServer(t, acceptAll)
+	backendURL := ts.srv.URL
+	ts.srv.Close()
+
+	cfg := &config.Config{BackendURL: backendURL, HostID: testHostID, StateDir: t.TempDir()}
+	rep, err := New(cfg, Options{
+		Token:        testToken,
+		AgentVersion: testAgentVersion,
+		Logger:       discardLogger(),
+		Now:          testNow,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rep.Close() })
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("an unreachable backend returned an error: %v", err)
+	}
+	if result.Outcome != OutcomeUnreachable {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeUnreachable)
+	}
+	if result.StatusCode != 0 {
+		t.Errorf("status = %d, want 0 when no response arrived", result.StatusCode)
+	}
+	if !result.Spooled {
+		t.Errorf("an unreachable backend did not spool the report")
+	}
+	if result.Attempts != 1 {
+		t.Errorf("attempts = %d, want 1", result.Attempts)
+	}
+	if result.Latency <= 0 {
+		t.Errorf("latency = %v, want a positive duration", result.Latency)
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Errorf("the spool holds %d records, want 1", got)
+	}
+}
+
+func TestCancelledContextSpoolsTheReport(t *testing.T) {
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		time.Sleep(150 * time.Millisecond)
+		writeJSON(w, http.StatusAccepted, acceptedBody)
+	})
+	rep := newTestReporter(t, ts, "", nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	result, err := rep.Report(ctx, testSnapshot())
+	if err != nil {
+		t.Fatalf("a cancelled report returned an error: %v", err)
+	}
+	if result.Outcome != OutcomeUnreachable {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeUnreachable)
+	}
+	if result.StatusCode != 0 {
+		t.Errorf("status = %d, want 0", result.StatusCode)
+	}
+	if !result.Spooled {
+		t.Errorf("a cancelled report was discarded rather than spooled")
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Errorf("the spool holds %d records, want 1", got)
+	}
+}
+
+func TestUnreadableAcknowledgementIsTreatedAsAccepted(t *testing.T) {
+	for _, body := range []string{"not json at all", "", "null", "{}"} {
+		t.Run("body="+body, func(t *testing.T) {
+			logs := &syncBuffer{}
+			ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+				writeJSON(w, http.StatusAccepted, body)
 			})
-			client := newTestClient(t, srv, t.TempDir(), nil)
-			result, err := client.Report(context.Background(), testSnapshot())
-			if err == nil {
-				t.Fatalf("Report returned no error for the 202 body %q", tc.body)
+			rep := newTestReporter(t, ts, "", withLogger(logs))
+
+			result, err := rep.Report(context.Background(), testSnapshot())
+			if err != nil {
+				t.Fatalf("Report: %v", err)
 			}
-			if result != (Result{}) {
-				t.Errorf("Result = %+v, want the zero Result", result)
+			if result.Outcome != OutcomeAccepted {
+				t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeAccepted)
 			}
-			if got := client.spool.Len(); got != 0 {
-				t.Errorf("spooled records = %d, want 0", got)
+			if result.Spooled {
+				t.Errorf("a 2xx whose body could not be read spooled the report")
+			}
+			if !strings.Contains(logs.String(), "could not be decoded") {
+				t.Errorf("the unreadable acknowledgement was not logged at Warn: %s", logs.String())
 			}
 		})
+	}
+}
+
+func TestClockOffsetIsInitialisedExactlyThenSmoothed(t *testing.T) {
+	// The Date header is what the control plane answered with; each response is
+	// a different distance from the host clock.
+	skew := []time.Duration{2 * time.Second, 3 * time.Second, -7 * time.Second}
+	ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
+		if call <= len(skew) {
+			w.Header().Set("Date", testNow().Add(skew[call-1]).Format(http.TimeFormat))
+		}
+		writeJSON(w, http.StatusAccepted, acceptedBody)
+	})
+	rep := newTestReporter(t, ts, "", nil)
+
+	first, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("first Report: %v", err)
+	}
+	if first.ClockOffsetMS != 2000 {
+		t.Errorf("first offset = %d ms, want the exact sample 2000", first.ClockOffsetMS)
+	}
+
+	second, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("second Report: %v", err)
+	}
+	if second.ClockOffsetMS != 2250 {
+		t.Errorf("second offset = %d ms, want 2250 (2000 + a quarter of the 1000 ms change)", second.ClockOffsetMS)
+	}
+
+	third, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("third Report: %v", err)
+	}
+	// 2250 + int64(0.25 * (-7000 - 2250)) = 2250 - 2312 = -62.
+	if third.ClockOffsetMS != -62 {
+		t.Errorf("third offset = %d ms, want -62", third.ClockOffsetMS)
+	}
+
+	// The offset reported by a call is the one the next payload carries.
+	last := ts.recorded()[2]
+	if got := decodeReport[int64](t, last, "clock_offset_ms"); got != 2250 {
+		t.Errorf("the third payload carried clock_offset_ms = %d, want 2250", got)
+	}
+}
+
+func TestClockOffsetIgnoresRefusalsAndUnreadableDates(t *testing.T) {
+	ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
+		switch call {
+		case 1:
+			// A refusal's Date header is not a clock sample.
+			w.Header().Set("Date", testNow().Add(5*time.Second).Format(http.TimeFormat))
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+		case 2:
+			w.Header().Set("Date", testNow().Add(9*time.Second).Format(http.TimeFormat))
+			writeJSON(w, http.StatusAccepted, acceptedBody)
+		default:
+			w.Header().Set("Date", "not-a-date")
+			writeJSON(w, http.StatusAccepted, acceptedBody)
+		}
+	})
+	rep := newTestReporter(t, ts, "", nil)
+
+	first, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("first Report: %v", err)
+	}
+	if first.ClockOffsetMS != 0 {
+		t.Errorf("offset = %d ms after a 500, want it untouched at 0", first.ClockOffsetMS)
+	}
+
+	second, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("second Report: %v", err)
+	}
+	if second.ClockOffsetMS != 9000 {
+		t.Errorf("offset = %d ms, want the exact first sample 9000", second.ClockOffsetMS)
+	}
+
+	third, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("third Report: %v", err)
+	}
+	if third.ClockOffsetMS != 9000 {
+		t.Errorf("offset = %d ms after an unreadable Date, want it untouched at 9000", third.ClockOffsetMS)
+	}
+}
+
+func TestParseBackendDateRejectsWhatItCannotRead(t *testing.T) {
+	if _, ok := parseBackendDate(""); ok {
+		t.Errorf("an empty Date header produced a sample")
+	}
+	if _, ok := parseBackendDate("not-a-date"); ok {
+		t.Errorf("an unparsable Date header produced a sample")
+	}
+	want := testNow().Add(3 * time.Second)
+	got, ok := parseBackendDate(want.Format(http.TimeFormat))
+	if !ok {
+		t.Fatalf("a well-formed Date header produced no sample")
+	}
+	if !got.Equal(want) {
+		t.Errorf("parsed Date = %v, want %v", got, want)
+	}
+}
+
+func TestClampOffsetBoundsTheStoredValue(t *testing.T) {
+	if got := clampOffset(clockOffsetLimitMS + 1); got != clockOffsetLimitMS {
+		t.Errorf("clampOffset above the ceiling = %d, want %d", got, clockOffsetLimitMS)
+	}
+	if got := clampOffset(-clockOffsetLimitMS - 1); got != -clockOffsetLimitMS {
+		t.Errorf("clampOffset below the floor = %d, want %d", got, -clockOffsetLimitMS)
+	}
+	if got := clampOffset(1234); got != 1234 {
+		t.Errorf("clampOffset of an in-range value = %d, want 1234", got)
+	}
+}
+
+func TestSpoolDroppedIsReportedOnceAndAcknowledged(t *testing.T) {
+	// Measure one stamped payload, so the spool cap below can be set to hold
+	// exactly one record and force a drop on the second append.
+	measure := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+	})
+	measured := newTestReporter(t, measure, "", nil)
+	if _, err := measured.Report(context.Background(), testSnapshot()); err != nil {
+		t.Fatalf("measuring Report: %v", err)
+	}
+	recordBytes := int64(len(measure.recorded()[0].body)) + 1 // payload plus its terminator
+
+	var mu sync.Mutex
+	accepting := false
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		mu.Lock()
+		up := accepting
+		mu.Unlock()
+		if !up {
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, acceptedBody)
+	})
+	rep := newTestReporter(t, ts, "", func(cfg *config.Config, _ *Options) {
+		cfg.SpoolMaxBytes = recordBytes + 8
+	})
+
+	for i := 0; i < 2; i++ {
+		result, err := rep.Report(context.Background(), testSnapshot())
+		if err != nil {
+			t.Fatalf("Report %d: %v", i+1, err)
+		}
+		if !result.Spooled {
+			t.Fatalf("Report %d was not spooled while the backend was down", i+1)
+		}
+	}
+	if got := rep.spool.PendingDropped(); got != 1 {
+		t.Fatalf("pending dropped = %d, want 1: the second append should have dropped the first", got)
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Fatalf("the spool holds %d records, want 1", got)
+	}
+
+	mu.Lock()
+	accepting = true
+	mu.Unlock()
+
+	third, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("third Report: %v", err)
+	}
+	if third.Outcome != OutcomeAccepted {
+		t.Fatalf("third outcome = %q, want %q", third.Outcome, OutcomeAccepted)
+	}
+	if third.Dropped != 1 {
+		t.Errorf("the accepted report carried %d drops, want 1", third.Dropped)
+	}
+	recs := ts.recorded()
+	live := recs[len(recs)-1]
+	if got := decodeReport[int64](t, live, "spool_dropped"); got != 1 {
+		t.Errorf("the accepted payload carried spool_dropped = %d, want 1", got)
+	}
+	if got := rep.spool.PendingDropped(); got != 0 {
+		t.Errorf("pending dropped = %d after the accepted report, want 0", got)
+	}
+
+	fourth, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("fourth Report: %v", err)
+	}
+	if fourth.Dropped != 0 {
+		t.Errorf("the next report carried %d drops, want 0", fourth.Dropped)
+	}
+	recs = ts.recorded()
+	after := recs[len(recs)-1]
+	if _, ok := after.report["spool_dropped"]; ok {
+		t.Errorf("the report after the acknowledgement still carries spool_dropped: %s", after.body)
+	}
+}
+
+func TestFlushDeliversOldestFirstUpToTheCyclesBound(t *testing.T) {
+	var mu sync.Mutex
+	accepting := false
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		mu.Lock()
+		up := accepting
+		mu.Unlock()
+		if !up {
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, acceptedBody)
+	})
+	rep := newTestReporter(t, ts, "", func(_ *config.Config, opts *Options) {
+		opts.MaxFlushPerCycle = 2
+	})
+
+	for i := 0; i < 3; i++ {
+		if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+			t.Fatalf("Report %d: %v", i+1, err)
+		}
+	}
+	if got := rep.spool.Len(); got != 3 {
+		t.Fatalf("the spool holds %d records while the backend is down, want 3", got)
+	}
+	before := len(ts.recorded())
+
+	mu.Lock()
+	accepting = true
+	mu.Unlock()
+
+	flushed, err := rep.Flush(context.Background())
+	if err != nil {
+		t.Fatalf("first Flush: %v", err)
+	}
+	if flushed != 2 {
+		t.Errorf("first Flush delivered %d records, want 2 (the cycle bound)", flushed)
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Errorf("the spool holds %d records after the first Flush, want 1", got)
+	}
+
+	flushed, err = rep.Flush(context.Background())
+	if err != nil {
+		t.Fatalf("second Flush: %v", err)
+	}
+	if flushed != 1 {
+		t.Errorf("second Flush delivered %d records, want 1", flushed)
+	}
+	if got := rep.spool.Len(); got != 0 {
+		t.Errorf("the spool holds %d records after the second Flush, want 0", got)
+	}
+
+	replayed := ts.sequences()[before:]
+	if len(replayed) != 3 || replayed[0] != 1 || replayed[1] != 2 || replayed[2] != 3 {
+		t.Errorf("replayed sequences = %v, want [1 2 3] oldest first", replayed)
+	}
+}
+
+func TestFlushStopsAtTheFirstFailureAndKeepsTheRest(t *testing.T) {
+	var mu sync.Mutex
+	state := "down"
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		mu.Lock()
+		current := state
+		if current == "half" {
+			state = "down"
+		}
+		mu.Unlock()
+		if current == "down" {
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, acceptedBody)
+	})
+	rep := newTestReporter(t, ts, "", nil)
+
+	for i := 0; i < 3; i++ {
+		if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+			t.Fatalf("Report %d: %v", i+1, err)
+		}
+	}
+	if got := rep.spool.Len(); got != 3 {
+		t.Fatalf("the spool holds %d records, want 3", got)
+	}
+
+	mu.Lock()
+	state = "half"
+	mu.Unlock()
+
+	flushed, err := rep.Flush(context.Background())
+	if err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if flushed != 1 {
+		t.Errorf("Flush delivered %d records, want 1 before the failure", flushed)
+	}
+	if got := rep.spool.Len(); got != 2 {
+		t.Errorf("the spool holds %d records, want the 2 it could not deliver", got)
+	}
+
+	mu.Lock()
+	state = "up"
+	mu.Unlock()
+
+	flushed, err = rep.Flush(context.Background())
+	if err != nil {
+		t.Fatalf("second Flush: %v", err)
+	}
+	if flushed != 2 {
+		t.Errorf("second Flush delivered %d records, want the 2 that were left", flushed)
+	}
+}
+
+func TestFlushDropsAPermanentlyRejectedRecord(t *testing.T) {
+	var mu sync.Mutex
+	state := "down"
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		mu.Lock()
+		current := state
+		mu.Unlock()
+		switch current {
+		case "down":
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+		case "reject":
+			writeEnvelope(w, http.StatusUnprocessableEntity, "validation_error", "the record does not validate")
+		default:
+			writeJSON(w, http.StatusAccepted, acceptedBody)
+		}
+	})
+	rep := newTestReporter(t, ts, "", nil)
+
+	if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Fatalf("the spool holds %d records, want 1", got)
+	}
+
+	mu.Lock()
+	state = "reject"
+	mu.Unlock()
+
+	flushed, err := rep.Flush(context.Background())
+	if err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if flushed != 0 {
+		t.Errorf("Flush reported %d delivered records, want 0", flushed)
+	}
+	if got := rep.spool.Len(); got != 0 {
+		t.Errorf("the spool holds %d records, want the rejected record dropped so it is never retried", got)
+	}
+
+	mu.Lock()
+	state = "up"
+	mu.Unlock()
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report after the drop: %v", err)
+	}
+	if result.Outcome != OutcomeAccepted {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeAccepted)
+	}
+}
+
+func TestFlushAuthRefusalKeepsTheQueueAndDoesNotSpoolTheLiveReport(t *testing.T) {
+	var mu sync.Mutex
+	state := "down"
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		mu.Lock()
+		current := state
+		mu.Unlock()
+		if current == "down" {
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+			return
+		}
+		writeEnvelope(w, http.StatusUnauthorized, "unauthorized", "the agent token was revoked")
+	})
+	rep := newTestReporter(t, ts, "", nil)
+
+	if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	before := len(ts.recorded())
+	if got := rep.spool.Len(); got != 1 {
+		t.Fatalf("the spool holds %d records, want 1", got)
+	}
+
+	mu.Lock()
+	state = "revoked"
+	mu.Unlock()
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if result.Outcome != OutcomeAuthFailure {
+		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeAuthFailure)
+	}
+	if result.Spooled {
+		t.Errorf("the live report was spooled behind a refused credential")
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Errorf("the spool holds %d records, want the queued one kept and the live report not appended", got)
+	}
+	if got := len(ts.recorded()) - before; got != 1 {
+		t.Errorf("the server saw %d requests after the refusal, want 1 (the flush; the live report is not attempted)", got)
+	}
+}
+
+func TestFlushOnAnEmptySpoolDoesNothing(t *testing.T) {
+	ts := newTestServer(t, acceptAll)
+	rep := newTestReporter(t, ts, "", nil)
+
+	flushed, err := rep.Flush(context.Background())
+	if err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if flushed != 0 {
+		t.Errorf("Flush of an empty spool reported %d", flushed)
+	}
+	if got := len(ts.recorded()); got != 0 {
+		t.Errorf("the server saw %d requests for an empty spool, want 0", got)
+	}
+}
+
+func TestReportReturnsAnErrorOnlyWhenTheReportCannotBeSpooled(t *testing.T) {
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+	})
+	rep := newTestReporter(t, ts, "", func(cfg *config.Config, _ *Options) {
+		// A spool smaller than one record cannot take a report at all.
+		cfg.SpoolMaxBytes = 1
+	})
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err == nil {
+		t.Fatal("Report succeeded although the report could be neither delivered nor spooled")
+	}
+	if !strings.Contains(err.Error(), "spool report sequence 1") {
+		t.Errorf("error = %q, want it to name the sequence it could not spool", err.Error())
+	}
+	if result != (Result{}) {
+		t.Errorf("a failed Report returned a Result: %+v", result)
+	}
+	if got := rep.spool.Len(); got != 0 {
+		t.Errorf("the spool holds %d records, want 0", got)
+	}
+}
+
+func TestReportFailsWhenTheSequenceCannotBePersisted(t *testing.T) {
+	ts := newTestServer(t, acceptAll)
+	rep := newTestReporter(t, ts, "", nil)
+
+	// Renaming the temporary file onto a directory fails, which is the state a
+	// report must not be sent from: reusing a sequence would read as a duplicate.
+	blocker := filepath.Join(rep.stateDir, sequenceFileName)
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatalf("create the blocker: %v", err)
+	}
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err == nil {
+		t.Fatal("Report succeeded although its sequence could not be persisted")
+	}
+	if result != (Result{}) {
+		t.Errorf("a failed Report returned a Result: %+v", result)
+	}
+	if got := len(ts.recorded()); got != 0 {
+		t.Errorf("the server saw %d requests, want 0: the report must not be sent without its sequence", got)
+	}
+	if got := rep.spool.Len(); got != 0 {
+		t.Errorf("the spool holds %d records, want 0: the report must not be spooled without its sequence", got)
+	}
+}
+
+func TestCloseIsIdempotentAndStopsFurtherUse(t *testing.T) {
+	ts := newTestServer(t, acceptAll)
+	rep := newTestReporter(t, ts, "", nil)
+
+	if err := rep.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := rep.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := rep.Report(context.Background(), testSnapshot()); err == nil {
+		t.Errorf("Report succeeded on a closed reporter")
+	}
+	if _, err := rep.Flush(context.Background()); err == nil {
+		t.Errorf("Flush succeeded on a closed reporter")
+	}
+	if got := len(ts.recorded()); got != 0 {
+		t.Errorf("a closed reporter sent %d requests, want 0", got)
+	}
+}
+
+func TestNilContextIsRejected(t *testing.T) {
+	ts := newTestServer(t, acceptAll)
+	rep := newTestReporter(t, ts, "", nil)
+
+	if _, err := rep.Report(nil, testSnapshot()); err == nil { //nolint:staticcheck // the nil context is the case under test
+		t.Errorf("Report accepted a nil context")
+	}
+	if _, err := rep.Flush(nil); err == nil { //nolint:staticcheck // the nil context is the case under test
+		t.Errorf("Flush accepted a nil context")
+	}
+}
+
+func TestConcurrentReportsNeverReuseASequence(t *testing.T) {
+	ts := newTestServer(t, acceptAll)
+	rep := newTestReporter(t, ts, "", nil)
+
+	const callers = 24
+	var wg sync.WaitGroup
+	failures := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+				failures <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Errorf("concurrent Report: %v", err)
+	}
+
+	seen := make(map[int64]int, callers)
+	for _, seq := range ts.sequences() {
+		seen[seq]++
+	}
+	if len(seen) != callers {
+		t.Errorf("the %d concurrent reports produced %d distinct sequences: %v", callers, len(seen), seen)
+	}
+	for seq, count := range seen {
+		if count != 1 {
+			t.Errorf("sequence %d was used %d times", seq, count)
+		}
+		if seq < 1 || seq > callers {
+			t.Errorf("sequence %d is outside 1..%d", seq, callers)
+		}
+	}
+}
+
+func TestTokenNeverReachesALogLineOrAnError(t *testing.T) {
+	logs := &syncBuffer{}
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		// A control plane (or a proxy in front of it) that echoes the header it
+		// was given must not be able to put the credential into the agent's log.
+		writeEnvelope(w, http.StatusUnauthorized, "unauthorized", "rejected credential: Bearer "+testToken)
+	})
+	rep := newTestReporter(t, ts, "", withLogger(logs))
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if result.Outcome != OutcomeAuthFailure {
+		t.Fatalf("outcome = %q, want %q", result.Outcome, OutcomeAuthFailure)
+	}
+	out := logs.String()
+	if strings.Contains(out, testToken) {
+		t.Fatalf("the agent token reached a log line: %s", out)
+	}
+	if !strings.Contains(out, "[redacted]") {
+		t.Errorf("the echoed credential was not redacted: %s", out)
+	}
+}
+
+func TestTruncatedResponseBodyIsUnreachable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("the test server does not support hijacking")
+			return
+		}
+		conn, buf, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		// The status and the declared length arrive; the body stops halfway.
+		_, _ = buf.WriteString("HTTP/1.1 202 Accepted\r\nContent-Length: 64\r\nDate: " +
+			testNow().Format(http.TimeFormat) + "\r\n\r\n{\"accepted\":")
+		_ = buf.Flush()
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &config.Config{BackendURL: srv.URL, HostID: testHostID, StateDir: t.TempDir()}
+	rep, err := New(cfg, Options{
+		Token:        testToken,
+		AgentVersion: testAgentVersion,
+		Logger:       discardLogger(),
+		Now:          testNow,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rep.Close() })
+
+	result, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if result.Outcome != OutcomeUnreachable {
+		t.Errorf("outcome = %q, want %q: a truncated body carries no acknowledgement", result.Outcome, OutcomeUnreachable)
+	}
+	if !result.Spooled {
+		t.Errorf("a 2xx whose body broke was not spooled")
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Errorf("the spool holds %d records, want 1", got)
+	}
+}
+
+func TestParseRetryAfterReadsBothForms(t *testing.T) {
+	if got := parseRetryAfter("45"); got != 45*time.Second {
+		t.Errorf("parseRetryAfter(45) = %v, want 45s", got)
+	}
+	when := time.Now().Add(20 * time.Second).UTC().Format(http.TimeFormat)
+	if got := parseRetryAfter(when); got <= 0 || got > 20*time.Second {
+		t.Errorf("parseRetryAfter(%q) = %v, want a positive duration within 20s", when, got)
+	}
+	for _, bad := range []string{"", "  ", "soon", "-3", "0"} {
+		if got := parseRetryAfter(bad); got != 0 {
+			t.Errorf("parseRetryAfter(%q) = %v, want 0", bad, got)
+		}
+	}
+}
+
+func TestCapTextKeepsValidTextWithinItsBound(t *testing.T) {
+	if got := capText("short", 40); got != "short" {
+		t.Errorf("capText left a short string alone as %q", got)
+	}
+	long := strings.Repeat("é", 100) // two bytes per rune
+	got := capText(long, 11)         // 11 bytes lands mid-rune
+	if !strings.HasSuffix(got, "...") {
+		t.Errorf("capText did not mark the truncation: %q", got)
+	}
+	if len(got) > 11+len("...") {
+		t.Errorf("capText returned %d bytes, want at most 14", len(got))
+	}
+	if strings.ContainsRune(got, '\uFFFD') {
+		t.Errorf("capText split a rune: %q", got)
+	}
+}
+
+func TestReporterFallsBackToTheDefaultClockAndLogger(t *testing.T) {
+	bare := &Reporter{}
+	if bare.clock().IsZero() {
+		t.Errorf("clock fell back to the zero time rather than the wall clock")
+	}
+	if bare.log() != slog.Default() {
+		t.Errorf("log did not fall back to slog.Default()")
+	}
+	if got := bare.redact("nothing to redact"); got != "nothing to redact" {
+		t.Errorf("redact changed a string with no token in it: %q", got)
+	}
+}
+
+func TestSpooledRecordIsSentVerbatim(t *testing.T) {
+	ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
+		if call == 1 {
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, acceptedBody)
+	})
+	rep := newTestReporter(t, ts, "", nil)
+
+	if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if _, err := rep.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	recs := ts.recorded()
+	if len(recs) != 2 {
+		t.Fatalf("the server saw %d requests, want 2", len(recs))
+	}
+	if !bytes.Equal(recs[0].body, recs[1].body) {
+		t.Errorf("the spooled record was not sent byte for byte:\n first: %s\n replay: %s", recs[0].body, recs[1].body)
 	}
 }

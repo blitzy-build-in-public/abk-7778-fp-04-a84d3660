@@ -7,6 +7,9 @@ installs the one implementation — :class:`app.services.presence.UptimePresence
 transitions (plan 0.3.2 step 2 and plan 0.4.6): a connect marks the host up; a disconnect
 marks it down only when its reports are already at least three report intervals old, so
 a control channel that drops while ingest keeps flowing never opens a ``down`` interval;
+the disconnect decision is taken on the host row re-read under a ``FOR UPDATE`` lock
+(``populate_existing`` included) so a report committing in between is seen rather than
+overtaken, while the connect read stays plain because ingest already takes the row lock;
 the synthetic ``host_down`` alert follows the interval — a connect resolves an open
 instance before ``mark_up`` writes the host row (ingest's lock order) and a disconnect
 that opens a ``down`` interval opens the alert at the same instant; a host that never
@@ -110,20 +113,45 @@ def _only_presence_record(caplog: LogCaptureFixture, level: int) -> logging.LogR
 
 
 class _FakeSession:
-    """The slice of ``AsyncSession`` the listener uses: a primary-key read of one host."""
+    """The slice of ``AsyncSession`` the listener uses: a primary-key read of one host.
+
+    ``get_options`` records the keyword options of each read so a test can assert that
+    the disconnect decision is taken under a ``FOR UPDATE`` lock while the connect read
+    stays plain.
+    """
 
     def __init__(self, host: Host | None) -> None:
         self.host = host
         self.get_calls: list[tuple[type[Host], str]] = []
+        self.get_options: list[dict[str, object]] = []
 
-    async def get(self, model: type[Host], key: str) -> Host | None:
+    async def get(self, model: type[Host], key: str, **options: object) -> Host | None:
         self.get_calls.append((model, key))
+        self.get_options.append(options)
         return self.host
 
 
-def _install_session(monkeypatch: pytest.MonkeyPatch, host: Host | None) -> _FakeSession:
-    """Point ``app.services.presence.db_session.session_scope`` at a fake holding ``host``."""
-    session = _FakeSession(host)
+class _RefreshingSession(_FakeSession):
+    """A fake whose locked re-read refreshes the row the way ``populate_existing`` does.
+
+    The plain read returns the identity-mapped row as it was; a read asking for
+    ``populate_existing`` overwrites ``last_report_at`` with the value that committed
+    after that snapshot was taken.
+    """
+
+    def __init__(self, host: Host, refreshed_last_report_at: datetime) -> None:
+        super().__init__(host)
+        self.refreshed_last_report_at = refreshed_last_report_at
+
+    async def get(self, model: type[Host], key: str, **options: object) -> Host | None:
+        host = await super().get(model, key, **options)
+        if host is not None and options.get("populate_existing"):
+            host.last_report_at = self.refreshed_last_report_at
+        return host
+
+
+def _install_fake_session(monkeypatch: pytest.MonkeyPatch, session: _FakeSession) -> _FakeSession:
+    """Point ``app.services.presence.db_session.session_scope`` at ``session``."""
 
     @asynccontextmanager
     async def scope() -> AsyncIterator[_FakeSession]:
@@ -131,6 +159,11 @@ def _install_session(monkeypatch: pytest.MonkeyPatch, host: Host | None) -> _Fak
 
     monkeypatch.setattr(presence.db_session, "session_scope", scope)
     return session
+
+
+def _install_session(monkeypatch: pytest.MonkeyPatch, host: Host | None) -> _FakeSession:
+    """Point ``app.services.presence.db_session.session_scope`` at a fake holding ``host``."""
+    return _install_fake_session(monkeypatch, _FakeSession(host))
 
 
 class _FailingScope:
@@ -290,6 +323,8 @@ async def test_on_connected_marks_a_known_host_up(
         await _listener().on_connected(host.id)
 
     assert session.get_calls == [(Host, host.id)]
+    # The connect read stays plain: ingest already takes the host row lock before writing.
+    assert session.get_options == [{}]
     assert len(uptime_stub.mark_up_calls) == 1
     called_session, called_host, called_now = uptime_stub.mark_up_calls[0]
     assert called_session is session
@@ -390,6 +425,8 @@ async def test_on_disconnected_leaves_a_host_whose_reports_are_current(
         await _listener().on_disconnected(host.id, "connection_error")
 
     assert session.get_calls == [(Host, host.id)]
+    # The silence decision is taken on the row re-read under a FOR UPDATE lock.
+    assert session.get_options == [{"with_for_update": True, "populate_existing": True}]
     assert uptime_stub.mark_down_calls == []
     assert uptime_stub.mark_up_calls == []
     assert alerting_stub.host_down_calls == []
@@ -429,6 +466,7 @@ async def test_on_disconnected_marks_down_only_at_or_past_three_report_intervals
     with caplog.at_level(logging.INFO, logger=_PRESENCE_LOGGER):
         await _listener().on_disconnected(host.id, "connection_error")
 
+    assert session.get_options == [{"with_for_update": True, "populate_existing": True}]
     if not expects_down:
         assert uptime_stub.mark_down_calls == []
         assert alerting_stub.host_down_calls == []
@@ -448,6 +486,36 @@ async def test_on_disconnected_marks_down_only_at_or_past_three_report_intervals
     # opened, at the same instant: the sweep never returns to a host marked down here.
     assert alerting_stub.host_down_calls == [(session, host, _NOW, _NOW)]
     assert call_order == ["mark_down", "host_down"]
+
+
+async def test_on_disconnected_decides_on_the_row_refreshed_under_the_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
+    caplog: LogCaptureFixture,
+) -> None:
+    """A report committed before the locked re-read lifts the stale snapshot.
+
+    The row held in the identity map is stale — 90 s old, past the threshold — while
+    the locked read refreshes it to the report that committed in between, so the host
+    is left alone and no ``down`` interval or ``host_down`` alert opens.
+    """
+    host = _host(last_report_at=_NOW - timedelta(seconds=90))
+    refreshed = _NOW - timedelta(seconds=5)
+    session = _install_fake_session(monkeypatch, _RefreshingSession(host, refreshed))
+
+    with caplog.at_level(logging.INFO, logger=_PRESENCE_LOGGER):
+        await _listener().on_disconnected(host.id, "connection_error")
+
+    assert session.get_options == [{"with_for_update": True, "populate_existing": True}]
+    assert host.last_report_at == refreshed
+    assert uptime_stub.mark_down_calls == []
+    assert alerting_stub.host_down_calls == []
+    assert (
+        _only_presence_record(caplog, logging.INFO)
+        .getMessage()
+        .endswith("the liveness sweep owns the down transition")
+    )
 
 
 async def test_on_disconnected_never_marks_down_a_host_that_has_not_reported(

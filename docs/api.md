@@ -272,7 +272,7 @@ accepted again once the host is re-enabled.
 | `database` | `HealthComponent` | PostgreSQL reachability (`app.db.session.check_database`) |
 | `influx` | `HealthComponent` | Time-series reachability; `ok=false` with `detail="storage_unavailable"` when the store is unreachable or a bucket or rollup task could not be ensured |
 | `agent_channels` | `HealthComponent` | Control-channel registry; `detail` may carry a count such as `"3 connected"` |
-| `workers` | `WorkersHealth` | The background loops — see below |
+| `workers` | `WorkersHealth` | The background jobs — see below |
 | `static_bundle` | `HealthComponent` | Additive to the plan's literal health shape — see [Additive contract members](#additive-contract-members) |
 
 `WorkersHealth` (`app.schemas.system.WorkersHealth`; TS

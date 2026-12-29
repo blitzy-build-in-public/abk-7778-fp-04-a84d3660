@@ -381,16 +381,18 @@ func TestCollectProcessesSourceError(t *testing.T) {
 	// Collect degrades the family rather than the report: on a host with no
 	// systemd and no Docker configured, the rest of the snapshot still arrives.
 	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
-	c, err := New(&config.Config{ReportInterval: config.Duration(30 * time.Second)}, Deps{
+	c, err := New(&config.Config{ReportInterval: config.Duration(30 * time.Second)}, snapshotCounterDeps(Deps{
 		Probe:    okProbe,
 		Clock:    clock.Now,
 		LookPath: noSystemctl,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	// The first collection has no counters to compare against, so the second,
-	// one interval later, is the report that shows the families measured.
+	// one interval later, is the report that shows the families measured,
+	// against the counters snapshotCounterDeps injects and the clock advance
+	// below.
 	if _, err := c.Collect(context.Background()); err != nil {
 		t.Fatalf("first Collect: %v", err)
 	}

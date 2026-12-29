@@ -427,10 +427,12 @@ reached the recipients and no Slack message arrived.
    disabled with a startup warning, and each rule's own `channels` list decides which
    channels it notifies.
 2. `notification_deliveries` holds one row per delivery with `channel`, `recipient`,
-   `status` (`queued`, `sent`, `failed`, `suppressed`), `attempts`, `error`, `sent_at` and
-   `latency_ms`; the backend log carries `notification delivery <id> on <channel> failed
-   after N attempt(s): <error>` lines, with no secret and no recipient address in the
-   text.
+   `status` (`queued`, `sent`, `failed`), `attempts`, `error`, `sent_at` and `latency_ms`;
+   a suppressed repeat writes no delivery row — it only increments
+   `notification_state.suppressed_count` (item 3), and the column's CHECK still permits the
+   unused `suppressed` value. The backend log carries `notification delivery <id> on
+   <channel> failed after N attempt(s): <error>` lines, with no secret and no recipient
+   address in the text.
 3. `notification_state` holds the dedup decision for each `(instance, channel)`: a repeat
    is suppressed until `last_sent_at` plus the rule's `repeat_interval_seconds` (default
    3600) passes or the instance's state changes, and `suppressed_count` rises while it is.
@@ -655,7 +657,7 @@ Every value below is a fixed limit, not a tuning knob.
 | Host liveness | `degraded` past 1.5 intervals, `down` at three intervals | `backend/app/workers/liveness.py` |
 | Agent spool | 64 MB (`spool_max_bytes`), oldest dropped first; the dropped count is reported as `spool_dropped` on the next accepted report | `agent/internal/reporter/spool.go` |
 | Agent memory | target resident set ≤ 50 MB (`GOMEMLIMIT=48MiB`) | the agent's systemd unit |
-| Agent inventory per report | at most 512 systemd units, 512 listening ports and 512 connections (guards against a pathological host) | `agent/internal/collector/snapshot.go` |
+| Agent inventory per report | at most 512 systemd units, 1,024 listening ports, 2,048 connections, 1,024 processes, 256 containers, 64 filesystems, 64 inventory interfaces, 64 network-metric interfaces and 32 health checks (guards against a pathological host) | `agent/internal/collector/systemd.go` (systemd units), `agent/internal/collector/processes.go` (processes), `agent/internal/collector/ports_conns.go` (listening ports, connections), `agent/internal/collector/docker_inventory.go` (containers), `agent/internal/collector/snapshot.go` (filesystems, inventory interfaces, network-metric interfaces, health checks) |
 | Agent log tail | 1,000-line ring buffer per source; 8 KiB of text per line | `agent/internal/tailer/tailer.go` |
 | Ingest dedupe window | 64 newest sequences per host, at most 1,000 hosts, process-local | `backend/app/services/ingest.py` |
 | Dashboard stream | 50 topics per connection; a 1,000-envelope queue per subscriber; overflow drops the oldest and sends `stream.lagged` | `backend/app/services/realtime.py` |

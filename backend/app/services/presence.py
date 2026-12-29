@@ -42,6 +42,18 @@ resolves the open instance through :func:`app.services.alerting.host_up`, one in
 lookup that writes nothing when the host has no open host_down instance, so the alert
 never stays firing over a host the same transaction just marked ``up``.
 
+**The disconnect decision is taken on a locked row.** ``on_disconnected`` closes
+availability only for a host already past the silence threshold, and that judgment is
+made on the host row read under ``SELECT ... FOR UPDATE``. Ingest writes
+``hosts.last_report_at`` under the same row lock, so a report arriving while the
+disconnect transition is deciding either commits first — and the silence check sees its
+fresh receipt time and leaves the host alone — or waits for the transition and lifts the
+host back to ``up`` through :func:`app.services.uptime.mark_up` once the ``down``
+interval is written. A plain read would let a report commit between the read and
+:func:`app.services.uptime.mark_down`, marking a host down and opening a ``host_down``
+alert just after it reported. The liveness sweep's down transition takes the same lock
+for the same reason (:mod:`app.workers.liveness`).
+
 **Lock order.** :func:`app.services.alerting.host_up` locks the alert instance it
 resolves, and ingest takes its locks in the order *open alert instances, then host row*.
 The connect transition therefore resolves the alert before :func:`uptime.mark_up` writes
@@ -192,9 +204,13 @@ class UptimePresenceListener(PresenceListener):
 
         A disconnect while reports are still current leaves the host alone and is logged
         at INFO: ingest is a separate channel that may keep delivering, and the liveness
-        sweep owns the down transition for silence (plan 0.4.6). A host in an admin-owned
-        status — ``disabled`` or ``auth_failed`` — is left alone whatever its last report
-        age: no ``down`` interval opens, no status is written and nothing is published,
+        sweep owns the down transition for silence (plan 0.4.6). The host row is re-read
+        under a ``FOR UPDATE`` lock before the silence threshold is judged, so a report
+        committing concurrently cannot leave a stale ``last_report_at`` behind a down
+        transition (module docstring, "The disconnect decision is taken on a locked row").
+        A host in an admin-owned status — ``disabled`` or ``auth_failed`` — is left alone
+        whatever its last report age: no ``down`` interval opens, no status is written and
+        nothing is published,
         because replacing the status would erase the signal an operator acts on and
         re-admit the agent credential the verifier refuses. A host that never reported
         gets no down interval — there is no availability to close. When the host is
@@ -211,7 +227,16 @@ class UptimePresenceListener(PresenceListener):
         try:
             now = self._now()
             async with db_session.session_scope() as session:
-                host = await session.get(Host, host_id)
+                # Locked re-read, mirroring the liveness sweep's down transition: an
+                # accepted report updates hosts.last_report_at under this same row lock,
+                # so it either commits first — and the silence check below sees its fresh
+                # receipt time — or waits for this transition and lifts the host back up
+                # after the down interval opens. ``populate_existing`` makes the read go
+                # to the database even if the session's identity map already holds the
+                # row, so the decision is never taken on a cached snapshot.
+                host = await session.get(
+                    Host, host_id, with_for_update=True, populate_existing=True
+                )
                 if host is None:
                     logger.info(
                         "control channel disconnected for an unknown host; nothing to mark down",

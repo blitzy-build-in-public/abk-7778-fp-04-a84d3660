@@ -3,7 +3,7 @@
 ``python -m app.cli <command>`` is how the control plane is started and provisioned:
 
 * ``serve`` runs ``app.main:app`` under uvicorn with the WebSocket keepalive the
-  agent channel contract fixes (plan 0.4.5).
+  agent channel contract fixes (plan 0.7.3).
 * ``seed`` creates the reference data the composed stack cannot boot without
   (plan 0.4.4, 0.10.1): the bootstrap administrator from
   ``FLEETVIEW_BOOTSTRAP_ADMIN_*``, the three simulated hosts with their agent
@@ -341,7 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="run the ASGI application under uvicorn",
         description=(
             "Run app.main:app under uvicorn with the WebSocket keepalive the agent channel "
-            "contract fixes (plan 0.4.5)."
+            "contract fixes (plan 0.7.3)."
         ),
     )
     serve.add_argument("--host", default=_DEFAULT_SERVE_HOST, help="interface to bind")
@@ -487,7 +487,7 @@ def _serve_command(args: argparse.Namespace) -> int:
     record.
 
     The WebSocket keepalive numbers come from :mod:`app.agent_hub.protocol`, which
-    states them as the single source of the server's ping and pong timeout (plan 0.4.5),
+    states them as the single source of the server's ping and pong timeout (plan 0.7.3),
     so uvicorn and the registry cannot drift apart.
     """
     _load_settings()

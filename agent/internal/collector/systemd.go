@@ -100,7 +100,10 @@ type systemctlRunner func(ctx context.Context, name string, args ...string) ([]b
 // The returned slice is always non-nil, so an empty unit list serialises as []
 // and never as null.
 func (c *Collector) collectUnits(ctx context.Context, run systemctlRunner) ([]Unit, error) {
-	if c == nil || !c.SystemdAvailable() {
+	// No separate c == nil check: SystemdAvailable is nil-safe and answers
+	// false for a nil receiver, so a nil Collector carries no probe verdict and
+	// takes this same empty-list branch.
+	if !c.SystemdAvailable() {
 		return []Unit{}, nil
 	}
 	if run == nil {
@@ -223,7 +226,10 @@ func unitFileEnabled(state string) bool {
 // collectUnits and is a constant of this file, so no request payload, unit name
 // or path ever reaches the command line.
 func (c *Collector) execSystemctl(ctx context.Context, name string, args ...string) ([]byte, error) {
-	if c == nil || !c.SystemdAvailable() {
+	// No separate c == nil check: SystemdAvailable is nil-safe and answers
+	// false for a nil receiver, so a nil Collector refuses here with the same
+	// errSystemdUnavailable a host without systemctl gets.
+	if !c.SystemdAvailable() {
 		return nil, errSystemdUnavailable
 	}
 	binary := c.systemdPath

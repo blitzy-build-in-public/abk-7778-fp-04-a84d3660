@@ -878,6 +878,126 @@ describe('read hooks: the request each one sends', () => {
 
     unmount();
   });
+
+  /**
+   * Two pages of one search: the first names the cursor of the second, and the
+   * second has no successor. Each page is its own query key (the cursor is part
+   * of `params`), so these cases pin what `data` holds for the key that has no
+   * answer yet.
+   */
+  const FIRST_PAGE: LogSearchResponse = {
+    items: [
+      {
+        id: 2,
+        ts: '2026-05-04T10:15:30.000Z',
+        host_id: HOST_ID,
+        source: 'app',
+        level: 'error',
+        message: 'payment-gateway timeout',
+      },
+    ],
+    next_cursor: CURSOR,
+  };
+  const SECOND_PAGE: LogSearchResponse = {
+    items: [
+      {
+        id: 1,
+        ts: '2026-05-04T10:14:00.000Z',
+        host_id: HOST_ID,
+        source: 'app',
+        level: 'info',
+        message: 'payment-gateway retry',
+      },
+    ],
+    next_cursor: null,
+  };
+
+  /** A stub whose second page request is held open until the case settles it. */
+  function pagedSearchStub(): { stub: FetchStub; gate: ReturnType<typeof deferred>; calls: () => number } {
+    const gate = deferred();
+    let searchCalls = 0;
+    const stub = createFetchStub({
+      'GET /api/v1/logs': async () => {
+        searchCalls += 1;
+        if (searchCalls === 1) {
+          return { body: FIRST_PAGE };
+        }
+        await gate.promise;
+        return { body: SECOND_PAGE };
+      },
+    });
+    stub.install();
+    return { stub, gate, calls: () => searchCalls };
+  }
+
+  it('keeps the previous log page in data while the next page loads when the caller opts in', async () => {
+    const { gate, calls } = pagedSearchStub();
+
+    const queryClient = createTestQueryClient();
+    const { result, rerender, unmount } = renderHook<
+      UseQueryResult<LogSearchResponse, ApiRequestError>,
+      { cursor: string | null }
+    >(({ cursor }) => useLogSearch({ q: 'payment-gateway', cursor }, { keepPrevious: true }), {
+      wrapper: providerFor(queryClient),
+      initialProps: { cursor: null },
+    });
+    await waitFor(() => {
+      expect(result.current.data).toEqual(FIRST_PAGE);
+    });
+
+    rerender({ cursor: CURSOR });
+
+    await waitFor(() => {
+      expect(calls()).toBe(2);
+    });
+    // The page on screen stays in `data` for the whole of the next page's
+    // request, so a paged table keeps its rows under a loading line instead of
+    // emptying on every press of the pager (queries.ts: useLogSearch keepPrevious).
+    expect(result.current.data).toEqual(FIRST_PAGE);
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.isFetching).toBe(true);
+
+    gate.resolve();
+    await waitFor(() => {
+      expect(result.current.data).toEqual(SECOND_PAGE);
+    });
+    expect(result.current.isPlaceholderData).toBe(false);
+
+    unmount();
+  });
+
+  it('leaves data absent for a new page when keepPrevious is not asked for', async () => {
+    const { gate, calls } = pagedSearchStub();
+
+    const queryClient = createTestQueryClient();
+    const { result, rerender, unmount } = renderHook<
+      UseQueryResult<LogSearchResponse, ApiRequestError>,
+      { cursor: string | null }
+    >(({ cursor }) => useLogSearch({ q: 'payment-gateway', cursor }), {
+      wrapper: providerFor(queryClient),
+      initialProps: { cursor: null },
+    });
+    await waitFor(() => {
+      expect(result.current.data).toEqual(FIRST_PAGE);
+    });
+
+    rerender({ cursor: CURSOR });
+
+    await waitFor(() => {
+      expect(calls()).toBe(2);
+    });
+    // The opt-in is deliberate: the host log tab appends each page to the ones
+    // it already read, so a placeholder there would repeat the page it keeps.
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.isFetching).toBe(true);
+
+    gate.resolve();
+    await waitFor(() => {
+      expect(result.current.data).toEqual(SECOND_PAGE);
+    });
+
+    unmount();
+  });
 });
 
 /* ============================================================================

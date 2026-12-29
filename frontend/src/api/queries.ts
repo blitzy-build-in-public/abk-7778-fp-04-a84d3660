@@ -153,6 +153,19 @@ export interface SlaReportOptions extends QueryOptions {
 }
 
 /**
+ * Options of `useLogSearch`. `keepPrevious` holds the page already on screen in
+ * `data` while a page keyed by another cursor loads (`isFetching` is true and
+ * `isPlaceholderData` marks the rows as the previous page), so a paged results
+ * table keeps its rows under a loading line instead of emptying on every page
+ * request. It is opt-in because the same hook feeds the host log tab, which
+ * appends each page to the pages already read: a placeholder there would repeat
+ * the page it keeps.
+ */
+export interface LogSearchOptions extends QueryOptions {
+  keepPrevious?: boolean;
+}
+
+/**
  * Options of `useContainers`. `all` defaults to true, because an operator has
  * to see a stopped container — it is the state they are usually looking for.
  */
@@ -439,9 +452,11 @@ export function useHost(
  * The 30 s poll is one report interval (plan 0.4.5, N5), and
  * `keepPreviousData` keeps the current chart on screen while a newly chosen
  * range loads — a chart that blanks reads as an outage while a table of another
- * host's rows would be misleading. The one other surface that opts in is
- * `useSlaReport({ keepPrevious: true })`, whose report labels itself as
- * updating while the previous rows stay on screen.
+ * host's rows would be misleading. Two other surfaces opt in: `useSlaReport({
+ * keepPrevious: true })`, whose report labels itself as updating while the
+ * previous rows stay on screen, and `useLogSearch(params, { keepPrevious: true
+ * })`, whose paged table keeps the page it holds under a loading line while
+ * the next cursor's page loads.
  */
 export function useHostMetrics(
   hostId: string,
@@ -684,10 +699,16 @@ export function useDeployments(
  * On demand only: `params === null` holds the query back until the operator
  * submits a search. `cursor` is opaque — the previous page's `next_cursor`
  * passed back verbatim — and is never built or parsed here.
+ *
+ * Pass `{ keepPrevious: true }` for a paged table that replaces its rows per
+ * page: every page is its own key, so without it `data` is absent for the whole
+ * of each page request and the table blanks. It is opt-in rather than always
+ * on because the host log tab appends each page to the ones it has already
+ * read — a placeholder there would repeat the page it keeps.
  */
 export function useLogSearch(
   params: LogSearchParams | null,
-  options?: QueryOptions,
+  options?: LogSearchOptions,
 ): UseQueryResult<LogSearchResponse, ApiRequestError> {
   const path =
     params === null
@@ -708,6 +729,7 @@ export function useLogSearch(
     queryKey: queryKeys.logs(params ?? {}),
     queryFn: ({ signal }) => request<LogSearchResponse>(path, { signal }),
     enabled: params !== null && options?.enabled !== false,
+    placeholderData: options?.keepPrevious === true ? keepPreviousData : undefined,
   });
 }
 

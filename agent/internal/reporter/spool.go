@@ -104,7 +104,12 @@ type Spool struct {
 
 	size    int64 // bytes the records file occupies on disk
 	count   int   // complete records in the records file
-	dropped int64 // reports dropped to stay within maxBytes that no report has carried yet
+	dropped int64 // reports dropped to stay within maxBytes that no accepted report has carried yet
+	// claimed is the sum of the spool_dropped counts the records in the file carry: drops
+	// already stamped on a payload the control plane has not accepted yet. It is derived
+	// from the records file and recomputed when the spool opens, so no extra file can
+	// disagree with it.
+	claimed int64
 }
 
 // OpenSpool opens the spool kept in dir, creating the directory (0o700) and, when they are
@@ -157,12 +162,14 @@ func (s *Spool) recoverRecords() error {
 		return fmt.Errorf("spool open: create records file: %w", err)
 	}
 	var (
-		count int
-		size  int64
+		count   int
+		size    int64
+		carried int64
 	)
 	stats, serr := streamRecords(f, func(line []byte) (bool, error) {
 		count++
 		size += int64(len(line)) + 1
+		carried += payloadDropped(line)
 		return true, nil
 	})
 	if cerr := f.Close(); serr == nil {
@@ -179,7 +186,7 @@ func (s *Spool) recoverRecords() error {
 		if stats.blank > 0 {
 			slog.Warn("spool: discarded empty lines in the records file", "path", s.recordsPath, "lines", stats.blank)
 		}
-		size, count, err = s.rewrite(0)
+		size, count, _, err = s.rewrite(0)
 		if err != nil {
 			return fmt.Errorf("spool open: compact records: %w", err)
 		}
@@ -194,6 +201,9 @@ func (s *Spool) recoverRecords() error {
 	}
 	s.size = size
 	s.count = count
+	// The claims the surviving records carry: a rewrite above kept every well-formed
+	// record, so the scan's total still describes the file on disk.
+	s.claimed = carried
 	return nil
 }
 
@@ -235,16 +245,27 @@ func (s *Spool) Append(batch []byte) error {
 		return fmt.Errorf("spool append: batch of %d bytes cannot fit in a %d byte spool", len(batch), s.maxBytes)
 	}
 	if s.size+recordBytes <= s.maxBytes {
-		return s.appendLocked(batch)
+		if err := s.appendLocked(batch); err != nil {
+			return err
+		}
+		s.claimed += payloadDropped(batch)
+		return nil
 	}
 
 	freeBytes := s.size + recordBytes - s.maxBytes
-	size, count, dropped, err := s.rewriteDroppingFront(freeBytes, batch)
+	size, count, dropped, released, err := s.rewriteDroppingFront(freeBytes, batch)
 	if err != nil {
 		return fmt.Errorf("spool append: %w", err)
 	}
 	s.size = size
 	s.count = count
+	// The appended record's own claim adds to what the queued records carry, and every
+	// record the rewrite pushed out releases the claim it carried: the control plane never
+	// accepted those drops, so a later payload reports them again.
+	s.claimed += payloadDropped(batch) - released
+	if s.claimed < 0 {
+		s.claimed = 0
+	}
 	if dropped > 0 {
 		s.dropped += int64(dropped)
 		slog.Warn("spool: dropped the oldest reports to stay within the spool cap",
@@ -350,14 +371,22 @@ func (s *Spool) ackLocked(n int) error {
 		}
 		s.size = 0
 		s.count = 0
+		s.claimed = 0
 		return nil
 	}
-	size, count, err := s.rewrite(n)
+	size, count, released, err := s.rewrite(n)
 	if err != nil {
 		return fmt.Errorf("spool ack: %w", err)
 	}
 	s.size = size
 	s.count = count
+	// Every removed record takes its claim with it, whether it was accepted (the caller
+	// acknowledges the drops against the pending total) or dropped (the drops return to
+	// the pool a later payload reports from).
+	s.claimed -= released
+	if s.claimed < 0 {
+		s.claimed = 0
+	}
 	return nil
 }
 
@@ -395,12 +424,28 @@ func (s *Spool) Len() int {
 }
 
 // PendingDropped is the number of reports dropped to stay within the cap that no accepted
-// report has carried yet; the next accepted report sends it as spool_dropped. It is kept
-// across restarts so the count is reported once and exactly once.
+// report has carried yet. Part of that total may already sit on a record queued in the
+// spool, which reports it when the control plane accepts it; ClaimableDropped is the part a
+// new payload carries. The count is kept across restarts so no drop is forgotten.
 func (s *Spool) PendingDropped() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.dropped
+}
+
+// ClaimableDropped is the number of dropped reports no accepted report and no queued record
+// carries yet: PendingDropped less the spool_dropped counts the queued records already
+// carry. A payload stamped with it reports each drop exactly once even when several payloads
+// were spooled during one outage, and a claim returns here when its record leaves the spool
+// unaccepted — refused permanently or dropped to stay within the cap.
+func (s *Spool) ClaimableDropped() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	claimable := s.dropped - s.claimed
+	if claimable < 0 {
+		return 0
+	}
+	return claimable
 }
 
 // AckDropped subtracts the count a just-accepted report carried. The value floors at zero,
@@ -427,56 +472,9 @@ func (s *Spool) AckDropped(n int64) error {
 
 // rewrite builds a new records file in the temporary file and renames it into place: the
 // oldest skip records are dropped and every remaining well-formed record is copied byte for
-// byte. It returns the new size and record count. The caller holds s.mu.
-func (s *Spool) rewrite(skip int) (size int64, count int, err error) {
-	src, err := spoolFS.openFile(s.recordsPath, os.O_RDONLY, 0)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return 0, 0, fmt.Errorf("open records: %w", err)
-		}
-		src = nil
-	}
-	tmp, err := createSpoolTemp(s.dir)
-	if err != nil {
-		if src != nil {
-			_ = src.Close()
-		}
-		return 0, 0, err
-	}
-	if src != nil {
-		var skipped int
-		_, serr := streamRecords(src, func(line []byte) (bool, error) {
-			if skipped < skip {
-				skipped++
-				return true, nil
-			}
-			if werr := tmp.writeRecord(line); werr != nil {
-				return false, werr
-			}
-			size += int64(len(line)) + 1
-			count++
-			return true, nil
-		})
-		if cerr := src.Close(); serr == nil {
-			serr = cerr
-		}
-		if serr != nil {
-			tmp.discard()
-			return 0, 0, serr
-		}
-	}
-	if cerr := tmp.commit(s.recordsPath); cerr != nil {
-		return 0, 0, cerr
-	}
-	return size, count, nil
-}
-
-// rewriteDroppingFront copies the records file through the temporary file, dropping the
-// oldest whole records until at least freeBytes have been released, then appends
-// appendRecord. It reports how many records were dropped. The caller holds s.mu and has
-// already established that the record fits in an empty spool, so dropping every record
-// always frees enough.
-func (s *Spool) rewriteDroppingFront(freeBytes int64, appendRecord []byte) (size int64, count int, dropped int, err error) {
+// byte. It returns the new size, the new record count and the drop claims the skipped
+// records carried. The caller holds s.mu.
+func (s *Spool) rewrite(skip int) (size int64, count int, released int64, err error) {
 	src, err := spoolFS.openFile(s.recordsPath, os.O_RDONLY, 0)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -492,11 +490,11 @@ func (s *Spool) rewriteDroppingFront(freeBytes int64, appendRecord []byte) (size
 		return 0, 0, 0, err
 	}
 	if src != nil {
-		var freed int64
+		var skipped int
 		_, serr := streamRecords(src, func(line []byte) (bool, error) {
-			if freed < freeBytes {
-				freed += int64(len(line)) + 1
-				dropped++
+			if skipped < skip {
+				skipped++
+				released += payloadDropped(line)
 				return true, nil
 			}
 			if werr := tmp.writeRecord(line); werr != nil {
@@ -514,18 +512,68 @@ func (s *Spool) rewriteDroppingFront(freeBytes int64, appendRecord []byte) (size
 			return 0, 0, 0, serr
 		}
 	}
+	if cerr := tmp.commit(s.recordsPath); cerr != nil {
+		return 0, 0, 0, cerr
+	}
+	return size, count, released, nil
+}
+
+// rewriteDroppingFront copies the records file through the temporary file, dropping the
+// oldest whole records until at least freeBytes have been released, then appends
+// appendRecord. It reports how many records were dropped and the drop claims those records
+// carried. The caller holds s.mu and has already established that the record fits in an
+// empty spool, so dropping every record always frees enough.
+func (s *Spool) rewriteDroppingFront(freeBytes int64, appendRecord []byte) (size int64, count int, dropped int, released int64, err error) {
+	src, err := spoolFS.openFile(s.recordsPath, os.O_RDONLY, 0)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return 0, 0, 0, 0, fmt.Errorf("open records: %w", err)
+		}
+		src = nil
+	}
+	tmp, err := createSpoolTemp(s.dir)
+	if err != nil {
+		if src != nil {
+			_ = src.Close()
+		}
+		return 0, 0, 0, 0, err
+	}
+	if src != nil {
+		var freed int64
+		_, serr := streamRecords(src, func(line []byte) (bool, error) {
+			if freed < freeBytes {
+				freed += int64(len(line)) + 1
+				dropped++
+				released += payloadDropped(line)
+				return true, nil
+			}
+			if werr := tmp.writeRecord(line); werr != nil {
+				return false, werr
+			}
+			size += int64(len(line)) + 1
+			count++
+			return true, nil
+		})
+		if cerr := src.Close(); serr == nil {
+			serr = cerr
+		}
+		if serr != nil {
+			tmp.discard()
+			return 0, 0, 0, 0, serr
+		}
+	}
 	if appendRecord != nil {
 		if werr := tmp.writeRecord(appendRecord); werr != nil {
 			tmp.discard()
-			return 0, 0, 0, werr
+			return 0, 0, 0, 0, werr
 		}
 		size += int64(len(appendRecord)) + 1
 		count++
 	}
 	if cerr := tmp.commit(s.recordsPath); cerr != nil {
-		return 0, 0, 0, cerr
+		return 0, 0, 0, 0, cerr
 	}
-	return size, count, dropped, nil
+	return size, count, dropped, released, nil
 }
 
 // persistDropped writes the drop counter through a temporary file and renames it over the

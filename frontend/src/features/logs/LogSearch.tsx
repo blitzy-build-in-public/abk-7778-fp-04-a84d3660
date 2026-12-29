@@ -22,7 +22,10 @@
  * - **The cursor is opaque.** `next_cursor` is the token the API issued for
  *   the `(ts, id)` of the last row (AAP 0.7.2) and is handed back verbatim:
  *   never parsed, never built here, and an empty token is never sent as a
- *   page request.
+ *   page request. `Older results` waits while a page request is in flight:
+ *   the page then still holds the previous page in `result` (its own
+ *   `keepPrevious`), whose `next_cursor` is the cursor that request already
+ *   carries, so offering it would push the same cursor twice.
  * - **Counts are per page, never fleet-wide.** `GET /logs` answers with one
  *   page and no aggregates, so the per-host and per-source counts are derived
  *   from the items of the current response alone and labelled "In this page"
@@ -583,6 +586,11 @@ export function LogSearch({
   const counts = buildPageCounts(result, hostNames);
   const nextCursor = result?.next_cursor ?? null;
   const hasNextCursor = nextCursor !== null && nextCursor !== '';
+  // While a page request is in flight the page passes its retained previous
+  // page as `result` (its own `keepPrevious`), so `nextCursor` is the cursor
+  // that request already carries rather than a page beyond it: offering it
+  // would push the same cursor a second time and misnumber the page on screen.
+  const pageInFlight = searching;
 
   const hostOptions = buildHostOptions(hosts, draft.hostId);
   const sourceOptions = buildSourceOptions(sources, draft.sourceId);
@@ -879,7 +887,7 @@ export function LogSearch({
                 variant="secondary"
                 size="sm"
                 onClick={handleNextPage}
-                disabled={!hasNextCursor}
+                disabled={!hasNextCursor || pageInFlight}
               >
                 Older results
               </Button>

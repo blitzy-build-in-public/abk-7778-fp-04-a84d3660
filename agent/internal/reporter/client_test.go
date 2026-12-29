@@ -1475,13 +1475,39 @@ func TestReportSpoolDroppedOnce(t *testing.T) {
 	if accepted.Outcome != OutcomeAccepted {
 		t.Fatalf("outcome = %q, want %q", accepted.Outcome, OutcomeAccepted)
 	}
-	if accepted.Dropped != 2 {
-		t.Errorf("the accepted report carried %d drops, want the 2 that were pending", accepted.Dropped)
+	// The record the flush got accepted carried the 1 drop that was pending when
+	// it was built, so the live report carries only the drop that record did not
+	// report: the two accepted payloads report each of the 2 drops exactly once
+	// (AAP §0.4.2: dropped counts are reported on the next accepted report).
+	if accepted.Dropped != 1 {
+		t.Errorf("the accepted report carried %d drops, want the 1 drop the flushed record did not report", accepted.Dropped)
 	}
 	recs := ts.recorded()
+	if len(recs) < 2 {
+		t.Fatalf("the server saw %d requests, want the flushed record and the live report", len(recs))
+	}
+	flushed := recs[len(recs)-2]
 	live := recs[len(recs)-1]
-	if got := decodeReport[int64](t, live, "spool_dropped"); got != 2 {
-		t.Errorf("the accepted payload carried spool_dropped = %d, want 2", got)
+	flushedSequence := decodeReport[int64](t, flushed, "sequence")
+	liveSequence := decodeReport[int64](t, live, "sequence")
+	if flushedSequence != 3 {
+		t.Fatalf("the flushed record carried sequence %d, want 3", flushedSequence)
+	}
+	if liveSequence != 4 {
+		t.Fatalf("the live report carried sequence %d, want 4", liveSequence)
+	}
+	flushedDropped := decodeReport[int64](t, flushed, "spool_dropped")
+	liveDropped := decodeReport[int64](t, live, "spool_dropped")
+	t.Logf("server observed spool_dropped: flushed sequence %d carried %d, live sequence %d carried %d, total %d for the 2 dropped reports",
+		flushedSequence, flushedDropped, liveSequence, liveDropped, flushedDropped+liveDropped)
+	if flushedDropped != 1 {
+		t.Errorf("the flushed record carried spool_dropped = %d, want 1", flushedDropped)
+	}
+	if liveDropped != 1 {
+		t.Errorf("the live report carried spool_dropped = %d, want the 1 drop the flushed record did not report", liveDropped)
+	}
+	if total := flushedDropped + liveDropped; total != 2 {
+		t.Errorf("the accepted payloads reported %d drops in total, want 2 (the number actually dropped)", total)
 	}
 	if got := rep.spool.PendingDropped(); got != 0 {
 		t.Errorf("pending dropped = %d after the accepted report, want 0", got)
@@ -1498,6 +1524,250 @@ func TestReportSpoolDroppedOnce(t *testing.T) {
 	after := recs[len(recs)-1]
 	if _, ok := after.report["spool_dropped"]; ok {
 		t.Errorf("the report after the acknowledgement still carries spool_dropped: %s", after.body)
+	}
+}
+
+// TestSpoolDroppedReportedOnceAcrossQueuedRecords covers a backlog of more than
+// one record. Every payload built while drops are pending carries a spool_dropped
+// claim, and being spooled does not consume it by itself: the claim travels with
+// the record so the next payload carries only what no queued record carries yet.
+// Without that, replaying a backlog repeats the same drops once per accepted
+// record and the control plane is told about far more dropped reports than the
+// agent actually dropped (AAP §0.4.2).
+func TestSpoolDroppedReportedOnceAcrossQueuedRecords(t *testing.T) {
+	measure := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+	})
+	measured := newTestReporter(t, measure, "", nil)
+	if _, err := measured.Report(context.Background(), testSnapshot()); err != nil {
+		t.Fatalf("measuring Report: %v", err)
+	}
+	recordBytes := int64(len(measure.recorded()[0].body)) + 1 // payload plus its terminator
+	if recordBytes <= 136 {
+		t.Fatalf("the test payload is %d bytes, too small to size the spool cap", recordBytes)
+	}
+
+	var mu sync.Mutex
+	accepting := false
+	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+		mu.Lock()
+		up := accepting
+		mu.Unlock()
+		if !up {
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, acceptedBody)
+	})
+	rep := newTestReporter(t, ts, "", func(cfg *config.Config, _ *Options) {
+		// The cap holds three records whatever spool_dropped adds to their size,
+		// and no fourth one: the backlog is several records at once.
+		cfg.SpoolMaxBytes = 3*(recordBytes+40) + 16
+	})
+
+	const reports = 8
+	for i := 0; i < reports; i++ {
+		if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+			t.Fatalf("Report %d while the backend is down: %v", i+1, err)
+		}
+	}
+	if got := rep.spool.Len(); got != 3 {
+		t.Fatalf("the spool holds %d records, want the 3 the cap allows", got)
+	}
+	drops := rep.spool.PendingDropped()
+	if drops != reports-3 {
+		t.Fatalf("pending dropped = %d, want %d (one per record the cap pushed out)", drops, reports-3)
+	}
+
+	mu.Lock()
+	accepting = true
+	mu.Unlock()
+	before := len(ts.recorded())
+
+	recovery, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("recovery Report: %v", err)
+	}
+	if recovery.Outcome != OutcomeAccepted {
+		t.Fatalf("recovery outcome = %q, want %q", recovery.Outcome, OutcomeAccepted)
+	}
+
+	var reported int64
+	carried := 0
+	for _, rec := range ts.recorded()[before:] {
+		raw, ok := rec.report["spool_dropped"]
+		if !ok {
+			continue
+		}
+		var n int64
+		if err := json.Unmarshal(raw, &n); err != nil {
+			t.Fatalf("decoding spool_dropped: %v", err)
+		}
+		reported += n
+		carried++
+	}
+	t.Logf("server observed spool_dropped on %d accepted payloads, total %d for the %d dropped reports", carried, reported, drops)
+	if carried < 2 {
+		t.Fatalf("%d accepted payloads carried spool_dropped, want the drops split across the replayed records", carried)
+	}
+	if reported != drops {
+		t.Errorf("the accepted payloads reported %d drops in total, want %d (the number actually dropped)", reported, drops)
+	}
+	if got := rep.spool.PendingDropped(); got != 0 {
+		t.Errorf("pending dropped = %d after the recovery report, want 0", got)
+	}
+
+	quiet, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report after recovery: %v", err)
+	}
+	if quiet.Dropped != 0 {
+		t.Errorf("the report after recovery carried %d drops, want 0", quiet.Dropped)
+	}
+	recs := ts.recorded()
+	if _, ok := recs[len(recs)-1].report["spool_dropped"]; ok {
+		t.Errorf("the report after recovery still carries spool_dropped: %s", recs[len(recs)-1].body)
+	}
+}
+
+// TestFlushAcknowledgesOnlyTheDropsTheControlPlaneAccepted drives the degraded
+// recovery path through the explicit Flush: a record spooled while drops were
+// pending carries spool_dropped, so the control plane is told about those drops
+// the moment the record is accepted, and the pending count must shrink by
+// exactly what the record carried or the next live report would report the same
+// drops again (AAP §0.4.2). A record the control plane refuses was never
+// accepted, so the drops it carried stay pending for the next accepted report.
+func TestFlushAcknowledgesOnlyTheDropsTheControlPlaneAccepted(t *testing.T) {
+	cases := []struct {
+		name        string
+		flushState  string
+		wantFlushed int
+		wantPending int64
+	}{
+		{name: "a record the flush gets accepted clears its drops", flushState: "up", wantFlushed: 1, wantPending: 1},
+		{name: "a record the flush has refused keeps its drops pending", flushState: "reject", wantFlushed: 0, wantPending: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Measure one stamped payload, so the cap below holds one record:
+			// three failing Reports leave the spool holding a record built with
+			// 1 drop pending while 2 drops have happened in total.
+			measure := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+				writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+			})
+			measured := newTestReporter(t, measure, "", nil)
+			if _, err := measured.Report(context.Background(), testSnapshot()); err != nil {
+				t.Fatalf("measuring Report: %v", err)
+			}
+			recordBytes := int64(len(measure.recorded()[0].body)) + 1 // payload plus its terminator
+
+			var mu sync.Mutex
+			state := "down"
+			ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+				mu.Lock()
+				current := state
+				mu.Unlock()
+				switch current {
+				case "down":
+					writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+				case "reject":
+					writeEnvelope(w, http.StatusUnprocessableEntity, "validation_error", "the record does not validate")
+				default:
+					writeJSON(w, http.StatusAccepted, acceptedBody)
+				}
+			})
+			rep := newTestReporter(t, ts, "", func(cfg *config.Config, _ *Options) {
+				cfg.SpoolMaxBytes = recordBytes + 32
+			})
+
+			for i := 0; i < 3; i++ {
+				if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+					t.Fatalf("Report %d during the outage: %v", i+1, err)
+				}
+			}
+			if got := rep.spool.PendingDropped(); got != 2 {
+				t.Fatalf("pending dropped = %d, want 2 from the two records the one-record spool pushed out", got)
+			}
+			records, err := rep.spool.Peek(1)
+			if err != nil {
+				t.Fatalf("peek the spool: %v", err)
+			}
+			if len(records) != 1 {
+				t.Fatalf("the spool holds %d records, want 1", len(records))
+			}
+			if got := payloadDropped(records[0]); got != 1 {
+				t.Fatalf("the spooled record carries spool_dropped = %d, want the 1 drop pending when it was built", got)
+			}
+
+			mu.Lock()
+			state = tc.flushState
+			mu.Unlock()
+
+			before := len(ts.recorded())
+			flushed, err := rep.Flush(context.Background())
+			if err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+			if flushed != tc.wantFlushed {
+				t.Errorf("Flush delivered %d records, want %d", flushed, tc.wantFlushed)
+			}
+			if got := rep.spool.PendingDropped(); got != tc.wantPending {
+				t.Errorf("pending dropped = %d after the flush, want %d", got, tc.wantPending)
+			}
+			if got := rep.spool.Len(); got != 0 {
+				t.Errorf("the spool holds %d records after the flush, want 0", got)
+			}
+			afterFlush := ts.recorded()
+			if len(afterFlush) != before+1 {
+				t.Fatalf("the server saw %d requests for the flush, want 1", len(afterFlush)-before)
+			}
+			if got := decodeReport[int64](t, afterFlush[before], "spool_dropped"); got != 1 {
+				t.Errorf("the flushed record carried spool_dropped = %d, want 1", got)
+			}
+			t.Logf("the flush facing %q accepted %d of the record carrying spool_dropped=1 and left pending dropped = %d",
+				tc.flushState, tc.wantFlushed, rep.spool.PendingDropped())
+
+			// The next live report carries only what the flush left pending, so
+			// the payloads the control plane accepted add up to the 2 drops.
+			mu.Lock()
+			state = "up"
+			mu.Unlock()
+			live, err := rep.Report(context.Background(), testSnapshot())
+			if err != nil {
+				t.Fatalf("Report after the flush: %v", err)
+			}
+			if live.Outcome != OutcomeAccepted {
+				t.Fatalf("outcome = %q, want %q", live.Outcome, OutcomeAccepted)
+			}
+			if live.Dropped != tc.wantPending {
+				t.Errorf("the live report carried %d drops, want the %d the flush left pending", live.Dropped, tc.wantPending)
+			}
+			recs := ts.recorded()[before:]
+			if got := decodeReport[int64](t, recs[len(recs)-1], "spool_dropped"); got != tc.wantPending {
+				t.Errorf("the live payload carried spool_dropped = %d, want %d", got, tc.wantPending)
+			}
+			var reported int64
+			for i, rec := range recs {
+				if i == 0 && tc.wantFlushed == 0 {
+					// The refused record was never accepted, so it reported no
+					// drops to the control plane.
+					continue
+				}
+				if raw, ok := rec.report["spool_dropped"]; ok {
+					var n int64
+					if jerr := json.Unmarshal(raw, &n); jerr != nil {
+						t.Fatalf("decoding spool_dropped: %v", jerr)
+					}
+					reported += n
+				}
+			}
+			if reported != 2 {
+				t.Errorf("the accepted payloads reported %d drops in total, want 2 (the number actually dropped)", reported)
+			}
+			if got := rep.spool.PendingDropped(); got != 0 {
+				t.Errorf("pending dropped = %d after the live report was accepted, want 0", got)
+			}
+		})
 	}
 }
 

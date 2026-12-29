@@ -436,6 +436,85 @@ func TestSpoolDroppedAccountingAcrossReopen(t *testing.T) {
 	}
 }
 
+// TestSpoolClaimableDroppedClaimsEachRecordOnce checks the per-record claim accounting: a
+// spool_dropped count a queued record carries stops being claimable by later payloads, an
+// accepted record's claim is acknowledged once, and a claim returns to the claimable pool
+// when its record leaves the spool unaccepted — refused permanently or pushed out by the
+// cap. Without it a backlog of records each carrying a count would report the same drops
+// once per accepted record.
+func TestSpoolClaimableDroppedClaimsEachRecordOnce(t *testing.T) {
+	// Every record has the same width, claim field included, so the cap holds a whole
+	// number of records whatever they carry. Padding with spaces rather than zeros keeps
+	// the numeric fields valid JSON.
+	carrying := func(seq, drops int) []byte {
+		return fmt.Appendf(nil, `{"sequence":%5d,"spool_dropped":%3d}`, seq, drops)
+	}
+	recordBytes := onDiskBytes(carrying(0, 0))
+	dir := t.TempDir()
+	maxBytes := 2 * recordBytes
+	sp := openSpoolAt(t, dir, maxBytes) // holds two records
+
+	want := func(label string, wantPending, wantClaimable int64) {
+		t.Helper()
+		if got := sp.PendingDropped(); got != wantPending {
+			t.Errorf("%s: PendingDropped = %d, want %d", label, got, wantPending)
+		}
+		if got := sp.ClaimableDropped(); got != wantClaimable {
+			t.Errorf("%s: ClaimableDropped = %d, want %d", label, got, wantClaimable)
+		}
+	}
+
+	mustAppend(t, sp, carrying(1, 0))
+	mustAppend(t, sp, carrying(2, 0))
+	want("two records fill the spool", 0, 0)
+
+	// The third append pushes a record out: one report dropped, one drop claimable.
+	mustAppend(t, sp, carrying(3, 0))
+	want("one record pushed out", 1, 1)
+
+	// A payload that carries that drop claims it: the next payload has only the drop its
+	// own append pushes out left to claim.
+	mustAppend(t, sp, carrying(4, 1))
+	want("a queued record carries one drop", 2, 1)
+	mustAppend(t, sp, carrying(5, 1))
+	want("two queued records carry one drop each", 3, 1)
+
+	// The claims are derived from the records, so a restart keeps them.
+	sp = openSpoolAt(t, dir, maxBytes)
+	want("after reopening", 3, 1)
+	wantRecords(t, mustPeek(t, sp, 10), carrying(4, 1), carrying(5, 1))
+
+	// A record refused permanently leaves the spool without acknowledgement, so the drop
+	// it carried is claimable again.
+	mustAck(t, sp, 1)
+	want("after the claimed record was refused", 3, 2)
+
+	// A record accepted with its claim acknowledged consumes that drop once.
+	mustAck(t, sp, 1)
+	if err := sp.AckDropped(1); err != nil {
+		t.Fatalf("AckDropped(1): %v", err)
+	}
+	want("after the claimed record was accepted", 2, 2)
+
+	// A record pushed out by the cap releases its claim: the two drops it carried were
+	// never accepted, and the record's own displacement adds one more.
+	mustAppend(t, sp, carrying(6, 2))
+	want("a record claims the two pending drops", 2, 0)
+	mustAppend(t, sp, carrying(7, 0))
+	want("the second record claims nothing further", 2, 0)
+	mustAppend(t, sp, carrying(8, 0))
+	want("the cap pushed out the record carrying two drops", 3, 3)
+	wantRecords(t, mustPeek(t, sp, 10), carrying(7, 0), carrying(8, 0))
+
+	// The released claims survive another restart.
+	sp = openSpoolAt(t, dir, maxBytes)
+	want("after reopening with released claims", 3, 3)
+
+	// A claim that cannot be read as a non-negative count is no claim at all.
+	mustAppend(t, sp, []byte(`{"sequence":9,"spool_dropped":-4}`))
+	want("a negative claim is not counted", 4, 4)
+}
+
 // TestSpoolPeekAckDrainOrder checks that records come back oldest first, that Peek leaves
 // them in place, that Ack removes exactly the oldest n, and that Drain removes what it
 // returns.

@@ -368,7 +368,13 @@ export function LogsPage(): ReactElement {
     () => buildLogSearchParams({ filters, window: searchWindow, cursor }),
     [filters, searchWindow, cursor],
   );
-  const { data, error: queryError, isFetching, refetch } = useLogSearch(params);
+  // `keepPrevious` is what lets `LogSearch` keep the page on screen under its
+  // `Loading page…` line while the next cursor's page is on the wire: every
+  // page is its own query key, so without it `data` is absent for the whole of
+  // each page request and the table would empty on every press of the pager.
+  const { data, error: queryError, isFetching, refetch } = useLogSearch(params, {
+    keepPrevious: true,
+  });
 
   const page = cursorStack.length;
   const canGoBack = cursorStack.length > 1;
@@ -398,8 +404,18 @@ export function LogsPage(): ReactElement {
     }
   };
 
-  /** Pages forward: the opaque token is pushed onto the stack and sent verbatim. */
+  /**
+   * Pages forward: the opaque token is pushed onto the stack and sent verbatim.
+   *
+   * A cursor the stack already carries is refused. While a page request is in
+   * flight `result` is the retained previous page (`keepPrevious`), so its
+   * `next_cursor` is the cursor that request was made with — pushing it again
+   * would make the stack count a page that does not exist.
+   */
   const handleNextPage = (nextCursor: string): void => {
+    if (cursorStack.includes(nextCursor)) {
+      return;
+    }
     setCursorStack((current) => [...current, nextCursor]);
     setQuery((current) => ({ ...current, cursor: nextCursor }));
   };

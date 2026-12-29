@@ -358,9 +358,9 @@ func New(cfg *config.Config, opts Options) (*Reporter, error) {
 // on a copy at send time (internal/collector's package doc records the split).
 //
 // The sequence is persisted before any network attempt and before any spool
-// append, so a crash can at worst burn a number and can never reuse one. The
-// payload is then built once and either delivered or appended to the spool
-// verbatim; nothing re-stamps it.
+// append, so a crash can at worst burn a number and can never reuse one. Any
+// backlog is flushed, then the payload is built once and either delivered or
+// appended to the spool verbatim; nothing re-stamps it.
 //
 // Report returns a non-nil error only when the report could neither be
 // delivered nor spooled — a sequence that cannot be persisted, a payload that
@@ -388,18 +388,17 @@ func (r *Reporter) Report(ctx context.Context, snap collector.Snapshot) (Result,
 		return Result{}, err
 	}
 
-	// spool_dropped is read when the payload is built, not when it is sent, so
-	// the count the payload carries is the one it is acknowledged against.
-	dropped := r.spool.PendingDropped()
-	body, err := r.encodeReport(snap, sequence, r.clockOffsetMS, dropped)
-	if err != nil {
-		return Result{}, err
-	}
-
-	// A backlog is drained before the live report is attempted. If the flush
-	// stops on a failure that means the control plane is not taking reports at
-	// all, the live payload is spooled behind the backlog rather than sent
-	// against a backend that has just refused us: recovery stays paced and
+	// A backlog is drained before the live payload is built and before the live
+	// report is attempted. Flushing first is what keeps the drop count exact: a
+	// spooled record may itself carry spool_dropped, and the flush acknowledges
+	// the drops the control plane has just been told about, so the live payload
+	// must be built from what is still pending after the flush rather than
+	// repeat what a flushed record already reported (AAP §0.4.2: dropped counts
+	// are reported on the next accepted report).
+	//
+	// If the flush stops on a failure that means the control plane is not taking
+	// reports at all, the live payload is spooled behind the backlog rather than
+	// sent against a backend that has just refused us: recovery stays paced and
 	// order is preserved.
 	if r.spool.Len() > 0 {
 		cycle, ferr := r.flushLocked(ctx)
@@ -407,8 +406,27 @@ func (r *Reporter) Report(ctx context.Context, snap collector.Snapshot) (Result,
 			return Result{}, ferr
 		}
 		if cycle.failure != nil && cycle.blocksLive {
+			// The live payload carries the drops neither an accepted report nor
+			// a record still queued carries, which a flush that got part of the
+			// backlog accepted may have reduced.
+			dropped := r.spool.ClaimableDropped()
+			body, err := r.encodeReport(snap, sequence, r.clockOffsetMS, dropped)
+			if err != nil {
+				return Result{}, err
+			}
 			return r.spoolLiveAfterFlushFailure(body, sequence, dropped, *cycle.failure)
 		}
+	}
+
+	// spool_dropped is read when the payload is built, not when it is sent, so
+	// the count the payload carries is the one it is acknowledged against. It is
+	// the drops no accepted report and no record already queued carries, so a
+	// backlog of records that each carry their own count never reports the same
+	// drop twice (AAP §0.4.2).
+	dropped := r.spool.ClaimableDropped()
+	body, err := r.encodeReport(snap, sequence, r.clockOffsetMS, dropped)
+	if err != nil {
+		return Result{}, err
 	}
 
 	return r.conclude(sequence, dropped, body, r.deliver(ctx, body, sequence))
@@ -751,6 +769,22 @@ func (r *Reporter) flushLocked(ctx context.Context) (flushCycle, error) {
 			if err := r.spool.Ack(1); err != nil {
 				return cycle, fmt.Errorf("reporter: acknowledge spooled report sequence %d: %w", sequence, err)
 			}
+			// The record was built while drops were pending, so it carried them
+			// as spool_dropped and the control plane has now received them. Ack
+			// above has released the record's claim from the spool; subtracting
+			// the same count from the pending total is what keeps it from
+			// becoming claimable again by the next payload (AAP §0.4.2). A count
+			// that cannot be recorded is a warning rather than a delivery
+			// failure: the record was accepted, and the worst case is that the
+			// count is reported once more.
+			if carried := payloadDropped(record); carried > 0 {
+				if derr := r.spool.AckDropped(carried); derr != nil {
+					r.log().Warn("reporter: the accepted spooled report's spool drop count could not be recorded",
+						"sequence", sequence,
+						"error", r.redact(capText(derr.Error(), maxErrorCauseBytes)),
+					)
+				}
+			}
 			cycle.flushed++
 			r.backoff.Reset()
 			r.logOutcome(sequence, attempt, 0)
@@ -759,7 +793,10 @@ func (r *Reporter) flushLocked(ctx context.Context) (flushCycle, error) {
 			// The control plane refused this record permanently, and a rejected
 			// payload is never retried (AAP §0.14.1). Leaving it at the head of
 			// the spool would re-send it on every cycle and hold every newer
-			// record behind it, so it is dropped here and the cycle stops.
+			// record behind it, so it is dropped here and the cycle stops. The
+			// drop count it carried stays pending: Ack above has released its
+			// claim, so the next payload can carry those drops again, because
+			// nothing accepted has reported them yet.
 			if err := r.spool.Ack(1); err != nil {
 				return cycle, fmt.Errorf("reporter: drop rejected spooled report sequence %d: %w", sequence, err)
 			}
@@ -800,6 +837,24 @@ func payloadSequence(record []byte) int64 {
 		return 0
 	}
 	return head.Sequence
+}
+
+// payloadDropped reads the drop count a stamped record carries, so the flush can
+// acknowledge the drops the control plane has just been told about. A record
+// this package spooled carries the field only when there was something to
+// report; 0 means it was absent or the record was corrupt, and a negative value
+// is read the same way because no count this package stamps is negative.
+func payloadDropped(record []byte) int64 {
+	var head struct {
+		SpoolDropped int64 `json:"spool_dropped"`
+	}
+	if err := json.Unmarshal(record, &head); err != nil {
+		return 0
+	}
+	if head.SpoolDropped < 0 {
+		return 0
+	}
+	return head.SpoolDropped
 }
 
 // Close releases what the reporter holds for a shutdown that is already

@@ -76,6 +76,7 @@ from app.services.realtime import TOPIC_FLEET
 from app.settings import redact
 
 __all__ = [
+    "ADMIN_OWNED_STATUSES",
     "MAX_TRACKED_HOSTS",
     "RECENT_SEQUENCES_PER_HOST",
     "Evaluator",
@@ -110,12 +111,14 @@ _METRIC_SUMMARY_TYPE: Final[str] = "host.metric_summary"
 # module load, so this package imports before that module exists (module docstring).
 _EVALUATOR_MODULE: Final[str] = "app.services.alerting"
 
-# The two ``hosts.status`` values a report may never lift back to ``up``. ``disabled`` is
-# an administrator's decision that ``PATCH /hosts/{id}`` alone reverses, and
-# ``auth_failed`` records a host whose agent token was revoked after repeated
+# The two ``hosts.status`` values no agent-facing path may lift back to ``up``.
+# ``disabled`` is an administrator's decision that ``PATCH /hosts/{id}`` alone reverses,
+# and ``auth_failed`` records a host whose agent token was revoked after repeated
 # authentication failures. A report arriving for either leaves the status exactly as the
-# admin path set it: the host's own agent is not the authority on its enablement.
-_ADMIN_OWNED_STATUSES: Final[frozenset[str]] = frozenset(
+# admin path set it: the host's own agent is not the authority on its enablement. Exported
+# because :mod:`app.services.presence` applies the same rule to the availability
+# transitions its control-channel events drive.
+ADMIN_OWNED_STATUSES: Final[frozenset[str]] = frozenset(
     {HostStatus.auth_failed.value, HostStatus.disabled.value}
 )
 
@@ -220,7 +223,7 @@ async def ingest_report(
         # Before the host's status is read below: the accepted report lifts a host the
         # liveness sweep marked ``degraded`` back to ``up`` (plan 0.4.6). ``disabled``
         # and ``auth_failed`` are the administrator's to lift, never a report's.
-        if host.status not in _ADMIN_OWNED_STATUSES:
+        if host.status not in ADMIN_OWNED_STATUSES:
             await uptime.mark_up(session, host, moment)
 
         # Every accepted report, a duplicate included: a retried report's samples still

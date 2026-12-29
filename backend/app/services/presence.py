@@ -18,13 +18,16 @@ shutdown.
 is already at least :data:`DOWN_AFTER_INTERVALS` report intervals old: three intervals,
 90 s at the default 30 s report interval. The registry's own reason token is logged
 beside the host id and never stored, so the interval's cause stays inside the
-vocabulary the uptime service publishes. A host an administrator disabled is admin-owned
-and neither transition moves it: ``_ADMIN_OWNED_STATUSES`` in
-:mod:`app.services.ingest` keeps ``disabled`` on the report path and
-:mod:`app.workers.liveness`'s candidate query excludes it, so the listener neither
-lifts ``disabled`` to ``up`` nor opens a ``down`` interval that would replace the
-status and re-admit the refused agent credential. Only ``PATCH /hosts/{id}`` reverses a
-disable.
+vocabulary the uptime service publishes. A host in an admin-owned status — ``disabled``,
+an administrator's decision, or ``auth_failed``, the mark the verifier leaves when five
+failed agent authentications revoke the token (plan 0.4.2) — is left exactly as the
+administrator or the verifier set it, and neither transition moves it: the
+:data:`app.services.ingest.ADMIN_OWNED_STATUSES` set keeps both off the report path,
+:mod:`app.workers.liveness`'s candidate query excludes them and
+:mod:`app.services.uptime`'s reconciler repairs nothing against them, so the listener
+neither lifts either status to ``up`` nor opens a ``down`` interval that would erase the
+status an operator acts on and re-admit the refused agent credential. Only an
+administrator action reverses either status.
 
 **Why a disconnect alone does not mark a host down.** Ingest is a second, independent
 HTTPS channel (plan 0.3.2): an agent whose control socket dropped keeps reporting
@@ -52,8 +55,9 @@ from typing import Final
 
 from app.agent_hub.registry import PresenceListener
 from app.db import session as db_session
-from app.db.models import Host, HostStatus
+from app.db.models import Host
 from app.services import uptime
+from app.services.ingest import ADMIN_OWNED_STATUSES
 from app.settings import redact
 
 __all__ = [
@@ -120,11 +124,13 @@ class UptimePresenceListener(PresenceListener):
         """Mark the host up when its control channel connects (plan 0.3.2 step 2).
 
         An unknown host id is a no-op logged at INFO: a socket can outlive a deleted host
-        row, and there is nothing to mark up for a host that does not exist. A host whose
-        status is ``disabled`` is admin-owned and left exactly as the administrator set
-        it: no ``up`` interval opens, because only ``PATCH /hosts/{id}`` reverses a
-        disable. ``mark_up`` is idempotent, so a reconnect while the host is already up
-        writes no second interval; an interval opened by this connect is logged at INFO.
+        row, and there is nothing to mark up for a host that does not exist. A host in an
+        admin-owned status — ``disabled`` or ``auth_failed`` — is left exactly as the
+        administrator or the verifier set it: no ``up`` interval opens, no status is
+        written and nothing is published, because only an administrator action reverses
+        either status. ``mark_up`` is idempotent, so a reconnect while the host is already
+        up writes no second interval; an interval opened by this connect is logged at
+        INFO.
         """
         try:
             now = self._now()
@@ -136,16 +142,18 @@ class UptimePresenceListener(PresenceListener):
                         extra={"host_id": host_id},
                     )
                     return
-                # A host an administrator disabled is admin-owned: ``_ADMIN_OWNED_STATUSES``
-                # in app.services.ingest protects that status on the report path and the
-                # liveness sweep's candidate query excludes it, so the presence listener
-                # must neither lift ``disabled`` to ``up`` nor open a ``down`` interval
-                # that would replace it and re-admit the refused agent credential.
-                if host.status == HostStatus.disabled.value:
+                # A host in an admin-owned status — disabled by an administrator, or
+                # marked auth_failed when the verifier revoked its token — is left as it
+                # was set: ``ADMIN_OWNED_STATUSES`` in app.services.ingest protects both
+                # statuses on the report path, the liveness sweep's candidate query
+                # excludes them and uptime repairs nothing against them, so the presence
+                # listener must neither lift either to ``up`` nor open a ``down`` interval
+                # that would erase the signal and re-admit the refused agent credential.
+                if host.status in ADMIN_OWNED_STATUSES:
                     logger.info(
-                        "control channel connected for a disabled host; "
+                        "control channel connected for an admin-owned host; "
                         "leaving its status to the administrator",
-                        extra={"host_id": host_id},
+                        extra={"host_id": host_id, "status": host.status},
                     )
                     return
                 opened = await uptime.mark_up(session, host, now=now)
@@ -159,10 +167,11 @@ class UptimePresenceListener(PresenceListener):
 
         A disconnect while reports are still current leaves the host alone and is logged
         at INFO: ingest is a separate channel that may keep delivering, and the liveness
-        sweep owns the down transition for silence (plan 0.4.6). A host whose status is
-        ``disabled`` is admin-owned and left alone whatever its last report age: no
-        ``down`` interval opens, because replacing the status would re-admit the agent
-        credential the verifier refuses for a disabled host. A host that never reported
+        sweep owns the down transition for silence (plan 0.4.6). A host in an admin-owned
+        status — ``disabled`` or ``auth_failed`` — is left alone whatever its last report
+        age: no ``down`` interval opens, no status is written and nothing is published,
+        because replacing the status would erase the signal an operator acts on and
+        re-admit the agent credential the verifier refuses. A host that never reported
         gets no down interval — there is no availability to close. When the host is
         already silent at or past :data:`DOWN_AFTER_INTERVALS` report intervals,
         :func:`app.services.uptime.mark_down` opens the ``down`` interval with the
@@ -179,14 +188,15 @@ class UptimePresenceListener(PresenceListener):
                         extra={"host_id": host_id, "reason": reason},
                     )
                     return
-                # The same admin-owned rule as on_connected: a disabled host's status is
-                # the administrator's, so a disconnect must not open a ``down`` interval
-                # that would replace it and re-admit the refused agent credential.
-                if host.status == HostStatus.disabled.value:
+                # The same admin-owned rule as on_connected: a disabled or auth_failed
+                # host's status belongs to the administrator or the verifier, so a
+                # disconnect must not open a ``down`` interval that would erase it and
+                # re-admit a refused agent credential.
+                if host.status in ADMIN_OWNED_STATUSES:
                     logger.info(
-                        "control channel disconnected for a disabled host; "
+                        "control channel disconnected for an admin-owned host; "
                         "leaving its status to the administrator",
-                        extra={"host_id": host_id, "reason": reason},
+                        extra={"host_id": host_id, "reason": reason, "status": host.status},
                     )
                     return
                 if not self._silent_past_threshold(host, now):

@@ -7,12 +7,13 @@ installs the one implementation — :class:`app.services.presence.UptimePresence
 transitions (plan 0.3.2 step 2 and plan 0.4.6): a connect marks the host up; a disconnect
 marks it down only when its reports are already at least three report intervals old, so
 a control channel that drops while ingest keeps flowing never opens a ``down`` interval;
-a host that never reported has no availability to close; a host an administrator
-disabled is admin-owned, so neither transition moves it — a connect leaves its status
-``disabled`` without opening an interval and a disconnect opens no ``down`` interval even
-past the silence threshold; a listener failure is logged as a WARNING naming the host id
-with the message redacted and is never raised into the registry; and the lifespan
-installs the listener on the process-wide registry and detaches it on shutdown.
+a host that never reported has no availability to close; a host in an admin-owned status
+— ``disabled`` or ``auth_failed`` — is left as the administrator or the verifier set it,
+so neither transition moves it: a connect opens no interval and a disconnect opens no
+``down`` interval even past the silence threshold; a listener failure is logged as a
+WARNING naming the host id with the message redacted and is never raised into the
+registry; and the lifespan installs the listener on the process-wide registry and
+detaches it on shutdown.
 
 The database session and the uptime transitions are stubbed at the module boundary, so
 nothing here touches PostgreSQL or InfluxDB.
@@ -281,24 +282,31 @@ async def test_on_connected_ignores_an_unknown_host(
     assert record.host_id == _HOST_ID
 
 
-async def test_on_connected_leaves_a_disabled_host_to_the_administrator(
+@pytest.mark.parametrize(
+    "status",
+    ["disabled", "auth_failed"],
+    ids=["disabled", "auth_failed"],
+)
+async def test_on_connected_leaves_an_admin_owned_host_to_the_administrator(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
     caplog: LogCaptureFixture,
+    status: str,
 ) -> None:
-    host = _host(last_report_at=_NOW - timedelta(seconds=10), status="disabled")
+    host = _host(last_report_at=_NOW - timedelta(seconds=10), status=status)
     session = _install_session(monkeypatch, host)
 
     with caplog.at_level(logging.INFO, logger=_PRESENCE_LOGGER):
         await _listener().on_connected(host.id)
 
     assert session.get_calls == [(Host, host.id)]
-    assert host.status == "disabled"
+    assert host.status == status
     assert uptime_stub.mark_up_calls == []
     assert uptime_stub.mark_down_calls == []
     assert _presence_records(caplog, logging.WARNING) == []
     record = _only_presence_record(caplog, logging.INFO)
     assert record.host_id == host.id
+    assert record.status == status
 
 
 # ---------------------------------------------------------------------- on_disconnected
@@ -424,17 +432,23 @@ async def test_on_disconnected_ignores_an_unknown_host(
         (30, 91),
     ],
 )
-async def test_on_disconnected_never_marks_a_disabled_host_down(
+@pytest.mark.parametrize(
+    "status",
+    ["disabled", "auth_failed"],
+    ids=["disabled", "auth_failed"],
+)
+async def test_on_disconnected_never_marks_an_admin_owned_host_down(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
     caplog: LogCaptureFixture,
     report_interval_seconds: int,
     age_seconds: int,
+    status: str,
 ) -> None:
     host = _host(
         last_report_at=_NOW - timedelta(seconds=age_seconds),
         report_interval_seconds=report_interval_seconds,
-        status="disabled",
+        status=status,
     )
     session = _install_session(monkeypatch, host)
 
@@ -442,13 +456,14 @@ async def test_on_disconnected_never_marks_a_disabled_host_down(
         await _listener().on_disconnected(host.id, "connection_error")
 
     assert session.get_calls == [(Host, host.id)]
-    assert host.status == "disabled"
+    assert host.status == status
     assert uptime_stub.mark_down_calls == []
     assert uptime_stub.mark_up_calls == []
     assert _presence_records(caplog, logging.WARNING) == []
     record = _only_presence_record(caplog, logging.INFO)
     assert record.host_id == host.id
     assert record.reason == "connection_error"
+    assert record.status == status
 
 
 # ----------------------------------------------------------------------- failure paths

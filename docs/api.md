@@ -251,11 +251,13 @@ metric `number | null` before the first report.
 
 `POST /api/v1/hosts` answers `{host, agent_token}` and `POST /api/v1/hosts/{id}/token`
 answers `{agent_token}`. The token is 32 random bytes and is returned exactly once: the
-backend stores its argon2id hash and last four characters only. `PATCH /api/v1/hosts/{id}`
-with `disabled: true` moves the host to `disabled` and leaves that token row intact: the
-host's agent is refused `401` at authentication on every request and every channel
-handshake while the status stands, and the same token is accepted again once the host is
-re-enabled.
+backend stores its argon2id hash and last four characters only. Rotation clears the
+revocation: a host left `auth_failed` returns to `pending`, while a `disabled` host stays
+`disabled`, which only `PATCH /api/v1/hosts/{id}` with `disabled: false` reverses.
+`PATCH /api/v1/hosts/{id}` with `disabled: true` moves the host to `disabled` and leaves
+that token row intact: the host's agent is refused `401` at authentication on every
+request and every channel handshake while the status stands, and the same token is
+accepted again once the host is re-enabled.
 
 ### System health and channels
 

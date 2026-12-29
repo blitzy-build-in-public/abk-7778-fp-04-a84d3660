@@ -1055,6 +1055,13 @@ async def rotate_agent_token(
     any revocation is cleared; the previous token stops being accepted at the
     host's next request (plan 0.4.3, key custody). A host that somehow has no
     token row gets one, because rotation must always leave a usable credential.
+    ``app.api.deps`` writes a revocation and ``hosts.status = 'auth_failed'``
+    together, so rotation lifts both halves: a host left ``auth_failed`` returns
+    to ``pending`` in the same transaction, where its next accepted report makes
+    it ``up`` (plan 0.4.2). Every other status stands — ``disabled`` in
+    particular stays ``disabled``, because only ``PATCH /hosts/{id}`` with
+    ``disabled: false`` re-enables a host.
+
     The consecutive agent authentication failures counted for the host are cleared
     once the rotation has committed: they were counted against the superseded
     token, and one failure on the new one would otherwise reach the revocation
@@ -1078,6 +1085,15 @@ async def rotate_agent_token(
         token_row.last_four = minted.last_four
         token_row.created_at = _now()
         token_row.revoked_at = None
+    # The revocation in app.api.deps sets revoked_at and hosts.status = 'auth_failed'
+    # together, so clearing only the revocation would leave a host whose credential
+    # works again still reading auth_failed in the dashboard, which tells an operator
+    # to rotate the token it has just rotated (plan 0.4.2). 'pending' is where a new
+    # host starts and where its next accepted report makes it 'up'. A host in any
+    # other status keeps it: 'disabled' in particular is reversed only by PATCH
+    # /hosts/{id} with disabled: false, never by a rotation.
+    if host.status == HostStatus.auth_failed.value:
+        host.status = HostStatus.pending.value
     await session.commit()
     # The failures counted so far belong to the token that was just replaced, so
     # the new credential starts from zero: carrying them over would leave it one

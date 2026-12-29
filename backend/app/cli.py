@@ -1044,12 +1044,20 @@ def _create_user_command(args: argparse.Namespace) -> int:
 async def _rotate_token(settings: Settings, identifier: str) -> int:
     """Replace one host's token digest and print the new plaintext exactly once.
 
-    The row rewrite mirrors ``POST /hosts/{id}/token`` in :mod:`app.api.routes_hosts`:
+    The row rewrite matches ``POST /hosts/{id}/token`` in :mod:`app.api.routes_hosts`:
     ``host_tokens.host_id`` is unique, so the host's one row receives the new digest, the
     new last four characters, a fresh creation time and no revocation, and a host without
-    a row gets one because rotation must always leave a usable credential. The plaintext
-    token is the only thing printed to stdout, so a script can capture it; the
-    human-facing status goes to stderr (plan 0.4.2).
+    a row gets one because rotation must always leave a usable credential. As in that
+    route, a host left ``auth_failed`` returns to ``pending`` in the same transaction:
+    ``app.api.deps`` writes the revocation and ``hosts.status = 'auth_failed'`` together,
+    so clearing only the revocation would leave a host whose new credential is accepted
+    still reading ``auth_failed`` in the dashboard, which tells an operator to rotate the
+    token it has just rotated; ``pending`` is where a new host starts and where its next
+    accepted report makes it ``up`` (plan 0.4.2). Every other status stands — ``disabled``
+    in particular stays ``disabled``, because only ``PATCH /hosts/{id}`` with
+    ``disabled: false`` re-enables a host. The plaintext token is the only thing printed
+    to stdout, so a script can capture it; the human-facing status goes to stderr
+    (plan 0.4.2).
     """
     now = _now()
     async with db_session.session_scope() as session:
@@ -1074,6 +1082,15 @@ async def _rotate_token(settings: Settings, identifier: str) -> int:
             token_row.last_four = minted.last_four
             token_row.created_at = now
             token_row.revoked_at = None
+        # ``app.api.deps`` writes the revocation and ``hosts.status = 'auth_failed'``
+        # together, so lifting the revocation on its own would leave a host whose new
+        # credential is accepted still reading auth_failed in the dashboard, which tells
+        # an operator to rotate the token it has just rotated (plan 0.4.2). 'pending' is
+        # where a new host starts and where its next accepted report makes it 'up'. A
+        # host in any other status keeps it: 'disabled' in particular is reversed only by
+        # PATCH /hosts/{id} with disabled: false, never by a rotation.
+        if host.status == HostStatus.auth_failed.value:
+            host.status = HostStatus.pending.value
         host_name = host.name
     # After the commit, and as the only line on stdout: this is the one place the CLI
     # emits a credential, and it exists so `TOKEN=$(python -m app.cli rotate-token ...)`

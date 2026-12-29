@@ -28,7 +28,8 @@ What is asserted here:
 * ``create-user`` creates an account (role defaulting to viewer, password read from a
   non-interactive stdin), refuses a duplicate address and echoes no password.
 * ``rotate-token`` accepts a host name or ULID id, replaces the digest, upserts a missing
-  token row, refuses an unknown host, and prints the new plaintext token alone on stdout.
+  token row, refuses an unknown host, prints the new plaintext token alone on stdout, and
+  lifts a host left ``auth_failed`` back to ``pending`` while every other status stands.
 * An unwritable seed directory fails cleanly, non-zero, before any row is inserted.
 
 The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset,
@@ -861,3 +862,39 @@ def test_rotate_token_refuses_an_unknown_host(
     assert captured.out == ""
     assert "no host" in captured.err
     assert _read(database) == before
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_status"),
+    [("auth_failed", "pending"), ("disabled", "disabled")],
+)
+def test_rotate_token_lifts_auth_failed_and_leaves_other_statuses(
+    database: _Database,
+    status: str,
+    expected_status: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _seed(database) == 0
+    capsys.readouterr()
+    before = _read(database)
+    host_id, host_name, _, _ = before.hosts[0]
+    _write(database, sa.update(Host).where(Host.id == host_id).values(status=status))
+
+    assert cli.main(["rotate-token", host_name]) == 0
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines()
+    assert len(lines) == 1
+    assert host_name in captured.err
+    assert lines[0] not in captured.err
+
+    after = _read(database)
+    statuses = {name: host_status for _, name, host_status, _ in after.hosts}
+    before_statuses = {name: host_status for _, name, host_status, _ in before.hosts}
+    assert statuses.pop(host_name) == expected_status
+    before_statuses.pop(host_name)
+    assert statuses == before_statuses
+    row = next(row for row in after.tokens if row[0] == host_id)
+    assert row[1] != ""
+    assert row[2] == lines[0][-4:]
+    assert row[3] is None
+    assert verify_agent_token(lines[0], row[1], pepper=_PEPPER)

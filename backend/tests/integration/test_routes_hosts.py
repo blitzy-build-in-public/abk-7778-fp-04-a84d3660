@@ -870,6 +870,50 @@ async def test_rotating_the_agent_token_clears_the_accumulated_failure_count(
 
 
 @pytest.mark.parametrize(
+    ("starting_status", "expected_status"),
+    [
+        pytest.param("auth_failed", "pending", id="auth-failed-returns-to-pending"),
+        pytest.param("disabled", "disabled", id="disabled-stays-disabled"),
+    ],
+)
+async def test_rotating_the_agent_token_lifts_only_the_auth_failed_status(
+    database: _Database, starting_status: str, expected_status: str
+) -> None:
+    """Rotation returns an ``auth_failed`` host to ``pending``; ``disabled`` stands.
+
+    ``app.api.deps`` revokes the token and marks the host ``auth_failed`` together, so a
+    rotation that cleared only ``revoked_at`` would leave the host reading ``auth_failed``
+    on the fleet list while its new credential is accepted (plan 0.4.2). A disabled host
+    is the administrator's to re-enable through ``PATCH /hosts/{id}``, so the rotation
+    leaves that status exactly as it found it.
+    """
+    app = _build_app(database.session)
+    await database.session.execute(
+        sa.update(Host).where(Host.id == database.host_id).values(status=starting_status)
+    )
+    await database.session.commit()
+
+    rotated = await _request(
+        app,
+        "POST",
+        f"/api/v1/hosts/{database.host_id}/token",
+        headers=_admin(database),
+    )
+
+    assert rotated.status_code == 200
+    assert list(rotated.json()) == ["agent_token"]
+    assert rotated.json()["agent_token"]
+
+    listed = await _request(
+        app, "GET", f"/api/v1/hosts?status={expected_status}", headers=_admin(database)
+    )
+    assert listed.status_code == 200
+    assert [(row["id"], row["status"]) for row in listed.json()] == [
+        (database.host_id, expected_status)
+    ]
+
+
+@pytest.mark.parametrize(
     ("payload", "expected_failures"),
     [
         pytest.param({"disabled": False}, 0, id="re-enabled"),

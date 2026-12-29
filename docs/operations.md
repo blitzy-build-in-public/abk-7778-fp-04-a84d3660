@@ -251,7 +251,10 @@ and keeps`) is not in the dump either — a restore is a restart.
 1. `POST /api/v1/hosts/{id}/token` (admin) mints a new 32-byte token, rewrites the host's
    single `host_tokens` row in place (new hash, new last four characters, `revoked_at`
    cleared), resets the host's authentication-failure count and returns
-   `{"agent_token": "..."}` exactly once — the plaintext is never readable again.
+   `{"agent_token": "..."}` exactly once — the plaintext is never readable again. A host
+   the revocation left `auth_failed` returns to `pending` — where a new host starts and
+   its next accepted report takes it to `up` — while a `disabled` host stays `disabled`
+   until `PATCH /api/v1/hosts/{id}` with `disabled: false`.
 2. Write the plaintext into the host's `/etc/fleetview/agent.token` (mode `0600`) with
    whatever host-side tooling owns that file, and restart the agent
    (`systemctl restart fleetview-agent`). In the composed stack each simulated host copies

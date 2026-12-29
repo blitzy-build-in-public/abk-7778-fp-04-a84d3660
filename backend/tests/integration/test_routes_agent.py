@@ -27,8 +27,9 @@ The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it i
 so a unit-only run needs no database. Every test works in its own throwaway schema
 holding the whole ORM metadata, dropped on the way out, and nothing here reaches
 InfluxDB: the store is faked at ``app.services.ingest.get_influx`` and the alert
-evaluator is a recorder installed through ``app.services.ingest.set_evaluator``, because
-``app.services.alerting`` is not part of this checkout.
+evaluator is a recorder installed through ``app.services.ingest.set_evaluator`` so the
+test observes what ingest hands the evaluator without needing a rule set; when no
+recorder is installed, ingest resolves ``app.services.alerting.evaluate_report``.
 """
 
 from __future__ import annotations
@@ -140,7 +141,9 @@ class _RecordingInflux:
 
 
 class _RecordingEvaluator:
-    """Stands in for ``app.services.alerting.evaluate_report``, which is not in this tree."""
+    """Stands in for ``app.services.alerting.evaluate_report``, recording the host id and
+    sequence of every report ingest hands to its evaluator.
+    """
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, int]] = []

@@ -9,9 +9,9 @@ here rather than by a supervisor restarting it.
 What is registered
 ------------------
 Plan 0.7.4's loops all live in this process and every one of them is registered:
-the six loops ``GET /api/v1/system/health`` publishes (``liveness``, ``evaluation``,
-``topology``, ``log_partitions``, ``retention``, ``influx_tasks``), the agent-channel
-sweep and the housekeeping tick.
+the eight loops ``GET /api/v1/system/health`` publishes (``liveness``, ``evaluation``,
+``topology``, ``log_partitions``, ``retention``, ``influx_tasks``, ``agent_channels``,
+``housekeeping``) — the last two being the agent-channel sweep and the housekeeping tick.
 
 * ``liveness`` every :data:`app.workers.liveness.INTERVAL_SECONDS` (15 s), calling
   ``await app.workers.liveness.run()``: the host liveness sweep that marks a host
@@ -153,7 +153,7 @@ HOUSEKEEPING_INTERVAL_SECONDS: Final[float] = 60.0
 INFLUX_TASKS_INTERVAL_SECONDS: Final[float] = 600.0
 
 #: Job names, spelled once: they are the ``WorkerStatus.job`` values the health
-#: endpoints report and the names a log line carries. The six loop names are the ones
+#: endpoints report and the names a log line carries. The eight loop names are the ones
 #: ``app.schemas.system.WorkerStatus`` and ``docs/api.md`` publish in the ``workers.jobs``
 #: list.
 JOB_LIVENESS: Final[str] = "liveness"

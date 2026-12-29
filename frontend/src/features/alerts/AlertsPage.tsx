@@ -304,12 +304,22 @@ function formatBreachCount(count: number): string {
 }
 
 /**
- * A rule-level target by its kind: a systemd unit ends `.service`, everything
- * else is a process name (plan 0.4.6). Same vocabulary `AlertTable` uses for an
- * instance's target.
+ * A rule-level target by its kind, which the metric decides (plan 0.4.6): a
+ * disk rule's target is the mount path the evaluator derives per filesystem, a
+ * process rule's is a systemd unit when it ends `.service` and a process name
+ * otherwise, and any other metric's is shown as the API returned it. Same
+ * vocabulary `AlertTable` uses for an instance's target, so the rule table and
+ * the queue word one value alike.
  */
-function describeTarget(target: string): string {
-  return target.endsWith(UNIT_SUFFIX) ? `unit ${target}` : `process ${target}`;
+function describeTarget(metric: AlertMetric, target: string): string {
+  switch (metric) {
+    case 'disk.used_percent':
+      return `mount ${target}`;
+    case 'process.present':
+      return target.endsWith(UNIT_SUFFIX) ? `unit ${target}` : `process ${target}`;
+    default:
+      return target;
+  }
 }
 
 /**
@@ -323,19 +333,31 @@ function describeCondition(rule: AlertRule): string {
   const target = rule.target.trim();
   if (rule.comparison === 'absent') {
     const base = `${label} absent`;
-    return target === '' ? base : `${base} ${EFFECTIVE_SEPARATOR} ${describeTarget(target)}`;
+    return target === ''
+      ? base
+      : `${base} ${EFFECTIVE_SEPARATOR} ${describeTarget(rule.metric, target)}`;
   }
   const base = `${label} ${comparisonSymbol(rule.comparison)} ${formatQuantity(rule.threshold, rule.unit)}`;
-  return target === '' ? base : `${base} ${EFFECTIVE_SEPARATOR} ${describeTarget(target)}`;
+  return target === ''
+    ? base
+    : `${base} ${EFFECTIVE_SEPARATOR} ${describeTarget(rule.metric, target)}`;
 }
 
-/** What the rule itself applies to every host: a threshold, or an `absent` rule's target. */
+/**
+ * What the rule itself applies to every host: an `absent` rule's target, or a
+ * threshold and the target the rule carries beside it. `alert_rules.target` is
+ * empty for a metric rule by convention, but the API accepts one (a disk rule's
+ * mount path) and the column must show it rather than drop it. A host's own
+ * parts are comma-separated (`describeOverride` below), so a target travels
+ * with the value it qualifies the same way here.
+ */
 function describeGlobalValue(rule: AlertRule): string {
+  const target = rule.target.trim();
   if (rule.comparison === 'absent') {
-    const target = rule.target.trim();
-    return target === '' ? EM_DASH : describeTarget(target);
+    return target === '' ? EM_DASH : describeTarget(rule.metric, target);
   }
-  return formatQuantity(rule.threshold, rule.unit);
+  const quantity = formatQuantity(rule.threshold, rule.unit);
+  return target === '' ? quantity : `${quantity}, ${describeTarget(rule.metric, target)}`;
 }
 
 /**
@@ -354,7 +376,7 @@ function describeOverride(rule: AlertRule, override: AlertRuleOverride, hostName
   }
   if (override.target !== null) {
     const target = override.target.trim();
-    parts.push(target === '' ? NO_TARGET_LABEL : describeTarget(target));
+    parts.push(target === '' ? NO_TARGET_LABEL : describeTarget(rule.metric, target));
   }
   if (override.enabled !== null) {
     parts.push(override.enabled ? ENABLED_LABEL : DISABLED_LABEL);

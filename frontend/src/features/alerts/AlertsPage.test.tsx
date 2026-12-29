@@ -76,6 +76,7 @@ import type {
   StubResponse,
   WebSocketFakeRegistry,
 } from '../../test/render';
+import { alertTargetLabel } from './AlertTable';
 import { AlertsPage } from './AlertsPage';
 
 /* ============================================================================
@@ -685,6 +686,67 @@ describe('AlertsPage: the rule table', () => {
     expect(rules.getByText('disabled')).toBeInTheDocument();
     expect(rules.getAllByText('critical')).toHaveLength(3);
     expect(rules.getAllByText('warning')).toHaveLength(2);
+  });
+
+  it("words a target by its rule metric and keeps a threshold rule's target in the all-hosts part", async () => {
+    // Only an `absent` rule is required to carry a target, so the API can return
+    // a threshold rule with one — a disk rule's mount path, or a per-host
+    // override that replaces it (plan 0.4.6, 0.7.3). Both columns word that
+    // value by the rule's metric, the way the queue does.
+    const mountedDiskRule: AlertRule = {
+      ...DISK_RULE,
+      id: 21,
+      name: 'Disk /var/lib/docker filling up',
+      target: '/var/lib/docker',
+    };
+    const bareProcessRule: AlertRule = {
+      ...PROCESS_RULE,
+      id: 22,
+      name: 'redis running',
+      target: 'redis-server',
+    };
+    const rows: AlertRuleWithOverrides[] = [
+      {
+        rule: mountedDiskRule,
+        overrides: [
+          {
+            rule_id: mountedDiskRule.id,
+            host_id: HOST_A_ID,
+            threshold: null,
+            consecutive_breaches: null,
+            target: '/mnt/data',
+            enabled: null,
+          },
+        ],
+      },
+      { rule: bareProcessRule, overrides: [] },
+    ];
+
+    mountPage({ 'GET /api/v1/alert-rules': () => ({ body: rows }) });
+    openView('Rules');
+    const rules = within(await screen.findByRole('table', { name: RULES_TABLE_CAPTION }));
+    await rules.findByText(mountedDiskRule.name);
+
+    // A mount path is named a mount, never a process, and the rule-level target
+    // travels with the all-hosts value it qualifies.
+    expect(rules.getByText('Disk > 80 % · mount /var/lib/docker')).toBeInTheDocument();
+    expect(
+      rules.getByText('all hosts 80 %, mount /var/lib/docker · web-1 mount /mnt/data'),
+    ).toBeInTheDocument();
+    expect(rules.queryByText(/process \/var\/lib\/docker/u)).toBeNull();
+
+    // A process rule's target is a unit when it names one and a process otherwise.
+    expect(rules.getByText('Process absent · process redis-server')).toBeInTheDocument();
+    expect(rules.getByText('all hosts process redis-server')).toBeInTheDocument();
+
+    // The queue words the same target the way the rule table does.
+    expect(
+      alertTargetLabel({
+        instance: { ...FIRING_INSTANCE, rule_id: mountedDiskRule.id, target: '/var/lib/docker' },
+        rule: mountedDiskRule,
+        host: HOST_A,
+      }),
+    ).toBe('mount /var/lib/docker');
   });
 });
 

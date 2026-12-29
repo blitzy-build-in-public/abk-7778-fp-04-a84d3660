@@ -41,8 +41,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, CSSProperties, FormEvent, ReactElement } from 'react';
 
 import { ApiRequestError } from '../../api/client';
-import { useDeploymentTargets, useStartDeployment } from '../../api/queries';
-import type { DeploymentAccepted, DeploymentTarget } from '../../api/types';
+import { useDeploymentTargets, useHosts, useStartDeployment } from '../../api/queries';
+import type { DeploymentAccepted, DeploymentTarget, HostSummary } from '../../api/types';
 import { Button } from '../../components/ui/Button';
 import { Field, Select, TextInput } from '../../components/ui/Field';
 import { ConfirmDialog } from '../../components/ui/Modal';
@@ -107,6 +107,12 @@ const UNEXPECTED_START_ERROR = 'The deploy could not be started. The server repo
 
 /** One stable empty list while the target query holds no data. */
 const NO_TARGETS: readonly DeploymentTarget[] = [];
+
+/**
+ * One stable empty fleet while the host list holds no data, so the label lookup
+ * below never iterates a fresh array each render.
+ */
+const NO_HOSTS: readonly HostSummary[] = [];
 
 /* ============================================================================
  * Revision validation
@@ -523,7 +529,11 @@ export interface DeployStartContext {
 export interface DeployFormProps {
   /** When supplied the host is fixed (host detail tab) and no host selector is rendered. */
   hostId?: string;
-  /** Display name for a fixed host, used in the confirmation copy. */
+  /**
+   * Display name for a fixed host, used in the confirmation copy. A host chosen
+   * through the selector has no such prop: its name is read from the fleet list
+   * the selector offers, so the confirmation never names a host by its id.
+   */
   hostName?: string;
   /** Preselect a target (host detail tab). Must still be one of the host's targets. */
   targetId?: string;
@@ -584,7 +594,21 @@ export function DeployForm({
 
   const fixedHostId = hostId !== undefined && hostId !== '' ? hostId : null;
   const activeHostId = fixedHostId ?? scope.hostId;
-  const hostLabel = hostName ?? activeHostId ?? '';
+
+  // The name the confirmation calls the host by. A fixed host is named by the
+  // caller, whose host record is already loaded; a host picked through the
+  // shared scope selector is named from the same fleet list the selector draws
+  // its options from, so the dialog reads the operator's choice rather than its
+  // ULID (plan 0.4.2, 0.6.2). That read is enabled in the selector mode only:
+  // there the selector already subscribes to this exact key, and the fixed-host
+  // mode carries its name in `hostName`.
+  const fleetQuery = useHosts(undefined, { enabled: fixedHostId === null });
+  const fleetHosts: readonly HostSummary[] = fleetQuery.data ?? NO_HOSTS;
+  const selectedHostName =
+    activeHostId === null
+      ? undefined
+      : fleetHosts.find((host) => host.id === activeHostId)?.name;
+  const hostLabel = hostName ?? selectedHostName ?? activeHostId ?? '';
 
   // Passing the empty id is what keeps the query from firing before a host is
   // chosen: `useDeploymentTargets` disables itself on an empty id, and its key is

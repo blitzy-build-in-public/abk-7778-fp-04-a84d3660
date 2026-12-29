@@ -28,16 +28,19 @@
  * It is not collapsed on completion — a deploy that vanished the moment it ended
  * would hide its own result.
  *
- * *One query for the history, and one clock for its window.* Host, status and
+ * *One query for the history, and one fixed window for it.* Host, status and
  * window feed a single memoized filter object, so the query key is stable for
  * fixed filters and the 10-second poll `useDeployments` carries is the only one
  * on the screen: it runs while a row is `running` and stops when none is (plan
  * 0.4.5). The window comes from `useMetricRange`, the one place the
  * range → window mapping lives (plan 0.6.4 gap 2), and only `from`/`to` reach
  * the wire — this endpoint takes a window and never a `step`, `bucket` or
- * `resolution` (plan 0.4.4, 0.7.3). The hook slides that window's anchor once per
- * report interval, so the history follows the same clock as the charts and this
- * file starts no timer of its own.
+ * `resolution` (plan 0.4.4, 0.7.3). The hook's anchor timer is off
+ * (`slideWindow: false`): the window is fixed at mount and re-anchors only when
+ * the operator picks another range, so the history is re-issued only on a
+ * parameter change (plan 0.4.5 puts the report surfaces per query) and this file
+ * starts no timer of its own. A sliding anchor would move `from`/`to`, re-key
+ * the query and return the table to its loading state every report interval.
  *
  * *Every gap is stated.* A failing fleet read, a failing history read, an empty
  * fleet and an empty window each render a `StateMessage` saying which: an error
@@ -261,7 +264,14 @@ export function DeploymentsPage(): ReactElement {
   }, [hosts]);
 
   /* ---- The history's filters, and the single query they feed ---- */
-  const { range, setRange, from, to } = useMetricRange({ initialRange: DEFAULT_HISTORY_RANGE });
+  // The window is fixed: `slideWindow: false` leaves the anchor timer off, so
+  // `from`/`to` move only when the operator chooses another range and the
+  // history read re-runs on a parameter change rather than every report
+  // interval (plan 0.4.5).
+  const { range, setRange, from, to } = useMetricRange({
+    initialRange: DEFAULT_HISTORY_RANGE,
+    slideWindow: false,
+  });
   const [hostFilter, setHostFilter] = useState<string>(ANY_OPTION_VALUE);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(STATUS_ANY);
 

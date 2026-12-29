@@ -24,20 +24,27 @@
  *    filter naming a host that has left the fleet reverts to "All hosts".
  * 4. Following a deployment: the form's deploy and the table's confirmed
  *    rollback each mount the "Deployment output" panel for the id the server
- *    returned, and it stays mounted once the run reaches a terminal status.
+ *    returned, and it stays mounted once the run reaches a terminal status;
+ *    the deploy confirmation names the host chosen in the form's selector by
+ *    its display name rather than by its ULID (AAP 0.4.2, 0.6.2).
+ * 5. The history window: the page keeps the window it opened on and issues no
+ *    further history request across report intervals (AAP 0.4.5), so the read
+ *    is on demand per query and never re-keys on the anchor timer.
  *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub from
  * `test/render.tsx` and its own WebSocket registry, renders through
  * `renderWithProviders` inside a fresh query cache, and resets the shared
  * stream and session stores around it, so no cache, handler table, socket or
  * topic survives a case. Nothing reaches the network, the cases run on real
- * timers, and no assertion depends on another case's order.
+ * timers except the report-interval case, which installs a fake clock from its
+ * own `beforeEach`, and no assertion depends on another case's order.
  */
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AuthUser, Deployment, DeploymentTarget, HostSummary, StreamTicket } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
+import { REPORT_INTERVAL_MS } from '../../hooks/useMetricRange';
 import { resetStreamForTests } from '../../hooks/useStream';
 import {
   createFetchStub,
@@ -624,10 +631,15 @@ describe('DeploymentsPage: following a deployment', () => {
 
     fireEvent.click(within(deploy).getByRole('button', { name: DEPLOY_CARD }));
 
-    // The confirmation names the target and the revision before anything is sent.
+    // The confirmation names the target and the revision before anything is sent,
+    // and it names the host the operator picked in the form's selector by its
+    // display name rather than by its ULID (AAP 0.4.2, 0.6.2).
     const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: `Deploy to ${HOST_A.name}?` })).toBeInTheDocument();
     expect(dialog).toHaveTextContent(TARGET_LABEL);
+    expect(dialog).toHaveTextContent(`on ${HOST_A.name}.`);
     expect(dialog).toHaveTextContent('branch head');
+    expect(dialog).not.toHaveTextContent(HOST_A.id);
     expect(stub.callsFor('POST', '/api/v1/deployments')).toHaveLength(0);
 
     fireEvent.click(within(dialog).getByRole('button', { name: DEPLOY_CARD }));
@@ -717,5 +729,60 @@ describe('DeploymentsPage: following a deployment', () => {
     await waitFor(() => {
       expect(registry.byUrl(ROLLBACK_STREAM_PATH)).toBeDefined();
     });
+  });
+});
+
+/* ============================================================================
+ * The history window over time
+ * ========================================================================== */
+
+describe('DeploymentsPage: the history window stays fixed between range changes (AAP 0.4.5)', () => {
+  /** The instant the fake clock starts on, so a slid anchor would read a new window. */
+  const NOW = Date.parse('2026-05-04T10:15:00Z');
+
+  beforeEach(() => {
+    // setup.ts resets to real timers in its own beforeEach, which runs first;
+    // this one installs the fake clock the report-interval case advances.
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+
+  /** Flushes the fetch, its resolve and TanStack Query's zero-delay notify timer. */
+  async function settle(): Promise<void> {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  }
+
+  it('keeps its window and issues no further history request across report intervals', async () => {
+    const { stub } = mountPage(loadedHandlers());
+    await settle();
+    await settle();
+
+    // The history has rendered over the 24-hour window the screen opens on.
+    expect(within(region(HISTORY_CARD)).getByText(EMPTY_HISTORY_MESSAGE)).toBeInTheDocument();
+    expect(historyCalls(stub)).toHaveLength(1);
+    const opened = lastHistorySearch(stub);
+    expect(windowSpanMs(opened)).toBe(DAY_MS);
+
+    // Three report intervals later the window has not slid: no new `from`/`to`,
+    // so no new query key and no second history request. The clock itself moved,
+    // so an anchor timer would have read a new instant and re-keyed the query.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(REPORT_INTERVAL_MS * 3);
+    });
+    await settle();
+
+    expect(Date.now()).toBe(NOW + REPORT_INTERVAL_MS * 3);
+    expect(historyCalls(stub)).toHaveLength(1);
+    expect(lastHistorySearch(stub).get('from')).toBe(opened.get('from'));
+    expect(lastHistorySearch(stub).get('to')).toBe(opened.get('to'));
+
+    // The clock really advanced: the fleet list's 15 s fallback poll ran.
+    expect(stub.callsFor('GET', '/api/v1/hosts').length).toBeGreaterThan(1);
+
+    // The window the screen reported did not move either.
+    expect(within(region(HISTORY_CARD)).getByText(EMPTY_HISTORY_MESSAGE)).toBeInTheDocument();
+    expectNoResolutionParams(stub);
   });
 });

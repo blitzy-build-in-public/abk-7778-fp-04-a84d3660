@@ -10,7 +10,10 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/fleetview/fleetview/agent/internal/config"
+	"github.com/fleetview/fleetview/agent/internal/probe"
 	gopsutil "github.com/shirou/gopsutil/v4/net"
 )
 
@@ -107,8 +110,13 @@ func TestCollectPortsClassification(t *testing.T) {
 		tcpRow(establishedState, "10.0.0.5", 44100, "10.0.0.6", 8080, 30),
 		udpRow("127.0.0.1", 53, "", 0, 55),
 		// A listener bound to a specific address, owned by a process the agent
-		// cannot see: reported with pid 0 and no name, never dropped.
+		// cannot see: reported with pid 0 and no name, never dropped. Dropping
+		// it would hide every service running as another user — a root-owned
+		// socket is invisible to an unprivileged agent's /proc read — from both
+		// the Services tab and the topology graph.
 		tcpRow(listenState, "127.0.0.1", 6379, "", 0, 0),
+		// An IPv6 listener reports protocol "tcp": the backend's Literal admits
+		// only tcp and udp, so the address family travels in the address.
 		tcpRow(listenState, "::", 443, "", 0, 21),
 		tcpRow(establishedState, "10.0.0.5", 44101, "10.0.0.6", 5432, 31),
 		// Rows this report carries nothing about.
@@ -144,7 +152,8 @@ func TestCollectPortsClassification(t *testing.T) {
 		t.Errorf("established = %+v\nwant            %+v", established, wantEstablished)
 	}
 
-	// The unknown owner keeps pid 0 and an empty name but stays in the report.
+	// The unknown owner keeps pid 0 and an empty name but stays in the report:
+	// the port is a fact about the host whatever its owner.
 	var unnamed bool
 	for _, port := range listening {
 		if port.Port == 6379 {
@@ -403,6 +412,47 @@ func TestCollectPortsSourceError(t *testing.T) {
 	}
 }
 
+// TestCollectDegradesWhenTheSocketTableIsUnreadable is the other half of the
+// source error: reading the kernel's socket tables is one section of a report,
+// so a host whose tables the agent may not read still reports every other
+// family. Collect returns no error and both socket lists stay empty non-nil,
+// which is the difference between "this host listens on nothing" and "this
+// agent could not read the tables".
+func TestCollectDegradesWhenTheSocketTableIsUnreadable(t *testing.T) {
+	c, err := New(&config.Config{}, Deps{
+		Conns: func(context.Context) ([]gopsutil.ConnectionStat, error) {
+			return nil, errors.New("permission denied reading /proc/net/tcp")
+		},
+		// No systemctl on this host and no listening port: the collection runs
+		// neither a unit read nor a health probe, so nothing else reaches out.
+		LookPath: func(string) (string, error) {
+			return "", errors.New(`exec: "systemctl": executable file not found in $PATH`)
+		},
+		Probe: func(_ context.Context, checks []probe.Check) []probe.Result {
+			t.Errorf("probe ran %d checks on a host that reported no listening port", len(checks))
+			return nil
+		},
+		Clock: func() time.Time { return time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	snap, err := c.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect returned %v, want no error: one unreadable section must not discard the report", err)
+	}
+	if snap.Inventory.ListeningPorts == nil || len(snap.Inventory.ListeningPorts) != 0 {
+		t.Errorf("inventory.listening_ports = %v, want an empty non-nil slice", snap.Inventory.ListeningPorts)
+	}
+	if snap.Inventory.Connections == nil || len(snap.Inventory.Connections) != 0 {
+		t.Errorf("inventory.connections = %v, want an empty non-nil slice", snap.Inventory.Connections)
+	}
+	if snap.Services == nil {
+		t.Error("services = nil, want the empty slice Collect starts with")
+	}
+}
+
 // TestCollectPortsNilSource pins the guard against a missing source: refused
 // with an error rather than dereferenced.
 func TestCollectPortsNilSource(t *testing.T) {
@@ -549,4 +599,77 @@ func TestCompareSortKeysAreTotal(t *testing.T) {
 	if !slices.Equal(gotConns, wantConns) {
 		t.Errorf("sorted connections = %v, want %v", gotConns, wantConns)
 	}
+}
+
+// TestCollectPortsFeedsServiceDiscovery is plan 0.10.2 row 5 in miniature: the
+// port a service listens on is what makes it visible to service discovery, and
+// the service is gone from the report once it stops listening. The socket is
+// read with an owner the table names redis-server while the process table is
+// empty, so the listening port is the only evidence there is — the shape an
+// unprivileged agent sees for a service that bound its port as root, and the
+// reason a socket with no readable pid is reported rather than dropped.
+func TestCollectPortsFeedsServiceDiscovery(t *testing.T) {
+	owners := ownerNames(int32(55), "redis-server")
+	probeOK := func(_ context.Context, checks []probe.Check) []probe.Result {
+		results := make([]probe.Result, len(checks))
+		for i, check := range checks {
+			results[i] = probe.Result{Name: check.Name, Status: probe.StatusOK}
+		}
+		return results
+	}
+	// A fresh Collector per case keeps one case's remembered check results out
+	// of the other's report.
+	newCollector := func() *Collector {
+		return &Collector{
+			probe: probeOK,
+			clock: func() time.Time { return time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC) },
+		}
+	}
+	// inventory runs the socket table through collectPorts and wraps the two
+	// lists the way Collect does, so what inferServices sees is what a report
+	// would carry.
+	inventory := func(t *testing.T, c *Collector, rows ...socketRow) *Inventory {
+		t.Helper()
+		listening, established, err := c.collectPorts(
+			context.Background(),
+			staticSource(statsFrom(rows...)),
+			owners,
+		)
+		if err != nil {
+			t.Fatalf("collectPorts returned %v, want no error", err)
+		}
+		return &Inventory{ListeningPorts: listening, Connections: established}
+	}
+
+	t.Run("a listening port makes the service visible", func(t *testing.T) {
+		c := newCollector()
+		services := c.inferServices(
+			context.Background(),
+			inventory(t, c, tcpRow(listenState, "127.0.0.1", 6379, "", 0, 55)),
+		)
+		if len(services) != 1 {
+			t.Fatalf("services = %+v, want exactly the redis row", services)
+		}
+		redis := services[0]
+		if redis.Signature != "redis" {
+			t.Errorf("signature = %q, want redis", redis.Signature)
+		}
+		if !slices.Equal(redis.Ports, []int{6379}) {
+			t.Errorf("ports = %v, want [6379]", redis.Ports)
+		}
+		if redis.Unit != "" {
+			t.Errorf("unit = %q, want empty on a host with no systemd", redis.Unit)
+		}
+		if redis.State != "active" {
+			t.Errorf("state = %q, want active for a service with a listening port", redis.State)
+		}
+	})
+
+	t.Run("the service disappears with its port", func(t *testing.T) {
+		c := newCollector()
+		services := c.inferServices(context.Background(), inventory(t, c))
+		if len(services) != 0 {
+			t.Errorf("services = %+v, want none once nothing is listening", services)
+		}
+	})
 }

@@ -505,6 +505,10 @@ type Deps struct {
 	// section at all: the report carries containers: [] and no runtime error,
 	// which is what an agent with no Docker client configured reports.
 	Containers ContainerLister
+	// Conns reads the host's socket table; nil means socketTable, one gopsutil
+	// "all" read. A test supplies a table built in code so the socket rules are
+	// exercised without depending on what the host happens to be listening on.
+	Conns connSource
 	// Probe runs the batched health checks; nil means probe.Run.
 	Probe func(context.Context, []probe.Check) []probe.Result
 	// Clock supplies the sample time and the network rate's elapsed time; nil
@@ -546,6 +550,7 @@ type Collector struct {
 	serviceChecks []config.ServiceCheck
 
 	containers ContainerLister
+	conns      connSource
 	probe      func(context.Context, []probe.Check) []probe.Result
 	clock      func() time.Time
 	lookPath   func(string) (string, error)
@@ -597,6 +602,7 @@ func New(cfg *config.Config, deps Deps) (*Collector, error) {
 		logSources:      slices.Clone(cfg.LogSources),
 		serviceChecks:   slices.Clone(cfg.ServiceChecks),
 		containers:      deps.Containers,
+		conns:           deps.Conns,
 		probe:           deps.Probe,
 		clock:           deps.Clock,
 		lookPath:        deps.LookPath,
@@ -758,7 +764,11 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 	// per socket. Both lists come from one read of the kernel's socket table
 	// (see socketTable in ports_conns.go).
 	owners := processNamesByPID(snap.Inventory.Processes)
-	if listening, established, err := c.collectPorts(ctx, socketTable, owners); err == nil {
+	conns := c.conns
+	if conns == nil {
+		conns = socketTable
+	}
+	if listening, established, err := c.collectPorts(ctx, conns, owners); err == nil {
 		snap.Inventory.ListeningPorts = listening
 		snap.Inventory.Connections = established
 	}

@@ -3,9 +3,9 @@
 ``POST /api/v1/agent/reports`` hands each validated :class:`~app.schemas.agent.AgentReport`
 to :func:`ingest_report`, the one path a sample takes from a host into the control plane.
 A report is refused when it names a host other than the authenticated agent, recognised
-when its ``(host_id, sequence)`` pair has already been evaluated, evaluated against the
-alert rules, folded into service discovery, recorded on the host row and committed — and
-only then written to InfluxDB as one batch (plan 0.3.2, 0.7.1, 0.8.2).
+when its ``(host_id, sequence)`` pair is already in the recent window, evaluated against
+the alert rules, folded into service discovery, recorded on the host row and committed —
+and only then written to InfluxDB as one batch (plan 0.3.2, 0.7.1, 0.8.2).
 
 Evaluation before the store write, and the commit before both
 -------------------------------------------------------------
@@ -23,9 +23,14 @@ Idempotency is on ``(host_id, sequence)`` against a short recent-sequence window
 (plan 0.4.2): a retry must not advance a breach count twice, so evaluation and discovery
 are skipped — but its samples are still written, at the report's original
 ``collected_at``, because after a storage outage the retry is the only chance that window
-has of reaching InfluxDB. The sequence enters the window only after the commit succeeds,
-so a commit that failed leaves the report re-evaluable on retry, while a retry after a
-store failure is recognised as a duplicate.
+has of reaching InfluxDB. A sequence is claimed before it is evaluated and released only
+when the report fails before its commit is durable: a commit that failed therefore
+leaves the report re-evaluable on retry, a report whose evaluation is already durable is
+answered as a duplicate however slowly its first attempt ran, and two attempts of one
+sequence arriving together cannot both be scored. The claim is one synchronous
+check-and-insert with no await point inside it, so the event loop runs it to completion
+and it is atomic without a lock — the same discipline
+``app.services.alerting`` keeps for its in-flight host set.
 
 The dedupe window is process-local
 ----------------------------------
@@ -62,7 +67,7 @@ from typing import Any, Final, Protocol, cast
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Host
+from app.db.models import Host, HostStatus
 from app.influx.client import build_points, get_influx
 from app.schemas.agent import AgentReport, ReportAck
 from app.schemas.common import AppError, ErrorCode
@@ -105,7 +110,16 @@ _METRIC_SUMMARY_TYPE: Final[str] = "host.metric_summary"
 # module load, so this package imports before that module exists (module docstring).
 _EVALUATOR_MODULE: Final[str] = "app.services.alerting"
 
-# The process-local dedupe window: host id -> the sequences already evaluated for it, in
+# The two ``hosts.status`` values a report may never lift back to ``up``. ``disabled`` is
+# an administrator's decision that ``PATCH /hosts/{id}`` alone reverses, and
+# ``auth_failed`` records a host whose agent token was revoked after repeated
+# authentication failures. A report arriving for either leaves the status exactly as the
+# admin path set it: the host's own agent is not the authority on its enablement.
+_ADMIN_OWNED_STATUSES: Final[frozenset[str]] = frozenset(
+    {HostStatus.auth_failed.value, HostStatus.disabled.value}
+)
+
+# The process-local dedupe window: host id -> the sequences claimed for evaluation, in
 # insertion order so the oldest sequence of a host — and the oldest host — is evicted
 # first.
 _recent_sequences: OrderedDict[str, OrderedDict[int, None]] = OrderedDict()
@@ -168,9 +182,9 @@ async def ingest_report(
 ) -> ReportAck:
     """Ingest one report from an authenticated host's agent and answer its ack.
 
-    In order: refuse a report naming another host, recognise a sequence already
-    evaluated, evaluate the report in hand, run service discovery, update the host row
-    and open or refresh its ``up`` interval, record the inventory for the topology cache,
+    In order: refuse a report naming another host, claim its sequence against the recent
+    window, evaluate the report in hand, run service discovery, update the host row and
+    open or refresh its ``up`` interval, record the inventory for the topology cache,
     commit — and only then write the samples to InfluxDB and publish the report's
     headline values (plan 0.3.2, 0.3.3, 0.4.2, 0.4.5).
 
@@ -179,50 +193,60 @@ async def ingest_report(
     It is never ``report.collected_at``, which is the host's own clock: liveness and
     alert windows are measured on the fleet clock (plan 0.4.2).
 
-    A report whose ``(host_id, sequence)`` is in the recent window skips evaluation and
+    A report whose ``(host_id, sequence)`` the window already holds skips evaluation and
     discovery and answers ``duplicate=True``, while its samples are still written. An
     ``AppError`` from the time-series store propagates unchanged — ``503
     storage_unavailable`` makes the agent spool and retry, ``422 validation_error`` is a
     permanent rejection it must not retry — and the commit above it has already made the
-    evaluation, the host row and the interval durable.
+    evaluation, the host row and the interval durable. A failure before that commit
+    releases the claimed sequence, so the agent's retry is scored rather than assumed.
     """
     moment = _receipt_moment(received_at)
     _require_report_host(report, host)
 
     host_id = host.id
-    duplicate = _is_duplicate(host_id, report.sequence)
-    if not duplicate:
-        # Resolved before the savepoint and outside its ``except``: a missing evaluator
-        # module is a defective deployment and must be loud.
-        evaluator = _resolve_evaluator()
-        await _run_evaluation(evaluator, host, report, session=session, now=moment)
-        await _run_discovery(session, host, report, now=moment)
+    claimed = _claim_sequence(host_id, report.sequence)
+    duplicate = not claimed
+    durable = False
+    try:
+        if claimed:
+            # Resolved before the savepoint and outside its ``except``: a missing
+            # evaluator module is a defective deployment and must be loud.
+            evaluator = _resolve_evaluator()
+            await _run_evaluation(evaluator, host, report, session=session, now=moment)
+            await _run_discovery(session, host, report, now=moment)
 
-    _apply_host_updates(host, report, moment)
-    # Before the host's status is read below: the accepted report lifts a host the
-    # liveness sweep marked ``degraded`` back to ``up`` (plan 0.4.6).
-    await uptime.mark_up(session, host, moment)
+        _apply_host_updates(host, report, moment)
+        # Before the host's status is read below: the accepted report lifts a host the
+        # liveness sweep marked ``degraded`` back to ``up`` (plan 0.4.6). ``disabled``
+        # and ``auth_failed`` are the administrator's to lift, never a report's.
+        if host.status not in _ADMIN_OWNED_STATUSES:
+            await uptime.mark_up(session, host, moment)
 
-    # Every accepted report, a duplicate included: a retried report's samples still land,
-    # so its inventory is still the host's latest. record_inventory never raises, which
-    # is why no savepoint or try wraps it.
-    topology.record_inventory(
-        host_id,
-        report.inventory,
-        host_name=host.name,
-        host_status=host.status,
-        last_report_at=moment,
-        report_interval_seconds=host.report_interval_seconds,
-    )
-    realtime.hub.mark_host_known(host_id)
+        # Every accepted report, a duplicate included: a retried report's samples still
+        # land, so its inventory is still the host's latest. record_inventory never
+        # raises, which is why no savepoint or try wraps it.
+        topology.record_inventory(
+            host_id,
+            report.inventory,
+            host_name=host.name,
+            host_status=host.status,
+            last_report_at=moment,
+            report_interval_seconds=host.report_interval_seconds,
+        )
+        realtime.hub.mark_host_known(host_id)
 
-    # The load-bearing order (plan 0.3.3): evaluation, discovery, the host row and the up
-    # interval must be durable BEFORE InfluxDB is touched, so a storage outage cannot
-    # roll alert state back and the agent's retry is deduplicated against a committed
-    # evaluation.
-    await session.commit()
-    # Only now, so a commit that failed leaves the report re-evaluable on retry.
-    _remember_sequence(host_id, report.sequence)
+        # The load-bearing order (plan 0.3.3): evaluation, discovery, the host row and the
+        # up interval must be durable BEFORE InfluxDB is touched, so a storage outage
+        # cannot roll alert state back and the agent's retry is deduplicated against a
+        # committed evaluation.
+        await session.commit()
+        durable = True
+    finally:
+        # A report that failed before its commit is re-evaluable: nothing it did is
+        # durable, so the retry must be scored rather than treated as already answered.
+        if claimed and not durable:
+            _release_sequence(host_id, report.sequence)
 
     points = build_points(report)
     await get_influx().write_samples(points)
@@ -235,6 +259,16 @@ async def ingest_report(
         _metric_summary(report),
         now=moment,
     )
+    # The agent's own buffer lost these reports (plan 0.4.2). An observation rather than
+    # an operator action, so it is logged and writes no ``host_actions`` row — plan 0.4.3
+    # audits actions, and a log line is where a dropped sample belongs.
+    if report.spool_dropped > 0:
+        logger.warning(
+            "agent spool dropped %d report(s): host_id=%s sequence=%s",
+            report.spool_dropped,
+            host_id,
+            report.sequence,
+        )
     logger.info(
         "agent report ingested: host_id=%s sequence=%s duplicate=%s points=%d spool_dropped=%d",
         host_id,
@@ -276,20 +310,23 @@ def _require_report_host(report: AgentReport, host: Host) -> None:
         )
 
 
-def _is_duplicate(host_id: str, sequence: int) -> bool:
-    """Return whether ``(host_id, sequence)`` is already in the recent-sequence window."""
-    seen = _recent_sequences.get(host_id)
-    return seen is not None and sequence in seen
+def _claim_sequence(host_id: str, sequence: int) -> bool:
+    """Claim ``(host_id, sequence)`` for evaluation; return whether this call got it.
 
+    ``False`` means the window already holds the pair, so the report is a duplicate and
+    its evaluation is skipped (plan 0.4.2). The read and the insert happen in one
+    synchronous step with no await between them, which the event loop runs to
+    completion: two attempts of one sequence that arrive together cannot both be told
+    they are new.
 
-def _remember_sequence(host_id: str, sequence: int) -> None:
-    """Record ``sequence`` as evaluated for ``host_id``, evicting the oldest entries.
-
-    Bounded twice — :data:`RECENT_SEQUENCES_PER_HOST` sequences per host and
-    :data:`MAX_TRACKED_HOSTS` hosts, oldest first — so the window cannot grow with
-    either the fleet or the uptime of the process.
+    The window is bounded twice — :data:`RECENT_SEQUENCES_PER_HOST` sequences per host
+    and :data:`MAX_TRACKED_HOSTS` hosts, oldest first — so it cannot grow with either
+    the fleet or the uptime of the process.
     """
     seen = _recent_sequences.get(host_id)
+    if seen is not None and sequence in seen:
+        _recent_sequences.move_to_end(host_id)
+        return False
     if seen is None:
         seen = OrderedDict()
         _recent_sequences[host_id] = seen
@@ -301,6 +338,18 @@ def _remember_sequence(host_id: str, sequence: int) -> None:
         seen.popitem(last=False)
     while len(_recent_sequences) > MAX_TRACKED_HOSTS:
         _recent_sequences.popitem(last=False)
+    return True
+
+
+def _release_sequence(host_id: str, sequence: int) -> None:
+    """Give back a claimed ``(host_id, sequence)`` after a failure before its commit.
+
+    Nothing the report did reached the database, so the agent's retry must be scored
+    again rather than answered as a duplicate. Releasing an absent sequence is a no-op.
+    """
+    seen = _recent_sequences.get(host_id)
+    if seen is not None:
+        seen.pop(sequence, None)
 
 
 def _resolve_evaluator() -> Evaluator:

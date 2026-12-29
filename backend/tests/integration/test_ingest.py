@@ -41,6 +41,7 @@ from app.db.models import (
     AlertRule,
     Base,
     Host,
+    HostAction,
     HostStatusEvent,
     Service,
     ServiceHealthEvent,
@@ -471,6 +472,44 @@ async def test_an_offset_past_sixty_seconds_is_stored_verbatim(
     assert (await _host_state(database.factory, database.host.id)).clock_offset_ms == 75_000
 
 
+async def test_a_naive_receipt_time_is_read_as_utc(
+    database: _Database,
+    evaluator: _Evaluator,
+    store: _FakeStore,
+) -> None:
+    """A caller that forgot its zone cannot place the receipt hours from the moment it meant."""
+    naive = datetime(2026, 5, 4, 10, 15, 30)
+
+    await ingest.ingest_report(
+        _report(database.host.id, sequence=41),
+        database.host,
+        session=database.session,
+        received_at=naive,
+    )
+
+    state = await _host_state(database.factory, database.host.id)
+    assert state.last_report_at == naive.replace(tzinfo=UTC)
+
+
+async def test_a_report_with_no_test_hook_evaluates_through_the_real_alerting_module(
+    database: _Database,
+    store: _FakeStore,
+) -> None:
+    """With no hook installed, ingest resolves ``app.services.alerting.evaluate_report``."""
+    ack = await ingest.ingest_report(
+        _report(database.host.id, sequence=42),
+        database.host,
+        session=database.session,
+        received_at=NOW,
+    )
+
+    assert ack == ReportAck(accepted=True, duplicate=False)
+    assert store.written_points == DEFAULT_POINT_COUNT
+    state = await _host_state(database.factory, database.host.id)
+    assert state.status == "up"
+    assert state.last_report_at == NOW
+
+
 async def test_a_report_lifts_a_degraded_host_back_to_up_without_a_second_interval(
     database: _Database,
     evaluator: _Evaluator,
@@ -499,6 +538,34 @@ async def test_a_report_lifts_a_degraded_host_back_to_up_without_a_second_interv
     assert await _intervals(database.factory, database.host.id) == [("up", None)]
 
 
+@pytest.mark.parametrize("status", ["disabled", "auth_failed"])
+async def test_a_host_the_admin_path_owns_is_never_lifted_back_to_up_by_a_report(
+    database: _Database,
+    evaluator: _Evaluator,
+    store: _FakeStore,
+    status: str,
+) -> None:
+    """``disabled`` and ``auth_failed`` are the admin path's to lift; a report leaves them."""
+    database.host.status = status
+    await database.session.commit()
+
+    ack = await ingest.ingest_report(
+        _report(database.host.id, sequence=15),
+        database.host,
+        session=database.session,
+        received_at=NOW,
+    )
+
+    assert ack == ReportAck(accepted=True, duplicate=False)
+    state = await _host_state(database.factory, database.host.id)
+    # The report still counts as the host being alive, and its samples still land.
+    assert state.last_report_at == NOW
+    assert state.status == status
+    # No ``up`` interval was opened for a host whose status implies none.
+    assert await _intervals(database.factory, database.host.id) == []
+    assert store.written_points == DEFAULT_POINT_COUNT
+
+
 async def test_a_report_carrying_spool_dropped_is_accepted_and_logged(
     database: _Database,
     evaluator: _Evaluator,
@@ -518,6 +585,38 @@ async def test_a_report_carrying_spool_dropped_is_accepted_and_logged(
     assert "duplicate=False" in caplog.text
     assert f"points={DEFAULT_POINT_COUNT}" in caplog.text
     assert "spool_dropped=3" in caplog.text
+
+
+async def test_a_spool_drop_logs_one_warning_and_is_never_audited_as_an_action(
+    database: _Database,
+    evaluator: _Evaluator,
+    store: _FakeStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A dropped spool batch warns once with the count, and records no ``host_actions`` row.
+
+    It reports what the agent's own buffer lost; it is not an action an operator or the
+    control plane took against the host, so plan 0.4.3's audit trail has nothing to
+    record for it.
+    """
+    with caplog.at_level(logging.WARNING, logger="app.services.ingest"):
+        ack = await ingest.ingest_report(
+            _report(database.host.id, sequence=16, spool_dropped=5),
+            database.host,
+            session=database.session,
+            received_at=NOW,
+        )
+
+    assert ack == ReportAck(accepted=True, duplicate=False)
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.ingest" and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "spool dropped 5 report(s)" in warnings[0].getMessage()
+    assert database.host.id in warnings[0].getMessage()
+    assert await _count_rows(database.factory, HostAction) == 0
 
 
 async def test_a_64_character_agent_version_is_stored_whole_and_a_blank_one_keeps_the_known(
@@ -746,6 +845,37 @@ async def test_the_dedupe_window_evicts_the_oldest_sequence_and_the_oldest_host(
     )
     assert evicted_host.duplicate is False
     assert len(evaluator.calls) == 6
+
+
+async def test_a_sequence_whose_report_failed_before_commit_is_scored_again_on_retry(
+    database: _Database,
+    evaluator: _Evaluator,
+    store: _FakeStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing durable came of the failed attempt, so the retry is evaluated, not deduped."""
+    real = ingest._resolve_evaluator
+    attempts = {"count": 0}
+
+    def flaky() -> Any:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("evaluation is unavailable")
+        return real()
+
+    monkeypatch.setattr(ingest, "_resolve_evaluator", flaky)
+    report = _report(database.host.id, sequence=31)
+
+    with pytest.raises(RuntimeError):
+        await ingest.ingest_report(report, database.host, session=database.session, received_at=NOW)
+
+    ack = await ingest.ingest_report(
+        report, database.host, session=database.session, received_at=LATER
+    )
+
+    assert ack == ReportAck(accepted=True, duplicate=False)
+    assert evaluator.calls == [(database.host.id, 31)]
+    assert store.written_points == DEFAULT_POINT_COUNT
 
 
 # --------------------------------------------------------------------------- failure isolation

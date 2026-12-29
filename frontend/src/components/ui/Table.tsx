@@ -8,12 +8,19 @@
  *
  * The contract its callers rely on:
  *
- * - A table with nothing to show says why. While `loading` is true, and for
- *   any table whose `rows` array is empty, the body is one cell spanning every
- *   column that carries a `StateMessage` (`kind="loading"` or `kind="empty"`),
- *   never an empty `<tbody>`. An `empty` string becomes the state message; any
- *   other `empty` node is rendered verbatim in that cell, so a screen can
- *   supply its own explanation (plan 0.7.5).
+ * - A table with nothing to show says why. While `rows` is empty the body is
+ *   one cell spanning every column that carries a `StateMessage`
+ *   (`kind="loading"` while `loading` is true, `kind="empty"` otherwise), never
+ *   an empty `<tbody>`. An `empty` string becomes the state message; any other
+ *   `empty` node is rendered verbatim in that cell, so a screen can supply its
+ *   own explanation (plan 0.7.5).
+ *
+ * - A table that already has rows never blanks on a refetch. While `loading` is
+ *   true over a non-empty `rows`, the caller's rows stay rendered, in order,
+ *   and the loading state is appended beneath them as one final row carrying a
+ *   single cell spanning every column. A screen whose query keeps previous data
+ *   therefore shows the data it has and the refresh in flight at once instead
+ *   of choosing between the two (plan 0.7.5).
  *
  * - The column header row is drawn whenever the caller supplies columns, in
  *   the loading and empty states as well as the populated one: keeping it in
@@ -89,7 +96,11 @@ export interface TableProps<Row> {
   rowKey: (row: Row) => string;
   /** Empty-state message: a string becomes the `StateMessage` text, any other node is rendered as given. */
   empty?: ReactNode;
-  /** While true the body shows `StateMessage kind="loading"` in place of the rows. */
+  /**
+   * While true the table renders `StateMessage kind="loading"`: as the body's
+   * only cell when `rows` is empty, or as a final spanning row appended beneath
+   * the rows already on screen.
+   */
   loading?: boolean;
   /** Makes each row a click and keyboard target (Enter/Space). Omitted: rows are inert. */
   onRowClick?: (row: Row) => void;
@@ -255,9 +266,24 @@ function renderEmpty(empty: ReactNode): ReactElement {
 }
 
 /**
- * The dashboard's data table. Renders a header row whenever columns exist, and
- * either the caller's rows or one spanning `StateMessage` cell for the loading
- * and empty states.
+ * One body row holding the single spanning state cell: the shape both the
+ * state-only body and the loading row appended beneath existing rows take.
+ */
+function renderStateRow(colSpan: number, content: ReactNode): ReactElement {
+  return (
+    <tr>
+      <td colSpan={colSpan} style={STATE_CELL_STYLE}>
+        {content}
+      </td>
+    </tr>
+  );
+}
+
+/**
+ * The dashboard's data table. Renders a header row whenever columns exist, one
+ * spanning `StateMessage` cell when there are no rows to show, and — while a
+ * refetch keeps the caller's rows on screen — those rows followed by one
+ * spanning loading row.
  */
 export function Table<Row>({
   columns,
@@ -269,7 +295,7 @@ export function Table<Row>({
   caption,
 }: TableProps<Row>): ReactElement {
   const interactive = onRowClick !== undefined;
-  const showState = loading || rows.length === 0;
+  const hasRows = rows.length > 0;
   // A row's `colSpan` must cover every rendered column; a degenerate call with
   // no columns still spans one cell so the state row stays valid markup.
   const stateColSpan = columns.length > 0 ? columns.length : 1;
@@ -323,13 +349,7 @@ export function Table<Row>({
         </thead>
       ) : null}
       <tbody>
-        {showState ? (
-          <tr>
-            <td colSpan={stateColSpan} style={STATE_CELL_STYLE}>
-              {loading ? <StateMessage kind="loading" /> : renderEmpty(empty)}
-            </td>
-          </tr>
-        ) : (
+        {hasRows ? (
           rows.map((row, index) => (
             <tr
               key={rowKey(row)}
@@ -349,7 +369,15 @@ export function Table<Row>({
               ))}
             </tr>
           ))
+        ) : (
+          renderStateRow(
+            stateColSpan,
+            loading ? <StateMessage kind="loading" /> : renderEmpty(empty),
+          )
         )}
+        {hasRows && loading
+          ? renderStateRow(stateColSpan, <StateMessage kind="loading" />)
+          : null}
       </tbody>
     </table>
   );

@@ -7,9 +7,11 @@
  *
  * - A table with nothing to show says why. An empty `rows` array and a
  *   `loading` table each put one `StateMessage` in a single spanning cell, so no
- *   panel in the dashboard ever shows a blank grid (plan 0.7.5). `loading` wins
- *   over rows that are already present: that is what a refresh in flight is, and
- *   the header stays in place so the panel does not jump between states.
+ *   panel in the dashboard ever shows a blank grid (plan 0.7.5). A table that
+ *   already has rows never blanks on a refetch either: `loading` keeps those
+ *   rows on screen and appends the loading state as one final row spanning every
+ *   column, so a screen holding previous data shows both at once. The header
+ *   stays in place throughout so the panel does not jump between states.
  * - `rowKey` is React's `key` and nothing else, so a reorder or a refetch
  *   reuses each row's DOM node instead of rebuilding it.
  * - Supplying `onRowClick` makes a row operable by pointer and keyboard (Enter
@@ -84,6 +86,9 @@ const CUSTOM_EMPTY_DETAIL = 'Clear the label filter to see the whole fleet.';
 
 /** Label of the control the rowKey cases use to replace a table's rows in place. */
 const SWAP_LABEL = 'Apply rows';
+
+/** Label of the control the rowKey cases use to start a refetch over the rows on screen. */
+const REFRESH_LABEL = 'Start refresh';
 
 /** The `rowKey` the fixture tables use: the row's own id and nothing else. */
 const rowKeyOf = (row: Row): string => row.id;
@@ -194,13 +199,22 @@ function renderTable(rows: readonly Row[], options: PlainTableOptions = {}): HTM
 }
 
 /** Renders a table that activates rows on click and key, with a fresh spy for `onRowClick`. */
-function renderInteractiveTable(rows: readonly Row[]): {
+function renderInteractiveTable(
+  rows: readonly Row[],
+  loading = false,
+): {
   readonly container: HTMLElement;
   readonly onRowClick: Mock<(row: Row) => void>;
 } {
   const onRowClick = vi.fn<(row: Row) => void>();
   const { container } = renderWithProviders(
-    <Table columns={COLUMNS} rows={[...rows]} rowKey={rowKeyOf} onRowClick={onRowClick} />,
+    <Table
+      columns={COLUMNS}
+      rows={[...rows]}
+      rowKey={rowKeyOf}
+      loading={loading}
+      onRowClick={onRowClick}
+    />,
   );
   return { container, onRowClick };
 }
@@ -212,19 +226,23 @@ interface RowSwapHarnessProps {
 }
 
 /**
- * A table whose rows are replaced in place when its control is activated.
+ * A table whose rows are replaced in place when its first control is activated,
+ * and over which a refetch starts when its second one is.
  *
- * The swap is driven from state rather than from a second render of the test's
- * own element because "each row's DOM node is reused" is only observable inside
- * one React tree: a fresh root would recreate every node and prove nothing.
+ * The swap and the refetch are driven from state rather than from a second
+ * render of the test's own element because "each row's DOM node is reused" is
+ * only observable inside one React tree: a fresh root would recreate every node
+ * and prove nothing.
  */
 function RowSwapHarness({ initialRows, nextRows }: RowSwapHarnessProps): ReactElement {
   const [rows, setRows] = useState<Row[]>(() => [...initialRows]);
+  const [loading, setLoading] = useState(false);
 
   return (
     <>
       <Button onClick={() => setRows([...nextRows])}>{SWAP_LABEL}</Button>
-      <Table columns={COLUMNS} rows={rows} rowKey={rowKeyOf} />
+      <Button onClick={() => setLoading(true)}>{REFRESH_LABEL}</Button>
+      <Table columns={COLUMNS} rows={rows} rowKey={rowKeyOf} loading={loading} />
     </>
   );
 }
@@ -240,6 +258,11 @@ function renderSwapHarness(initialRows: readonly Row[], nextRows: readonly Row[]
 /** Activates the swap harness's control, replacing the table's rows in place. */
 function applySwappedRows(container: HTMLElement): void {
   fireEvent.click(within(container).getByRole('button', { name: SWAP_LABEL }));
+}
+
+/** Activates the swap harness's refresh control, starting a refetch over the rows on screen. */
+function startRefresh(container: HTMLElement): void {
+  fireEvent.click(within(container).getByRole('button', { name: REFRESH_LABEL }));
 }
 
 /* ============================================================================
@@ -298,20 +321,40 @@ describe('Table', () => {
       expect(bodyRows(container)).toHaveLength(1);
     });
 
-    it('shows the loading state in place of rows that are already present', () => {
+    it('keeps the rows on screen and appends the loading state as a final spanning row', () => {
       const container = renderTable(ROWS, { loading: true });
+      const view = within(container);
 
-      // `loading` is a refresh in flight, so it takes the body ahead of the rows
-      // it was handed rather than rendering both.
-      expect(within(container).getByRole('status')).toHaveAttribute('aria-busy', 'true');
-      expect(bodyRows(container)).toHaveLength(1);
-      expect(dataRows(container)).toHaveLength(0);
-      expect(within(container).queryByText(ROW_A.name)).toBeNull();
+      // `loading` over rows already on screen is a refetch in flight, so the rows
+      // stay — in order, with their content — and the loading state is appended
+      // beneath them instead of replacing them.
+      expect(renderedMarkers(container)).toEqual(markersInOrder(ROWS));
+      expect(dataRows(container)).toHaveLength(ROWS.length);
+      for (const row of ROWS) {
+        const rendered = within(rowOf(container, row.id));
+        expect(rendered.getByText(row.name)).toHaveTextContent(row.name);
+        expect(rendered.getByText(row.state)).toHaveTextContent(row.state);
+      }
+
+      const status = view.getByRole('status');
+      expect(status).toHaveTextContent(LOADING_MESSAGE);
+      expect(status).toHaveAttribute('aria-busy', 'true');
+      expect(view.getByRole('table')).toHaveAttribute('aria-busy', 'true');
+      // A table that has rows to show never falls back to its empty message.
+      expect(view.queryByText(DEFAULT_EMPTY_MESSAGE)).toBeNull();
+
+      // The caller's rows plus the one trailing loading row.
+      const rowsOnScreen = bodyRows(container);
+      expect(rowsOnScreen).toHaveLength(ROWS.length + 1);
+      const loadingCell = stateCell(container);
+      expect(loadingCell.closest('tr')).toBe(rowsOnScreen.at(-1));
+      expect(loadingCell.getAttribute('colspan')).toBe(String(COLUMNS.length));
+      expect(loadingCell).toHaveTextContent(LOADING_MESSAGE);
     });
   });
 
   describe('column headers', () => {
-    it('keeps the header row and a matching colSpan in the empty and loading states', () => {
+    it('keeps the header row and a matching colSpan in the empty, loading and loading-with-rows states', () => {
       const emptyContainer = renderTable([]);
       const emptyView = within(emptyContainer);
       expect(
@@ -325,6 +368,15 @@ describe('Table', () => {
         loadingView.getAllByRole('columnheader').map((cell) => cell.textContent),
       ).toEqual(['Host', 'State']);
       expect(stateCell(loadingContainer).getAttribute('colspan')).toBe(String(COLUMNS.length));
+
+      // The loading row appended beneath rows already on screen spans the same
+      // columns as the header above it.
+      const refetchContainer = renderTable(ROWS, { loading: true });
+      const refetchView = within(refetchContainer);
+      expect(
+        refetchView.getAllByRole('columnheader').map((cell) => cell.textContent),
+      ).toEqual(['Host', 'State']);
+      expect(stateCell(refetchContainer).getAttribute('colspan')).toBe(String(COLUMNS.length));
     });
   });
 
@@ -399,6 +451,24 @@ describe('Table', () => {
       );
       expect(within(after).queryByText(ROW_A.name)).toBeNull();
     });
+
+    it("reuses each row's DOM node when a refetch starts over rows already on screen", () => {
+      const container = renderSwapHarness(ROWS, ROWS);
+      const beforeA = rowOf(container, ROW_A.id);
+      const beforeB = rowOf(container, ROW_B.id);
+      const beforeC = rowOf(container, ROW_C.id);
+
+      startRefresh(container);
+
+      // The loading state arrives as a row appended after the rows, so React
+      // matches the rows it already rendered instead of rebuilding them.
+      expect(rowOf(container, ROW_A.id)).toBe(beforeA);
+      expect(rowOf(container, ROW_B.id)).toBe(beforeB);
+      expect(rowOf(container, ROW_C.id)).toBe(beforeC);
+      expect(renderedMarkers(container)).toEqual(markersInOrder(ROWS));
+      expect(bodyRows(container)).toHaveLength(ROWS.length + 1);
+      expect(within(container).getByRole('status')).toHaveTextContent(LOADING_MESSAGE);
+    });
   });
 
   describe('onRowClick', () => {
@@ -409,6 +479,24 @@ describe('Table', () => {
 
       expect(onRowClick).toHaveBeenCalledTimes(1);
       expect(onRowClick).toHaveBeenCalledWith(ROW_B);
+    });
+
+    it('keeps rows clickable and keyboard-operable while the loading state is on screen', () => {
+      const { container, onRowClick } = renderInteractiveTable(ROWS, true);
+      const row = rowOf(container, ROW_A.id);
+
+      // The refetch indicator sits in its own row beneath the data, so the rows
+      // above it stay exactly as operable as they were before it arrived.
+      expect(within(container).getByRole('status')).toHaveTextContent(LOADING_MESSAGE);
+      expect(row).toHaveAttribute('tabindex', '0');
+
+      fireEvent.click(row);
+      expect(onRowClick).toHaveBeenCalledTimes(1);
+      expect(onRowClick).toHaveBeenLastCalledWith(ROW_A);
+
+      fireEvent.keyDown(row, { key: 'Enter' });
+      expect(onRowClick).toHaveBeenCalledTimes(2);
+      expect(onRowClick).toHaveBeenLastCalledWith(ROW_A);
     });
 
     it('activates the row on Enter and on Space but not on other keys', () => {

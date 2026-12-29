@@ -561,11 +561,10 @@ export function SlaReportTable(props: SlaReportTableProps): ReactElement {
           columns={view.columns}
           rows={view.rows}
           rowKey={rowKeyOf}
-          // The primitive swaps its whole body for a loading cell while
-          // `loading` is set, so it is only passed when there is nothing to
-          // show: a refetch over a report on screen keeps the rows visible and
-          // the in-flight state rides on the region's `aria-busy` and the
-          // header's `Updating…` note.
+          // The report on screen carries its own in-flight affordance — the
+          // region's `aria-busy` and the header's `Updating…` note — so the
+          // primitive's loading row is suppressed while rows exist and
+          // `loading` is passed only when there is nothing to show yet.
           loading={loading && !hasRows}
           empty={EMPTY_MESSAGE}
           caption={TABLE_CAPTION}

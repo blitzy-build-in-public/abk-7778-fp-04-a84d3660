@@ -1,0 +1,1025 @@
+"""The control-plane CLI: the four commands one process needs (plan 0.8.1, 0.8.2).
+
+``python -m app.cli <command>`` is how the control plane is started and provisioned:
+
+* ``serve`` runs ``app.main:app`` under uvicorn with the WebSocket keepalive the
+  agent channel contract fixes (plan 0.4.5).
+* ``seed`` creates the reference data the composed stack cannot boot without
+  (plan 0.4.4, 0.10.1): the bootstrap administrator from
+  ``FLEETVIEW_BOOTSTRAP_ADMIN_*``, the three simulated hosts with their agent
+  tokens, the four default alert rules, one service check and one deployment
+  target per host, and the two seed-volume files per host the simulated hosts
+  read their identity from. The compose seed job runs it on every ``make up``, so
+  it is idempotent: a row that already exists is left untouched.
+* ``create-user`` creates one local dashboard account.
+* ``rotate-token`` replaces one host's agent token and prints the plaintext once.
+
+Three invariants hold for every command:
+
+* **Configuration comes only from :mod:`app.settings`** (plan 0.4.7, 0.14.1).
+  Nothing here reads ``os.environ``; :func:`app.settings.get_settings` validates
+  the whole environment and a malformed value is reported as one line naming the
+  variable instead of a traceback inside a server lifespan.
+* **No secret is printed** (plan 0.4.7). The bootstrap administrator's password,
+  the agent-token pepper, the JWT secret, the database password and the SMTP and
+  Slack credentials never reach stdout, stderr or a log record;
+  :func:`app.settings.install_log_redaction` is armed as soon as the settings
+  load. The one credential written to stdout is the plaintext token
+  ``rotate-token`` exists to hand back, and ``seed`` writes its tokens only into
+  the seed volume with mode ``0600``.
+* **Importing this module does nothing.** No setting is read, no engine is built
+  and no store is contacted until a command runs, which keeps ``import app.cli``
+  valid inside an image build and in a unit test with no environment.
+
+The database commands open their session with
+:func:`app.db.session.session_scope` — which commits on a clean exit and rolls
+back on an exception — and dispose the engine before the process exits, so a
+one-shot run leaves no pooled connection behind.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import getpass
+import ipaddress
+import logging
+import os
+import sys
+import tempfile
+from collections.abc import Callable, Coroutine, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Final
+
+import uvicorn
+from pydantic import ValidationError
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent_hub.protocol import PONG_TIMEOUT, SERVER_PING_INTERVAL
+from app.db import session as db_session
+from app.db.models import (
+    AlertRule,
+    DeploymentTarget,
+    Host,
+    HostStatus,
+    HostToken,
+    ServiceCheck,
+    User,
+)
+from app.schemas.alerts import (
+    AlertComparison,
+    AlertMetric,
+    AlertRuleCreate,
+    ChannelConfig,
+)
+from app.schemas.common import new_ulid
+from app.schemas.deployments import DeploymentTargetCreate
+from app.schemas.hosts import ServiceCheckCreate
+from app.schemas.users import ROLES, UserCreate
+from app.security.passwords import hash_password
+from app.security.tokens import MintedAgentToken, mint_agent_token, verify_agent_token
+from app.settings import Settings, get_settings, install_log_redaction, redact
+
+__all__ = [
+    "DEFAULT_ALERT_RULES",
+    "DEFAULT_DEPLOYMENT_TARGET",
+    "DEFAULT_SEED_DIR",
+    "DEFAULT_SERVICE_CHECK",
+    "SIMULATED_HOST_NAMES",
+    "build_parser",
+    "main",
+]
+
+logger = logging.getLogger(__name__)
+
+# The ASGI application uvicorn imports by module path (plan 0.8.1). The string keeps
+# `import app.cli` from importing the whole application graph and leaves the import to
+# the server, exactly as `uvicorn app.main:app` does.
+ASGI_APP: Final[str] = "app.main:app"
+
+# Where the compose file mounts the seed volume (deploy/compose/docker-compose.yml). One
+# file per host name: `<seed_dir>/<host>.host_id` and `<seed_dir>/<host>.token`.
+DEFAULT_SEED_DIR: Final[str] = "/seed"
+_HOST_ID_FILE_SUFFIX: Final[str] = ".host_id"
+_AGENT_CREDENTIAL_SUFFIX: Final[str] = ".token"
+# The credential file is private to its owner; the host id file is not a secret.
+_HOST_ID_FILE_MODE: Final[int] = 0o644
+_AGENT_CREDENTIAL_MODE: Final[int] = 0o600
+
+# The three hosts the composed stack runs (plan 0.4.1, 0.10.1). fixtures/
+# topology-expected.json matches host nodes by name and never states ULID ids, so these
+# spellings are a fixture contract rather than a convenience.
+SIMULATED_HOST_NAMES: Final[tuple[str, ...]] = ("sim-host-a", "sim-host-b", "sim-host-c")
+
+# The agent's default report cadence, the hosts table's server default (plan 0.4.2).
+_HOST_REPORT_INTERVAL_SECONDS: Final[int] = 30
+
+# The serve defaults, overridable on the command line. The bind address is the IPv4
+# unspecified address: every port the container publishes (plan 0.10.1 maps 8000) is
+# forwarded to the container interface, so a server bound only to loopback inside the
+# container would be unreachable from the host. It is written as the address object it
+# is, so the deliberate container default is not read as an accidental exposure.
+_DEFAULT_SERVE_HOST: Final[str] = str(ipaddress.IPv4Address(0))
+_DEFAULT_SERVE_PORT: Final[int] = 8000
+
+# The defaults every seeded alert rule shares (plan 0.4.6): two consecutive breaches
+# (about 60 s of sustained breach at the 30 s cadence), severity critical, both channels
+# so the local stack exercises Mailpit and the Slack stub (plan 0.10.2 row 4), a repeat
+# suppressed for an hour, and the recipient the email channel addresses.
+_DEFAULT_CONSECUTIVE_BREACHES: Final[int] = 2
+_DEFAULT_REPEAT_INTERVAL_SECONDS: Final[int] = 3600
+_ALERT_RECIPIENT: Final[str] = "ops@fleetview.local"
+_BOOTSTRAP_ADMIN_ROLE: Final[str] = "admin"
+
+
+class _CliError(Exception):
+    """A failure the operator can fix, reported as one line on stderr.
+
+    Raised for an unusable configuration, an unwritable seed directory, a duplicate
+    email, an unknown host or a password mismatch — the cases where a traceback would
+    tell the operator less than the sentence it wraps. Any other exception is a defect
+    and is left to propagate.
+    """
+
+
+def _default_rule(
+    name: str,
+    *,
+    metric: AlertMetric,
+    comparison: AlertComparison,
+    threshold: float | None,
+    unit: str,
+    target: str,
+) -> AlertRuleCreate:
+    """Build one of the four default rules through the API's own create contract.
+
+    Validating the seeded definitions with :class:`AlertRuleCreate` is what keeps them
+    inside the bounds the API enforces (plan 0.4.6, 0.7.2): the threshold range for the
+    metric, ``absent`` only on ``process.present`` with a non-blank target, the
+    recipients the email channel requires, the breach count and the repeat interval.
+    """
+    return AlertRuleCreate(
+        name=name,
+        metric=metric,
+        comparison=comparison,
+        threshold=threshold,
+        unit=unit,
+        target=target,
+        consecutive_breaches=_DEFAULT_CONSECUTIVE_BREACHES,
+        severity="critical",
+        channels=["email", "slack"],
+        channel_config=ChannelConfig(recipients=[_ALERT_RECIPIENT]),
+        repeat_interval_seconds=_DEFAULT_REPEAT_INTERVAL_SECONDS,
+        enabled=True,
+    )
+
+
+# The request's four checks as rules (plan 0.4.6). The rule-level `target` of the three
+# metric rules is empty because the CPU and memory rules are host-level and the disk rule
+# opens one instance per mount path; the process rule names the redis-server process the
+# simulated hosts run. The alert channels are declared by the literal below, which is why
+# the ChannelConfig carries a recipient list: an email rule with nobody to address is
+# refused at save time.
+DEFAULT_ALERT_RULES: Final[tuple[AlertRuleCreate, ...]] = (
+    _default_rule(
+        "CPU above 90%",
+        metric="cpu.usage_total",
+        comparison="gt",
+        threshold=90.0,
+        unit="%",
+        target="",
+    ),
+    _default_rule(
+        "Disk above 85%",
+        metric="disk.used_percent",
+        comparison="gt",
+        threshold=85.0,
+        unit="%",
+        target="",
+    ),
+    _default_rule(
+        "Memory above 95%",
+        metric="mem.used_percent",
+        comparison="gt",
+        threshold=95.0,
+        unit="%",
+        target="",
+    ),
+    _default_rule(
+        "Process not running",
+        metric="process.present",
+        comparison="absent",
+        threshold=None,
+        unit="",
+        target="redis-server",
+    ),
+)
+
+# One http health check per host against the nginx instance every simulated host runs on
+# port 8080 (plan 0.10.1): deploy/simhost/nginx.conf answers `GET /health` for exactly
+# this check. The 60 s cadence is the schema's default, stated here so the seeded row is
+# readable in one place.
+DEFAULT_SERVICE_CHECK: Final[ServiceCheckCreate] = ServiceCheckCreate(
+    kind="http",
+    target="127.0.0.1",
+    port=8080,
+    path="/health",
+    interval_seconds=60,
+)
+
+# One deployment target per host, on the compose path (plan 0.4.3, 0.10.1): the simulated
+# hosts have no systemd, deploy/simhost/seed-repo.sh builds the checkout at /srv/app with
+# the bare remote /srv/git/demo.git and a compose service named `demo`, and a deploy
+# restarts that service with `docker compose up -d --no-deps demo`.
+DEFAULT_DEPLOYMENT_TARGET: Final[DeploymentTargetCreate] = DeploymentTargetCreate(
+    repo_path="/srv/app",
+    remote="origin",
+    branch="main",
+    service_kind="compose",
+    service_name="demo",
+    compose_file="/srv/app/docker-compose.yml",
+)
+
+
+@dataclass(slots=True)
+class _SeedSummary:
+    """What one seed run created, kept or reissued, and the lines to print.
+
+    Counts and names only: a summary is stdout and must never carry a token, a hash or
+    a password (plan 0.4.7).
+    """
+
+    admins_created: int = 0
+    admins_kept: int = 0
+    admin_skipped: bool = False
+    hosts_created: int = 0
+    hosts_kept: int = 0
+    tokens_reissued: int = 0
+    rules_created: int = 0
+    rules_kept: int = 0
+    checks_created: int = 0
+    checks_kept: int = 0
+    targets_created: int = 0
+    targets_kept: int = 0
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class _SeedFile:
+    """One seed-volume file to write once the database transaction has committed."""
+
+    path: Path
+    content: str
+    mode: int
+
+
+# ---------------------------------------------------------------------------- parser
+
+
+def _port_number(value: str) -> int:
+    """Parse a TCP port for ``--port``, refusing anything outside 1-65535."""
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid port: {value}") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Return the argument parser for the four commands (plan 0.8.1, 0.8.2).
+
+    Built fresh on every call so a test can drive it without shared mutable state, and
+    free of side effects: parsing ``--help`` reads no setting and opens no connection.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m app.cli",
+        description=(
+            "Fleetview control-plane commands: serve the API, seed the reference data, "
+            "create a dashboard user and rotate a host's agent token."
+        ),
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    serve = commands.add_parser(
+        "serve",
+        help="run the ASGI application under uvicorn",
+        description=(
+            "Run app.main:app under uvicorn with the WebSocket keepalive the agent channel "
+            "contract fixes (plan 0.4.5)."
+        ),
+    )
+    serve.add_argument("--host", default=_DEFAULT_SERVE_HOST, help="interface to bind")
+    serve.add_argument(
+        "--port",
+        type=_port_number,
+        default=_DEFAULT_SERVE_PORT,
+        help="TCP port to listen on",
+    )
+    serve.set_defaults(handler=_serve_command)
+
+    seed = commands.add_parser(
+        "seed",
+        help="create the bootstrap administrator, hosts, rules and host configuration",
+        description=(
+            "Idempotently create the reference data the composed stack needs and write each "
+            "host's id and agent token into the seed volume."
+        ),
+    )
+    seed.add_argument(
+        "--seed-dir",
+        default=DEFAULT_SEED_DIR,
+        help="directory the host id and agent token files are written to",
+    )
+    seed.set_defaults(handler=_seed_command)
+
+    create_user = commands.add_parser(
+        "create-user",
+        help="create one dashboard account",
+        description="Create a local dashboard account with an argon2id password digest.",
+    )
+    create_user.add_argument("--email", required=True, help="account email address")
+    create_user.add_argument("--role", choices=ROLES, default="viewer", help="dashboard role")
+    create_user.add_argument(
+        "--password",
+        default=None,
+        help=(
+            "account password (12 characters or more); prompted for twice or read from a "
+            "non-interactive stdin when omitted"
+        ),
+    )
+    create_user.set_defaults(handler=_create_user_command)
+
+    rotate = commands.add_parser(
+        "rotate-token",
+        help="mint a new agent token for one host and print it once",
+        description=(
+            "Replace a host's agent token digest and print the new plaintext token on "
+            "stdout as a single line."
+        ),
+    )
+    rotate.add_argument("host", metavar="HOST", help="the host's name or its ULID id")
+    rotate.set_defaults(handler=_rotate_token_command)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command named by ``argv`` (``sys.argv[1:]`` when ``None``).
+
+    Returns the process exit code: 0 on success and 1 for a :class:`_CliError` whose
+    message is printed to stderr. A malformed command line or ``--help`` is argparse's
+    ``SystemExit``, raised before any configuration is read.
+    """
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handler: Callable[[argparse.Namespace], int] = args.handler
+    try:
+        return handler(args)
+    except _CliError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+
+
+# ------------------------------------------------------------------------- shared seams
+
+
+def _describe_validation_error(error: ValidationError) -> str:
+    """Render a pydantic error as ``field: message`` pairs without echoing the input.
+
+    ``Settings`` hides the input in its own errors, and the account contract can report a
+    rejected password; this formatter reads only the location and the rule message, so a
+    rejected value — a password, a DSN — never reaches a terminal or a log line
+    (plan 0.4.7).
+    """
+    parts: list[str] = []
+    for entry in error.errors():
+        location = ".".join(str(part) for part in entry.get("loc", ())) or "value"
+        message = str(entry.get("msg", "is invalid"))
+        parts.append(f"{location}: {message}")
+    return redact("; ".join(parts))
+
+
+def _load_settings() -> Settings:
+    """Return the validated process configuration and arm log redaction.
+
+    The settings load is the one place the environment is judged (plan 0.4.7): a
+    missing secret or a malformed URL is reported as a single line naming the variable,
+    never as the traceback a store would raise later. :func:`install_log_redaction` runs
+    immediately after, so any record the command emits carries no credential.
+    """
+    try:
+        settings = get_settings()
+    except ValidationError as error:
+        raise _CliError(f"invalid configuration: {_describe_validation_error(error)}") from None
+    install_log_redaction()
+    return settings
+
+
+async def _dispose_after(command: Coroutine[object, object, int]) -> int:
+    """Await one database command and dispose the engine whatever its outcome."""
+    try:
+        return await command
+    finally:
+        await db_session.dispose_engine()
+
+
+def _run_in_loop(command: Coroutine[object, object, int]) -> int:
+    """Run one database command on its own event loop.
+
+    Every subcommand is a whole process that opens the pool on first use, so the
+    command owns its loop and :func:`_dispose_after` releases the engine before the
+    process exits.
+    """
+    return asyncio.run(_dispose_after(command))
+
+
+def _now() -> datetime:
+    """Return the current instant in UTC, the only clock this module reads."""
+    return datetime.now(tz=UTC)
+
+
+# ------------------------------------------------------------------------------- serve
+
+
+def _serve_command(args: argparse.Namespace) -> int:
+    """Resolve the configuration, then hand the process to uvicorn.
+
+    :func:`app.settings.get_settings` runs first so a malformed environment fails here
+    with one line naming the variable, instead of raising inside the lifespan after the
+    server has started listening. No root log handler is configured: ``app.main``'s
+    lifespan owns the JSON root handler, and one installed earlier would duplicate every
+    record.
+
+    The WebSocket keepalive numbers come from :mod:`app.agent_hub.protocol`, which
+    states them as the single source of the server's ping and pong timeout (plan 0.4.5),
+    so uvicorn and the registry cannot drift apart.
+    """
+    _load_settings()
+    uvicorn.run(
+        ASGI_APP,
+        host=str(args.host),
+        port=int(args.port),
+        ws_ping_interval=SERVER_PING_INTERVAL,
+        ws_ping_timeout=PONG_TIMEOUT,
+    )
+    return 0
+
+
+# -------------------------------------------------------------------------------- seed
+
+
+def _prepare_seed_dir(seed_dir: Path) -> None:
+    """Create the seed directory and prove it can be written to.
+
+    The compose seed job mounts a named volume at ``/seed``; outside compose the
+    directory may not exist yet. A directory that cannot be created or written is
+    reported as a :class:`_CliError` before any row is inserted, so a failed run leaves
+    the database untouched rather than half-seeded with no files to show for it.
+    """
+    try:
+        seed_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        reason = error.strerror or str(error)
+        raise _CliError(f"seed directory {seed_dir} cannot be created: {reason}") from None
+    if not seed_dir.is_dir():
+        raise _CliError(f"seed directory {seed_dir} is not a directory")
+    try:
+        descriptor, probe_name = tempfile.mkstemp(dir=seed_dir, prefix=".seed-probe-")
+    except OSError as error:
+        reason = error.strerror or str(error)
+        raise _CliError(f"seed directory {seed_dir} is not writable: {reason}") from None
+    os.close(descriptor)
+    with contextlib.suppress(OSError):
+        os.unlink(probe_name)
+
+
+def _write_seed_file(path: Path, content: str, mode: int) -> None:
+    """Write one seed-volume file atomically with the requested permission mode.
+
+    The content is written to a temporary file in the same directory, flushed to disk
+    and moved onto ``path`` with :func:`os.replace`, so an agent reading the volume can
+    never observe a half-written id or token. The mode is applied to the descriptor
+    before the move, so a credential never exists on disk world-readable for even an
+    instant.
+    """
+    descriptor, temp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    owned = True
+    try:
+        os.fchmod(descriptor, mode)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            owned = False
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, path)
+    except BaseException:
+        if owned:
+            os.close(descriptor)
+        with contextlib.suppress(OSError):
+            os.unlink(temp_name)
+        raise
+
+
+def _read_seed_value(path: Path) -> str | None:
+    """Return the single value a seed-volume file holds, or ``None`` when unusable.
+
+    A missing, unreadable, empty or multi-line file is treated as absent: the caller
+    then rewrites it, which is the repair a partially written volume needs. The value's
+    trailing newline is stripped, so a token written with one compares equal to the
+    same token read back.
+    """
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    value = content.rstrip("\r\n")
+    if not value or "\n" in value or "\r" in value:
+        return None
+    return value
+
+
+def _mint_token(settings: Settings) -> MintedAgentToken:
+    """Mint one host token bound to the configured pepper.
+
+    Kept synchronous and handed to ``asyncio.to_thread`` by its callers: argon2id holds
+    the calling thread for tens of milliseconds, and nothing here may block the event
+    loop (plan 0.14.1).
+    """
+    return mint_agent_token(pepper=settings.agent_token_pepper)
+
+
+def _verify_token(settings: Settings, token: str, token_hash: str) -> bool:
+    """Return ``True`` only when ``token`` matches the stored digest under the pepper."""
+    return verify_agent_token(token, token_hash, pepper=settings.agent_token_pepper)
+
+
+def _user_create_payload(email: str, role: str, password: str) -> UserCreate:
+    """Validate one account request through the API's own contract.
+
+    :class:`UserCreate` is the single definition of the email rule (including the
+    reserved-domain waiver the local stack needs), the role vocabulary and the 12..256
+    password bounds, so ``create-user`` and ``POST /users`` cannot drift apart
+    (plan 0.7.2, 0.4.7).
+    """
+    try:
+        return UserCreate.model_validate({"email": email, "role": role, "password": password})
+    except ValidationError as error:
+        raise _CliError(_describe_validation_error(error)) from None
+
+
+async def _seed_administrator(
+    session: AsyncSession, settings: Settings, summary: _SeedSummary
+) -> None:
+    """Create the bootstrap administrator when configured and not already present.
+
+    The pair comes from ``FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL`` and
+    ``FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD``, which only this command reads (plan 0.4.7);
+    the settings model already refuses one without the other and validates the address
+    and the password floor, and the account is re-validated here through
+    :class:`UserCreate`. Both unset is the documented steady state once the
+    administrator exists, so it is a warning and a skipped row rather than a failure.
+    An existing email is left exactly as it is — password digest and role included — so
+    a later seed run cannot undo an administrator's password change.
+    """
+    email = settings.bootstrap_admin_email
+    password = settings.bootstrap_admin_password
+    if email is None and password is None:
+        logger.warning(
+            "FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL and FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD are "
+            "unset: skipping the bootstrap administrator"
+        )
+        summary.admin_skipped = True
+        return
+    if email is None or password is None:
+        raise _CliError(
+            "the bootstrap administrator needs both FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL and "
+            "FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD"
+        )
+    payload = _user_create_payload(email, _BOOTSTRAP_ADMIN_ROLE, password)
+    existing = await session.scalar(
+        select(User.id).where(func.lower(User.email) == payload.email.lower())
+    )
+    if existing is not None:
+        summary.admins_kept += 1
+        summary.notes.append(f"administrator {payload.email} already exists: left unchanged")
+        return
+    password_hash = await asyncio.to_thread(hash_password, payload.password)
+    session.add(
+        User(
+            email=payload.email,
+            role=payload.role,
+            is_active=True,
+            password_hash=password_hash,
+        )
+    )
+    summary.admins_created += 1
+    summary.notes.append(f"created administrator {payload.email}")
+
+
+async def _seed_host(
+    session: AsyncSession,
+    settings: Settings,
+    name: str,
+    seed_dir: Path,
+    summary: _SeedSummary,
+    writes: list[_SeedFile],
+) -> Host:
+    """Ensure one simulated host, its agent token and its two seed-volume files.
+
+    A host that does not exist yet is created exactly as ``POST /hosts`` creates one
+    (plan 0.4.2): a fresh ULID, status ``pending``, the 30 s report interval and a
+    ``host_tokens`` row holding only the argon2id digest and the last four characters of
+    the minted token. The plaintext goes into the seed volume and nowhere else.
+
+    A host that already exists is left alone when its token row is present and
+    unrevoked and the token file still verifies against the stored digest: re-running
+    the seed job must not invalidate the credential a running agent holds, nor rewrite
+    the file the agent read. Otherwise the token is re-minted and the row rewritten
+    exactly as rotation rewrites it in :mod:`app.api.routes_hosts` — new digest, new
+    last four characters, fresh ``created_at``, no revocation — the token file is
+    rewritten, and a host left ``auth_failed`` by the failed token returns to
+    ``pending`` so the repaired credential is accepted. The host id file is written
+    whenever it is missing or does not match the host's current id.
+    """
+    token_path = seed_dir / f"{name}{_AGENT_CREDENTIAL_SUFFIX}"
+    host_id_path = seed_dir / f"{name}{_HOST_ID_FILE_SUFFIX}"
+    host = await session.scalar(select(Host).where(Host.name == name))
+    if host is None:
+        host = Host(
+            id=new_ulid(),
+            name=name,
+            status=HostStatus.pending.value,
+            report_interval_seconds=_HOST_REPORT_INTERVAL_SECONDS,
+        )
+        session.add(host)
+        # The host is flushed first so the token row's foreign key names a row the
+        # database already holds, whichever order the unit of work would pick.
+        await session.flush()
+        minted = await asyncio.to_thread(_mint_token, settings)
+        session.add(
+            HostToken(host_id=host.id, token_hash=minted.token_hash, last_four=minted.last_four)
+        )
+        writes.append(_SeedFile(token_path, f"{minted.token}\n", _AGENT_CREDENTIAL_MODE))
+        writes.append(_SeedFile(host_id_path, f"{host.id}\n", _HOST_ID_FILE_MODE))
+        summary.hosts_created += 1
+        summary.notes.append(f"created host {name}")
+        return host
+
+    token_row = await session.scalar(select(HostToken).where(HostToken.host_id == host.id))
+    existing_token = await asyncio.to_thread(_read_seed_value, token_path)
+    keep_token = (
+        token_row is not None
+        and token_row.revoked_at is None
+        and existing_token is not None
+        and await asyncio.to_thread(_verify_token, settings, existing_token, token_row.token_hash)
+    )
+    # The host row already existed whichever way the token goes, so the run kept it:
+    # reissuing the credential repairs the host rather than creating it.
+    summary.hosts_kept += 1
+    if keep_token:
+        summary.notes.append(f"kept host {name} (agent token unchanged)")
+    else:
+        minted = await asyncio.to_thread(_mint_token, settings)
+        now = _now()
+        if token_row is None:
+            session.add(
+                HostToken(
+                    host_id=host.id,
+                    token_hash=minted.token_hash,
+                    last_four=minted.last_four,
+                    created_at=now,
+                )
+            )
+        else:
+            token_row.token_hash = minted.token_hash
+            token_row.last_four = minted.last_four
+            token_row.created_at = now
+            token_row.revoked_at = None
+        if host.status == HostStatus.auth_failed.value:
+            host.status = HostStatus.pending.value
+            summary.notes.append(f"host {name} was auth_failed: returned to pending")
+        writes.append(_SeedFile(token_path, f"{minted.token}\n", _AGENT_CREDENTIAL_MODE))
+        summary.tokens_reissued += 1
+        summary.notes.append(f"reissued the agent token for host {name}")
+
+    existing_host_id = await asyncio.to_thread(_read_seed_value, host_id_path)
+    if existing_host_id != host.id:
+        writes.append(_SeedFile(host_id_path, f"{host.id}\n", _HOST_ID_FILE_MODE))
+    return host
+
+
+async def _seed_service_check(session: AsyncSession, host: Host, summary: _SeedSummary) -> None:
+    """Create the host's default HTTP health check when no identical row exists.
+
+    One ``http`` check per host against the nginx instance each simulated host runs on
+    port 8080 (plan 0.10.1): deploy/simhost/nginx.conf answers ``/health`` for it. The
+    row is compared on kind, target, port and path, so a check an administrator edited
+    in the dashboard is never duplicated or reverted by a later seed run.
+    """
+    check = DEFAULT_SERVICE_CHECK
+    existing = await session.scalar(
+        select(ServiceCheck.id).where(
+            ServiceCheck.host_id == host.id,
+            ServiceCheck.kind == check.kind,
+            ServiceCheck.target == check.target,
+            ServiceCheck.port == check.port,
+            ServiceCheck.path == check.path,
+        )
+    )
+    if existing is not None:
+        summary.checks_kept += 1
+        return
+    session.add(
+        ServiceCheck(
+            host_id=host.id,
+            kind=check.kind,
+            target=check.target,
+            port=check.port,
+            path=check.path,
+            interval_seconds=check.interval_seconds,
+        )
+    )
+    summary.checks_created += 1
+    summary.notes.append(
+        f"created the {check.kind} service check {check.target}:{check.port}{check.path} "
+        f"for host {host.name}"
+    )
+
+
+async def _seed_deployment_target(session: AsyncSession, host: Host, summary: _SeedSummary) -> None:
+    """Create the host's default compose deployment target when none identical exists.
+
+    The simulated hosts have no systemd, so their deployment target takes the compose
+    path (plan 0.4.3, 0.10.1): the fixture checkout at ``/srv/app`` tracks ``origin``'s
+    ``main`` and a deploy restarts the ``demo`` service declared in
+    ``/srv/app/docker-compose.yml``, the repository deploy/simhost/seed-repo.sh builds.
+    The row is compared on host, repository path, remote, branch, service kind and
+    service name, so a target an administrator edited is never duplicated or reverted.
+    """
+    target = DEFAULT_DEPLOYMENT_TARGET
+    existing = await session.scalar(
+        select(DeploymentTarget.id).where(
+            DeploymentTarget.host_id == host.id,
+            DeploymentTarget.repo_path == target.repo_path,
+            DeploymentTarget.remote == target.remote,
+            DeploymentTarget.branch == target.branch,
+            DeploymentTarget.service_kind == target.service_kind,
+            DeploymentTarget.service_name == target.service_name,
+        )
+    )
+    if existing is not None:
+        summary.targets_kept += 1
+        return
+    session.add(
+        DeploymentTarget(
+            host_id=host.id,
+            repo_path=target.repo_path,
+            remote=target.remote,
+            branch=target.branch,
+            service_kind=target.service_kind,
+            service_name=target.service_name,
+            compose_file=target.compose_file,
+        )
+    )
+    summary.targets_created += 1
+    summary.notes.append(
+        f"created the {target.service_kind} deployment target {target.repo_path} "
+        f"({target.service_name}) for host {host.name}"
+    )
+
+
+def _alert_rule_row(payload: AlertRuleCreate) -> AlertRule:
+    """Build the ``alert_rules`` row a validated create body describes.
+
+    The column mapping is the one :func:`app.services.alerting.create_rule` uses, so a
+    seeded rule and a rule created through the API are the same row: ``channel_config``
+    is stored as plain JSON carrying recipients only, never an SMTP or Slack endpoint,
+    and ``channels`` as a list written into the text array.
+    """
+    return AlertRule(
+        name=payload.name,
+        metric=payload.metric,
+        comparison=payload.comparison,
+        threshold=payload.threshold,
+        unit=payload.unit,
+        target=payload.target,
+        consecutive_breaches=payload.consecutive_breaches,
+        severity=payload.severity,
+        channels=list(payload.channels),
+        channel_config=(
+            payload.channel_config.model_dump() if payload.channel_config is not None else None
+        ),
+        repeat_interval_seconds=payload.repeat_interval_seconds,
+        enabled=payload.enabled,
+    )
+
+
+async def _seed_alert_rules(session: AsyncSession, summary: _SeedSummary) -> None:
+    """Create the four default rules when no rule with their name exists.
+
+    ``alert_rules.name`` is unique, and a rule that already exists is kept exactly as it
+    is: seeding never overwrites a configuration row a human owns. The definitions are
+    validated through :class:`AlertRuleCreate` in :func:`_default_rule`, so a seeded rule
+    is one the API itself would have accepted.
+    """
+    for rule in DEFAULT_ALERT_RULES:
+        existing = await session.scalar(select(AlertRule.id).where(AlertRule.name == rule.name))
+        if existing is not None:
+            summary.rules_kept += 1
+            summary.notes.append(f'kept the alert rule "{rule.name}" (already present)')
+            continue
+        session.add(_alert_rule_row(rule))
+        summary.rules_created += 1
+        summary.notes.append(f'created the alert rule "{rule.name}"')
+
+
+def _report_seed_summary(summary: _SeedSummary) -> None:
+    """Print what the seed run created and kept: names and counts only.
+
+    Tokens, digests and passwords are never part of a summary line (plan 0.4.7): the one
+    place a seeded token exists in plaintext is the 0600 token file.
+    """
+    for note in summary.notes:
+        print(f"seed: {note}")
+    if summary.admin_skipped:
+        print(
+            "seed: skipped the bootstrap administrator "
+            "(FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL and FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD are unset)"
+        )
+    print(
+        "seed summary: "
+        f"administrators created={summary.admins_created} kept={summary.admins_kept} | "
+        f"hosts created={summary.hosts_created} kept={summary.hosts_kept} | "
+        f"agent tokens reissued={summary.tokens_reissued} | "
+        f"alert rules created={summary.rules_created} kept={summary.rules_kept} | "
+        f"service checks created={summary.checks_created} kept={summary.checks_kept} | "
+        f"deployment targets created={summary.targets_created} kept={summary.targets_kept}"
+    )
+
+
+async def _seed(settings: Settings, seed_dir: Path) -> int:
+    """Create the reference data the composed stack needs and report what it did.
+
+    Everything is written inside one :func:`app.db.session.session_scope` block, so the
+    run commits as a unit or not at all; the seed-volume files are written only after
+    that commit, so the volume never advertises a token the database did not store. A
+    second run creates no row, keeps every existing host id and token digest, and leaves
+    the files it already verified untouched.
+    """
+    await asyncio.to_thread(_prepare_seed_dir, seed_dir)
+    summary = _SeedSummary()
+    writes: list[_SeedFile] = []
+    async with db_session.session_scope() as session:
+        await _seed_administrator(session, settings, summary)
+        for name in SIMULATED_HOST_NAMES:
+            host = await _seed_host(session, settings, name, seed_dir, summary, writes)
+            await _seed_service_check(session, host, summary)
+            await _seed_deployment_target(session, host, summary)
+        await _seed_alert_rules(session, summary)
+    for pending in writes:
+        try:
+            await asyncio.to_thread(_write_seed_file, pending.path, pending.content, pending.mode)
+        except OSError as error:
+            reason = error.strerror or str(error)
+            raise _CliError(f"cannot write the seed file {pending.path}: {reason}") from None
+    _report_seed_summary(summary)
+    return 0
+
+
+def _seed_command(args: argparse.Namespace) -> int:
+    """Resolve the configuration and run the idempotent seed (plan 0.4.4, 0.10.1)."""
+    settings = _load_settings()
+    return _run_in_loop(_seed(settings, Path(str(args.seed_dir))))
+
+
+# ------------------------------------------------------------------------- create-user
+
+
+def _read_password() -> str:
+    """Return the account password from stdin or an interactive prompt.
+
+    A non-TTY stdin is the scripted case (``... | python -m app.cli create-user``): one
+    line is read, so the value never needs quoting or exposure in argv. A terminal is
+    prompted twice so a typo cannot lock the new account behind an unknown password; the
+    two entries must match.
+    """
+    if sys.stdin is not None and not sys.stdin.isatty():
+        return sys.stdin.readline().rstrip("\r\n")
+    first = getpass.getpass("Password: ")
+    second = getpass.getpass("Repeat password: ")
+    if first != second:
+        raise _CliError("passwords do not match")
+    return first
+
+
+async def _create_user(payload: UserCreate) -> int:
+    """Insert one validated account, refusing an email that is already taken.
+
+    The duplicate check compares lower-cased addresses because the API treats an address
+    case-insensitively on login and on ``POST /users``: a second row differing only in
+    case would be unreachable, so it is refused here as well as by the unique constraint
+    on ``users.email``. The password is hashed in a worker thread — argon2id holds its
+    caller for tens of milliseconds — and only the address and role are printed.
+    """
+    try:
+        async with db_session.session_scope() as session:
+            existing = await session.scalar(
+                select(User.id).where(func.lower(User.email) == payload.email.lower())
+            )
+            if existing is not None:
+                raise _CliError(f"a user with the email {payload.email} already exists")
+            password_hash = await asyncio.to_thread(hash_password, payload.password)
+            session.add(
+                User(
+                    email=payload.email,
+                    role=payload.role,
+                    is_active=True,
+                    password_hash=password_hash,
+                )
+            )
+    except IntegrityError:
+        raise _CliError(f"a user with the email {payload.email} already exists") from None
+    print(f"created user {payload.email} with role {payload.role}")
+    return 0
+
+
+def _create_user_command(args: argparse.Namespace) -> int:
+    """Create one dashboard account from the command line.
+
+    The account is validated through :class:`UserCreate` before anything else, so a
+    malformed address, an unknown role or a password outside 12..256 characters fails
+    with the field's own message without opening a database connection. The plaintext
+    password is handed to :func:`app.security.passwords.hash_password` and never echoed
+    (plan 0.4.7).
+    """
+    password = str(args.password) if args.password is not None else _read_password()
+    payload = _user_create_payload(str(args.email), str(args.role), password)
+    _load_settings()
+    return _run_in_loop(_create_user(payload))
+
+
+# ------------------------------------------------------------------------ rotate-token
+
+
+async def _rotate_token(settings: Settings, identifier: str) -> int:
+    """Replace one host's token digest and print the new plaintext exactly once.
+
+    The row rewrite mirrors ``POST /hosts/{id}/token`` in :mod:`app.api.routes_hosts`:
+    ``host_tokens.host_id`` is unique, so the host's one row receives the new digest, the
+    new last four characters, a fresh creation time and no revocation, and a host without
+    a row gets one because rotation must always leave a usable credential. The plaintext
+    token is the only thing printed to stdout, so a script can capture it; the
+    human-facing status goes to stderr (plan 0.4.2).
+    """
+    now = _now()
+    async with db_session.session_scope() as session:
+        host = await session.scalar(
+            select(Host).where(or_(Host.id == identifier, Host.name == identifier))
+        )
+        if host is None:
+            raise _CliError(f"no host has the name or id {identifier}")
+        minted = await asyncio.to_thread(_mint_token, settings)
+        token_row = await session.scalar(select(HostToken).where(HostToken.host_id == host.id))
+        if token_row is None:
+            session.add(
+                HostToken(
+                    host_id=host.id,
+                    token_hash=minted.token_hash,
+                    last_four=minted.last_four,
+                    created_at=now,
+                )
+            )
+        else:
+            token_row.token_hash = minted.token_hash
+            token_row.last_four = minted.last_four
+            token_row.created_at = now
+            token_row.revoked_at = None
+        host_name = host.name
+    # After the commit, and as the only line on stdout: this is the one place the CLI
+    # emits a credential, and it exists so `TOKEN=$(python -m app.cli rotate-token ...)`
+    # captures nothing else.
+    print(minted.token)
+    print(f"rotated the agent token for host {host_name}", file=sys.stderr)
+    return 0
+
+
+def _rotate_token_command(args: argparse.Namespace) -> int:
+    """Rotate one host's agent token, naming the host by name or by ULID id."""
+    identifier = str(args.host).strip()
+    if not identifier:
+        raise _CliError("HOST must name a host by name or ULID id")
+    settings = _load_settings()
+    return _run_in_loop(_rotate_token(settings, identifier))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

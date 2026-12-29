@@ -155,6 +155,11 @@ class Metric(StrEnum):
     mem_used_percent = "mem.used_percent"
     disk_used_percent = "disk.used_percent"
     process_present = "process.present"
+    # The liveness metric the liveness worker owns: no agent report observes it, it is not
+    # offered to API clients, and it exists so the synthetic host_down alert rule of plan
+    # 0.4.6 can be stored. ``AlertMetric`` in ``app.schemas.alerts`` stays the four metrics a
+    # request may name.
+    host_alive = "host.alive"
 
 
 class Comparison(StrEnum):
@@ -502,11 +507,13 @@ class AlertRule(Base):
 
     __tablename__ = "alert_rules"
     __table_args__ = (
-        # The closed metric vocabulary of plan 0.4.6: a stored value outside it would fail
-        # AlertRule response validation and turn GET /alert-rules into a 500.
+        # The stored metric vocabulary: the four rule metrics of plan 0.4.6 plus the
+        # system-owned ``host.alive`` liveness metric whose rule backs the synthetic host_down
+        # alert. A stored value outside it would fail AlertRule response validation and turn
+        # GET /alert-rules into a 500.
         sa.CheckConstraint(
             "metric IN ('cpu.usage_total', 'mem.used_percent', 'disk.used_percent', "
-            "'process.present')",
+            "'process.present', 'host.alive')",
             name="metric_allowed",
         ),
         sa.CheckConstraint("comparison IN ('gt', 'lt', 'absent')", name="comparison_allowed"),
@@ -636,6 +643,29 @@ class AlertInstance(Base):
             unique=True,
             postgresql_where=sa.text("state <> 'resolved'"),
         ),
+        # list_alerts orders the 400-day incident record (plan 0.4.4) by started_at DESC, id
+        # DESC; neither the primary key nor the open-instance partial index can serve that
+        # read, which GET /alerts and GET /alerts?host_id= both issue.
+        sa.Index(
+            "ix_alert_instances_started",
+            sa.desc(sa.column("started_at")),
+            sa.desc(sa.column("id")),
+        ),
+        # The host-filtered form of the same page.
+        sa.Index(
+            "ix_alert_instances_host_started",
+            "host_id",
+            sa.desc(sa.column("started_at")),
+            sa.desc(sa.column("id")),
+        ),
+        # The 400-day retention batch delete (plan 0.4.4) filters resolved_at < cutoff AND
+        # state = 'resolved'; the predicate keeps the open instances the delete never touches
+        # out of the index.
+        sa.Index(
+            "ix_alert_instances_resolved_at",
+            "resolved_at",
+            postgresql_where=sa.text("state = 'resolved'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)
@@ -711,7 +741,12 @@ class NotificationState(Base):
     """
 
     __tablename__ = "notification_state"
-    __table_args__ = (sa.CheckConstraint("channel IN ('email', 'slack')", name="channel_allowed"),)
+    __table_args__ = (
+        sa.CheckConstraint("channel IN ('email', 'slack')", name="channel_allowed"),
+        # The 30-day retention batch delete (plan 0.4.4) filters last_sent_at < cutoff; the
+        # primary key is (instance_id, channel) and cannot serve that predicate.
+        sa.Index("ix_notification_state_last_sent_at", "last_sent_at"),
+    )
 
     instance_id: Mapped[int] = mapped_column(
         sa.BigInteger, sa.ForeignKey("alert_instances.id", ondelete="CASCADE"), primary_key=True
@@ -740,6 +775,9 @@ class NotificationDelivery(Base):
         sa.CheckConstraint(
             "status IN ('queued', 'sent', 'failed', 'suppressed')", name="status_allowed"
         ),
+        # The 30-day retention batch delete (plan 0.4.4) filters sent_at < cutoff; a NULL
+        # sent_at is never deleted by the window and is simply absent from the index.
+        sa.Index("ix_notification_deliveries_sent_at", "sent_at"),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)
@@ -805,6 +843,9 @@ class ServiceHealthEvent(Base):
         # order, and discovery reads the newest event per service; the table is retained 30 days
         # (plan 0.4.4) and PostgreSQL does not index a foreign key column on its own.
         sa.Index("ix_services_health_events_service_created", "service_id", "created_at", "id"),
+        # The 30-day retention batch delete (plan 0.4.4) filters created_at < cutoff with no
+        # service_id predicate, so the index above cannot serve it.
+        sa.Index("ix_services_health_events_created_at", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)
@@ -1050,7 +1091,12 @@ class JobRun(Base):
     """
 
     __tablename__ = "job_runs"
-    __table_args__ = (sa.UniqueConstraint("job", "run_key", name="uq_job_runs_job_run_key"),)
+    __table_args__ = (
+        sa.UniqueConstraint("job", "run_key", name="uq_job_runs_job_run_key"),
+        # The 30-day retention batch delete (plan 0.4.4) filters started_at < cutoff; the
+        # unique key on (job, run_key) cannot serve that predicate.
+        sa.Index("ix_job_runs_started_at", "started_at"),
+    )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)
     job: Mapped[str] = mapped_column(sa.String(64))

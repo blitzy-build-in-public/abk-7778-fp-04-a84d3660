@@ -40,8 +40,17 @@ exists because a simpler rule would page wrongly:
   values already stored, and counts no breach of its own: re-evaluating the same
   values produces no transition. A host whose last report is older than three
   report intervals is skipped rather than evaluated, because its metric alerts
-  are left intact but not re-evaluated — the liveness sweep owns the
-  ``host_down`` path (plan 0.4.6).
+  are left intact but not re-evaluated — the liveness worker owns the
+  ``host_down`` alert (plan 0.4.6) and opens it through :func:`host_down` and
+  closes it through :func:`host_up`.
+* **The synthetic ``host_down`` alert has a rule of its own.** It is the one
+  system-owned rule (``name`` "Host down", metric ``host.alive``): the liveness
+  sweep opens its instance when a host reaches three silent intervals and the
+  ingest path resolves it on the next accepted report. No report observes
+  ``host.alive``, so neither :func:`evaluate_report` nor :func:`sweep` judges it
+  and no per-host override can switch a host's outage alert off; the row stays as
+  the instance's ``rule`` on ``GET /alerts`` while :func:`list_rules` hides it
+  because it is not operator-configurable.
 
 Who commits
 -----------
@@ -107,6 +116,9 @@ __all__ = [
     "EVENT_RESOLVED",
     "EVENT_SILENCED",
     "FIRING",
+    "HOST_DOWN_METRIC",
+    "HOST_DOWN_RECIPIENTS",
+    "HOST_DOWN_RULE_NAME",
     "PENDING",
     "RESOLVED",
     "SWEEP_SILENT_INTERVALS",
@@ -116,6 +128,9 @@ __all__ = [
     "create_rule",
     "effective_rule",
     "evaluate_report",
+    "get_or_create_host_down_rule",
+    "host_down",
+    "host_up",
     "list_alerts",
     "list_rules",
     "put_override",
@@ -159,6 +174,23 @@ _IDLE_STATE: Final[str] = RESOLVED
 # dead host's last stored value would keep firing alerts for a host nobody can
 # measure.
 SWEEP_SILENT_INTERVALS: Final[int] = 3
+
+# The system-owned rule behind the synthetic host_down alert (plan 0.4.6, 0.10.2 row 9).
+# The liveness sweep opens an instance of it when a host reaches three silent report
+# intervals and the ingest path resolves it on the next accepted report. Its name is the
+# operator-visible label a notification carries, its metric is the liveness metric no
+# report observes, and its recipients are the seed job's alert recipient because the rule
+# is created here rather than through an operator request.
+HOST_DOWN_RULE_NAME: Final[str] = "Host down"
+HOST_DOWN_METRIC: Final[str] = Metric.host_alive.value
+HOST_DOWN_RECIPIENTS: Final[tuple[str, ...]] = ("ops@fleetview.local",)
+
+# The channels the host_down rule delivers on and its repeat window: the seed job's
+# defaults for every rule (both channels, one hour suppressed), so a host that stays
+# silent pages once when it fires and repeats at most hourly, and a resolved alert
+# announces its resolution because the state changed.
+_HOST_DOWN_CHANNELS: Final[tuple[str, ...]] = ("email", "slack")
+_HOST_DOWN_REPEAT_SECONDS: Final[int] = 3600
 
 # How many due hosts one sweep batch claims, judges and commits together. A
 # batch bounds how long a tick holds the ``FOR UPDATE`` row locks of the hosts
@@ -204,6 +236,8 @@ _VALIDATION_ERROR_MESSAGE: Final[str] = "the request failed validation"
 _UNNAMED_FIELD: Final[str] = "body"
 _LOCATION_PREFIXES: Final[frozenset[str]] = frozenset({"body", "query", "path", "header", "cookie"})
 _DUPLICATE_NAME_MESSAGE: Final[str] = "an alert rule with this name already exists"
+# The name the system-owned host-down rule holds; no request may create a rule under it.
+_RESERVED_NAME_MESSAGE: Final[str] = "this alert rule name is reserved"
 _RULE_NOT_FOUND_MESSAGE: Final[str] = "alert rule not found"
 _HOST_NOT_FOUND_MESSAGE: Final[str] = "host not found"
 _ALERT_NOT_FOUND_MESSAGE: Final[str] = "alert instance not found"
@@ -690,6 +724,184 @@ async def _notify(
     )
 
 
+# ----------------------------------------------------------- synthetic host_down alert
+
+
+async def get_or_create_host_down_rule(session: AsyncSession) -> AlertRule:
+    """Return the system-owned rule the synthetic ``host_down`` alert belongs to.
+
+    The row is created on first use, under :data:`HOST_DOWN_RULE_NAME` and the liveness
+    metric :data:`HOST_DOWN_METRIC`, because the API refuses that metric by design:
+    :class:`app.schemas.alerts.AlertRuleCreate` names only the four operator metrics. It
+    is system-owned — :func:`host_down` and :func:`host_up` are the only paths that open
+    and close its instances, :func:`list_rules` hides it so no operator can edit or
+    delete it, and it still travels as the ``rule`` of every host-down alert in
+    :func:`list_alerts` and ``GET /alerts``.
+
+    Two callers can reach a fresh database at once — the liveness sweep and the seed run
+    — and ``alert_rules.name`` is unique, so a create raced by the other caller surfaces
+    as an ``IntegrityError`` on ``uq_alert_rules_name``: the caller's savepoint rolls
+    that create back and the next tick retries and finds the row. Flushes and **does not
+    commit**: the caller owns the transaction.
+    """
+    # Found by its metric and not by its name: ``host.alive`` is the identity only this
+    # rule can carry (no request body may set it and the name is reserved), so a row
+    # edited into another metric can never be mistaken for the system-owned one.
+    statement = select(AlertRule).where(AlertRule.metric == HOST_DOWN_METRIC)
+    existing = (await session.execute(statement)).scalars().first()
+    if existing is not None:
+        return existing
+    rule = AlertRule(
+        name=HOST_DOWN_RULE_NAME,
+        metric=HOST_DOWN_METRIC,
+        comparison="absent",
+        threshold=None,
+        unit="",
+        target="",
+        consecutive_breaches=1,
+        severity="critical",
+        channels=list(_HOST_DOWN_CHANNELS),
+        channel_config={"recipients": list(HOST_DOWN_RECIPIENTS)},
+        repeat_interval_seconds=_HOST_DOWN_REPEAT_SECONDS,
+        enabled=True,
+    )
+    session.add(rule)
+    await session.flush()
+    return rule
+
+
+async def host_down(
+    session: AsyncSession,
+    host: Host,
+    *,
+    opened_at: datetime,
+    now: datetime | None = None,
+) -> Transition | None:
+    """Open the synthetic ``host_down`` alert for a host the liveness sweep found silent.
+
+    Called inside the same savepoint as :func:`app.services.uptime.mark_down`, with
+    ``opened_at`` the backdated threshold instant ``last_report_at + 3 * intervals``, so
+    the incident's ``started_at`` matches the ``down`` availability interval the sweep
+    opens and the SLA report counts the outage from ``alert_instances`` (plan 0.4.6,
+    0.10.2 row 9). A repeat tick while an instance is open is a no-op — no second row,
+    event or notification.
+
+    The open instance is looked for with a plain read and the partial unique index
+    ``uq_alert_instances_open`` is the claim: it is what keeps the one-instance rule
+    every metric alert keeps, and a concurrent opener that slips past the read fails the
+    index and rolls back in its caller's savepoint. Locking the instance here would
+    invert the lock order ingest takes — the liveness sweep holds the host row first and
+    ingest holds the open alert instances first — and two transactions that cross those
+    two rows deadlock inside PostgreSQL.
+
+    Flushes and **does not commit**: the caller's savepoint owns the transaction, so a
+    failure anywhere in the host's transition rolls the instance back with the interval.
+    """
+    moment = _moment(now)
+    rule = await get_or_create_host_down_rule(session)
+    open_instance = (
+        (
+            await session.execute(
+                select(AlertInstance).where(
+                    AlertInstance.host_id == str(host.id),
+                    AlertInstance.rule_id == int(rule.id),
+                    AlertInstance.target == "",
+                    AlertInstance.state != RESOLVED,
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if open_instance is not None:
+        return None
+    instance = AlertInstance(
+        host_id=str(host.id),
+        rule_id=int(rule.id),
+        target="",
+        state=FIRING,
+        severity=str(rule.severity),
+        started_at=opened_at,
+    )
+    session.add(instance)
+    await session.flush()
+    _add_event(session, instance, EVENT_FIRING, None, None, moment)
+    await session.flush()
+    _announce(instance, EVENT_FIRING, moment)
+    await _notify(
+        session,
+        instance,
+        rule,
+        effective_rule(rule, None),
+        host,
+        _NOTIFY_FIRING,
+        None,
+        moment,
+    )
+    return _transition(
+        instance, from_state=None, to_state=FIRING, event_type=EVENT_FIRING, value=None
+    )
+
+
+async def host_up(
+    session: AsyncSession, host: Host, *, now: datetime | None = None
+) -> Transition | None:
+    """Resolve the synthetic ``host_down`` alert an accepted report recovers from.
+
+    Called by :mod:`app.services.ingest` immediately after
+    :func:`app.services.uptime.mark_up` on the accepted report that lifts the host back
+    to ``up``. The lookup is one indexed read joined to the rule by its liveness metric
+    and returns ``None`` when the host has no open host_down instance — the common path,
+    where the call costs one statement and writes nothing. A per-host override never
+    applies, because the rule is system-owned and no report observes its metric.
+
+    The transition records the ``alert_resolved`` event and sets ``resolved_at``, and
+    the resolution is delivered only when the channels were told about the firing — the
+    same rule :func:`_advance` follows, so a state that never sent a firing announces no
+    resolution. Flushes and **does not commit**: the caller owns the transaction.
+    """
+    moment = _moment(now)
+    open_instance = (
+        (
+            await session.execute(
+                select(AlertInstance)
+                .join(AlertRule, AlertRule.id == AlertInstance.rule_id)
+                .where(
+                    AlertInstance.host_id == str(host.id),
+                    AlertRule.metric == HOST_DOWN_METRIC,
+                    AlertInstance.state != RESOLVED,
+                )
+                .with_for_update(of=AlertInstance)
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if open_instance is None:
+        return None
+    rule = await session.get(AlertRule, int(open_instance.rule_id))
+    previous = str(open_instance.state)
+    await transition(session, open_instance, RESOLVED, now=moment)
+    if previous in (FIRING, ACKNOWLEDGED) and rule is not None:
+        await _notify(
+            session,
+            open_instance,
+            rule,
+            effective_rule(rule, None),
+            host,
+            _NOTIFY_RESOLVED,
+            None,
+            moment,
+        )
+    return _transition(
+        open_instance,
+        from_state=previous,
+        to_state=RESOLVED,
+        event_type=EVENT_RESOLVED,
+        value=None,
+    )
+
+
 # ----------------------------------------------------------------------- evaluation
 
 
@@ -1061,6 +1273,12 @@ async def _evaluate(
     transitions: list[Transition] = []
     judged = False
     for rule_id, rule in rules.items():
+        if str(rule.metric) == HOST_DOWN_METRIC:
+            # The system-owned host_down rule: no report observes ``host.alive``, and
+            # the skip sits before the override resolution so a per-host override can
+            # never switch a host's outage alert on or off. :func:`host_down` and
+            # :func:`host_up` own the rule's instances.
+            continue
         effective = effective_rule(rule, _override_for(rule, host_id))
         if not effective.enabled:
             # A rule switched off for this host is not evaluated and any open
@@ -1212,6 +1430,10 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
                 for rule_id in sorted(host_states):
                     rule = rules.get(rule_id)
                     if rule is None:
+                        continue
+                    if str(rule.metric) == HOST_DOWN_METRIC:
+                        # System-owned: the liveness worker owns this rule through
+                        # :func:`host_down` and :func:`host_up`, never the metric sweep.
                         continue
                     effective = effective_rule(rule, _override_for(rule, host_id))
                     if not effective.enabled:
@@ -1543,13 +1765,26 @@ async def silence(
 
 
 async def list_rules(session: AsyncSession) -> list[AlertRuleWithOverrides]:
-    """Return every rule with its per-host overrides, ordered by rule id.
+    """Return every operator rule with its per-host overrides, ordered by rule id.
 
     One statement plus the ``selectin`` load of the overrides — no query per rule
     — because the rules screen reads every rule and its overrides in one load.
     Overrides are ordered by ``host_id`` so the response is stable.
+
+    The synthetic host-down rule is omitted: it is system-owned and not
+    operator-configurable, so the rules screen can neither edit nor delete it. It
+    still travels as the ``rule`` of each host-down alert in :func:`list_alerts`
+    and ``GET /alerts``.
     """
-    rules = (await session.execute(select(AlertRule).order_by(AlertRule.id))).scalars().all()
+    rules = (
+        (
+            await session.execute(
+                select(AlertRule).where(AlertRule.metric != HOST_DOWN_METRIC).order_by(AlertRule.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
     return [
         AlertRuleWithOverrides(
             rule=AlertRuleRead.model_validate(rule),
@@ -1575,13 +1810,38 @@ async def _load_rule(session: AsyncSession, rule_id: int) -> AlertRule:
     return rule
 
 
+async def _load_operator_rule(session: AsyncSession, rule_id: int) -> AlertRule:
+    """Return the operator rule ``rule_id``, or raise the 404 the API publishes.
+
+    The system-owned host-down rule is not an operator rule: :func:`list_rules` omits
+    it and no request may edit it or override it, so a write addressed to its id answers
+    the same 404 an unknown id does. Without this a ``PATCH`` could move the rule's
+    metric off ``host.alive``, and :func:`host_up` — which finds the open instance by its
+    rule's metric — would never resolve the outage of a host that is down.
+    """
+    rule = await _load_rule(session, rule_id)
+    if str(rule.metric) == HOST_DOWN_METRIC:
+        raise AppError(
+            ErrorCode.not_found,
+            _RULE_NOT_FOUND_MESSAGE,
+            404,
+            {"rule_id": rule_id},
+        )
+    return rule
+
+
 async def _claim_name(session: AsyncSession, name: str, *, exclude_id: int | None = None) -> None:
     """Refuse ``name`` when another rule already holds it.
 
     The pre-check is what answers 409 with a useful body; the table's UNIQUE
     constraint on ``alert_rules.name`` still holds the claim, so nothing here
-    can store a duplicate.
+    can store a duplicate. The system-owned host-down rule's name is reserved: an
+    operator rule holding it would collide with the row
+    :func:`get_or_create_host_down_rule` creates on a deployment whose seed job has not
+    run yet, and leave that host-down rule unable to exist at all.
     """
+    if name == HOST_DOWN_RULE_NAME:
+        raise AppError(ErrorCode.conflict, _RESERVED_NAME_MESSAGE, 409, {"name": name})
     stmt = select(AlertRule.id).where(AlertRule.name == name)
     if exclude_id is not None:
         stmt = stmt.where(AlertRule.id != exclude_id)
@@ -1661,14 +1921,15 @@ async def update_rule(
 ) -> AlertRuleRead:
     """Apply a partial edit to a rule and return the stored result.
 
-    An unknown id is a 404. Only the members the request supplied are written —
+    An unknown id is a 404, and so is the id of the system-owned host-down rule, which no
+    request may edit. Only the members the request supplied are written —
     an explicit ``null`` clears ``threshold`` or ``channel_config``, whose columns
     are nullable, and an omitted member leaves its column alone. The merged rule
     is validated before anything is written, so a rejected patch stores nothing,
     and a name another rule holds is a 409. Flushes and **does not commit**: the
     route owns the transaction.
     """
-    rule = await _load_rule(session, rule_id)
+    rule = await _load_operator_rule(session, rule_id)
     supplied = payload.model_dump(exclude_unset=True)
     merged: dict[str, object] = {
         "name": rule.name,
@@ -1705,7 +1966,9 @@ async def put_override(
 ) -> AlertRuleOverrideRead:
     """Upsert one per-host override of a rule and return it.
 
-    An unknown rule id or host id is a 404. Only the members the request supplied
+    An unknown rule id or host id is a 404, and so is the id of the system-owned host-down
+    rule: its instances ignore overrides, so no override for it can exist. Only the
+    members the request supplied
     are written, so a partial override leaves the rest of an existing row as it
     stands and an explicit ``null`` clears a member back to "inherit the rule".
     A new row leaves every member it was not given NULL, which inherits.
@@ -1713,7 +1976,7 @@ async def put_override(
     belongs to the caller that knows the rule's metric. Flushes and **does not
     commit**: the route owns the transaction.
     """
-    await _load_rule(session, rule_id)
+    await _load_operator_rule(session, rule_id)
     host = await session.get(Host, host_id)
     if host is None:
         raise AppError(

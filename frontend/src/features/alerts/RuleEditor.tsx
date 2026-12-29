@@ -17,9 +17,12 @@
  *   presence, so it has no threshold: the control hides and the payload carries
  *   `0` rather than an omitted key. Its target is required instead, because a
  *   rule that watches no process and no unit watches nothing. A `gt`/`lt` rule
- *   hides the target and sends `''`: a disk rule's target is the mount path the
- *   evaluator derives per filesystem (plan 0.4.6), so a rule-level target there
- *   would be wrong.
+ *   has no threshold-free form, and the API accepts a target on any rule
+ *   (plan 0.7.2, 0.7.3), so its target is not overwritten: the field shows
+ *   whenever the rule or the draft carries a target — a stored target is
+ *   visible to keep, edit or clear, and the payload sends it back as the
+ *   operator left it. A new threshold rule starts with no target, so the field
+ *   stays hidden and the payload carries `''`, as it always did.
  * - **Channels are one `Select`.** Plan 0.6.2 ships no `Checkbox` primitive and
  *   plan 0.6.5 confines a raw `<input>` to `Field`, while `email` and `slack`
  *   give exactly four valid channel sets. One select over those four sets is
@@ -427,6 +430,20 @@ function selectionHasEmail(selection: ChannelSelection): boolean {
   return selection === 'email' || selection === 'email + slack';
 }
 
+/**
+ * Whether the Target control is on screen for this draft. An `absent` rule
+ * compares presence, so its target is required and always shown. The API
+ * accepts a target on any rule (plan 0.7.3), so a threshold rule shows the
+ * control only when the rule or the draft carries one: editing such a rule
+ * shows the stored value to keep, edit or clear, and switching an `absent` rule
+ * that has a target to `gt` keeps the value on screen rather than hiding it
+ * while the payload still carried it. A new threshold rule has no target, so
+ * the field stays hidden.
+ */
+function showsTarget(draft: Draft): boolean {
+  return draft.comparison === 'absent' || draft.target.trim() !== '';
+}
+
 /** Whether a control is on screen for this draft, which is also where its error can render. */
 function isFieldVisible(field: FieldKey, draft: Draft): boolean {
   if (field === 'threshold') {
@@ -436,7 +453,7 @@ function isFieldVisible(field: FieldKey, draft: Draft): boolean {
     return selectionHasEmail(draft.channels);
   }
   if (field === 'target') {
-    return draft.comparison === 'absent';
+    return showsTarget(draft);
   }
   return true;
 }
@@ -520,7 +537,10 @@ function buildSubmission(draft: Draft): Submission {
     comparison,
     threshold: comparison === 'absent' ? 0 : threshold,
     unit: definition.unit,
-    target: comparison === 'absent' ? target : '',
+    // The API accepts a target on any rule (plan 0.7.3), so the trimmed draft
+    // target is sent for every comparison: a stored target on a threshold rule
+    // is preserved rather than overwritten with `''`.
+    target,
     consecutive_breaches: breaches,
     severity: draft.severity,
     channels,
@@ -1036,7 +1056,7 @@ function RuleEditorDialog({ rule, onClose, onSaved }: RuleEditorDialogProps): Re
 
   const showThreshold = draft.comparison !== 'absent';
   const showRecipients = selectionHasEmail(draft.channels);
-  const showTarget = draft.comparison === 'absent';
+  const showTarget = showsTarget(draft);
   const unitDisplay = definition.unit === '' ? 'not applicable' : definition.unit;
 
   const footer = (
@@ -1249,9 +1269,13 @@ function RuleEditorDialog({ rule, onClose, onSaved }: RuleEditorDialogProps): Re
           <Field
             label="Target"
             htmlFor={controlId('target')}
-            hint="Process name or systemd unit, e.g. nginx or nginx.service"
+            hint={
+              draft.comparison === 'absent'
+                ? 'Process name or systemd unit, e.g. nginx or nginx.service'
+                : 'A threshold rule normally carries no target; clear this to remove the stored one.'
+            }
             error={errors.target}
-            required
+            required={draft.comparison === 'absent'}
           >
             <TextInput
               id={controlId('target')}

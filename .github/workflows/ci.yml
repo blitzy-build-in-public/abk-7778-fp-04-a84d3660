@@ -1,0 +1,373 @@
+# Fleetview CI: the style, test and coverage gates the Agent Action Plan sets, on
+# every push and every pull request (AAP 0.14.2, 0.10.1).
+#
+# Four jobs, one per component, so a failure names what regressed. The agent,
+# backend and frontend jobs need no Docker daemon; the e2e job builds the composed
+# stack, so it probes for a daemon first and skips its own stack steps with a
+# notice on a runner that has none, which is why those three jobs are the ones
+# that gate a change where Docker is absent.
+#
+# Every gate below is the same command the Makefile runs (`make lint`, `make
+# test`), written out so the log names the gate that failed rather than the
+# target that wrapped it.
+name: CI
+
+# `on` is quoted so a YAML 1.1 parser reads the key GitHub expects rather than
+# the boolean true that an unquoted `on` becomes in PyYAML and the tools built on
+# it.
+"on":
+  push:
+  pull_request:
+
+# Neither the policy nor any step needs to write to the repository: the workflow
+# reads the checkout and nothing else, and a token scoped to `contents: read`
+# cannot be used to push a commit from a compromised dependency's postinstall.
+permissions:
+  contents: read
+
+jobs:
+  # --------------------------------------------------------------------- agent
+  agent:
+    name: agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go 1.27.5
+        uses: actions/setup-go@v5
+        with:
+          # agent/go.mod requires go >= 1.27.5; the exact patch version is pinned so
+          # a toolchain change is a reviewed change rather than a silent upgrade.
+          go-version: "1.27.5"
+          cache: true
+          cache-dependency-path: agent/go.sum
+
+      - name: gofmt -l must print nothing
+        working-directory: agent
+        run: |
+          # `gofmt -l` prints the unformatted files and nothing at all when the tree
+          # is clean, so naming what needs formatting is what makes the gate fail
+          # loudly instead of passing silently (AAP 0.14.2: formatting is enforced in
+          # CI, not in review).
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "gofmt needed on:"
+            echo "$out"
+            exit 1
+          fi
+
+      - name: go vet ./...
+        working-directory: agent
+        run: go vet ./...
+
+      - name: go test ./...
+        working-directory: agent
+        run: |
+          # AAP 0.10.1: the agent job runs the module's whole suite, `go test ./...`,
+          # which is also what `make test` runs. Every package is included, the binary's
+          # own `cmd/fleetview-agent` tests among them: a regression in its flags,
+          # configuration load or exit codes is a defect in the entry point the delivered
+          # systemd unit's ExecStart names, so the coverage exclusion below must not
+          # quietly stop those tests from running.
+          go test ./...
+
+      - name: Line-coverage floor of 80 percent across internal/
+        working-directory: agent
+        run: |
+          # AAP 0.14.2 sets the agent floor at 80% line coverage across internal/,
+          # excluding internal/synthetic: the synthetic driver is the deterministic
+          # playback the acceptance stack runs on and the e2e suite exercises it end
+          # to end, so counting it in the measure would weigh the fixture rather than
+          # the agent. The exclusion is on the measure only - `go test ./...` above
+          # still runs the synthetic package's tests - and the profile is therefore
+          # taken over the internal packages the floor is stated for.
+          packages=$(go list ./internal/... | grep -v '/internal/synthetic$')
+          go test $packages -covermode=atomic -coverprofile=coverage.out
+          total=$(go tool cover -func=coverage.out | tail -n 1 | awk '{print $NF}' | tr -d '%')
+          echo "line coverage across agent/internal excluding internal/synthetic: ${total}%"
+          if ! awk -v total="$total" 'BEGIN { exit !(total + 0 >= 80) }'; then
+            echo "agent line coverage is ${total}%, below the 80% floor."
+            echo "Cover the missed lines in the package that regressed; do not lower the floor."
+            exit 1
+          fi
+
+      - name: Verify the systemd unit with systemd-analyze
+        run: |
+          # deploy/agent/fleetview-agent.service states in its own header that it is
+          # validated in CI with this exact command. `systemd-analyze verify` resolves
+          # every path the unit names, so the ExecStart binary has to exist at
+          # /usr/local/bin/fleetview-agent first: `make agent` builds the release
+          # binary into dist/, and it is installed at the path deploy/agent/install.sh
+          # and the unit both name, at the 0755 mode the installer writes.
+          make agent
+          sudo install -d -m 0755 /usr/local/bin
+          sudo install -m 0755 dist/fleetview-agent /usr/local/bin/fleetview-agent
+          systemd-analyze verify deploy/agent/fleetview-agent.service
+
+  # ------------------------------------------------------------------- backend
+  backend:
+    name: backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # The integration tests read FLEETVIEW_DATABASE_URL and skip themselves when it
+      # is unset; the unit suite runs with no FLEETVIEW_* variable set at all. This
+      # is the one variable the suite requires, and it points at the service
+      # container below with the throwaway credentials that container is created
+      # with.
+      FLEETVIEW_DATABASE_URL: postgresql+asyncpg://fleetview:fleetview@127.0.0.1:5432/fleetview
+      # One coverage data file, written by the pytest step and read by the three gate
+      # steps that follow it, so the suite runs once and every gate reads the same run.
+      COVERAGE_FILE: .coverage
+    services:
+      # The integration tests create and drop a throwaway schema per test, so they need
+      # a real PostgreSQL 17 rather than a stand-in; the image is the patch version
+      # the plan pins. `POSTGRES_USER` becomes a superuser, which is what lets the
+      # suite create its own schemas.
+      postgres:
+        image: postgres:17.12-alpine3.25
+        env:
+          POSTGRES_USER: fleetview
+          POSTGRES_PASSWORD: fleetview
+          POSTGRES_DB: fleetview
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fleetview"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12.16
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.16"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: Install both pinned manifests
+        run: |
+          # Both manifests in one invocation, exactly as the pinned pins were resolved
+          # together: the runtime manifest carries the application's dependencies and
+          # the development manifest the test, lint and type-check tooling, and
+          # installing them together is what keeps a version shared by both from being
+          # decided by whichever install ran last.
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+
+      - name: ruff check
+        working-directory: backend
+        run: python -m ruff check .
+
+      - name: ruff format --check
+        working-directory: backend
+        run: python -m ruff format --check .
+
+      - name: mypy app
+        working-directory: backend
+        run: python -m mypy app
+
+      - name: pytest tests/unit and tests/integration under the overall coverage floor
+        working-directory: backend
+        run: |
+          # `-m "not e2e"` keeps the end-to-end cases out of a job with no composed
+          # stack: the marker is registered in backend/pyproject.toml, so a case that
+          # needs the stack stays out of this job by marker rather than by path.
+          #
+          # backend/pyproject.toml's [tool.coverage] comment records why the gates are
+          # applied per package instead of through a single fail_under: this run sets
+          # the overall floor (AAP 0.14.2: 70% overall) and writes the data file the
+          # three gates below read. `--cov-branch` matches [tool.coverage.run] branch
+          # = true, which is what the branch gate on the three modules needs.
+          python -m pytest tests/unit tests/integration -m "not e2e" \
+            --cov=app --cov-branch --cov-report=term-missing:skip-covered \
+            --cov-fail-under=70
+
+      - name: Coverage floor of 85 percent on services, security and influx
+        working-directory: backend
+        run: |
+          # AAP 0.14.2: >= 85% across services/, security/ and influx/, the three packages
+          # where a defect is either a security problem or a wrong answer the
+          # dashboard shows as fact.
+          python -m coverage report \
+            --include='app/services/*,app/security/*,app/influx/*' \
+            --fail-under=85
+
+      - name: Branch coverage floor on the named modules
+        working-directory: backend
+        run: |
+          # AAP 0.14.2 singles out the alert state machine with its breach window,
+          # token verification and allowlist validation: those are the places where a
+          # defect is a paging or a security problem, so nothing there may be left for
+          # a later test to reach. Each module is checked on its own (a combined total
+          # would let one module's spare lines cover another's), and the loop reports
+          # every module's figure before failing.
+          #
+          # All three are held at the 100% branch coverage the plan names, which is what
+          # each module measures now. app/services/alerting.py reaches it the hard way:
+          # the state machine and its breach window are covered through the API, and the
+          # defensive paths no route can drive (the empty-selection guards, an instance
+          # whose state row or rule is gone, a process rule an override leaves without a
+          # target, and the validation-error field fallback) carry their own cases in
+          # tests/unit/test_alerting.py and tests/integration/test_alerting.py. A module
+          # that drops below its floor means an uncovered line was added, so cover it
+          # rather than lowering the number.
+          rc=0
+          for target in \
+            'app/services/alerting.py:alert state machine and breach window:100' \
+            'app/security/tokens.py:token verification:100' \
+            'app/security/allowlist.py:allowlist validation:100'; do
+            path="${target%%:*}"
+            rest="${target#*:}"
+            what="${rest%%:*}"
+            floor="${rest##*:}"
+            echo "::group::${what} (${path}, floor ${floor}%)"
+            if ! python -m coverage report --include="$path" --fail-under="$floor"; then
+              rc=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$rc"
+
+  # ------------------------------------------------------------------ frontend
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22.24.0
+        uses: actions/setup-node@v4
+        with:
+          # frontend/package.json requires Node 22.22.2 or newer; the patch version is
+          # pinned so the toolchain moving is a reviewed change.
+          node-version: "22.24.0"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: npm ci
+        working-directory: frontend
+        run: npm ci
+
+      - name: eslint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: tsc --noEmit
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: vitest run
+        working-directory: frontend
+        run: npm test
+        env:
+          # CI=true makes vitest non-interactive and stops any watch mode; a watch
+          # process on a runner would hang until the job timed out.
+          CI: "true"
+
+      - name: Build the production bundle
+        working-directory: frontend
+        env:
+          CI: "true"
+        run: |
+          # `vite build` is a gate in its own right: it is the only step that runs the
+          # bundler, and the terminal is the one dependency with a known bundler
+          # interaction (AAP 0.2.3, 0.14.1). frontend/vite.config.ts holds
+          # build.target at 'es2021' with esbuild.minifySyntax off so the bundler cannot
+          # lower the `||=` inside @xterm/xterm 6.0.0 and corrupt its DECRQM/DECRPM
+          # mode-report path; both settings are required, and a change that drops either
+          # breaks the terminal while every other check still passes. This step is what
+          # proves the production bundle builds with them in place.
+          npm run build
+
+  # ----------------------------------------------------------------------- e2e
+  e2e:
+    name: e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Probe for a Docker daemon
+        id: docker
+        run: |
+          # AAP 0.10.1: the e2e job needs a Docker daemon with socket access. A
+          # github-hosted ubuntu runner has one; a runner without one is not a failed
+          # change, so the probe records whether the stack steps can run at all and the
+          # notice says why they were skipped. The agent, backend and frontend jobs
+          # still gate the change in that case, and they are the ones that exclude the
+          # e2e-marked cases.
+          if docker info >/dev/null 2>&1; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            docker version --format 'docker server {{.Server.Version}}'
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=e2e skipped::no Docker daemon on this runner, so the composed stack and 'make verify' were not run. The agent, backend and frontend jobs still gate this change."
+          fi
+
+      - name: Set up Python 3.12.16
+        if: steps.docker.outputs.available == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.16"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: Install the Python manifests the suite imports from
+        if: steps.docker.outputs.available == 'true'
+        run: |
+          # The suite is a pytest suite that speaks HTTP and WebSocket: httpx and
+          # websockets come from the runtime manifest, pytest and pytest-asyncio from
+          # the development manifest. `make verify` runs pytest with the interpreter on
+          # PATH, which is this one.
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+
+      - name: Create the stack's .env
+        if: steps.docker.outputs.available == 'true'
+        run: |
+          # deploy/compose/docker-compose.yml takes its published ports and its internal
+          # URLs from this file. .env.example already targets 127.0.0.1 on the six
+          # default ports, which is what a github-hosted runner has free, so the port
+          # block needs no change; only the three placeholder secrets .env.example
+          # ships as local-development values are regenerated, so the stack a run
+          # builds never runs on a value that is written down in the repository. The
+          # bootstrap administrator's address is unchanged, and the password it is
+          # seeded with is the one the suite signs in with, because both read this file.
+          cp .env.example .env
+          sed -i "s|^FLEETVIEW_JWT_SECRET=.*|FLEETVIEW_JWT_SECRET=$(openssl rand -hex 32)|" .env
+          sed -i "s|^FLEETVIEW_AGENT_TOKEN_PEPPER=.*|FLEETVIEW_AGENT_TOKEN_PEPPER=$(openssl rand -hex 32)|" .env
+          sed -i "s|^FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD=.*|FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD=ci-$(openssl rand -hex 16)|" .env
+          grep -c '^FLEETVIEW_' .env
+
+      - name: Start the composed stack
+        if: steps.docker.outputs.available == 'true'
+        run: make up
+
+      - name: Assert the stack is healthy and run the acceptance suite
+        if: steps.docker.outputs.available == 'true'
+        run: |
+          # `make verify` waits up to STACK_WAIT (90 s) for the eight long-running
+          # services to report healthy and the one-shot seed job to exit 0, failing
+          # immediately when the seed job exits non-zero, and only then runs
+          # `pytest tests/e2e -m e2e`. A skipped case in its summary is not a pass: the
+          # suite's preflight skips the whole run with a reason when the stack is not
+          # up, so the step is only green when the suite actually ran.
+          make verify
+
+      - name: Stop the composed stack
+        if: always() && steps.docker.outputs.available == 'true'
+        run: |
+          # Teardown keeps the run from leaving a stack behind on a self-hosted runner.
+          # `make down` drops the containers and the network while keeping the data
+          # volumes, and it is tolerated failing because this step runs even when the
+          # stack never came up.
+          make down || true

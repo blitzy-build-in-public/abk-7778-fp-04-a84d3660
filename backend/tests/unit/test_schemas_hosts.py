@@ -382,6 +382,9 @@ def test_a_minimal_host_read_fills_the_documented_defaults() -> None:
     assert host.report_interval_seconds == 30
     assert host.clock_offset_ms is None
     assert host.agent_version is None
+    assert host.token_last_four is None
+    assert host.token_created_at is None
+    assert host.token_revoked_at is None
     assert host.open_alerts == 0
     assert host.labels == {}
     assert host.model_dump() == {
@@ -392,6 +395,9 @@ def test_a_minimal_host_read_fills_the_documented_defaults() -> None:
         "report_interval_seconds": 30,
         "clock_offset_ms": None,
         "agent_version": None,
+        "token_last_four": None,
+        "token_created_at": None,
+        "token_revoked_at": None,
         "open_alerts": 0,
         "labels": {},
     }
@@ -404,6 +410,9 @@ def test_a_full_host_read_round_trips_and_normalises_its_timestamp_to_utc() -> N
             report_interval_seconds=15,
             clock_offset_ms=-1_250,
             agent_version="1.4.0",
+            token_last_four="9ZqA",
+            token_created_at=datetime(2026, 3, 1, 12, 0, tzinfo=PLUS_TWO),
+            token_revoked_at=datetime(2026, 3, 2, 12, 0, tzinfo=PLUS_TWO),
             open_alerts=3,
             labels={"env": "prod"},
         )
@@ -415,9 +424,17 @@ def test_a_full_host_read_round_trips_and_normalises_its_timestamp_to_utc() -> N
     assert host.report_interval_seconds == 15
     assert host.clock_offset_ms == -1_250
     assert host.agent_version == "1.4.0"
+    assert host.token_last_four == "9ZqA"
+    assert host.token_created_at == NOW
+    assert host.token_created_at is not None
+    assert host.token_created_at.tzinfo is UTC
+    assert host.token_revoked_at == NOW + timedelta(days=1)
+    assert host.token_revoked_at is not None
+    assert host.token_revoked_at.tzinfo is UTC
     assert host.open_alerts == 3
     assert host.model_dump()["last_report_at"] == NOW
     assert '"last_report_at":"2026-03-01T10:00:00Z"' in host.model_dump_json()
+    assert '"token_created_at":"2026-03-01T10:00:00Z"' in host.model_dump_json()
 
 
 @pytest.mark.parametrize("status", ["pending", "up", "degraded", "down", "auth_failed", "disabled"])
@@ -457,6 +474,28 @@ def test_host_read_refuses_a_naive_last_report_at() -> None:
     assert _errors(excinfo) == [
         ("value_error", ("last_report_at",), "Value error, datetime must be timezone-aware (UTC)")
     ]
+
+
+@pytest.mark.parametrize("member", ["token_created_at", "token_revoked_at"])
+def test_host_read_refuses_a_naive_token_timestamp(member: str) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        HostRead.model_validate(_host_payload(**{member: datetime(2026, 3, 1, 10, 0)}))
+
+    assert _errors(excinfo) == [
+        ("value_error", (member,), "Value error, datetime must be timezone-aware (UTC)")
+    ]
+
+
+@pytest.mark.parametrize(
+    "member",
+    ["agent_token", "token", "token_hash", "token_digest", "last_four"],
+)
+def test_host_read_refuses_a_token_member_it_does_not_declare(member: str) -> None:
+    """Only the three metadata members exist: neither the token nor its digest has a field."""
+    with pytest.raises(ValidationError) as excinfo:
+        HostRead.model_validate(_host_payload(**{member: "deadbeef"}))
+
+    assert _locations(excinfo) == [("extra_forbidden", (member,))]
 
 
 def test_host_read_assembles_a_mapping_from_the_orm_label_rows() -> None:
@@ -1320,6 +1359,9 @@ _HOST_ROW: dict[str, object] = _host_payload(
     report_interval_seconds=30,
     clock_offset_ms=12,
     agent_version="1.4.0",
+    token_last_four="9ZqA",
+    token_created_at=NOW,
+    token_revoked_at=NOW + timedelta(days=1),
     open_alerts=2,
     labels={"env": "prod"},
 )
@@ -1470,15 +1512,24 @@ def test_every_declared_model_refuses_a_member_it_does_not_declare(
 
 
 def test_only_the_two_token_responses_declare_a_member_that_carries_the_agent_token() -> None:
-    """No read model has a token, hash or digest field, so a stored digest cannot leak."""
+    """No model carries the token or its digest; ``HostRead`` carries metadata only."""
     carriers = {
         model.__name__ for model, _ in _MODEL_PAYLOADS if "agent_token" in model.model_fields
     }
 
     assert carriers == {"HostCreated", "AgentTokenResponse"}
+    token_members = {
+        model.__name__: sorted(name for name in model.model_fields if "token" in name)
+        for model, _ in _MODEL_PAYLOADS
+    }
+    assert {name: members for name, members in token_members.items() if members} == {
+        "HostRead": ["token_created_at", "token_last_four", "token_revoked_at"],
+        "HostCreated": ["agent_token"],
+        "AgentTokenResponse": ["agent_token"],
+    }
     assert {
         model.__name__
         for model, _ in _MODEL_PAYLOADS
-        if any("token" in name or "hash" in name or "digest" in name for name in model.model_fields)
-    } == carriers
+        if any("hash" in name or "digest" in name for name in model.model_fields)
+    } == set()
     assert AgentTokenResponse.model_fields["agent_token"].annotation is str

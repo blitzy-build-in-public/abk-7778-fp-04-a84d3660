@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import Any, get_args
 
 import pytest
+from pydantic import ValidationError
 
 from app.db.models import (
     AlertInstance,
@@ -27,6 +28,7 @@ from app.db.models import (
     AlertRuleState,
     AlertState,
     Host,
+    Metric,
 )
 from app.schemas.agent import (
     AgentReport,
@@ -38,6 +40,7 @@ from app.schemas.agent import (
     ProcessInfo,
     SystemdUnit,
 )
+from app.schemas.alerts import AlertInstanceRead
 from app.schemas.reports import IncidentKind
 from app.services import alerting
 from app.services.alerting import (
@@ -237,6 +240,9 @@ def test_public_surface_exposes_the_names_the_routes_import() -> None:
         "EVENT_RESOLVED",
         "EVENT_SILENCED",
         "FIRING",
+        "HOST_DOWN_METRIC",
+        "HOST_DOWN_RECIPIENTS",
+        "HOST_DOWN_RULE_NAME",
         "PENDING",
         "RESOLVED",
         "SWEEP_SILENT_INTERVALS",
@@ -246,6 +252,9 @@ def test_public_surface_exposes_the_names_the_routes_import() -> None:
         "create_rule",
         "effective_rule",
         "evaluate_report",
+        "get_or_create_host_down_rule",
+        "host_down",
+        "host_up",
         "list_alerts",
         "list_rules",
         "put_override",
@@ -259,6 +268,16 @@ def test_public_surface_exposes_the_names_the_routes_import() -> None:
     assert set(alerting.__all__) == required
     for name in required:
         assert hasattr(alerting, name), name
+
+
+def test_host_down_constants_name_the_system_owned_liveness_rule() -> None:
+    # Plan 0.4.6's synthetic host_down alert: the rule's name, its liveness metric and
+    # the recipient list the seed job's alert rules carry. ``host.alive`` is the stored
+    # metric vocabulary's fifth member and no request body may name it.
+    assert alerting.HOST_DOWN_RULE_NAME == "Host down"
+    assert alerting.HOST_DOWN_METRIC == "host.alive"
+    assert Metric.host_alive.value == alerting.HOST_DOWN_METRIC
+    assert alerting.HOST_DOWN_RECIPIENTS == ("ops@fleetview.local",)
 
 
 def test_state_and_event_constants_match_the_declared_vocabularies() -> None:
@@ -639,3 +658,74 @@ async def test_run_opens_one_session_commits_it_and_propagates_failure(
     assert probe.sessions == 2
     assert probe.committed == 1
     assert len(errors) == 1
+
+
+# --------------------------------------------------------------------- edge paths
+
+
+OTHER_HOST_ID = "01JQ8Z6T9K4M2X5V7B1C3D5E7G"
+
+
+def _instance_read() -> AlertInstanceRead:
+    """The wire read model of one open instance, as ``list_alerts`` builds it."""
+    return AlertInstanceRead(
+        id=1,
+        host_id=HOST_ID,
+        rule_id=2,
+        target="",
+        state=FIRING,
+        severity="critical",
+        started_at=NOW,
+    )
+
+
+def test_override_lookup_walks_past_an_override_belonging_to_another_host() -> None:
+    """A rule with several overrides resolves the one for the host asked about."""
+    mine = _override(host_id=HOST_ID, threshold=50.0)
+    rule = _rule()
+    rule.overrides = [_override(host_id=OTHER_HOST_ID, threshold=70.0), mine]
+    assert alerting._override_for(rule, HOST_ID) is mine
+    assert alerting._override_for(rule, OTHER_HOST_ID) is rule.overrides[0]
+    assert alerting._override_for(rule, "01JQ8Z6T9K4M2X5V7B1C3D5E7H") is None
+
+
+@pytest.mark.parametrize(
+    ("last_value", "breach_count", "expected"),
+    [
+        pytest.param(None, None, (None, None), id="nothing-to-copy"),
+        pytest.param(97.5, None, (97.5, None), id="value-only"),
+        pytest.param(None, 3, (None, 3), id="count-only"),
+        pytest.param(97.5, 3, (97.5, 3), id="both"),
+    ],
+)
+def test_with_stored_state_copies_only_the_members_the_state_row_holds(
+    last_value: float | None,
+    breach_count: int | None,
+    expected: tuple[float | None, int | None],
+) -> None:
+    """Each member is filled in on its own, and a row holding neither changes nothing."""
+    read = _instance_read()
+    merged = alerting._with_stored_state(read, last_value=last_value, breach_count=breach_count)
+    assert (merged.value, merged.breach_count) == expected
+    # A row with nothing to contribute answers the read model it was handed.
+    assert (merged is read) is (last_value is None and breach_count is None)
+
+
+@pytest.mark.parametrize(
+    ("loc", "expected_name"),
+    [
+        pytest.param(("body", "name"), "name", id="body-prefix"),
+        pytest.param(("query", "limit"), "limit", id="query-prefix"),
+        pytest.param(("path", "id"), "id", id="path-prefix"),
+        pytest.param(("name",), "name", id="no-prefix"),
+        pytest.param((0,), "body", id="no-string-part"),
+    ],
+)
+def test_field_messages_strips_the_request_location_prefix(
+    loc: tuple[str | int, ...], expected_name: str
+) -> None:
+    """The API reports the field name alone, and ``body`` when there is none to name."""
+    error = ValidationError.from_exception_data(
+        "AlertRuleCreate", [{"type": "missing", "loc": loc, "input": {}}]
+    )
+    assert alerting._field_messages(error) == {expected_name: "Field required"}

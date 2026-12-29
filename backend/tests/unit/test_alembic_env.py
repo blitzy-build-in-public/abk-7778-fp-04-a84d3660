@@ -181,9 +181,18 @@ def test_upgrade_head_sql_needs_only_the_database_url_and_keeps_the_password_out
     assert "CONSTRAINT ck_hosts_id_ulid CHECK" in result.stdout
     assert "CREATE INDEX ix_log_entries_ts_id" in result.stdout
     assert "CREATE INDEX ix_host_status_events_started" in result.stdout
+    assert "CREATE INDEX ix_alert_instances_started" in result.stdout
+    assert "CREATE INDEX ix_alert_instances_host_started" in result.stdout
+    assert "CREATE INDEX ix_alert_instances_resolved_at" in result.stdout
+    assert "CREATE INDEX ix_notification_deliveries_sent_at" in result.stdout
+    assert "CREATE INDEX ix_notification_state_last_sent_at" in result.stdout
+    assert "CREATE INDEX ix_services_health_events_created_at" in result.stdout
+    assert "CREATE INDEX ix_job_runs_started_at" in result.stdout
     assert "ALTER TABLE hosts ALTER COLUMN agent_version TYPE VARCHAR(64)" in result.stdout
+    assert "ALTER TABLE alert_rules DROP CONSTRAINT ck_alert_rules_metric_allowed" in result.stdout
     assert "version_num='0005'" in result.stdout
     assert "version_num='0007'" in result.stdout
+    assert "version_num='0009'" in result.stdout
     assert _DB_PASSWORD not in output
 
 

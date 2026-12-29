@@ -5,7 +5,11 @@ to :func:`ingest_report`, the one path a sample takes from a host into the contr
 A report is refused when it names a host other than the authenticated agent, recognised
 when its ``(host_id, sequence)`` pair is already in the recent window, evaluated against
 the alert rules, folded into service discovery, recorded on the host row and committed —
-and only then written to InfluxDB as one batch (plan 0.3.2, 0.7.1, 0.8.2).
+and only then written to InfluxDB as one batch (plan 0.3.2, 0.7.1, 0.8.2). An accepted
+report also resolves an open synthetic ``host_down`` alert for the host through
+:func:`app.services.alerting.host_up`, right after the ``up`` interval is refreshed: one
+indexed lookup that writes nothing when the host has no open host_down instance (plan
+0.4.6).
 
 Evaluation before the store write, and the commit before both
 -------------------------------------------------------------
@@ -71,7 +75,7 @@ from app.db.models import Host, HostStatus
 from app.influx.client import build_points, get_influx
 from app.schemas.agent import AgentReport, ReportAck
 from app.schemas.common import AppError, ErrorCode
-from app.services import discovery, realtime, topology, uptime
+from app.services import alerting, discovery, realtime, topology, uptime
 from app.services.realtime import TOPIC_FLEET
 from app.settings import redact
 
@@ -187,9 +191,11 @@ async def ingest_report(
 
     In order: refuse a report naming another host, claim its sequence against the recent
     window, evaluate the report in hand, run service discovery, update the host row and
-    open or refresh its ``up`` interval, record the inventory for the topology cache,
-    commit — and only then write the samples to InfluxDB and publish the report's
-    headline values (plan 0.3.2, 0.3.3, 0.4.2, 0.4.5).
+    open or refresh its ``up`` interval — and resolve an open synthetic ``host_down``
+    alert, which is idempotent: one lookup that writes nothing when the host has none,
+    and per-host overrides never apply to its system-owned rule — record the inventory
+    for the topology cache, commit — and only then write the samples to InfluxDB and
+    publish the report's headline values (plan 0.3.2, 0.3.3, 0.4.2, 0.4.5, 0.4.6).
 
     ``received_at`` is the backend receipt time the host row and the availability
     interval are stamped with; a naive value is read as UTC, and ``None`` means now.
@@ -221,10 +227,14 @@ async def ingest_report(
 
         _apply_host_updates(host, report, moment)
         # Before the host's status is read below: the accepted report lifts a host the
-        # liveness sweep marked ``degraded`` back to ``up`` (plan 0.4.6). ``disabled``
-        # and ``auth_failed`` are the administrator's to lift, never a report's.
+        # liveness sweep marked ``degraded`` back to ``up`` and resolves an open synthetic
+        # host_down alert (plan 0.4.6). The resolution is one indexed lookup that writes
+        # nothing when the host has no open host_down instance, and no per-host override
+        # applies to its system-owned rule. ``disabled`` and ``auth_failed`` are the
+        # administrator's to lift, never a report's.
         if host.status not in ADMIN_OWNED_STATUSES:
             await uptime.mark_up(session, host, moment)
+            await alerting.host_up(session, host, now=moment)
 
         # Every accepted report, a duplicate included: a retried report's samples still
         # land, so its inventory is still the host's latest. record_inventory never

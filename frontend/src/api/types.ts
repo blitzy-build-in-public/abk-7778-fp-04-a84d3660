@@ -294,7 +294,11 @@ export type HostLabels = Record<string, string>;
  * One row of `GET /api/v1/hosts`. `last_report_at` is the backend receipt
  * time; `clock_offset_ms` is the host's reported clock offset (>60000 drives
  * the `clock_skew` warning at read time, plan 0.4.2) and stays nullable
- * rather than defaulted.
+ * rather than defaulted. `token_last_four`, `token_created_at` and
+ * `token_revoked_at` are the additive host-token metadata the Settings token
+ * panel shows (plan 0.7.5): the stored last four characters and the two
+ * timestamps only, never a digest or a plaintext token, and `null` when the
+ * host has no token row.
  */
 export interface HostSummary {
   id: string;
@@ -304,6 +308,9 @@ export interface HostSummary {
   report_interval_seconds: number;
   clock_offset_ms: number | null;
   agent_version: string | null;
+  token_last_four: string | null;
+  token_created_at: string | null;
+  token_revoked_at: string | null;
   open_alerts: number;
   labels: HostLabels;
 }

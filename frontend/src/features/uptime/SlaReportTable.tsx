@@ -42,12 +42,9 @@
  * the table itself. A refetch over a report already on screen keeps the rows
  * visible rather than blanking them.
  *
- * Every colour, spacing, font size and line height comes from `theme.ts`
- * (AAP 0.6.5), and this file writes no raw table, button, input or select
- * element — those live in the UI primitives under `components/ui/`. The one
- * design value it carries is the font weight `FLEET_LABEL_STYLE` gives the fleet
- * row's name, annotated there as a `DESIGN_SYSTEM_GAP` because `theme.ts`
- * exports no font-weight token.
+ * Every colour, spacing, font size, font weight and line height comes from
+ * `theme.ts` (AAP 0.6.5), and this file writes no raw table, button, input or
+ * select element — those live in the UI primitives under `components/ui/`.
  */
 import type { CSSProperties, ReactElement } from 'react';
 import { useMemo } from 'react';
@@ -58,7 +55,7 @@ import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
-import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { colors, fonts, fontSizes, fontWeights, lineHeight, space } from '../../theme';
 import { formatCount, formatDurationSeconds, formatPercent } from './UptimeSummary';
 
 /* ============================================================================
@@ -230,17 +227,13 @@ const MUTED_DETAIL_STYLE: CSSProperties = {
 /**
  * The fleet row's name: muted, in the body stack, and weighted so the first row
  * reads as the aggregate rather than as another host's name while staying
- * distinguishable at a glance.
- *
- * DESIGN_SYSTEM_GAP: plan 0.6.5 keeps font values out of components, and
- * `theme.ts` exports no font-weight token, so the weight below cannot be
- * referenced. `600` is the deliberate local weight for the fleet row's name —
- * the same value `AppShell` names for its active link and its brand label.
+ * distinguishable at a glance. The weight is `theme.fontWeights.semibold`, the
+ * design layer's token for an emphasised label (plan 0.6.5).
  */
 const FLEET_LABEL_STYLE: CSSProperties = {
   color: colors.textMuted,
   fontFamily: fonts.body,
-  fontWeight: 600,
+  fontWeight: fontWeights.semibold,
   lineHeight: lineHeight.normal,
 };
 

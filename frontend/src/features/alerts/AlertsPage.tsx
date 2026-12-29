@@ -18,13 +18,18 @@
  *   filter, `AlertTable` and `OverrideEditor` all share — no child fetches the
  *   fleet again. Server state stays in TanStack Query (plan 0.14.1): this page
  *   holds only the view, the filters, which dialog is open and the one toast.
- * - **"Active" and "History" are two default state filters over one query
- *   key.** `GET /api/v1/alerts` takes a single `state` parameter, so the two
- *   views are the same table under two defaults (`firing` and `resolved`) kept
+ * - **"Active" is the open queue and "History" the resolved history, over one
+ *   query key.** `GET /api/v1/alerts` takes a single `state` parameter and
+ *   matches it exactly over the four machine states (plan 0.7.3), so there is
+ *   no `open` value to ask the API for: the Active view sends no `state` at all
+ *   and keeps the open states (`pending`, `firing`, `acknowledged`, plan 0.4.6)
+ *   client-side, while History asks the API for `resolved`. Both defaults sit
  *   in one constant so they cannot drift apart. Switching views rewrites
- *   `state` and keeps the host and window the operator already chose. The
- *   chronological event timeline is `GET /api/v1/incidents` (plan 0.4.6) and
- *   belongs to the uptime screens; this page does not call it.
+ *   `state` and keeps the host and window the operator already chose, and the
+ *   Active view's State filter offers only the states it shows, so no filter on
+ *   offer can be one the view would then hide. The chronological event timeline
+ *   is `GET /api/v1/incidents` (plan 0.4.6) and belongs to the uptime screens;
+ *   this page does not call it.
  * - **Push invalidates; this page reads no payload.** The page holds the
  *   `alerts` topic for its lifetime through `useStream`; the hook invalidates
  *   the `['alerts']` query root on `alert.state` and `alert.event` envelopes
@@ -91,6 +96,7 @@ import { RoleGate } from '../auth/RoleGate';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 import { AlertActions } from './AlertActions';
 import { AlertTable, alertSeverityTone } from './AlertTable';
+import type { AlertStateScope } from './AlertTable';
 import { OverrideEditor } from './OverrideEditor';
 import { RuleEditor } from './RuleEditor';
 
@@ -115,23 +121,68 @@ const VIEW_TAB_ITEMS: TabItem[] = [
 const DEFAULT_VIEW: AlertsView = 'active';
 
 /**
- * The default state filter of each instance view. One `GET /api/v1/alerts`
- * query with one `state` parameter serves both "Active" and "History", so the
- * two views are the same table under two defaults; keeping the pair in one
- * constant is what stops them drifting apart. Switching views sets the incoming
- * view's default and leaves the host and window selections untouched.
+ * The states still open in the alert state machine (plan 0.4.6): an instance
+ * the evaluator opened and nobody has resolved yet sits in the work queue.
  */
-const INSTANCE_VIEW_DEFAULT_STATE: Readonly<Record<InstanceView, AlertState>> = {
-  active: 'firing',
+const OPEN_ALERT_STATES: readonly AlertState[] = ['pending', 'firing', 'acknowledged'];
+
+/**
+ * The default `state` filter of each instance view; `null` sends no `state`
+ * parameter at all. One `GET /api/v1/alerts` query with one `state` parameter
+ * serves both "Active" and "History", and the API matches that parameter
+ * exactly over the four machine states (plan 0.7.3): there is no `open` value
+ * to ask for, so the Active view requests every instance and keeps the open
+ * states itself, while History asks the API for `resolved`. Keeping the pair in
+ * one constant is what stops them drifting apart. Switching views sets the
+ * incoming view's default and leaves the host and window selections untouched.
+ */
+const INSTANCE_VIEW_DEFAULT_STATE: Readonly<Record<InstanceView, AlertState | null>> = {
+  active: null,
   history: 'resolved',
 };
 
-/** The filter the page mounts with: the Active view's default, no host or window. */
-const INITIAL_FILTERS: AlertFilters = { state: INSTANCE_VIEW_DEFAULT_STATE.active };
+/**
+ * The State filter the Active view offers: the open states only, with "All
+ * open" as the option that sends no `state` parameter. A resolved instance
+ * belongs to History, so the queue never offers a filter it would then hide.
+ */
+const ACTIVE_STATE_SCOPE: AlertStateScope = {
+  states: OPEN_ALERT_STATES,
+  anyLabel: 'All open',
+};
+
+/**
+ * The filters the page mounts with: the Active view's default sends no `state`,
+ * and no host or window is chosen.
+ */
+const INITIAL_FILTERS: AlertFilters = {};
 
 /** Narrows a `Tabs` callback value to a view this page renders. */
 function isAlertsView(value: string): value is AlertsView {
   return value === 'rules' || value === 'active' || value === 'history';
+}
+
+/**
+ * The filters with `state` dropped, leaving the object that was passed
+ * untouched: the Active view asks for every state with the parameter absent, so
+ * the key is removed rather than set to `undefined`.
+ */
+function withoutState(filters: AlertFilters): AlertFilters {
+  const next: AlertFilters = { ...filters };
+  delete next.state;
+  return next;
+}
+
+/**
+ * The rows an instance view renders. History renders the query's rows as
+ * returned, because it asked the API for the state it shows; the Active view
+ * sends no `state` parameter (plan 0.7.3 has no `open` value) and keeps the
+ * open states here, so a resolved instance never shows in the queue and a
+ * window holding only resolved rows leaves the table's own empty state rather
+ * than a fabricated row (plan 0.7.5).
+ */
+function viewAlertRows(view: InstanceView, rows: AlertWithContext[]): AlertWithContext[] {
+  return view === 'history' ? rows : rows.filter((row) => row.instance.state !== 'resolved');
 }
 
 /* ============================================================================
@@ -624,17 +675,6 @@ const INTRO_STYLE: CSSProperties = {
   overflowWrap: 'break-word',
 };
 
-/**
- * Nine columns of headers and badges have a minimum width a narrow viewport
- * cannot meet, so the rules table scrolls inside this box instead of pushing
- * the page sideways. `minWidth: 0` is what lets the box shrink below the
- * table's content width as a flex child.
- */
-const TABLE_SCROLL_STYLE: CSSProperties = {
-  minWidth: 0,
-  overflowX: 'auto',
-};
-
 /** Digits that do not shift the layout as they change: the breach count and the repeat interval. */
 const NUMERIC_STYLE: CSSProperties = {
   fontFamily: fonts.mono,
@@ -724,8 +764,10 @@ export function AlertsPage(): ReactElement {
 
   /*
    * Switching views sets the incoming view's default `state` filter and keeps
-   * the host and window the operator already chose. The Rules view reads a
-   * different query, so it leaves the filters alone for the return trip.
+   * the host and window the operator already chose: History asks the API for
+   * `resolved`, while the Active view drops the key so the request carries no
+   * `state` at all. The Rules view reads a different query, so it leaves the
+   * filters alone for the return trip.
    */
   const handleViewChange = (value: string): void => {
     if (!isAlertsView(value)) {
@@ -736,7 +778,9 @@ export function AlertsPage(): ReactElement {
       return;
     }
     const defaultState = INSTANCE_VIEW_DEFAULT_STATE[value];
-    setFilters((current) => ({ ...current, state: defaultState }));
+    setFilters((current) =>
+      defaultState === null ? withoutState(current) : { ...current, state: defaultState },
+    );
   };
 
   const openCreateRule = (): void => {
@@ -808,16 +852,16 @@ export function AlertsPage(): ReactElement {
             }
           >
             {rulesError === null ? (
-              <div style={TABLE_SCROLL_STYLE}>
-                <Table<AlertRuleWithOverrides>
-                  columns={ruleColumns}
-                  rows={rulesQuery.data ?? []}
-                  rowKey={(entry) => String(entry.rule.id)}
-                  loading={rulesQuery.isLoading}
-                  empty={<StateMessage kind="empty" message={EMPTY_RULES_MESSAGE} />}
-                  caption={RULES_TABLE_CAPTION}
-                />
-              </div>
+              /* The `Table` primitive owns the focusable horizontal scroll
+                 region, so the rules table adds no scroll wrapper of its own. */
+              <Table<AlertRuleWithOverrides>
+                columns={ruleColumns}
+                rows={rulesQuery.data ?? []}
+                rowKey={(entry) => String(entry.rule.id)}
+                loading={rulesQuery.isLoading}
+                empty={<StateMessage kind="empty" message={EMPTY_RULES_MESSAGE} />}
+                caption={RULES_TABLE_CAPTION}
+              />
             ) : (
               // The failure replaces the table rather than sitting inside it: a
               // column header over an empty body would read as "no rules".
@@ -827,7 +871,7 @@ export function AlertsPage(): ReactElement {
         ) : (
           <Card title={view === 'active' ? ACTIVE_CARD_TITLE : HISTORY_CARD_TITLE}>
             <AlertTable
-              rows={alertsQuery.data ?? []}
+              rows={viewAlertRows(view, alertsQuery.data ?? [])}
               loading={alertsQuery.isLoading}
               error={alertsError}
               onRetry={retryAlerts}
@@ -835,6 +879,10 @@ export function AlertsPage(): ReactElement {
               onFiltersChange={setFilters}
               hosts={hostOptions}
               caption={ALERTS_TABLE_CAPTION}
+              // The Active view keeps only the open states, so its State
+              // filter offers those alone under "All open"; History passes no
+              // scope and keeps the default four-state filter.
+              stateScope={view === 'active' ? ACTIVE_STATE_SCOPE : undefined}
               // A resolved instance has nothing left to acknowledge, so the
               // History view passes no actions at all and the column is absent.
               actions={view === 'active' ? renderAlertActions : undefined}

@@ -309,8 +309,10 @@ host, oldest dropped first) while retrying with backoff.
 
 **Afterwards.** A host silent for three report intervals was marked `down` (90 s at the
 default 30 s interval), with its `down` interval opening at
-`last_report_at + 3 × interval`; the incident timeline shows `host_down`. The next accepted
-report marks the host `up` and closes the interval.
+`last_report_at + 3 × interval`; the incident timeline shows `host_down`, and the same
+transition opened the synthetic `host_down` alert instance for the outage, which the
+alerts page lists and whose notification the alert channels delivered. The next accepted
+report marks the host `up`, closes the interval and resolves that alert instance.
 
 ### InfluxDB is unreachable
 
@@ -351,8 +353,14 @@ only cover points written after the wipe.
 **Symptoms.** The host shows `degraded` after 1.5 report intervals without an accepted
 report (45 s at the default 30 s), then `down` at three intervals (90 s);
 `host_status_events` gets a closed `up` interval and an open `down` interval starting at
-`last_report_at + 3 × interval`; `GET /api/v1/incidents` shows `host_down`. A host whose
-token was revoked reads `auth_failed`.
+`last_report_at + 3 × interval`; `GET /api/v1/incidents` shows `host_down`. The same
+transition opens a synthetic `host_down` alert instance (`alert_instances` and its
+`alert_firing` event) against the system-owned `Host down` rule, which is why the Alerts
+page and the banner show it, the configured channels are notified, and the SLA report
+counts one incident for the outage; a control-channel disconnect that finds the reports
+already silent past the threshold opens the interval and the alert the same way, with
+`agent_disconnected` as the interval's recorded cause. A host whose token was revoked
+reads `auth_failed`.
 
 **Diagnosis.**
 1. On the host: `systemctl status fleetview-agent` and `journalctl -u fleetview-agent -n
@@ -375,9 +383,11 @@ token was revoked reads `auth_failed`.
 2. If the token was revoked or lost, re-issue it: `POST /api/v1/hosts/{id}/token` returns
    the new `agent_token` once; write it to the host's `/etc/fleetview/agent.token` and
    restart the agent.
-3. The next accepted report marks the host `up` and closes the `down` interval, and its
-   alert rules are evaluated again from that report: a silent host's metric alerts were
-   left intact but not re-evaluated.
+3. The next accepted report marks the host `up`, closes the `down` interval and resolves
+   the synthetic `host_down` alert instance, and its alert rules are evaluated again from
+   that report: a silent host's metric alerts were left intact but not re-evaluated. A
+   control-channel connect resolves the open host_down instance as well, so an alert
+   never outlives the interval it started with.
 
 ### The control channel is down while metrics still flow
 
@@ -749,6 +759,8 @@ linear chain:
 | `0005` | `0005_hosts_ulid_check.py` | the ULID-format check `ck_hosts_id_ulid` on `hosts.id` |
 | `0006` | `0006_fleet_read_indexes.py` | `ix_log_entries_ts_id` for the fleet-wide log page and `ix_host_status_events_started` for the fleet-wide availability reads |
 | `0007` | `0007_agent_version_width.py` | widens `hosts.agent_version` to `varchar(64)`, the width the agent report contract publishes |
+| `0008` | `0008_retention_and_alert_indexes.py` | the seven indexes the retention deletes and `list_alerts` read by: `ix_alert_instances_started`, `ix_alert_instances_host_started`, the partial `ix_alert_instances_resolved_at`, `ix_notification_deliveries_sent_at`, `ix_notification_state_last_sent_at`, `ix_services_health_events_created_at` and `ix_job_runs_started_at` |
+| `0009` | `0009_host_alive_metric.py` | widens `ck_alert_rules_metric_allowed` to admit the system-owned `host.alive` metric the synthetic `host_down` alert rule is stored under |
 
 A change to either table is a new Alembic migration — editing a model without a
 matching revision (or a revision without the matching model) is caught by

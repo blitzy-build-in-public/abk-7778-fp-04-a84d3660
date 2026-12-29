@@ -47,7 +47,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -127,10 +127,15 @@ def _process_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 
     ``app.security.jwt`` and ``app.security.tokens`` each bind ``get_settings`` at
     import, so it is patched on those modules too; the stub carries only the signing
-    key every access token in this suite is minted under and the pepper the rotation
-    route hashes a fresh agent token with.
+    key every access token in this suite is minted under, the pepper the rotation
+    route hashes a fresh agent token with, and the three bucket names
+    ``metric_query`` renders through ``bucket_for`` for the host-detail read.
     """
-    stub = SimpleNamespace(jwt_secret=SECRET, agent_token_pepper=TOKEN_PEPPER)
+    stub = SimpleNamespace(
+        jwt_secret=SECRET,
+        agent_token_pepper=TOKEN_PEPPER,
+        influx_buckets={"raw": "fleetview_raw", "5m": "fleetview_5m", "1h": "fleetview_1h"},
+    )
     monkeypatch.setattr(settings_module, "get_settings", lambda: stub)
     monkeypatch.setattr(jwt_module, "get_settings", lambda: stub)
     monkeypatch.setattr(tokens_module, "get_settings", lambda: stub)
@@ -281,6 +286,9 @@ async def test_patch_host_answers_the_host_wrapper(database: _Database) -> None:
         "report_interval_seconds",
         "clock_offset_ms",
         "agent_version",
+        "token_last_four",
+        "token_created_at",
+        "token_revoked_at",
         "open_alerts",
         "labels",
     ]
@@ -289,10 +297,140 @@ async def test_patch_host_answers_the_host_wrapper(database: _Database) -> None:
     assert host["status"] == "disabled"
     assert host["labels"] == {"env": "prod"}
     assert host["last_report_at"] is None
+    # The fixture host was inserted with no ``host_tokens`` row, so its token
+    # metadata reads null rather than a fabricated value.
+    assert host["token_last_four"] is None
+    assert host["token_created_at"] is None
+    assert host["token_revoked_at"] is None
 
     listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
     assert listed.status_code == 200
     assert [row["name"] for row in listed.json()] == ["sim-host-b"]
+
+
+def _utc_instant(value: object) -> datetime:
+    """Parse a wire timestamp and hold it to the UTC offset the API publishes."""
+    assert isinstance(value, str)
+    moment = datetime.fromisoformat(value)
+    assert moment.utcoffset() == timedelta(0)
+    return moment
+
+
+async def test_a_created_host_publishes_its_token_metadata_on_create_and_in_the_fleet_list(
+    database: _Database,
+) -> None:
+    """The token's last four, creation instant and null revocation reach every host read."""
+    app = _build_app(database.session)
+
+    created = await _request(
+        app,
+        "POST",
+        "/api/v1/hosts",
+        payload={"name": "sim-host-token", "labels": {"env": "prod"}},
+        headers=_admin(database),
+    )
+
+    assert created.status_code == 201
+    created_body = created.json()
+    agent_token = created_body["agent_token"]
+    created_host = created_body["host"]
+    assert created_host["token_last_four"] == agent_token[-4:]
+    created_at = _utc_instant(created_host["token_created_at"])
+    assert created_host["token_revoked_at"] is None
+
+    listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    assert listed.status_code == 200
+    listed_host = {row["id"]: row for row in listed.json()}[created_host["id"]]
+    assert listed_host["token_last_four"] == agent_token[-4:]
+    assert _utc_instant(listed_host["token_created_at"]) == created_at
+    assert listed_host["token_revoked_at"] is None
+
+    for host in (created_host, listed_host):
+        assert "token_hash" not in host
+        assert "token_digest" not in host
+    for response in (created, listed):
+        assert "$argon2id$" not in response.text
+
+
+async def test_the_host_detail_carries_the_same_token_metadata_as_the_fleet_list(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``GET /hosts/{id}`` reads the token metadata in its own single statement."""
+
+    class _EmptyMetricStore:
+        """Answers each Flux read with no records, so the detail needs no InfluxDB."""
+
+        async def query(self, _flux: str) -> list[object]:
+            return []
+
+    monkeypatch.setattr(routes_hosts, "get_influx", lambda: _EmptyMetricStore())
+    app = _build_app(database.session)
+    created = await _request(
+        app,
+        "POST",
+        "/api/v1/hosts",
+        payload={"name": "sim-host-detail", "labels": {}},
+        headers=_admin(database),
+    )
+    assert created.status_code == 201
+    agent_token = created.json()["agent_token"]
+    host_id = created.json()["host"]["id"]
+
+    detail = await _request(app, "GET", f"/api/v1/hosts/{host_id}", headers=_viewer(database))
+
+    assert detail.status_code == 200
+    host = detail.json()["host"]
+    assert host["token_last_four"] == agent_token[-4:]
+    assert _utc_instant(host["token_created_at"]) == _utc_instant(
+        created.json()["host"]["token_created_at"]
+    )
+    assert host["token_revoked_at"] is None
+    assert "token_hash" not in host
+    assert "$argon2id$" not in detail.text
+
+
+async def test_rotating_the_agent_token_changes_the_listed_token_metadata(
+    database: _Database,
+) -> None:
+    """Rotation rewrites the host's one token row; the fleet list shows the new metadata."""
+    app = _build_app(database.session)
+    created = await _request(
+        app,
+        "POST",
+        "/api/v1/hosts",
+        payload={"name": "sim-host-rotated", "labels": {}},
+        headers=_admin(database),
+    )
+    assert created.status_code == 201
+    created_body = created.json()
+    host_id = created_body["host"]["id"]
+    first_token = created_body["agent_token"]
+    first_created_at = _utc_instant(created_body["host"]["token_created_at"])
+
+    listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    before = {row["id"]: row for row in listed.json()}[host_id]
+    assert before["token_last_four"] == first_token[-4:]
+    assert _utc_instant(before["token_created_at"]) == first_created_at
+    assert before["token_revoked_at"] is None
+
+    rotated = await _request(
+        app, "POST", f"/api/v1/hosts/{host_id}/token", headers=_admin(database)
+    )
+    assert rotated.status_code == 200
+    assert list(rotated.json()) == ["agent_token"]
+    second_token = rotated.json()["agent_token"]
+
+    listed_again = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    assert listed_again.status_code == 200
+    after = {row["id"]: row for row in listed_again.json()}[host_id]
+    # The metadata is the rotated token's rather than a stale copy of the first one:
+    # the creation instant moved and the last four tracks the token just returned.
+    assert after["token_last_four"] == second_token[-4:]
+    second_created_at = _utc_instant(after["token_created_at"])
+    assert second_created_at > first_created_at
+    assert after["token_revoked_at"] is None
+    assert "token_hash" not in after
+    assert "$argon2id$" not in listed_again.text
 
 
 # ------------------------------------------------------------------------ log sources

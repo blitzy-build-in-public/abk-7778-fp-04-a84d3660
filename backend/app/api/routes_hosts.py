@@ -26,13 +26,15 @@ Two contracts this module owns, and why they are shaped the way they are:
   offline host is the ordinary case of that and is not warned about.
 
 Reads are single statements. ``GET /hosts`` and ``GET /hosts/{id}`` select named
-host columns plus correlated subqueries — ``open_alerts``, the host's labels as
-one JSON object and, for the detail, the three other counts — rather than
-``select(Host)``, because ``Host.labels`` is loaded with ``selectin`` and
-selecting the entity would add a second query for a collection the projection
-already has (the same reason ``app.services.topology`` names its five columns).
-No query is issued per host: the alert count is a correlated ``count()`` over
-``alert_instances`` for the row's own ``host_id``.
+host columns plus correlated subqueries — the host token's last four characters
+and two timestamps, ``open_alerts``, the host's labels as one JSON object and,
+for the detail, the three other counts — rather than ``select(Host)``, because
+``Host.labels`` is loaded with ``selectin`` and selecting the entity would add a
+second query for a collection the projection already has (the same reason
+``app.services.topology`` names its five columns). No query is issued per host:
+the alert count is a correlated ``count()`` over ``alert_instances`` for the
+row's own ``host_id``, and ``host_tokens.host_id`` is unique, so each token
+subquery names at most one row and cannot duplicate a host.
 
 ``GET /hosts/{id}`` never fails because the time-series store is down. The newest
 sample per family is read through ``app.influx.queries.metric_query`` over a
@@ -239,6 +241,31 @@ _DEPLOYMENT_COUNT = (
     .scalar_subquery()
 )
 
+# The host's one ``host_tokens`` row reduced to the non-secret metadata the
+# Settings token panel shows (plan 0.7.5, plan 0.7.2): the stored last four
+# characters and the row's two timestamps. ``host_tokens.host_id`` is unique, so
+# each subquery names at most one row; a host with no token row reads NULL for
+# all three, which the contract carries as ``None``. No expression here reads
+# ``HostToken.token_hash``: the argon2id digest never leaves the database.
+_TOKEN_LAST_FOUR = (
+    select(HostToken.last_four)
+    .where(HostToken.host_id == Host.id)
+    .correlate(Host)
+    .scalar_subquery()
+)
+_TOKEN_CREATED_AT = (
+    select(HostToken.created_at)
+    .where(HostToken.host_id == Host.id)
+    .correlate(Host)
+    .scalar_subquery()
+)
+_TOKEN_REVOKED_AT = (
+    select(HostToken.revoked_at)
+    .where(HostToken.host_id == Host.id)
+    .correlate(Host)
+    .scalar_subquery()
+)
+
 
 # ------------------------------------------------------------------------------ helpers
 
@@ -288,9 +315,12 @@ def _host_read(row: Any) -> HostRead:
 
     The row names ``id``, ``name``, ``status``, ``last_report_at``,
     ``report_interval_seconds``, ``clock_offset_ms``, ``agent_version``,
+    ``token_last_four``, ``token_created_at``, ``token_revoked_at``,
     ``open_alerts`` and ``labels``. ``last_report_at`` and ``clock_offset_ms``
     travel verbatim — the age and the ``clock_skew`` warning are derived by the
-    client from those two numbers (plan 0.4.6).
+    client from those two numbers (plan 0.4.6). The three token members are the
+    stored last four characters and timestamps the Settings token panel shows
+    (plan 0.7.5); each is ``None`` for a host that has no ``host_tokens`` row.
     """
     return HostRead.model_validate(
         {
@@ -301,6 +331,9 @@ def _host_read(row: Any) -> HostRead:
             "report_interval_seconds": row.report_interval_seconds,
             "clock_offset_ms": row.clock_offset_ms,
             "agent_version": row.agent_version,
+            "token_last_four": row.token_last_four,
+            "token_created_at": row.token_created_at,
+            "token_revoked_at": row.token_revoked_at,
             "open_alerts": int(row.open_alerts or 0),
             "labels": _decode_labels(row.labels),
         }
@@ -376,8 +409,15 @@ async def _read_host(session: AsyncSession, host_id: str) -> HostRead | None:
 
 
 def _fleet_statement() -> Any:
-    """Return the single statement that lists hosts with its labels and alert count."""
-    return select(*_HOST_COLUMNS, _OPEN_ALERTS.label("open_alerts"), _LABELS.label("labels"))
+    """Return the single statement that lists hosts with token metadata, labels and alert count."""
+    return select(
+        *_HOST_COLUMNS,
+        _TOKEN_LAST_FOUR.label("token_last_four"),
+        _TOKEN_CREATED_AT.label("token_created_at"),
+        _TOKEN_REVOKED_AT.label("token_revoked_at"),
+        _OPEN_ALERTS.label("open_alerts"),
+        _LABELS.label("labels"),
+    )
 
 
 async def _read_host_detail(
@@ -388,12 +428,16 @@ async def _read_host_detail(
     Returns ``None`` when the id names no host. The counts are the ones the host
     header shows (plan 0.7.3): ``open_alerts``, ``services``, ``deployments`` and
     ``log_sources`` — each a correlated subquery over the row's own ``host_id``,
-    so a host with forty services still answers one statement.
+    so a host with forty services still answers one statement. The host's token
+    metadata is read in the same statement, as the fleet list reads it.
     """
     row = (
         await session.execute(
             select(
                 *_HOST_COLUMNS,
+                _TOKEN_LAST_FOUR.label("token_last_four"),
+                _TOKEN_CREATED_AT.label("token_created_at"),
+                _TOKEN_REVOKED_AT.label("token_revoked_at"),
                 _OPEN_ALERTS.label("open_alerts"),
                 _LABELS.label("labels"),
                 _SERVICES.label("services"),
@@ -800,16 +844,18 @@ async def list_hosts(
         description="One of the six host status values.",
     ),
 ) -> list[HostRead]:
-    """List the fleet, with each host's labels and its count of open alerts.
+    """List the fleet, with each host's token metadata, labels and count of open alerts.
 
-    One statement for the page, whatever its size: the alert count and the
-    labels are correlated subqueries of the host row rather than a query per host
-    (no N+1). ``label`` filters on the exact ``key=value`` pair through a join on
-    the ``(host_id, key)`` primary key of ``host_labels``, so a host matches at
-    most once; ``status`` is refused with ``422`` unless it is one of the six
-    stored values (plan 0.7.2). ``last_report_at`` and ``clock_offset_ms`` travel
-    verbatim — the last-report age and the clock-skew warning are derived by the
-    client from those numbers (plan 0.4.6).
+    One statement for the page, whatever its size: the token metadata, the alert
+    count and the labels are correlated subqueries of the host row rather than a
+    query per host (no N+1). The three token members are the stored last four
+    characters and the two timestamps (plan 0.7.5), never the digest. ``label``
+    filters on the exact ``key=value`` pair through a join on the ``(host_id,
+    key)`` primary key of ``host_labels``, so a host matches at most once;
+    ``status`` is refused with ``422`` unless it is one of the six stored values
+    (plan 0.7.2). ``last_report_at`` and ``clock_offset_ms`` travel verbatim —
+    the last-report age and the clock-skew warning are derived by the client from
+    those numbers (plan 0.4.6).
 
     The answer carries at most ``_MAX_HOST_ROWS`` (1000) hosts: plan 0.7.3
     publishes the fleet list as one flat array with no pagination, so the ceiling
@@ -844,8 +890,11 @@ async def create_host(
     The host is created before its agent runs (plan 0.4.2): the row starts
     ``pending``, the token is minted once and only its argon2id digest and last
     four characters are stored, and the plaintext leaves the API in this response
-    and nowhere else — rotation is the only way to obtain another. The name rule
-    is enforced by ``HostCreate``, which hands the value to
+    and nowhere else — rotation is the only way to obtain another. The returned
+    host carries the token's non-secret metadata (the same last four characters,
+    the creation instant written on the row and a null revocation) so it reads as
+    the fleet list's ``HostRead`` will (plan 0.7.5). The name rule is enforced by
+    ``HostCreate``, which hands the value to
     ``app.security.allowlist.validate_host_name``; a name already taken is
     ``409 conflict``, checked before the insert and again if a concurrent request
     wins the race on the unique index.
@@ -862,13 +911,22 @@ async def create_host(
         report_interval_seconds=_DEFAULT_REPORT_INTERVAL_SECONDS,
     )
     minted = await asyncio.to_thread(mint_agent_token)
+    # One instant for the token row's creation time and the response's
+    # ``token_created_at``: the column's server default would leave this response
+    # naming an instant the row does not hold, and the two must agree.
+    created_at = _now()
     try:
         # The host is flushed first so the token row's foreign key names a row the
         # database already holds, whichever order the unit of work would pick.
         session.add(host)
         await session.flush()
         session.add(
-            HostToken(host_id=host_id, token_hash=minted.token_hash, last_four=minted.last_four)
+            HostToken(
+                host_id=host_id,
+                token_hash=minted.token_hash,
+                last_four=minted.last_four,
+                created_at=created_at,
+            )
         )
         if body.labels:
             session.add_all(
@@ -889,6 +947,9 @@ async def create_host(
             report_interval_seconds=_DEFAULT_REPORT_INTERVAL_SECONDS,
             clock_offset_ms=None,
             agent_version=None,
+            token_last_four=minted.last_four,
+            token_created_at=created_at,
+            token_revoked_at=None,
             open_alerts=0,
             labels=dict(body.labels),
         ),

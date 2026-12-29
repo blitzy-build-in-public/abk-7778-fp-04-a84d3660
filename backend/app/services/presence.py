@@ -29,6 +29,26 @@ neither lifts either status to ``up`` nor opens a ``down`` interval that would e
 status an operator acts on and re-admit the refused agent credential. Only an
 administrator action reverses either status.
 
+**The synthetic ``host_down`` alert follows the interval.** Every ``down`` interval a
+host carries is an outage the SLA report counts, and the incident of that outage is the
+synthetic ``host_down`` alert instance plan 0.4.6 defines — the liveness sweep opens one
+beside the interval it writes, and this listener does the same for the interval it opens
+on an ``agent_disconnected`` disconnect, through
+:func:`app.services.alerting.host_down`, with the instance ``started_at`` at the instant
+the interval opened. The sweep cannot repair that omission afterwards: its candidate
+query reads only ``up`` and ``degraded`` hosts, so a host this listener marked ``down``
+is never classified again. In the other direction, a connect that marks the host ``up``
+resolves the open instance through :func:`app.services.alerting.host_up`, one indexed
+lookup that writes nothing when the host has no open host_down instance, so the alert
+never stays firing over a host the same transaction just marked ``up``.
+
+**Lock order.** :func:`app.services.alerting.host_up` locks the alert instance it
+resolves, and ingest takes its locks in the order *open alert instances, then host row*.
+The connect transition therefore resolves the alert before :func:`uptime.mark_up` writes
+the host row: both statements are in one transaction and commit together, and the
+transaction takes the two rows in ingest's order, so a connect cannot deadlock against a
+report arriving for the same host.
+
 **Why a disconnect alone does not mark a host down.** Ingest is a second, independent
 HTTPS channel (plan 0.3.2): an agent whose control socket dropped keeps reporting
 metrics, so the host is still up and only its operator actions are unavailable. Marking
@@ -56,7 +76,7 @@ from typing import Final
 from app.agent_hub.registry import PresenceListener
 from app.db import session as db_session
 from app.db.models import Host
-from app.services import uptime
+from app.services import alerting, uptime
 from app.services.ingest import ADMIN_OWNED_STATUSES
 from app.settings import redact
 
@@ -130,7 +150,9 @@ class UptimePresenceListener(PresenceListener):
         written and nothing is published, because only an administrator action reverses
         either status. ``mark_up`` is idempotent, so a reconnect while the host is already
         up writes no second interval; an interval opened by this connect is logged at
-        INFO.
+        INFO. The open synthetic ``host_down`` alert, if any, is resolved in the same
+        transaction — before ``mark_up``, so the alert instance row lock is taken before
+        the host row lock, the order ingest takes.
         """
         try:
             now = self._now()
@@ -156,6 +178,9 @@ class UptimePresenceListener(PresenceListener):
                         extra={"host_id": host_id, "status": host.status},
                     )
                     return
+                # Resolved before ``mark_up`` writes the host row: the alert instance row
+                # lock is taken first, the order ingest takes for the same two rows.
+                await alerting.host_up(session, host, now=now)
                 opened = await uptime.mark_up(session, host, now=now)
             if opened is not None:
                 logger.info("host marked up by its control channel", extra={"host_id": host_id})
@@ -175,8 +200,13 @@ class UptimePresenceListener(PresenceListener):
         gets no down interval — there is no availability to close. When the host is
         already silent at or past :data:`DOWN_AFTER_INTERVALS` report intervals,
         :func:`app.services.uptime.mark_down` opens the ``down`` interval with the
-        documented ``agent_disconnected`` cause; an unknown host id is a no-op logged at
-        INFO.
+        documented ``agent_disconnected`` cause, and the same transaction opens the
+        synthetic ``host_down`` alert for that outage through
+        :func:`app.services.alerting.host_down`, backdated to this instant so the incident
+        begins where the interval does. The liveness sweep cannot supply that instance
+        afterwards: its candidate query reads only ``up`` and ``degraded`` hosts, so a
+        host marked down here is never classified again. An unknown host id is a no-op
+        logged at INFO.
         """
         try:
             now = self._now()
@@ -207,6 +237,9 @@ class UptimePresenceListener(PresenceListener):
                     )
                     return
                 opened = await uptime.mark_down(session, host, AGENT_DISCONNECTED_REASON, now=now)
+                if opened is not None:
+                    # The interval opened at this instant, so the incident starts here too.
+                    await alerting.host_down(session, host, opened_at=now, now=now)
             if opened is not None:
                 logger.info(
                     "host marked down by its control channel after silence",

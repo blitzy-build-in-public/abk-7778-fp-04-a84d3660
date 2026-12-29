@@ -397,6 +397,9 @@ HOST_ROW_KEYS = [
     "report_interval_seconds",
     "clock_offset_ms",
     "agent_version",
+    "token_last_four",
+    "token_created_at",
+    "token_revoked_at",
     "open_alerts",
     "labels",
 ]

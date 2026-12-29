@@ -143,7 +143,7 @@ the terminal session.
 | `GET /api/v1/users` | List users | — | `[{id, email, role, is_active, created_at, last_login_at}]` | admin |
 | `POST /api/v1/users` | Create a user | `{email, role, password}` | `{user}` | admin |
 | `PATCH /api/v1/users/{id}` | Change role, active flag or password | `{role?, is_active?, password?}` | `{user}` | admin |
-| `GET /api/v1/hosts` | Fleet list with status, last report age, open alert count | `?label=&status=` | `[{id, name, status, last_report_at, report_interval_seconds, clock_offset_ms, agent_version, open_alerts, labels}]` | viewer+ |
+| `GET /api/v1/hosts` | Fleet list with status, last report age, open alert count | `?label=&status=` | `[{id, name, status, last_report_at, report_interval_seconds, clock_offset_ms, agent_version, token_last_four, token_created_at, token_revoked_at, open_alerts, labels}]` | viewer+ |
 | `POST /api/v1/hosts` | Create a host and return its one-time agent token | `{name, labels}` | `{host, agent_token}` | admin |
 | `GET /api/v1/hosts/{id}` | Host detail summary | — | `{host, counts, latest_metrics}` | viewer+ |
 | `PATCH /api/v1/hosts/{id}` | Rename, relabel or disable | `{name?, labels?, disabled?}` | `{host}` | admin |
@@ -234,6 +234,9 @@ pagination, so the ceiling bounds what one request reads.
 | `report_interval_seconds` | integer | The interval the agent reported it actually used; default 30 |
 | `clock_offset_ms` | integer \| null | Host clock offset; an offset beyond 60 s drives the `clock_skew` warning at read time |
 | `agent_version` | string \| null | Additive to the plan's literal fleet-list shape — see [Additive contract members](#additive-contract-members) |
+| `token_last_four` | string \| null | Additive to the plan's literal fleet-list shape: the stored `host_tokens.last_four`, never the digest — see [Additive contract members](#additive-contract-members) |
+| `token_created_at` | `UtcDatetime \| null` | Additive to the plan's literal fleet-list shape: `host_tokens.created_at`, `null` when the host has no token row — see [Additive contract members](#additive-contract-members) |
+| `token_revoked_at` | `UtcDatetime \| null` | Additive to the plan's literal fleet-list shape: `host_tokens.revoked_at`, `null` while the token is live — see [Additive contract members](#additive-contract-members) |
 | `open_alerts` | integer | Alert instances for the host in a state other than `resolved` |
 | `labels` | `Record<string, string>` | Additive to the plan's literal fleet-list shape, read from `host_labels` — see [Additive contract members](#additive-contract-members) |
 
@@ -406,7 +409,12 @@ daemon's log stream closed; the socket closes with code `1000` after the `end` f
 An alert rule (`GET /api/v1/alert-rules`, `{rule}`) is `AlertRule`: `{id, name, metric,
 comparison, threshold, unit, target, consecutive_breaches, severity, channels,
 channel_config, repeat_interval_seconds, enabled}`. `metric` is `cpu.usage_total`,
-`mem.used_percent`, `disk.used_percent` or `process.present`; `comparison` is `gt`, `lt`
+`mem.used_percent`, `disk.used_percent` or `process.present` — the four a request body
+may name, `AlertMetric` in `POST /api/v1/alert-rules` and
+`PATCH /api/v1/alert-rules/{id}`, where any other value is a `422 validation_error`; a
+rule returned in `AlertInstance.rule` may also carry `host.alive`, read-only vocabulary
+of the system-owned rule below, which is why the read model types `metric` as the wider
+`AlertRuleMetric`; `comparison` is `gt`, `lt`
 or `absent`; `threshold` is the numeric bound the comparison applies — percent 0–100 or
 bytes ≥ 0 — and `null` exactly for an `absent` rule, which compares presence (the column's
 CHECK requires a number for every other comparison); `target` is `''` for
@@ -415,6 +423,22 @@ for an `absent` rule; `severity` is `warning` or `critical`; `channels` is a sub
 `email`, `slack`; `channel_config` is `{recipients: string[]}` or `null` and carries
 recipients only — never a host, credential or webhook URL. `repeat_interval_seconds` is
 60–86400 (default 3600) and `consecutive_breaches` is 1–10 (default 2).
+
+The system-owned `Host down` rule (`metric: "host.alive"`, `comparison: "absent"`,
+`threshold: null`, `target: ""`, `consecutive_breaches: 1`, `severity: "critical"`,
+`channels: ["email", "slack"]`, `channel_config: {"recipients": ["ops@fleetview.local"]}`,
+`repeat_interval_seconds: 3600`, `enabled: true`) backs the synthetic `host_down` alert
+the control plane opens when a host has been silent for three report intervals or its
+control channel drops with its reports already that old, and resolves when an accepted
+report or a control-channel connect brings the host back to `up`. No report observes
+`host.alive`, so it is never evaluated against a report and a per-host override never
+applies to it; the rule is hidden from `GET /api/v1/alert-rules` (which answers the four
+operator rules) and cannot be created, edited or deleted through the API — a `PATCH` or an
+override addressed to its id answers `404 not_found`, and `POST /api/v1/alert-rules` with
+the reserved name `Host down` answers `409 conflict`; it is readable as the `rule` of each
+host-down alert in `GET /api/v1/alerts`. Its instances are silenced and resolved through
+the ordinary `POST /api/v1/alerts/{id}/silence` and `POST /api/v1/alerts/{id}/resolve`
+actions.
 
 `GET /api/v1/alert-rules` answers `[{rule, overrides}]`. An override
 (`PUT /api/v1/alert-rules/{id}/overrides/{host_id}`, `{override}`) is
@@ -579,7 +603,9 @@ interval-derived from `host_status_events`; `total_seconds` is the window clippe
 host's `registered_at`; `downtime_seconds` is the rest of the window (the contractual
 figure, §0.4.4) and `incident_downtime_seconds` is the alert-instance-derived downtime
 published beside it (§0.4.6) — the seconds each `alert_instances` row overlapping the
-window covers inside it, `0.0` for a host down with no alert instance; `mtta_seconds` and
+window covers inside it; `incident_count` is the number of those instances, the synthetic
+`host_down` instance the liveness sweep opens for a `down` interval included, so one
+silence is one incident and carries its incident downtime; `mtta_seconds` and
 `mttr_seconds` are `null` when nothing was acknowledged or resolved in the window (never
 `0`); `reconciled_sample_count` is the optional InfluxDB `count()` of `cpu` points at 1 h
 resolution, `null` when the store is unavailable, shown beside the contractual figure and
@@ -661,7 +687,10 @@ mirror).
 | 20 | `AlertInstance.value` | `number \| null` | `app.schemas.alerts.AlertInstanceRead` · TS `AlertInstance` | `alert_rule_state.last_value` is the only stored copy — `alert_instances` has no `value` column — and the service fills the instance's `value` from it: the breaching value while the alert is open, `null` when the instance was resolved and the state row has moved on to a later evaluation. Kept because the plan's alert shape and the dashboard type carry the observed value (§0.4.6, §0.10.2) |
 | 21 | `ContainerLogFrame.dropped` | `integer \| null`, default `null` | `app.schemas.containers.ContainerLogFrame` · TS `ContainerLogFrame` | Additive to the plan's `{type: "log", line}` frame shape (§0.7.3). The "N lines dropped" notice the plan's backpressure rule requires (§0.4.5): a `log` frame carrying `dropped` and no `line`, emitted ahead of the next line — or of the `end` frame — for the lines the host stream's bounded queue discarded while the browser was paused, mirroring `LogTailFrame.dropped` on `WS /api/v1/logs/tail`. `ContainerLogDrawer` adds the count to the tally its notice renders for the lines its own buffer trim discarded, so one notice accounts for both; an `end` frame excludes the member |
 | 22 | `AlertInstance.breach_count` | `integer \| null` | `app.schemas.alerts.AlertInstanceRead` · TS `AlertInstance` | `alert_rule_state.breach_count` is the only stored copy — `alert_instances` has no `breach_count` column — and the service fills the instance's `breach_count` from it: the consecutive breaching evaluations the evaluator counted for the instance's `(host_id, rule_id, target)` triple while the alert is open (§0.4.6, §0.7.2), `null` when the instance was resolved — recovery resets the count to 0 — or when no state row exists, never a fabricated `0`. Kept because the alert queue shows a per-instance breach count and the dashboard type carries the member beside `value` |
-| 23 | `SlaHostReport.incident_downtime_seconds` and `SlaFleetReport.incident_downtime_seconds` | number, default `0.0` | `app.schemas.reports.SlaHostReport`, `app.schemas.reports.SlaFleetReport` · backend-only: no dashboard type carries it | Additive to the plan's SLA report shape. §0.4.6 derives the report's downtime "from `alert_instances` overlapping the window", while the contractual `downtime_seconds` stays interval-derived (§0.4.4: contractual uptime is computed from `host_status_events`, and a host down with a silenced or absent alert still counts its downtime). This carries the alert-instance-derived figure beside it: per host, the seconds each overlapping instance covers inside the window (`started_at` to `resolved_at` or the window end, clipped at both ends); on the fleet row, the sum of the per-host figures. Backend-only — the dashboard type is not changed and the screen keeps rendering `downtime_seconds` |
+| 23 | `HostSummary.token_last_four` | `string \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.last_four` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). The last four characters of the host's agent token, which the Settings screen shows as "host tokens (last four, created, revoked)" (§0.7.5). Never the argon2id digest and never the plaintext token; `null` when the host has no `host_tokens` row or the response's projection does not read the table |
+| 24 | `HostSummary.token_created_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.created_at` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). When the host's current token was created — rotation rewrites the row and its creation time (§0.4.2) — so the Settings screen can show the token's "created" value (§0.7.5); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
+| 25 | `HostSummary.token_revoked_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.revoked_at` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). The instant the host's token was revoked, `null` while it is live — creation and rotation both leave it `null` (§0.4.2) — so the Settings screen can show the token's "revoked" value (§0.7.5); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
+| 26 | `SlaHostReport.incident_downtime_seconds` and `SlaFleetReport.incident_downtime_seconds` | number, default `0.0` | `app.schemas.reports.SlaHostReport`, `app.schemas.reports.SlaFleetReport` · backend-only: no dashboard type carries it | Additive to the plan's SLA report shape. §0.4.6 derives the report's downtime "from `alert_instances` overlapping the window", while the contractual `downtime_seconds` stays interval-derived (§0.4.4: contractual uptime is computed from `host_status_events`, and a host down with a silenced or absent alert still counts its downtime). This carries the alert-instance-derived figure beside it: per host, the seconds each overlapping instance covers inside the window (`started_at` to `resolved_at` or the window end, clipped at both ends); on the fleet row, the sum of the per-host figures. Backend-only — the dashboard type is not changed and the screen keeps rendering `downtime_seconds` |
 
 ### Notes on individual members
 
@@ -703,6 +732,16 @@ mirror).
   `line` (`exclude_none`), which is why the dashboard's `log` variant declares
   `line: string | null` and its parser reads an absent line as `null`; the `end` frame
   excludes the member so its published `{type, line: null, reason}` shape is unchanged.
+- **`HostSummary.token_last_four`, `token_created_at` and `token_revoked_at`.** The three
+  are read as correlated scalar subqueries over the host's one `host_tokens` row
+  (`host_id` is unique, §0.7.2), so `GET /api/v1/hosts`, `GET /api/v1/hosts/{id}` and
+  `PATCH /api/v1/hosts/{id}` each stay a single statement with no N+1, and `POST
+  /api/v1/hosts` answers the values it wrote on the row — the minted token's last four,
+  the instant written to `created_at`, and a `null` revocation. They carry the stored last
+  four characters and the two timestamps only: the argon2id digest is never selected, so
+  no response member can carry it. A host with no `host_tokens` row reads `null` for all
+  three, and the `HostRead` embedded in an alert response is built from the host row alone
+  and leaves them `null`.
 
 ### Pydantic contract to dashboard type
 

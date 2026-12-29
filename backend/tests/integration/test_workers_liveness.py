@@ -8,8 +8,12 @@ instant and reason ``silence``; a host past 1.5 intervals becomes ``degraded`` i
 ``hosts.status`` with no interval written at all; repeated ticks at the same instant
 insert and update nothing; a host that recovers through ``uptime.mark_up`` closes the
 ``down`` interval and returns to ``up``; hosts in ``pending``, ``auth_failed``,
-``disabled`` or ``down`` are never touched; and no alert state or ``job_runs`` row is
-created by any tick (plan 0.4.6, plan 0.7.4).
+``disabled`` or ``down`` are never touched; and the down transition opens the synthetic
+``host_down`` alert of plan 0.4.6 in the same transaction as the interval — one instance
+whose incident starts at the backdated threshold, one firing event, one delivery per
+channel — while a degraded transition opens neither an interval nor an alert and no tick
+writes a ``job_runs`` row. A report landing between the candidate SELECT and the
+savepoint leaves the host alone entirely.
 
 The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is
 unset, so a unit-only run needs no database. Every test works in its own throwaway
@@ -20,9 +24,10 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -37,6 +42,7 @@ from sqlalchemy.pool import NullPool
 from app.db.models import (
     AlertEvent,
     AlertInstance,
+    AlertRule,
     AlertRuleState,
     Base,
     Host,
@@ -44,8 +50,9 @@ from app.db.models import (
     HostStatusEvent,
     HostStatusEventStatus,
     JobRun,
+    NotificationDelivery,
 )
-from app.services import realtime, uptime
+from app.services import alerting, notifications, realtime, uptime
 from app.workers import liveness
 from app.workers.liveness import SweepReport
 
@@ -89,9 +96,10 @@ class _CollectingSocket:
 
 @dataclass
 class _Database:
-    """The session and fleet subscriber one test works with."""
+    """The session, the session factory and the fleet subscriber one test works with."""
 
     session: AsyncSession
+    factory: async_sessionmaker[AsyncSession]
     subscriber: realtime.Subscriber
 
     def published(self) -> list[tuple[str, str, dict[str, Any]]]:
@@ -100,6 +108,26 @@ class _Database:
             (envelope.topic, envelope.type, dict(envelope.data))
             for envelope in self.subscriber.drain()
         ]
+
+
+@pytest.fixture(autouse=True)
+def _notification_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Let ``notifications.enqueue`` run without the process's own configuration.
+
+    The synthetic host_down alert delivers on both channels, and loading the real
+    settings needs every ``FLEETVIEW_*`` key, which an integration run of this module
+    does not carry. The stub enables both channels and supplies a public URL, and the
+    module-level notification state is reset on both sides so no queued job leaks.
+    """
+    stub = SimpleNamespace(
+        email_channel_enabled=True,
+        slack_channel_enabled=True,
+        public_url="http://127.0.0.1:20000",
+    )
+    monkeypatch.setattr(notifications, "get_settings", lambda: stub)
+    notifications.reset_notifications()
+    yield
+    notifications.reset_notifications()
 
 
 @pytest.fixture
@@ -126,7 +154,7 @@ async def database() -> AsyncIterator[_Database]:
                 subscriber = hub.register(_CollectingSocket(), 1, "operator", now=NOW)
                 subscribed = await hub.subscribe(subscriber, [realtime.TOPIC_FLEET])
                 assert subscribed == [realtime.TOPIC_FLEET]
-                yield _Database(session=session, subscriber=subscriber)
+                yield _Database(session=session, factory=factory, subscriber=subscriber)
         finally:
             await engine.dispose()
     finally:
@@ -204,6 +232,12 @@ async def _count(session: AsyncSession, model: type[Base]) -> int:
     return await session.scalar(sa.select(sa.func.count()).select_from(model)) or 0
 
 
+async def _rows(session: AsyncSession, model: type[Base]) -> list[Any]:
+    """Return every row of ``model``, oldest id first."""
+    result = await session.execute(sa.select(model).order_by(model.id))
+    return list(result.scalars().all())
+
+
 # ----------------------------------------------------------------------- down and up
 
 
@@ -255,8 +289,11 @@ async def test_a_host_silent_50_seconds_becomes_degraded_without_an_interval(
 
     assert report == SweepReport(degraded=(host.id,))
     assert await _host_status(session, host.id) == HostStatus.degraded.value
-    # `degraded` is a hosts.status value only: SLA arithmetic reads intervals.
+    # `degraded` is a hosts.status value only: SLA arithmetic reads intervals, and the
+    # synthetic host_down alert waits for the three-interval threshold (plan 0.4.6).
     assert await _count(session, HostStatusEvent) == 0
+    assert await _count(session, AlertInstance) == 0
+    assert await _count(session, AlertRule) == 0
     assert database.published() == [
         (
             "fleet",
@@ -424,7 +461,9 @@ async def test_pending_auth_failed_disabled_and_down_hosts_are_untouched(
 # -------------------------------------------------------------------------- alert state
 
 
-async def test_a_sweep_over_a_mixed_fleet_creates_no_alert_state(database: _Database) -> None:
+async def test_a_sweep_over_a_mixed_fleet_opens_one_synthetic_host_down_alert(
+    database: _Database,
+) -> None:
     session = database.session
     fresh = await _host(session, "host-fresh", last_report_at=NOW - timedelta(seconds=5))
     degraded_host = await _host(
@@ -442,12 +481,172 @@ async def test_a_sweep_over_a_mixed_fleet_creates_no_alert_state(database: _Data
     assert first == SweepReport(degraded=(degraded_host.id,), down=(down_host.id,))
     assert second == SweepReport()
     assert await _host_status(session, fresh.id) == HostStatus.up.value
-    # The synthetic host_down alert is the host_status_events down row opened above;
-    # no alert table is read or written, and no job_runs row records the tick.
-    assert await _count(session, AlertInstance) == 0
-    assert await _count(session, AlertEvent) == 0
+
+    # The three-interval transition opens the synthetic host_down alert of plan 0.4.6 in
+    # the same transaction as the down interval: one instance whose incident starts at
+    # the backdated threshold, one firing event and one delivery per channel, under the
+    # system-owned rule. The fresh and degraded hosts get nothing.
+    instances = await _rows(session, AlertInstance)
+    assert [
+        (row.host_id, row.state, row.target, row.severity, row.started_at, row.resolved_at)
+        for row in instances
+    ] == [
+        (
+            down_host.id,
+            "firing",
+            "",
+            "critical",
+            NOW - timedelta(seconds=120) + THRESHOLD,
+            None,
+        )
+    ]
+    instance = instances[0]
+    rule = await session.get(AlertRule, instance.rule_id)
+    assert rule is not None
+    assert (rule.name, rule.metric, rule.comparison, rule.threshold, rule.unit, rule.target) == (
+        "Host down",
+        "host.alive",
+        "absent",
+        None,
+        "",
+        "",
+    )
+    assert (rule.consecutive_breaches, rule.severity) == (1, "critical")
+    assert (list(rule.channels), rule.channel_config) == (
+        ["email", "slack"],
+        {"recipients": ["ops@fleetview.local"]},
+    )
+    assert (rule.repeat_interval_seconds, rule.enabled) == (3600, True)
+
+    events = await _rows(session, AlertEvent)
+    assert [
+        (row.instance_id, row.event_type, row.value, row.actor, row.created_at) for row in events
+    ] == [(instance.id, "alert_firing", None, None, NOW)]
+    deliveries = await _rows(session, NotificationDelivery)
+    assert sorted((str(row.channel), str(row.status)) for row in deliveries) == [
+        ("email", "queued"),
+        ("slack", "queued"),
+    ]
+    assert all(row.instance_id == instance.id for row in deliveries)
+    # The metric evaluator never judges the system-owned rule, so no rule-state row
+    # exists, and no tick records a job_runs row.
     assert await _count(session, AlertRuleState) == 0
     assert await _count(session, JobRun) == 0
+
+    # The second tick wrote nothing: the host is ``down`` and so left the candidate set,
+    # and one open instance, one event and its deliveries stand.
+    assert await _count(session, AlertInstance) == 1
+    assert await _count(session, AlertEvent) == 1
+    assert await _count(session, NotificationDelivery) == 2
+
+
+async def test_host_down_twice_keeps_one_instance_and_mark_up_then_host_up_resolves_it(
+    database: _Database,
+) -> None:
+    session = database.session
+    last_report = NOW - timedelta(seconds=100)
+    host = await _host(session, "sim-host-a", last_report_at=last_report)
+    await _open_up_interval(session, host, last_report)
+    await session.commit()
+
+    assert await liveness.sweep(session, now=NOW) == SweepReport(down=(host.id,))
+    await session.commit()
+    instance = (await _rows(session, AlertInstance))[0]
+    assert instance.state == "firing"
+
+    # A second host_down for the open instance is a no-op: nothing written, nothing sent.
+    assert (
+        await alerting.host_down(session, host, opened_at=last_report + THRESHOLD, now=NOW) is None
+    )
+    await session.commit()
+    assert await _count(session, AlertInstance) == 1
+    assert await _count(session, AlertEvent) == 1
+    assert await _count(session, NotificationDelivery) == 2
+
+    recovery = NOW + timedelta(seconds=30)
+    assert await uptime.mark_up(session, host, now=recovery) is not None
+    resolved = await alerting.host_up(session, host, now=recovery)
+    await session.commit()
+
+    assert resolved is not None
+    assert (
+        resolved.instance_id,
+        resolved.from_state,
+        resolved.to_state,
+        resolved.event_type,
+        resolved.target,
+    ) == (instance.id, alerting.FIRING, alerting.RESOLVED, alerting.EVENT_RESOLVED, "")
+    stored = await session.get(AlertInstance, instance.id)
+    assert stored is not None
+    assert (stored.state, stored.resolved_at) == ("resolved", recovery)
+    events = await _rows(session, AlertEvent)
+    assert [(row.event_type, row.value, row.actor, row.created_at) for row in events] == [
+        ("alert_firing", None, None, NOW),
+        ("alert_resolved", None, None, recovery),
+    ]
+    # The resolution is delivered on both channels: the state changed, so the repeat
+    # suppression of plan 0.4.6 never applies to it.
+    deliveries = await _rows(session, NotificationDelivery)
+    assert sorted((str(row.channel), str(row.status)) for row in deliveries) == [
+        ("email", "queued"),
+        ("email", "queued"),
+        ("slack", "queued"),
+        ("slack", "queued"),
+    ]
+    # A retry of the accepted report's recovery finds no open instance and writes nothing.
+    assert await alerting.host_up(session, host, now=recovery + timedelta(seconds=1)) is None
+    await session.commit()
+    assert await _count(session, AlertEvent) == 2
+    assert await _count(session, NotificationDelivery) == 4
+
+
+async def test_a_report_landing_between_the_candidate_read_and_the_savepoint_skips_the_tick(
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = database.session
+    last_report = NOW - timedelta(seconds=100)
+    host = await _host(session, "sim-host-a", last_report_at=last_report)
+    await _open_up_interval(session, host, last_report)
+    await session.commit()
+    host_id = host.id
+
+    original_execute = session.execute
+    landed = 0
+
+    async def _execute(statement: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal landed
+        result = await original_execute(statement, *args, **kwargs)
+        if landed == 0:
+            landed += 1
+            # The accepted report that landed after the candidate SELECT returned: its
+            # uptime.mark_up found the open ``up`` interval and wrote nothing, so only
+            # hosts.last_report_at moved.
+            async with database.factory() as other:
+                await other.execute(
+                    sa.update(Host)
+                    .where(Host.id == host_id)
+                    .values(last_report_at=NOW - timedelta(seconds=2))
+                )
+                await other.commit()
+        return result
+
+    monkeypatch.setattr(session, "execute", _execute)
+    report = await liveness.sweep(session, now=NOW)
+    await session.commit()
+
+    assert landed == 1
+    assert report == SweepReport()
+    assert await _host_status(session, host_id) == HostStatus.up.value
+    # No phantom down interval and no phantom alert: the up interval is still open.
+    events = await _events(session, host_id)
+    assert [(event.status, event.started_at, event.ended_at) for event in events] == [
+        ("up", last_report, None)
+    ]
+    assert await _count(session, AlertInstance) == 0
+    assert await _count(session, AlertEvent) == 0
+    assert await _count(session, AlertRule) == 0
+    assert database.published() == []
 
 
 # ------------------------------------------------------------------- failure isolation
@@ -511,6 +710,7 @@ async def test_a_failure_that_still_raised_from_the_tick_is_reported_and_retried
     ) -> None:
         raise RuntimeError("the interval table is read-only")
 
+    original_mark_down = uptime.mark_down
     monkeypatch.setattr(uptime, "mark_down", _explode)
 
     # One host's failure is contained, so the tick returns an empty report rather than
@@ -519,11 +719,13 @@ async def test_a_failure_that_still_raised_from_the_tick_is_reported_and_retried
     assert await liveness.sweep(session, now=NOW) == SweepReport()
     await session.commit()
     assert await _host_status(session, host.id) == HostStatus.up.value
+    assert await _count(session, AlertInstance) == 0
 
-    monkeypatch.undo()
+    monkeypatch.setattr(uptime, "mark_down", original_mark_down)
     assert await liveness.sweep(session, now=NOW) == SweepReport(down=(host.id,))
     await session.commit()
     assert await _host_status(session, host.id) == HostStatus.down.value
+    assert await _count(session, AlertInstance) == 1
 
 
 # ---------------------------------------------------------------------- reconciliation

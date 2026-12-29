@@ -212,6 +212,12 @@ async def test_create_host_mints_the_agent_token_on_a_worker_thread(
     assert stored.token_hash.startswith("$argon2id$")
     assert stored.token_hash != response.agent_token
     assert stored.last_four == response.agent_token[-4:]
+    # The creation instant is written on the row and named by the response, so the
+    # token metadata the create answers is the same the fleet list will read.
+    assert stored.created_at is not None
+    assert stored.created_at == response.host.token_created_at
+    assert response.host.token_last_four == response.agent_token[-4:]
+    assert response.host.token_revoked_at is None
     assert verify_agent_token(response.agent_token, stored.token_hash) is True
     assert _is_agent_token(response.agent_token)
     assert response.host.name == HOST_NAME

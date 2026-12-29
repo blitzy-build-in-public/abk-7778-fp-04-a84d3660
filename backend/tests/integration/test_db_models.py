@@ -337,9 +337,14 @@ async def test_alert_rule_channels_breach_count_and_repeat_interval_are_constrai
 
 
 async def test_alert_rule_metric_is_limited_to_the_closed_vocabulary(db: AsyncSession) -> None:
-    """``ck_alert_rules_metric_allowed`` refuses every metric outside the four of plan 0.4.6."""
+    """``ck_alert_rules_metric_allowed`` admits the four rule metrics and ``host.alive``."""
     rule = sa.insert(AlertRule).values
-    allowed = ("cpu.usage_total", "mem.used_percent", "disk.used_percent", "process.present")
+    operator_metrics = (
+        "cpu.usage_total",
+        "mem.used_percent",
+        "disk.used_percent",
+        "process.present",
+    )
 
     def values(name: str, metric: str) -> dict[str, object]:
         return {
@@ -353,15 +358,31 @@ async def test_alert_rule_metric_is_limited_to_the_closed_vocabulary(db: AsyncSe
 
     # A stored metric outside the vocabulary would fail AlertRule response validation and turn
     # GET /alert-rules into a 500, so the database refuses to store one.
-    for metric in ("cpu_percent", "cpu.usage", "process.absent"):
+    for metric in ("cpu_percent", "cpu.usage", "process.absent", "host.down"):
         error = await _refused(db, rule(**values(f"refused-{metric}", metric)))
         assert "ck_alert_rules_metric_allowed" in str(error)
 
-    # The four checks of plan 0.4.6 are the whole vocabulary and each is accepted.
-    assert {member.value for member in Metric} == set(allowed)
-    for index, metric in enumerate(allowed):
+    # The four checks of plan 0.4.6 and the system-owned host.alive liveness metric are the
+    # whole stored vocabulary, and the enum lists exactly those five.
+    assert {member.value for member in Metric} == {*operator_metrics, "host.alive"}
+    for index, metric in enumerate(operator_metrics):
         await _accepted(db, rule(**values(f"allowed-{index}", metric)))
-    assert await _count(db, AlertRule) == 4
+
+    # host.alive is the metric the liveness worker owns: its rule is a presence check with no
+    # threshold, unit or target, and the database accepts that row.
+    await _accepted(
+        db,
+        rule(
+            name="allowed-host-alive",
+            metric="host.alive",
+            comparison="absent",
+            threshold=None,
+            unit="",
+            target="",
+            severity="critical",
+        ),
+    )
+    assert await _count(db, AlertRule) == 5
 
 
 async def test_alert_rule_threshold_is_required_unless_the_rule_is_absent(

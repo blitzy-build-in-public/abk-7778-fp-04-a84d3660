@@ -1050,6 +1050,31 @@ def test_build_plain_body_states_an_absent_rule_without_a_number(configured: Any
     assert "Threshold: not applicable" in body
 
 
+def test_a_host_down_rule_renders_the_host_down_label_and_no_threshold(
+    configured: Any,
+) -> None:
+    """The system-owned host_down rule reads as ``[FIRING] web-1 — Host down`` (plan 0.4.6)."""
+    job = _job(
+        rule=_facts(
+            name="Host down",
+            metric="host.alive",
+            comparison="absent",
+            threshold=None,
+            unit="",
+        ),
+        value=None,
+    )
+
+    assert build_subject(job) == "[FIRING] web-1 \u2014 Host down"
+    assert build_subject(_job(rule=job.rule, event_type="resolved")) == (
+        "[RESOLVED] web-1 \u2014 Host down"
+    )
+    body = build_plain_body(job)
+    assert "Rule: Host down" in body
+    assert "Observed: not reported" in body
+    assert "Threshold: not applicable" in body
+
+
 def test_build_html_body_is_an_escaped_table_with_no_remote_assets(configured: Any) -> None:
     page = build_html_body(_job(host_name="<script>alert(1)</script>"))
 

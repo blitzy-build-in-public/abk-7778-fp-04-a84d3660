@@ -81,6 +81,9 @@ function hostSummary(id: string, name: string): HostSummary {
     agent_version: '1.0.0',
     open_alerts: 0,
     labels: {},
+    token_last_four: null,
+    token_created_at: null,
+    token_revoked_at: null,
   };
 }
 

@@ -9,7 +9,7 @@
  * Values are character-identical to the matching `--fv-*` custom properties; a
  * token changed here is changed in `styles/tokens.css` in the same commit.
  *
- * Five of the tokens below are an intentional additive extension of AAP 0.6.3:
+ * Seven of the tokens below are an intentional additive extension of AAP 0.6.3:
  * no value the plan's token table fixes is changed, and every 0.6.3 row stands
  * exactly as specified, including the four chart-series colours chosen for its
  * open chart-series row. This file and the `styles/tokens.css` header are the
@@ -33,6 +33,13 @@
  * - `--fv-border-width` (`borderWidth`, `1px`) — the rule width of a form
  *   control's edge: not a colour, so no contrast ratio; its own token because a
  *   rule width is a layout length rather than a spacing step.
+ * - `--fv-font-weight-regular` (`fontWeights.regular`, `400`) — the body and
+ *   resting text weight that carries no emphasis; a weight is a unitless
+ *   number, so no contrast ratio.
+ * - `--fv-font-weight-semibold` (`fontWeights.semibold`, `600`) — the
+ *   emphasised weight: the active nav link, table headers, the fleet total row
+ *   and the token-reveal warning; a weight is a unitless number, so no
+ *   contrast ratio.
  *
  * 6. Text contrast: the 4.5:1 floor is this design layer's own chosen constraint
  *    (WCAG AA for normal-size text), not an AAP requirement — an accessibility
@@ -172,6 +179,17 @@ export const lineHeight = {
 } as const;
 
 export type LineHeightToken = keyof typeof lineHeight;
+
+/**
+ * Font weights — `--fv-font-weight-regular` / `--fv-font-weight-semibold`. A
+ * weight is a unitless number, so it carries no contrast ratio.
+ */
+export const fontWeights = {
+  regular: 400,
+  semibold: 600,
+} as const;
+
+export type FontWeightToken = keyof typeof fontWeights;
 
 /** Corner radii — `--fv-radius-sm|md|lg`. */
 export const radii = {

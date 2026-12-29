@@ -17,48 +17,61 @@
  *    series colour alone (plan 0.7.5: a red badge always means something is wrong).
  * 4. There is exactly one palette: no theme-attribute selector, no light variant and no
  *    colour-scheme media override (plan 0.9.2).
- * 5. These five tokens are additive to plan 0.6.3: no value it fixes is changed, and every
+ * 5. These seven tokens are additive to plan 0.6.3: no value it fixes is changed, and every
  *    0.6.3 row stands exactly as specified, including the four chart-series colours chosen
  *    for its open chart-series row. This file and frontend/src/theme.ts are the design
  *    record that carries the extension, one row per token — the custom property, its
  *    value, the theme.ts key that mirrors it, what the token is used for and its contrast
  *    rationale:
- *    custom property           value    theme.ts key               used for, contrast rationale
- *    ------------------------  -------  -------------------------  --------------------------------
- *    --fv-color-control        #020617  theme.colors.control       the form-control fill, one step
- *                                                                  below --fv-color-surface, so a
- *                                                                  field inside a panel has a well
- *                                                                  of its own and stays distinct
- *                                                                  from surface and from bg; text
- *                                                                  #e2e8f0 measures 16.36:1 and
- *                                                                  muted text #94a3b8 7.87:1 on it
- *    --fv-color-critical-text  #f87171  theme.colors.criticalText  critical text on the dark
- *                                                                  surfaces; 6.45:1 on bg, 5.29:1
- *                                                                  on surface and 7.29:1 on
- *                                                                  control, where the status fill
- *                                                                  --fv-color-critical measures
- *                                                                  2.76:1 on bg
- *    --fv-color-warning-text   #fbbf24  theme.colors.warningText   warning text on the dark
- *                                                                  surfaces; 10.69:1 on bg, 8.76:1
- *                                                                  on surface and 12.08:1 on
- *                                                                  control, where the status fill
- *                                                                  --fv-color-warning measures
- *                                                                  3.56:1 on bg; distinct from
- *                                                                  every chart-series colour
- *    --fv-color-link           #60a5fa  theme.colors.link          link text on the dark surfaces;
- *                                                                  7.02:1 on bg, 5.75:1 on surface
- *                                                                  and 7.93:1 on control, where the
- *                                                                  brand fill --fv-color-primary
- *                                                                  measures 2.83:1 on surface,
- *                                                                  below the WCAG AA 4.5:1 minimum
- *                                                                  for normal-size text
- *    --fv-border-width         1px      theme.borderWidth          the rule width of a form
- *                                                                  control's edge; a length rather
- *                                                                  than a colour, so no contrast
- *                                                                  ratio, and its own token because
- *                                                                  a rule width is not a spacing
- *                                                                  step: it keeps 1px out of
- *                                                                  components (plan 0.6.3, 0.6.5)
+ *    custom property            value    theme.ts key                used for, contrast rationale
+ *    -------------------------  -------  --------------------------  --------------------------------
+ *    --fv-color-control         #020617  theme.colors.control        the form-control fill, one step
+ *                                                                    below --fv-color-surface, so a
+ *                                                                    field inside a panel has a well
+ *                                                                    of its own and stays distinct
+ *                                                                    from surface and from bg; text
+ *                                                                    #e2e8f0 measures 16.36:1 and
+ *                                                                    muted text #94a3b8 7.87:1 on it
+ *    --fv-color-critical-text   #f87171  theme.colors.criticalText   critical text on the dark
+ *                                                                    surfaces; 6.45:1 on bg, 5.29:1
+ *                                                                    on surface and 7.29:1 on
+ *                                                                    control, where the status fill
+ *                                                                    --fv-color-critical measures
+ *                                                                    2.76:1 on bg
+ *    --fv-color-warning-text    #fbbf24  theme.colors.warningText    warning text on the dark
+ *                                                                    surfaces; 10.69:1 on bg, 8.76:1
+ *                                                                    on surface and 12.08:1 on
+ *                                                                    control, where the status fill
+ *                                                                    --fv-color-warning measures
+ *                                                                    3.56:1 on bg; distinct from
+ *                                                                    every chart-series colour
+ *    --fv-color-link            #60a5fa  theme.colors.link           link text on the dark surfaces;
+ *                                                                    7.02:1 on bg, 5.75:1 on surface
+ *                                                                    and 7.93:1 on control, where the
+ *                                                                    brand fill --fv-color-primary
+ *                                                                    measures 2.83:1 on surface,
+ *                                                                    below the WCAG AA 4.5:1 minimum
+ *                                                                    for normal-size text
+ *    --fv-border-width          1px      theme.borderWidth           the rule width of a form
+ *                                                                    control's edge; a length rather
+ *                                                                    than a colour, so no contrast
+ *                                                                    ratio, and its own token because
+ *                                                                    a rule width is not a spacing
+ *                                                                    step: it keeps 1px out of
+ *                                                                    components (plan 0.6.3, 0.6.5)
+ *    --fv-font-weight-regular   400      theme.fontWeights.regular   the body and resting text weight
+ *                                                                    that carries no emphasis; a
+ *                                                                    weight is a unitless number, so
+ *                                                                    no contrast ratio, and it keeps
+ *                                                                    400 out of components (plan
+ *                                                                    0.6.3, 0.6.5)
+ *    --fv-font-weight-semibold  600      theme.fontWeights.semibold  the emphasised weight for the
+ *                                                                    active nav link, table headers,
+ *                                                                    the fleet total row and the
+ *                                                                    token-reveal warning; a unitless
+ *                                                                    number, so no contrast ratio,
+ *                                                                    and it keeps 600 out of
+ *                                                                    components (plan 0.6.3, 0.6.5)
  * 6. Text contrast: the 4.5:1 floor is this design layer's own chosen constraint (WCAG AA for
  *    normal-size text), not an AAP requirement — an accessibility audit is out of scope (plan
  *    0.9.2), and this design record is where the rule lives. Every tone defined here for text
@@ -145,6 +158,12 @@
   --fv-leading-tight: 1.25;
   /* --fv-leading-normal is the body pairing for --fv-leading-tight, so each size has a matched leading */
   --fv-leading-normal: 1.5;
+  /*
+   * Font weights — a weight is a unitless number, so it carries no contrast
+   * ratio; mirrored as theme.fontWeights and recorded in the header table.
+   */
+  --fv-font-weight-regular: 400;
+  --fv-font-weight-semibold: 600;
 
   /* Radius */
   --fv-radius-sm: 4px;

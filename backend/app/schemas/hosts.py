@@ -15,8 +15,10 @@ the dashboard client reads, while the list endpoints answer a plain list of
 exists on :class:`HostCreated` and :class:`AgentTokenResponse` alone: the token
 is returned exactly once, on creation or on rotation, because the backend keeps
 only its argon2id digest and its last four characters (plan 0.4.2, 0.4.7). No
-read model declares a field that could carry it, so a stored digest has no path
-back to a client.
+read model declares a field that could carry the token or its digest, so a
+stored digest has no path back to a client; :class:`HostRead` carries the
+non-secret token metadata alone — the stored last four characters and the two
+timestamps the Settings token panel shows (plan 0.7.5).
 
 Every model here is closed (``extra="forbid"``): a request member this contract
 does not name is a validation error rather than a silently dropped field, and a
@@ -252,6 +254,15 @@ class HostRead(BaseModel):
     build the same mapping). ``registered_at`` exists on the row and is
     deliberately not part of this contract: nothing on the dashboard shows it,
     and an undeclared column has no path into a response.
+
+    ``token_last_four``, ``token_created_at`` and ``token_revoked_at`` are the
+    additive host-token metadata plan 0.7.5's Settings screen shows ("host
+    tokens (last four, created, revoked)"); plan 0.7.3's literal ``GET /hosts``
+    row omits them, and ``docs/api.md`` records them under "Additive contract
+    members". They carry only the stored ``host_tokens.last_four`` characters and
+    the row's two timestamps (plan 0.7.2) — never ``token_hash`` and never a
+    plaintext token — and each is ``None`` when the projection a response is
+    built from did not read ``host_tokens``.
     """
 
     model_config = ConfigDict(extra="forbid", from_attributes=True)
@@ -271,6 +282,14 @@ class HostRead(BaseModel):
     # stored, so the warning can never disagree with the number it describes.
     clock_offset_ms: int | None = None
     agent_version: str | None = None
+    # The host's single ``host_tokens`` row reduced to what the Settings token
+    # panel shows (plan 0.7.5): the stored last four characters and the two
+    # timestamps. ``None`` for a host with no token row, or for a projection that
+    # did not read ``host_tokens``; the argon2id digest is not a member here, so
+    # a stored hash has no path into a response.
+    token_last_four: str | None = None
+    token_created_at: UtcDatetime | None = None
+    token_revoked_at: UtcDatetime | None = None
     open_alerts: int = 0
     labels: dict[str, str] = Field(default_factory=dict)
 

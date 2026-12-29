@@ -14,8 +14,10 @@
  *
  * 1. `UsersPanel` — accounts, roles and deactivation (`GET`/`POST /api/v1/users`,
  *    `PATCH /users/{id}`, plan 0.7.3).
- * 2. `HostTokensPanel` — registered hosts and agent-token rotation
- *    (`POST /api/v1/hosts/{id}/token`, plan 0.4.2).
+ * 2. `HostTokensPanel` — registered hosts with their agent token's last four,
+ *    created and revoked values, token rotation (`POST /api/v1/hosts/{id}/token`)
+ *    and the host's enable/disable action (`PATCH /api/v1/hosts/{id}` with
+ *    `disabled`, plan 0.4.2, plan 0.7.3).
  * 3. `ChannelStatusPanel` — read-only status of the email and Slack channels
  *    (`GET /api/v1/settings/channels`, plan 0.4.7).
  *
@@ -62,7 +64,7 @@ export const PAGE_TITLE = 'Settings';
  * it, so a reader knows the boundary before scrolling to any panel.
  */
 export const PAGE_LEAD =
-  'Administer dashboard accounts and roles, host agent credentials and notification channel status. This screen is restricted to the admin role.';
+  'Administer dashboard accounts and roles, host agent credentials and host status, and notification channel status. This screen is restricted to the admin role.';
 
 /* ============================================================================
  * Styles — `theme.ts` tokens only (plan 0.6.5)

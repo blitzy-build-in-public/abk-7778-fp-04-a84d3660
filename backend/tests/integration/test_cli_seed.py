@@ -12,7 +12,8 @@ settings it reads, and each run goes through the real settings load and the real
 What is asserted here:
 
 * One seed run creates exactly the bootstrap administrator, three hosts named the
-  fixture names, three host tokens, the four default alert rules with their exact
+  fixture names, three host tokens, the five alert rules — the four default operator
+  rules plus the system-owned host-down rule the liveness sweep opens — with their exact
   thresholds, three service checks, three deployment targets and six log sources — ids
   1..6 in host order (sim-host-a: app 1, access 2; sim-host-b: 3, 4; sim-host-c: 5, 6),
   the numbering deploy/simhost/entrypoint.sh renders into the agents' configuration —
@@ -114,7 +115,9 @@ _CLEARED_KEYS = (
     "FLEETVIEW_INFLUX_BUCKET_1H",
 )
 
-# The four default rules as the request and plan 0.4.6 state them, in name order.
+# The five alert rules the seed run ensures, in name order: the four operator rules the
+# request and plan 0.4.6 state, plus the system-owned rule behind the synthetic
+# host_down alert (plan 0.4.6).
 _EXPECTED_RULES: tuple[tuple[object, ...], ...] = (
     (
         "CPU above 90%",
@@ -138,6 +141,20 @@ _EXPECTED_RULES: tuple[tuple[object, ...], ...] = (
         "%",
         "",
         2,
+        "critical",
+        ("email", "slack"),
+        {"recipients": ["ops@fleetview.local"]},
+        3600,
+        True,
+    ),
+    (
+        "Host down",
+        "host.alive",
+        "absent",
+        None,
+        "",
+        "",
+        1,
         "critical",
         ("email", "slack"),
         {"recipients": ["ops@fleetview.local"]},
@@ -539,7 +556,7 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
     assert "seed summary:" in printed
     assert "administrators created=1 kept=0" in printed
     assert "hosts created=3 kept=0" in printed
-    assert "alert rules created=4 kept=0" in printed
+    assert "alert rules created=5 kept=0" in printed
     assert "service checks created=3 kept=0" in printed
     assert "deployment targets created=3 kept=0" in printed
     assert "log sources created=6 kept=0" in printed
@@ -557,7 +574,7 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
     assert _files(database) == files_before
     assert "hosts created=0 kept=3" in second_output.out
     assert "agent tokens reissued=0" in second_output.out
-    assert "alert rules created=0 kept=4" in second_output.out
+    assert "alert rules created=0 kept=5" in second_output.out
     assert "service checks created=0 kept=3" in second_output.out
     assert "deployment targets created=0 kept=3" in second_output.out
     assert "log sources created=0 kept=6" in second_output.out

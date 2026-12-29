@@ -25,7 +25,11 @@
  *   overlay on the state machine: a silenced instance stays visible, keeps its
  *   state and keeps counting in the SLA report, and only stops sending. The
  *   silence column and the `silenced` badge beside the state are how the queue
- *   shows that; no row is hidden client-side.
+ *   shows that; this table hides no row for a silence. The one scope a view
+ *   applies is the Active view's open-state filter, and `AlertsPage` narrows
+ *   the rows before they arrive: `GET /api/v1/alerts` has no `open` value to
+ *   ask the API for (plan 0.7.3), so the queue receives every state and keeps
+ *   the ones that are not `resolved`.
  * - **The clock is the render's, not a timer's.** Ages are measured against the
  *   `now` the caller passes, or the instant of the render when it passes none,
  *   so the 30 s alert poll (plan 0.4.5) refreshes every age as it re-renders the
@@ -103,7 +107,10 @@ const SILENCED_BADGE_LABEL = 'silenced';
 /** Tooltip of the breach-count cell: what the number counts. */
 const BREACH_COUNT_TITLE = 'consecutive breaching evaluations';
 
-/** Value of the two "no filter" options, and the wording of the state one. */
+/**
+ * Value of the two "no filter" options, and the default wording of the state
+ * one; a view that shows fewer states names its own through `stateScope`.
+ */
 const ANY_VALUE = 'all';
 const ANY_STATE_LABEL = 'All states';
 const ANY_HOST_LABEL = 'All hosts';
@@ -132,8 +139,31 @@ const COLUMN_HEADERS = {
   actions: 'Actions',
 } as const;
 
-/** The alert states in the order the state filter offers them (plan 0.4.6). */
+/**
+ * Every alert state in the order the state filter offers them (plan 0.4.6):
+ * the set History's filter lists, and the default for a caller passing no
+ * `stateScope`.
+ */
 const ALERT_STATES: readonly AlertState[] = ['pending', 'firing', 'acknowledged', 'resolved'];
+
+/**
+ * The State filter one view offers: the states its select lists, in display
+ * order, and the wording of the option that sends no `state` parameter. The
+ * Active view passes the open states under "All open", because it keeps no
+ * resolved row; a caller that passes nothing gets the default below.
+ */
+export interface AlertStateScope {
+  /** States the filter lists, in display order. */
+  readonly states: readonly AlertState[];
+  /** Label of the option that sends no `state` parameter. */
+  readonly anyLabel: string;
+}
+
+/** The scope a caller that passes none gets: every machine state, `All states`. */
+const DEFAULT_STATE_SCOPE: AlertStateScope = {
+  states: ALERT_STATES,
+  anyLabel: ANY_STATE_LABEL,
+};
 
 /**
  * Column widths, as percentages of the table: the caller's geometry, forwarded
@@ -196,18 +226,6 @@ const FILTERS_STYLE: CSSProperties = {
   gridTemplateColumns: 'repeat(auto-fit, minmax(min(12rem, 100%), 1fr))',
   gap: space[3],
   alignItems: 'end',
-};
-
-/**
- * Nine columns of nowrap headers and badges have a minimum width a narrow
- * viewport cannot meet, so the table scrolls inside this box instead of pushing
- * the whole page sideways. No breakpoint is involved and the columns keep their
- * proportions at every width; `minWidth: 0` is what lets the box shrink below the
- * table's content width as a flex child.
- */
-const TABLE_SCROLL_STYLE: CSSProperties = {
-  minWidth: 0,
-  overflowX: 'auto',
 };
 
 /** Rule name and target stack in the first cell, `space[1]` apart. */
@@ -598,9 +616,10 @@ function withoutKey(filters: AlertFilters, key: 'state' | 'host_id'): AlertFilte
 }
 
 /**
- * The next filters after the state control changes. "All states" omits the key:
- * the API takes a single `state`, so no filter is the parameter's absence rather
- * than an empty value.
+ * The next filters after the state control changes. The no-state option — "All
+ * states" in History, "All open" in the Active view — omits the key: the API
+ * takes a single `state`, so no filter is the parameter's absence rather than
+ * an empty value.
  */
 function withState(filters: AlertFilters, value: string): AlertFilters {
   const state = toAlertState(value);
@@ -668,6 +687,13 @@ export interface AlertTableProps {
   actions?: (row: AlertWithContext) => ReactNode;
   /** Accessible name of the table, rendered as its `<caption>`. */
   caption?: string;
+  /**
+   * The states the State filter offers and the wording of its no-state option.
+   * Omitted, the filter offers all four machine states under "All states"; the
+   * Active view passes the open states, because a resolved instance is not part
+   * of the queue it renders.
+   */
+  stateScope?: AlertStateScope;
 }
 
 /* ============================================================================
@@ -850,9 +876,11 @@ function buildColumns(
  *
  * The page passes everything in and hears every filter change back through
  * `onFiltersChange`; nothing here holds a copy of the rows, requests them,
- * subscribes to them or writes to one. The only local state is the range the
- * operator last picked, which is used for the picker's label when the filters
- * themselves carry no window to read one from.
+ * subscribes to them or writes to one. The State filter's option set comes from
+ * `stateScope`, so a view that keeps no resolved row offers no Resolved option;
+ * the rows themselves arrive already scoped by the page. The only local state is
+ * the range the operator last picked, which is used for the picker's label when
+ * the filters themselves carry no window to read one from.
  */
 export function AlertTable({
   rows,
@@ -865,6 +893,7 @@ export function AlertTable({
   now,
   actions,
   caption,
+  stateScope,
 }: AlertTableProps): ReactElement {
   const [chosenRange, setChosenRange] = useState<TimeRange>(() => {
     return rangeFromWindow(filters) ?? DEFAULT_RANGE;
@@ -875,6 +904,7 @@ export function AlertTable({
   const nowMs = now ?? displayClockMs();
   const currentRange = rangeFromWindow(filters) ?? chosenRange;
   const errorMessage = error === null || error === '' ? null : error;
+  const scope = stateScope ?? DEFAULT_STATE_SCOPE;
   const columns = buildColumns(nowMs, actions);
 
   const handleStateChange = (event: ChangeEvent<HTMLSelectElement>): void => {
@@ -902,8 +932,8 @@ export function AlertTable({
       <div style={FILTERS_STYLE}>
         <Field label={STATE_FILTER_LABEL}>
           <Select value={filters.state ?? ANY_VALUE} onChange={handleStateChange}>
-            <option value={ANY_VALUE}>{ANY_STATE_LABEL}</option>
-            {ALERT_STATES.map((state) => (
+            <option value={ANY_VALUE}>{scope.anyLabel}</option>
+            {scope.states.map((state) => (
               <option key={state} value={state}>
                 {alertStateLabel(state)}
               </option>
@@ -934,16 +964,16 @@ export function AlertTable({
       </div>
 
       {errorMessage === null ? (
-        <div style={TABLE_SCROLL_STYLE}>
-          <Table
-            columns={columns}
-            rows={rows}
-            rowKey={(row) => String(row.instance.id)}
-            loading={loading}
-            empty={<StateMessage kind="empty" message={EMPTY_MESSAGE} />}
-            caption={caption ?? DEFAULT_CAPTION}
-          />
-        </div>
+        /* The `Table` primitive owns the focusable horizontal scroll region, so
+           the queue adds no scroll wrapper of its own. */
+        <Table
+          columns={columns}
+          rows={rows}
+          rowKey={(row) => String(row.instance.id)}
+          loading={loading}
+          empty={<StateMessage kind="empty" message={EMPTY_MESSAGE} />}
+          caption={caption ?? DEFAULT_CAPTION}
+        />
       ) : (
         // The failure replaces the table rather than sitting inside it: a column
         // header over an empty body would read as "no alerts" (plan 0.14.1).

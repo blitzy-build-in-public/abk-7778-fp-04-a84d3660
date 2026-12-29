@@ -7,7 +7,8 @@
 * ``seed`` creates the reference data the composed stack cannot boot without
   (plan 0.4.4, 0.10.1): the bootstrap administrator from
   ``FLEETVIEW_BOOTSTRAP_ADMIN_*``, the three simulated hosts with their agent
-  tokens, the four default alert rules, one service check, one deployment target
+  tokens, the four default alert rules plus the system-owned host-down rule the
+  liveness sweep opens, one service check, one deployment target
   and the two log sources per host, and the two seed-volume files per host the
   simulated hosts read their identity from. The compose seed job runs it on every
   ``make up``, so it is idempotent: a row that already exists is left untouched.
@@ -84,6 +85,7 @@ from app.schemas.hosts import LogSourceCreate, ServiceCheckCreate
 from app.schemas.users import ROLES, UserCreate
 from app.security.passwords import hash_password
 from app.security.tokens import MintedAgentToken, mint_agent_token, verify_agent_token
+from app.services import alerting
 from app.settings import Settings, get_settings, install_log_redaction, redact
 
 __all__ = [
@@ -893,12 +895,15 @@ def _alert_rule_row(payload: AlertRuleCreate) -> AlertRule:
 
 
 async def _seed_alert_rules(session: AsyncSession, summary: _SeedSummary) -> None:
-    """Create the four default rules when no rule with their name exists.
+    """Create the four operator rules and the host-down rule when their names are absent.
 
     ``alert_rules.name`` is unique, and a rule that already exists is kept exactly as it
-    is: seeding never overwrites a configuration row a human owns. The definitions are
-    validated through :class:`AlertRuleCreate` in :func:`_default_rule`, so a seeded rule
-    is one the API itself would have accepted.
+    is: seeding never overwrites a configuration row a human owns. The four operator
+    definitions are validated through :class:`AlertRuleCreate` in :func:`_default_rule`,
+    so a seeded rule is one the API itself would have accepted; the fifth, system-owned
+    rule behind the synthetic host_down alert (plan 0.4.6) is created by
+    :func:`app.services.alerting.get_or_create_host_down_rule` — the same helper the
+    liveness sweep calls — because no request body may name its ``host.alive`` metric.
     """
     for rule in DEFAULT_ALERT_RULES:
         existing = await session.scalar(select(AlertRule.id).where(AlertRule.name == rule.name))
@@ -909,6 +914,18 @@ async def _seed_alert_rules(session: AsyncSession, summary: _SeedSummary) -> Non
         session.add(_alert_rule_row(rule))
         summary.rules_created += 1
         summary.notes.append(f'created the alert rule "{rule.name}"')
+
+    host_down_name = alerting.HOST_DOWN_RULE_NAME
+    existing_host_down = await session.scalar(
+        select(AlertRule.id).where(AlertRule.name == host_down_name)
+    )
+    if existing_host_down is not None:
+        summary.rules_kept += 1
+        summary.notes.append(f'kept the alert rule "{host_down_name}" (already present)')
+        return
+    await alerting.get_or_create_host_down_rule(session)
+    summary.rules_created += 1
+    summary.notes.append(f'created the alert rule "{host_down_name}"')
 
 
 def _report_seed_summary(summary: _SeedSummary) -> None:

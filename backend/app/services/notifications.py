@@ -173,6 +173,11 @@ _METRIC_LABELS: Final[dict[str, str]] = {
     "process.present": "Process",
 }
 
+# The system-owned host_down rule's metric (plan 0.4.6): the liveness worker opens
+# this alert for a host silent for three report intervals. It is spelled here rather
+# than imported from ``app.services.alerting``, which imports this module.
+_HOST_ALIVE_METRIC: Final[str] = "host.alive"
+
 
 # --- Injectable clock and sleeper ---------------------------------------------
 
@@ -439,9 +444,15 @@ def display_label(rule: RuleFacts) -> str:
 
     The four forms plan 0.4.6 documents: ``CPU above 90%``,
     ``Disk above 85% (/var)``, ``Memory above 95%`` and
-    ``Process nginx.service not running``. A metric outside the four is rendered
-    by its own spelling rather than hidden behind a guess.
+    ``Process nginx.service not running``, plus ``Host down`` for the
+    system-owned liveness rule behind the synthetic host_down alert. A metric
+    outside those is rendered by its own spelling rather than hidden behind a
+    guess.
     """
+    # The system-owned host_down rule's metric (plan 0.4.6): the alert is a host
+    # going silent, not a watched process disappearing, so it reads as the condition.
+    if rule.metric == _HOST_ALIVE_METRIC:
+        return "Host down"
     if rule.metric == "process.present" or rule.comparison == "absent":
         target = rule.target.strip()
         return f"Process {target} not running" if target else "Process not running"

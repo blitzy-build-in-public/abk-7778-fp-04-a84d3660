@@ -7,7 +7,10 @@ installs the one implementation — :class:`app.services.presence.UptimePresence
 transitions (plan 0.3.2 step 2 and plan 0.4.6): a connect marks the host up; a disconnect
 marks it down only when its reports are already at least three report intervals old, so
 a control channel that drops while ingest keeps flowing never opens a ``down`` interval;
-a host that never reported has no availability to close; a host in an admin-owned status
+the synthetic ``host_down`` alert follows the interval — a connect resolves an open
+instance before ``mark_up`` writes the host row (ingest's lock order) and a disconnect
+that opens a ``down`` interval opens the alert at the same instant; a host that never
+reported has no availability to close; a host in an admin-owned status
 — ``disabled`` or ``auth_failed`` — is left as the administrator or the verifier set it,
 so neither transition moves it: a connect opens no interval and a disconnect opens no
 ``down`` interval even past the silence threshold; a listener failure is logged as a
@@ -36,7 +39,7 @@ from app.db import session as db_session
 from app.db.models import Host
 from app.influx import client as influx_client
 from app.main import create_app
-from app.services import notifications, presence, uptime
+from app.services import alerting, notifications, presence, uptime
 from app.settings import Settings
 from app.workers import scheduler as scheduler_module
 
@@ -146,24 +149,55 @@ class _FailingScope:
 class _UptimeRecorder:
     """Stub for ``uptime.mark_up`` and ``uptime.mark_down`` recording every call."""
 
-    def __init__(self, *, opens_interval: bool = True) -> None:
+    def __init__(self, order: list[str], *, opens_interval: bool = True) -> None:
+        self.order = order
         self.opens_interval = opens_interval
         self.mark_up_calls: list[tuple[object, Host, datetime]] = []
         self.mark_down_calls: list[tuple[object, Host, str, datetime]] = []
 
     async def mark_up(self, session: object, host: Host, *, now: datetime) -> object | None:
+        self.order.append("mark_up")
         self.mark_up_calls.append((session, host, now))
         return self._outcome()
 
     async def mark_down(
         self, session: object, host: Host, reason: str, *, now: datetime
     ) -> object | None:
+        self.order.append("mark_down")
         self.mark_down_calls.append((session, host, reason, now))
         return self._outcome()
 
     def _outcome(self) -> object | None:
         """Return an opened interval when the stub says one was written, else ``None``."""
         return object() if self.opens_interval else None
+
+
+class _AlertingRecorder:
+    """Stub for ``alerting.host_up`` and ``alerting.host_down`` recording every call."""
+
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
+        self.host_up_calls: list[tuple[object, Host, datetime | None]] = []
+        self.host_down_calls: list[tuple[object, Host, datetime, datetime | None]] = []
+
+    async def host_up(
+        self, session: object, host: Host, *, now: datetime | None = None
+    ) -> object | None:
+        self.order.append("host_up")
+        self.host_up_calls.append((session, host, now))
+        return None
+
+    async def host_down(
+        self,
+        session: object,
+        host: Host,
+        *,
+        opened_at: datetime,
+        now: datetime | None = None,
+    ) -> object | None:
+        self.order.append("host_down")
+        self.host_down_calls.append((session, host, opened_at, now))
+        return None
 
 
 class _FakeInfluxStore:
@@ -216,11 +250,26 @@ def _restore_logging() -> Iterator[None]:
 
 
 @pytest.fixture
-def uptime_stub(monkeypatch: pytest.MonkeyPatch) -> _UptimeRecorder:
+def call_order() -> list[str]:
+    """The order the listener's two stubbed services were called in."""
+    return []
+
+
+@pytest.fixture
+def uptime_stub(monkeypatch: pytest.MonkeyPatch, call_order: list[str]) -> _UptimeRecorder:
     """Replace ``uptime.mark_up`` and ``uptime.mark_down`` with recorders."""
-    recorder = _UptimeRecorder()
+    recorder = _UptimeRecorder(call_order)
     monkeypatch.setattr(uptime, "mark_up", recorder.mark_up)
     monkeypatch.setattr(uptime, "mark_down", recorder.mark_down)
+    return recorder
+
+
+@pytest.fixture(autouse=True)
+def alerting_stub(monkeypatch: pytest.MonkeyPatch, call_order: list[str]) -> _AlertingRecorder:
+    """Replace ``alerting.host_up`` and ``alerting.host_down`` with recorders."""
+    recorder = _AlertingRecorder(call_order)
+    monkeypatch.setattr(alerting, "host_up", recorder.host_up)
+    monkeypatch.setattr(alerting, "host_down", recorder.host_down)
     return recorder
 
 
@@ -230,6 +279,8 @@ def uptime_stub(monkeypatch: pytest.MonkeyPatch) -> _UptimeRecorder:
 async def test_on_connected_marks_a_known_host_up(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
+    call_order: list[str],
     caplog: LogCaptureFixture,
 ) -> None:
     host = _host(last_report_at=_NOW - timedelta(seconds=10))
@@ -245,6 +296,12 @@ async def test_on_connected_marks_a_known_host_up(
     assert called_host is host
     assert called_now == _NOW
     assert uptime_stub.mark_down_calls == []
+    # The connect resolves the open synthetic host_down alert, if any, before mark_up
+    # writes the host row: the alert instance row lock is taken first, ingest's order.
+    assert len(alerting_stub.host_up_calls) == 1
+    assert alerting_stub.host_up_calls[0] == (session, host, _NOW)
+    assert alerting_stub.host_down_calls == []
+    assert call_order == ["host_up", "mark_up"]
     record = _only_presence_record(caplog, logging.INFO)
     assert record.host_id == host.id
 
@@ -252,6 +309,7 @@ async def test_on_connected_marks_a_known_host_up(
 async def test_on_connected_stays_quiet_when_the_host_was_already_up(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
     caplog: LogCaptureFixture,
 ) -> None:
     host = _host(last_report_at=_NOW - timedelta(seconds=10))
@@ -262,12 +320,14 @@ async def test_on_connected_stays_quiet_when_the_host_was_already_up(
         await _listener().on_connected(host.id)
 
     assert len(uptime_stub.mark_up_calls) == 1
+    assert len(alerting_stub.host_up_calls) == 1
     assert _presence_records(caplog, logging.INFO) == []
 
 
 async def test_on_connected_ignores_an_unknown_host(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
     caplog: LogCaptureFixture,
 ) -> None:
     session = _install_session(monkeypatch, None)
@@ -278,6 +338,8 @@ async def test_on_connected_ignores_an_unknown_host(
     assert session.get_calls == [(Host, _HOST_ID)]
     assert uptime_stub.mark_up_calls == []
     assert uptime_stub.mark_down_calls == []
+    assert alerting_stub.host_up_calls == []
+    assert alerting_stub.host_down_calls == []
     record = _only_presence_record(caplog, logging.INFO)
     assert record.host_id == _HOST_ID
 
@@ -290,6 +352,7 @@ async def test_on_connected_ignores_an_unknown_host(
 async def test_on_connected_leaves_an_admin_owned_host_to_the_administrator(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
     caplog: LogCaptureFixture,
     status: str,
 ) -> None:
@@ -303,6 +366,8 @@ async def test_on_connected_leaves_an_admin_owned_host_to_the_administrator(
     assert host.status == status
     assert uptime_stub.mark_up_calls == []
     assert uptime_stub.mark_down_calls == []
+    assert alerting_stub.host_up_calls == []
+    assert alerting_stub.host_down_calls == []
     assert _presence_records(caplog, logging.WARNING) == []
     record = _only_presence_record(caplog, logging.INFO)
     assert record.host_id == host.id
@@ -315,6 +380,7 @@ async def test_on_connected_leaves_an_admin_owned_host_to_the_administrator(
 async def test_on_disconnected_leaves_a_host_whose_reports_are_current(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
     caplog: LogCaptureFixture,
 ) -> None:
     host = _host(last_report_at=_NOW - timedelta(seconds=10))
@@ -326,6 +392,7 @@ async def test_on_disconnected_leaves_a_host_whose_reports_are_current(
     assert session.get_calls == [(Host, host.id)]
     assert uptime_stub.mark_down_calls == []
     assert uptime_stub.mark_up_calls == []
+    assert alerting_stub.host_down_calls == []
     record = _only_presence_record(caplog, logging.INFO)
     assert record.host_id == host.id
     assert record.reason == "connection_error"
@@ -346,6 +413,8 @@ async def test_on_disconnected_leaves_a_host_whose_reports_are_current(
 async def test_on_disconnected_marks_down_only_at_or_past_three_report_intervals(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
+    call_order: list[str],
     caplog: LogCaptureFixture,
     report_interval_seconds: int,
     age_seconds: int,
@@ -362,6 +431,7 @@ async def test_on_disconnected_marks_down_only_at_or_past_three_report_intervals
 
     if not expects_down:
         assert uptime_stub.mark_down_calls == []
+        assert alerting_stub.host_down_calls == []
         assert (
             _only_presence_record(caplog, logging.INFO)
             .getMessage()
@@ -374,11 +444,16 @@ async def test_on_disconnected_marks_down_only_at_or_past_three_report_intervals
     assert called_host is host
     assert called_reason == presence.AGENT_DISCONNECTED_REASON == "agent_disconnected"
     assert called_now == _NOW
+    # The synthetic host_down alert follows the down interval the same transaction
+    # opened, at the same instant: the sweep never returns to a host marked down here.
+    assert alerting_stub.host_down_calls == [(session, host, _NOW, _NOW)]
+    assert call_order == ["mark_down", "host_down"]
 
 
 async def test_on_disconnected_never_marks_down_a_host_that_has_not_reported(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
     caplog: LogCaptureFixture,
 ) -> None:
     host = _host(last_report_at=None)
@@ -388,6 +463,7 @@ async def test_on_disconnected_never_marks_down_a_host_that_has_not_reported(
         await _listener().on_disconnected(host.id, "agent_restarted")
 
     assert uptime_stub.mark_down_calls == []
+    assert alerting_stub.host_down_calls == []
     record = _only_presence_record(caplog, logging.INFO)
     assert record.host_id == host.id
     assert record.reason == "agent_restarted"
@@ -396,6 +472,7 @@ async def test_on_disconnected_never_marks_down_a_host_that_has_not_reported(
 async def test_a_naive_last_report_at_is_read_as_utc(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
 ) -> None:
     naive = (_NOW - timedelta(seconds=90)).replace(tzinfo=None)
     host = _host(last_report_at=naive)
@@ -405,11 +482,13 @@ async def test_a_naive_last_report_at_is_read_as_utc(
 
     assert len(uptime_stub.mark_down_calls) == 1
     assert uptime_stub.mark_down_calls[0][3] == _NOW
+    assert len(alerting_stub.host_down_calls) == 1
 
 
 async def test_on_disconnected_ignores_an_unknown_host(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
     caplog: LogCaptureFixture,
 ) -> None:
     _install_session(monkeypatch, None)
@@ -418,6 +497,7 @@ async def test_on_disconnected_ignores_an_unknown_host(
         await _listener().on_disconnected(_HOST_ID, "connection_error")
 
     assert uptime_stub.mark_down_calls == []
+    assert alerting_stub.host_down_calls == []
     record = _only_presence_record(caplog, logging.INFO)
     assert record.host_id == _HOST_ID
     assert record.reason == "connection_error"
@@ -440,6 +520,7 @@ async def test_on_disconnected_ignores_an_unknown_host(
 async def test_on_disconnected_never_marks_an_admin_owned_host_down(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
     caplog: LogCaptureFixture,
     report_interval_seconds: int,
     age_seconds: int,
@@ -459,6 +540,8 @@ async def test_on_disconnected_never_marks_an_admin_owned_host_down(
     assert host.status == status
     assert uptime_stub.mark_down_calls == []
     assert uptime_stub.mark_up_calls == []
+    assert alerting_stub.host_down_calls == []
+    assert alerting_stub.host_up_calls == []
     assert _presence_records(caplog, logging.WARNING) == []
     record = _only_presence_record(caplog, logging.INFO)
     assert record.host_id == host.id
@@ -479,6 +562,7 @@ async def test_on_disconnected_never_marks_an_admin_owned_host_down(
 async def test_a_session_failure_is_logged_as_a_warning_and_not_raised(
     monkeypatch: pytest.MonkeyPatch,
     uptime_stub: _UptimeRecorder,
+    alerting_stub: _AlertingRecorder,
     caplog: LogCaptureFixture,
     method: str,
     args: tuple[str, ...],
@@ -495,6 +579,8 @@ async def test_a_session_failure_is_logged_as_a_warning_and_not_raised(
 
     assert uptime_stub.mark_up_calls == []
     assert uptime_stub.mark_down_calls == []
+    assert alerting_stub.host_up_calls == []
+    assert alerting_stub.host_down_calls == []
     record = _only_presence_record(caplog, logging.WARNING)
     assert record.host_id == _HOST_ID
     assert _HOST_ID in record.getMessage()

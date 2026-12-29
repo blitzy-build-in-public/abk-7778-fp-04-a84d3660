@@ -11,6 +11,13 @@
  * and a typed `0` submits `0`: the two are different instructions to the
  * evaluator.
  *
+ * The `target` field is editable for every rule, not only an `absent` one: the
+ * API accepts a target on any rule and the evaluator applies an override's
+ * target whatever the metric (plan 0.7.2, 0.7.3), so a target already stored on
+ * a threshold rule or its override is shown in the field and in the effective
+ * preview, and saved back unchanged rather than erased. Empty still means
+ * inherit (`null`).
+ *
  * The dialog owns its `Modal` and repeats no role check: `AlertsPage` mounts it
  * inside the admin gate plan 0.7.3 sets for override writes. It never calls
  * `useHosts()` — the screen passes the fleet list from its single query (plan
@@ -347,9 +354,11 @@ function buildOverrideRequest(rule: AlertRule, draft: DraftState): OverrideReque
   const body: AlertRuleOverridePutRequest = {
     threshold: threshold.value,
     consecutive_breaches: breaches.value,
-    // Only a process-present rule takes a per-host target, and a
-    // whitespace-only entry is inherit rather than a name (plan 0.4.6).
-    target: rule.comparison === 'absent' ? trimToNonEmpty(draft.target) : null,
+    // The API accepts a target on any rule (plan 0.7.2, 0.7.3), so the target
+    // the operator sees is always sent back: a stored target on a threshold
+    // rule is preserved rather than erased, and a whitespace-only entry is
+    // inherit (`null`) rather than a name.
+    target: trimToNonEmpty(draft.target),
     enabled: enabledToValue(draft.enabled),
   };
   return { body, fieldErrors };
@@ -359,26 +368,33 @@ function buildOverrideRequest(rule: AlertRule, draft: DraftState): OverrideReque
  * The one-line effective preview: the draft resolved over the global rule
  * (`override.field ?? rule.field`), so "empty means inherit" is unambiguous
  * before the operator saves.
+ *
+ * An `absent` rule compares presence, so its target leads and no threshold is
+ * shown. A threshold rule leads with its threshold and names the target
+ * whenever one is in effect: the API accepts and applies a target whatever the
+ * metric (plan 0.7.2, 0.7.3), so a rule or override target already stored is
+ * in force for this host and is shown. With no target in effect the line is
+ * threshold, breaches and enabled only, as before.
  */
 function buildEffectiveSummary(rule: AlertRule, draft: DraftState): string {
   const bounds = thresholdBounds(rule);
-  const supportsTarget = rule.comparison === 'absent';
   const threshold = parseThreshold(draft.threshold, rule);
   const breaches = parseBreaches(draft.consecutiveBreaches);
 
   const effectiveThreshold = threshold.value === null ? rule.threshold : threshold.value;
   const effectiveBreaches = breaches.value === null ? rule.consecutive_breaches : breaches.value;
-  const effectiveTarget = supportsTarget
-    ? (trimToNonEmpty(draft.target) ?? rule.target)
-    : rule.target;
+  const effectiveTarget = trimToNonEmpty(draft.target) ?? rule.target;
   const effectiveEnabled =
     draft.enabled === 'inherit' ? rule.enabled : draft.enabled === 'enabled';
 
   const parts: string[] = [];
-  if (supportsTarget) {
+  if (rule.comparison === 'absent') {
     parts.push(`target ${formatTarget(effectiveTarget)}`);
   } else {
     parts.push(`threshold ${formatThreshold(effectiveThreshold, bounds.unit)}`);
+    if (trimToNonEmpty(effectiveTarget) !== null) {
+      parts.push(`target ${formatTarget(effectiveTarget)}`);
+    }
   }
   parts.push(
     `${effectiveBreaches} consecutive ${effectiveBreaches === 1 ? 'breach' : 'breaches'}`,
@@ -670,7 +686,6 @@ function OverrideEditorDialog({
   const selectedHost = hosts.find((host) => host.id === hostId);
   const selectedOverride =
     selectedHost === undefined ? undefined : findOverride(overrides, selectedHost.id);
-  const supportsTarget = rule.comparison === 'absent';
   const bounds = thresholdBounds(rule);
 
   /**
@@ -870,14 +885,13 @@ function OverrideEditorDialog({
                 label="Target"
                 error={fieldErrors.target}
                 hint={
-                  supportsTarget
+                  rule.comparison === 'absent'
                     ? "Empty inherits the rule's target."
-                    : 'Only process-present rules take a per-host target'
+                    : "Empty inherits the rule's target; a threshold rule normally carries none."
                 }
               >
                 <TextInput
-                  value={supportsTarget ? draft.target : ''}
-                  disabled={!supportsTarget}
+                  value={draft.target}
                   placeholder={`inherit (${formatTarget(rule.target)})`}
                   onChange={handleTargetChange}
                 />

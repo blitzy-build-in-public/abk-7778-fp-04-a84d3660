@@ -23,8 +23,8 @@ cannot look alive while it is silent and a slow one cannot stretch its window
 ``report_interval_seconds``, so a host reporting at 60 s is judged on its cadence
 rather than the 30 s default.
 
-What this file does not own
----------------------------
+Intervals and the synthetic ``host_down`` alert
+-----------------------------------------------
 :mod:`app.services.uptime` is the only writer of ``host_status_events``, so this
 worker never inserts, updates or closes an interval itself: at three intervals it
 calls :func:`app.services.uptime.mark_down` with reason ``silence``, which closes
@@ -34,23 +34,27 @@ reads that table, so recording a late host there would split one availability
 window into segments and move every figure computed from it (plan 0.4.6) — and a
 degraded host therefore stays inside its open ``up`` interval.
 
-The synthetic ``host_down`` alert plan 0.4.6 attaches to the three-interval
-threshold *is* that ``host_status_events`` row opened with reason ``silence``. This
-worker reads and writes no alert state at all: no ``alert_rule_state``, no
-``alert_instances``, no ``alert_events`` and no ``notification_*`` row, and it never
-imports :mod:`app.services.alerting`. The host's metric alerts are left intact but
-not re-evaluated (plan 0.4.6). Recovery is the ingest path's job too: the next
-accepted report calls :func:`app.services.uptime.mark_up`, which closes the ``down``
-interval and yields the ``host_up`` event, and this sweep writes nothing for it.
+The synthetic ``host_down`` alert plan 0.4.6 attaches to the same three-interval
+threshold is opened by :func:`app.services.alerting.host_down` inside that same
+savepoint, right after ``uptime.mark_down``, with the instance's ``started_at`` at
+the backdated threshold instant so its incident begins when the ``down`` interval
+does. Its rule is system-owned — name ``Host down``, metric ``host.alive`` — created
+on first use, hidden from the rules screen and never evaluated from a report, so the
+host's metric alerts are left intact but not re-evaluated (plan 0.4.6). A failure to
+write either half rolls the savepoint back as a unit: the host keeps its open ``up``
+interval and its status and is retried on the next tick. The availability interval
+stays the sole input to SLA availability, while the incident count comes from
+``alert_instances`` (plan 0.4.6, 0.10.2 row 9): a two-minute outage reads as one
+incident because this sweep opened one instance for it.
 
-That division is the choice of which path owns the host-down signal, taken here
-because the alternative has nothing to call: :mod:`app.services.alerting` publishes
-no host-down rule helper, and its sweep deliberately skips any host silent past three
-intervals *because* "the liveness sweep owns the ``host_down`` path". Reaching into it
-from this tick would re-run metric evaluation over the whole fleet for every down
-transition to produce nothing, while giving up the one-SELECT-per-tick property this
-loop depends on. What an operator reads is unaffected: :mod:`app.services.sla` renders
-the ``down`` interval opened here as a ``host_down`` incident on the timeline.
+Recovery is the ingest path's job: the next accepted report calls
+:func:`app.services.uptime.mark_up`, which closes the ``down`` interval and yields
+the ``host_up`` event, and then :func:`app.services.alerting.host_up`, which resolves
+the open host_down instance with an ``alert_resolved`` event and a resolution
+notification. This sweep writes nothing for a recovery: re-running metric evaluation
+from this tick for every down transition is the cost
+:func:`app.services.alerting.sweep` avoids by skipping a host silent past three
+intervals.
 
 The uptime interval closer is this loop
 ---------------------------------------
@@ -113,11 +117,15 @@ failure. A host whose transition raises is isolated behind a savepoint of its ow
 ``session.begin_nested()``, the pattern :mod:`app.workers.retention` uses per table — so
 that host's write rolls back alone and the rest of the fleet is still classified; the
 savepoint is taken only on the two paths that write, so a tick where nothing has gone
-silent costs no extra round trip. A failure outside the per-host work — the candidate
-SELECT itself — is deliberately not swallowed, so the scheduler records it against the
-``liveness`` job for ``GET /api/v1/system/health`` and retries on the next tick (plan
-0.7.4). This worker writes no progress file and no ``job_runs`` row: the durable
-record of what it decided is the interval ``uptime.mark_down`` writes (plan 0.7.4).
+silent costs no extra round trip. Inside the savepoint the host row is re-read under
+``FOR UPDATE`` and the write is skipped when a report or another transition landed since
+the candidate SELECT, so a stale candidate can never open a down interval for a host that
+has just reported. A failure outside the per-host work — the candidate SELECT itself — is
+deliberately not swallowed, so the scheduler records it against the ``liveness`` job for
+``GET /api/v1/system/health`` and retries on the next tick (plan 0.7.4). This worker
+writes no progress file and no ``job_runs`` row: the durable record of what it decided is
+the interval ``uptime.mark_down`` writes and, on the down path, the synthetic alert
+instance ``alerting.host_down`` opens beside it (plan 0.7.4).
 """
 
 from __future__ import annotations
@@ -133,7 +141,7 @@ from sqlalchemy.orm import lazyload
 
 from app.db.models import Host, HostStatus
 from app.db.session import session_scope
-from app.services import realtime, uptime
+from app.services import alerting, realtime, uptime
 from app.settings import redact
 
 __all__ = [
@@ -252,6 +260,35 @@ def _announce_degraded(host_id: str, since: datetime) -> None:
     )
 
 
+async def _locked_host_state(
+    session: AsyncSession, host_id: str
+) -> tuple[datetime | None, str] | None:
+    """Re-read and lock the host row inside a transition's savepoint.
+
+    Reads columns rather than the ORM entity: the identity map would hand back the
+    instance the candidate SELECT loaded, whose age may already be stale. The
+    ``FOR UPDATE`` lock is what serialises the transition against an accepted report
+    for the same host.
+    """
+    row = (
+        await session.execute(
+            select(Host.last_report_at, Host.status).where(Host.id == host_id).with_for_update()
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    return row.last_report_at, str(row.status)
+
+
+def _log_skipped(host_id: str) -> None:
+    """Log that the locked re-read found the host changed since the candidate read."""
+    logger.info(
+        "liveness transition skipped: host_id=%s a report or another transition landed "
+        "since the candidate read",
+        host_id,
+    )
+
+
 async def reconcile(session: AsyncSession) -> None:
     """Repair the availability intervals a crash or a restart left open (plan 0.7.4).
 
@@ -282,16 +319,22 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepR
     * three intervals or more since the last accepted report -> ``down``: delegated to
       :func:`app.services.uptime.mark_down` with reason ``silence`` at the threshold
       instant ``last_report_at + 3 * interval``, which closes the open interval,
-      opens the ``down`` interval, sets ``hosts.status`` and publishes;
+      opens the ``down`` interval, sets ``hosts.status`` and publishes; the same
+      savepoint opens the synthetic ``host_down`` alert through
+      :func:`app.services.alerting.host_down`, with the instance's ``started_at`` at
+      that threshold instant;
     * more than 1.5 intervals and still ``up`` -> ``degraded``: ``hosts.status`` is
       written and the change published, with no interval written (plan 0.4.6);
     * otherwise nothing: no flush and no publish.
 
-    Each transition runs inside its own savepoint: a host whose write raises is rolled
-    back alone, logged with the host id and the redacted error, and left out of the
-    returned report, while the rest of the fleet is still classified. The candidate
-    SELECT itself is not guarded — a failed read raises so the scheduler records the
-    job's ``last_error`` and retries on the next tick.
+    Each transition runs inside its own savepoint and re-reads the host row under
+    ``FOR UPDATE`` before writing: a report or another transition that landed since the
+    candidate SELECT moved ``last_report_at`` or the status, so the transition is
+    skipped and logged instead of overwriting a decision taken on stale columns. A host
+    whose write raises is rolled back alone, logged with the host id and the redacted
+    error, and left out of the returned report, while the rest of the fleet is still
+    classified. The candidate SELECT itself is not guarded — a failed read raises so
+    the scheduler records the job's ``last_error`` and retries on the next tick.
     """
     moment = _reference_now(now)
     result = await session.execute(_CANDIDATE_SELECT)
@@ -320,38 +363,74 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepR
         status_before = host.status
         try:
             if age >= down_after:
+                threshold = reported_at + down_after
+                taken = False
                 async with session.begin_nested():
-                    await uptime.mark_down(
-                        session,
-                        host,
-                        _REASON_SILENCE,
-                        at=reported_at + down_after,
-                        now=moment,
+                    # A report landing between the candidate SELECT above and this
+                    # savepoint calls uptime.mark_up, which writes nothing while the
+                    # open interval is already ``up``, so without this locked re-read
+                    # the sweep would close that interval at the backdated threshold
+                    # and open a down interval for a host that has just reported.
+                    locked = await _locked_host_state(session, host_id)
+                    if (
+                        locked is not None
+                        and locked[0] is not None
+                        and _as_utc(locked[0]) == reported_at
+                        and locked[1] in (HostStatus.up.value, HostStatus.degraded.value)
+                    ):
+                        await uptime.mark_down(
+                            session,
+                            host,
+                            _REASON_SILENCE,
+                            at=threshold,
+                            now=moment,
+                        )
+                        await alerting.host_down(
+                            session,
+                            host,
+                            opened_at=threshold,
+                            now=moment,
+                        )
+                        taken = True
+                if taken:
+                    down.append(host_id)
+                    logger.info(
+                        "liveness transition: host_id=%s status=down age_seconds=%.3f "
+                        "interval_seconds=%s",
+                        host_id,
+                        age.total_seconds(),
+                        interval_seconds,
                     )
-                down.append(host_id)
-                logger.info(
-                    "liveness transition: host_id=%s status=down age_seconds=%.3f "
-                    "interval_seconds=%s",
-                    host_id,
-                    age.total_seconds(),
-                    interval_seconds,
-                )
+                else:
+                    _log_skipped(host_id)
             elif age > degraded_after and status_before == HostStatus.up.value:
                 since = reported_at + degraded_after
+                taken = False
                 async with session.begin_nested():
-                    host.status = HostStatus.degraded.value
-                    await session.flush()
-                # Published after the savepoint released: a change that rolled back is
-                # never announced to a browser.
-                _announce_degraded(host_id, since)
-                degraded.append(host_id)
-                logger.info(
-                    "liveness transition: host_id=%s status=degraded age_seconds=%.3f "
-                    "interval_seconds=%s",
-                    host_id,
-                    age.total_seconds(),
-                    interval_seconds,
-                )
+                    locked = await _locked_host_state(session, host_id)
+                    if (
+                        locked is not None
+                        and locked[0] is not None
+                        and _as_utc(locked[0]) == reported_at
+                        and locked[1] == HostStatus.up.value
+                    ):
+                        host.status = HostStatus.degraded.value
+                        await session.flush()
+                        taken = True
+                if taken:
+                    # Published after the savepoint released: a change that rolled back
+                    # is never announced to a browser.
+                    _announce_degraded(host_id, since)
+                    degraded.append(host_id)
+                    logger.info(
+                        "liveness transition: host_id=%s status=degraded age_seconds=%.3f "
+                        "interval_seconds=%s",
+                        host_id,
+                        age.total_seconds(),
+                        interval_seconds,
+                    )
+                else:
+                    _log_skipped(host_id)
         except Exception as error:
             failures += 1
             logger.warning(

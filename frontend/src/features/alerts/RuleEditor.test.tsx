@@ -35,6 +35,13 @@
  * the server's `422`, which lands on the field that owns it. The last cases
  * cover that path for both `details` shapes the backend's envelope can carry.
  *
+ * The edit-mode cases pin the stored target a threshold rule may carry: the
+ * API accepts and returns a target on any rule (plan 0.7.2, 0.7.3), so a `gt`
+ * rule that has one shows the field with its value and sends it back on the
+ * `PATCH` rather than overwriting it with `''`, clearing the field removes it,
+ * switching an `absent` rule with a target to `gt` keeps it on screen, and a
+ * newly created threshold rule still hides the field and sends `target: ''`.
+ *
  * Determinism (plan 0.14.2): each case installs its own fetch stub from
  * `test/render.tsx` and renders through `renderWithProviders`, so no query
  * cache, route entry or handler table outlives it; the stub builds a real
@@ -47,7 +54,11 @@ import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 
-import type { AlertRule, AlertRuleCreateRequest } from '../../api/types';
+import type {
+  AlertRule,
+  AlertRuleCreateRequest,
+  AlertRuleUpdateRequest,
+} from '../../api/types';
 import { createFetchStub, renderWithProviders } from '../../test/render';
 import type { FetchCall, FetchStubHandlers, StubResponse } from '../../test/render';
 import type { FetchStub } from '../../test/render';
@@ -61,8 +72,14 @@ import { RuleEditor } from './RuleEditor';
 const CREATE_HANDLER_KEY = 'POST /api/v1/alert-rules';
 const CREATE_PATH_PATTERN = '/api/v1/alert-rules';
 
-/** The dialog's accessible name in create mode: `Modal` names itself by its title. */
+/** The handler key and path pattern the edit endpoint answers on (plan 0.7.3). */
+const UPDATE_HANDLER_KEY = 'PATCH /api/v1/alert-rules/:id';
+const EDIT_RULE_PATH = '/api/v1/alert-rules/5';
+const ABSENT_RULE_PATH = '/api/v1/alert-rules/8';
+
+/** The dialog's accessible name in create and edit mode: `Modal` names itself by its title. */
 const CREATE_DIALOG_NAME = 'Create alert rule';
+const EDIT_DIALOG_NAME = 'Edit alert rule';
 
 /** The labels of the controls the cases drive, exactly as the fields render them. */
 const NAME_LABEL = 'Name';
@@ -93,6 +110,12 @@ const REPEAT_VALUE = '3600';
 
 /** The process or systemd unit an `absent` rule watches (plan 0.4.6). */
 const ABSENT_TARGET = 'nginx.service';
+
+/**
+ * The mount path a disk rule can carry as its target: the API accepts and
+ * stores a target on a threshold rule (plan 0.7.2, 0.7.3).
+ */
+const STORED_TARGET = '/var/lib/docker';
 
 /**
  * The field sentences the form shows for its three validation paths. Spelled
@@ -155,6 +178,36 @@ const SAVED_RULE: AlertRule = {
 const SERVER_THRESHOLD_SENTENCE = 'must be between 0 and 100';
 
 /**
+ * A `gt` rule carrying a target the API accepted and stored — the seeded disk
+ * rule's mount path (plan 0.7.2, 0.7.3).
+ */
+const DISK_RULE_WITH_TARGET: AlertRule = {
+  ...SAVED_RULE,
+  id: 5,
+  name: 'Disk /var/lib/docker above 80%',
+  metric: 'disk.used_percent',
+  comparison: 'gt',
+  threshold: 80,
+  target: STORED_TARGET,
+  channels: [],
+  channel_config: null,
+};
+
+/** An `absent` rule watching a process, carrying its rule-level target (plan 0.4.6). */
+const ABSENT_RULE: AlertRule = {
+  ...SAVED_RULE,
+  id: 8,
+  name: 'nginx running',
+  metric: 'process.present',
+  comparison: 'absent',
+  threshold: null,
+  unit: '',
+  target: ABSENT_TARGET,
+  channels: [],
+  channel_config: null,
+};
+
+/**
  * The two `details` shapes a `422` can carry. This API's envelope types
  * `details` as a record (`{"error": {"code", "message", "details"}}`), so
  * FastAPI's entry list arrives nested under `detail` rather than as the detail
@@ -208,17 +261,47 @@ function created(call: FetchCall): StubResponse {
 /** The handler table a case uses when the save is expected to succeed. */
 const CREATED_HANDLERS: FetchStubHandlers = { [CREATE_HANDLER_KEY]: created };
 
+/** Answers `PATCH /api/v1/alert-rules/{id}` with the rule the request body describes. */
+function updated(call: FetchCall): StubResponse {
+  const patch = call.body as AlertRuleUpdateRequest;
+  const rule: AlertRule = {
+    ...SAVED_RULE,
+    name: patch.name ?? SAVED_RULE.name,
+    metric: patch.metric ?? SAVED_RULE.metric,
+    comparison: patch.comparison ?? SAVED_RULE.comparison,
+    threshold: patch.threshold === undefined ? SAVED_RULE.threshold : patch.threshold,
+    unit: patch.unit ?? SAVED_RULE.unit,
+    target: patch.target ?? SAVED_RULE.target,
+    consecutive_breaches: patch.consecutive_breaches ?? SAVED_RULE.consecutive_breaches,
+    severity: patch.severity ?? SAVED_RULE.severity,
+    channels: patch.channels ?? SAVED_RULE.channels,
+    channel_config:
+      patch.channel_config === undefined ? SAVED_RULE.channel_config : patch.channel_config,
+    repeat_interval_seconds:
+      patch.repeat_interval_seconds ?? SAVED_RULE.repeat_interval_seconds,
+    enabled: patch.enabled ?? SAVED_RULE.enabled,
+  };
+  return { body: { rule } };
+}
+
+/** The handler table a case uses when an edit is expected to succeed. */
+const EDITED_HANDLERS: FetchStubHandlers = { [UPDATE_HANDLER_KEY]: updated };
+
 /**
- * Renders the editor in create mode over `handlers`: the create endpoint by
- * default, and an empty handler map for the cases whose whole point is that no
- * request is made — there, an accidental request is recorded and throws.
+ * Renders the editor over `handlers`: the create endpoint by default, and an
+ * empty handler map for the cases whose whole point is that no request is made
+ * — there, an accidental request is recorded and throws. `rule` opens the dialog
+ * in edit mode on that rule; `null` keeps it in create mode.
  */
-function mountEditor(handlers: FetchStubHandlers = CREATED_HANDLERS): EditorHarness {
+function mountEditor(
+  handlers: FetchStubHandlers = CREATED_HANDLERS,
+  rule: AlertRule | null = null,
+): EditorHarness {
   const stub = createFetchStub(handlers);
   stub.install();
   const onSaved = vi.fn<SavedCallback>();
   const onClose = vi.fn<CloseCallback>();
-  renderWithProviders(<RuleEditor open onClose={onClose} onSaved={onSaved} />);
+  renderWithProviders(<RuleEditor open rule={rule} onClose={onClose} onSaved={onSaved} />);
   return { stub, onSaved, onClose };
 }
 
@@ -377,6 +460,22 @@ describe('RuleEditor: an accepted rule is sent with its validated payload', () =
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('creates a threshold rule with no target: the field stays hidden and target is empty', async () => {
+    const { stub, onSaved } = mountEditor();
+
+    fillValidFields(CHANNEL_SLACK);
+    expect(screen.queryByLabelText(TARGET_LABEL)).toBeNull();
+    save();
+
+    await waitFor(() => {
+      expect(onSaved).toHaveBeenCalledTimes(1);
+    });
+
+    const calls = stub.callsFor('POST', CREATE_PATH_PATTERN);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.body).toMatchObject({ comparison: COMPARISON_GT, target: '' });
+  });
+
   it.each(REFUSED_RECIPIENTS)(
     'refuses the malformed recipient %s in the browser and sends no request',
     async (recipient) => {
@@ -394,6 +493,103 @@ describe('RuleEditor: an accepted rule is sent with its validated payload', () =
       expect(onClose).not.toHaveBeenCalled();
     },
   );
+});
+
+/* ============================================================================
+ * A stored target on a threshold rule survives an edit
+ * ========================================================================== */
+
+describe('RuleEditor: editing a rule that carries a stored target', () => {
+  it('shows the threshold rule’s stored target and patches it back unchanged', async () => {
+    const { stub, onSaved, onClose } = mountEditor(EDITED_HANDLERS, DISK_RULE_WITH_TARGET);
+
+    expect(screen.getByRole('dialog', { name: EDIT_DIALOG_NAME })).toBeInTheDocument();
+    const target = screen.getByLabelText(TARGET_LABEL);
+    expect(target).toHaveValue(STORED_TARGET);
+    // Only an `absent` rule requires a target (plan 0.7.2).
+    expect(target).not.toBeRequired();
+
+    save();
+
+    await waitFor(() => {
+      expect(onSaved).toHaveBeenCalledTimes(1);
+    });
+
+    const calls = stub.callsFor('PATCH', EDIT_RULE_PATH);
+    expect(calls).toHaveLength(1);
+    expect(stub.calls).toHaveLength(1);
+    // The whole patch: the stored target plus every unchanged field.
+    expect(calls[0]?.body).toEqual({
+      name: DISK_RULE_WITH_TARGET.name,
+      metric: 'disk.used_percent',
+      comparison: COMPARISON_GT,
+      threshold: 80,
+      unit: '%',
+      target: STORED_TARGET,
+      consecutive_breaches: 2,
+      severity: SEVERITY_VALUE,
+      channels: [],
+      channel_config: null,
+      repeat_interval_seconds: 3600,
+      enabled: true,
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('patches an empty target when the operator clears the stored one', async () => {
+    const { stub, onSaved } = mountEditor(EDITED_HANDLERS, DISK_RULE_WITH_TARGET);
+
+    setField(TARGET_LABEL, '');
+    save();
+
+    await waitFor(() => {
+      expect(onSaved).toHaveBeenCalledTimes(1);
+    });
+
+    const calls = stub.callsFor('PATCH', EDIT_RULE_PATH);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.body).toMatchObject({
+      comparison: COMPARISON_GT,
+      threshold: 80,
+      target: '',
+    });
+  });
+
+  it('keeps a carried target visible and sends it when an absent rule becomes greater-than', async () => {
+    const { stub, onSaved } = mountEditor(EDITED_HANDLERS, ABSENT_RULE);
+
+    setField(COMPARISON_LABEL, COMPARISON_GT);
+
+    // Switching to a threshold comparison keeps the target on screen rather
+    // than hiding it while the payload still carries it.
+    const target = screen.getByLabelText(TARGET_LABEL);
+    expect(target).toHaveValue(ABSENT_TARGET);
+    expect(target).not.toBeRequired();
+
+    setField(THRESHOLD_LABEL, THRESHOLD_VALUE);
+    save();
+
+    await waitFor(() => {
+      expect(onSaved).toHaveBeenCalledTimes(1);
+    });
+
+    const calls = stub.callsFor('PATCH', ABSENT_RULE_PATH);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.body).toEqual({
+      name: ABSENT_RULE.name,
+      metric: PROCESS_METRIC,
+      comparison: COMPARISON_GT,
+      threshold: 90,
+      unit: '',
+      target: ABSENT_TARGET,
+      consecutive_breaches: 2,
+      severity: SEVERITY_VALUE,
+      channels: [],
+      channel_config: null,
+      repeat_interval_seconds: 3600,
+      enabled: true,
+    });
+  });
 });
 
 /* ============================================================================

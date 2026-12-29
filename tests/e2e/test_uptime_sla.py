@@ -152,10 +152,10 @@ def test_stopping_and_restarting_an_agent_opens_and_closes_the_down_interval(
     assert row["availability_percent"] < 100.0, (
         f"availability is {row['availability_percent']} after a recorded down interval"
     )
-    assert row["incident_count"] == 0, (
-        f"the SLA report counts {row['incident_count']} alert instances for a host that "
-        "breached no rule: incident_count is the alert-instance count the published "
-        "SlaHostReport documents, and this host only went silent"
+    assert row["incident_count"] == 1, (
+        f"the SLA report counts {row['incident_count']} incidents for one silence: plan "
+        '0.10.2 row 9 requires "one incident" — the synthetic host_down alert instance '
+        "the liveness sweep opens for the silence"
     )
     assert row["meets_target"] is False, (
         f"a host below {SLA_TARGET}% is reported as meeting the target"
@@ -167,8 +167,9 @@ def test_stopping_and_restarting_an_agent_opens_and_closes_the_down_interval(
     fleet = report["fleet"]
     assert fleet["host_count"] >= 1, f"the fleet summary counts {fleet['host_count']} hosts"
 
-    # The one incident the row asks for is the availability one: one host_down when the
-    # silence was declared and one host_up when reports resumed, with its start and end.
+    # The one incident the row asks for is the synthetic host_down alert instance the
+    # liveness sweep opened for the silence; the timeline also carries its
+    # alert_firing/alert_resolved events beside the host_down/host_up interval boundaries.
     timeline = _incidents(admin, agent.host_id)
     kinds = [row_["kind"] for row_ in timeline]
     down_rows = [row_ for row_ in timeline if row_["kind"] == "host_down"]

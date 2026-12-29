@@ -22,6 +22,7 @@ import {
   chartColors,
   colors,
   fontSizes,
+  fontWeights,
   fonts,
   lineHeight,
   radii,
@@ -168,6 +169,8 @@ describe('theme tokens', () => {
         ['--fv-text-xl', fontSizes.xl],
         ['--fv-leading-tight', String(lineHeight.tight)],
         ['--fv-leading-normal', String(lineHeight.normal)],
+        ['--fv-font-weight-regular', String(fontWeights.regular)],
+        ['--fv-font-weight-semibold', String(fontWeights.semibold)],
         ['--fv-radius-sm', radii.sm],
         ['--fv-radius-md', radii.md],
         ['--fv-radius-lg', radii.lg],
@@ -192,18 +195,19 @@ describe('theme tokens', () => {
     });
 
     /**
-     * The `styles/tokens.css` header records, as a table, the five tokens that
-     * extend AAP 0.6.3 with a value and a contrast rationale, and that table is
-     * the design record for the extension in the CSS half. The table and the
+     * The `styles/tokens.css` header records, as a table, the seven tokens that
+     * extend AAP 0.6.3 with a value and a rationale, and that table is the
+     * design record for the extension in the CSS half. The table and the
      * declarations it describes are two statements of the same values, so they
      * cannot drift: the recorded value of every row must equal the value the
      * file declares for that custom property and the value exported here, and
-     * the table must name exactly those five tokens and nothing else. The
+     * the table must name exactly those seven tokens and nothing else. The
      * record is comment text, so it is read from the block comments directly —
      * `tokenDeclarations` strips them, and a lookup must see the record, never
-     * the declarations.
+     * the declarations. A font weight carries no contrast ratio, so its
+     * rationale names the unitless weight and where it is drawn.
      */
-    it('records the five tokens that extend AAP 0.6.3 with the values both halves declare', () => {
+    it('records the seven tokens that extend AAP 0.6.3 with the values both halves declare', () => {
       const blockComments = tokensCss.match(/\/\*[\s\S]*?\*\//g) ?? [];
       const recordRow =
         /^[ \t]*\*[ \t]{4}(--fv-[a-z0-9-]+)[ \t]{2,}(\S+)[ \t]{2,}(theme\.[A-Za-z.]+)[ \t]{2,}(\S.*)$/gm;
@@ -235,6 +239,14 @@ describe('theme tokens', () => {
         },
         '--fv-color-link': { value: colors.link, themeKey: 'theme.colors.link' },
         '--fv-border-width': { value: borderWidth, themeKey: 'theme.borderWidth' },
+        '--fv-font-weight-regular': {
+          value: String(fontWeights.regular),
+          themeKey: 'theme.fontWeights.regular',
+        },
+        '--fv-font-weight-semibold': {
+          value: String(fontWeights.semibold),
+          themeKey: 'theme.fontWeights.semibold',
+        },
       } as const;
 
       expect([...record.keys()].sort()).toEqual(Object.keys(extension).sort());

@@ -1,13 +1,18 @@
 /**
  * Host agent tokens — the admin-only `/settings` screen's token panel
  * (plan 0.7.5 "host tokens (last four, created, revoked) … actions: rotate
- * token", plan 0.7.1 `features/settings/*`, plan 0.11.1).
+ * token, disable host", plan 0.7.1 `features/settings/*`, plan 0.11.1).
  *
- * The panel lists every registered host and rotates its agent token through
- * `POST /api/v1/hosts/{id}/token` (`useRotateHostToken`, admin only, plan
- * 0.7.3). Rotation is the one action here, and it is always confirmed: the new
- * token invalidates the host's current credential at its next request
- * (plan 0.4.2), so an unconfirmed click could silently strand a host.
+ * The panel lists every registered host with its agent token's metadata,
+ * rotates its token through `POST /api/v1/hosts/{id}/token` (`useRotateHostToken`,
+ * admin only, plan 0.7.3) and offers the screen's host lifecycle action —
+ * disable or re-enable the host through `PATCH /api/v1/hosts/{id}` with
+ * `{disabled}` (`useUpdateHost`, admin only, plan 0.7.3) — so plan 0.7.5's
+ * "rotate token, disable host" pair is reachable from the one panel that owns
+ * the host credential. Both actions are always confirmed first: the new token
+ * invalidates the host's current credential at its next request (plan 0.4.2),
+ * and a disabled host's agent is refused at authentication until it is
+ * re-enabled, so an unconfirmed click could silently strand a host.
  *
  * Three rules hold over the whole file:
  *
@@ -18,16 +23,21 @@
  *   never stored in the TanStack Query cache, never logged, never copied to
  *   the clipboard and never included in a `Toast` message or an error string
  *   (plan 0.14.1). Nothing here offers clipboard access.
- * - **Token metadata has no API.** Plan 0.7.5 asks this panel for each token's
- *   last four, created and revoked values, and plan 0.7.2 stores them on
- *   `host_tokens`, but plan 0.7.3's `GET /api/v1/hosts` carries no token
- *   metadata and there is no token-listing endpoint. The three columns stay
- *   and say `not exposed by the API` with a tooltip naming the gap, rather
- *   than fabricating a value or extending another folder's declaration.
- * - **Only rotation is offered.** Host creation, enable/disable and deletion
- *   appear in plan 0.7.5's Settings row but belong to other panels of that
- *   screen; this panel owns agent credentials only and has no lifecycle
- *   control for a host.
+ * - **The token columns show the host's own metadata.** Plan 0.7.5 asks this
+ *   panel for each token's last four, created and revoked values, and plan 0.7.2
+ *   stores them on `host_tokens`. `HostSummary` publishes the stored
+ *   `last_four` and the row's `created_at`/`revoked_at` as additive members of
+ *   `GET /api/v1/hosts` (plan 0.7.3; docs/api.md "Additive contract members"),
+ *   so the three columns render those values and an em dash where the host has
+ *   no token row. The argon2id digest is a member of no response, so nothing
+ *   here can show it.
+ * - **Every action is admin-gated by the screen, and composed from the
+ *   primitives.** `SettingsPage` wraps the whole page — this panel included — in
+ *   `RoleGate required="admin"`, and both routes enforce the same role
+ *   server-side, so the panel adds no gate of its own and takes no props. Plan
+ *   0.7.5's Settings actions are create user, rotate token and disable host:
+ *   the user action belongs to the screen's users panel, and this panel owns
+ *   the credential and its enablement only.
  *
  * Every value below comes from `theme.ts`; this file writes no colour, length,
  * radius, shadow or font literal of its own (plan 0.6.5), and the only
@@ -40,7 +50,7 @@ import { useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
 
 import { ApiRequestError } from '../../api/client';
-import { useHosts, useRotateHostToken } from '../../api/queries';
+import { useHosts, useRotateHostToken, useUpdateHost } from '../../api/queries';
 import type { HostSummary } from '../../api/types';
 import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
@@ -49,7 +59,7 @@ import { ConfirmDialog } from '../../components/ui/Modal';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import { Toast } from '../../components/ui/Toast';
-import { borderWidth, colors, fonts, fontSizes, lineHeight, radii, space } from '../../theme';
+import { borderWidth, colors, fonts, fontSizes, fontWeights, lineHeight, radii, space } from '../../theme';
 
 /* ============================================================================
  * Wording
@@ -67,22 +77,24 @@ const TABLE_CAPTION = 'Registered hosts and their agent tokens';
 const EMPTY_FLEET_MESSAGE = 'No hosts registered yet.';
 
 /**
- * The text every token-metadata column falls back to when the declared
- * `HostSummary` carries no such field (plan 0.7.3 exposes none). Exported so a
- * test can assert the gap is rendered rather than silently blank.
+ * What a token-metadata cell shows when the host has no `host_tokens` row
+ * (`HostSummary` carries the trio as `null` then, plan 0.7.2, docs/api.md).
+ * Exported so a test can assert the placeholder is rendered rather than a
+ * silently blank cell. An em dash is punctuation, not a design value.
  */
-export const NOT_EXPOSED = 'not exposed by the API';
+export const MISSING_TOKEN_VALUE = '—';
 
 /**
- * Tooltips per token column, citing plan 0.7.5 (which lists the value) against
- * plan 0.7.3 (which exposes no endpoint carrying it).
+ * The revocation column's value for a live token: `host_tokens.revoked_at` is
+ * `null` until a revocation sets it, and creation and rotation both leave it
+ * `null` (plan 0.4.2), so an empty-looking cell would read as a missing value.
  */
-const LAST_FOUR_TITLE =
-  "Plan 0.7.5 lists the token's last four here, but plan 0.7.3's GET /api/v1/hosts carries no token metadata and there is no token-listing endpoint.";
-const CREATED_TITLE =
-  "Plan 0.7.5 lists when the token was created here, but plan 0.7.3's GET /api/v1/hosts carries no token metadata and there is no token-listing endpoint.";
-const REVOKED_TITLE =
-  "Plan 0.7.5 lists when the token was revoked here, but plan 0.7.3's GET /api/v1/hosts carries no token metadata and there is no token-listing endpoint.";
+export const NOT_REVOKED = 'not revoked';
+
+/** Column headers of the three token-metadata columns (plan 0.7.5). */
+const LAST_FOUR_HEADER = 'Token last four';
+const CREATED_HEADER = 'Token created';
+const REVOKED_HEADER = 'Token revoked';
 
 /**
  * Honesty sentence above the table: a host with an unknown token is fixed by
@@ -117,15 +129,31 @@ const ROTATE_ACCESSIBLE_PREFIX = 'Rotate the agent token for';
 const CONFIRM_TITLE_PREFIX = 'Rotate the agent token for';
 const CONFIRM_LABEL = 'Rotate token';
 
-/** Why a row's rotate control is unavailable while a rotation is in flight. */
+/** The host lifecycle action's labels, one per direction (plan 0.7.5). */
+const DISABLE_LABEL = 'Disable host';
+const DISABLE_ACCESSIBLE_PREFIX = 'Disable the host';
+const ENABLE_LABEL = 'Enable host';
+const ENABLE_ACCESSIBLE_PREFIX = 'Enable the host';
+
+/** Confirmation copy of the lifecycle action; the dialog title names the host. */
+const DISABLE_TITLE_PREFIX = 'Disable the host';
+const ENABLE_TITLE_PREFIX = 'Enable the host';
+const DISABLE_CONFIRM_LABEL = 'Disable host';
+const ENABLE_CONFIRM_LABEL = 'Enable host';
+
+/** Why a row's controls are unavailable while a request is in flight. */
 const ROTATE_PENDING_REASON = "Rotating this host's token…";
-const OTHER_ROTATION_REASON = "Another host's token is being rotated.";
+const LIFECYCLE_PENDING_REASON = "Changing this host's status…";
+const OTHER_HOST_BUSY_REASON = "Another host's settings are being changed.";
 
 /** Success toast wording; it names the host and never the token. */
 const ROTATED_PREFIX = 'Token rotated for';
+const DISABLED_PREFIX = 'Host disabled:';
+const ENABLED_PREFIX = 'Host enabled:';
 
-/** Fallback sentence when the server's error carries no message. */
+/** Fallback sentences when the server's error carries no message. */
 const UNEXPECTED_ROTATE_ERROR = 'The agent token could not be rotated. Try again.';
+const UNEXPECTED_LIFECYCLE_ERROR = 'The host could not be updated. Try again.';
 
 /* ============================================================================
  * Styles — `theme.ts` tokens only (plan 0.6.5)
@@ -203,7 +231,7 @@ const REVEAL_WARNING_STYLE: CSSProperties = {
   color: colors.warningText,
   fontFamily: fonts.body,
   fontSize: fontSizes.sm,
-  fontWeight: 600,
+  fontWeight: fontWeights.semibold,
   lineHeight: lineHeight.normal,
   overflowWrap: 'break-word',
   minWidth: 0,
@@ -218,12 +246,43 @@ const REVEAL_ACTIONS_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
-/** The fallback cell's muted text, so an absent API value reads as a gap. */
-const NOT_EXPOSED_STYLE: CSSProperties = {
+/**
+ * A token-metadata cell whose value is absent: the muted placeholder, so an
+ * empty cell reads as a stated gap rather than as a rendering fault.
+ */
+const MISSING_VALUE_STYLE: CSSProperties = {
   color: colors.textMuted,
   fontFamily: fonts.body,
   fontSize: fontSizes.sm,
   lineHeight: lineHeight.normal,
+};
+
+/** The token's last four characters: four characters read as a code fragment. */
+const TOKEN_FRAGMENT_STYLE: CSSProperties = {
+  color: colors.text,
+  fontFamily: fonts.mono,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+};
+
+/** A formatted timestamp cell: ordinary body text. */
+const TIMESTAMP_STYLE: CSSProperties = {
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+};
+
+/**
+ * The row's action buttons. They wrap instead of widening the table, so a narrow
+ * viewport scrolls the table region once rather than clipping a control.
+ */
+const ROW_ACTIONS_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: space[2],
+  minWidth: 0,
 };
 
 /** Paths and modes inside prose and the confirmation body. */
@@ -247,11 +306,39 @@ interface RevealedToken {
 }
 
 /** The outcome a `Toast` reports; it never carries any part of a token. */
-interface RotationFeedback {
-  /** Toast tone: `success` for a completed rotation, `error` for a failed one. */
+interface ActionFeedback {
+  /** Toast tone: `success` for a completed action, `error` for a failed one. */
   tone: 'success' | 'error';
   /** The sentence rendered by the toast. */
   message: string;
+}
+
+/**
+ * The action a confirmation dialog is open for. `rotate` replaces the host's
+ * credential; `disable` and `enable` move its status through
+ * `PATCH /hosts/{id}` (`{disabled}`), which the same dialog confirms for the
+ * same reason: both change what the host's agent may do at its next request.
+ */
+type PendingActionKind = 'rotate' | 'disable' | 'enable';
+
+/** The host and the action the open confirmation dialog belongs to. */
+interface OpenConfirmation {
+  /** Which confirmed action the dialog asks about. */
+  kind: PendingActionKind;
+  /** The host the action targets; named in the dialog and its consequence. */
+  host: HostSummary;
+}
+
+/**
+ * The write currently in flight, whichever mutation issued it: the kind names
+ * the action so the reason each row's controls are disabled names the right one,
+ * and the host id keeps the row being changed distinguishable from its siblings.
+ */
+interface BusyMutation {
+  /** Which write is in flight: a rotation or a lifecycle change. */
+  kind: 'rotate' | 'update';
+  /** Id of the host the write targets. */
+  hostId: string;
 }
 
 /**
@@ -269,7 +356,7 @@ function queryFailureMessage(error: ApiRequestError | null): string | undefined 
 }
 
 /**
- * The sentence the failure toast shows for a refused or unreachable rotation.
+ * The sentence the failure toast shows for a refused or unreachable write.
  *
  * The server's own message is kept when it carries one (plan 0.7.5: an
  * unreachable host or an expired session reads as what happened), and a `429`
@@ -279,18 +366,41 @@ function queryFailureMessage(error: ApiRequestError | null): string | undefined 
  * a message and details only (plan 0.7.3), and this panel never puts a token
  * into a request body or a URL.
  */
-function rotateFailureMessage(error: unknown): string {
+function mutationFailureMessage(error: unknown, fallback: string): string {
   if (!(error instanceof ApiRequestError)) {
-    return UNEXPECTED_ROTATE_ERROR;
+    return fallback;
   }
   const message = error.message.trim();
-  const base = message === '' ? UNEXPECTED_ROTATE_ERROR : message;
+  const base = message === '' ? fallback : message;
   const wait = error.retryAfterSeconds;
   if (wait === null || wait <= 0) {
     return base;
   }
   const unit = wait === 1 ? 'second' : 'seconds';
   return `${base} Try again in ${wait} ${unit}.`;
+}
+
+/** The locale timestamp format the users panel also uses (plan 0.7.5). */
+const TIMESTAMP_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+/**
+ * A timestamp as the operator's locale writes it, or the raw string when it
+ * names no instant: a malformed timestamp still shows something an operator can
+ * read rather than "Invalid Date".
+ */
+function formatTimestamp(value: string): string {
+  const milliseconds = Date.parse(value);
+  if (Number.isNaN(milliseconds)) {
+    return value;
+  }
+  return TIMESTAMP_FORMATTER.format(milliseconds);
 }
 
 /**
@@ -300,71 +410,166 @@ function rotateFailureMessage(error: unknown): string {
 function agentVersionLabel(host: HostSummary): string {
   const version = host.agent_version;
   if (version === null || version.trim() === '') {
-    return '—';
+    return MISSING_TOKEN_VALUE;
   }
   return version;
+}
+
+/**
+ * A token's last four characters, or the placeholder when the host has no
+ * `host_tokens` row (`HostSummary` carries the trio as `null` then).
+ */
+function tokenLastFourLabel(host: HostSummary): string {
+  const lastFour = host.token_last_four;
+  if (lastFour === null || lastFour.trim() === '') {
+    return MISSING_TOKEN_VALUE;
+  }
+  return lastFour;
+}
+
+/** The instant a host's current token was created, formatted, or the placeholder. */
+function tokenCreatedLabel(host: HostSummary): string {
+  const createdAt = host.token_created_at;
+  if (createdAt === null || createdAt.trim() === '') {
+    return MISSING_TOKEN_VALUE;
+  }
+  return formatTimestamp(createdAt);
+}
+
+/**
+ * Whether the host carries token metadata at all: a host with no
+ * `host_tokens` row reads `null` for all three members (docs/api.md), so the
+ * trio is present together or absent together.
+ */
+function hasTokenMetadata(host: HostSummary): boolean {
+  return (
+    host.token_last_four !== null ||
+    host.token_created_at !== null ||
+    host.token_revoked_at !== null
+  );
+}
+
+/**
+ * The instant a host's token was revoked, formatted; a live token reads
+ * `not revoked` rather than a blank cell (`host_tokens.revoked_at` is `null`
+ * until a revocation sets it, plan 0.4.2). A host with no token row at all has
+ * nothing to call live, so it reads the placeholder instead.
+ */
+function tokenRevokedLabel(host: HostSummary): string {
+  const revokedAt = host.token_revoked_at;
+  if (revokedAt !== null && revokedAt.trim() !== '') {
+    return formatTimestamp(revokedAt);
+  }
+  if (!hasTokenMetadata(host)) {
+    return MISSING_TOKEN_VALUE;
+  }
+  return NOT_REVOKED;
+}
+
+/** Whether the host stands disabled and its row therefore offers `Enable host`. */
+function isDisabled(host: HostSummary): boolean {
+  return host.status === 'disabled';
 }
 
 /* ============================================================================
  * Cells and actions
  * ========================================================================== */
 
-/** Props of {@link NotExposedCell}: the gap this cell reports and its tooltip. */
-interface NotExposedCellProps {
-  /** Tooltip citing plan 0.7.3 against plan 0.7.5 for this column. */
-  title: string;
+/** Props of {@link TokenMetadataCell}: one token-metadata value and its style. */
+interface TokenMetadataCellProps {
+  /** The rendered text: the value or the placeholder. */
+  text: string;
+  /** The token style this value is drawn in. */
+  style: CSSProperties;
+  /** The ISO instant behind a timestamp cell, or `null` for a text cell. */
+  dateTime: string | null;
 }
 
 /**
- * The text of a token-metadata column no API answers. The declared
- * `HostSummary` has no field for it (plan 0.7.3), so the cell states the gap
- * rather than fabricating a value, and the tooltip carries the reason.
+ * A token-metadata cell's content: the formatted value in its style, or the
+ * muted placeholder when the host has no value to show. `dateTime` carries the
+ * machine-readable instant beside the operator's formatted one when the cell
+ * holds a timestamp (plan 0.7.5: the value the operator sees is the value the
+ * API holds).
  */
-function NotExposedCell({ title }: NotExposedCellProps): ReactElement {
+function TokenMetadataCell({ text, style, dateTime }: TokenMetadataCellProps): ReactElement {
+  if (dateTime === null) {
+    return <span style={style}>{text}</span>;
+  }
   return (
-    <span title={title} style={NOT_EXPOSED_STYLE}>
-      {NOT_EXPOSED}
-    </span>
+    <time dateTime={dateTime} style={style}>
+      {text}
+    </time>
   );
 }
 
-/** Props of {@link RotateAction}: one row's rotate control. */
-interface RotateActionProps {
+/** Why a row's controls are unavailable, or `undefined` when they are live. */
+function busyReason(busy: BusyMutation | null, host: HostSummary): string | undefined {
+  if (busy === null) {
+    return undefined;
+  }
+  if (busy.hostId !== host.id) {
+    return OTHER_HOST_BUSY_REASON;
+  }
+  return busy.kind === 'rotate' ? ROTATE_PENDING_REASON : LIFECYCLE_PENDING_REASON;
+}
+
+/** Props of {@link RowActions}: one row's rotate and lifecycle controls. */
+interface RowActionsProps {
   /** The host this row belongs to. */
   host: HostSummary;
-  /** Id of the host whose rotation is in flight, or `null` when none is. */
-  pendingHostId: string | null;
-  /** Opens the confirmation dialog for a host; the request is never sent from here. */
+  /** The write in flight, or `null` when none is. */
+  busy: BusyMutation | null;
+  /** Opens the confirmation dialog for a rotation; the request is never sent from here. */
   onRotate: (host: HostSummary) => void;
+  /** Opens the confirmation dialog for disabling or enabling the host. */
+  onToggleLifecycle: (host: HostSummary) => void;
 }
 
 /**
- * One row's rotate control. The button only opens the confirmation: rotation
- * replaces the credential the host is using, so `ConfirmDialog` is the single
- * path to the request (plan 0.6.2). While a rotation is in flight the control
- * is disabled with the reason spelled out through `Button`'s `disabledReason`.
+ * One row's controls. Each button only opens the confirmation — rotation
+ * replaces the credential the host is using and disabling stops the host's
+ * agent from being accepted, so `ConfirmDialog` is the single path to either
+ * request (plan 0.6.2) — and both are disabled with the reason spelled out
+ * through `Button`'s `disabledReason` while any write is in flight.
+ *
+ * The lifecycle control follows the host's status: a host that stands
+ * `disabled` offers `Enable host`, every other host offers `Disable host`. The
+ * status badge beside it is the server's answer after the write invalidates the
+ * fleet list, never an optimistic local guess (plan 0.14.1).
  */
-function RotateAction({ host, pendingHostId, onRotate }: RotateActionProps): ReactElement {
-  const rowPending = pendingHostId === host.id;
-  const otherPending = pendingHostId !== null && !rowPending;
-  let disabledReason: string | undefined;
-  if (rowPending) {
-    disabledReason = ROTATE_PENDING_REASON;
-  } else if (otherPending) {
-    disabledReason = OTHER_ROTATION_REASON;
-  }
+function RowActions({ host, busy, onRotate, onToggleLifecycle }: RowActionsProps): ReactElement {
+  const disabledReason = busyReason(busy, host);
+  const hostDisabled = isDisabled(host);
   return (
-    <Button
-      variant="secondary"
-      size="sm"
-      disabledReason={disabledReason}
-      aria-label={`${ROTATE_ACCESSIBLE_PREFIX} ${host.name}`}
-      onClick={() => {
-        onRotate(host);
-      }}
-    >
-      {ROTATE_LABEL}
-    </Button>
+    <div style={ROW_ACTIONS_STYLE}>
+      <Button
+        variant="secondary"
+        size="sm"
+        disabledReason={disabledReason}
+        aria-label={`${ROTATE_ACCESSIBLE_PREFIX} ${host.name}`}
+        onClick={() => {
+          onRotate(host);
+        }}
+      >
+        {ROTATE_LABEL}
+      </Button>
+      <Button
+        variant={hostDisabled ? 'secondary' : 'danger'}
+        size="sm"
+        disabledReason={disabledReason}
+        aria-label={
+          hostDisabled
+            ? `${ENABLE_ACCESSIBLE_PREFIX} ${host.name}`
+            : `${DISABLE_ACCESSIBLE_PREFIX} ${host.name}`
+        }
+        onClick={() => {
+          onToggleLifecycle(host);
+        }}
+      >
+        {hostDisabled ? ENABLE_LABEL : DISABLE_LABEL}
+      </Button>
+    </div>
   );
 }
 
@@ -378,14 +583,16 @@ function RotateAction({ host, pendingHostId, onRotate }: RotateActionProps): Rea
  */
 type HostsQuery = ReturnType<typeof useHosts>;
 
-/** Props of {@link HostTokensTable}: the fleet query and the rotate path. */
+/** Props of {@link HostTokensTable}: the fleet query and the row-action paths. */
 interface HostTokensTableProps {
   /** The live query result for `GET /api/v1/hosts`. */
   query: HostsQuery;
-  /** Id of the host whose rotation is in flight, or `null` when none is. */
-  pendingHostId: string | null;
-  /** Opens the confirmation dialog for a host. */
+  /** The write in flight, or `null` when none is. */
+  busy: BusyMutation | null;
+  /** Opens the confirmation dialog for a rotation. */
   onRotate: (host: HostSummary) => void;
+  /** Opens the confirmation dialog for disabling or enabling a host. */
+  onToggleLifecycle: (host: HostSummary) => void;
 }
 
 /**
@@ -403,7 +610,12 @@ interface HostTokensTableProps {
  * earlier success leaves the previous rows in `data` while setting `isError`,
  * and the operator has to see the failure instead of stale hosts.
  */
-function HostTokensTable({ query, pendingHostId, onRotate }: HostTokensTableProps): ReactElement {
+function HostTokensTable({
+  query,
+  busy,
+  onRotate,
+  onToggleLifecycle,
+}: HostTokensTableProps): ReactElement {
   if (query.isError) {
     return (
       <StateMessage
@@ -438,28 +650,51 @@ function HostTokensTable({ query, pendingHostId, onRotate }: HostTokensTableProp
         },
         {
           key: 'token-last-four',
-          header: 'Token last four',
-          render: () => <NotExposedCell title={LAST_FOUR_TITLE} />,
+          header: LAST_FOUR_HEADER,
+          render: (host) => (
+            <TokenMetadataCell
+              text={tokenLastFourLabel(host)}
+              style={hasTokenMetadata(host) ? TOKEN_FRAGMENT_STYLE : MISSING_VALUE_STYLE}
+              dateTime={null}
+            />
+          ),
         },
         {
           key: 'token-created',
-          header: 'Token created',
-          render: () => <NotExposedCell title={CREATED_TITLE} />,
+          header: CREATED_HEADER,
+          render: (host) => (
+            <TokenMetadataCell
+              text={tokenCreatedLabel(host)}
+              style={host.token_created_at === null ? MISSING_VALUE_STYLE : TIMESTAMP_STYLE}
+              dateTime={host.token_created_at}
+            />
+          ),
         },
         {
           key: 'token-revoked',
-          header: 'Token revoked',
-          render: () => <NotExposedCell title={REVOKED_TITLE} />,
+          header: REVOKED_HEADER,
+          render: (host) => (
+            <TokenMetadataCell
+              text={tokenRevokedLabel(host)}
+              style={host.token_revoked_at === null ? MISSING_VALUE_STYLE : TIMESTAMP_STYLE}
+              dateTime={host.token_revoked_at}
+            />
+          ),
         },
         {
-          // Rotation is the only host-mutating action in this panel. Host
-          // creation, enable/disable (`PATCH /hosts/{id}`) and deletion appear
-          // in plan 0.7.5's Settings row but belong to other panels of the
-          // screen; this panel owns agent credentials only.
+          // Plan 0.7.5 gives the Settings screen three actions: create user,
+          // rotate token and disable host. The credential and its enablement
+          // are the two host-scoped ones and live here; create user belongs to
+          // the screen's users panel.
           key: 'actions',
           header: 'Actions',
           render: (host) => (
-            <RotateAction host={host} pendingHostId={pendingHostId} onRotate={onRotate} />
+            <RowActions
+              host={host}
+              busy={busy}
+              onRotate={onRotate}
+              onToggleLifecycle={onToggleLifecycle}
+            />
           ),
         },
       ]}
@@ -541,52 +776,154 @@ function RotateConfirmBody({ hostName }: RotateConfirmBodyProps): ReactElement {
   );
 }
 
+/**
+ * What the confirmation dialog states before a host is disabled: the host's
+ * agent is refused at authentication while the status stands (the same refusal a
+ * revoked credential gets, plan 0.4.2), nothing is deleted, and the token row is
+ * left intact so re-enabling resumes the same credential (plan 0.7.3).
+ */
+function DisableConfirmBody({ hostName }: RotateConfirmBodyProps): ReactElement {
+  return (
+    <>
+      Disabling {hostName} refuses its agent at authentication from its next request on: reports
+      and channel handshakes stop being accepted while the host stands disabled. Its history,
+      configuration and token row are kept, so enabling the host again later resumes the same
+      token without a rotation.
+    </>
+  );
+}
+
+/**
+ * What the confirmation dialog states before a host is re-enabled: the existing
+ * token is accepted again, and the host returns to the status its last
+ * availability interval records — or `pending` when it never reported — until its
+ * next accepted report (plan 0.7.3).
+ */
+function EnableConfirmBody({ hostName }: RotateConfirmBodyProps): ReactElement {
+  return (
+    <>
+      Enabling {hostName} accepts its agent&apos;s existing token again; no new credential is
+      needed. The host returns to the status its last availability interval records, or
+      &lsquo;pending&rsquo; when it never reported, and its next accepted report makes it
+      &lsquo;up&rsquo;.
+    </>
+  );
+}
+
+/** The dialog title for a confirmed action; every title names the host. */
+function confirmationTitle(kind: PendingActionKind, hostName: string): string {
+  switch (kind) {
+    case 'rotate':
+      return `${CONFIRM_TITLE_PREFIX} ${hostName}?`;
+    case 'disable':
+      return `${DISABLE_TITLE_PREFIX} ${hostName}?`;
+    case 'enable':
+      return `${ENABLE_TITLE_PREFIX} ${hostName}?`;
+    default: {
+      const exhaustiveCheck: never = kind;
+      return exhaustiveCheck;
+    }
+  }
+}
+
+/** The dialog's confirm-button label for a confirmed action. */
+function confirmationLabel(kind: PendingActionKind): string {
+  switch (kind) {
+    case 'rotate':
+      return CONFIRM_LABEL;
+    case 'disable':
+      return DISABLE_CONFIRM_LABEL;
+    case 'enable':
+      return ENABLE_CONFIRM_LABEL;
+    default: {
+      const exhaustiveCheck: never = kind;
+      return exhaustiveCheck;
+    }
+  }
+}
+
+/**
+ * The consequence body of a confirmed action. Rotation and disabling take
+ * something away and read in the danger variant; enabling restores the host's
+ * agent and reads in the primary one.
+ */
+function ConfirmationBody({
+  kind,
+  hostName,
+}: {
+  kind: PendingActionKind;
+  hostName: string;
+}): ReactElement {
+  switch (kind) {
+    case 'rotate':
+      return <RotateConfirmBody hostName={hostName} />;
+    case 'disable':
+      return <DisableConfirmBody hostName={hostName} />;
+    case 'enable':
+      return <EnableConfirmBody hostName={hostName} />;
+    default: {
+      const exhaustiveCheck: never = kind;
+      return exhaustiveCheck;
+    }
+  }
+}
+
 /* ============================================================================
  * Panel
  * ========================================================================== */
 
 /**
  * The host agent tokens panel of the admin-only `/settings` screen (plan
- * 0.7.5). Takes no props: it reads `GET /api/v1/hosts` through `useHosts()`
- * and rotates a host's token through `useRotateHostToken()`.
+ * 0.7.5). Takes no props: it reads `GET /api/v1/hosts` through `useHosts()`,
+ * rotates a host's token through `useRotateHostToken()` and disables or
+ * re-enables a host through `useUpdateHost()`.
  *
- * Confirm is the only path to the rotate call: the row button opens a
- * `ConfirmDialog` (`variant="danger"`), and the mutation is issued from its
- * confirm handler alone. On success the new token is kept in component state
- * and shown once above the table; a second rotation replaces that value rather
- * than accumulating reveals. On failure the server's message becomes an error
- * toast, with the `Retry-After` wait appended when the response was a `429`.
+ * Confirm is the only path to any of the three calls: a row button opens a
+ * `ConfirmDialog` naming the host and its consequence, and the mutation is
+ * issued from that dialog's confirm handler alone. On a successful rotation the
+ * new token is kept in component state and shown once above the table; a second
+ * rotation replaces that value rather than accumulating reveals. On a successful
+ * lifecycle change a toast names the host and the new state, and the fleet list
+ * the mutation invalidated re-reads the host's status — the panel holds no copy
+ * of it. On failure the server's message becomes an error toast, with the
+ * `Retry-After` wait appended when the response was a `429`.
  */
 export function HostTokensPanel(): ReactElement {
   const hostsQuery = useHosts();
   const rotateToken = useRotateHostToken();
+  const updateHost = useUpdateHost();
 
-  // The host whose confirmation dialog is open, or null while the table is the
-  // only surface. Holds no credential.
-  const [confirmHost, setConfirmHost] = useState<HostSummary | null>(null);
+  // The action the open confirmation dialog asks about, or null while the table
+  // is the only surface. Holds no credential.
+  const [confirmation, setConfirmation] = useState<OpenConfirmation | null>(null);
   // The rotation's one-time result: in memory only, discarded on dismiss or
   // unmount, replaced by the next successful rotation.
   const [revealed, setRevealed] = useState<RevealedToken | null>(null);
   // The toast's outcome; the message never contains any part of a token.
-  const [feedback, setFeedback] = useState<RotationFeedback | null>(null);
+  const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
-  const pendingHostId = rotateToken.isPending
-    ? (rotateToken.variables?.hostId ?? null)
-    : null;
+  // One write at a time: whichever mutation is in flight names the action and
+  // the host, so every row's controls can say why they are disabled.
+  let busy: BusyMutation | null = null;
+  if (rotateToken.isPending && rotateToken.variables !== undefined) {
+    busy = { kind: 'rotate', hostId: rotateToken.variables.hostId };
+  } else if (updateHost.isPending && updateHost.variables !== undefined) {
+    busy = { kind: 'update', hostId: updateHost.variables.hostId };
+  }
 
-  const openConfirm = (host: HostSummary): void => {
-    setConfirmHost(host);
+  const openRotateConfirm = (host: HostSummary): void => {
+    setConfirmation({ kind: 'rotate', host });
+  };
+
+  const openLifecycleConfirm = (host: HostSummary): void => {
+    setConfirmation({ kind: isDisabled(host) ? 'enable' : 'disable', host });
   };
 
   const cancelConfirm = (): void => {
-    setConfirmHost(null);
+    setConfirmation(null);
   };
 
-  const confirmRotate = (): void => {
-    const host = confirmHost;
-    if (host === null) {
-      return;
-    }
+  const confirmRotate = (host: HostSummary): void => {
     rotateToken.mutate(
       { hostId: host.id },
       {
@@ -595,16 +932,58 @@ export function HostTokensPanel(): ReactElement {
           // or the panel unmounts: not persisted, not cached, not logged.
           setRevealed({ hostName: host.name, token: result.agent_token });
           setFeedback({ tone: 'success', message: `${ROTATED_PREFIX} ${host.name}` });
-          setConfirmHost(null);
         },
         onError: (error) => {
           // The dialog closes on failure too, so the error toast is the
           // visible outcome and the operator can retry from the row.
-          setFeedback({ tone: 'error', message: rotateFailureMessage(error) });
-          setConfirmHost(null);
+          setFeedback({
+            tone: 'error',
+            message: mutationFailureMessage(error, UNEXPECTED_ROTATE_ERROR),
+          });
+        },
+        onSettled: () => {
+          setConfirmation(null);
         },
       },
     );
+  };
+
+  const confirmLifecycle = (host: HostSummary, disabled: boolean): void => {
+    updateHost.mutate(
+      { hostId: host.id, patch: { disabled } },
+      {
+        onSuccess: () => {
+          // The resulting status is the server's: `useUpdateHost` invalidates
+          // the fleet list, whose refetch paints the badge. No local copy.
+          setFeedback({
+            tone: 'success',
+            message: disabled
+              ? `${DISABLED_PREFIX} ${host.name}`
+              : `${ENABLED_PREFIX} ${host.name}`,
+          });
+        },
+        onError: (error) => {
+          setFeedback({
+            tone: 'error',
+            message: mutationFailureMessage(error, UNEXPECTED_LIFECYCLE_ERROR),
+          });
+        },
+        onSettled: () => {
+          setConfirmation(null);
+        },
+      },
+    );
+  };
+
+  const confirmOpenAction = (): void => {
+    if (confirmation === null) {
+      return;
+    }
+    if (confirmation.kind === 'rotate') {
+      confirmRotate(confirmation.host);
+    } else {
+      confirmLifecycle(confirmation.host, confirmation.kind === 'disable');
+    }
   };
 
   return (
@@ -622,20 +1001,21 @@ export function HostTokensPanel(): ReactElement {
           )}
           <HostTokensTable
             query={hostsQuery}
-            pendingHostId={pendingHostId}
-            onRotate={openConfirm}
+            busy={busy}
+            onRotate={openRotateConfirm}
+            onToggleLifecycle={openLifecycleConfirm}
           />
         </div>
       </Card>
-      {confirmHost === null ? null : (
+      {confirmation === null ? null : (
         <ConfirmDialog
           open
-          title={`${CONFIRM_TITLE_PREFIX} ${confirmHost.name}?`}
-          body={<RotateConfirmBody hostName={confirmHost.name} />}
-          confirmLabel={CONFIRM_LABEL}
-          variant="danger"
-          pending={rotateToken.isPending}
-          onConfirm={confirmRotate}
+          title={confirmationTitle(confirmation.kind, confirmation.host.name)}
+          body={<ConfirmationBody kind={confirmation.kind} hostName={confirmation.host.name} />}
+          confirmLabel={confirmationLabel(confirmation.kind)}
+          variant={confirmation.kind === 'enable' ? 'primary' : 'danger'}
+          pending={confirmation.kind === 'rotate' ? rotateToken.isPending : updateHost.isPending}
+          onConfirm={confirmOpenAction}
           onCancel={cancelConfirm}
         />
       )}

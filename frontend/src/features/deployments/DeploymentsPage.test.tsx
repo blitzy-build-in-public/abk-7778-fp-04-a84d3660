@@ -92,6 +92,9 @@ const HOST_A: HostSummary = {
   report_interval_seconds: 30,
   clock_offset_ms: null,
   agent_version: '0.1.0',
+  token_last_four: null,
+  token_created_at: null,
+  token_revoked_at: null,
   open_alerts: 0,
   labels: {},
 };

@@ -13,10 +13,11 @@
  *
  * What the cases pin, each a clause of the plan:
  *
- * - **The screen opens on the queue to work** (0.4.6, 0.7.5): the first read is
- *   `GET /api/v1/alerts?state=firing`, and "Active" and "History" are the two
- *   default state filters over that one query, so switching views rewrites
- *   `state` and keeps the host and window the operator already chose.
+ * - **The screen opens on the open queue to work** (0.4.6, 0.7.5): the first
+ *   read is `GET /api/v1/alerts` with no `state` parameter, narrowed
+ *   client-side to the open states (pending, firing, acknowledged), while
+ *   History asks the API for `state=resolved`; switching views rewrites `state`
+ *   and keeps the host and window the operator already chose.
  * - **Each instance reads as itself** (0.7.5 "active instances with age, silence
  *   state"): host, rule and target, the observed value and breach count, the age
  *   as a real `<time>`, and a silenced instance still in the queue with its
@@ -30,6 +31,9 @@
  *   edit rule, override per host, acknowledge and resolve, each followed by the
  *   dialog closing and the page's single Toast naming the outcome (0.7.5,
  *   0.14.1).
+ * - **The tables own their scroll regions** (0.6.5): each table's direct parent
+ *   is the `Table` primitive's focusable region, and no screen adds a second
+ *   scroller around it.
  * - **Nothing is silently empty or silently failed** (0.14.1): an empty rule
  *   list and an empty queue say so, and a failed read shows the server's own
  *   message with a retry that re-runs the query.
@@ -106,6 +110,9 @@ function host(id: string, name: string): HostSummary {
     report_interval_seconds: 30,
     clock_offset_ms: null,
     agent_version: '1.0.0',
+    token_last_four: null,
+    token_created_at: null,
+    token_revoked_at: null,
     open_alerts: 1,
     labels: {},
   };
@@ -318,6 +325,83 @@ const OPERATOR: AuthUser = { id: 1, email: 'operator@fleetview.local', role: 'op
 const ADMIN: AuthUser = { id: 2, email: 'admin@fleetview.local', role: 'admin' };
 const VIEWER: AuthUser = { id: 3, email: 'viewer@fleetview.local', role: 'viewer' };
 
+/**
+ * One instance of each of the other three states, so a case can read what the
+ * Active queue keeps (`pending`, `acknowledged`) and what it leaves to History
+ * (`resolved`). Each carries a rule of its own, so a row names itself by the
+ * rule's name.
+ */
+const PENDING_ROW: AlertWithContext = {
+  instance: {
+    id: 44,
+    host_id: HOST_A_ID,
+    rule_id: MEMORY_RULE.id,
+    target: '',
+    state: 'pending',
+    severity: 'critical',
+    started_at: '2026-05-04T10:10:00Z',
+    acknowledged_at: null,
+    acknowledged_by: null,
+    resolved_at: null,
+    silenced_until: null,
+    silence_reason: null,
+    value: 96.2,
+    breach_count: 1,
+  },
+  rule: MEMORY_RULE,
+  host: HOST_A,
+};
+
+const ACKNOWLEDGED_ROW: AlertWithContext = {
+  instance: {
+    id: 45,
+    host_id: HOST_B_ID,
+    rule_id: DISK_RULE.id,
+    target: '/mnt/data',
+    state: 'acknowledged',
+    severity: 'critical',
+    started_at: '2026-05-04T10:05:00Z',
+    acknowledged_at: '2026-05-04T10:07:00Z',
+    acknowledged_by: OPERATOR.id,
+    resolved_at: null,
+    silenced_until: null,
+    silence_reason: null,
+    value: 88.1,
+    breach_count: 3,
+  },
+  rule: DISK_RULE,
+  host: HOST_B,
+};
+
+const RESOLVED_ROW: AlertWithContext = {
+  instance: {
+    id: 46,
+    host_id: HOST_B_ID,
+    rule_id: LOW_MEMORY_RULE.id,
+    target: '',
+    state: 'resolved',
+    severity: 'warning',
+    started_at: '2026-05-04T08:00:00Z',
+    acknowledged_at: null,
+    acknowledged_by: null,
+    resolved_at: '2026-05-04T08:40:00Z',
+    silenced_until: null,
+    silence_reason: null,
+    value: null,
+    breach_count: null,
+  },
+  rule: LOW_MEMORY_RULE,
+  host: HOST_B,
+};
+
+/** What `GET /api/v1/alerts` answers with when no `state` parameter is sent. */
+const ALL_STATE_ROWS: readonly AlertWithContext[] = [
+  PENDING_ROW,
+  FIRING_ROW,
+  ACKNOWLEDGED_ROW,
+  RESOLVED_ROW,
+];
+
 /** Milliseconds in an hour, so the window case asserts the span the picker names. */
 const MS_PER_HOUR = 3_600_000;
 
@@ -454,7 +538,7 @@ async function findToast(message: string): Promise<void> {
  * ========================================================================== */
 
 describe('AlertsPage: the default mount', () => {
-  it('opens on the Active queue, reads the firing instances and shows an operator the row actions', async () => {
+  it('opens on the Active queue, reads it with no state filter and shows an operator the row actions', async () => {
     const stub = mountPage(undefined, OPERATOR);
 
     expect(screen.getByRole('heading', { level: 1, name: 'Alerts' })).toBeInTheDocument();
@@ -475,11 +559,14 @@ describe('AlertsPage: the default mount', () => {
     );
     expect(screen.getByRole('heading', { level: 2, name: ACTIVE_CARD_TITLE })).toBeInTheDocument();
 
-    // The queue is the first read, and it carries the Active view's state default.
+    // The queue is the first read, and it carries no `state` parameter: the API
+    // matches `state` exactly and has no "open" value (plan 0.7.3), so the
+    // Active view asks for every state and keeps the open ones itself.
     await waitFor(() => {
-      expect(lastAlertsParams(stub).get('state')).toBe('firing');
+      expect(stub.callsFor('GET', '/api/v1/alerts')).toHaveLength(1);
     });
-    expect(stub.callsFor('GET', '/api/v1/alerts')).toHaveLength(1);
+    expect(lastAlertsParams(stub).get('state')).toBeNull();
+    expect(new URL(lastAlertsCall(stub).url).search).toBe('');
 
     const table = await findAlertTable();
     expect(within(table).getByRole('link', { name: HOST_A_NAME })).toBeInTheDocument();
@@ -633,6 +720,139 @@ describe('AlertsPage: the queue filters', () => {
     expect(Date.parse(to) - Date.parse(from)).toBe(6 * MS_PER_HOUR);
     expect(params.get('state')).toBe('acknowledged');
     expect(params.get('host_id')).toBe(HOST_B_ID);
+  });
+});
+
+/* ============================================================================
+ * The tables' scroll regions
+ * ========================================================================== */
+
+describe('AlertsPage: the tables own their scroll regions', () => {
+  /**
+   * The `Table` primitive owns the focusable horizontal scroll region (plan
+   * 0.6.5), so each table's direct parent is that region and nothing between it
+   * and the card carries a second scroller, which would nest two scroll
+   * containers and clip the region's focus ring.
+   */
+  function expectOwnedScrollRegion(table: HTMLElement, caption: string): void {
+    const region = table.parentElement;
+    expect(region).toHaveAttribute('role', 'region');
+    expect(region).toHaveAttribute('aria-label', `Scrollable table: ${caption}`);
+    expect(region?.style.overflowX).toBe('auto');
+    expect(region?.parentElement?.style.overflowX).toBe('');
+    expect(region?.parentElement?.style.overflowY).toBe('');
+  }
+
+  it('leaves the scroll region to the Table primitive in the queue and the rule table', async () => {
+    mountPage();
+
+    expectOwnedScrollRegion(await findAlertTable(), ALERTS_TABLE_CAPTION);
+
+    openView('Rules');
+    expectOwnedScrollRegion(await findRuleTable(), RULES_TABLE_CAPTION);
+  });
+});
+
+/* ============================================================================
+ * The Active view and the open states
+ * ========================================================================== */
+
+describe('AlertsPage: the Active view and the open states', () => {
+  /**
+   * Answers `GET /api/v1/alerts` the way the control plane does: every
+   * instance when no `state` is sent, otherwise the exact state asked for.
+   */
+  function answerByState(state: string | null): AlertWithContext[] {
+    if (state === null) {
+      return [...ALL_STATE_ROWS];
+    }
+    return ALL_STATE_ROWS.filter((row) => row.instance.state === state);
+  }
+
+  /** The labels the State filter offers, in the order it lists them. */
+  function stateOptions(): (string | null)[] {
+    return within(screen.getByLabelText('State'))
+      .getAllByRole('option')
+      .map((option) => option.textContent);
+  }
+
+  it('keeps the open states in Active with no state parameter, and asks for resolved in History', async () => {
+    const stub = mountPage({
+      'GET /api/v1/alerts': (call) => ({
+        body: answerByState(new URL(call.url).searchParams.get('state')),
+      }),
+    });
+
+    const activeTable = await findAlertTable();
+
+    // (a) The Active view sends no `state` at all: the API takes one exact
+    // state and has no "open" value to ask for (plan 0.7.3).
+    expect(lastAlertsParams(stub).get('state')).toBeNull();
+    expect(new URL(lastAlertsCall(stub).url).search).toBe('');
+
+    // (b) Pending, firing and acknowledged are all still open in the state
+    // machine (plan 0.4.6), so all three sit in the queue; the resolved
+    // instance belongs to History alone.
+    const queue = within(activeTable);
+    expect(queue.getByText(MEMORY_RULE.name)).toBeInTheDocument();
+    expect(queue.getByText(CPU_RULE.name)).toBeInTheDocument();
+    expect(queue.getByText(DISK_RULE.name)).toBeInTheDocument();
+    expect(queue.getByText('Pending')).toBeInTheDocument();
+    expect(queue.getByText('Firing')).toBeInTheDocument();
+    expect(queue.getByText('Acknowledged')).toBeInTheDocument();
+    expect(queue.queryByText(LOW_MEMORY_RULE.name)).toBeNull();
+    expect(queue.queryByText('Resolved')).toBeNull();
+
+    // (c) The State filter offers only the states the Active view shows, with
+    // "All open" as the no-state option and nothing selected.
+    expect(stateOptions()).toEqual(['All open', 'Pending', 'Firing', 'Acknowledged']);
+    expect(screen.getByLabelText('State')).toHaveValue('all');
+
+    // (d) History asks the API for `resolved` and renders only the resolved
+    // row, with the full four-state option set and Resolved selected.
+    openView('History');
+    expect(
+      await screen.findByRole('heading', { level: 2, name: HISTORY_CARD_TITLE }),
+    ).toBeInTheDocument();
+    expect(stateOptions()).toEqual([
+      'All states',
+      'Pending',
+      'Firing',
+      'Acknowledged',
+      'Resolved',
+    ]);
+    expect(screen.getByLabelText('State')).toHaveValue('resolved');
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('state')).toBe('resolved');
+    });
+    const history = within(await screen.findByRole('table', { name: ALERTS_TABLE_CAPTION }));
+    await history.findByText(LOW_MEMORY_RULE.name);
+    expect(history.getByText('Resolved')).toBeInTheDocument();
+    expect(history.queryByText(CPU_RULE.name)).toBeNull();
+    expect(history.queryByText(MEMORY_RULE.name)).toBeNull();
+    expect(history.queryByText(DISK_RULE.name)).toBeNull();
+
+    // (e) Switching back to Active drops `state` again and brings the open
+    // rows back.
+    openView('Active');
+    const back = within(await screen.findByRole('table', { name: ALERTS_TABLE_CAPTION }));
+    expect(await back.findByText(CPU_RULE.name)).toBeInTheDocument();
+    expect(back.queryByText(LOW_MEMORY_RULE.name)).toBeNull();
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('state')).toBeNull();
+    });
+    expect(new URL(lastAlertsCall(stub).url).search).toBe('');
+  });
+
+  it('shows the empty state when the Active view is answered with only resolved rows', async () => {
+    mountPage({ 'GET /api/v1/alerts': () => ({ body: [RESOLVED_ROW] }) });
+
+    // A resolved row is not a queue row: the Active view narrows it away and
+    // the table's own empty state says so rather than showing a fabricated row
+    // (plan 0.7.5).
+    expect(await screen.findByText(EMPTY_QUEUE_MESSAGE)).toBeInTheDocument();
+    expect(screen.queryByText(LOW_MEMORY_RULE.name)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });
 

@@ -66,6 +66,7 @@ __all__ = [
     "AlertRecipient",
     "AlertResolveRequest",
     "AlertRuleCreate",
+    "AlertRuleMetric",
     "AlertRuleOverridePut",
     "AlertRuleOverrideRead",
     "AlertRuleOverrideResponse",
@@ -80,18 +81,33 @@ __all__ = [
     "ChannelConfig",
 ]
 
-# The four rule types the product supports (plan 0.4.6), and the whole closed
-# vocabulary ``alert_rules.metric`` can hold. ``cpu.usage_total`` is
-# ``100 - usage_idle``, derived at evaluation and never stored (plan 0.7.2), so a
-# rule names it by this spelling and no sample carries it. A metric outside this
-# set is not a rule this control plane can evaluate, which is why the type is a
-# Literal and not a string: the evaluator never has to guess what an unknown name
-# means, and a stored value outside the set could never be rendered back.
+# The four rule types a client may name through ``POST /alert-rules`` and
+# ``PATCH /alert-rules/{id}`` (plan 0.4.6), and the whole vocabulary an operator
+# rule can hold. ``cpu.usage_total`` is ``100 - usage_idle``, derived at
+# evaluation and never stored (plan 0.7.2), so a rule names it by this spelling
+# and no sample carries it. A metric outside this set is not a rule this control
+# plane can evaluate from a report, which is why the type is a Literal and not a
+# string: the evaluator never has to guess what an unknown name means.
 AlertMetric = Literal[
     "cpu.usage_total",
     "mem.used_percent",
     "disk.used_percent",
     "process.present",
+]
+
+# The whole vocabulary ``alert_rules.metric`` can hold as read back: the four
+# operator rule metrics plus ``host.alive``, the liveness metric the liveness
+# worker owns and opens the synthetic host_down alert under (plan 0.4.6). No
+# request body may set it — :class:`AlertRuleCreate` and :class:`AlertRuleUpdate`
+# stay typed :data:`AlertMetric` — and it is here so a stored host_down rule
+# validates on the read path instead of turning ``GET /alert-rules`` and
+# ``GET /alerts`` into a 500.
+AlertRuleMetric = Literal[
+    "cpu.usage_total",
+    "mem.used_percent",
+    "disk.used_percent",
+    "process.present",
+    "host.alive",
 ]
 
 # How a rule compares what it observed: above a threshold, below one, or — only
@@ -430,13 +446,17 @@ class AlertRuleRead(BaseModel):
     requires one. ``channel_config`` is returned because the operator edits it;
     it carries recipients only, and no credential can reach it through this model
     because :class:`ChannelConfig` declares no field that could hold one.
+
+    ``metric`` is typed :data:`AlertRuleMetric` rather than :data:`AlertMetric`,
+    so the system-owned ``host.alive`` rule behind the synthetic host-down alert
+    (plan 0.4.6) is read back whole; no request body can create or set it.
     """
 
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 
     id: int
     name: str
-    metric: AlertMetric
+    metric: AlertRuleMetric
     comparison: AlertComparison
     threshold: float | None = None
     unit: str

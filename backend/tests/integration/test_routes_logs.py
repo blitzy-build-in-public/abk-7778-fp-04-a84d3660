@@ -18,10 +18,8 @@ day partition for the corpus day created through that helper. The corpus is
 ``fixtures/log-corpus.ndjson``, stored through ``app.services.logs.store``.
 
 The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset, so a
-unit-only run needs no database. The tail socket is not driven here: ``httpx`` cannot open a
-WebSocket and ``starlette.testclient.TestClient`` raises a ``StarletteDeprecationWarning``
-under the pinned Starlette, which ``filterwarnings = error`` turns into a failure; the socket
-is covered by ``tests/unit/test_routes_logs.py`` and its registration is asserted here.
+unit-only run needs no database. The tail socket is not driven here: the socket is covered
+by ``tests/unit/test_routes_logs.py`` and its registration is asserted here.
 """
 
 from __future__ import annotations
@@ -59,6 +57,7 @@ from app.schemas.common import AppError
 from app.schemas.logs import LogLineIn
 from app.security import jwt as jwt_module
 from app.security.jwt import create_access_token
+from app.security.ratelimit import reset_limiter
 from app.services import logs
 
 pytestmark = pytest.mark.integration
@@ -194,6 +193,22 @@ def _clean_log_store_module_state() -> Iterator[None]:
     yield
     logs._tail_subscribers.clear()
     logs._last_partition_gap = None
+
+
+@pytest.fixture(autouse=True)
+def _clean_limiter() -> Iterator[None]:
+    """Start and end every test with an empty rate limiter.
+
+    Every private schema restarts user ids at 1, so this suite's viewer is ``user:1`` in the
+    process-wide limiter — the same bucket every other integration module spends from for its
+    own ``user:1``. The search routes allow sixty requests a minute for that key
+    (:data:`app.security.ratelimit.SEARCH_PER_USER`), which this module's own searches exhaust
+    as soon as another module has spent from it in the same session. Clearing the buckets per
+    test keeps each test's budget its own, as ``tests/unit/test_routes_logs.py`` does.
+    """
+    reset_limiter()
+    yield
+    reset_limiter()
 
 
 @pytest.fixture

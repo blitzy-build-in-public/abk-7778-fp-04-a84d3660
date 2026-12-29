@@ -335,7 +335,9 @@ class Host(Base):
     # Backend receipt time of the last accepted report, never the host's own clock.
     last_report_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     report_interval_seconds: Mapped[int] = mapped_column(sa.Integer, server_default=sa.text("30"))
-    agent_version: Mapped[str | None] = mapped_column(sa.String(32))
+    # 64 characters: the published agent report contract's limit (app.schemas.agent.AgentReport
+    # and docs/api.md), so the version an agent reports is stored whole rather than truncated.
+    agent_version: Mapped[str | None] = mapped_column(sa.String(64))
     # backend_time - host_time in milliseconds as the agent last reported it; beyond 60 000 the
     # read path raises the clock-skew warning, so no second flag column is stored.
     clock_offset_ms: Mapped[int | None] = mapped_column(sa.Integer)
@@ -847,6 +849,10 @@ class HostStatusEvent(Base):
             sa.desc(sa.column("id")),
             postgresql_where=sa.text("ended_at IS NULL"),
         ),
+        # The fleet-wide reads — intervals() and the window subquery of status_transitions()
+        # behind GET /uptime and the incident timeline — filter on started_at with no host_id
+        # predicate and order by started_at, id, so the two indexes above cannot serve them.
+        sa.Index("ix_host_status_events_started", "started_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)
@@ -905,8 +911,10 @@ class Deployment(Base):
     # RESTRICT, not CASCADE: the deployment record is append-only and outlives the target it
     # named, because the latest successful deployment per host is the rollback target and is
     # retained regardless of the 180-day window (plan 0.4.4). Deleting a target while any
-    # deployment references it must fail rather than silently delete that history; a host
-    # deletion still removes both rows, since deployments cascade from hosts.id.
+    # deployment references it must fail rather than silently delete that history. A host
+    # deletion does not rely on the order PostgreSQL fires the two cascades from hosts.id in:
+    # app.api.routes_hosts.delete_host removes the host's deployments before the host row, so
+    # no deployment still references a target when the cascade removes the targets.
     target_id: Mapped[int] = mapped_column(
         sa.BigInteger, sa.ForeignKey("deployment_targets.id", ondelete="RESTRICT")
     )
@@ -951,6 +959,13 @@ class LogEntry(Base):
         sa.Index(
             "ix_log_entries_host_ts_id",
             "host_id",
+            sa.desc(sa.column("ts")),
+            sa.desc(sa.column("id")),
+        ),
+        # The fleet-wide page of GET /logs, which has no host_id predicate to lead with and
+        # still orders every retained day partition by ts DESC, id DESC.
+        sa.Index(
+            "ix_log_entries_ts_id",
             sa.desc(sa.column("ts")),
             sa.desc(sa.column("id")),
         ),

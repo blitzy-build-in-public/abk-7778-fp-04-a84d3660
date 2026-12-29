@@ -34,11 +34,9 @@ What the suite pins, and why each pin matters:
   another surface closes ``4403``; and a disconnect unregisters the subscriber.
 
 The socket is driven over the ASGI websocket protocol in the test's own event loop rather
-than through ``starlette.testclient``: starlette 1.11 warns on import that its ``httpx``
-client is deprecated and ``httpx2`` is not installed here, which the suite's
-warnings-as-errors policy turns into a failure. Driving the protocol directly is also the
-deterministic option, because the route's tasks, the hub and the publish then share one
-event loop and need no cross-thread hand-off.
+than through ``starlette.testclient``: driving the protocol directly is the deterministic
+option, because the route's tasks, the hub and the publish then share one event loop and
+need no cross-thread hand-off.
 """
 
 from __future__ import annotations

@@ -75,6 +75,9 @@ INVALID_CREDENTIALS_MESSAGE = "invalid email or password"
 USER_ID = 7
 SESSION_ID = 41
 UNKNOWN_SESSION_ID = 999
+# A session id past CPython's 4300-digit integer-string conversion limit: the parser must refuse
+# the cookie as unauthorized rather than let ``int()`` raise an unhandled 500 out of the route.
+OVERSIZED_SESSION_ID = "9" * 4301
 EMAIL = "operator@fleetview.test"
 USER_AGENT = "fleetview-unit-test/1.0"
 CLIENT_IP = "203.0.113.7"
@@ -266,6 +269,8 @@ def _refresh_case(case: str, digest: str) -> tuple[str | None, tuple[SessionRow,
         return None, None
     if case == "malformed-cookie":
         return "not-a-refresh-cookie", None
+    if case == "oversized-cookie-id":
+        return f"{OVERSIZED_SESSION_ID}.{VALID_SECRET}", None
     if case == "unknown-session":
         return format_refresh_cookie(UNKNOWN_SESSION_ID, VALID_SECRET), None
     if case == "revoked-session":
@@ -287,6 +292,7 @@ def _refresh_case(case: str, digest: str) -> tuple[str | None, tuple[SessionRow,
     [
         ("no-cookie", INVALID_SESSION_MESSAGE),
         ("malformed-cookie", INVALID_COOKIE_MESSAGE),
+        ("oversized-cookie-id", INVALID_COOKIE_MESSAGE),
         ("unknown-session", INVALID_SESSION_MESSAGE),
         ("revoked-session", INVALID_SESSION_MESSAGE),
         ("expired-session", INVALID_SESSION_MESSAGE),
@@ -307,10 +313,12 @@ async def test_refresh_refuses_every_unusable_cookie_and_writes_nothing(
 
     assert response.status_code == 401
     assert response.json() == {"error": {"code": "unauthorized", "message": message, "details": {}}}
-    # No cookie and a malformed one are refused before any statement runs; every other case
-    # reads the row once and stops. None of them issues the rotation's UPDATE or an INSERT,
-    # and the row is left exactly as it was found.
-    expected_statements = 0 if case in {"no-cookie", "malformed-cookie"} else 1
+    # No cookie and a malformed or oversized-id one are refused before any statement runs;
+    # every other case reads the row once and stops. None of them issues the rotation's UPDATE
+    # or an INSERT, and the row is left exactly as it was found.
+    expected_statements = (
+        0 if case in {"no-cookie", "malformed-cookie", "oversized-cookie-id"} else 1
+    )
     assert len(stub.executed) == expected_statements
     assert all(isinstance(statement, Select) for statement in stub.executed)
     assert stub.added == []

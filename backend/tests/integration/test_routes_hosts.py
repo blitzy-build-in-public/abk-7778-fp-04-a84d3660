@@ -9,7 +9,9 @@ would leave the client reading nothing, so every write response is compared fiel
 and its top level is held to its one wrapper key. The host edit is the same contract class:
 plan 0.7.3 publishes ``PATCH /hosts/{id}`` as ``{host}`` and the dashboard client reads
 ``body.host``, so the route is held to its wrapper key and to the ``HostRead`` member list
-the fleet list returns.
+the fleet list returns. Deleting a host that has recorded deployment history is held to the
+same empty ``204`` and to leaving no host-scoped row behind — host, deployment target or
+deployment — with the deployments removed ahead of the host row (plan 0.7.2).
 
 The second contract is ``last_seen_size``: it has no column, so the handler reads the size
 the agent reported from the inventory cache ``app.services.topology`` holds, through the
@@ -63,7 +65,7 @@ from sqlalchemy.pool import NullPool
 
 import app.settings as settings_module
 from app.api import routes_hosts
-from app.db.models import Base, Host, User
+from app.db.models import Base, Deployment, DeploymentTarget, Host, User
 from app.db.session import get_session
 from app.schemas.agent import InventoryBlock, LogSourceInfo
 from app.schemas.common import AppError, ErrorCode
@@ -897,3 +899,59 @@ async def test_only_re_enabling_a_host_clears_its_agent_failure_count(
         assert auth_failures.is_revoked(database.host_id) is False
     finally:
         auth_failures.reset(database.host_id)
+
+
+# ---------------------------------------------------- host delete: deployment ordering
+#
+# ``deployments.target_id`` is ``ON DELETE RESTRICT`` while ``deployments.host_id`` and
+# ``deployment_targets.host_id`` both cascade from ``hosts.id``, so a host delete that left
+# both rows to the database cascade would depend on the order PostgreSQL fires its RI
+# triggers in. The route removes the host's deployments ahead of the host row instead
+# (plan 0.7.2), so a host with recorded deployment history deletes cleanly either way.
+
+
+async def _row_count(database: _Database, model: type[Base]) -> int:
+    """Return how many rows of ``model`` the test's schema holds."""
+    return await database.session.scalar(sa.select(sa.func.count()).select_from(model)) or 0
+
+
+async def test_deleting_a_host_with_deployment_history_removes_its_rows(
+    database: _Database,
+) -> None:
+    """``DELETE /hosts/{id}`` answers an empty ``204`` and leaves no host-scoped row behind."""
+    app = _build_app(database.session)
+    target_id = (
+        await database.session.execute(
+            sa.insert(DeploymentTarget)
+            .values(
+                host_id=database.host_id,
+                repo_path="/srv/app",
+                remote="origin",
+                branch="main",
+                service_kind="systemd",
+                service_name="fleetview-demo.service",
+            )
+            .returning(DeploymentTarget.id)
+        )
+    ).scalar_one()
+    await database.session.execute(
+        sa.insert(Deployment).values(
+            host_id=database.host_id, target_id=target_id, kind="deploy", status="succeeded"
+        )
+    )
+    await database.session.commit()
+    assert await _row_count(database, Deployment) == 1
+    assert await _row_count(database, DeploymentTarget) == 1
+
+    deleted = await _request(
+        app,
+        "DELETE",
+        f"/api/v1/hosts/{database.host_id}",
+        headers=_admin(database),
+    )
+
+    assert deleted.status_code == 204
+    assert deleted.content == b""
+    assert await _row_count(database, Host) == 0
+    assert await _row_count(database, DeploymentTarget) == 0
+    assert await _row_count(database, Deployment) == 0

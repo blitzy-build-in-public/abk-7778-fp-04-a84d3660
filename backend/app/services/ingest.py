@@ -92,9 +92,10 @@ RECENT_SEQUENCES_PER_HOST: Final[int] = 64
 # cannot grow it without bound.
 MAX_TRACKED_HOSTS: Final[int] = 1000
 
-# ``hosts.agent_version`` is VARCHAR(32) while the report schema admits 64 characters, so
-# a longer version string is clamped here rather than failing the report insert.
-_AGENT_VERSION_MAX_CHARS: Final[int] = 32
+# ``hosts.agent_version`` and the report schema both admit 64 characters, so this is the
+# write-side bound: a longer version string is clamped here rather than failing the report
+# insert.
+_AGENT_VERSION_MAX_CHARS: Final[int] = 64
 
 # The one envelope this module publishes once a report's samples have landed
 # (plan 0.4.5, docs/api.md).
@@ -385,9 +386,9 @@ def _apply_host_updates(host: Host, report: AgentReport, moment: datetime) -> No
     ``clock_offset_ms`` is stored verbatim — the ``clock_skew`` warning for an offset
     beyond 60 seconds is derived from this column at read time, so no second flag and no
     threshold lives here. ``agent_version`` is written only when the report carries one:
-    ``hosts.agent_version`` is VARCHAR(32) while the schema admits 64 characters, so a
-    longer version is clamped rather than failing the whole report, and an absent version
-    never erases a known one.
+    ``hosts.agent_version`` and the schema both admit 64 characters, so a longer version
+    is clamped rather than failing the whole report, and an absent version never erases a
+    known one.
     """
     host.last_report_at = moment
     host.report_interval_seconds = report.interval_seconds

@@ -106,14 +106,16 @@ REFRESH_COOKIE_NAME: Final[str] = "fleetview_refresh"
 # or a forged token, never a role for ``require_role`` to interpret.
 ROLES: Final[frozenset[str]] = frozenset(_ROLE_VOCABULARY)
 
-# The largest value ``users.id`` can hold: the column is a PostgreSQL bigint, so a ``sub``
-# above this ceiling names no user row and is refused at decode.
+# The largest value a bigint id column can hold: ``users.id`` and ``sessions.id`` are both
+# PostgreSQL bigints, so a ``sub`` or a refresh cookie's session id above this ceiling names
+# no row and is refused.
 _MAX_BIGINT: Final[int] = 2**63 - 1
 
-# How many decimal digits that ceiling spells. A ``sub`` whose digits run longer than this
-# is refused before ``int()`` sees it: CPython caps integer-string conversion at 4300
-# digits and raises its own ValueError past that, which would escape :func:`decode_token`
-# as an unhandled 500 instead of the uniform 401 refusal it promises.
+# How many decimal digits that ceiling spells. A ``sub`` or session id whose digits run longer
+# than this is refused before ``int()`` sees it: CPython caps integer-string conversion at 4300
+# digits and raises its own ValueError past that, which would escape :func:`decode_token` and
+# :func:`parse_refresh_cookie` as an unhandled 500 instead of the uniform 401 refusal they
+# promise.
 _MAX_BIGINT_DIGITS: Final[int] = len(str(_MAX_BIGINT))
 
 
@@ -232,11 +234,15 @@ def create_access_token(
     ``now`` is keyword-only and defaults to the current UTC time; tests inject
     it to sign a token that is already expired. This function is the only place
     an access token is minted, so it refuses as :class:`ValueError` the inputs
-    that would put an unusable claim in the wild: a ``user_id`` below 1, a naive
-    ``now``, and a ``role`` outside :data:`ROLES`.
+    that would put an unusable claim in the wild: a ``user_id`` below 1 or above
+    the PostgreSQL bigint ceiling ``users.id`` holds (:data:`_MAX_BIGINT`, the
+    domain :func:`decode_token` accepts), a naive ``now``, and a ``role``
+    outside :data:`ROLES`.
     """
     if user_id < 1:
         raise ValueError("user_id must be a positive integer")
+    if user_id > _MAX_BIGINT:
+        raise ValueError(f"user_id must be at most {_MAX_BIGINT}")
     if role not in ROLES:
         raise ValueError(f"role must be one of {sorted(ROLES)}")
     issued_at = datetime.now(tz=UTC) if now is None else _as_utc(now)
@@ -319,10 +325,15 @@ def create_refresh_token(session_id: int) -> str:
     same moment and so an unpersisted session cannot be handed a credential;
     the id travels in the cookie beside the secret
     (:func:`format_refresh_cookie`) because an argon2id hash cannot be looked up
-    by the secret it was made from.
+    by the secret it was made from. It must fit the PostgreSQL bigint that
+    ``sessions.id`` is -- 1 to :data:`_MAX_BIGINT`, the domain
+    :func:`parse_refresh_cookie` accepts -- so a secret is never minted for an
+    id the cookie parser would refuse.
     """
     if session_id < 1:
         raise ValueError("session_id must be a positive integer")
+    if session_id > _MAX_BIGINT:
+        raise ValueError(f"session_id must be at most {_MAX_BIGINT}")
     return secrets.token_urlsafe(32)
 
 
@@ -330,9 +341,11 @@ def format_refresh_cookie(session_id: int, secret: str) -> str:
     """Compose the cookie value ``<session_id>.<secret>``.
 
     Composed here, beside :func:`parse_refresh_cookie`, so the pair round-trips
-    by construction. The separator is a dot, which ``secrets.token_urlsafe``
-    never produces, and a secret containing one is refused for the same reason:
-    the split can then only mean one thing.
+    by construction: ``session_id`` is held to the same 1 to :data:`_MAX_BIGINT`
+    domain the parser accepts (the PostgreSQL bigint ``sessions.id`` is), so a
+    value composed here is one the parser returns unchanged. The separator is a
+    dot, which ``secrets.token_urlsafe`` never produces, and a secret containing
+    one is refused for the same reason: the split can then only mean one thing.
 
     The cookie's attributes belong to the auth routes: ``HttpOnly``,
     ``SameSite=Lax``, ``Secure`` and ``path=/api/v1`` (or ``/``). The path must
@@ -344,6 +357,8 @@ def format_refresh_cookie(session_id: int, secret: str) -> str:
     """
     if session_id < 1:
         raise ValueError("session_id must be a positive integer")
+    if session_id > _MAX_BIGINT:
+        raise ValueError(f"session_id must be at most {_MAX_BIGINT}")
     if not secret or "." in secret:
         raise ValueError("refresh secret must be non-empty and must not contain '.'")
     return f"{session_id}.{secret}"
@@ -354,17 +369,28 @@ def parse_refresh_cookie(value: str) -> tuple[int, str]:
 
     The value is attacker-controlled input arriving in a request header, so
     every malformed shape -- empty, no separator, a second separator, a
-    non-numeric or non-positive id, an empty secret -- is refused with
-    ``unauthorized`` and status 401. Splitting on the first dot keeps the id's
-    boundary unambiguous, and refusing a dot in the remainder gives the value
-    exactly two parts. The message repeats nothing from the cookie.
+    non-numeric or non-positive id, an empty secret, an id above the PostgreSQL
+    bigint ceiling ``sessions.id`` is, a digit run longer than CPython can
+    convert -- is refused with ``unauthorized`` and status 401. Splitting on the
+    first dot keeps the id's boundary unambiguous, and refusing a dot in the
+    remainder gives the value exactly two parts. The digit count is checked
+    before ``int()``, as :func:`_parse_user_id` does it: past CPython's
+    integer-string conversion limit ``int()`` raises its own ValueError, which
+    would escape as an unhandled 500 rather than the 401 refusal this function
+    promises. The message repeats nothing from the cookie.
     """
     raw_session_id, separator, secret = value.partition(".")
     if not separator or not secret or "." in secret:
         raise _unauthorized("refresh cookie is not valid")
     if not raw_session_id.isascii() or not raw_session_id.isdigit():
         raise _unauthorized("refresh cookie is not valid")
+    # Ahead of ``int()``, so an arbitrarily long digit string is refused on its length
+    # without reaching CPython's int-string conversion limit.
+    if len(raw_session_id) > _MAX_BIGINT_DIGITS:
+        raise _unauthorized("refresh cookie is not valid")
     session_id = int(raw_session_id)
-    if session_id < 1:
+    # The ceiling is the largest id ``sessions.id`` (a bigint) can hold, so a value above
+    # it is no row this API could load.
+    if session_id < 1 or session_id > _MAX_BIGINT:
         raise _unauthorized("refresh cookie is not valid")
     return session_id, secret

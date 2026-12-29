@@ -31,13 +31,10 @@ against a stubbed signing key, and requests issued through ``httpx.ASGITransport
 agent is the fake registry ``tests/integration/test_deployments.py`` uses, so "the stream
 was opened once" is an assertion about a list.
 
-The progress socket is not driven here: ``httpx`` cannot open a WebSocket, and
-``starlette.testclient.TestClient`` raises a ``StarletteDeprecationWarning`` under the
-pinned Starlette — which this project's ``filterwarnings = error`` turns into a failure —
-while a valid ticket cannot be produced without faking the ticket store. What is asserted
-instead is that the socket is registered at the documented path under ``/api/v1``. The
-DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset, so a
-unit-only run needs no database.
+The progress socket is not driven here: a valid ticket cannot be produced without faking
+the ticket store. What is asserted instead is that the socket is registered at the
+documented path under ``/api/v1``. The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the
+run is skipped when it is unset, so a unit-only run needs no database.
 """
 
 from __future__ import annotations

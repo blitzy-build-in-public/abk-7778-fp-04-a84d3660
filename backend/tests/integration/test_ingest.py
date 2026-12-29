@@ -520,12 +520,12 @@ async def test_a_report_carrying_spool_dropped_is_accepted_and_logged(
     assert "spool_dropped=3" in caplog.text
 
 
-async def test_a_long_agent_version_is_clamped_and_an_absent_one_keeps_the_known_version(
+async def test_a_64_character_agent_version_is_stored_whole_and_a_blank_one_keeps_the_known(
     database: _Database,
     evaluator: _Evaluator,
     store: _FakeStore,
 ) -> None:
-    """The schema's 64 characters clamp to the column's 32, and a blank version erases nothing."""
+    """A 64-character version is stored whole; a blank one keeps the known version."""
     long_version = "1.0.0-" + "a" * 58
     assert len(long_version) == 64
 
@@ -535,8 +535,8 @@ async def test_a_long_agent_version_is_clamped_and_an_absent_one_keeps_the_known
         session=database.session,
         received_at=NOW,
     )
-    clamped = (await _host_state(database.factory, database.host.id)).agent_version
-    assert clamped == long_version[:32]
+    stored = (await _host_state(database.factory, database.host.id)).agent_version
+    assert stored == long_version
 
     await ingest.ingest_report(
         _report(database.host.id, sequence=2, agent_version=""),
@@ -544,7 +544,7 @@ async def test_a_long_agent_version_is_clamped_and_an_absent_one_keeps_the_known
         session=database.session,
         received_at=LATER,
     )
-    assert (await _host_state(database.factory, database.host.id)).agent_version == clamped
+    assert (await _host_state(database.factory, database.host.id)).agent_version == stored
 
 
 async def test_discovery_creates_the_service_row_for_a_reported_nginx_signature(

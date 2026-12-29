@@ -190,5 +190,61 @@ describe('theme tokens', () => {
       expect(spacePx[4]).toBe(16);
       expect(spacePx[8]).toBe(64);
     });
+
+    /**
+     * The `styles/tokens.css` header records, as a table, the five tokens that
+     * extend AAP 0.6.3 with a value and a contrast rationale, and that table is
+     * the design record for the extension in the CSS half. The table and the
+     * declarations it describes are two statements of the same values, so they
+     * cannot drift: the recorded value of every row must equal the value the
+     * file declares for that custom property and the value exported here, and
+     * the table must name exactly those five tokens and nothing else. The
+     * record is comment text, so it is read from the block comments directly —
+     * `tokenDeclarations` strips them, and a lookup must see the record, never
+     * the declarations.
+     */
+    it('records the five tokens that extend AAP 0.6.3 with the values both halves declare', () => {
+      const blockComments = tokensCss.match(/\/\*[\s\S]*?\*\//g) ?? [];
+      const recordRow =
+        /^[ \t]*\*[ \t]{4}(--fv-[a-z0-9-]+)[ \t]{2,}(\S+)[ \t]{2,}(theme\.[A-Za-z.]+)[ \t]{2,}(\S.*)$/gm;
+      const record = new Map<string, { value: string; themeKey: string; rationale: string }>();
+      for (const comment of blockComments) {
+        for (const row of comment.matchAll(recordRow)) {
+          const [, name, value, themeKey, rationale] = row;
+          if (
+            name === undefined ||
+            value === undefined ||
+            themeKey === undefined ||
+            rationale === undefined
+          ) {
+            throw new Error(`unreadable extension-record row: ${row[0]}`);
+          }
+          record.set(name, { value, themeKey, rationale });
+        }
+      }
+
+      const extension = {
+        '--fv-color-control': { value: colors.control, themeKey: 'theme.colors.control' },
+        '--fv-color-critical-text': {
+          value: colors.criticalText,
+          themeKey: 'theme.colors.criticalText',
+        },
+        '--fv-color-warning-text': {
+          value: colors.warningText,
+          themeKey: 'theme.colors.warningText',
+        },
+        '--fv-color-link': { value: colors.link, themeKey: 'theme.colors.link' },
+        '--fv-border-width': { value: borderWidth, themeKey: 'theme.borderWidth' },
+      } as const;
+
+      expect([...record.keys()].sort()).toEqual(Object.keys(extension).sort());
+      for (const [name, expected] of Object.entries(extension)) {
+        const entry = record.get(name);
+        expect(entry?.themeKey, `${name} theme.ts key`).toBe(expected.themeKey);
+        expect(entry?.value, `${name} value exported by theme.ts`).toBe(expected.value);
+        expect(entry?.value, `${name} value declared in tokens.css`).toBe(cssToken(name));
+        expect((entry?.rationale ?? '').length, `${name} contrast rationale`).toBeGreaterThan(0);
+      }
+    });
   });
 });

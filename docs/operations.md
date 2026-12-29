@@ -102,6 +102,8 @@ linear chain:
 | `0003` | `0003_indexes.py` | `uq_alert_instances_open`, `ix_hosts_last_report_at` and `ix_alert_events_created_at` |
 | `0004` | `0004_query_indexes.py` | the eight query-shaped indexes on `services_health_events`, `host_status_events`, `host_actions` and `deployments` |
 | `0005` | `0005_hosts_ulid_check.py` | the ULID-format check `ck_hosts_id_ulid` on `hosts.id` |
+| `0006` | `0006_fleet_read_indexes.py` | `ix_log_entries_ts_id` for the fleet-wide log page and `ix_host_status_events_started` for the fleet-wide availability reads |
+| `0007` | `0007_agent_version_width.py` | widens `hosts.agent_version` to `varchar(64)`, the width the agent report contract publishes |
 
 A change to either table is a new Alembic migration — editing a model without a
 matching revision (or a revision without the matching model) is caught by

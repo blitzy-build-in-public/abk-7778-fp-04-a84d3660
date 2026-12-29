@@ -17,10 +17,9 @@ against a stubbed signing key, and a private schema built from ``Base.metadata``
 dropped afterwards. The agent is a fake registry whose stream records the control
 operations the service sends, and ``app.services.actions.session_scope`` is pointed at
 the test schema so the deferred audit completion of ``close_terminal`` lands there. The
-socket is driven over ASGI directly — ``httpx`` cannot open a WebSocket and
-``starlette.testclient.TestClient`` raises a deprecation warning this project's
-``filterwarnings = error`` turns into a failure — with a refresh cookie minted against a
-real ``sessions`` row of the test schema, so the whole two-hop authorisation runs.
+socket is driven over ASGI directly — ``httpx`` cannot open a WebSocket — with a refresh
+cookie minted against a real ``sessions`` row of the test schema, so the whole two-hop
+authorisation runs.
 
 The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset,
 so a unit-only run needs no database.

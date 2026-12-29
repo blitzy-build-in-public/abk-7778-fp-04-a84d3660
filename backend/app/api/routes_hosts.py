@@ -71,7 +71,7 @@ from typing import Any, Final
 import sqlalchemy as sa
 from fastapi import APIRouter, Query, Response
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -988,10 +988,13 @@ async def delete_host(
     """Remove a host, revoke its agent token and drop it from the live channel.
 
     The token is revoked before the delete so the agent's credential is dead even
-    within the transaction, and the row delete cascades every host-scoped table
-    by foreign key (plan 0.7.2). The metric series stay in InfluxDB until their
-    retention expires and become unreachable from the API, because no host row
-    names them any more (plan 0.7.2). The host's log source ids are read before
+    within the transaction. The host's deployments are deleted first, because
+    ``deployments.target_id`` is ``ON DELETE RESTRICT`` against the
+    ``deployment_targets`` rows the cascade from ``hosts.id`` would delete, and the
+    host row's delete then cascades every remaining host-scoped table by foreign
+    key (plan 0.7.2). The metric series stay in InfluxDB until their retention
+    expires and become unreachable from the API, because no host row names them
+    any more (plan 0.7.2). The host's log source ids are read before
     the delete so every live tail stream following one of them ends once the
     delete has committed, yielding its ``source removed`` end frame instead of
     holding a socket for a source that no longer exists (plan 0.10.2). The live
@@ -1012,6 +1015,10 @@ async def delete_host(
         .scalars()
         .all()
     )
+    # Deleted ahead of the host row: deployments.target_id is ON DELETE RESTRICT against
+    # the deployment_targets rows the cascade from hosts.id removes, so leaving both to
+    # that cascade would depend on which RI trigger PostgreSQL happens to fire first.
+    await session.execute(delete(Deployment).where(Deployment.host_id == host_id))
     await session.delete(host)
     await session.commit()
 

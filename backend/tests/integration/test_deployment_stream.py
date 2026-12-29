@@ -10,9 +10,7 @@ lookup session from ``app.api.deps.ticket_dependency`` plus the route's own sess
 would starve every other request of a connection.
 
 The claim is asserted where it can be observed: on the pool itself. The suite drives the
-real ASGI application over the websocket protocol with raw ``send``/``receive`` callables —
-``starlette.testclient.TestClient`` raises a ``StarletteDeprecationWarning`` under the
-pinned Starlette, which this project's ``filterwarnings = error`` turns into a failure —
+real ASGI application over the websocket protocol with raw ``send``/``receive`` callables,
 against a private PostgreSQL schema whose pool holds exactly two connections
 (``pool_size=2, max_overflow=0``). While the socket is accepted and the relay waits on a
 live run, every connection of that pool must be free: ``engine.pool.checkedout() == 0``.

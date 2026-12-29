@@ -17,14 +17,48 @@
  *    series colour alone (plan 0.7.5: a red badge always means something is wrong).
  * 4. There is exactly one palette: no theme-attribute selector, no light variant and no
  *    colour-scheme media override (plan 0.9.2).
- * 5. These tokens extend the plan 0.6.3 values: --fv-color-control (the form-control fill),
- *    --fv-color-critical-text (the lighter critical tone for text on the dark surfaces),
- *    --fv-color-warning-text (the lighter warning tone for text on the dark surfaces),
- *    --fv-color-link (the lighter brand tone for link text on the dark surfaces) and
- *    --fv-border-width (the rule width of a form control's edge); frontend/src/theme.ts
- *    exposes them as theme.colors.control, theme.colors.criticalText,
- *    theme.colors.warningText, theme.colors.link and theme.borderWidth, and the two
- *    files stay character-identical.
+ * 5. These five tokens are additive to plan 0.6.3: no value it fixes is changed, and every
+ *    0.6.3 row stands exactly as specified, including the four chart-series colours chosen
+ *    for its open chart-series row. This file and frontend/src/theme.ts are the design
+ *    record that carries the extension, one row per token — the custom property, its
+ *    value, the theme.ts key that mirrors it, what the token is used for and its contrast
+ *    rationale:
+ *    custom property           value    theme.ts key               used for, contrast rationale
+ *    ------------------------  -------  -------------------------  --------------------------------
+ *    --fv-color-control        #020617  theme.colors.control       the form-control fill, one step
+ *                                                                  below --fv-color-surface, so a
+ *                                                                  field inside a panel has a well
+ *                                                                  of its own and stays distinct
+ *                                                                  from surface and from bg; text
+ *                                                                  #e2e8f0 measures 16.36:1 and
+ *                                                                  muted text #94a3b8 7.87:1 on it
+ *    --fv-color-critical-text  #f87171  theme.colors.criticalText  critical text on the dark
+ *                                                                  surfaces; 6.45:1 on bg, 5.29:1
+ *                                                                  on surface and 7.29:1 on
+ *                                                                  control, where the status fill
+ *                                                                  --fv-color-critical measures
+ *                                                                  2.76:1 on bg
+ *    --fv-color-warning-text   #fbbf24  theme.colors.warningText   warning text on the dark
+ *                                                                  surfaces; 10.69:1 on bg, 8.76:1
+ *                                                                  on surface and 12.08:1 on
+ *                                                                  control, where the status fill
+ *                                                                  --fv-color-warning measures
+ *                                                                  3.56:1 on bg; distinct from
+ *                                                                  every chart-series colour
+ *    --fv-color-link           #60a5fa  theme.colors.link          link text on the dark surfaces;
+ *                                                                  7.02:1 on bg, 5.75:1 on surface
+ *                                                                  and 7.93:1 on control, where the
+ *                                                                  brand fill --fv-color-primary
+ *                                                                  measures 2.83:1 on surface,
+ *                                                                  below the WCAG AA 4.5:1 minimum
+ *                                                                  for normal-size text
+ *    --fv-border-width         1px      theme.borderWidth          the rule width of a form
+ *                                                                  control's edge; a length rather
+ *                                                                  than a colour, so no contrast
+ *                                                                  ratio, and its own token because
+ *                                                                  a rule width is not a spacing
+ *                                                                  step: it keeps 1px out of
+ *                                                                  components (plan 0.6.3, 0.6.5)
  */
 
 :root {
@@ -40,27 +74,37 @@
   /* Surfaces */
   --fv-color-bg: #0f172a;
   --fv-color-surface: #1e293b;
-  /* Form-control fill, one step below --fv-color-surface so a field inside a panel has a well of its own */
+  /*
+   * Form-control fill, one step below --fv-color-surface so a field inside a
+   * panel has a well of its own and reads distinct from both surface and bg;
+   * --fv-color-text measures 16.36:1 on it and --fv-color-text-muted 7.87:1.
+   */
   --fv-color-control: #020617;
   --fv-color-border: #334155;
 
   /* Text */
   --fv-color-text: #e2e8f0;
   --fv-color-text-muted: #94a3b8;
-  /* The lighter critical tone for text on the dark surfaces; --fv-color-critical stays the status fill */
+  /*
+   * The lighter critical tone for text on the dark surfaces; --fv-color-critical
+   * measures 2.76:1 on --fv-color-bg, below the WCAG AA 4.5:1 minimum for
+   * normal-size text, while this tone measures 6.45:1 on bg, 5.29:1 on surface
+   * and 7.29:1 on control, and --fv-color-critical stays the status fill.
+   */
   --fv-color-critical-text: #f87171;
   /*
    * The lighter warning tone for text on the dark surfaces; --fv-color-warning
    * measures 3.56:1 on --fv-color-bg, below the WCAG AA 4.5:1 minimum for
-   * normal-size text, while this tone clears that minimum on bg, surface and
-   * control, and --fv-color-warning stays the status fill.
+   * normal-size text, while this tone measures 10.69:1 on bg, 8.76:1 on surface
+   * and 12.08:1 on control, and --fv-color-warning stays the status fill.
    */
   --fv-color-warning-text: #fbbf24;
   /*
    * The lighter brand tone for link text: --fv-color-primary measures 2.83:1 on
    * --fv-color-surface, below the WCAG AA 4.5:1 minimum for normal-size text,
-   * while this tone clears that minimum on bg, surface and control; the primary
-   * token stays the brand fill for primary actions and the selected tab.
+   * while this tone measures 7.02:1 on bg, 5.75:1 on surface and 7.93:1 on
+   * control; the primary token stays the brand fill for primary actions and the
+   * selected tab.
    */
   --fv-color-link: #60a5fa;
 

@@ -8,6 +8,31 @@
  * properties, so charts, the terminal and the topology graph read them here.
  * Values are character-identical to the matching `--fv-*` custom properties; a
  * token changed here is changed in `styles/tokens.css` in the same commit.
+ *
+ * Five of the tokens below are an intentional additive extension of AAP 0.6.3:
+ * no value the plan's token table fixes is changed, and every 0.6.3 row stands
+ * exactly as specified, including the four chart-series colours chosen for its
+ * open chart-series row. This file and the `styles/tokens.css` header are the
+ * design record that carries the extension, one entry per token here and one
+ * table row there:
+ *
+ * - `--fv-color-link` (`colors.link`, `#60a5fa`) — link text on the dark
+ *   surfaces: 7.02:1 on `bg`, 5.75:1 on `surface`, 7.93:1 on `control`, where
+ *   the brand fill `--fv-color-primary` is 2.83:1 on `surface`, below the WCAG
+ *   AA 4.5:1 minimum for normal-size text.
+ * - `--fv-color-warning-text` (`colors.warningText`, `#fbbf24`) — warning
+ *   text on the dark surfaces: 10.69:1 on `bg`, 8.76:1 on `surface`, 12.08:1 on
+ *   `control`, where the status fill `--fv-color-warning` is 3.56:1 on `bg`.
+ * - `--fv-color-critical-text` (`colors.criticalText`, `#f87171`) — critical
+ *   text on the dark surfaces: 6.45:1 on `bg`, 5.29:1 on `surface`, 7.29:1 on
+ *   `control`, where the status fill `--fv-color-critical` is 2.76:1 on `bg`.
+ * - `--fv-color-control` (`colors.control`, `#020617`) — the form-control
+ *   fill, one step below `--fv-color-surface` so a field inside a panel has a
+ *   well of its own; text `#e2e8f0` 16.36:1 and muted text `#94a3b8` 7.87:1 on
+ *   the fill.
+ * - `--fv-border-width` (`borderWidth`, `1px`) — the rule width of a form
+ *   control's edge: not a colour, so no contrast ratio; its own token because a
+ *   rule width is a layout length rather than a spacing step.
  */
 import type { ITheme } from '@xterm/xterm';
 
@@ -36,8 +61,8 @@ export const colors = {
   /**
    * The critical tone for TEXT on the dark surfaces. `critical` is the status
    * fill and measures 2.76:1 on `bg`, below the 4.5:1 WCAG AA minimum for
-   * normal-size text, while this tone measures 6.45:1 on `bg` and 5.29:1 on
-   * `surface`.
+   * normal-size text, while this tone measures 6.45:1 on `bg`, 5.29:1 on
+   * `surface` and 7.29:1 on `control`.
    */
   criticalText: '#f87171',
   neutral: '#475569',
@@ -47,7 +72,8 @@ export const colors = {
    * The fill of a form control, one step below `surface` (which `Card` paints)
    * so a field inside a panel reads as a well of its own instead of the panel's
    * exact fill. Tailwind slate-950, the same family as `bg` slate-900,
-   * `surface` slate-800 and `border` slate-700.
+   * `surface` slate-800 and `border` slate-700. `text` measures 16.36:1 on this
+   * fill and `textMuted` 7.87:1, both clear of the WCAG AA 4.5:1 minimum.
    */
   control: '#020617',
   border: '#334155',
@@ -145,9 +171,12 @@ export const radii = {
 export type RadiusToken = keyof typeof radii;
 
 /**
- * The one rule width a form control's edge is drawn at — `--fv-border-width`.
- * It is its own token because a rule width is a layout length rather than a
- * spacing step.
+ * The one rule width a form control's edge is drawn at — mirrors
+ * `--fv-border-width`. It is deliberately its own token because a rule width is
+ * a layout length rather than a spacing step, and it exists so no component
+ * writes `1px`: AAP 0.6.5 keeps value literals in `styles/tokens.css` and this
+ * file, never in a component. It is a length, not a colour, so it carries no
+ * contrast ratio.
  */
 export const borderWidth = '1px' as const;
 

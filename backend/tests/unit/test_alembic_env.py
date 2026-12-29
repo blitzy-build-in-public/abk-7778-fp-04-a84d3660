@@ -17,7 +17,7 @@ as a refused connection — leaves through the one redacted
   one ``_require_async_dsn`` rule.
 * **Offline SQL needs the DSN and nothing else.** ``alembic upgrade head --sql``
   exits 0 with only ``FLEETVIEW_DATABASE_URL`` in the child's environment and emits
-  the DDL of all five revisions from ``0001`` to head, and the DSN password appears
+  the DDL of every revision from ``0001`` to head, and the DSN password appears
   in neither stream.
 * **The guarded failure line.** With no DSN the command exits non-zero on
   ``database migration failed: FLEETVIEW_DATABASE_URL is not set``, not on a pydantic
@@ -164,7 +164,7 @@ def test_settings_applies_the_same_dsn_rule_message(value: str) -> None:
 
 
 def test_upgrade_head_sql_needs_only_the_database_url_and_keeps_the_password_out() -> None:
-    """``upgrade head --sql`` exits 0 with just the DSN and emits all five revisions."""
+    """``upgrade head --sql`` exits 0 with just the DSN and emits every revision to head."""
     result = _run_alembic(
         ["upgrade", "head", "--sql"],
         env=_environment(FLEETVIEW_DATABASE_URL=_DSN),
@@ -179,7 +179,11 @@ def test_upgrade_head_sql_needs_only_the_database_url_and_keeps_the_password_out
     assert "CREATE INDEX ix_services_health_events_service_created" in result.stdout
     assert "CREATE INDEX ix_deployments_started" in result.stdout
     assert "CONSTRAINT ck_hosts_id_ulid CHECK" in result.stdout
+    assert "CREATE INDEX ix_log_entries_ts_id" in result.stdout
+    assert "CREATE INDEX ix_host_status_events_started" in result.stdout
+    assert "ALTER TABLE hosts ALTER COLUMN agent_version TYPE VARCHAR(64)" in result.stdout
     assert "version_num='0005'" in result.stdout
+    assert "version_num='0007'" in result.stdout
     assert _DB_PASSWORD not in output
 
 

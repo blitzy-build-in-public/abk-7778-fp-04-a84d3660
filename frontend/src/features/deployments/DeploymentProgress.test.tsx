@@ -31,13 +31,21 @@
  * still shows the not-found card, and a later background refetch keeps that
  * card instead of flipping it back to loading.
  *
+ * A deployment that reaches a terminal status while its output socket is still
+ * CONNECTING is not aborted. Closing a connecting socket fails the handshake in
+ * the browser and discards the excerpt and terminal status frame the server
+ * replays to every new socket (AAP 0.7.3), so the socket is left to open, the
+ * replay is rendered without the polled-excerpt label, and the socket is closed
+ * with 1000 once open — both when the status poll reports the terminal row and
+ * when the panel unmounts mid-handshake.
+ *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub from
  * `test/render.tsx` and its own WebSocket registry, renders through
  * `renderWithProviders`, and resets the shared stream and session stores
  * before it starts, so no query cache, handler table, socket or topic survives
  * a case. Nothing reaches the network and the cases run on real timers.
  */
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { queryKeys } from '../../api/queries';
@@ -81,6 +89,25 @@ const DEPLOYMENT: Deployment = {
 
 /** The single-use ticket the stubbed `POST /api/v1/stream/tickets` hands back. */
 const TICKET: StreamTicket = { ticket: 't-1', expires_at: '2026-05-04T10:16:30Z' };
+
+/**
+ * The row the list reports once a 0-second run has finished: `succeeded` with a
+ * stored excerpt, so the panel would fall back to the excerpt if the socket
+ * never delivered a frame.
+ */
+const TERMINAL_ROW: Deployment = {
+  ...DEPLOYMENT,
+  to_sha: 'c'.repeat(40),
+  status: 'succeeded',
+  finished_at: '2026-05-04T10:15:01Z',
+  output_excerpt: 'stored excerpt line\n',
+};
+
+/** The label the panel shows above output it took from the stored excerpt. */
+const FALLBACK_LABEL = 'output so far (from status polling)';
+
+/** One line the server streams over the progress socket (AAP 0.7.3). */
+const STREAMED_LINE = 'deploy: pulled origin/main and restarted demo.service';
 
 /** The progress socket of the deployment under test, as `wsUrl` addresses it. */
 const STREAM_PATH = `/api/v1/deployments/${String(ACCEPTED.deployment_id)}/stream`;
@@ -329,5 +356,88 @@ describe('DeploymentProgress: a row the unfiltered list has not delivered yet', 
     expect(screen.queryByText(WAITING_MESSAGE)).toBeNull();
     expect(fetchStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(0);
     expect(registry.instances).toHaveLength(0);
+  });
+});
+
+/* ============================================================================
+ * A terminal status while the output socket is still connecting
+ * ========================================================================== */
+
+describe('DeploymentProgress: a terminal status while the socket is still connecting', () => {
+  it('leaves the connecting socket to stream the finished run and its replay', async () => {
+    let reads = 0;
+    const fetchStub = createFetchStub({
+      'POST /api/v1/auth/refresh': () => UNAUTHENTICATED_REFRESH,
+      'GET /api/v1/deployments': () => {
+        reads += 1;
+        return { body: [reads === 1 ? DEPLOYMENT : TERMINAL_ROW] };
+      },
+      'POST /api/v1/stream/tickets': () => ({ body: TICKET }),
+    });
+    fetchStub.install();
+
+    const { queryClient } = renderWithProviders(
+      <DeploymentProgress deploymentId={DEPLOYMENT_ID} />,
+    );
+
+    expect(await screen.findByText(STATUS_LABEL)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(registry.byUrl(STREAM_PATH)).toBeDefined();
+    });
+    const socket = registry.byUrl(STREAM_PATH);
+    if (socket === undefined) {
+      throw new Error('the deployment socket was never opened');
+    }
+    expect(socket.readyState).toBe(socket.CONNECTING);
+
+    // The 0-second run reached its terminal status in the list while the
+    // handshake was still in flight.
+    await queryClient.invalidateQueries({ queryKey: ['deployments'] });
+    expect(await screen.findByText('succeeded')).toBeInTheDocument();
+    expect(socket.readyState).toBe(socket.CONNECTING);
+
+    // A socket in CONNECTING is not aborted: closing it there fails the
+    // handshake in the browser and throws the server's replay away.
+    expect(socket.closeCalls).toHaveLength(0);
+
+    // The handshake completes and the server replays the run's output and its
+    // terminal status frame (AAP 0.7.3).
+    act(() => {
+      socket.emitOpen();
+      socket.emitMessage({ type: 'output', line: STREAMED_LINE, stream: 'stdout' });
+      socket.emitMessage({ type: 'status', status: 'succeeded', to_sha: TERMINAL_ROW.to_sha });
+    });
+
+    expect(await screen.findByText(STREAMED_LINE)).toBeInTheDocument();
+    expect(screen.queryByText(FALLBACK_LABEL)).toBeNull();
+    expect(socket.closeCalls).toEqual([{ code: 1000, reason: '' }]);
+  });
+
+  it('closes a connecting socket only once it opens when the panel unmounts', async () => {
+    const fetchStub = installStub([DEPLOYMENT]);
+    const { unmount } = renderWithProviders(
+      <DeploymentProgress deploymentId={DEPLOYMENT_ID} />,
+    );
+
+    expect(await screen.findByText(STATUS_LABEL)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(registry.byUrl(STREAM_PATH)).toBeDefined();
+    });
+    const socket = registry.byUrl(STREAM_PATH);
+    if (socket === undefined) {
+      throw new Error('the deployment socket was never opened');
+    }
+    expect(socket.readyState).toBe(socket.CONNECTING);
+    expect(fetchStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
+
+    // The panel goes away mid-handshake: the socket is not aborted, and its
+    // close waits for the open it then makes with the same code.
+    unmount();
+    expect(socket.closeCalls).toHaveLength(0);
+
+    act(() => {
+      socket.emitOpen();
+    });
+    expect(socket.closeCalls).toEqual([{ code: 1000, reason: '' }]);
   });
 });

@@ -20,7 +20,10 @@
  *   `1012` (host or backend restart) reconnect once, `4401` and `4403` (a
  *   rejected ticket) stop and say so, and any other close retries with capped
  *   exponential backoff before falling back to poll-only mode, where the row's
- *   `output_excerpt` and the 10 s poll keep the operator informed.
+ *   `output_excerpt` and the 10 s poll keep the operator informed. A socket
+ *   still in its handshake is never aborted: closing a CONNECTING socket fails
+ *   the handshake in the browser and throws away the replay the server would
+ *   have delivered, so that close waits for the open.
  * - Single-use tickets (plan 0.4.5). Every connection — the first and each
  *   reconnect — mints its own ticket for `resource: 'stream'` and presents it
  *   as `?ticket=`; the access token never reaches a socket URL (plan 0.4.7).
@@ -584,7 +587,10 @@ function DeploymentOutputStream({
   // must see the status of the current commit, not the one the effect started
   // under. A run that reaches a terminal status ends its socket here as well, so
   // a status the 10 s poll observed closes a socket the stream has not closed
-  // itself yet (plan 0.4.5).
+  // itself yet (plan 0.4.5). A socket still CONNECTING is left alone: aborting
+  // the handshake makes the browser fail the connection and throws away the
+  // excerpt and terminal status the server replays to every new socket (plan
+  // 0.7.3), so the socket opens, delivers that replay and `handleFrame` ends it.
   useEffect(() => {
     statusRef.current = status;
     if (status === 'running') {
@@ -594,12 +600,15 @@ function DeploymentOutputStream({
     if (socket === null) {
       return;
     }
+    if (socket.readyState === WebSocket.CONNECTING) {
+      return;
+    }
     socketRef.current = null;
     socket.onopen = null;
     socket.onmessage = null;
     socket.onclose = null;
     socket.onerror = null;
-    if (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN) {
+    if (socket.readyState === WebSocket.OPEN) {
       socket.close(1000);
     }
     setPhase('ended');
@@ -703,8 +712,19 @@ function DeploymentOutputStream({
 
     const closeSocket = (target: WebSocket, code: number): void => {
       detach(target);
-      if (target.readyState === WebSocket.CONNECTING || target.readyState === WebSocket.OPEN) {
+      if (target.readyState === WebSocket.OPEN) {
         target.close(code);
+        return;
+      }
+      if (target.readyState === WebSocket.CONNECTING) {
+        // Closing a socket whose handshake is still in flight aborts the
+        // connection and makes the browser log a handshake failure, so the close
+        // waits for the open: the socket then closes cleanly with the same code
+        // (plan 0.4.5).
+        target.onopen = () => {
+          target.onopen = null;
+          target.close(code);
+        };
       }
     };
 

@@ -32,8 +32,10 @@
  *   lifecycle mutation itself (plan 0.6.2).
  * - The container log drawer, opened by a row's Logs action and keyed by the
  *   selected container, over `WS /api/v1/hosts/{id}/containers/{cid}/logs`.
- * - The pull-image form for this host, disabled while the runtime is
- *   unavailable so a pull is never offered against a host that cannot answer.
+ * - The pull-image form for this host, inert while the runtime is unavailable
+ *   so a pull is never offered against a host that cannot answer. Its note is
+ *   the same cause the panel states, from the same error code, so the card
+ *   cannot name a cause that contradicts the sentence above it.
  *
  * Colour is reserved for status (plan 0.7.5): a state badge wears the tone of
  * the container's state, and an unknown daemon state is neutral while still
@@ -114,6 +116,15 @@ const AGENT_OFFLINE_MESSAGE =
   "Runtime unavailable — this host's agent is not connected, so container state cannot be read.";
 const DAEMON_UNREACHABLE_MESSAGE =
   'Runtime unavailable — the Docker daemon on this host could not be reached.';
+
+/**
+ * The short form of those two causes for the pull card, where the note is a
+ * hint beside the control rather than a sentence about the table: the same
+ * distinction, so the card and the panel never name different causes for one
+ * failure (plan 0.7.5, 0.14.1).
+ */
+const AGENT_OFFLINE_PULL_REASON = "The host's agent is not connected";
+const DAEMON_UNREACHABLE_PULL_REASON = "The host's Docker daemon could not be reached";
 
 /** Fallback when the backend sent no message of its own. */
 const FALLBACK_ERROR_MESSAGE = 'Containers could not be read from this host.';
@@ -385,9 +396,22 @@ function errorSentence(error: unknown): string {
   return message === '' ? FALLBACK_ERROR_MESSAGE : message;
 }
 
-/** Whether an error says the host's container runtime cannot be reached at all. */
-function isRuntimeUnavailable(error: unknown): boolean {
-  return error instanceof ApiRequestError && RUNTIME_UNAVAILABLE_CODES.has(error.code);
+/**
+ * Why the pull form is inert, or `undefined` while the host's container runtime
+ * can be asked. It reads the same availability codes, with the same split, that
+ * {@link errorSentence} makes for the panel, because the card and the panel
+ * report one failure: `agent_offline` is a host with no control channel, and
+ * `agent_error`/`runtime_unavailable` is a Docker daemon that could not be
+ * reached (plan 0.7.5, 0.14.1).
+ */
+function pullUnavailableReason(error: unknown): string | undefined {
+  if (!(error instanceof ApiRequestError)) {
+    return undefined;
+  }
+  if (error.code === AGENT_OFFLINE_CODE) {
+    return AGENT_OFFLINE_PULL_REASON;
+  }
+  return RUNTIME_UNAVAILABLE_CODES.has(error.code) ? DAEMON_UNREACHABLE_PULL_REASON : undefined;
 }
 
 /** React's key for a row: the container id, so a refetch reuses each row's DOM node. */
@@ -544,7 +568,7 @@ export function ContainerList({
 
   const rows = data ?? EMPTY_ROWS;
   const errorText = error === null ? null : errorSentence(error);
-  const runtimeUnavailable = isRuntimeUnavailable(error);
+  const pullReason = pullUnavailableReason(error);
   const refreshing = isFetching && !isLoading;
   const markedContainerId = selectedContainerId ?? selected?.id ?? null;
 
@@ -749,7 +773,7 @@ export function ContainerList({
         {body}
       </Card>
 
-      <ImagePullForm hostId={hostId} disabled={runtimeUnavailable} onPulled={handlePulled} />
+      <ImagePullForm hostId={hostId} disabledReason={pullReason} onPulled={handlePulled} />
 
       <ContainerLogDrawer
         hostId={hostId}

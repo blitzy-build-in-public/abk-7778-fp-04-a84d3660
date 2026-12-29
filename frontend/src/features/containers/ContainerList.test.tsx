@@ -1,0 +1,196 @@
+/**
+ * Behavioural tests for one host's container inventory (`ContainerList.tsx`) —
+ * the failure states the surface distinguishes (AAP 0.7.5, 0.14.1).
+ *
+ * The control plane separates two causes behind `runtime unavailable`: the host
+ * has no agent channel (`agent_offline`) and the Docker daemon behind the agent
+ * cannot be reached (`agent_error`, `runtime_unavailable`). The panel and the
+ * pull card are one surface, so both must name the cause that was observed —
+ * the defect pinned here was the pull card's note reading "The host's agent is
+ * not connected" beside a panel that said the daemon could not be reached.
+ *
+ * Determinism (AAP 0.14.2): each case installs its own fetch stub through
+ * `test/render.tsx` and renders through `renderWithProviders`, so no query
+ * cache, no route entry and no handler table outlives it; the auth store the
+ * row controls gate on is reset around every case, and no clock is read.
+ */
+import { fireEvent, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { AuthUser, Container } from '../../api/types';
+import { resetAuthForTests } from '../../hooks/useAuth';
+import { createFetchStub, renderWithProviders } from '../../test/render';
+import type { FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
+import { ContainerList } from './ContainerList';
+
+/* ============================================================================
+ * Fixtures
+ * ========================================================================== */
+
+/** The host the inventory belongs to: a ULID, as `hosts.id` is. */
+const HOST_ID = '01J9Z0HOST0000000000000001';
+
+/** The handler key and the path the inventory endpoint answers on (AAP 0.7.3). */
+const CONTAINERS_HANDLER_KEY = 'GET /api/v1/hosts/:id/containers';
+const CONTAINERS_PATH = '/api/v1/hosts/:id/containers';
+
+/** The label of the pull form's one control and of its submit primitive. */
+const PULL_INPUT_LABEL = 'Image reference';
+const PULL_SUBMIT_LABEL = 'Pull image';
+
+/** A reference that passes the form's grammar, so only the inert state can stop it. */
+const REFERENCE = 'nginx:1.27';
+
+/** The signed-in operator the row controls gate on. */
+const OPERATOR: AuthUser = { id: 7, email: 'operator@fleetview.local', role: 'operator' };
+
+/** One running container, as `GET /hosts/{id}/containers` reports it. */
+const CONTAINER: Container = {
+  id: 'c0n71a1ner00000000000001',
+  name: 'fleetview-edge',
+  image: 'nginx:1.27',
+  state: 'running',
+  status: 'Up 4 minutes',
+  ports: [],
+  labels: {},
+};
+
+/**
+ * The two causes, as the panel above the table states them and as the pull
+ * card's note beside the control states the same cause (AAP 0.7.5).
+ */
+const AGENT_OFFLINE_PANEL =
+  "Runtime unavailable — this host's agent is not connected, so container state cannot be read.";
+const DAEMON_UNREACHABLE_PANEL =
+  'Runtime unavailable — the Docker daemon on this host could not be reached.';
+const AGENT_OFFLINE_PULL_REASON = "The host's agent is not connected";
+const DAEMON_UNREACHABLE_PULL_REASON = "The host's Docker daemon could not be reached";
+
+/**
+ * The availability codes the control plane can answer the inventory with, the
+ * panel sentence each earns and the causes each must leave off the pull card.
+ * `agent_error` and `runtime_unavailable` differ only in the code they carry,
+ * so they share one table of cases.
+ */
+const FAILURE_CASES = [
+  {
+    code: 'agent_offline',
+    status: 503,
+    panel: AGENT_OFFLINE_PANEL,
+    pullReason: AGENT_OFFLINE_PULL_REASON,
+    otherReason: DAEMON_UNREACHABLE_PULL_REASON,
+  },
+  {
+    code: 'runtime_unavailable',
+    status: 503,
+    panel: DAEMON_UNREACHABLE_PANEL,
+    pullReason: DAEMON_UNREACHABLE_PULL_REASON,
+    otherReason: AGENT_OFFLINE_PULL_REASON,
+  },
+  {
+    code: 'agent_error',
+    status: 502,
+    panel: DAEMON_UNREACHABLE_PANEL,
+    pullReason: DAEMON_UNREACHABLE_PULL_REASON,
+    otherReason: AGENT_OFFLINE_PULL_REASON,
+  },
+] as const;
+
+/* ============================================================================
+ * Harness
+ * ========================================================================== */
+
+/** The uniform error envelope the API sends on a non-2xx response (AAP 0.7.3). */
+function errorEnvelope(code: string, message: string): object {
+  return { error: { code, message, details: {} } };
+}
+
+/** Answers the session bootstrap the row controls' role gate triggers. */
+const SESSION_HANDLERS: FetchStubHandlers = {
+  'POST /api/v1/auth/refresh': () => ({
+    body: { access_token: 'test-access-token', expires_in: 900 },
+  }),
+  'GET /api/v1/auth/me': () => ({ body: OPERATOR }),
+};
+
+/** Installs a fetch stub with the session handlers plus the case's inventory answer. */
+function installStub(inventory: () => StubResponse): FetchStub {
+  const stub = createFetchStub({
+    ...SESSION_HANDLERS,
+    [CONTAINERS_HANDLER_KEY]: inventory,
+  });
+  stub.install();
+  return stub;
+}
+
+beforeEach(() => {
+  resetAuthForTests();
+});
+
+afterEach(() => {
+  resetAuthForTests();
+  // The stub is installed with `vi.stubGlobal`, so removing it here keeps a
+  // later case from answering through this one's handler table.
+  vi.unstubAllGlobals();
+});
+
+/* ============================================================================
+ * Failure states: one cause, stated twice in agreement
+ * ========================================================================== */
+
+describe('ContainerList: the pull card states the cause the panel states', () => {
+  it.each(FAILURE_CASES)(
+    'states the cause of $code in the panel and in the pull card',
+    async ({ code, status, panel, pullReason, otherReason }) => {
+      installStub(() => ({ status, body: errorEnvelope(code, 'The daemon could not be asked.') }));
+
+      renderWithProviders(<ContainerList hostId={HOST_ID} />);
+
+      // The panel reports the failure. With no rows on screen the read is the
+      // whole body, so the sentence arrives through `StateMessage`.
+      expect(await screen.findByText(panel)).toBeInTheDocument();
+
+      // The pull card states the same cause: visible hint, control title and
+      // description, with the form's controls inert.
+      const submitButton = screen.getByRole('button', { name: PULL_SUBMIT_LABEL });
+      expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeDisabled();
+      expect(submitButton).toBeDisabled();
+      expect(screen.getByText(pullReason)).toBeVisible();
+      expect(submitButton).toHaveAttribute('title', pullReason);
+      expect(submitButton).toHaveAccessibleDescription(pullReason);
+      // The other cause appears nowhere on the screen.
+      expect(screen.queryByText(otherReason)).toBeNull();
+    },
+  );
+
+  it('leaves the pull form usable when the inventory reads cleanly', async () => {
+    const stub = installStub(() => ({ body: [CONTAINER] }));
+
+    renderWithProviders(<ContainerList hostId={HOST_ID} />);
+
+    expect(await screen.findByText('fleetview-edge')).toBeInTheDocument();
+
+    // No cause was reported, so nothing disables the form: a reference typed in
+    // can be pulled (AAP 0.10.2 row 3).
+    const input = screen.getByLabelText(PULL_INPUT_LABEL);
+    expect(input).toBeEnabled();
+    fireEvent.change(input, { target: { value: REFERENCE } });
+    expect(screen.getByRole('button', { name: PULL_SUBMIT_LABEL })).toBeEnabled();
+    expect(stub.callsFor('GET', CONTAINERS_PATH).length).toBeGreaterThan(0);
+  });
+
+  it('keeps the pull form usable for a failure that is not about the runtime', async () => {
+    // A fault the runtime's availability says nothing about: the panel reports
+    // the server's own message and the pull card stays ready, because the host
+    // has not been shown unable to take a pull.
+    const failure = 'The container list could not be assembled.';
+    installStub(() => ({ status: 500, body: errorEnvelope('internal_error', failure) }));
+
+    renderWithProviders(<ContainerList hostId={HOST_ID} />);
+
+    expect(await screen.findByText(failure)).toBeInTheDocument();
+    expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeEnabled();
+    expect(screen.queryByText(AGENT_OFFLINE_PULL_REASON)).toBeNull();
+    expect(screen.queryByText(DAEMON_UNREACHABLE_PULL_REASON)).toBeNull();
+  });
+});

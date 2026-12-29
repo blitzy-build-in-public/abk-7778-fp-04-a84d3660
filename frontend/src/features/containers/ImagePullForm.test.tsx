@@ -21,6 +21,10 @@
  * 3. An `error` frame — the daemon's own message, and no success line.
  * 4. A `done` frame with no digest — `digest not reported` rather than an
  *    invented digest.
+ * 5. A `disabledReason` from the caller — the form is inert and the sentence on
+ *    screen is the one the caller reported, which is what lets the container
+ *    surface say "its Docker daemon could not be reached" instead of the one
+ *    agent-offline sentence a boolean prop could only ever name.
  *
  * Every case also asserts the request the form actually sent, and that a
  * reference the grammar refuses never leaves the browser.
@@ -78,6 +82,17 @@ const INVALID_REFERENCE = 'Not A Reference';
 /** The field sentence a reference the grammar refuses earns (AAP 0.4.3). */
 const REFERENCE_RULE_SENTENCE = `Use ${REFERENCE_HINT}.`;
 
+/**
+ * The two causes the container surface reports when the host cannot take a
+ * pull: no agent channel to the plane, or a Docker daemon that could not be
+ * reached. The form is given the one the caller observed and must state that
+ * one — the defect this covers was the form naming the first for both.
+ */
+const INERT_REASONS = [
+  "The host's agent is not connected",
+  "The host's Docker daemon could not be reached",
+] as const;
+
 /** The progress frames a pull of a multi-layer image emits before its verdict. */
 const PROGRESS_FRAMES: readonly unknown[] = [
   { type: 'progress', id: '7f9c1a2b', status: 'Pulling fs layer' },
@@ -107,13 +122,16 @@ afterEach(() => {
 /**
  * Renders the form for `HOST_ID` over a pull stream answering `frames` and
  * returns the fetch double and the callback spy; the case then types a
- * reference and activates submit with `submit`.
+ * reference and activates submit with `submit`. `disabledReason` is the cause
+ * the caller's container surface reported, which makes the form inert.
  */
-function mountPullForm(frames: readonly unknown[]): PullHarness {
+function mountPullForm(frames: readonly unknown[], disabledReason?: string): PullHarness {
   const stub = createFetchStub({ [PULL_HANDLER_KEY]: () => ({ ndjson: frames }) });
   stub.install();
   const onPulled = vi.fn<PullCallback>();
-  renderWithProviders(<ImagePullForm hostId={HOST_ID} onPulled={onPulled} />);
+  renderWithProviders(
+    <ImagePullForm hostId={HOST_ID} onPulled={onPulled} disabledReason={disabledReason} />,
+  );
   return { stub, onPulled };
 }
 
@@ -228,5 +246,53 @@ describe('ImagePullForm: the terminal frame decides the verdict', () => {
     expect(stub.calls).toHaveLength(0);
     expect(screen.queryByText(/Image pulled/)).toBeNull();
     expect(onPulled).not.toHaveBeenCalled();
+  });
+});
+
+/* ============================================================================
+ * The inert state names the cause the caller reported
+ * ========================================================================== */
+
+describe('ImagePullForm: the inert state names the cause it is given', () => {
+  it.each(INERT_REASONS)('states "%s" and starts no pull', (reason) => {
+    const { stub, onPulled } = mountPullForm([], reason);
+
+    const input = screen.getByLabelText(INPUT_LABEL);
+    const submitButton = screen.getByRole('button', { name: SUBMIT_LABEL });
+
+    // Both controls are inert, and the cause reaches the operator three ways:
+    // the hint beside the control, the control's title and its description.
+    expect(input).toBeDisabled();
+    expect(submitButton).toBeDisabled();
+    expect(screen.getByText(reason)).toBeVisible();
+    expect(submitButton).toHaveAttribute('title', reason);
+    expect(submitButton).toHaveAccessibleDescription(reason);
+    // The other cause is nowhere on screen: one failure, one sentence.
+    for (const other of INERT_REASONS) {
+      if (other !== reason) {
+        expect(screen.queryByText(other)).toBeNull();
+      }
+    }
+
+    // The refusal is the form's own, not only the controls' disabled
+    // attribute: a submit arriving while inert still sends nothing.
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(stub.calls).toHaveLength(0);
+    expect(onPulled).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'no reason at all', reason: undefined },
+    { label: 'an empty reason', reason: '' },
+  ])('leaves the pull usable with $label', async ({ reason }) => {
+    const { stub } = mountPullForm([{ type: 'done', digest: DIGEST }], reason);
+
+    // As `Button` sets out, only a non-empty reason makes a control inert, so
+    // an absent one never disables the form.
+    expect(screen.getByLabelText(INPUT_LABEL)).toBeEnabled();
+    submit(REFERENCE);
+
+    await screen.findByText(`Image pulled: ${REFERENCE}`);
+    expectOnePullRequest(stub, REFERENCE);
   });
 });

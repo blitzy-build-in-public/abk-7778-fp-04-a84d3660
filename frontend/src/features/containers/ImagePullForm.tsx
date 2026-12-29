@@ -31,6 +31,13 @@
  * this screen knows nothing about them and pretends to nothing: the agent is
  * the gate, and its refusal arrives as the daemon's message.
  *
+ * The inert state is the parent's to explain, never this file's to invent: a
+ * disconnected agent and an unreachable Docker daemon are different causes
+ * (plan 0.14.1), and only the caller that read the failure knows which one it
+ * was. `disabledReason` carries that cause's sentence and is what makes the
+ * form inert, the same contract `Button` sets out, so the form cannot be inert
+ * while stating a cause that contradicts the surface around it.
+ *
  * Styling obeys the design-layer contract (plan 0.6.5): every colour, length,
  * radius and font comes from `theme.ts`, the only control elements are the
  * `Field`/`TextInput` and `Button` primitives, and the global
@@ -92,9 +99,6 @@ const DIGEST_PATTERN = /sha256:[a-f0-9]{64}/;
  */
 const EMPTY_REFERENCE_ERROR = 'Enter an image reference.';
 const REFERENCE_RULE_ERROR = `Use ${REFERENCE_HINT}.`;
-
-/** Why the form is inert when the host's agent has no channel to the plane. */
-const AGENT_OFFLINE_REASON = "The host's agent is not connected";
 
 /** The one sentence for a failure that carried no message of its own. */
 const UNEXPECTED_ERROR = 'The pull failed and the server reported no reason.';
@@ -505,8 +509,15 @@ export interface ImagePullFormProps {
    * preselect what was pulled.
    */
   onPulled?: (reference: string, digest: string | null) => void;
-  /** True when the host's agent is offline: the form renders inert and says why. */
-  disabled?: boolean;
+  /**
+   * Why the host cannot take a pull: the form renders inert and names that
+   * cause as the control's hint and title, as `Button`'s own `disabledReason`
+   * contract does. The caller supplies it because only the caller read the
+   * failure — an agent with no channel and a Docker daemon that cannot be
+   * reached are two different causes, and each is its own sentence (plan
+   * 0.14.1). Absent (or empty) leaves the form ready.
+   */
+  disabledReason?: string;
 }
 
 /**
@@ -516,10 +527,15 @@ export interface ImagePullFormProps {
 export function ImagePullForm({
   hostId,
   onPulled,
-  disabled = false,
+  disabledReason,
 }: ImagePullFormProps): ReactElement {
   const pullImage = usePullImage();
   const [stored, setStored] = useState<PullFormState>(() => initialFormState(hostId));
+
+  // `Button`'s rule, applied to the whole form: a non-empty reason is what makes
+  // it inert. One value decides both, so the form cannot be inert with no cause
+  // on screen and cannot name one while it still accepts a pull.
+  const inert = disabledReason !== undefined && disabledReason !== '';
 
   // The pull in flight: its controller, and the host it was started for. This is
   // also the double-submit guard, because a second submit while one is running
@@ -560,7 +576,7 @@ export function ImagePullForm({
   const pulling = pullImage.isPending;
 
   const submit = (): void => {
-    if (disabled || activeRef.current !== null) {
+    if (inert || activeRef.current !== null) {
       return;
     }
     const reference = form.reference;
@@ -703,7 +719,7 @@ export function ImagePullForm({
   };
 
   const handleBlur = (): void => {
-    if (disabled) {
+    if (inert) {
       return;
     }
     // An untouched empty field is not wrong yet: the empty message belongs to a
@@ -739,7 +755,7 @@ export function ImagePullForm({
               onChange={handleChange}
               onBlur={handleBlur}
               onKeyDown={handleKeyDown}
-              disabled={disabled}
+              disabled={inert}
               autoComplete="off"
               autoCapitalize="none"
               autoCorrect="off"
@@ -751,8 +767,8 @@ export function ImagePullForm({
             <Button
               variant="primary"
               loading={pulling}
-              disabled={disabled || form.reference === ''}
-              disabledReason={disabled ? AGENT_OFFLINE_REASON : undefined}
+              disabled={inert || form.reference === ''}
+              disabledReason={inert ? disabledReason : undefined}
               onClick={submit}
             >
               Pull image

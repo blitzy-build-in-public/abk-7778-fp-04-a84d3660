@@ -19,7 +19,10 @@
  * `DeploymentStatusPayload` carries `to_sha` optional-nullable: its producer
  * always publishes the key and sends `null` when no commit was resolved
  * (`backend/app/services/deployments.py`), while an envelope that omits it
- * still validates, `HostMetricSummaryPayload.disk_percent` is nullable because
+ * still validates, and carries `rollback_of` as the optional integer the
+ * rollback-start envelope alone publishes (the `deployments.id` it reverses,
+ * never null; the deploy-start and status-transition envelopes omit it),
+ * `HostMetricSummaryPayload.disk_percent` is nullable because
  * `_metric_summary` publishes `max(..., default=None)` for a report whose host
  * carried no filesystem (`backend/app/services/ingest.py`), and
  * `ContainerLogFrame` carries `dropped` optional-nullable beside a nullable
@@ -103,11 +106,12 @@ describe('dashboard wire contract', () => {
     expectTypeOf<ServiceHealthPayload['latency_ms']>().toEqualTypeOf<number | null>();
   });
 
-  it('keeps deployment.status to_sha optional-nullable beside the null the producer sends', () => {
+  it('keeps deployment.status to_sha optional-nullable and its rollback-start rollback_of optional', () => {
     expectTypeOf<keyof DeploymentStatusPayload>().toEqualTypeOf<
-      'deployment_id' | 'host_id' | 'status' | 'to_sha'
+      'deployment_id' | 'host_id' | 'status' | 'to_sha' | 'rollback_of'
     >();
     expectTypeOf<DeploymentStatusPayload['to_sha']>().toEqualTypeOf<string | null | undefined>();
+    expectTypeOf<DeploymentStatusPayload['rollback_of']>().toEqualTypeOf<number | undefined>();
   });
 
   it('admits a null disk_percent on the metric summary payload', () => {

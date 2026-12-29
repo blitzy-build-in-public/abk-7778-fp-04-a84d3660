@@ -217,12 +217,18 @@ export interface ServiceHealthPayload {
  * `status` frame of `WS /api/v1/deployments/{id}/stream` declares for that
  * event (`DeploymentStreamFrame`, plan 0.7.3), and an envelope that omits it
  * still has to validate.
+ *
+ * `rollback_of` is the `deployments.id` a rollback reverses. The rollback-start
+ * envelope alone carries it, where it is always an integer and never `null`;
+ * the deploy-start and status-transition envelopes omit the member entirely,
+ * which is why it is optional.
  */
 export interface DeploymentStatusPayload {
   deployment_id: number;
   host_id: string;
   status: DeploymentStatus;
   to_sha?: string | null;
+  rollback_of?: number;
 }
 
 /** `action.result` payload: an operator action against a host finished. */

@@ -153,7 +153,7 @@ the terminal session.
 | `GET /api/v1/hosts/{id}/containers` | Container inventory | `?all=true` | `[{id, name, image, state, status, ports, labels}]` | viewer+ |
 | `POST /api/v1/hosts/{id}/containers/{cid}/actions` | Lifecycle action | `{action: start\|stop\|restart}` | `{container, audit_id}` | operator+ |
 | `POST /api/v1/hosts/{id}/images/pull` | Pull an image | `{reference}` | stream of progress frames | operator+ |
-| `WS /api/v1/hosts/{id}/containers/{cid}/logs` | Container log stream; ticket from `POST /api/v1/stream/tickets` with `resource=containers` | `?tail=200&follow=true&ticket=` | `{type:"log", line}` frames | operator+ |
+| `WS /api/v1/hosts/{id}/containers/{cid}/logs` | Container log stream; ticket from `POST /api/v1/stream/tickets` with `resource=containers` | `?tail=200&follow=true&ticket=` | `{type:"log", line}` frames, a `{type:"log", dropped}` notice carrying no `line`, and `{type:"end", line: null, reason}` | operator+ |
 | `POST /api/v1/hosts/{id}/terminal/sessions` | Open a shell session and mint the ticket its socket presents | `{cols, rows}` | `{session_id, ws_url, ticket, expires_at}` | operator+ |
 | `WS /api/v1/terminals/{session_id}` | Terminal transport; ticket from the session-creation call, bound to that session | `?ticket=` then `{type:"input"\|"resize"\|"pause"\|"resume"\|"close"}` | `{type:"data"\|"exit"\|"closed", …}` | session owner |
 | `GET /api/v1/logs` | Search stored lines, ordered `ts DESC, id DESC`; `cursor` is the opaque `(ts, id)` of the previous page's last row | `?host_id=&source_id=&q=&level=&from=&to=&limit=&cursor=` | `{items: [{id, ts, host_id, source, level, message}], next_cursor}` | viewer+ |
@@ -724,10 +724,18 @@ cannot see.
 | `host.metric_summary` | `host_id`, `cpu_percent`, `mem_percent`, `disk_percent`, `net_recv_bps`, `net_sent_bps` | A report's headline values landed |
 | `alert.state` | `instance_id`, `host_id`, `rule_id`, `state`, `severity` | An alert instance changed state |
 | `alert.event` | `instance_id`, `host_id`, `event_type`, `at` | A transition was appended to the incident timeline |
-| `service.health` | `service_id`, `host_id`, `status`, `at` | A discovered service's health changed |
-| `deployment.status` | `deployment_id`, `host_id`, `status`, `to_sha` | A deployment or rollback changed status |
+| `service.health` | `service_id`, `signature`, `status`, `latency_ms` | A discovered service's health changed; the host is the envelope topic `host:<host_id>` and the instant is the envelope `ts`, and `latency_ms` is `null` when the probed path measured none |
+| `deployment.status` | `deployment_id`, `host_id`, `status`, `to_sha`, `rollback_of` (optional, rollback-start only) | A deployment or rollback changed status; `to_sha` is always published and is `null` until a commit lands, and `rollback_of` is present on the rollback-start envelope alone |
 | `action.result` | `host_id`, `action`, `audit_id`, `result` | An operator action against a host finished |
 | `stream.lagged` | `dropped`, `topics` | A subscriber's bounded queue overflowed; the client must refetch the named topics |
+
+A `service.health` payload carries neither `host_id` nor a timestamp: the changed host is
+the envelope's `topic` (`host:<host_id>`) and the instant is the envelope's `ts`, and
+`latency_ms` is `null` on the paths that probe no latency. A `deployment.status` payload
+adds `rollback_of` on the rollback-start envelope alone — the `deployments.id` of the
+deployment the rollback reverses, never `null` — and omits the member on the deploy-start
+and status-transition envelopes; `to_sha` is published on every `deployment.status`
+envelope, `null` until a commit lands.
 
 Every subscriber has a bounded queue of 1,000 messages; on overflow the oldest are dropped
 and a `stream.lagged` envelope tells the client to refetch, so a slow browser cannot grow

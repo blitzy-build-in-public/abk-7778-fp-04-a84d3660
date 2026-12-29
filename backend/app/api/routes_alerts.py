@@ -64,10 +64,14 @@ Errors are the uniform :class:`app.schemas.common.AppError` envelope and nothing
 else: ``404 not_found`` for an id that names no rule, host or alert, ``409
 conflict`` for a duplicate rule name and for an action on an instance already
 resolved, and ``422`` for a refused filter, body or merged rule. Service errors
-pass through unchanged; no handler catches one to rewrite it. No response carries
-a credential: ``channel_config`` holds email recipients only, and the SMTP relay
-and the Slack webhook URL are process configuration that no model here can
-carry (plan 0.4.7).
+pass through unchanged; no handler catches one to rewrite it. The one thing a
+handler does catch is the unique-index violation a concurrent duplicate-name
+write raises at its commit — the path a name collides on when two requests pass
+the service's pre-check together — which becomes the same ``409`` the pre-check
+answers with, as ``app.api.routes_users`` and ``app.api.routes_hosts`` do for
+their own unique columns. No response carries a credential:
+``channel_config`` holds email recipients only, and the SMTP relay and the Slack
+webhook URL are process configuration that no model here can carry (plan 0.4.7).
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -80,6 +84,7 @@ from typing import Annotated, Any, Final, get_args
 
 from fastapi import APIRouter, Query
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import AdminDep, OperatorDep, SessionDep, ViewerDep
@@ -122,6 +127,18 @@ _STATE_FILTER_RULE: Final[str] = f"state must be one of: {', '.join(sorted(_ALLO
 # application module imports this router, so importing the constant back from it would be
 # a cycle; the two must read the same to a client that shows ``error.message``.
 _VALIDATION_ERROR_MESSAGE: Final[str] = "the request failed validation"
+
+# The refusal a taken rule name answers with. ``app.services.alerting`` raises it from its
+# own pre-check and keeps the wording private, so the same sentence is restated here for
+# the second path by which a name can collide: the unique index. A client switching on
+# ``error.code`` sees ``conflict`` either way, and both must read the same.
+_DUPLICATE_NAME_MESSAGE: Final[str] = "an alert rule with this name already exists"
+
+# PostgreSQL's SQLSTATE for a unique-index violation, the only integrity error these two
+# writes turn into a ``409``. ``app.api.routes_users`` and ``app.api.routes_hosts`` test the
+# same code for the same reason: any other integrity error is re-raised rather than
+# reported as a duplicate the caller would then hunt for in vain.
+_UNIQUE_VIOLATION: Final[str] = "23505"
 
 # What each documented failure status means, for the OpenAPI operation object.
 _ERROR_DESCRIPTIONS: Final[dict[int, str]] = {
@@ -225,6 +242,33 @@ async def _rule_metric(session: AsyncSession, rule_id: int) -> str:
     return str(metric)
 
 
+def _is_unique_violation(error: IntegrityError) -> bool:
+    """Return ``True`` when ``error`` is PostgreSQL's unique violation (SQLSTATE 23505).
+
+    Only that code becomes a ``409``: any other integrity error belongs to a constraint
+    these handlers have no business meeting, and reporting it as a duplicate name would
+    send an operator looking for a rule that does not exist. The driver's message is never
+    repeated — it carries the offending key value.
+    """
+    return getattr(error.orig, "pgcode", None) == _UNIQUE_VIOLATION
+
+
+def _duplicate_name(name: str) -> AppError:
+    """Return the ``409 conflict`` a taken rule name answers with.
+
+    The same refusal ``app.services.alerting`` raises from its pre-check, so the two paths
+    by which one name can collide — the pre-check and the unique index — are
+    indistinguishable to a client. ``details`` carries the name the caller sent, which is
+    not a credential: it is the field the message tells an operator to change.
+    """
+    return AppError(
+        code=ErrorCode.conflict,
+        message=_DUPLICATE_NAME_MESSAGE,
+        status_code=409,
+        details={"name": name},
+    )
+
+
 # ------------------------------------------------------------------------- rule routes
 
 
@@ -269,9 +313,22 @@ async def create_alert_rule(
     repeat interval sit inside their bounds — so the row holds a rule the evaluator can
     actually run. ``409 conflict`` answers a name another rule already holds. The created
     rule comes back under ``rule``, the wrapper plan 0.7.3 publishes.
+
+    Two concurrent creates of one name can both pass the service's pre-check, so the
+    insert's own unique-index violation is mapped to that same ``409`` rather than
+    surfacing as a ``500``.
     """
-    rule = await alerting.create_rule(session, body)
-    await session.commit()
+    try:
+        rule = await alerting.create_rule(session, body)
+        await session.commit()
+    except IntegrityError as error:
+        # Rolled back before the refusal is raised: a session whose flush failed cannot run
+        # another statement, and the request's teardown would otherwise be the first to deal
+        # with a transaction left in that state.
+        await session.rollback()
+        if not _is_unique_violation(error):
+            raise
+        raise _duplicate_name(body.name) from error
     return AlertRuleResponse(rule=rule)
 
 
@@ -297,9 +354,21 @@ async def edit_alert_rule(
     nothing is written. An omitted member keeps its column; an explicit ``null`` clears
     the two nullable ones. A threshold edit takes effect on the next evaluation, not
     retroactively (plan 0.4.8, feature 4).
+
+    A rename collides with another rule's name twice over: the service's pre-check answers
+    ``409`` in the ordinary case, and a concurrent rename that wins the race the pre-check
+    passed is a unique-index violation on this commit, answered with the same ``409``. The
+    only unique index an update of a rule can meet is the one on ``name``, so that is the
+    collision the refusal names.
     """
-    rule = await alerting.update_rule(session, id, body)
-    await session.commit()
+    try:
+        rule = await alerting.update_rule(session, id, body)
+        await session.commit()
+    except IntegrityError as error:
+        await session.rollback()
+        if not _is_unique_violation(error):
+            raise
+        raise _duplicate_name(str(body.name)) from error
     return AlertRuleResponse(rule=rule)
 
 

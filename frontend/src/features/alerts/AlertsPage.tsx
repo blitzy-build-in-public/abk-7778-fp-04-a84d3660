@@ -1,0 +1,866 @@
+/**
+ * AlertsPage — the `/alerts` screen of the dashboard (plan 0.7.5 "Alerts",
+ * plan 0.7.1 `features/alerts/*`, plan 0.7.3's alert endpoints, plan 0.4.5's
+ * push-plus-poll delivery, plan 0.4.6's instance model).
+ *
+ * The route element `router.tsx` mounts for `/alerts`. It is the composing
+ * screen of the alerts feature: it owns the queries, the view switch, the rule
+ * table and the two dialog mount points, and delegates the instance queue to
+ * `AlertTable`, the row controls to `AlertActions`, the rule form to
+ * `RuleEditor` and the per-host form to `OverrideEditor`. Nothing those four
+ * files do is re-implemented here.
+ *
+ * Decisions this file makes, each the plan's:
+ *
+ * - **One query per endpoint, owned here.** `useAlertRules()` returns the rules
+ *   with their overrides, `useAlerts(filters)` the instance queue under the
+ *   filters held below, and a single `useHosts()` the fleet list that the host
+ *   filter, `AlertTable` and `OverrideEditor` all share — no child fetches the
+ *   fleet again. Server state stays in TanStack Query (plan 0.14.1): this page
+ *   holds only the view, the filters, which dialog is open and the one toast.
+ * - **"Active" and "History" are two default state filters over one query
+ *   key.** `GET /api/v1/alerts` takes a single `state` parameter, so the two
+ *   views are the same table under two defaults (`firing` and `resolved`) kept
+ *   in one constant so they cannot drift apart. Switching views rewrites
+ *   `state` and keeps the host and window the operator already chose. The
+ *   chronological event timeline is `GET /api/v1/incidents` (plan 0.4.6) and
+ *   belongs to the uptime screens; this page does not call it.
+ * - **Push invalidates; this page reads no payload.** The page holds the
+ *   `alerts` topic for its lifetime through `useStream`; the hook invalidates
+ *   the `['alerts']` query root on `alert.state` and `alert.event` envelopes
+ *   (plan 0.4.5). No envelope payload is read or stored here and no poll is
+ *   added: the 30 s refetch inside `useAlerts` is the documented fallback.
+ * - **The rules view answers "what is effective for each host".** `alert_rules`
+ *   carries the global threshold and `alert_rule_overrides` may replace the
+ *   threshold, breach count, target or enabled flag per host (plan 0.7.2), so
+ *   the Effective column resolves every nullable override against its rule and
+ *   says `inherits` for a row whose fields are all null.
+ * - **Roles come from `RoleGate` and nowhere else** (plan 0.7.3, 0.7.5). Rules,
+ *   instances and hosts are readable by every signed-in role; the New/Edit/
+ *   Override controls sit inside `<RoleGate required="admin">` so a viewer reads
+ *   why they are unavailable, and acknowledge/resolve/silence gate themselves
+ *   inside `AlertActions` (`required="operator"`), which is why the actions
+ *   column carries no second gate. Both dialogs mount inside the admin gate:
+ *   neither editor renders a role check of its own.
+ * - **Nothing is silently empty.** A failed read renders `StateMessage
+ *   kind="error"` with a retry bound to the query's own `refetch`; an empty rule
+ *   list and an empty queue are the primitives' own empty states rather than
+ *   blank panels (plan 0.7.5, 0.14.1).
+ * - **No secret passes through here.** The SMTP endpoint, its credentials and
+ *   the Slack webhook are process environment on the backend (plan 0.4.7) and
+ *   appear in no model this file reads; the Channels column shows the channel
+ *   names and the recipient count, never an address.
+ *
+ * Scope bounds follow plan 0.9.2: no escalation, on-call, grouping, inhibition,
+ * maintenance-window, per-user preference, saved view, export or i18n control
+ * exists on this screen, and the intro states nothing the product cannot do.
+ *
+ * Every colour, spacing and type value below comes from `theme.ts`
+ * (plan 0.6.5). The controls are the `Tabs`, `Card`, `Table`, `Button`, `Toast`,
+ * `StateMessage` and `StatusBadge` primitives and the two sibling dialogs; this
+ * file writes no raw `<button>`, `<input>`, `<select>` or `<table>` and no
+ * colour literal.
+ */
+import { useEffect, useState } from 'react';
+import type { CSSProperties, ReactElement } from 'react';
+
+import type { AlertFilters } from '../../api/queries';
+import { useAlertRules, useAlerts, useHosts } from '../../api/queries';
+import type {
+  AlertComparison,
+  AlertMetric,
+  AlertRule,
+  AlertRuleOverride,
+  AlertRuleWithOverrides,
+  AlertState,
+  AlertWithContext,
+  HostSummary,
+} from '../../api/types';
+import { StatusBadge } from '../../components/ui/Badge';
+import { Button } from '../../components/ui/Button';
+import { Card } from '../../components/ui/Card';
+import { StateMessage } from '../../components/ui/StateMessage';
+import { Table } from '../../components/ui/Table';
+import type { TableColumn } from '../../components/ui/Table';
+import { Tabs } from '../../components/ui/Tabs';
+import type { TabItem } from '../../components/ui/Tabs';
+import { Toast } from '../../components/ui/Toast';
+import type { ToastTone } from '../../components/ui/Toast';
+import { useStream } from '../../hooks/useStream';
+import { RoleGate } from '../auth/RoleGate';
+import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { AlertActions } from './AlertActions';
+import { AlertTable, alertSeverityTone } from './AlertTable';
+import { OverrideEditor } from './OverrideEditor';
+import { RuleEditor } from './RuleEditor';
+
+/* ============================================================================
+ * Views and defaults
+ * ========================================================================== */
+
+/** The two views that read `GET /api/v1/alerts`; "Rules" reads the rule table instead. */
+type InstanceView = 'active' | 'history';
+
+/** The three views the tab list offers, in display order. */
+type AlertsView = 'rules' | InstanceView;
+
+/** The tab list: a local-state group, so no `to` and no per-view route. */
+const VIEW_TAB_ITEMS: TabItem[] = [
+  { value: 'rules', label: 'Rules' },
+  { value: 'active', label: 'Active' },
+  { value: 'history', label: 'History' },
+];
+
+/** The view the screen opens on, so an operator lands on the queue to work. */
+const DEFAULT_VIEW: AlertsView = 'active';
+
+/**
+ * The default state filter of each instance view. One `GET /api/v1/alerts`
+ * query with one `state` parameter serves both "Active" and "History", so the
+ * two views are the same table under two defaults; keeping the pair in one
+ * constant is what stops them drifting apart. Switching views sets the incoming
+ * view's default and leaves the host and window selections untouched.
+ */
+const INSTANCE_VIEW_DEFAULT_STATE: Readonly<Record<InstanceView, AlertState>> = {
+  active: 'firing',
+  history: 'resolved',
+};
+
+/** The filter the page mounts with: the Active view's default, no host or window. */
+const INITIAL_FILTERS: AlertFilters = { state: INSTANCE_VIEW_DEFAULT_STATE.active };
+
+/** Narrows a `Tabs` callback value to a view this page renders. */
+function isAlertsView(value: string): value is AlertsView {
+  return value === 'rules' || value === 'active' || value === 'history';
+}
+
+/* ============================================================================
+ * Wording — copy, not design: every visual value is a `theme.ts` token below
+ * ========================================================================== */
+
+const PAGE_TITLE = 'Alerts';
+const PAGE_INTRO = 'Thresholds evaluated against every agent report, and the instances they open.';
+const VIEW_TAB_LIST_LABEL = 'Alert views';
+
+const RULES_CARD_TITLE = 'Alert rules';
+const RULES_TABLE_CAPTION = 'Alert rules';
+const ACTIVE_CARD_TITLE = 'Active alerts';
+const HISTORY_CARD_TITLE = 'Resolved alerts';
+const ALERTS_TABLE_CAPTION = 'Alert instances';
+
+const NEW_RULE_LABEL = 'New rule';
+const EDIT_RULE_LABEL = 'Edit';
+const OVERRIDE_RULE_LABEL = 'Override';
+
+const EMPTY_RULES_MESSAGE = 'No alert rules yet.';
+const RULES_ERROR_FALLBACK = 'The alert rules could not be loaded.';
+const ALERTS_ERROR_FALLBACK = 'The alerts could not be loaded.';
+
+const COLUMN_HEADERS = {
+  name: 'Name',
+  condition: 'Condition',
+  effective: 'Effective per host',
+  breaches: 'Breaches',
+  severity: 'Severity',
+  channels: 'Channels',
+  repeat: 'Repeat',
+  status: 'Status',
+  actions: 'Actions',
+} as const;
+
+/**
+ * Why the Breaches column exists at all (plan 0.4.6): a rule fires only after
+ * this many consecutive breaching evaluations, and an evaluation happens once
+ * per report, so two breaches at the default 30 s interval is about a minute.
+ */
+const BREACHES_HINT =
+  'Consecutive breaching reports before the rule fires; at the 30 s report cadence, 2 breaches is about 60 s.';
+
+/** The rule-level and override-level status words (plan 0.7.2 `enabled`). */
+const ENABLED_LABEL = 'enabled';
+const DISABLED_LABEL = 'disabled';
+
+/** A value a rule or an override does not carry, rendered as reported and not as a zero. */
+const EM_DASH = '—';
+const NO_CHANNELS_LABEL = 'none';
+const NO_TARGET_LABEL = 'no target';
+const INHERITS_LABEL = 'inherits';
+const ALL_HOSTS_LABEL = 'all hosts';
+
+/** Suffix that marks a systemd unit rather than a bare process name (plan 0.4.6). */
+const UNIT_SUFFIX = '.service';
+
+/** Separator between the global value and each per-host override in the Effective column. */
+const EFFECTIVE_SEPARATOR = '·';
+
+/* ============================================================================
+ * Unit conversions — not design values
+ * ========================================================================== */
+
+const SECONDS_PER_MINUTE = 60;
+const SECONDS_PER_HOUR = 3_600;
+const SECONDS_PER_DAY = 86_400;
+
+/** Binary scale, matching the queue's observed-value formatter (plan 0.4.2). */
+const BINARY_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'] as const;
+const BINARY_STEP = 1024;
+
+/* ============================================================================
+ * Formatting
+ * ========================================================================== */
+
+/** One entry per `AlertMetric`; a new metric is a compile error until it is named. */
+const METRIC_LABELS: Readonly<Record<AlertMetric, string>> = {
+  'cpu.usage_total': 'CPU total',
+  'mem.used_percent': 'Memory',
+  'disk.used_percent': 'Disk',
+  'process.present': 'Process',
+};
+
+/** The comparison as the Condition column writes it (plan 0.4.6). */
+function comparisonSymbol(comparison: AlertComparison): string {
+  switch (comparison) {
+    case 'gt':
+      return '>';
+    case 'lt':
+      return '<';
+    case 'absent':
+      return 'absent';
+    default: {
+      const exhaustiveCheck: never = comparison;
+      return exhaustiveCheck;
+    }
+  }
+}
+
+/** A byte count on the binary scale: `0 B`, `1.5 KiB`, `1.0 GiB`. */
+function formatBinaryScale(value: number): string {
+  const sign = value < 0 ? '-' : '';
+  let magnitude = Math.abs(value);
+  let unitIndex = 0;
+  while (magnitude >= BINARY_STEP && unitIndex < BINARY_UNITS.length - 1) {
+    magnitude /= BINARY_STEP;
+    unitIndex += 1;
+  }
+  const unit: string = BINARY_UNITS[unitIndex] ?? 'B';
+  const digits = unitIndex === 0 ? magnitude.toFixed(0) : magnitude.toFixed(1);
+  return `${sign}${digits} ${unit}`;
+}
+
+/**
+ * A quantity in the rule's own unit: `90 %` for a percentage metric, the binary
+ * scale for `bytes`, and the number alone for an `absent` rule's empty unit. An
+ * unrecognised unit is appended rather than dropped, and a missing value is an
+ * em dash rather than a fabricated zero.
+ */
+function formatQuantity(value: number | null, unit: string): string {
+  if (value === null || !Number.isFinite(value)) {
+    return EM_DASH;
+  }
+  const trimmedUnit = unit.trim();
+  if (trimmedUnit === '%') {
+    return `${String(value)} %`;
+  }
+  if (trimmedUnit === 'bytes') {
+    return formatBinaryScale(value);
+  }
+  if (trimmedUnit === '') {
+    return String(value);
+  }
+  return `${String(value)} ${trimmedUnit}`;
+}
+
+/**
+ * A duration as at most two of the largest units: `45s`, `1m`, `1m 30s`, `1h`,
+ * `1h 30m`, `1d`. The wording matches the queue's compact ages, so the screen
+ * reads a duration one way.
+ */
+function formatDurationSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return '0s';
+  }
+  const total = Math.round(seconds);
+  if (total < SECONDS_PER_MINUTE) {
+    return `${total}s`;
+  }
+  if (total < SECONDS_PER_HOUR) {
+    const minutes = Math.floor(total / SECONDS_PER_MINUTE);
+    const rest = total % SECONDS_PER_MINUTE;
+    return rest === 0 ? `${minutes}m` : `${minutes}m ${rest}s`;
+  }
+  if (total < SECONDS_PER_DAY) {
+    const hours = Math.floor(total / SECONDS_PER_HOUR);
+    const rest = Math.floor((total % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE);
+    return rest === 0 ? `${hours}h` : `${hours}h ${rest}m`;
+  }
+  const days = Math.floor(total / SECONDS_PER_DAY);
+  const restHours = Math.floor((total % SECONDS_PER_DAY) / SECONDS_PER_HOUR);
+  return restHours === 0 ? `${days}d` : `${days}d ${restHours}h`;
+}
+
+/** A breach count with its unit: `1 breach`, `3 breaches`. */
+function formatBreachCount(count: number): string {
+  return `${count} ${count === 1 ? 'breach' : 'breaches'}`;
+}
+
+/**
+ * A rule-level target by its kind: a systemd unit ends `.service`, everything
+ * else is a process name (plan 0.4.6). Same vocabulary `AlertTable` uses for an
+ * instance's target.
+ */
+function describeTarget(target: string): string {
+  return target.endsWith(UNIT_SUFFIX) ? `unit ${target}` : `process ${target}`;
+}
+
+/**
+ * The rule's condition as one readable sentence: `CPU total > 90 %`,
+ * `Disk > 85 %`, `Process absent · unit nginx.service`. An `absent` rule
+ * compares presence, so it carries no number; its target names what must be
+ * running.
+ */
+function describeCondition(rule: AlertRule): string {
+  const label = METRIC_LABELS[rule.metric];
+  const target = rule.target.trim();
+  if (rule.comparison === 'absent') {
+    const base = `${label} absent`;
+    return target === '' ? base : `${base} ${EFFECTIVE_SEPARATOR} ${describeTarget(target)}`;
+  }
+  const base = `${label} ${comparisonSymbol(rule.comparison)} ${formatQuantity(rule.threshold, rule.unit)}`;
+  return target === '' ? base : `${base} ${EFFECTIVE_SEPARATOR} ${describeTarget(target)}`;
+}
+
+/** What the rule itself applies to every host: a threshold, or an `absent` rule's target. */
+function describeGlobalValue(rule: AlertRule): string {
+  if (rule.comparison === 'absent') {
+    const target = rule.target.trim();
+    return target === '' ? EM_DASH : describeTarget(target);
+  }
+  return formatQuantity(rule.threshold, rule.unit);
+}
+
+/**
+ * One host's override, resolved against its rule (plan 0.7.2): every nullable
+ * column that the override actually sets is named with its value, and an
+ * override whose fields are all null is an inherit row — never printed raw as
+ * `null`, and never mistaken for a threshold of zero.
+ */
+function describeOverride(rule: AlertRule, override: AlertRuleOverride, hostName: string): string {
+  const parts: string[] = [];
+  if (override.threshold !== null) {
+    parts.push(formatQuantity(override.threshold, rule.unit));
+  }
+  if (override.consecutive_breaches !== null) {
+    parts.push(formatBreachCount(override.consecutive_breaches));
+  }
+  if (override.target !== null) {
+    const target = override.target.trim();
+    parts.push(target === '' ? NO_TARGET_LABEL : describeTarget(target));
+  }
+  if (override.enabled !== null) {
+    parts.push(override.enabled ? ENABLED_LABEL : DISABLED_LABEL);
+  }
+  if (parts.length === 0) {
+    return `${hostName} ${INHERITS_LABEL}`;
+  }
+  return `${hostName} ${parts.join(', ')}`;
+}
+
+/**
+ * The Effective per host cell: the global value then every override, e.g.
+ * `all hosts 90 % · sim-host-a 95 % · sim-host-b 3 breaches`. A host id the
+ * fleet list cannot name is shown verbatim rather than dropped, so an override
+ * for a removed host is still visible.
+ */
+function describeEffective(
+  entry: AlertRuleWithOverrides,
+  hostNameFor: (hostId: string) => string,
+): string {
+  const parts = [`${ALL_HOSTS_LABEL} ${describeGlobalValue(entry.rule)}`];
+  for (const override of entry.overrides) {
+    parts.push(describeOverride(entry.rule, override, hostNameFor(override.host_id)));
+  }
+  return parts.join(` ${EFFECTIVE_SEPARATOR} `);
+}
+
+/**
+ * The Channels cell: the channel names, and for email the recipient count only.
+ * Recipient addresses never appear in the table (plan 0.4.7: no secret or
+ * address is rendered here), and a rule with no channel says `none`.
+ */
+function describeChannels(rule: AlertRule): string {
+  if (rule.channels.length === 0) {
+    return NO_CHANNELS_LABEL;
+  }
+  const recipients = rule.channel_config?.recipients.length ?? 0;
+  return rule.channels
+    .map((channel) =>
+      channel === 'email'
+        ? `email → ${recipients} ${recipients === 1 ? 'recipient' : 'recipients'}`
+        : channel,
+    )
+    .join(', ');
+}
+
+/**
+ * The sentence a failed read shows: the server's own message when it sent one,
+ * the caller's fallback otherwise, so an error state never renders an empty
+ * box. `null` means the query has not failed.
+ */
+function messageOf(error: unknown, fallback: string): string | null {
+  if (error === null || error === undefined) {
+    return null;
+  }
+  if (error instanceof Error && error.message.trim() !== '') {
+    return error.message;
+  }
+  return fallback;
+}
+
+/** A host id to its display name, from the page's single `useHosts()` result. */
+function hostNameIndex(hosts: readonly HostSummary[]): ReadonlyMap<string, string> {
+  const names = new Map<string, string>();
+  for (const host of hosts) {
+    names.set(host.id, host.name);
+  }
+  return names;
+}
+
+/** The `{id, name}` option list `AlertTable` and `OverrideEditor` both take. */
+function hostOptionsFrom(hosts: readonly HostSummary[]): { id: string; name: string }[] {
+  return hosts.map((host) => ({ id: host.id, name: host.name }));
+}
+
+/* ============================================================================
+ * Rule table columns
+ * ========================================================================== */
+
+/**
+ * Column widths, as percentages of the table: the caller's geometry, forwarded
+ * verbatim by `Table` to the header and body cells. They sum to 100 so the nine
+ * columns fill the row, and the table scrolls inside its own box when a narrow
+ * viewport cannot meet them, so it never pushes the page sideways.
+ */
+const RULE_COLUMN_WIDTHS = {
+  name: '12%',
+  condition: '14%',
+  effective: '22%',
+  breaches: '7%',
+  severity: '8%',
+  channels: '12%',
+  repeat: '6%',
+  status: '7%',
+  actions: '12%',
+} as const;
+
+/**
+ * The rules table's columns (plan 0.7.5 "rules with effective thresholds per
+ * host"). The action column is the only gated one and carries its own
+ * `<RoleGate required="admin">` per row, so a viewer reads the reason RoleGate
+ * renders instead of facing controls they cannot use.
+ */
+function buildRuleColumns(
+  hostNameFor: (hostId: string) => string,
+  onEdit: (rule: AlertRule) => void,
+  onOverride: (entry: AlertRuleWithOverrides) => void,
+): TableColumn<AlertRuleWithOverrides>[] {
+  return [
+    {
+      key: 'name',
+      header: COLUMN_HEADERS.name,
+      width: RULE_COLUMN_WIDTHS.name,
+      render: (entry) => entry.rule.name,
+    },
+    {
+      key: 'condition',
+      header: COLUMN_HEADERS.condition,
+      width: RULE_COLUMN_WIDTHS.condition,
+      render: (entry) => describeCondition(entry.rule),
+    },
+    {
+      key: 'effective',
+      header: COLUMN_HEADERS.effective,
+      width: RULE_COLUMN_WIDTHS.effective,
+      render: (entry) => describeEffective(entry, hostNameFor),
+    },
+    {
+      key: 'breaches',
+      header: <span title={BREACHES_HINT}>{COLUMN_HEADERS.breaches}</span>,
+      align: 'right',
+      width: RULE_COLUMN_WIDTHS.breaches,
+      render: (entry) => (
+        <span style={NUMERIC_STYLE} title={BREACHES_HINT}>
+          {entry.rule.consecutive_breaches}
+        </span>
+      ),
+    },
+    {
+      key: 'severity',
+      header: COLUMN_HEADERS.severity,
+      width: RULE_COLUMN_WIDTHS.severity,
+      // Colour here means severity and nothing else (plan 0.7.5); the tone map
+      // is the queue's own `alertSeverityTone`, so one rule and its instances
+      // can never disagree about what a critical rule looks like.
+      render: (entry) => (
+        <StatusBadge tone={alertSeverityTone(entry.rule.severity)} label={entry.rule.severity} />
+      ),
+    },
+    {
+      key: 'channels',
+      header: COLUMN_HEADERS.channels,
+      width: RULE_COLUMN_WIDTHS.channels,
+      render: (entry) => describeChannels(entry.rule),
+    },
+    {
+      key: 'repeat',
+      header: COLUMN_HEADERS.repeat,
+      align: 'right',
+      width: RULE_COLUMN_WIDTHS.repeat,
+      render: (entry) => (
+        <span style={NUMERIC_STYLE}>{formatDurationSeconds(entry.rule.repeat_interval_seconds)}</span>
+      ),
+    },
+    {
+      key: 'status',
+      header: COLUMN_HEADERS.status,
+      width: RULE_COLUMN_WIDTHS.status,
+      render: (entry) => (
+        <StatusBadge
+          tone={entry.rule.enabled ? 'up' : 'neutral'}
+          label={entry.rule.enabled ? ENABLED_LABEL : DISABLED_LABEL}
+        />
+      ),
+    },
+    {
+      key: 'actions',
+      header: COLUMN_HEADERS.actions,
+      width: RULE_COLUMN_WIDTHS.actions,
+      render: (entry) => (
+        <RoleGate required="admin">
+          <span style={ROW_ACTIONS_STYLE}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                onEdit(entry.rule);
+              }}
+              aria-label={`${EDIT_RULE_LABEL} ${entry.rule.name}`}
+            >
+              {EDIT_RULE_LABEL}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                onOverride(entry);
+              }}
+              aria-label={`${OVERRIDE_RULE_LABEL} ${entry.rule.name}`}
+            >
+              {OVERRIDE_RULE_LABEL}
+            </Button>
+          </span>
+        </RoleGate>
+      ),
+    },
+  ];
+}
+
+/* ============================================================================
+ * Styles — `theme.ts` tokens only (plan 0.6.5)
+ * ========================================================================== */
+
+const PAGE_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[4],
+  minWidth: 0,
+  color: colors.text,
+  fontFamily: fonts.body,
+};
+
+const HEADER_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  minWidth: 0,
+};
+
+const TITLE_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xl,
+  lineHeight: lineHeight.tight,
+  overflowWrap: 'break-word',
+};
+
+const INTRO_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+};
+
+/**
+ * Nine columns of headers and badges have a minimum width a narrow viewport
+ * cannot meet, so the rules table scrolls inside this box instead of pushing
+ * the page sideways. `minWidth: 0` is what lets the box shrink below the
+ * table's content width as a flex child.
+ */
+const TABLE_SCROLL_STYLE: CSSProperties = {
+  minWidth: 0,
+  overflowX: 'auto',
+};
+
+/** Digits that do not shift the layout as they change: the breach count and the repeat interval. */
+const NUMERIC_STYLE: CSSProperties = {
+  fontFamily: fonts.mono,
+  fontVariantNumeric: 'tabular-nums',
+  whiteSpace: 'nowrap',
+};
+
+/** Edit and Override share one row and wrap when the column is too narrow for both. */
+const ROW_ACTIONS_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: space[2],
+  minWidth: 0,
+};
+
+/* ============================================================================
+ * Local state shapes
+ * ========================================================================== */
+
+/** Which rule the rule editor is open for; `rule: null` opens it in create mode. */
+interface RuleDialogState {
+  readonly rule: AlertRule | null;
+}
+
+/** The page's single toast: `Toast` has no provider (plan 0.6.2), so the screen renders it. */
+interface ToastState {
+  readonly tone: ToastTone;
+  readonly message: string;
+}
+
+/* ============================================================================
+ * AlertsPage
+ * ========================================================================== */
+
+/**
+ * The `/alerts` route: the three views over one rule query and one instance
+ * query, the two admin-gated dialogs and the single toast. Takes no props — the
+ * router mounts it as the route element — and reads every role decision through
+ * `RoleGate`.
+ */
+export function AlertsPage(): ReactElement {
+  const [view, setView] = useState<AlertsView>(DEFAULT_VIEW);
+  const [filters, setFilters] = useState<AlertFilters>(INITIAL_FILTERS);
+  const [ruleDialog, setRuleDialog] = useState<RuleDialogState | null>(null);
+  const [overrideDialog, setOverrideDialog] = useState<AlertRuleWithOverrides | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const rulesQuery = useAlertRules();
+  const alertsQuery = useAlerts(filters);
+  const hostsQuery = useHosts();
+
+  /*
+   * The `alerts` topic for the lifetime of the screen. The stream hook only
+   * invalidates the `['alerts']` query root on an `alert.state` or
+   * `alert.event` envelope (plan 0.4.5): no payload reaches this component, and
+   * the 30 s refetch inside `useAlerts` remains the fallback when the socket is
+   * down. The cleanup releases exactly the reference this effect took.
+   */
+  const { subscribe, unsubscribe } = useStream();
+  useEffect(() => {
+    subscribe(['alerts']);
+    return () => {
+      unsubscribe(['alerts']);
+    };
+  }, [subscribe, unsubscribe]);
+
+  const hosts = hostsQuery.data ?? [];
+  const hostOptions = hostOptionsFrom(hosts);
+  const hostNames = hostNameIndex(hosts);
+  const hostNameFor = (hostId: string): string => hostNames.get(hostId) ?? hostId;
+
+  const rulesError = messageOf(rulesQuery.error, RULES_ERROR_FALLBACK);
+  const alertsError = messageOf(alertsQuery.error, ALERTS_ERROR_FALLBACK);
+
+  const showToast = (message: string, tone: ToastTone): void => {
+    setToast({ tone, message });
+  };
+
+  const retryRules = (): void => {
+    void rulesQuery.refetch();
+  };
+
+  const retryAlerts = (): void => {
+    void alertsQuery.refetch();
+  };
+
+  /*
+   * Switching views sets the incoming view's default `state` filter and keeps
+   * the host and window the operator already chose. The Rules view reads a
+   * different query, so it leaves the filters alone for the return trip.
+   */
+  const handleViewChange = (value: string): void => {
+    if (!isAlertsView(value)) {
+      return;
+    }
+    setView(value);
+    if (value === 'rules') {
+      return;
+    }
+    const defaultState = INSTANCE_VIEW_DEFAULT_STATE[value];
+    setFilters((current) => ({ ...current, state: defaultState }));
+  };
+
+  const openCreateRule = (): void => {
+    setRuleDialog({ rule: null });
+  };
+
+  const openEditRule = (rule: AlertRule): void => {
+    setRuleDialog({ rule });
+  };
+
+  const closeRuleDialog = (): void => {
+    setRuleDialog(null);
+  };
+
+  const handleRuleSaved = (rule: AlertRule): void => {
+    setRuleDialog(null);
+    showToast(`Rule “${rule.name}” saved`, 'success');
+  };
+
+  const openOverrideEditor = (entry: AlertRuleWithOverrides): void => {
+    setOverrideDialog(entry);
+  };
+
+  const closeOverrideEditor = (): void => {
+    setOverrideDialog(null);
+  };
+
+  const handleOverrideSaved = (message: string): void => {
+    setOverrideDialog(null);
+    showToast(message, 'success');
+  };
+
+  /*
+   * The queue's action column. `AlertActions` gates itself with
+   * `required="operator"`, so no second gate is added here; `onResult` routes
+   * each outcome to this page's single toast rather than a toast inside every
+   * row.
+   */
+  const renderAlertActions = (row: AlertWithContext): ReactElement => (
+    <AlertActions alert={row} onResult={showToast} />
+  );
+
+  const ruleColumns = buildRuleColumns(hostNameFor, openEditRule, openOverrideEditor);
+
+  return (
+    <>
+      <div style={PAGE_STYLE}>
+        <header style={HEADER_STYLE}>
+          <h1 style={TITLE_STYLE}>{PAGE_TITLE}</h1>
+          <p style={INTRO_STYLE}>{PAGE_INTRO}</p>
+        </header>
+
+        <Tabs
+          items={VIEW_TAB_ITEMS}
+          value={view}
+          onChange={handleViewChange}
+          aria-label={VIEW_TAB_LIST_LABEL}
+        />
+
+        {view === 'rules' ? (
+          <Card
+            title={RULES_CARD_TITLE}
+            actions={
+              <RoleGate required="admin">
+                <Button variant="primary" onClick={openCreateRule}>
+                  {NEW_RULE_LABEL}
+                </Button>
+              </RoleGate>
+            }
+          >
+            {rulesError === null ? (
+              <div style={TABLE_SCROLL_STYLE}>
+                <Table<AlertRuleWithOverrides>
+                  columns={ruleColumns}
+                  rows={rulesQuery.data ?? []}
+                  rowKey={(entry) => String(entry.rule.id)}
+                  loading={rulesQuery.isLoading}
+                  empty={<StateMessage kind="empty" message={EMPTY_RULES_MESSAGE} />}
+                  caption={RULES_TABLE_CAPTION}
+                />
+              </div>
+            ) : (
+              // The failure replaces the table rather than sitting inside it: a
+              // column header over an empty body would read as "no rules".
+              <StateMessage kind="error" message={rulesError} onRetry={retryRules} />
+            )}
+          </Card>
+        ) : (
+          <Card title={view === 'active' ? ACTIVE_CARD_TITLE : HISTORY_CARD_TITLE}>
+            <AlertTable
+              rows={alertsQuery.data ?? []}
+              loading={alertsQuery.isLoading}
+              error={alertsError}
+              onRetry={retryAlerts}
+              filters={filters}
+              onFiltersChange={setFilters}
+              hosts={hostOptions}
+              caption={ALERTS_TABLE_CAPTION}
+              // A resolved instance has nothing left to acknowledge, so the
+              // History view passes no actions at all and the column is absent.
+              actions={view === 'active' ? renderAlertActions : undefined}
+            />
+          </Card>
+        )}
+      </div>
+
+      {/*
+       * Both editors render nothing while closed, and `fallback={null}` keeps a
+       * closed dialog from leaving a role reason on the page. Mounting them
+       * inside the gate means a role withdrawn mid-session takes an open dialog
+       * down with it. `OverrideEditor` opens in add mode: the Override row
+       * action is the screen's only entry, and the dialog selects the host —
+       * and loads that host's stored override — through its own selector, so no
+       * `initialHostId` is passed.
+       */}
+      <RoleGate required="admin" fallback={null}>
+        <RuleEditor
+          open={ruleDialog !== null}
+          rule={ruleDialog?.rule ?? null}
+          onClose={closeRuleDialog}
+          onSaved={handleRuleSaved}
+        />
+        <OverrideEditor
+          open={overrideDialog !== null}
+          ruleWithOverrides={overrideDialog}
+          hosts={hostOptions}
+          onClose={closeOverrideEditor}
+          onSaved={handleOverrideSaved}
+        />
+      </RoleGate>
+
+      {toast === null ? null : (
+        <Toast
+          tone={toast.tone}
+          message={toast.message}
+          onDismiss={() => {
+            setToast(null);
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+/**
+ * Default export alongside the named one: `router.tsx` may import either style,
+ * and both resolve to the same component.
+ */
+export default AlertsPage;

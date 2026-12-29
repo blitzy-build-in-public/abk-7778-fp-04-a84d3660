@@ -12,6 +12,8 @@ import (
 	"time"
 
 	gopsnet "github.com/shirou/gopsutil/v4/net"
+
+	"github.com/fleetview/fleetview/agent/internal/config"
 )
 
 // testClock is the fake clock the network family's tests drive. A rate is a
@@ -112,12 +114,16 @@ func TestCollectNetFirstSampleEmitsNoRate(t *testing.T) {
 
 // TestCollectNetRatesAndErrors pins the arithmetic: 3000 received bytes and
 // 1500 sent bytes over 30 s are exactly 100 and 50 bytes per second, and the
-// cumulative error counters travel on the same point (plan 0.4.2's inventory).
+// error counters travel on the same point as the cumulative counts since boot
+// rather than as a difference from the previous sample (plan 0.4.2's "bytes
+// per second averaged over the interval; cumulative error counters"). The
+// baseline carries non-zero errors so the two readings cannot be confused: a
+// delta would report (7, 5) where the counters say (12, 7).
 func TestCollectNetRatesAndErrors(t *testing.T) {
 	c := &Collector{}
 	clock := newTestClock()
 	source := &counterSource{reads: [][]gopsnet.IOCountersStat{
-		{counter("eth0", 1000, 500, 0, 0)},
+		{counter("eth0", 1000, 500, 5, 2)},
 		{counter("eth0", 4000, 2000, 12, 7)},
 	}}
 
@@ -146,9 +152,11 @@ func TestCollectNetRatesAndErrors(t *testing.T) {
 		t.Errorf("sent_bps = %v, want exactly 50 for 1500 bytes over 30 s", *entry.SentBPS)
 	}
 	if entry.RecvErrors != 12 || entry.SentErrors != 7 {
-		t.Errorf("errors = (%d, %d), want (12, 7) from Errin and Errout",
+		t.Errorf("errors = (%d, %d), want (12, 7) from Errin and Errout as cumulative counts",
 			entry.RecvErrors, entry.SentErrors)
 	}
+	t.Logf("eth0 over 30s: recv_bps=%.2f sent_bps=%.2f recv_errors=%d sent_errors=%d",
+		*entry.RecvBPS, *entry.SentBPS, entry.RecvErrors, entry.SentErrors)
 }
 
 // TestCollectNetCounterResetIsANewBaseline covers an interface reset: a counter
@@ -260,6 +268,18 @@ func TestCollectNetClockDidNotAdvance(t *testing.T) {
 			if tc.expect && *got[0].RecvBPS != 3000 {
 				t.Errorf("recv_bps = %v, want 3000 bytes over 1 s", *got[0].RecvBPS)
 			}
+			// An elapsed time of zero divides by zero, and json.Marshal is where
+			// a NaN or an Inf would surface: it refuses both. A family that
+			// marshals cleanly therefore carries a finite rate or no rate at all.
+			encoded, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal %+v: %v (a NaN or Inf rate cannot be sent)", got, err)
+			}
+			for _, bad := range []string{"NaN", "Inf", "-Inf"} {
+				if strings.Contains(string(encoded), bad) {
+					t.Errorf("JSON %s carries %s, want every rate finite", encoded, bad)
+				}
+			}
 		})
 	}
 }
@@ -314,6 +334,105 @@ func TestCollectNetSortsByInterfaceName(t *testing.T) {
 	}
 	if want := []string{"docker0", "eth0", "lo"}; !slices.Equal(names, want) {
 		t.Fatalf("interfaces = %v, want %v sorted by name", names, want)
+	}
+}
+
+// TestCollectNetIsPerInterfaceNotPerAddress pins the granularity plan 0.4.4
+// fixes for the family: one series per interface name, tagged interface, and
+// never one per address. The host here holds three addresses across two
+// interfaces; both network arrays report exactly two entries, so a report
+// cannot grow with the addresses a host happens to carry.
+func TestCollectNetIsPerInterfaceNotPerAddress(t *testing.T) {
+	c := &Collector{}
+	clock := newTestClock()
+	counters := &counterSource{reads: [][]gopsnet.IOCountersStat{
+		{counter("eth0", 0, 0, 0, 0), counter("eth1", 0, 0, 0, 0)},
+		{counter("eth0", 3000, 3000, 0, 0), counter("eth1", 3000, 3000, 0, 0)},
+	}}
+	ifaces := interfaceSource{stats: gopsnet.InterfaceStatList{
+		{
+			Name:  "eth0",
+			Flags: []string{"up"},
+			Addrs: gopsnet.InterfaceAddrList{{Addr: "192.0.2.10/24"}, {Addr: "fe80::1/64"}},
+		},
+		{
+			Name:  "eth1",
+			Flags: []string{"up"},
+			Addrs: gopsnet.InterfaceAddrList{{Addr: "192.0.2.11/24"}},
+		},
+	}}
+
+	if _, err := c.collectNet(context.Background(), counters.read, clock.now); err != nil {
+		t.Fatalf("collectNet baseline: %v", err)
+	}
+	clock.advance(30 * time.Second)
+	netEntries, err := c.collectNet(context.Background(), counters.read, clock.now)
+	if err != nil {
+		t.Fatalf("collectNet: %v", err)
+	}
+	if len(netEntries) != 2 {
+		t.Fatalf("net entries = %d (%+v), want one per interface", len(netEntries), netEntries)
+	}
+	encoded, err := json.Marshal(netEntries)
+	if err != nil {
+		t.Fatalf("marshal net: %v", err)
+	}
+	var points []map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &points); err != nil {
+		t.Fatalf("unmarshal %s: %v", encoded, err)
+	}
+	if len(points) != 2 {
+		t.Fatalf("marshalled net array = %d points, want 2: three addresses are not three series", len(points))
+	}
+
+	ifaceEntries, err := c.collectInterfaces(context.Background(), ifaces.read)
+	if err != nil {
+		t.Fatalf("collectInterfaces: %v", err)
+	}
+	if len(ifaceEntries) != 2 {
+		t.Fatalf("interfaces = %d (%+v), want one per interface despite three addresses",
+			len(ifaceEntries), ifaceEntries)
+	}
+	addresses := 0
+	for _, entry := range ifaceEntries {
+		addresses += len(entry.Addresses)
+	}
+	if addresses != 3 {
+		t.Errorf("addresses across the interfaces = %d, want the three the source listed", addresses)
+	}
+}
+
+// TestCollectNetIdenticalCallsProduceIdenticalJSON pins reproducibility: the
+// same scripted counters over the same interval marshal to the same bytes on
+// two independent collectors, which is what makes the report comparable
+// between cycles and the fixture scenarios of plan 0.10.1 byte-identical.
+func TestCollectNetIdenticalCallsProduceIdenticalJSON(t *testing.T) {
+	collect := func() []byte {
+		c := &Collector{}
+		clock := newTestClock()
+		source := &counterSource{reads: [][]gopsnet.IOCountersStat{
+			{counter("eth0", 1000, 500, 1, 0), counter("lo", 40, 40, 0, 0)},
+			{counter("eth0", 4000, 3500, 1, 0), counter("lo", 1000, 1000, 0, 0)},
+		}}
+		if _, err := c.collectNet(context.Background(), source.read, clock.now); err != nil {
+			t.Fatalf("collectNet baseline: %v", err)
+		}
+		clock.advance(30 * time.Second)
+		got, err := c.collectNet(context.Background(), source.read, clock.now)
+		if err != nil {
+			t.Fatalf("collectNet: %v", err)
+		}
+		encoded, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return encoded
+	}
+
+	first, second := collect(), collect()
+	t.Logf("net JSON: %s", first)
+	if string(first) != string(second) {
+		t.Errorf("two identical collections marshalled to\n%s\n%s", first, second)
 	}
 }
 
@@ -551,6 +670,51 @@ func TestNetOmitsUnmeasuredRates(t *testing.T) {
 	}
 }
 
+// TestInterfaceWireShape pins the JSON one inventory interface carries: the six
+// keys plan 0.4.2 asks for — name, hardware address, the bare address list, the
+// two per-family lists and the link state — with the address lists marshalled
+// as arrays rather than null and the link state as a JSON boolean.
+func TestInterfaceWireShape(t *testing.T) {
+	encoded, err := json.Marshal([]Interface{{
+		Name:      "eth0",
+		MAC:       "02:42:ac:11:00:02",
+		Addresses: []string{"192.0.2.10"},
+		IPv4:      []string{"192.0.2.10"},
+		IPv6:      []string{},
+		Up:        true,
+	}})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	t.Logf("interface JSON: %s", encoded)
+
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &entries); err != nil {
+		t.Fatalf("unmarshal %s: %v", encoded, err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("interfaces = %d, want 1", len(entries))
+	}
+	keys := make([]string, 0, len(entries[0]))
+	for key := range entries[0] {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	want := []string{"addresses", "ipv4", "ipv6", "mac", "name", "up"}
+	if !slices.Equal(keys, want) {
+		t.Errorf("keys = %v, want exactly %v", keys, want)
+	}
+	if got := string(entries[0]["ipv6"]); got != "[]" {
+		t.Errorf("ipv6 = %s, want []: an interface with no IPv6 address lists none", got)
+	}
+	if got := string(entries[0]["up"]); got != "true" {
+		t.Errorf("up = %s, want the boolean true", got)
+	}
+	if got := string(entries[0]["mac"]); got != `"02:42:ac:11:00:02"` {
+		t.Errorf("mac = %s, want the hardware address as a JSON string", got)
+	}
+}
+
 // interfaceSource serves one scripted interface read.
 type interfaceSource struct {
 	stats gopsnet.InterfaceStatList
@@ -717,4 +881,110 @@ func TestCollectInterfacesCap(t *testing.T) {
 		t.Errorf("first and last = (%q, %q), want veth000 and veth063: the cut keeps the sorted head",
 			got[0].Name, got[len(got)-1].Name)
 	}
+}
+
+// TestCollectDegradesWhenNetSourcesFail covers plan 0.3.3's family-level
+// degradation for the two network reads: a host whose /proc/net/dev or whose
+// interface list cannot be read still produces a report. Collect returns no
+// error, the failed section keeps the empty non-nil list Collect starts with,
+// and the families beside it are measured as usual.
+//
+// The sources are injected on the Collector because Collect calls gopsutil
+// directly otherwise, and no /proc on this host can be made to fail.
+func TestCollectDegradesWhenNetSourcesFail(t *testing.T) {
+	cfg := &config.Config{ReportInterval: config.Duration(30 * time.Second)}
+
+	// Each subtest builds its own collector and clock, so neither subtest sees
+	// the other's baselines or elapsed time whatever order they run in.
+	build := func(
+		t *testing.T,
+		clock *advancingClock,
+		ioCounters func(context.Context, bool) ([]gopsnet.IOCountersStat, error),
+		ifaces func(context.Context) (gopsnet.InterfaceStatList, error),
+	) *Collector {
+		t.Helper()
+		c, err := New(cfg, Deps{
+			IOCounters: ioCounters,
+			Interfaces: ifaces,
+			Probe:      okProbe,
+			Clock:      clock.Now,
+			LookPath:   noSystemctl,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return c
+	}
+
+	t.Run("both reads fail", func(t *testing.T) {
+		clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
+		c := build(t, clock,
+			(&counterSource{err: errors.New("/proc/net/dev: permission denied")}).read,
+			interfaceSource{err: errors.New("netlink: no such device")}.read)
+
+		snap, err := c.Collect(context.Background())
+		if err != nil {
+			t.Fatalf("Collect returned an error for an unreadable network family: %v", err)
+		}
+		if snap.Metrics.Net == nil {
+			t.Error("metrics.net = nil, want the empty slice Collect starts with")
+		}
+		if len(snap.Metrics.Net) != 0 {
+			t.Errorf("metrics.net = %+v, want no entry from a failing counter read", snap.Metrics.Net)
+		}
+		if snap.Inventory.Interfaces == nil {
+			t.Error("inventory.interfaces = nil, want the empty slice Collect starts with")
+		}
+		if len(snap.Inventory.Interfaces) != 0 {
+			t.Errorf("inventory.interfaces = %+v, want no entry from a failing interface read",
+				snap.Inventory.Interfaces)
+		}
+		if snap.Metrics.Mem.TotalBytes == 0 {
+			t.Error("metrics.mem.total_bytes = 0, want the host's memory: one family's failure must not cost another")
+		}
+	})
+
+	t.Run("sources answer", func(t *testing.T) {
+		clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
+		counters := &counterSource{reads: [][]gopsnet.IOCountersStat{
+			{counter("eth0", 1000, 500, 2, 1)},
+			{counter("eth0", 4000, 3500, 2, 1)},
+		}}
+		ifaces := interfaceSource{stats: gopsnet.InterfaceStatList{{
+			Name:         "eth0",
+			HardwareAddr: "02:42:ac:11:00:02",
+			Flags:        []string{"up"},
+			Addrs:        gopsnet.InterfaceAddrList{{Addr: "192.0.2.10/24"}},
+		}}}
+		c := build(t, clock, counters.read, ifaces.read)
+
+		// The first collection records the baseline; the second measures from it.
+		if _, err := c.Collect(context.Background()); err != nil {
+			t.Fatalf("first Collect: %v", err)
+		}
+		clock.Advance(30 * time.Second)
+		snap, err := c.Collect(context.Background())
+		if err != nil {
+			t.Fatalf("Collect: %v", err)
+		}
+		if len(snap.Metrics.Net) != 1 {
+			t.Fatalf("metrics.net = %+v, want the seeded interface read through the injected source",
+				snap.Metrics.Net)
+		}
+		entry := snap.Metrics.Net[0]
+		if entry.Interface != "eth0" || entry.RecvBPS == nil || entry.SentBPS == nil {
+			t.Fatalf("metrics.net[0] = %+v, want eth0 with both rates measured", entry)
+		}
+		if *entry.RecvBPS != 100 || *entry.SentBPS != 100 {
+			t.Errorf("rates = (%v, %v), want (100, 100) for 3000 bytes each over 30 s",
+				*entry.RecvBPS, *entry.SentBPS)
+		}
+		if entry.RecvErrors != 2 || entry.SentErrors != 1 {
+			t.Errorf("errors = (%d, %d), want (2, 1) as the counters report them",
+				entry.RecvErrors, entry.SentErrors)
+		}
+		if len(snap.Inventory.Interfaces) != 1 || snap.Inventory.Interfaces[0].MAC != "02:42:ac:11:00:02" {
+			t.Errorf("inventory.interfaces = %+v, want the seeded interface", snap.Inventory.Interfaces)
+		}
+	})
 }

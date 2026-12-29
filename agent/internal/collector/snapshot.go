@@ -509,6 +509,14 @@ type Deps struct {
 	// "all" read. A test supplies a table built in code so the socket rules are
 	// exercised without depending on what the host happens to be listening on.
 	Conns connSource
+	// IOCounters reads the host's per-interface byte and error counters; nil
+	// means gopsutil's IOCountersWithContext. A test supplies counter pairs it
+	// chose so the network rates are measured over a known interval, and a
+	// failing source so the family's degradation is shown rather than assumed.
+	IOCounters func(context.Context, bool) ([]gopsnet.IOCountersStat, error)
+	// Interfaces reads the host's network interfaces; nil means gopsutil's
+	// InterfacesWithContext.
+	Interfaces func(context.Context) (gopsnet.InterfaceStatList, error)
 	// Probe runs the batched health checks; nil means probe.Run.
 	Probe func(context.Context, []probe.Check) []probe.Result
 	// CPUTimes supplies the cumulative CPU-time counters; nil means
@@ -556,6 +564,8 @@ type Collector struct {
 
 	containers ContainerLister
 	conns      connSource
+	ioCounters func(context.Context, bool) ([]gopsnet.IOCountersStat, error)
+	interfaces func(context.Context) (gopsnet.InterfaceStatList, error)
 	probe      func(context.Context, []probe.Check) []probe.Result
 	cpuTimes   func(context.Context, bool) ([]cpu.TimesStat, error)
 	clock      func() time.Time
@@ -609,6 +619,8 @@ func New(cfg *config.Config, deps Deps) (*Collector, error) {
 		serviceChecks:   slices.Clone(cfg.ServiceChecks),
 		containers:      deps.Containers,
 		conns:           deps.Conns,
+		ioCounters:      deps.IOCounters,
+		interfaces:      deps.Interfaces,
 		probe:           deps.Probe,
 		cpuTimes:        deps.CPUTimes,
 		clock:           deps.Clock,
@@ -759,14 +771,22 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 	if v, err := c.collectDisks(ctx, disk.PartitionsWithContext, disk.UsageWithContext); err == nil {
 		snap.Metrics.Disk = v
 	}
-	if v, err := c.collectNet(ctx, gopsnet.IOCountersWithContext, c.now); err == nil {
+	ioCounters := c.ioCounters
+	if ioCounters == nil {
+		ioCounters = gopsnet.IOCountersWithContext
+	}
+	if v, err := c.collectNet(ctx, ioCounters, c.now); err == nil {
 		snap.Metrics.Net = v
 	}
 	if ctx.Err() != nil {
 		return snap, nil
 	}
 
-	if v, err := c.collectInterfaces(ctx, gopsnet.InterfacesWithContext); err == nil {
+	ifaces := c.interfaces
+	if ifaces == nil {
+		ifaces = gopsnet.InterfacesWithContext
+	}
+	if v, err := c.collectInterfaces(ctx, ifaces); err == nil {
 		snap.Inventory.Interfaces = v
 	}
 	if v, err := c.collectProcesses(ctx, c.processesWithContext); err == nil {

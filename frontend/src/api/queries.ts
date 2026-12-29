@@ -142,6 +142,17 @@ export interface QueryOptions {
 }
 
 /**
+ * Options of `useSlaReport`. `keepPrevious` is the one query-option override
+ * the report hooks accept: with it the report already on screen stays in
+ * `data` while a newly keyed report loads (`isFetching` is true and
+ * `isPlaceholderData` marks the rows as previous), so the SLA table can flag
+ * itself as updating instead of blanking on a window or host-scope change.
+ */
+export interface SlaReportOptions extends QueryOptions {
+  keepPrevious?: boolean;
+}
+
+/**
  * Options of `useContainers`. `all` defaults to true, because an operator has
  * to see a stopped container — it is the state they are usually looking for.
  */
@@ -427,9 +438,10 @@ export function useHost(
  * no `step`, `bucket` or `resolution` parameter may ever be sent from here.
  * The 30 s poll is one report interval (plan 0.4.5, N5), and
  * `keepPreviousData` keeps the current chart on screen while a newly chosen
- * range loads — the only place in this file that keeps previous data, because
- * a chart that blanks reads as an outage while a table of another host's rows
- * would be misleading.
+ * range loads — a chart that blanks reads as an outage while a table of another
+ * host's rows would be misleading. The one other surface that opts in is
+ * `useSlaReport({ keepPrevious: true })`, whose report labels itself as
+ * updating while the previous rows stay on screen.
  */
 export function useHostMetrics(
   hostId: string,
@@ -727,11 +739,12 @@ export function useUptime(
  * The SLA report (`GET /api/v1/reports/sla`) for a window, a host selection
  * and a target percentage. On demand: reports are computed per request and
  * never snapshotted (plan 0.4.6). `target` has no default here — the caller
- * chooses it.
+ * chooses it. Pass `{ keepPrevious: true }` to hold the report already on
+ * screen in `data` while a newly keyed report loads.
  */
 export function useSlaReport(
   params: TimeWindow & { host_ids?: string[]; target: number },
-  options?: QueryOptions,
+  options?: SlaReportOptions,
 ): UseQueryResult<SlaReportResponse, ApiRequestError> {
   return useQuery<SlaReportResponse, ApiRequestError>({
     queryKey: queryKeys.sla(params),
@@ -746,6 +759,10 @@ export function useSlaReport(
         { signal },
       ),
     enabled: options?.enabled !== false,
+    // Opt-in only: the SLA table renders the previous window's rows behind an
+    // `Updating…` note and `aria-busy` rather than blanking while the next
+    // window loads (plan 0.4.6 — reports are computed per request).
+    placeholderData: options?.keepPrevious === true ? keepPreviousData : undefined,
   });
 }
 

@@ -1,0 +1,565 @@
+/**
+ * UptimePage — the Uptime & SLA screen at `/uptime` (plan 0.7.5, 0.7.1, 0.11.1).
+ *
+ * The route element `router.tsx` mounts inside `AppShell` and `RequireAuth`. It
+ * owns the three report parameters — the window, the host scope and the
+ * availability target — and the three on-demand report queries; the panels it
+ * composes (`UptimeSummary`, `SlaReportTable`, `IncidentTimeline`) are
+ * presentational and receive everything as props. Every dashboard role may read
+ * this screen (`viewer+`, plan 0.7.3), so no role gate is rendered here, and the
+ * page renders no shell, sidebar or header of its own.
+ *
+ * The rules the screen keeps:
+ *
+ * - **Reports are per-query (plan 0.4.5).** `useUptime`, `useSlaReport` and
+ *   `useIncidents` are called with their own parameter objects and no interval
+ *   is configured: this file adds no `refetchInterval`, no `useStream`
+ *   subscription, no timer and no refresh control. A parameter change is what
+ *   re-runs a report. Only the SLA table keeps its previous rows on screen while
+ *   the next report loads (`keepPrevious`), because that panel marks itself
+ *   `Updating…` and `aria-busy` instead of blanking.
+ * - **The window comes from the dashboard's one range control (plan 0.6.4 gap
+ *   2).** `useMetricRange` turns the selected range into the `from`/`to` pair
+ *   the reports are requested over. No `step`, `bucket`, `resolution` or
+ *   `interval` parameter is ever produced here: resolution is the server's
+ *   decision (plan 0.4.4), and this screen displays no resolution label.
+ *   `pollIntervalMs` is deliberately ignored.
+ * - **A parameter only re-runs what depends on it.** `target` enters the SLA
+ *   query alone; the host filter enters all three and is omitted entirely when
+ *   no host is selected (`host_id` on `/uptime` and `/incidents`, `host_ids` as
+ *   a one-element array on `/reports/sla`). Changing the target therefore
+ *   cannot re-issue the availability summary or the incident timeline.
+ * - **The incident count has one source.** `GET /api/v1/uptime`'s `totals`
+ *   carries only `total_seconds`, `up_seconds`, `down_seconds` and
+ *   `availability_percent`, so the summary's incident count is read from the
+ *   SLA report's `fleet.incident_count` — the same interval-derived source
+ *   (plan 0.4.6). No field is fabricated to fill the gap.
+ * - **Nothing is exported from this screen.** Plan 0.7.5 lists "export the
+ *   table" among the screen's actions, but no export endpoint exists (plan
+ *   0.9.2) and nothing is serialised on the client: there is no CSV, no
+ *   download, no print control and no client-side rendering of the table.
+ *   Maintenance windows, escalation policies and notification preferences are
+ *   excluded for the same reason; silencing an alert lives on the Alerts page,
+ *   and this screen only reports.
+ *
+ * Every colour, spacing, radius, shadow, font size and line height comes from
+ * `theme.ts` (plan 0.6.5), and no raw `<button>`, `<input>`, `<select>` or
+ * `<table>` appears here: the window is the `TimeRangePicker`, the host scope is
+ * the shared `HostScopeSelector`, the target is a `Field` + `TextInput`, and the
+ * three panels own their `Card`s — this page wraps none of them in a second one.
+ */
+import { useId, useState } from 'react';
+import type { ChangeEvent, CSSProperties, KeyboardEvent, ReactElement } from 'react';
+
+import { ApiRequestError } from '../../api/client';
+import { useIncidents, useSlaReport, useUptime } from '../../api/queries';
+import type { TimeWindow } from '../../api/queries';
+import type { Incident, SlaReportResponse } from '../../api/types';
+import { TimeRangePicker } from '../../components/charts/TimeRangePicker';
+import { Field, TextInput } from '../../components/ui/Field';
+import { StateMessage } from '../../components/ui/StateMessage';
+import { RANGE_OPTIONS, useMetricRange } from '../../hooks/useMetricRange';
+import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { EMPTY_FLEET_HOST_SCOPE, HostScopeSelector } from '../fleet/HostScopeSelector';
+import type { FleetHostScope } from '../fleet/HostScopeSelector';
+import { IncidentTimeline } from './IncidentTimeline';
+import { SlaReportTable } from './SlaReportTable';
+import { UptimeSummary, formatPercent } from './UptimeSummary';
+
+/* ============================================================================
+ * Wording and fixed values — no design values live here (plan 0.6.5)
+ * ========================================================================== */
+
+/** The page's one top-level heading; the three panels title themselves `<h2>`. */
+const PAGE_TITLE = 'Uptime & SLA';
+
+/** Accessible name of the page region, which holds the heading and the panels. */
+const PAGE_LABEL = 'Uptime and SLA';
+
+/** Accessible name of the group holding the three report parameters. */
+const PARAMETERS_LABEL = 'Report parameters';
+
+/** Visible label of the window control's group, and its accessible name. */
+const WINDOW_LABEL = 'Window';
+
+/** Accessible name of the host selector, distinct from the shell header's own. */
+const HOST_SCOPE_LABEL = 'Report host scope';
+
+/** The availability target control (plan 0.7.5). */
+const TARGET_LABEL = 'Availability target';
+
+/**
+ * States when the target is applied — the field commits on Enter or blur, never
+ * on a keystroke, so typing `9` on the way to `99.9` issues no request.
+ */
+const TARGET_HINT = 'Applied on Enter or when the field loses focus.';
+
+/** The inline message for a draft that is not a percentage in `(0, 100]`. */
+const TARGET_ERROR = 'Enter a percentage greater than 0 and at most 100';
+
+/** Plan 0.7.3's `target=99.9` default, which is what the report is asked for first. */
+const DEFAULT_TARGET = 99.9;
+
+/** The bounds the server enforces with `Query(gt=0, le=100)`; mirrored on the input. */
+const TARGET_MIN = 0;
+const TARGET_MAX = 100;
+const TARGET_STEP = 0.1;
+
+/** The scope name the summary panel falls back to when no host is selected. */
+const FLEET_LABEL = 'Fleet';
+
+/** Said in place of a failure sentence the error carried none for. */
+const REPORT_ERROR_FALLBACK = 'The report could not be loaded.';
+
+/**
+ * The page-level sentence for the one case the panels cannot state themselves:
+ * every report failed, so there is nothing for any of them to degrade to.
+ */
+const ALL_FAILED_MESSAGE =
+  'The availability summary, SLA report and the incident timeline could not be loaded.';
+
+/**
+ * UTC bounds of the resolved window, formatted exactly as the summary panel
+ * formats it, so the two readings of one window cannot disagree. The locale is
+ * pinned because the dashboard is single-locale (plan 0.9.2 excludes
+ * internationalisation).
+ *
+ * `dateStyle` and `timeStyle` cannot be combined with a `timeZoneName`
+ * component option, so the zone is appended as text where a bound is rendered.
+ */
+const WINDOW_BOUND_FORMAT = new Intl.DateTimeFormat('en-US', {
+  dateStyle: 'medium',
+  timeStyle: 'short',
+  timeZone: 'UTC',
+});
+
+/* ============================================================================
+ * Display helpers
+ * ========================================================================== */
+
+/** One window bound in UTC; a bound that cannot be parsed is shown as given. */
+function formatWindowBound(value: string): string {
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) {
+    return value;
+  }
+  return `${WINDOW_BOUND_FORMAT.format(new Date(ms))} UTC`;
+}
+
+/** The resolved window as `from → to`, for the context line and the panels. */
+function formatWindow(window: TimeWindow): string {
+  return `${formatWindowBound(window.from)} → ${formatWindowBound(window.to)}`;
+}
+
+/**
+ * Normalises a failed query into a sentence, or `null` when there is no failure.
+ *
+ * `ApiRequestError` carries the server's own message and a stable code; an
+ * empty message falls back to the code so a failure is never rendered as an
+ * empty box. Anything else keeps its message when it is an `Error` with one and
+ * otherwise gets the generic sentence — never `String(error)` on an arbitrary
+ * object, which would print `[object Object]`.
+ */
+function errorText(error: unknown): string | null {
+  if (error === null || error === undefined) {
+    return null;
+  }
+  if (error instanceof ApiRequestError) {
+    return error.message !== ''
+      ? error.message
+      : `${REPORT_ERROR_FALLBACK} (${error.code})`;
+  }
+  if (error instanceof Error && error.message !== '') {
+    return error.message;
+  }
+  return REPORT_ERROR_FALLBACK;
+}
+
+/** The first non-empty string of a `details` value: a string or a list of strings. */
+function firstMessage(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed === '' ? null : trimmed;
+  }
+  if (Array.isArray(value)) {
+    // `Array.isArray` narrows to `any[]`; the element type is restored before a read.
+    const entries: readonly unknown[] = value;
+    for (const entry of entries) {
+      const message = firstMessage(entry);
+      if (message !== null) {
+        return message;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * The server's field-scoped complaint about `target`, when a `422` named it.
+ *
+ * The backend's validation envelope is `details = {fields: {<name>: message}}`
+ * (`app/main.py`), and a bare `{<name>: message}` record is accepted too. The
+ * server stays authoritative: a target it rejects is shown on the field rather
+ * than dropped, and any rejection naming no field is left to the panel errors.
+ */
+function serverTargetMessage(error: unknown): string | null {
+  if (!(error instanceof ApiRequestError)) {
+    return null;
+  }
+  const details = error.details;
+  if (details === null) {
+    return null;
+  }
+  const fields: unknown = details['fields'];
+  const scope: unknown = fields !== undefined && fields !== null ? fields : details;
+  if (scope === null || typeof scope !== 'object' || Array.isArray(scope)) {
+    return null;
+  }
+  return firstMessage((scope as Record<string, unknown>)['target']);
+}
+
+/**
+ * Parses the target draft into the percentage the SLA report is asked for, or
+ * `null` when it is not a finite number in `(0, 100]`. A blank field, `0`, a
+ * negative number, anything above 100 and a non-numeric entry all fail here and
+ * leave the previously committed target in use.
+ */
+function parseTargetPercent(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return null;
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value <= TARGET_MIN || value > TARGET_MAX) {
+    return null;
+  }
+  return value;
+}
+
+/**
+ * The display name of the selected host, or `undefined` for the whole fleet.
+ *
+ * Both the SLA report and the incident timeline are asked for this one host and
+ * both name it, so the name is read from the rows already on screen rather than
+ * from a second `useHosts` call — the selector beside the reports already holds
+ * the fleet list. Until either report answers, the selector itself labels an
+ * unresolved host option with its id, and this line does the same rather than
+ * claiming the whole fleet.
+ */
+function selectedHostLabel(
+  hostId: string | null,
+  slaReport: SlaReportResponse | undefined,
+  incidents: readonly Incident[] | undefined,
+): string | undefined {
+  if (hostId === null) {
+    return undefined;
+  }
+  const row = slaReport?.per_host.find((candidate) => candidate.host_id === hostId);
+  if (row !== undefined && row.host_name !== '') {
+    return row.host_name;
+  }
+  const entry = incidents?.find((candidate) => candidate.host_id === hostId);
+  const incidentName = entry === undefined ? null : (entry.host_name ?? entry.host);
+  if (incidentName !== null && incidentName !== '') {
+    return incidentName;
+  }
+  return hostId;
+}
+
+/* ============================================================================
+ * Styles — every value is a `theme.ts` token (plan 0.6.5)
+ * ========================================================================== */
+
+const PAGE_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[5],
+  minWidth: 0,
+  color: colors.text,
+  fontFamily: fonts.body,
+};
+
+const HEADER_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[2],
+  minWidth: 0,
+};
+
+const TITLE_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xl,
+  lineHeight: lineHeight.tight,
+  minWidth: 0,
+  overflowWrap: 'break-word',
+};
+
+/**
+ * The muted line naming the scope, the resolved window and the target in use.
+ * Wraps rather than clipping: the two window bounds plus the scope and the
+ * target are longer than a narrow viewport.
+ */
+const CONTEXT_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  minWidth: 0,
+  overflowWrap: 'break-word',
+};
+
+/** One wrapping row of parameters, each slot keeping its own label above it. */
+const PARAMETERS_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'flex-start',
+  gap: space[4],
+  minWidth: 0,
+};
+
+/**
+ * The window slot: a visible label over the range picker, built like a `Field`
+ * so its label and its control line up with the host selector and the target
+ * field beside it. `flex: 0 1 auto` keeps the picker at its natural width while
+ * letting the row shrink inside a narrow viewport.
+ */
+const WINDOW_SLOT_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  flex: '0 1 auto',
+  minWidth: 0,
+};
+
+/** Matches `Field`'s own label typography, which the other two slots use. */
+const SLOT_LABEL_STYLE: CSSProperties = {
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.tight,
+};
+
+/** The host scope grows into the space the window and the target leave. */
+const HOST_SLOT_STYLE: CSSProperties = {
+  flex: '1 1 auto',
+  minWidth: 0,
+};
+
+/** The target field keeps its natural width: it holds one number. */
+const TARGET_SLOT_STYLE: CSSProperties = {
+  flex: '0 1 auto',
+  minWidth: 0,
+};
+
+/** The failure sentence beneath the page-level error state's own message. */
+const ERROR_DETAIL_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+};
+
+/* ============================================================================
+ * The page
+ * ========================================================================== */
+
+/**
+ * The Uptime & SLA screen: three report parameters above three panels that each
+ * state their own loading, empty and failed surfaces.
+ *
+ * The page holds the committed parameters and the target draft in local state
+ * and nothing else — every figure on screen comes straight from a query result
+ * (plan 0.14.1). Its one page-level state is the failure of all three reports
+ * at once; otherwise a failed report degrades its own panel and the other two
+ * stay usable.
+ */
+export function UptimePage(): ReactElement {
+  const windowLabelId = useId();
+
+  // The window: the dashboard's one range control, with no `initialRange` so
+  // the one-hour default the acceptance walkthrough uses stays the default.
+  // `pollIntervalMs` is ignored — these reports are per-query (plan 0.4.5).
+  const { range, setRange, from, to } = useMetricRange();
+  const requestedWindow: TimeWindow = { from, to };
+
+  // The host scope: controlled, so this page owns the one value all three
+  // reports and the header line are read against.
+  const [scope, setScope] = useState<FleetHostScope>(EMPTY_FLEET_HOST_SCOPE);
+  const hostId = scope.hostId;
+
+  // The target: `draft` is what the field shows, `target` is the committed
+  // percentage the SLA report is requested with. Only a commit moves `target`,
+  // which is what keeps a half-typed value from firing a request per keystroke.
+  const [draft, setDraft] = useState<string>(String(DEFAULT_TARGET));
+  const [target, setTarget] = useState<number>(DEFAULT_TARGET);
+  const [draftError, setDraftError] = useState<string | null>(null);
+
+  const uptimeQuery = useUptime(
+    hostId === null ? requestedWindow : { ...requestedWindow, host_id: hostId },
+  );
+  const slaQuery = useSlaReport(
+    hostId === null
+      ? { ...requestedWindow, target }
+      : { ...requestedWindow, host_ids: [hostId], target },
+    { keepPrevious: true },
+  );
+  const incidentsQuery = useIncidents(
+    hostId === null ? requestedWindow : { ...requestedWindow, host_id: hostId },
+  );
+
+  const commitDraft = (): void => {
+    const parsed = parseTargetPercent(draft);
+    if (parsed === null) {
+      setDraftError(TARGET_ERROR);
+      return;
+    }
+    setDraftError(null);
+    setTarget(parsed);
+  };
+
+  const handleDraftChange = (event: ChangeEvent<HTMLInputElement>): void => {
+    setDraft(event.target.value);
+    if (draftError !== null) {
+      setDraftError(null);
+    }
+  };
+
+  const handleDraftKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      commitDraft();
+    }
+  };
+
+  // The summary carries the incident count from the SLA report, so its retry
+  // re-runs both queries; the table and the timeline retry their own.
+  const retrySummary = (): void => {
+    void uptimeQuery.refetch();
+    void slaQuery.refetch();
+  };
+
+  const retrySla = (): void => {
+    void slaQuery.refetch();
+  };
+
+  const retryIncidents = (): void => {
+    void incidentsQuery.refetch();
+  };
+
+  const retryAll = (): void => {
+    retrySummary();
+    void incidentsQuery.refetch();
+  };
+
+  const targetError = draftError ?? serverTargetMessage(slaQuery.error);
+  const hostLabel = selectedHostLabel(hostId, slaQuery.data, incidentsQuery.data);
+  const scopeLabel = hostLabel ?? FLEET_LABEL;
+  const windowText = formatWindow(requestedWindow);
+  const contextText =
+    `Scope: ${scopeLabel}` +
+    ` · Window: ${windowText}` +
+    ` · Target in use: ${formatPercent(target, 1)}`;
+
+  const uptimeError = errorText(uptimeQuery.error);
+  const slaError = errorText(slaQuery.error);
+  const incidentsError = errorText(incidentsQuery.error);
+  const firstError = uptimeError ?? slaError ?? incidentsError;
+  const allFailed = uptimeQuery.isError && slaQuery.isError && incidentsQuery.isError;
+
+  return (
+    <section aria-label={PAGE_LABEL} style={PAGE_STYLE}>
+      <header style={HEADER_STYLE}>
+        <h1 style={TITLE_STYLE}>{PAGE_TITLE}</h1>
+        <p style={CONTEXT_STYLE}>{contextText}</p>
+      </header>
+
+      <div role="group" aria-label={PARAMETERS_LABEL} style={PARAMETERS_STYLE}>
+        <div role="group" aria-labelledby={windowLabelId} style={WINDOW_SLOT_STYLE}>
+          <span id={windowLabelId} style={SLOT_LABEL_STYLE}>
+            {WINDOW_LABEL}
+          </span>
+          <TimeRangePicker value={range} onChange={setRange} options={RANGE_OPTIONS} />
+        </div>
+
+        <div style={HOST_SLOT_STYLE}>
+          <HostScopeSelector
+            value={scope}
+            onChange={setScope}
+            showHost
+            showSearch
+            showLabel={false}
+            ariaLabel={HOST_SCOPE_LABEL}
+          />
+        </div>
+
+        <div style={TARGET_SLOT_STYLE}>
+          <Field label={TARGET_LABEL} hint={TARGET_HINT} error={targetError ?? undefined}>
+            <TextInput
+              type="number"
+              inputMode="decimal"
+              step={TARGET_STEP}
+              min={TARGET_MIN}
+              max={TARGET_MAX}
+              value={draft}
+              onChange={handleDraftChange}
+              onBlur={commitDraft}
+              onKeyDown={handleDraftKeyDown}
+            />
+          </Field>
+        </div>
+      </div>
+
+      {allFailed ? (
+        // Every report failed, so there is no working panel to degrade to: one
+        // page-level surface states it and retries all three. A single failed
+        // report is left to its own panel below.
+        <StateMessage kind="error" message={ALL_FAILED_MESSAGE} onRetry={retryAll}>
+          {firstError === null ? null : <p style={ERROR_DETAIL_STYLE}>{firstError}</p>}
+        </StateMessage>
+      ) : (
+        <>
+          <UptimeSummary
+            totals={uptimeQuery.data?.totals}
+            incidentCount={slaQuery.data?.fleet.incident_count}
+            target={target}
+            window={requestedWindow}
+            hostLabel={hostLabel}
+            loading={uptimeQuery.isPending || slaQuery.isPending}
+            error={uptimeError ?? slaError}
+            onRetry={retrySummary}
+          />
+
+          <SlaReportTable
+            report={slaQuery.data}
+            loading={slaQuery.isFetching}
+            error={slaError}
+            onRetry={retrySla}
+          />
+
+          <IncidentTimeline
+            incidents={incidentsQuery.data}
+            loading={incidentsQuery.isLoading}
+            error={incidentsError}
+            onRetry={retryIncidents}
+            // The window the timeline's query was issued for. The SLA report's
+            // own `window` is not used here: that query keeps its previous
+            // report on screen while a new window loads, and its window would
+            // then name the previous window rather than the one the rows cover.
+            window={requestedWindow}
+          />
+        </>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Default export alongside the named one: `router.tsx` may import the route
+ * element either way.
+ */
+export default UptimePage;

@@ -2,7 +2,7 @@
  * Behavioural tests for the dashboard's one data-table primitive (AAP 0.6.2,
  * 0.6.5, 0.7.5, 0.11.1, 0.14.2).
  *
- * `Table.tsx` makes the screens that draw through it four promises, and each is
+ * `Table.tsx` makes the screens that draw through it five promises, and each is
  * pinned here against rendered DOM rather than against the source:
  *
  * - A table with nothing to show says why. An empty `rows` array and a
@@ -19,6 +19,12 @@
  *   descendant inside a cell; without it a row is inert.
  * - `caption` names the table, and `align` and `width` reach the cells as the
  *   caller wrote them.
+ * - The table owns the horizontal scroll region a table wider than its screen
+ *   needs: the `<table>` sits inside a focusable `role="region"` carrying
+ *   `overflow-x: auto` and `min-width: 0`, named from the `caption` when one is
+ *   supplied and generically otherwise, with the caption, header and body all
+ *   inside it — so a keyboard-only user tabs to the scroller and scrolls it
+ *   (plan 0.6.5).
  *
  * The empty and loading assertions go through `StateMessage`'s accessible
  * output — `role="status"`, `aria-busy` only while loading, the message text —
@@ -71,6 +77,12 @@ const STATE_COLUMN_WIDTH = '8rem';
 
 /** Accessible name the caption cases give the table. */
 const CAPTION = 'Monitored hosts';
+
+/** Accessible name the scroll region carries when the table has no caption. */
+const SCROLL_REGION_GENERIC_NAME = 'Scrollable table';
+
+/** Accessible name the scroll region carries when a caption names the table inside it. */
+const SCROLL_REGION_CAPTION_NAME = `Scrollable table: ${CAPTION}`;
 
 /** Message `StateMessage` carries for an empty table given no `empty` prop. */
 const DEFAULT_EMPTY_MESSAGE = 'No data in this window.';
@@ -481,6 +493,22 @@ describe('Table', () => {
       expect(onRowClick).toHaveBeenCalledWith(ROW_B);
     });
 
+    it('draws the focus ring of an interactive row inside the row so the scroll box cannot clip it', () => {
+      const { container } = renderInteractiveTable(ROWS);
+      const interactiveRow = rowOf(container, ROW_A.id);
+
+      // A row spans the scroll box, so the global ring's outward 2px offset
+      // loses the row's left and right sides to that box's clip; the same inset
+      // the scroll region uses keeps the ring whole. `outline` itself is never
+      // restated, and a row that carries no `onRowClick` has no ring to draw.
+      expect(interactiveRow.style.outlineOffset).toBe('-2px');
+      expect(interactiveRow.style.outline).toBe('');
+
+      const plainRow = rowOf(renderTable(ROWS), ROW_A.id);
+      expect(plainRow).not.toHaveAttribute('tabindex');
+      expect(plainRow.style.outlineOffset).toBe('');
+    });
+
     it('keeps rows clickable and keyboard-operable while the loading state is on screen', () => {
       const { container, onRowClick } = renderInteractiveTable(ROWS, true);
       const row = rowOf(container, ROW_A.id);
@@ -582,6 +610,63 @@ describe('Table', () => {
 
       expect(within(container).getByRole('table')).not.toHaveAccessibleName();
       expect(container.querySelector('caption')).toBeNull();
+    });
+  });
+
+  describe('scroll region', () => {
+    it('puts the table in a keyboard-reachable horizontal scroll region of its own', () => {
+      const container = renderTable(ROWS);
+      const view = within(container);
+
+      // A table wider than the space its screen gives it scrolls inside the
+      // primitive, and a keyboard-only user reaches that scroller with Tab.
+      const region = view.getByRole('region', { name: SCROLL_REGION_GENERIC_NAME });
+      expect(region).toHaveAttribute('tabindex', '0');
+      expect(region.style.overflowX).toBe('auto');
+      // `min-width: 0` is what lets the box shrink below the table's content
+      // width; the CSSOM serialises the zero length as `0px`.
+      expect(region.style.minWidth).toBe('0px');
+      region.focus();
+      expect(region).toHaveFocus();
+
+      // The region wraps the table, so what scrolls sideways is the table's own
+      // content rather than the table sitting in a scroller somewhere above it.
+      expect(region.contains(view.getByRole('table'))).toBe(true);
+    });
+
+    it('names the region from its caption and keeps the caption, header and body inside it', () => {
+      const { container } = renderWithProviders(
+        <Table columns={COLUMNS} rows={[...ROWS]} rowKey={rowKeyOf} caption={CAPTION} />,
+      );
+      const view = within(container);
+
+      const region = view.getByRole('region', { name: SCROLL_REGION_CAPTION_NAME });
+      expect(region).toHaveAttribute('tabindex', '0');
+      expect(region.style.overflowX).toBe('auto');
+      expect(region.style.minWidth).toBe('0px');
+
+      // Everything a keyboard user scrolls reads inside the region: the caption
+      // naming the table, the column headers and the rows. The caption still
+      // names the table itself rather than only the region around it.
+      expect(within(region).getByRole('table')).toHaveAccessibleName(CAPTION);
+      expect(region.querySelector('caption')).toHaveTextContent(CAPTION);
+      expect(within(region).getAllByRole('columnheader')).toHaveLength(COLUMNS.length);
+      expect(region.contains(container.querySelector('thead'))).toBe(true);
+      expect(region.contains(container.querySelector('tbody'))).toBe(true);
+      expect(bodyRows(region)).toHaveLength(ROWS.length);
+    });
+
+    it('draws the global focus ring inside the region, where an ancestor scroller cannot clip it', () => {
+      const container = renderTable(ROWS);
+      const region = within(container).getByRole('region', { name: SCROLL_REGION_GENERIC_NAME });
+
+      // The ring's colour and width stay the `*:focus-visible` rule's: nothing
+      // here restates or suppresses `outline`. Only the offset is stated, and
+      // it mirrors that rule's outward 2px so the ring lands just inside this
+      // box — a screen that still wraps its table in `overflow-x: auto` clips an
+      // outward-drawn ring away entirely.
+      expect(region.style.outlineOffset).toBe('-2px');
+      expect(region.style.outline).toBe('');
     });
   });
 });

@@ -36,10 +36,13 @@
  *   activates on click, Enter and Space (Space calls `preventDefault` so the
  *   page does not scroll). The global `*:focus-visible` ring of
  *   `styles/tokens.css` is the focus indicator and is never restated or
- *   suppressed here. `role="button"` is deliberately not set on the row: that
- *   would erase the row semantics the columns depend on, so the visible cursor,
- *   the focus ring and the cell text carry the affordance. Without
- *   `onRowClick` a row takes no tab stop and no handler.
+ *   suppressed here; as on the scroll region below, the row states only an
+ *   inset `outline-offset`, because a row spans the scroll box and that ring
+ *   drawn outward loses its left and right sides to the box's clip.
+ *   `role="button"` is deliberately not set on the row: that would erase the
+ *   row semantics the columns depend on, so the visible cursor, the focus ring
+ *   and the cell text carry the affordance. Without `onRowClick` a row takes no
+ *   tab stop and no handler.
  *
  * - A click that starts inside an interactive descendant (a Link, a Button, a
  *   form field) does not also activate the row: the row's handler inspects the
@@ -47,6 +50,21 @@
  *   callers never need to call `stopPropagation` themselves. A key pressed on a
  *   descendant likewise activates only the descendant, because the row's key
  *   handler fires only when the row itself is the event target.
+ *
+ * - The table owns its horizontal scroll region. A table wider than the space a
+ *   screen gives it scrolls inside this primitive instead of by whichever
+ *   ancestor happens to carry `overflow-x: auto`: the `<table>` sits in a
+ *   `<div role="region" tabIndex={0}>` with `overflow-x: auto` and
+ *   `min-width: 0` (plan 0.6.5), so a keyboard-only user tabs to the scroller
+ *   and scrolls it with the arrow keys. The region is named from the caller's
+ *   `caption` when one is supplied and generically otherwise, while the
+ *   `<caption>` inside the table still names the table itself. Because the
+ *   region is the innermost scroller, a screen adds no scroll wrapper of its
+ *   own. The focus ring is the global `*:focus-visible` rule, as it is for the
+ *   row, and no `outline` is written here; the region states only an inset
+ *   `outline-offset`, because that rule draws the ring outside the border box
+ *   where a card's own scroll wrapper clips it away and the ring would compute
+ *   but never paint.
  *
  * Styling contract (plan 0.6.5): every value below comes from `theme.ts`. The
  * design layer carries no border-width token for a table rule, so the header,
@@ -107,6 +125,30 @@ export interface TableProps<Row> {
   /** Accessible name of the table, rendered as a `<caption>` inside the table itself. */
   caption?: string;
 }
+
+/**
+ * Inset for the global `*:focus-visible` ring, mirroring the
+ * `outline-offset: 2px` that rule sets in `styles/tokens.css`. Both focusable
+ * things this primitive owns span the scroll box, and a ring drawn outward from
+ * them is partly or wholly clipped away: a row loses its left and right sides
+ * to the box's clip, and the region loses the whole ring under a card that
+ * still wraps its table in `overflow-x: auto`. Drawing that same ring just
+ * inside the box keeps it on screen without restating its colour or width —
+ * `outline` itself is never written here.
+ */
+const FOCUS_RING_INSET_OFFSET = '-2px';
+
+/**
+ * The table's own horizontal scroll region: a table wider than the space its
+ * screen gives it scrolls here instead of pushing the screen sideways, and
+ * `minWidth: 0` lets the box shrink below the table's content width as a flex
+ * child. `auto` and `0` are exempt keywords, not design values (plan 0.6.5).
+ */
+const SCROLL_REGION_STYLE: CSSProperties = {
+  minWidth: 0,
+  overflowX: 'auto',
+  outlineOffset: FOCUS_RING_INSET_OFFSET,
+};
 
 /**
  * The table is a full-width collapsed grid painted on `colors.bg`, so the
@@ -199,6 +241,16 @@ const INTERACTIVE_SELECTOR = [
 ].join(', ');
 
 /**
+ * Prefix of the scroll region's accessible name. The region wraps the table
+ * and nothing else, so the caption naming that table follows the prefix and the
+ * region announces which table it scrolls.
+ */
+const SCROLL_REGION_LABEL_PREFIX = 'Scrollable table: ';
+
+/** Accessible name of the scroll region when the table carries no caption. */
+const SCROLL_REGION_LABEL_FALLBACK = 'Scrollable table';
+
+/**
  * `false`, `null`, `''` and `undefined` are conditional-render results rather
  * than content: treating them as absent lets the default empty message stand.
  */
@@ -217,6 +269,17 @@ function isInteractiveDescendant(row: Element, target: EventTarget | null): bool
   }
   const interactive = target.closest(INTERACTIVE_SELECTOR);
   return interactive !== null && interactive !== row && row.contains(interactive);
+}
+
+/**
+ * Accessible name of the scroll region around the table: the caller's
+ * `caption` names the table the region scrolls, and a table carrying none
+ * still names its region generically.
+ */
+function scrollRegionLabel(caption: string | undefined): string {
+  return caption !== undefined && caption !== ''
+    ? `${SCROLL_REGION_LABEL_PREFIX}${caption}`
+    : SCROLL_REGION_LABEL_FALLBACK;
 }
 
 /**
@@ -242,11 +305,17 @@ function bodyCellStyle<Row>(column: TableColumn<Row>): CSSProperties {
  * Alternating row fill: index 0 is `surface`, so the first body row reads apart
  * from the `bg`-filled header directly above it, and each row differs from its
  * neighbours without a hairline (plan 0.6.5).
+ *
+ * An interactive row is a tab stop, so it carries the focus ring inset for the
+ * reason stated on {@link FOCUS_RING_INSET_OFFSET}: the row spans the scroll
+ * box, and the ring drawn outward would lose its left and right sides to the
+ * box's clip.
  */
 function rowStyle(index: number, interactive: boolean): CSSProperties {
   return {
     backgroundColor: index % 2 === 1 ? colors.bg : colors.surface,
     cursor: interactive ? INTERACTIVE_ROW_CURSOR : undefined,
+    outlineOffset: interactive ? FOCUS_RING_INSET_OFFSET : undefined,
   };
 }
 
@@ -335,51 +404,58 @@ export function Table<Row>({
   };
 
   return (
-    <table style={TABLE_STYLE} aria-busy={loading ? true : undefined}>
-      {hasCaption ? <caption style={CAPTION_STYLE}>{caption}</caption> : null}
-      {columns.length > 0 ? (
-        <thead>
-          <tr>
-            {columns.map((column) => (
-              <th key={column.key} scope="col" style={headerCellStyle(column)}>
-                {column.header}
-              </th>
-            ))}
-          </tr>
-        </thead>
-      ) : null}
-      <tbody>
-        {hasRows ? (
-          rows.map((row, index) => (
-            <tr
-              key={rowKey(row)}
-              tabIndex={interactive ? 0 : undefined}
-              style={rowStyle(index, interactive)}
-              onClick={
-                interactive ? (event) => handleRowClick(event, row) : undefined
-              }
-              onKeyDown={
-                interactive ? (event) => handleRowKeyDown(event, row) : undefined
-              }
-            >
+    <div
+      role="region"
+      tabIndex={0}
+      aria-label={scrollRegionLabel(caption)}
+      style={SCROLL_REGION_STYLE}
+    >
+      <table style={TABLE_STYLE} aria-busy={loading ? true : undefined}>
+        {hasCaption ? <caption style={CAPTION_STYLE}>{caption}</caption> : null}
+        {columns.length > 0 ? (
+          <thead>
+            <tr>
               {columns.map((column) => (
-                <td key={column.key} style={bodyCellStyle(column)}>
-                  {column.render(row)}
-                </td>
+                <th key={column.key} scope="col" style={headerCellStyle(column)}>
+                  {column.header}
+                </th>
               ))}
             </tr>
-          ))
-        ) : (
-          renderStateRow(
-            stateColSpan,
-            loading ? <StateMessage kind="loading" /> : renderEmpty(empty),
-          )
-        )}
-        {hasRows && loading
-          ? renderStateRow(stateColSpan, <StateMessage kind="loading" />)
-          : null}
-      </tbody>
-    </table>
+          </thead>
+        ) : null}
+        <tbody>
+          {hasRows ? (
+            rows.map((row, index) => (
+              <tr
+                key={rowKey(row)}
+                tabIndex={interactive ? 0 : undefined}
+                style={rowStyle(index, interactive)}
+                onClick={
+                  interactive ? (event) => handleRowClick(event, row) : undefined
+                }
+                onKeyDown={
+                  interactive ? (event) => handleRowKeyDown(event, row) : undefined
+                }
+              >
+                {columns.map((column) => (
+                  <td key={column.key} style={bodyCellStyle(column)}>
+                    {column.render(row)}
+                  </td>
+                ))}
+              </tr>
+            ))
+          ) : (
+            renderStateRow(
+              stateColSpan,
+              loading ? <StateMessage kind="loading" /> : renderEmpty(empty),
+            )
+          )}
+          {hasRows && loading
+            ? renderStateRow(stateColSpan, <StateMessage kind="loading" />)
+            : null}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

@@ -802,8 +802,7 @@ func (w *lineWriter) flushAll() error {
 		if len(sw.buf) == 0 {
 			continue
 		}
-		line := string(sw.buf)
-		sw.buf = nil
+		line := sw.takeLineLocked()
 		w.emitLocked(sw.stream, line)
 	}
 	return nil
@@ -831,21 +830,69 @@ type streamWriter struct {
 	parent *lineWriter
 	stream string
 	buf    []byte
+	// truncated records that the line being written already reached the line
+	// cap, so the rest of it is dropped until its newline arrives. Without it a
+	// command that writes a long line — git's progress output uses a carriage
+	// return and no newline, and a build can print an unbounded line — would
+	// grow this buffer without bound; capping the buffer is what makes the line
+	// cap protect memory and not only the frame.
+	truncated bool
 }
 
-// Write appends p and relays every line p completed.
+// Write relays every line p completed and buffers the rest of p up to the line
+// cap. A returned count is always len(p): dropping bytes past the cap is a
+// deliberate truncation, not a short write, and reporting it as an error would
+// make the command look like it failed when it did not.
 func (s *streamWriter) Write(p []byte) (int, error) {
 	s.parent.mu.Lock()
 	defer s.parent.mu.Unlock()
-	s.buf = append(s.buf, p...)
-	for {
-		idx := bytes.IndexByte(s.buf, '\n')
+	n := len(p)
+	for len(p) > 0 {
+		idx := bytes.IndexByte(p, '\n')
+		chunk := p
+		if idx >= 0 {
+			chunk = p[:idx]
+		}
+		s.appendLocked(chunk)
 		if idx < 0 {
 			break
 		}
-		line := string(s.buf[:idx])
-		s.buf = s.buf[idx+1:]
-		s.parent.emitLocked(s.stream, line)
+		s.parent.emitLocked(s.stream, s.takeLineLocked())
+		p = p[idx+1:]
 	}
-	return len(p), nil
+	return n, nil
+}
+
+// appendLocked buffers one chunk of the line being written, keeping at most the
+// line cap and dropping whatever is past it.
+func (s *streamWriter) appendLocked(chunk []byte) {
+	limit := s.parent.max
+	if limit <= 0 {
+		s.buf = append(s.buf, chunk...)
+		return
+	}
+	room := limit - len(s.buf)
+	if room <= 0 {
+		if len(chunk) > 0 {
+			s.truncated = true
+		}
+		return
+	}
+	if len(chunk) > room {
+		chunk = chunk[:room]
+		s.truncated = true
+	}
+	s.buf = append(s.buf, chunk...)
+}
+
+// takeLineLocked hands back the buffered line and resets the buffer for the
+// next one, marking a line whose remainder was dropped at the cap.
+func (s *streamWriter) takeLineLocked() string {
+	line := string(s.buf)
+	if s.truncated {
+		line += "…"
+	}
+	s.buf = s.buf[:0]
+	s.truncated = false
+	return line
 }

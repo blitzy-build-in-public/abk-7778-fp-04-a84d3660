@@ -809,3 +809,55 @@ func TestExecCommandRunsWithoutAShell(t *testing.T) {
 		t.Errorf("streams = %v, want both stdout and stderr named", streams)
 	}
 }
+
+// TestStreamWriterBoundsAnUnterminatedLine checks the memory half of the line
+// cap: bytes past the cap of a line still being written are dropped as they
+// arrive instead of being buffered until a newline turns up, so a command that
+// writes without one — or one unbounded line — cannot grow the buffer past the
+// cap, and the line is still relayed marked as truncated. The write is reported
+// as accepted, not short, because truncation is deliberate.
+func TestStreamWriterBoundsAnUnterminatedLine(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	lw := &lineWriter{
+		mu: &mu,
+		emit: func(_, line string) error {
+			got = append(got, line)
+			return nil
+		},
+		max: 8,
+	}
+	out := lw.withStream("stdout")
+
+	for i := 0; i < 1024; i++ {
+		n, err := out.Write([]byte("abcdefghij"))
+		if err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		if n != 10 {
+			t.Fatalf("write %d reported %d bytes, want the whole 10 written", i, n)
+		}
+		if len(out.buf) > 8 {
+			t.Fatalf("buffer holds %d bytes after write %d, want at most the 8-byte cap", len(out.buf), i)
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("relayed %q before any newline, want nothing", got)
+	}
+	if _, err := out.Write([]byte("\nnext\n")); err != nil {
+		t.Fatalf("write newline: %v", err)
+	}
+	if err := lw.flushAll(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	want := []string{"abcdefgh…", "next"}
+	if len(got) != len(want) {
+		t.Fatalf("relayed %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("line %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

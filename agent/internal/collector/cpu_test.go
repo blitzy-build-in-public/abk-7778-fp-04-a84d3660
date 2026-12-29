@@ -8,8 +8,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
+
+	"github.com/fleetview/fleetview/agent/internal/config"
 )
 
 // cpuAnswer is one reply of a scripted CPU-times source: either a snapshot
@@ -39,6 +42,28 @@ func (s *cpuSequence) times(_ context.Context, percpu bool) ([]cpu.TimesStat, er
 
 // zeroCPU is the zero-valued CPU every non-measurement path returns.
 var zeroCPU = CPU{}
+
+// cpuReport drives the two collections a percentage needs — the one that stores
+// a baseline and the one that measures an interval against it — through its own
+// Collector, and returns the second report. Its own Collector is what keeps one
+// case's baseline from being another's.
+func cpuReport(t *testing.T, baseline, current cpu.TimesStat) CPU {
+	t.Helper()
+	source := &cpuSequence{answers: []cpuAnswer{
+		{stats: []cpu.TimesStat{baseline}},
+		{stats: []cpu.TimesStat{current}},
+	}}
+	c := &Collector{}
+	ctx := context.Background()
+	if _, err := c.collectCPU(ctx, source.times); err != nil {
+		t.Fatalf("baseline collectCPU() error = %v, want nil", err)
+	}
+	got, err := c.collectCPU(ctx, source.times)
+	if err != nil {
+		t.Fatalf("collectCPU() error = %v, want nil", err)
+	}
+	return got
+}
 
 // TestCollectCPUPartition pins the fold from the eight tracked CPU modes into
 // the five reported fields and the percentages it produces.
@@ -343,5 +368,155 @@ func TestCollectCPUSingleModeIntervalReportsOneHundred(t *testing.T) {
 	}
 	if want := (CPU{UsageIdle: 100}); got != want {
 		t.Errorf("collectCPU() = %+v, want %+v", got, want)
+	}
+}
+
+// TestCollectCPUFoldsNiceAndInterruptTime proves the three folded modes are
+// counted rather than dropped (plan 0.4.2): the same ticks reported in Nice,
+// Irq or Softirq produce the report the mode they fold into would produce —
+// user for Nice, system for Irq and Softirq — and a different report from an
+// interval those ticks are absent from.
+func TestCollectCPUFoldsNiceAndInterruptTime(t *testing.T) {
+	// Every counter starts at zero, so each delta is the current value.
+	base := cpu.TimesStat{}
+	cases := []struct {
+		name    string
+		folded  cpu.TimesStat // the ticks in the mode that folds
+		direct  cpu.TimesStat // the same ticks in the mode they fold into
+		dropped cpu.TimesStat // the interval without those ticks at all
+		want    CPU
+	}{
+		{
+			name:    "nice folds into usage_user",
+			folded:  cpu.TimesStat{User: 30, Nice: 10, Idle: 60},
+			direct:  cpu.TimesStat{User: 40, Idle: 60},
+			dropped: cpu.TimesStat{User: 30, Idle: 60},
+			want:    CPU{UsageUser: 40, UsageIdle: 60},
+		},
+		{
+			name:    "irq folds into usage_system",
+			folded:  cpu.TimesStat{User: 30, Irq: 10, Idle: 60},
+			direct:  cpu.TimesStat{User: 30, System: 10, Idle: 60},
+			dropped: cpu.TimesStat{User: 30, Idle: 60},
+			want:    CPU{UsageUser: 30, UsageSystem: 10, UsageIdle: 60},
+		},
+		{
+			name:    "softirq folds into usage_system",
+			folded:  cpu.TimesStat{User: 30, Softirq: 10, Idle: 60},
+			direct:  cpu.TimesStat{User: 30, System: 10, Idle: 60},
+			dropped: cpu.TimesStat{User: 30, Idle: 60},
+			want:    CPU{UsageUser: 30, UsageSystem: 10, UsageIdle: 60},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			folded := cpuReport(t, base, tc.folded)
+			if folded != tc.want {
+				t.Fatalf("collectCPU() with the ticks in the folded mode = %+v, want %+v", folded, tc.want)
+			}
+			if direct := cpuReport(t, base, tc.direct); direct != folded {
+				t.Errorf("collectCPU() with the ticks in the target mode = %+v, want %+v: the fold reports them identically", direct, folded)
+			}
+			if dropped := cpuReport(t, base, tc.dropped); dropped == folded {
+				t.Errorf("collectCPU() without the ticks = %+v, want a different report: the folded modes are counted, not dropped", dropped)
+			}
+		})
+	}
+
+	// Zeroing Nice, Irq and Softirq while holding every other delta fixed moves
+	// both folded fields, and the five fields still partition the interval.
+	t.Run("zeroing nice, irq and softirq changes both folded fields", func(t *testing.T) {
+		folded := cpuReport(t,
+			cpu.TimesStat{User: 1000, Nice: 100, System: 500, Idle: 8000, Iowait: 50, Irq: 20, Softirq: 30, Steal: 10},
+			cpu.TimesStat{User: 1300, Nice: 200, System: 600, Idle: 8360, Iowait: 70, Irq: 60, Softirq: 90, Steal: 30},
+		)
+		plain := cpuReport(t,
+			cpu.TimesStat{User: 1000, System: 500, Idle: 8000, Iowait: 50, Steal: 10},
+			cpu.TimesStat{User: 1300, System: 600, Idle: 8360, Iowait: 70, Steal: 30},
+		)
+		if folded.UsageUser == plain.UsageUser {
+			t.Errorf("usage_user = %v with and without the nice ticks, want the fold to change it", folded.UsageUser)
+		}
+		if folded.UsageSystem == plain.UsageSystem {
+			t.Errorf("usage_system = %v with and without the interrupt ticks, want the fold to change it", folded.UsageSystem)
+		}
+		for name, report := range map[string]CPU{"folded": folded, "plain": plain} {
+			sum := report.UsageUser + report.UsageSystem + report.UsageIdle + report.UsageIowait + report.UsageSteal
+			if math.Abs(sum-100) > 0.01 {
+				t.Errorf("%s report fields sum to %v, want 100: the five fields partition the interval", name, sum)
+			}
+		}
+	})
+}
+
+// TestCollectCPUDegradesToZeroWhenTheSourceFails pins the one-section
+// degradation plan 0.7.1 requires: a CPU read that fails leaves metrics.cpu at
+// its zero value while every other family is still measured, and Collect itself
+// returns no error — a host whose /proc/stat cannot be read still has a report
+// worth sending.
+func TestCollectCPUDegradesToZeroWhenTheSourceFails(t *testing.T) {
+	cfg := &config.Config{ReportInterval: config.Duration(30 * time.Second)}
+	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
+	c, err := New(cfg, Deps{
+		Probe: okProbe,
+		CPUTimes: func(context.Context, bool) ([]cpu.TimesStat, error) {
+			return nil, errors.New("/proc/stat: permission denied")
+		},
+		Clock:    clock.Now,
+		LookPath: noSystemctl,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for report := range 2 {
+		snap, err := c.Collect(context.Background())
+		if err != nil {
+			t.Fatalf("report %d: Collect returned an error for a failed CPU read: %v", report+1, err)
+		}
+		if snap.Metrics.Cpu != zeroCPU {
+			t.Errorf("report %d: metrics.cpu = %+v, want the zero CPU when the source failed", report+1, snap.Metrics.Cpu)
+		}
+		if snap.Metrics.Mem.TotalBytes == 0 {
+			t.Errorf("report %d: metrics.mem.total_bytes = 0, want the host's memory: only the CPU section degrades", report+1)
+		}
+		if len(snap.Metrics.Disk) == 0 {
+			t.Errorf("report %d: metrics.disk is empty, want the host's filesystems: only the CPU section degrades", report+1)
+		}
+		if snap.Inventory.Hostname == "" {
+			t.Errorf("report %d: inventory.hostname is empty, want the host's name", report+1)
+		}
+		// The network family has no rate to report until an interval exists
+		// behind it (see collectNet), so the second report is the one that shows
+		// it still being measured while the CPU section is not.
+		if report > 0 && len(snap.Metrics.Net) == 0 {
+			t.Errorf("report %d: metrics.net is empty, want the host's interfaces: only the CPU section degrades", report+1)
+		}
+		clock.Advance(30 * time.Second)
+	}
+
+	// The seam is what Collect reads rather than something it merely tolerates:
+	// with a source that answers, the same two reports carry a measured CPU.
+	answering, err := New(cfg, Deps{
+		Probe: okProbe,
+		CPUTimes: (&cpuSequence{answers: []cpuAnswer{
+			{stats: []cpu.TimesStat{{User: 900, Idle: 900}}},
+			{stats: []cpu.TimesStat{{User: 1000, Idle: 1900}}},
+		}}).times,
+		Clock:    clock.Now,
+		LookPath: noSystemctl,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := answering.Collect(context.Background()); err != nil {
+		t.Fatalf("first Collect: %v", err)
+	}
+	snap, err := answering.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if want := (CPU{UsageUser: 9.09, UsageIdle: 90.91}); snap.Metrics.Cpu != want {
+		t.Errorf("metrics.cpu = %+v, want %+v from the counters the source answered", snap.Metrics.Cpu, want)
 	}
 }

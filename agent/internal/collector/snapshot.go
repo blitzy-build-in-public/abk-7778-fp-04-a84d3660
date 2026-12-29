@@ -511,6 +511,11 @@ type Deps struct {
 	Conns connSource
 	// Probe runs the batched health checks; nil means probe.Run.
 	Probe func(context.Context, []probe.Check) []probe.Result
+	// CPUTimes supplies the cumulative CPU-time counters; nil means
+	// cpu.TimesWithContext. A build machine always has /proc/stat, so without
+	// this seam the CPU section's failure path in Collect is unreachable from a
+	// test: a CPU read that fails degrades that section alone (see Collect).
+	CPUTimes func(context.Context, bool) ([]cpu.TimesStat, error)
 	// Clock supplies the sample time and the network rate's elapsed time; nil
 	// means time.Now.
 	Clock func() time.Time
@@ -552,6 +557,7 @@ type Collector struct {
 	containers ContainerLister
 	conns      connSource
 	probe      func(context.Context, []probe.Check) []probe.Result
+	cpuTimes   func(context.Context, bool) ([]cpu.TimesStat, error)
 	clock      func() time.Time
 	lookPath   func(string) (string, error)
 
@@ -604,6 +610,7 @@ func New(cfg *config.Config, deps Deps) (*Collector, error) {
 		containers:      deps.Containers,
 		conns:           deps.Conns,
 		probe:           deps.Probe,
+		cpuTimes:        deps.CPUTimes,
 		clock:           deps.Clock,
 		lookPath:        deps.LookPath,
 		netBaseline:     make(map[string]netBaselineSample),
@@ -618,6 +625,9 @@ func New(cfg *config.Config, deps Deps) (*Collector, error) {
 	}
 	if c.probe == nil {
 		c.probe = probe.Run
+	}
+	if c.cpuTimes == nil {
+		c.cpuTimes = cpu.TimesWithContext
 	}
 	if c.clock == nil {
 		c.clock = time.Now
@@ -729,7 +739,14 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 		return snap, nil
 	}
 
-	if v, err := c.collectCPU(ctx, cpu.TimesWithContext); err == nil {
+	// The CPU section degrades alone: a /proc/stat that cannot be read leaves
+	// this report's CPU zero — the first-sample value, never a counter-since-boot
+	// average — and every other family intact (plan 0.7.1).
+	cpuTimes := c.cpuTimes
+	if cpuTimes == nil {
+		cpuTimes = cpu.TimesWithContext
+	}
+	if v, err := c.collectCPU(ctx, cpuTimes); err == nil {
 		snap.Metrics.Cpu = v
 	}
 	if ctx.Err() != nil {

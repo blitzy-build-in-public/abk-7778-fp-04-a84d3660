@@ -8,7 +8,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/fleetview/fleetview/agent/internal/config"
 	"github.com/shirou/gopsutil/v4/mem"
 )
 
@@ -53,6 +55,18 @@ func TestCollectMem(t *testing.T) {
 				SwapUsedPercent: 2.0,
 			},
 			about: "used_percent comes from the source, not from used/total",
+		},
+		{
+			name: "used_percent is the kernel's figure, not used over total",
+			vm: &mem.VirtualMemoryStat{
+				Total:       8 << 30,
+				Available:   4 << 30,
+				Used:        4 << 30,
+				UsedPercent: 63.4,
+			},
+			swap:  fixedSwap(&mem.SwapMemoryStat{}, nil),
+			want:  Mem{UsedPercent: 63.4, UsedBytes: 4 << 30, AvailableBytes: 4 << 30, TotalBytes: 8 << 30},
+			about: "a naive used/total would report 50%, which disagrees with free(1) and the 95% memory rule",
 		},
 		{
 			name:  "host with no swap configured reports zero swap, not an error",
@@ -226,9 +240,10 @@ func TestCollectMemMissingSource(t *testing.T) {
 
 // TestCollectMemJSONKeys pins the wire contract: the six keys are exactly the
 // MemMetrics fields of backend/app/schemas/agent.py, so a rename here would
-// silently drop the value from every report. It also proves the payload carries
-// no NaN token — json.Marshal refuses to encode one at all, so a non-nil error
-// here is a non-finite percentage that escaped the clamp.
+// silently drop the value from every report. Both percentages are fed as
+// non-finite values so the payload proves the clamp reached the wire: no NaN,
+// +Inf or -Inf token, and json.Marshal itself would refuse to encode one at
+// all, so a non-nil error here is a non-finite percentage that escaped it.
 func TestCollectMemJSONKeys(t *testing.T) {
 	c := &Collector{}
 	got, err := c.collectMem(
@@ -240,7 +255,7 @@ func TestCollectMemJSONKeys(t *testing.T) {
 			Cached:      1752207360,
 			UsedPercent: math.NaN(),
 		}, nil),
-		fixedSwap(&mem.SwapMemoryStat{Total: 2147483648, UsedPercent: 2.0}, nil),
+		fixedSwap(&mem.SwapMemoryStat{Total: 2147483648, UsedPercent: math.Inf(1)}, nil),
 	)
 	if err != nil {
 		t.Fatalf("collectMem() error = %v, want nil", err)
@@ -250,8 +265,10 @@ func TestCollectMemJSONKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("json.Marshal(Mem) error = %v, want a finite payload", err)
 	}
-	if strings.Contains(string(payload), "NaN") {
-		t.Errorf("payload = %s, want no NaN token", payload)
+	for _, token := range []string{"NaN", "+Inf", "-Inf"} {
+		if strings.Contains(string(payload), token) {
+			t.Errorf("payload = %s, want no %s token", payload, token)
+		}
 	}
 
 	var decoded map[string]float64
@@ -276,5 +293,74 @@ func TestCollectMemJSONKeys(t *testing.T) {
 	}
 	if decoded["used_percent"] != 0 {
 		t.Errorf("used_percent = %v, want 0 for a NaN reading", decoded["used_percent"])
+	}
+	if decoded["swap_used_percent"] != 0 {
+		t.Errorf("swap_used_percent = %v, want 0 for an infinite reading", decoded["swap_used_percent"])
+	}
+}
+
+// TestCollectMemLeavesTheRestOfTheReportIntact is the report-level half of the
+// source-error rule: Collect wires collectMem to the production gopsutil source
+// with no seam to make it fail, so what a closed test can assert is the contract
+// Collect's degrade guard preserves — the snapshot comes back with err nil, the
+// memory section carries the host's real reading in range and finite on the
+// wire, and the other three families and the host identity are populated
+// alongside it. TestCollectMemVirtualMemoryError covers the failing branch
+// itself, which leaves Collect's snapshot with the zero Mem and still no error.
+func TestCollectMemLeavesTheRestOfTheReportIntact(t *testing.T) {
+	cfg := &config.Config{ReportInterval: config.Duration(30 * time.Second)}
+	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
+	c, err := New(cfg, Deps{Probe: okProbe, Clock: clock.Now, LookPath: noSystemctl})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// The first collection has no counters to diff against, so the CPU and
+	// network families are empty on it by design (see collectCPU and collectNet);
+	// the second report is the one that shows every family measured on one cycle.
+	if _, err := c.Collect(context.Background()); err != nil {
+		t.Fatalf("first Collect: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	clock.Advance(30 * time.Second)
+
+	snap, err := c.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect returned an error, want a snapshot: %v", err)
+	}
+
+	got := snap.Metrics.Mem
+	if got.TotalBytes == 0 {
+		t.Fatal("metrics.mem.total_bytes = 0, want the host's memory")
+	}
+	if got.UsedPercent < 0 || got.UsedPercent > 100 {
+		t.Errorf("metrics.mem.used_percent = %v, want a percentage within [0, 100]", got.UsedPercent)
+	}
+	if got.SwapUsedPercent < 0 || got.SwapUsedPercent > 100 {
+		t.Errorf("metrics.mem.swap_used_percent = %v, want a percentage within [0, 100]", got.SwapUsedPercent)
+	}
+
+	payload, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal(snapshot mem) error = %v, want a finite payload", err)
+	}
+	for _, token := range []string{"NaN", "+Inf", "-Inf"} {
+		if strings.Contains(string(payload), token) {
+			t.Errorf("snapshot mem payload = %s, want no %s token", payload, token)
+		}
+	}
+
+	if len(snap.Metrics.Disk) == 0 {
+		t.Error("metrics.disk is empty, want at least one filesystem beside the memory section")
+	}
+	if len(snap.Metrics.Net) == 0 {
+		t.Error("metrics.net is empty, want at least one interface beside the memory section")
+	}
+	if busy := snap.Metrics.Cpu.UsageUser + snap.Metrics.Cpu.UsageSystem + snap.Metrics.Cpu.UsageIdle +
+		snap.Metrics.Cpu.UsageIowait + snap.Metrics.Cpu.UsageSteal; busy <= 0 {
+		t.Errorf("metrics.cpu = %+v, want the CPU family populated", snap.Metrics.Cpu)
+	}
+	if snap.Inventory.Hostname == "" {
+		t.Error("inventory.hostname is empty, want the host's name")
 	}
 }

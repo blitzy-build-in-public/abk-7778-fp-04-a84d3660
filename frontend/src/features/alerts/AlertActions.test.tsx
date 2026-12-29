@@ -15,7 +15,9 @@
  * failure mapping (429 `Retry-After`, 403 role) and the dialog staying open on
  * failure. Each case installs its own fetch stub through `test/render.tsx` and
  * renders inside a fresh query cache, so no cache, route or handler table
- * outlives it (plan 0.14.2).
+ * outlives it (plan 0.14.2). The silence cases pin the clock to one fixed
+ * instant and build both `datetime-local` values from it, so the same form
+ * input is past in one test and future in the other in every timezone.
  */
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -88,6 +90,23 @@ function alertWith(overrides: Partial<AlertInstance> = {}): AlertWithContext {
 
 const OPERATOR: AuthUser = { id: 1, email: 'operator@fleetview.local', role: 'operator' };
 const VIEWER: AuthUser = { id: 2, email: 'viewer@fleetview.local', role: 'viewer' };
+
+/** The instant the silence cases pin "now" to, so no case reads the host clock. */
+const NOW = new Date('2026-05-04T10:00:00Z');
+
+/** One hour, the offset both silence instants are built from. */
+const ONE_HOUR_MS = 60 * 60 * 1000;
+
+/**
+ * Formats an instant as the local `YYYY-MM-DDTHH:mm` a `datetime-local` input
+ * holds. `datetime-local` values parse in the runner's zone, so building both
+ * the past and the future value from the pinned `NOW` keeps the cases
+ * deterministic in every timezone (plan 0.14.2).
+ */
+function toLocalInput(date: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
 
 /** The acknowledge endpoint's request path for the fixture instance. */
 const ACK_PATH = '/api/v1/alerts/42/ack';
@@ -174,8 +193,10 @@ describe('AlertActions: acknowledge', () => {
     await waitFor(() => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['alerts'] });
     });
-    // The outcome names the host and the rule, in the local Toast.
-    expect(await screen.findByText('web-1 CPU above 90% acknowledged')).toBeInTheDocument();
+    // The outcome names the host and the rule in the Toast's status live region.
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'web-1 CPU above 90% acknowledged',
+    );
     // Exactly one acknowledge request was made, never two.
     expect(stub.callsFor('POST', ACK_PATH)).toHaveLength(1);
     expect(stub.callsFor('POST', RESOLVE_PATH)).toHaveLength(0);
@@ -222,9 +243,22 @@ describe('AlertActions: resolve', () => {
  * ========================================================================== */
 
 describe('AlertActions: silence', () => {
+  beforeEach(() => {
+    // `setSystemTime` without `useFakeTimers` mocks only the Date constructor,
+    // leaving the real timers `waitFor` polls on. The form compares the chosen
+    // instant against `Date.now()`, so a pinned `now` is what makes both
+    // directions deterministic in every timezone (plan 0.14.2).
+    vi.setSystemTime(NOW);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('refuses a timestamp in the past: zero requests and a visible field error', async () => {
     const stub = installStub({
-      'POST /api/v1/alerts/:id/silence': () => instanceResponse({ silenced_until: '2999-01-01T00:00:00Z' }),
+      'POST /api/v1/alerts/:id/silence': () =>
+        instanceResponse({ silenced_until: '2026-05-04T11:00:00.000Z' }),
     });
     renderWithProviders(<AlertActions alert={alertWith()} />);
 
@@ -233,12 +267,13 @@ describe('AlertActions: silence', () => {
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     expect(screen.getByText(SILENCE_NOTICE)).toBeInTheDocument();
 
-    fillSilenceForm('Investigating', '2020-01-01T00:00');
-    const callsBeforeSubmit = stub.calls.length;
+    fillSilenceForm('Investigating', toLocalInput(new Date(NOW.getTime() - ONE_HOUR_MS)));
+    // Forget the session bootstrap's two reads so the count covers the submit alone.
+    stub.reset();
     fireEvent.click(screen.getByRole('button', { name: 'Silence alert' }));
 
     expect(screen.getByText('Choose a time in the future')).toBeInTheDocument();
-    expect(stub.calls.length).toBe(callsBeforeSubmit);
+    expect(stub.calls).toHaveLength(0);
     expect(stub.callsFor('POST', SILENCE_PATH)).toHaveLength(0);
     // The dialog stays open with the field error visible.
     expect(screen.getByRole('dialog')).toBeInTheDocument();
@@ -251,39 +286,44 @@ describe('AlertActions: silence', () => {
     renderWithProviders(<AlertActions alert={alertWith()} />);
 
     await clickButton('Silence');
-    fillSilenceForm('   ', '2999-01-01T00:00');
-    const callsBeforeSubmit = stub.calls.length;
+    fillSilenceForm('   ', toLocalInput(new Date(NOW.getTime() + ONE_HOUR_MS)));
+    stub.reset();
     fireEvent.click(screen.getByRole('button', { name: 'Silence alert' }));
 
     expect(screen.getByText('A reason is required')).toBeInTheDocument();
-    expect(stub.calls.length).toBe(callsBeforeSubmit);
+    expect(stub.calls).toHaveLength(0);
   });
 
   it('sends the ISO-8601 future instant and closes the dialog on success', async () => {
+    const until = new Date(NOW.getTime() + ONE_HOUR_MS);
     const stub = installStub({
       'POST /api/v1/alerts/:id/silence': () =>
-        instanceResponse({ silenced_until: '2999-01-01T00:00:00.000Z', silence_reason: 'maintenance' }),
+        instanceResponse({
+          silenced_until: until.toISOString(),
+          silence_reason: 'maintenance',
+        }),
     });
     const { queryClient } = renderWithProviders(<AlertActions alert={alertWith()} />);
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
 
     await clickButton('Silence');
-    fillSilenceForm('maintenance', '2999-01-01T00:00');
+    fillSilenceForm('maintenance', toLocalInput(until));
     fireEvent.click(screen.getByRole('button', { name: 'Silence alert' }));
 
     await waitFor(() => {
       expect(stub.callsFor('POST', SILENCE_PATH)).toHaveLength(1);
     });
-    const expectedInstant = new Date('2999-01-01T00:00').toISOString();
     const [call] = stub.callsFor('POST', SILENCE_PATH);
-    // An ISO-8601 instant with a Z, never the local string the control holds.
-    expect(call?.body).toEqual({ until: expectedInstant, reason: 'maintenance' });
+    // An ISO-8601 instant with a Z, strictly after the pinned now, and never
+    // the local string the control holds.
+    expect(call?.body).toEqual({ until: until.toISOString(), reason: 'maintenance' });
+    expect(until.toISOString() > NOW.toISOString()).toBe(true);
 
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull();
     });
     expect(
-      await screen.findByText(`web-1 CPU above 90% silenced until ${expectedInstant}`),
+      await screen.findByText(`web-1 CPU above 90% silenced until ${until.toISOString()}`),
     ).toBeInTheDocument();
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['alerts'] });
   });
@@ -298,7 +338,7 @@ describe('AlertActions: silence', () => {
     renderWithProviders(<AlertActions alert={alertWith()} />);
 
     await clickButton('Silence');
-    fillSilenceForm('maintenance', '2999-01-01T00:00');
+    fillSilenceForm('maintenance', toLocalInput(new Date(NOW.getTime() + ONE_HOUR_MS)));
     fireEvent.click(screen.getByRole('button', { name: 'Silence alert' }));
 
     await waitFor(() => {
@@ -317,28 +357,39 @@ describe('AlertActions: silence', () => {
  * ========================================================================== */
 
 describe('AlertActions: failure mapping', () => {
+  it('surfaces the Retry-After wait of a 429 in the error toast and retries nothing', async () => {
+    const stub = installStub({
+      'POST /api/v1/alerts/:id/ack': () => ({
+        status: 429,
+        body: errorEnvelope('rate_limited', 'Too many requests'),
+        headers: { 'Retry-After': '12' },
+      }),
+    });
+    renderWithProviders(<AlertActions alert={alertWith()} />);
+
+    await clickButton('Acknowledge');
+
+    const feedback = await screen.findByRole('status');
+    expect(feedback).toHaveTextContent('12');
+    expect(feedback).toHaveTextContent('Too many requests Try again in 12s.');
+    // The mutation does not retry a 429, so exactly one request left the page.
+    expect(stub.callsFor('POST', ACK_PATH)).toHaveLength(1);
+  });
+
   it.each([
     {
       status: 500,
       body: errorEnvelope('internal_error', 'Database unavailable'),
-      headers: undefined,
       expected: 'Database unavailable',
-    },
-    {
-      status: 429,
-      body: errorEnvelope('rate_limited', 'Too many requests'),
-      headers: { 'Retry-After': '12' },
-      expected: 'Too many requests Try again in 12s.',
     },
     {
       status: 403,
       body: errorEnvelope('forbidden', 'Forbidden'),
-      headers: undefined,
       expected: 'Your role is not allowed to perform this action.',
     },
-  ])('maps a $status acknowledge failure to "$expected"', async ({ status, body, headers, expected }) => {
+  ])('maps a $status acknowledge failure to "$expected"', async ({ status, body, expected }) => {
     const stub = installStub({
-      'POST /api/v1/alerts/:id/ack': () => ({ status, body, headers }),
+      'POST /api/v1/alerts/:id/ack': () => ({ status, body }),
     });
     renderWithProviders(<AlertActions alert={alertWith()} />);
 
@@ -347,7 +398,7 @@ describe('AlertActions: failure mapping', () => {
     await waitFor(() => {
       expect(stub.callsFor('POST', ACK_PATH)).toHaveLength(1);
     });
-    expect(await screen.findByText(expected)).toBeInTheDocument();
+    expect(await screen.findByRole('status')).toHaveTextContent(expected);
   });
 });
 
@@ -449,10 +500,10 @@ describe('AlertActions: in-flight and keyboard behaviour', () => {
  * ========================================================================== */
 
 describe('validateSilence', () => {
-  const NOW = Date.parse('2026-05-04T10:00:00Z');
+  const NOW_MS = NOW.getTime();
 
   it('accepts a non-blank reason and a future instant', () => {
-    const result = validateSilence('maintenance', '2026-05-04T10:30:00Z', NOW);
+    const result = validateSilence('maintenance', '2026-05-04T10:30:00Z', NOW_MS);
     expect(result.reasonError).toBeNull();
     expect(result.untilError).toBeNull();
     expect(result.until?.toISOString()).toBe('2026-05-04T10:30:00.000Z');
@@ -464,16 +515,16 @@ describe('validateSilence', () => {
     { label: 'the current instant', until: '2026-05-04T10:00:00Z' },
     { label: 'an instant in the past', until: '2026-05-04T09:59:59Z' },
   ])('refuses $label with the future-time message', ({ until }) => {
-    const result = validateSilence('maintenance', until, NOW);
+    const result = validateSilence('maintenance', until, NOW_MS);
     expect(result.untilError).toBe('Choose a time in the future');
     expect(result.until).toBeNull();
   });
 
   it('refuses a blank or whitespace-only reason', () => {
-    expect(validateSilence('', '2026-05-04T10:30:00Z', NOW).reasonError).toBe(
+    expect(validateSilence('', '2026-05-04T10:30:00Z', NOW_MS).reasonError).toBe(
       'A reason is required',
     );
-    expect(validateSilence('   ', '2026-05-04T10:30:00Z', NOW).reasonError).toBe(
+    expect(validateSilence('   ', '2026-05-04T10:30:00Z', NOW_MS).reasonError).toBe(
       'A reason is required',
     );
   });

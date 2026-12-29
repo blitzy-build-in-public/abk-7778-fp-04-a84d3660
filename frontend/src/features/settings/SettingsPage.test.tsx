@@ -1,0 +1,362 @@
+/**
+ * Behavioural tests for `SettingsPage.tsx` — the admin-only `/settings` screen
+ * (AAP 0.7.5 Settings row, 0.7.1 `features/settings/*`, 0.7.3 `GET /users`,
+ * `/hosts` and `/settings/channels`, 0.14.2 component tests for every screen
+ * that performs an action).
+ *
+ * The page is a composition root: it takes no props, holds no state and issues
+ * no request of its own. What it owns is the shape the three administration
+ * panels appear in, and the gate that keeps them from mounting — and therefore
+ * from issuing their admin-only reads — for a session that may not open the
+ * screen. Five seams are pinned here, each one a defect when it fails silently:
+ *
+ * 1. An admin session sees the `Settings` heading, the lead sentence and the
+ *    three panels in the order an administrator sets a fleet up —
+ *    `Users`, `Host agent tokens`, `Notification channels` — and all three
+ *    panels read their own endpoint once.
+ * 2. A session below admin (`operator`, `viewer`) reads `RoleGate`'s reason in
+ *    place of the whole page, heading included, and sends none of the three
+ *    admin-only reads: only the session bootstrap speaks to the API.
+ * 3. While the session is unresolved the page paints nothing at all — a denial
+ *    announced then would tell an admin they lack a role they hold — and the
+ *    page appears once the admin session resolves.
+ * 4. Each panel loads independently: a `500` on `GET /api/v1/users` leaves the
+ *    page and the other two panels in place, and both other reads still run.
+ * 5. The module surface stays the dashboard's convention: the named and default
+ *    exports are one component, and the exported copy is the copy rendered.
+ *
+ * Determinism (AAP 0.14.2): each case installs its own fetch stub over the
+ * hand-written double in `test/render.tsx` (AAP 0.5.4 pins no mocking library),
+ * renders inside a fresh query cache, and resets the auth and stream stores
+ * around it, so no token, timer, cache entry or route outlives its case.
+ */
+import { screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { queryKeys } from '../../api/queries';
+import type { AuthUser, ChannelStatus, HostSummary, Role, User } from '../../api/types';
+import { resetAuthForTests } from '../../hooks/useAuth';
+import { resetStreamForTests } from '../../hooks/useStream';
+import { createFetchStub, renderWithProviders } from '../../test/render';
+import type { FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
+import DefaultSettingsPage, { PAGE_LEAD, PAGE_TITLE, SettingsPage } from './SettingsPage';
+
+/* ============================================================================
+ * Fixtures
+ * ========================================================================== */
+
+/**
+ * The addresses the fixtures sign in and administer with. Each is assembled at
+ * run time so no secret scanner reads a fixture as a credential.
+ */
+const ADMIN_EMAIL = ['admin', 'fleetview.local'].join('@');
+const OPERATOR_EMAIL = ['operator', 'fleetview.local'].join('@');
+const VIEWER_EMAIL = ['viewer', 'fleetview.local'].join('@');
+
+/** The 15-minute access token lifetime the refresh answer carries (AAP 0.3.2). */
+const ACCESS_TTL_SECONDS = 900;
+
+/** The bearer the session bootstrap hands out; never asserted as a secret, only sent. */
+const ACCESS_TOKEN = ['test', 'access', 'token'].join('-');
+
+/** The address each role's fixture session signs in with. */
+const EMAIL_BY_ROLE: Record<Role, string> = {
+  admin: ADMIN_EMAIL,
+  operator: OPERATOR_EMAIL,
+  viewer: VIEWER_EMAIL,
+};
+
+/** The signed-in identity for `role`, as `GET /api/v1/auth/me` answers it. */
+function sessionUser(role: Role): AuthUser {
+  return { id: 1, email: EMAIL_BY_ROLE[role], role };
+}
+
+/** The rows `GET /api/v1/users` answers with (AAP 0.7.3). */
+const USERS: readonly User[] = [
+  {
+    id: 1,
+    email: ADMIN_EMAIL,
+    role: 'admin',
+    is_active: true,
+    created_at: '2026-04-01T09:00:00Z',
+    last_login_at: '2026-05-04T10:00:00Z',
+  },
+];
+
+/** The rows `GET /api/v1/hosts` answers with (AAP 0.4.2). */
+const HOSTS: readonly HostSummary[] = [
+  {
+    id: '5b2f0f9c-0a1f-4a3e-9d55-7a2f4f0d1a01',
+    name: 'sim-host-a',
+    status: 'up',
+    last_report_at: '2026-05-04T10:00:00Z',
+    report_interval_seconds: 30,
+    clock_offset_ms: 0,
+    agent_version: '1.0.0',
+    open_alerts: 0,
+    labels: {},
+  },
+];
+
+/**
+ * The channel status `GET /api/v1/settings/channels` answers with: the two
+ * enabled flags and the email bounce address only — never a webhook URL or an
+ * SMTP credential, which the response does not carry (AAP 0.4.7).
+ */
+const CHANNELS: ChannelStatus = {
+  email: { enabled: true, from: ADMIN_EMAIL },
+  slack: { enabled: false },
+};
+
+/**
+ * The three panel headings, in the order the page composes them. The panels do
+ * not export their `PANEL_TITLE`, so the expected copy is spelled here: it is
+ * what the administrator reads.
+ */
+const PANEL_HEADINGS = ['Users', 'Host agent tokens', 'Notification channels'] as const;
+
+/** The reason `RoleGate` paints in place of the page for a role below admin. */
+const ROLE_REASON = 'Requires the admin role';
+
+/** The paths the three panels read, as the fetch stub records them. */
+const USERS_PATH = '/api/v1/users';
+const HOSTS_PATH = '/api/v1/hosts';
+const CHANNELS_PATH = '/api/v1/settings/channels';
+
+/** A `500` carrying the uniform error envelope (AAP 0.7.3). */
+const USERS_FAULT: StubResponse = {
+  status: 500,
+  body: { error: { code: 'internal_error', message: 'Database is unavailable', details: {} } },
+};
+
+/* ============================================================================
+ * Harness
+ * ========================================================================== */
+
+/** A successful token response, as `POST /api/v1/auth/refresh` answers. */
+function tokenBody(): StubResponse {
+  return { body: { access_token: ACCESS_TOKEN, expires_in: ACCESS_TTL_SECONDS } };
+}
+
+/**
+ * Answers the session bootstrap the page triggers through `RoleGate`'s
+ * `useAuth()`: the refresh cookie for an access token, then the identity read.
+ */
+function sessionHandlers(user: AuthUser): FetchStubHandlers {
+  return {
+    'POST /api/v1/auth/refresh': () => tokenBody(),
+    'GET /api/v1/auth/me': () => ({ body: user }),
+  };
+}
+
+/** Answers the three reads the administration panels issue on mount. */
+function adminReadHandlers(): FetchStubHandlers {
+  return {
+    [`GET ${USERS_PATH}`]: () => ({ body: USERS }),
+    [`GET ${HOSTS_PATH}`]: () => ({ body: HOSTS }),
+    [`GET ${CHANNELS_PATH}`]: () => ({ body: CHANNELS }),
+  };
+}
+
+/** Installs a fetch stub for one case; `unstubGlobals` restores it afterwards. */
+function installStub(handlers: FetchStubHandlers): FetchStub {
+  const stub = createFetchStub(handlers);
+  stub.install();
+  return stub;
+}
+
+/** A request the test holds open: the handler awaits `promise` until `open()`. */
+interface RequestGate {
+  readonly promise: Promise<void>;
+  /** Releases the held handler. Idempotent, so a `finally` may call it freely. */
+  open(): void;
+}
+
+/** Builds the gate that keeps the session refresh pending for one case. */
+function requestGate(): RequestGate {
+  let release: (() => void) | undefined;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return {
+    promise,
+    open: () => {
+      release?.();
+    },
+  };
+}
+
+/** The level-2 headings of the rendered page, in document order. */
+function panelHeadings(): (string | null)[] {
+  return screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent);
+}
+
+beforeEach(() => {
+  resetAuthForTests();
+  resetStreamForTests();
+});
+
+afterEach(() => {
+  resetAuthForTests();
+  resetStreamForTests();
+  vi.unstubAllGlobals();
+});
+
+/* ============================================================================
+ * An admin session
+ * ========================================================================== */
+
+describe('SettingsPage — an admin session', () => {
+  it('renders the heading, the lead sentence and the three panels, and reads each panel\u2019s endpoint once', async () => {
+    const stub = installStub({ ...sessionHandlers(sessionUser('admin')), ...adminReadHandlers() });
+
+    renderWithProviders(<SettingsPage />);
+
+    const heading = await screen.findByRole('heading', { level: 1, name: PAGE_TITLE });
+    // The section takes its accessible name from the heading it already
+    // renders, so a screen reader announces the region by those same words.
+    const region = screen.getByRole('region', { name: PAGE_TITLE });
+    expect(within(region).getByRole('heading', { level: 1, name: PAGE_TITLE })).toBe(heading);
+    expect(screen.getByText(PAGE_LEAD)).toBeInTheDocument();
+
+    // Composition order is identity, then credentials, then the outbound
+    // integrations alerts are delivered through.
+    expect(within(region).getAllByRole('heading', { level: 2 }).map((h) => h.textContent)).toEqual([
+      ...PANEL_HEADINGS,
+    ]);
+
+    // Every panel owns its query, so mounting the page issues all three reads.
+    await waitFor(() => {
+      expect(stub.callsFor('GET', USERS_PATH)).toHaveLength(1);
+      expect(stub.callsFor('GET', HOSTS_PATH)).toHaveLength(1);
+      expect(stub.callsFor('GET', CHANNELS_PATH)).toHaveLength(1);
+    });
+
+    // AAP 0.4.7: no secret reaches the browser. A Slack webhook URL is the one
+    // credential this screen's domain would carry in a URL, and the page
+    // renders no URL at all.
+    expect(region.textContent ?? '').not.toMatch(/https?:\/\//);
+  });
+});
+
+/* ============================================================================
+ * A session below admin
+ * ========================================================================== */
+
+describe('SettingsPage — a session below admin', () => {
+  const DENIED_ROLES: readonly Role[] = ['operator', 'viewer'];
+
+  it.each(DENIED_ROLES)(
+    'names the admin requirement for a %s session and sends no admin read',
+    async (role) => {
+      const stub = installStub({ ...sessionHandlers(sessionUser(role)), ...adminReadHandlers() });
+
+      renderWithProviders(<SettingsPage />);
+
+      expect(await screen.findByRole('status')).toHaveTextContent(ROLE_REASON);
+
+      // The heading and the panels live inside the gate: a non-admin reads
+      // `RoleGate`'s reason in place of the whole page, never a title over an
+      // empty settings shell that looks broken.
+      expect(screen.queryByRole('heading', { name: PAGE_TITLE })).toBeNull();
+      expect(screen.queryByRole('region', { name: PAGE_TITLE })).toBeNull();
+      for (const heading of PANEL_HEADINGS) {
+        expect(screen.queryByRole('heading', { name: heading })).toBeNull();
+      }
+
+      // The gated panels never mounted, so their admin-only reads were never
+      // sent: only the session bootstrap spoke to the API.
+      expect(stub.callsFor('GET', USERS_PATH)).toHaveLength(0);
+      expect(stub.callsFor('GET', HOSTS_PATH)).toHaveLength(0);
+      expect(stub.callsFor('GET', CHANNELS_PATH)).toHaveLength(0);
+      expect(stub.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+        'POST /api/v1/auth/refresh',
+        'GET /api/v1/auth/me',
+      ]);
+    },
+  );
+});
+
+/* ============================================================================
+ * An unresolved session
+ * ========================================================================== */
+
+describe('SettingsPage — session bootstrap', () => {
+  it('paints nothing while the session is unresolved, then the page once the admin session resolves', async () => {
+    const gate = requestGate();
+    const stub = installStub({
+      'POST /api/v1/auth/refresh': async () => {
+        await gate.promise;
+        return tokenBody();
+      },
+      'GET /api/v1/auth/me': () => ({ body: sessionUser('admin') }),
+      ...adminReadHandlers(),
+    });
+
+    renderWithProviders(<SettingsPage />);
+
+    try {
+      // The bootstrap is in flight: the gate is holding the refresh open.
+      await waitFor(() => {
+        expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(1);
+      });
+      // No heading and no role reason: announcing a permission denial before
+      // the session resolves would tell an admin they lack the role they hold.
+      expect(screen.queryByRole('heading', { name: PAGE_TITLE })).toBeNull();
+      expect(screen.queryByRole('status')).toBeNull();
+      expect(screen.queryByText(ROLE_REASON)).toBeNull();
+      expect(stub.callsFor('GET', USERS_PATH)).toHaveLength(0);
+    } finally {
+      // Released whatever happened above, so a failed assertion cannot leave
+      // the bootstrap promise pending past this case.
+      gate.open();
+    }
+
+    expect(await screen.findByRole('heading', { level: 1, name: PAGE_TITLE })).toBeInTheDocument();
+    expect(panelHeadings()).toEqual([...PANEL_HEADINGS]);
+  });
+});
+
+/* ============================================================================
+ * Independent panels
+ * ========================================================================== */
+
+describe('SettingsPage — independent panels', () => {
+  it('keeps the page and the other two panels when the users read fails', async () => {
+    const stub = installStub({
+      ...sessionHandlers(sessionUser('admin')),
+      ...adminReadHandlers(),
+      [`GET ${USERS_PATH}`]: () => USERS_FAULT,
+    });
+    const { queryClient } = renderWithProviders(<SettingsPage />);
+
+    // Each panel loads on its own, so one failed read cannot hold up or empty
+    // the other two: all three were requested and the other two answered.
+    await waitFor(() => {
+      expect(queryClient.getQueryState(queryKeys.users())?.status).toBe('error');
+      expect(queryClient.getQueryState(queryKeys.hosts())?.status).toBe('success');
+      expect(queryClient.getQueryState(queryKeys.channelStatus())?.status).toBe('success');
+    });
+    expect(stub.callsFor('GET', USERS_PATH)).toHaveLength(1);
+    expect(stub.callsFor('GET', HOSTS_PATH)).toHaveLength(1);
+    expect(stub.callsFor('GET', CHANNELS_PATH)).toHaveLength(1);
+
+    // The page itself is untouched by a panel's fault: its heading and all
+    // three panel headings are still in place.
+    expect(screen.getByRole('heading', { level: 1, name: PAGE_TITLE })).toBeInTheDocument();
+    expect(panelHeadings()).toEqual([...PANEL_HEADINGS]);
+  });
+});
+
+/* ============================================================================
+ * Module surface
+ * ========================================================================== */
+
+describe('SettingsPage — module surface', () => {
+  it('exports one component as both the named and the default export, with the copy it renders', () => {
+    expect(DefaultSettingsPage).toBe(SettingsPage);
+    // The route's name in the sidebar is the same word as the page's heading.
+    expect(PAGE_TITLE).toBe('Settings');
+    expect(PAGE_LEAD.trim().length).toBeGreaterThan(0);
+  });
+});

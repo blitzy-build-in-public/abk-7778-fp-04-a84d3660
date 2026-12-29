@@ -1,0 +1,213 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fleetview/fleetview/agent/internal/collector"
+)
+
+func TestVersionFlagPrintsTheVersionAndExitsZero(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--version"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+	if got, want := strings.TrimSpace(stdout.String()), "fleetview-agent "+version; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+}
+
+func TestUnknownFlagAndStrayArgumentExitTwo(t *testing.T) {
+	cases := [][]string{
+		{"--nope"},
+		{"--version", "extra"},
+	}
+	for _, args := range cases {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Errorf("run(%v) = %d, want 2", args, code)
+		}
+	}
+}
+
+func TestUnknownLogLevelIsRejected(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--log-level", "loud", "--version"}, &stdout, &stderr); code != 0 {
+		// --version wins: it is answered before the level is parsed.
+		t.Fatalf("run(--version) = %d, want 0", code)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--log-level", "loud"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("run(--log-level loud) = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "debug, info, warn or error") {
+		t.Errorf("stderr = %q, want the accepted levels named", stderr.String())
+	}
+}
+
+func TestMissingConfigurationExitsNonZero(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	path := filepath.Join(t.TempDir(), "absent.yaml")
+	if code := run([]string{"--config", path}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "the agent configuration could not be loaded") {
+		t.Errorf("stderr = %q, want the configuration failure logged", stderr.String())
+	}
+}
+
+func TestInvalidConfigurationIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.yaml")
+	body := "backend_url: http://127.0.0.1:8000\nhost_id: host-1\nunknown_key: 1\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--config", path}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "unknown_key") {
+		t.Errorf("stderr = %q, want the unknown key named", stderr.String())
+	}
+}
+
+func TestMissingTokenFileExitsNonZero(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.yaml")
+	body := "backend_url: http://127.0.0.1:8000\n" +
+		"host_id: 01ARZ3NDEKTSV4RRFFQ69G5FAV\n" +
+		"state_dir: " + filepath.Join(dir, "state") + "\n" +
+		"token_file: " + filepath.Join(dir, "missing.token") + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--config", path}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "the agent token could not be read") {
+		t.Errorf("stderr = %q, want the token failure logged", stderr.String())
+	}
+}
+
+func TestReadTokenTrimsWhitespaceAndRefusesAnEmptyFile(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.token")
+	if err := os.WriteFile(good, []byte("  secret-value\n"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	got, err := readToken(good)
+	if err != nil {
+		t.Fatalf("readToken: %v", err)
+	}
+	if got != "secret-value" {
+		t.Errorf("token = %q, want the trimmed value", got)
+	}
+
+	empty := filepath.Join(dir, "empty.token")
+	if err := os.WriteFile(empty, []byte(" \n"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	if _, err := readToken(empty); err == nil {
+		t.Error("an empty token file was accepted")
+	}
+	if _, err := readToken(filepath.Join(dir, "absent.token")); err == nil {
+		t.Error("a missing token file was accepted")
+	}
+}
+
+func TestParseLogLevel(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"debug", "DEBUG"},
+		{"INFO", "INFO"},
+		{"", "INFO"},
+		{"warn", "WARN"},
+		{"error", "ERROR"},
+	} {
+		got, err := parseLogLevel(tc.raw)
+		if err != nil {
+			t.Fatalf("parseLogLevel(%q): %v", tc.raw, err)
+		}
+		if got.String() != tc.want {
+			t.Errorf("parseLogLevel(%q) = %s, want %s", tc.raw, got, tc.want)
+		}
+	}
+	if _, err := parseLogLevel("verbose"); err == nil {
+		t.Error("parseLogLevel accepted an unknown level")
+	}
+}
+
+func TestDropProcessesRemovesTheNamedOnes(t *testing.T) {
+	procs := []collector.Process{
+		{PID: 1, Name: "systemd"},
+		{PID: 2, Name: "redis-server"},
+		{PID: 3, Name: "nginx"},
+	}
+	kept := dropProcesses(procs, []string{"redis-server"})
+	if len(kept) != 2 {
+		t.Fatalf("kept %d processes, want 2: %+v", len(kept), kept)
+	}
+	for _, p := range kept {
+		if p.Name == "redis-server" {
+			t.Errorf("redis-server survived the removal: %+v", p)
+		}
+	}
+	// A removal that matches nothing changes nothing, and an empty input stays
+	// empty rather than becoming nil.
+	if got := dropProcesses(procs, []string{"absent"}); len(got) != len(procs) {
+		t.Errorf("dropProcesses removed something for an absent name: %+v", got)
+	}
+	if got := dropProcesses(nil, []string{"redis-server"}); got != nil {
+		t.Errorf("dropProcesses(nil) = %+v, want nil", got)
+	}
+}
+
+func TestJitterStaysInsideTheBound(t *testing.T) {
+	for _, interval := range []time.Duration{30 * time.Second, 8 * time.Second, 2 * time.Second, 100 * time.Millisecond, time.Second} {
+		limit := reportJitterFor(interval)
+		if limit > reportJitter {
+			t.Errorf("interval %s: jitter limit %s exceeds the ±%s bound", interval, limit, reportJitter)
+		}
+		if limit > interval/4 {
+			t.Errorf("interval %s: jitter limit %s exceeds a quarter of the interval", interval, limit)
+		}
+		for i := 0; i < 200; i++ {
+			off := jitterOffset(interval)
+			if off > limit || off < -limit {
+				t.Fatalf("interval %s: jitter %s is outside ±%s", interval, off, limit)
+			}
+		}
+	}
+	if got := reportJitterFor(30 * time.Second); got != reportJitter {
+		t.Errorf("a 30s interval jitters by %s, want the full ±%s", got, reportJitter)
+	}
+}
+
+func TestIntervalSecondsIsWholeAndClamped(t *testing.T) {
+	cases := []struct {
+		used time.Duration
+		want int
+	}{
+		{used: 30 * time.Second, want: 30},
+		{used: 29*time.Second + 400*time.Millisecond, want: 29},
+		{used: 29*time.Second + 600*time.Millisecond, want: 30},
+		{used: 31 * time.Second, want: 31},
+		{used: 100 * time.Millisecond, want: 1},
+		{used: 10 * time.Hour, want: 3600},
+	}
+	for _, tc := range cases {
+		if got := intervalSeconds(tc.used); got != tc.want {
+			t.Errorf("intervalSeconds(%s) = %d, want %d", tc.used, got, tc.want)
+		}
+	}
+}

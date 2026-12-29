@@ -1,0 +1,139 @@
+# Fleetview simulated host — the agent configuration template (plan 0.10.1).
+#
+# One image serves all three simulated hosts, and the real agent binary reads
+# one configuration file, so this file is a template: the values that differ per
+# host are written as upper-case tokens wrapped in double underscores, and
+# deploy/simhost/entrypoint.sh substitutes them into /etc/fleetview/agent.yaml
+# on every container start. The five are:
+#
+#   HOST_ID                 the host's ULID, from /seed/<host-name>.host_id
+#   HOST_NAME               FLEETVIEW_HOST_NAME, the host name the seed job
+#                           created the host under
+#   LOG_SOURCE_APP_ID       log_sources.id of /var/log/fleetview/app.log
+#   LOG_SOURCE_ACCESS_ID    log_sources.id of /var/log/fleetview/access.log
+#   DEPLOYMENT_TARGET_ID    deployment_targets.id of the /srv/app target
+#
+# The three row ids belong to this host alone: the backend resolves a log batch's
+# source_id and a deployment's target id against the rows the seed job created
+# for that host, so another host's id would be refused. The entrypoint holds the
+# per-host table (it is the single place to change if the seed's numbering
+# moves).
+#
+# The file is installed at build time by deploy/agent/install.sh (--no-unit
+# --no-start), so the image is built through the same installer a real host
+# runs. The entrypoint renders /etc/fleetview/agent.yaml from this template on a
+# container's first start; a rendered file is kept as it is on later starts, so
+# an edit made to it — switching a host's scenario, for instance — survives a
+# restart of the container.
+#
+# The decoder is strict: every key must be one the agent declares, every path
+# must be absolute, and a key that is written must state a usable value. The
+# keys and their defaults are documented in deploy/agent/agent.yaml.example.
+
+# The control plane, by its compose service name: the API listens on 8000
+# inside the stack's network.
+backend_url: http://backend:8000
+
+# This host's ULID, issued by the seed job and rendered in from the seed volume.
+host_id: __HOST_ID__
+
+# The one-time agent token, rendered in from /seed/<host-name>.token at mode
+# 0600 for the fleetview user.
+token_file: /etc/fleetview/agent.token
+
+# The 30-second reporting cadence the request asks for (plan 0.4.2), with the
+# agent's own ±1s jitter.
+report_interval: 30s
+
+# Spool, tailer positions and the effective configuration a config.sync push
+# persists (/var/lib/fleetview/config.effective.json, plan 0.4.2), created for the
+# fleetview user by install.sh.
+state_dir: /var/lib/fleetview
+
+# The 64 MB spool ceiling (plan 0.4.2).
+spool_max_bytes: 67108864
+
+# The two files deploy/simhost/loggen.sh writes and
+# deploy/simhost/logrotate.conf rotates. The ids are the control plane's
+# log_sources.id values for this host, in decimal, which is how the backend
+# attributes shipped lines to a source. allowed_roots states the host's grant:
+# the directory the agent may read log files from, and nothing wider.
+log_sources:
+  - id: "__LOG_SOURCE_APP_ID__"
+    path: /var/log/fleetview/app.log
+    allowed_roots:
+      - /var/log/fleetview
+  - id: "__LOG_SOURCE_ACCESS_ID__"
+    path: /var/log/fleetview/access.log
+    allowed_roots:
+      - /var/log/fleetview
+
+# The git fixture deploy/simhost/seed-repo.sh builds into the image: /srv/app is
+# a real checkout on main, one commit behind its bare remote at
+# /srv/git/demo.git. A simulated host has no systemd, so the restart action is
+# the compose one (plan 0.10.1): the agent runs
+# `docker compose -f /srv/app/docker-compose.yml up -d --no-deps demo` against
+# the outer daemon, inside the compose project the entrypoint names through
+# COMPOSE_PROJECT_NAME.
+deployment_targets:
+  - id: "__DEPLOYMENT_TARGET_ID__"
+    repo_path: /srv/app
+    remote: origin
+    branch: main
+    service_kind: compose
+    service_name: demo
+    compose_file: /srv/app/docker-compose.yml
+
+# The host's two services. Service discovery finds them itself from their
+# process and listening-port signatures; these checks add the health probe each
+# one answers. Both carry the port they dial, which is how the agent attaches a
+# configured check to the service it discovered: nginx's HTTP surface on 8080
+# (GET /health answers 200 without writing to its access log) and redis-server
+# on the loopback address at 6379.
+service_checks:
+  - id: nginx-http
+    name: http
+    kind: http
+    target: 127.0.0.1
+    port: 8080
+    path: /health
+    interval_seconds: 30
+  - id: redis-tcp
+    name: tcp
+    kind: tcp
+    target: 127.0.0.1
+    port: 6379
+    interval_seconds: 30
+
+# Interactive terminal sessions: a real login shell as the fleetview user, two
+# concurrent sessions per host (a third is refused, plan 0.10.2 row 2), and an
+# idle timeout that closes a session nobody is using.
+pty:
+  shell: /bin/bash
+  idle_timeout: 15m
+  max_sessions: 2
+
+# The outer Docker daemon, through the socket the compose service mounts. The
+# label filter is the stand-in for per-host daemon isolation (plan 0.10.1): each
+# simulated host's agent sees only the containers labelled for it, which is what
+# keeps three agents on one shared daemon from presenting each other's
+# containers. registry_allowlist is the default single registry, and an empty
+# image_allowlist admits any reference an allowed registry serves.
+docker:
+  socket_path: /var/run/docker.sock
+  registry_allowlist:
+    - docker.io
+  image_allowlist: []
+  container_label_filter: fleetview.host=__HOST_NAME__
+
+# The deterministic playback every simulated host runs on (plan 0.10.1): the
+# four metric families come from a scenario file, so an acceptance run sees the
+# same numbers twice. steady keeps every metric under every threshold and is the
+# baseline the stack starts in; a host under test for cpu-spike, disk-fill,
+# mem-pressure or process-crash is switched to that scenario in this file. The
+# seed is left at 0, which keeps each scenario's own fixed seed — the five
+# fixture scenarios carry 1001-1005 — so the playback is fixed without this one
+# value having to differ per scenario.
+synthetic:
+  scenario: /opt/fleetview/fixtures/scenarios/steady.yaml
+  seed: 0

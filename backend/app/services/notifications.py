@@ -64,7 +64,12 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.db.models import DeliveryStatus, NotificationDelivery, NotificationState
+from app.db.models import (
+    DeliveryStatus,
+    NotificationChannel,
+    NotificationDelivery,
+    NotificationState,
+)
 from app.db.session import session_scope
 from app.schemas.alerts import AlertInstanceRead, ChannelConfig
 from app.settings import Settings, get_settings, redact
@@ -107,9 +112,14 @@ logger = logging.getLogger(__name__)
 
 # --- The policy of plan 0.4.6 ------------------------------------------------
 
-EMAIL: Final[str] = "email"
-SLACK: Final[str] = "slack"
-CHANNELS: Final[tuple[str, ...]] = (EMAIL, SLACK)
+# The names come from the enum, the one declaration of the vocabulary the
+# ``channel_allowed`` CHECK constraints on ``notification_state`` and
+# ``notification_deliveries`` enforce, so the service cannot accept a channel the
+# schema would reject. ``CHANNELS`` keeps the enum's declaration order — email
+# then slack — because queue, breaker and health iteration follow it.
+EMAIL: Final[str] = NotificationChannel.email.value
+SLACK: Final[str] = NotificationChannel.slack.value
+CHANNELS: Final[tuple[str, ...]] = tuple(member.value for member in NotificationChannel)
 
 # Per channel: at most a hundred jobs wait in the queue. The bound is what keeps
 # a dead relay from growing the process's memory while evaluation keeps firing;

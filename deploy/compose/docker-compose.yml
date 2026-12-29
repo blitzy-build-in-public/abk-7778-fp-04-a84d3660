@@ -35,7 +35,10 @@ name: fleetview
 # The backend image is built once and used twice: the long-running `backend`
 # service and the one-shot `seed` job that runs a CLI entry point from the same
 # image. Both reference the same image name so only one image is ever built.
-x-backend-image: &backend-image fleetview-backend:local
+# The tag carries the compose project (`-p`, COMPOSE_PROJECT_NAME or this
+# file's own `name:`), so two stacks building on one Docker daemon never
+# overwrite each other's image; `local` is the fallback when it is unset.
+x-backend-image: &backend-image fleetview-backend:${COMPOSE_PROJECT_NAME:-local}
 x-backend-build: &backend-build
   context: ../..
   # Multi-stage: node:22.24.0-alpine3.25 builds frontend/, then
@@ -76,12 +79,13 @@ x-backend-environment: &backend-environment
 # deploy/simhost/Dockerfile (debian:13.8-slim plus nginx, redis-server, git and
 # the Docker CLI), the host's own token and identity from the seed volume, and
 # the outer daemon's socket so the co-located agent can list and act on the
-# containers this stack runs.
+# containers this stack runs. Its tag carries the compose project for the same
+# reason as the backend image's, so a second stack's build cannot overwrite it.
 x-simhost: &simhost
   build:
     context: ../..
     dockerfile: deploy/simhost/Dockerfile
-  image: fleetview-simhost:local
+  image: fleetview-simhost:${COMPOSE_PROJECT_NAME:-local}
   restart: unless-stopped
   volumes:
     - seed-data:/seed:ro

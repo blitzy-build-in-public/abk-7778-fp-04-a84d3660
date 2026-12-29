@@ -134,8 +134,13 @@ _UNIT_SECONDS: Final[dict[str, int]] = {"m": 60, "h": 3600, "d": 86_400}
 _MAX_LOOKBACK_SECONDS: Final[int] = int(MAX_WINDOW.total_seconds())
 
 # The RFC3339 spelling Flux reads as a time literal, at whole seconds: samples
-# arrive at a 30-second cadence, so a sub-second bound would widen a range
-# predicate for nothing.
+# arrive at a 30-second cadence, so a whole-second bound widens a range
+# predicate by less than a second and costs no precision, provided each end
+# rounds the way the predicate needs. The start is floored, which reaches back
+# by less than a second before the window the caller named; the stop is rounded
+# up, because Flux excludes the stop bound it renders and a truncated stop drops
+# every sample inside the window's final partial second — which is where a
+# sample lands whenever `clock_offset_ms` leaves a millisecond remainder.
 _FLUX_TIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
 
 # One adapter for the whole module: building it per call would re-compile the
@@ -197,8 +202,32 @@ def _reference_now(now: datetime | None) -> datetime:
 
 
 def _rfc3339(moment: datetime) -> str:
-    """Render ``moment`` as the unquoted RFC3339 UTC literal Flux reads."""
+    """Render ``moment`` as the RFC3339 UTC literal a range ``start`` reads, floored.
+
+    Flooring to the whole second is what a start wants: it reaches back by less
+    than a second before the instant the caller named and never past the window.
+    A stop bound must not use this renderer — see :func:`_rfc3339_ceiling`.
+    """
     return _as_utc(moment).strftime(_FLUX_TIME_FORMAT)
+
+
+def _rfc3339_ceiling(moment: datetime) -> str:
+    """Render ``moment`` as the RFC3339 UTC literal a range ``stop`` reads, rounded up.
+
+    Flux's ``range`` stop excludes the instant it renders, so truncating it to
+    the whole second would drop every sample inside the final partial second of
+    the window the caller named. Samples routinely carry milliseconds —
+    ``app.influx.client.build_points`` shifts the host's ``collected_at`` by
+    ``clock_offset_ms`` — so that second is where the newest sample usually
+    lands. A moment already on a whole second renders as it stands; one with a
+    fraction rounds up to the next whole second, which widens the range past the
+    window by less than a second and never loses a sample inside it.
+    """
+    utc = _as_utc(moment)
+    floored = utc.replace(microsecond=0)
+    if floored < utc:
+        floored += timedelta(seconds=1)
+    return floored.strftime(_FLUX_TIME_FORMAT)
 
 
 def _validated_host_id(host_id: str) -> str:
@@ -402,7 +431,7 @@ def metric_query(
     columns = (*_BASE_COLUMNS, _HOST_ID_COLUMN, *FAMILY_TAGS[family])
     lines = [
         f'from(bucket: "{bucket_for(resolved)}")',
-        f"    |> range(start: {_rfc3339(begin)}, stop: {_rfc3339(end)})",
+        f"    |> range(start: {_rfc3339(begin)}, stop: {_rfc3339_ceiling(end)})",
         f'    |> filter(fn: (r) => r._measurement == "{family}")',
         f'    |> filter(fn: (r) => r.{_HOST_ID_COLUMN} == "{validated_host}")',
     ]
@@ -451,7 +480,7 @@ def availability_query(host_id: str, start: datetime, stop: datetime) -> str:
     return "\n".join(
         [
             f'from(bucket: "{bucket_for(resolution)}")',
-            f"    |> range(start: {_rfc3339(begin)}, stop: {_rfc3339(end)})",
+            f"    |> range(start: {_rfc3339(begin)}, stop: {_rfc3339_ceiling(end)})",
             f"    |> filter(fn: (r) => {condition})",
             (
                 f"    |> aggregateWindow(every: {_AVAILABILITY_WINDOW}, "

@@ -28,6 +28,7 @@ from logging.config import fileConfig
 
 import sqlalchemy as sa
 from alembic import context
+from alembic.runtime.environment import IncludeObjectFn
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
@@ -68,7 +69,7 @@ def _partition_children(connection: Connection) -> frozenset[str]:
     return frozenset(child for parent, child in rows if parent in target_metadata.tables)
 
 
-def _include_object(connection: Connection):
+def _include_object(connection: Connection) -> IncludeObjectFn:
     """Build the autogenerate filter that leaves runtime-created partitions alone.
 
     A day partition carries the primary key, the trigger and the indexes PostgreSQL cloned

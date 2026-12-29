@@ -78,7 +78,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction
 from sqlalchemy.sql.elements import TextClause
 
-from app.db.models import Host, LogEntry, LogSource
+from app.db.models import Host, LogEntry, LogLevel, LogSource
 from app.schemas.common import AppError, ErrorCode
 from app.schemas.hosts import LogSourceRead
 from app.schemas.logs import LogEntryRead, LogLineIn, LogTailFrame
@@ -113,9 +113,10 @@ logger = logging.getLogger(__name__)
 # folds it.
 LEVELS: Final[tuple[str, ...]] = ("debug", "info", "warn", "error", "fatal")
 
-# The closed vocabulary `log_entries.level` accepts, from the
-# ``ck_log_entries_level_allowed`` check constraint on the partitioned parent.
-_STORED_LEVELS: Final[frozenset[str]] = frozenset({"debug", "info", "warn", "error"})
+# The closed vocabulary `log_entries.level` accepts, read from the enum that the
+# ``ck_log_entries_level_allowed`` check constraint on the partitioned parent
+# mirrors, so this module holds no second copy of the stored levels to drift.
+_STORED_LEVELS: Final[frozenset[str]] = frozenset(member.value for member in LogLevel)
 
 # Every spelling a log line uses for its level, and the canonical value it means.
 # The aliases are the syslog severity words plus the two forms each log library

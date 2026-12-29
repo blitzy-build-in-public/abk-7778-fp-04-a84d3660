@@ -1,4 +1,4 @@
-"""Head revision: the three query-shaping indexes of the Fleetview schema.
+"""The three query-shaping indexes of the Fleetview schema.
 
 Revisions ``0001`` and ``0002`` build the tables and deliberately leave the three indexes
 this revision adds to their owning columns, because each answers a question a running worker

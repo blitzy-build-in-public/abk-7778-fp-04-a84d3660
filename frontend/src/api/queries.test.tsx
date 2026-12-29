@@ -1680,6 +1680,46 @@ describe('mutations', () => {
   );
 
   /* ------------------------------------------------------------------------
+   * Terminal session geometry
+   * ---------------------------------------------------------------------- */
+
+  it.each([
+    { cols: 1000, rows: 900, expected: { cols: 500, rows: 200 } },
+    { cols: 2, rows: 1, expected: { cols: 20, rows: 5 } },
+  ])(
+    'clamps a $cols x $rows terminal session request to $expected.cols x $expected.rows',
+    async ({ cols, rows, expected }) => {
+      // `TerminalSessionRequest` bounds cols to 20-500 and rows to 5-200 and
+      // answers 422 outside that range, so the body itself has to carry the
+      // clamped geometry whatever the caller measured.
+      const stub = createFetchStub({
+        '*': () => ({
+          body: {
+            session_id: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
+            ws_url: 'ws://localhost/api/v1/terminals/01ARZ3NDEKTSV4RRFFQ69G5FAV',
+            ticket: TERMINAL_TICKET,
+            expires_at: TO,
+          } satisfies TerminalSession,
+        }),
+      });
+      stub.install();
+      const queryClient = createTestQueryClient({ gcTime: Infinity });
+      const { result, unmount } = renderQueryHook(() => useCreateTerminalSession(), queryClient);
+
+      await act(async () => {
+        await result.current.mutateAsync({ hostId: HOST_ID, cols, rows });
+      });
+
+      const call = await firstCall(stub);
+      expect(call.method).toBe('POST');
+      expect(requestTarget(call)).toBe(`/api/v1/hosts/${HOST_ID}/terminal/sessions`);
+      expect(call.body).toEqual(expected);
+
+      unmount();
+    },
+  );
+
+  /* ------------------------------------------------------------------------
    * The streamed mutation
    * ---------------------------------------------------------------------- */
 

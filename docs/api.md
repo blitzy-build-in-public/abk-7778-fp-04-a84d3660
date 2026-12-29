@@ -271,7 +271,8 @@ backend stores its argon2id hash and last four characters only.
 whenever any job's `last_error` is set, plus `jobs: WorkerStatus[]` — additive to the
 plan's literal shape, see [Additive contract members](#additive-contract-members). Each
 `WorkerStatus` is `{job, last_run_at, last_error}`: `job` is the scheduler's job name
-(`liveness`, `evaluation`, `topology`, `log_partitions`, `retention`, `influx_tasks`),
+(`liveness`, `evaluation`, `topology`, `log_partitions`, `retention`, `influx_tasks`,
+`agent_channels`, `housekeeping`),
 `last_run_at` is `UtcDatetime | null` and `last_error` is the last failure text with
 credentials already redacted. `name` is accepted as a validation alias for `job`; the
 wire always carries `job`.
@@ -421,6 +422,7 @@ An alert instance (`GET /api/v1/alerts`, `{instance}`) is `AlertInstance`
 | `resolved_at` | `UtcDatetime \| null` | Recovery or manual resolve |
 | `silenced_until` | `UtcDatetime \| null` | Orthogonal to `state`: a silenced instance stays visible and sends nothing |
 | `silence_reason` | string \| null | Recorded from the `reason` that `POST /api/v1/alerts/{id}/silence` accepts; an `alert_instances` column of the column contract (§0.7.2) that the entity summary omits — see [Additive contract members](#additive-contract-members) |
+| `value` | number \| null | The observed value: filled by the service from `alert_rule_state.last_value`, the breaching value while the instance is open, and `null` when the instance is resolved and the state row has moved on; not an `alert_instances` column — see [Additive contract members](#additive-contract-members) |
 
 `GET /api/v1/alerts` answers `[{instance, rule, host}]` where `host` is a `HostSummary`.
 `POST /alerts/{id}/silence` takes `{until, reason}`: `until` must be in the future and
@@ -613,6 +615,7 @@ mirror).
 | 17 | `RollbackRequest.request_id` | optional string | TS `RollbackRequest` | Additive to the plan's empty rollback request. The same idempotency key for a rollback; when the field or the whole body is omitted the backend derives `rollback:<id>` from the deployment being rolled back, so the endpoint still accepts an empty body |
 | 18 | `MetricSeries.field` | required `string` | `app.schemas.metrics.MetricSeries` · TS `MetricSeries` | Additive to the plan's literal `{tag, points}` series shape (§0.7.3). The InfluxDB `_field` the series was grouped by, echoed on the wire: one tag tuple answers one series per field, so the five fields of a cpu read (`usage_user`, `usage_system`, `usage_idle`, `usage_iowait`, `usage_steal`) would otherwise share the identical `{"cpu": "cpu-total"}` tag with nothing to tell them apart. `tag` keeps only the family's tag columns, `host_id` stays out, and the series ordering (field, then tag values) is unchanged |
 | 19 | `ContainerLogFrame.reason` | `string \| null`, default `null` | `app.schemas.containers.ContainerLogFrame` · TS `ContainerLogFrame` | Additive to the plan's `{type: "log", line}` frame shape (§0.7.3). Says why an `end` frame closed the stream, mirroring `LogTailFrame.reason` on `WS /api/v1/logs/tail`; the dashboard's end variant declares `reason: string` and `ContainerLogDrawer` words its close sentence from it, falling back to the generic sentence when it is absent |
+| 20 | `AlertInstance.value` | `number \| null` | `app.schemas.alerts.AlertInstanceRead` · TS `AlertInstance` | `alert_rule_state.last_value` is the only stored copy — `alert_instances` has no `value` column — and the service fills the instance's `value` from it: the breaching value while the alert is open, `null` when the instance was resolved and the state row has moved on to a later evaluation. Kept because the plan's alert shape and the dashboard type carry the observed value (§0.4.6, §0.10.2) |
 
 ### Notes on individual members
 
@@ -657,6 +660,7 @@ The mapping from each pydantic model to the dashboard type that consumes it:
 | `topology.TopologyResponse`, `topology.TopologyNode`, `topology.TopologyLink` | `TopologySnapshot`, `TopologyNode`, `TopologyLink` |
 | `uptime.UptimeResponse`, `uptime.UptimeTotals`, `uptime.AvailabilityIntervalRead` | `UptimeResponse`, `UptimeTotals`, `AvailabilityInterval` |
 | `metrics.MetricResponse`, `metrics.MetricSeries` | `MetricResponse`, `MetricSeries` |
+| `containers.ImagePullFrame` | `ImagePullFrame` |
 | `terminals.TerminalSessionRequest`, `terminals.TerminalSessionResponse` | `TerminalSessionRequest`, `TerminalSession` |
 | `terminals.TerminalClientFrame`, `terminals.TerminalServerFrame` | `TerminalClientFrame`, `TerminalServerFrame` |
 | `audit.HostActionRead` | `HostAction` |
@@ -704,7 +708,7 @@ cannot see.
 
 | `type` | `data` members | Emitted when |
 |---|---|---|
-| `host.status` | `host_id`, `name`, `status`, `last_report_at` | A host's liveness or lifecycle state changed |
+| `host.status` | `host_id`, `status`, `since` | A host's liveness or lifecycle state changed; `since` is the instant the new state began |
 | `host.metric_summary` | `host_id`, `cpu_percent`, `mem_percent`, `disk_percent`, `net_recv_bps`, `net_sent_bps` | A report's headline values landed |
 | `alert.state` | `instance_id`, `host_id`, `rule_id`, `state`, `severity` | An alert instance changed state |
 | `alert.event` | `instance_id`, `host_id`, `event_type`, `at` | A transition was appended to the incident timeline |

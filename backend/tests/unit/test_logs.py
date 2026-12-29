@@ -44,7 +44,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db.models import Host
+from app.db.models import Host, LogLevel
 from app.schemas.common import AppError, ErrorCode
 from app.schemas.logs import LogEntryRead, LogLineIn
 from app.services import logs
@@ -312,6 +312,16 @@ def test_storable_level_folds_fatal_into_the_column_vocabulary() -> None:
     assert logs._storable_level("fatal") == "error"
     for level in ("debug", "info", "warn", "error"):
         assert logs._storable_level(level) == level
+
+
+def test_stored_level_vocabulary_is_derived_from_the_log_level_enum() -> None:
+    """The stored levels are ``LogLevel``'s members, not a second hand-written copy.
+
+    ``ck_log_entries_level_allowed`` mirrors that enum, so deriving the set keeps the
+    store and the column in step: a level added to one and not the other would
+    otherwise silently fold into ``error`` on the ingest path.
+    """
+    assert frozenset(member.value for member in LogLevel) == logs._STORED_LEVELS
 
 
 def test_search_level_resolves_synonyms_without_widening() -> None:

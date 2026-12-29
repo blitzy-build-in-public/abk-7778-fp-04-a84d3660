@@ -220,6 +220,69 @@ describe('terminal reconnect decision', () => {
   });
 });
 
+/**
+ * The geometry the component puts on the wire, against the range
+ * `backend/app/schemas/terminals.py` accepts (20-500 columns, 5-200 rows). A
+ * `resize` frame outside that range is dropped by
+ * `routes_terminals._pump_browser` while the component records the size as
+ * sent, so the clamp is what keeps the PTY and the renderer in step.
+ */
+describe('terminal geometry', () => {
+  /** Mounts one session with a requested initial geometry and returns its socket. */
+  function mountSized(cols?: number, rows?: number): ReturnType<WebSocketFakeRegistry['last']> {
+    render(
+      <Terminal
+        sessionId={SESSION_ID}
+        wsUrl={WS_URL}
+        ticket={TICKET}
+        cols={cols}
+        rows={rows}
+      />,
+    );
+    return registry.last();
+  }
+
+  /** Every frame the component sent, parsed. */
+  function sent(socket: ReturnType<WebSocketFakeRegistry['last']>): unknown[] {
+    return socket.sentFrames.map((raw) => JSON.parse(raw) as unknown);
+  }
+
+  it.each([
+    { cols: 1000, rows: 900, expected: { cols: 500, rows: 200 } },
+    { cols: 501, rows: 201, expected: { cols: 500, rows: 200 } },
+    { cols: 2, rows: 1, expected: { cols: 20, rows: 5 } },
+    { cols: 120, rows: 40, expected: { cols: 120, rows: 40 } },
+    { cols: undefined, rows: undefined, expected: { cols: 80, rows: 24 } },
+  ])(
+    'clamps a requested $cols x $rows geometry to $expected.cols x $expected.rows on the resize frame',
+    ({ cols, rows, expected }) => {
+      const socket = mountSized(cols, rows);
+
+      act(() => {
+        socket.emitOpen();
+      });
+
+      expect(sent(socket)).toEqual([{ type: 'resize', ...expected }]);
+    },
+  );
+
+  it('records the clamped geometry as sent, so a fitting panel sends no duplicate frame', () => {
+    const socket = mountSized(1000, 900);
+
+    act(() => {
+      socket.emitOpen();
+    });
+    // The stubbed ResizeObserver fires once on observe and the debounce settles
+    // well inside this window: the re-measure reports the same clamped size, so
+    // the equality guard suppresses a second frame.
+    act(() => {
+      vi.advanceTimersByTime(PAST_ALL_RETRIES_MS);
+    });
+
+    expect(sent(socket)).toEqual([{ type: 'resize', cols: 500, rows: 200 }]);
+  });
+});
+
 describe('terminal close-code classification', () => {
   it.each(CLOSE_CODE_CASES)(
     'keeps close $code as $reason even when the refusal follows a completed handshake',

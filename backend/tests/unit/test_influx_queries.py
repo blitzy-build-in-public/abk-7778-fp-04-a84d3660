@@ -23,6 +23,11 @@ What the suite pins, and why each pin matters:
   module constants; ``host_id`` is the only interpolated value and is validated as a ULID
   first. A tag value a host reports — a device name, a mount path, an interface — stays a
   filter result and a kept column, never query text.
+* **The rounding of the two range bounds.** The start is floored to the whole second and the
+  stop is rounded up whenever it carries a fraction. Flux's ``range`` stop excludes the
+  bound it renders, so a truncated stop drops every sample inside the window's final
+  partial second — which is where a sample lands whenever ``clock_offset_ms`` leaves a
+  sub-second remainder.
 * **The absence of any bucket name, derived field name or empty-window aggregate in the
   module**, because bucket names are configuration (plan 0.4.7) and ``usage_total`` is
   derived at alert evaluation rather than stored (plan 0.4.4).
@@ -685,6 +690,40 @@ def test_metric_query_follows_the_configured_bucket_names(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize(
+    "resolution",
+    [pytest.param(member, id=member.value) for member in Resolution],
+)
+@pytest.mark.parametrize(
+    "microsecond",
+    [
+        pytest.param(1, id="one-microsecond"),
+        pytest.param(500_000, id="half-second"),
+        pytest.param(999_999, id="last-microsecond"),
+    ],
+)
+def test_metric_query_rounds_a_sub_second_window_outward(
+    monkeypatch: pytest.MonkeyPatch, resolution: Resolution, microsecond: int
+) -> None:
+    """Assertion 5: the stop reaches the next whole second, the start is floored.
+
+    Flux's ``range`` stop excludes the bound it renders, so a truncated stop would drop a
+    sample inside the final partial second of the window, and a sample carries milliseconds
+    because ``build_points`` shifts ``collected_at`` by ``clock_offset_ms``. The start only
+    widens by flooring, which reaches back by less than a second.
+    """
+    _patch_buckets(monkeypatch, BUCKETS)
+    start = datetime(2026, 3, 1, 7, 0, 0, 480_000, tzinfo=UTC)
+    stop = datetime(2026, 3, 1, 10, 0, 0, microsecond, tzinfo=UTC)
+
+    rendered = metric_query("cpu", HOST_ID, start, stop, resolution)
+
+    assert (
+        "    |> range(start: 2026-03-01T07:00:00Z, stop: 2026-03-01T10:00:01Z)"
+        in rendered.splitlines()
+    )
+
+
+@pytest.mark.parametrize(
     ("family", "columns"),
     [
         pytest.param("cpu", ["_time", "_value", "_field", "host_id", "cpu"], id="cpu"),
@@ -809,6 +848,45 @@ def test_availability_query_renders_the_hourly_bucket_pipeline_beyond_thirty_day
 
     assert rendered == AVAILABILITY_ONE_HOUR_QUERY
     assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS["1h"]}")'
+
+
+@pytest.mark.parametrize(
+    ("start", "stop", "bucket_key", "range_line"),
+    [
+        pytest.param(
+            datetime(2026, 2, 22, 10, 0, 0, 500_000, tzinfo=UTC),
+            datetime(2026, 3, 1, 10, 0, 0, 900_000, tzinfo=UTC),
+            "raw",
+            "    |> range(start: 2026-02-22T10:00:00Z, stop: 2026-03-01T10:00:01Z)",
+            id="raw-bucket",
+        ),
+        pytest.param(
+            datetime(2025, 12, 1, 10, 0, 0, 500_000, tzinfo=UTC),
+            datetime(2026, 3, 1, 10, 0, 0, 900_000, tzinfo=UTC),
+            "1h",
+            "    |> range(start: 2025-12-01T10:00:00Z, stop: 2026-03-01T10:00:01Z)",
+            id="hourly-bucket",
+        ),
+    ],
+)
+def test_availability_query_rounds_a_sub_second_window_outward(
+    monkeypatch: pytest.MonkeyPatch,
+    start: datetime,
+    stop: datetime,
+    bucket_key: str,
+    range_line: str,
+) -> None:
+    """Assertion 8: the reconciliation series rounds its bounds as a chart query does.
+
+    The last hour of the window is counted from the stop rounded up, so a sample in the
+    window's final partial second still contributes to its hourly count.
+    """
+    _patch_buckets(monkeypatch, BUCKETS)
+
+    rendered = availability_query(HOST_ID, start, stop)
+
+    assert rendered.splitlines()[0] == f'from(bucket: "{BUCKETS[bucket_key]}")'
+    assert range_line in rendered.splitlines()
 
 
 @pytest.mark.parametrize(

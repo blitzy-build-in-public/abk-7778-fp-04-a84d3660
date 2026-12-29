@@ -60,10 +60,12 @@ Inbound frames are :class:`app.schemas.terminals.TerminalClientFrame`:
 with the PTY's output and a monotonic per-stream sequence number, ``{"type":"exit",
 "exit_code":...}`` when the shell itself ended, and ``{"type":"closed","reason":...}``
 when the session is gone for any other reason (plan 0.7.3). The union is closed with
-``extra="forbid"``, so a malformed browser frame is ignored rather than answered, and no
-application-level heartbeat frame is invented: uvicorn's protocol-level ping every 20 s
-is the documented "server ping 20s", exactly as ``app.api.routes_deployments`` states
-for its own socket. A browser that disconnects ends the relay quietly.
+``extra="forbid"``, so a malformed browser frame is ignored rather than answered, and a
+binary frame — which carries no JSON text to validate — is ignored the same way rather
+than ending the relay as an agent failure. No application-level heartbeat frame is
+invented: uvicorn's protocol-level ping every 20 s is the documented "server ping 20s",
+exactly as ``app.api.routes_deployments`` states for its own socket. A browser that
+disconnects ends the relay quietly.
 
 Close codes
 -----------
@@ -430,16 +432,32 @@ async def _pump_browser(
 
     A frame that fails validation is ignored: it is logged at debug with the session id
     and the first error's ``loc`` and ``type`` only, never the frame text or pydantic's
-    ``str()`` — which carries ``input_value``, the operator's keystrokes. ``data``
-    travels only to :func:`app.services.actions.terminal_input`, which hands it to the
-    PTY's stdin. ``pause`` and ``resume`` are this relay's own flow control (see the
-    module docstring), and a ``close`` frame ends the session as ``closed_by_operator``.
+    ``str()`` — which carries ``input_value``, the operator's keystrokes. A binary frame
+    is ignored the same way, logged as a rejected frame of type ``binary`` with none of
+    its bytes. ``data`` travels only to :func:`app.services.actions.terminal_input`,
+    which hands it to the PTY's stdin. ``pause`` and ``resume`` are this relay's own
+    flow control (see the module docstring), and a ``close`` frame ends the session as
+    ``closed_by_operator``.
     """
     while True:
-        try:
-            text = await websocket.receive_text()
-        except WebSocketDisconnect:
+        message = await websocket.receive()
+        if message["type"] == "websocket.disconnect":
             return _Ending(None, _CLOSE_NORMAL, "client_closed")
+        text = message.get("text")
+        if not isinstance(text, str):
+            # A binary frame arrives as ``websocket.receive`` carrying ``bytes`` and no
+            # ``text`` member, and ``WebSocket.receive_text`` indexes ``message["text"]``
+            # directly: using it here would raise ``KeyError`` out of this task and end
+            # the relay with the 1011 ``agent_error`` close the browser can do nothing
+            # about. A non-text frame is one more message this surface does not accept,
+            # so it is dropped like a malformed text frame and the relay continues.
+            logger.debug(
+                "terminal frame rejected: session_id=%s loc=%s type=%s",
+                session_id,
+                None,
+                "binary",
+            )
+            continue
         try:
             frame = TerminalClientFrame.model_validate_json(text)
         except ValueError as error:

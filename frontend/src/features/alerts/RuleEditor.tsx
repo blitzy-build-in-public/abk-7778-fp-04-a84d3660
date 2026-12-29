@@ -194,12 +194,22 @@ const NAME_MAX_LENGTH = 128;
 const TARGET_MAX_LENGTH = 255;
 
 /**
- * A shape check, not RFC 5322: plan 0.5.4 pins no email-validation library for
- * the frontend, and the backend's `EmailStr` (email-validator 2.4.0) is the
- * authority. A value this accepts may still be refused with a `422`, which
- * lands on the recipients field like any other server detail.
+ * A shape check, not RFC 5322, and deliberately no stricter than the server:
+ * plan 0.5.4 pins no email-validation library for the frontend, and the
+ * authority is `app.schemas.common.validate_email_address`, the validator
+ * behind `AlertRecipient` (plan 0.7.2). It waives email-validator's
+ * reserved-domain and period rules, so `ops@mail`, `root@localhost` and the
+ * local stack's relay sender `alerts@fleetview.local` (`.env.example`'s
+ * `FLEETVIEW_SMTP_FROM`) are recipients the API accepts. The pattern therefore
+ * requires exactly one `@`, a non-empty local part and dot-separated non-empty
+ * domain labels with the period optional, and names no hostname charset,
+ * because the server accepts internationalised domains that an ASCII label
+ * would refuse — a pattern stricter than this one refuses a recipient list the
+ * API takes. What it accepts is still the server's to confirm: a value the API
+ * refuses with a `422` lands on the recipients field like any other server
+ * detail.
  */
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)*$/u;
 
 const MESSAGE_NAME_REQUIRED = 'Enter a rule name.';
 const MESSAGE_THRESHOLD_REQUIRED = 'Enter a threshold.';

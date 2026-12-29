@@ -46,6 +46,7 @@ import type {
 
 import { request, streamNdjson } from './client';
 import type { ApiRequestError } from './client';
+import { clampTerminalGeometry } from './terminalGeometry';
 import type {
   AgentTokenResponse,
   AlertAckRequest,
@@ -912,14 +913,18 @@ export function usePullImage(): UseMutationResult<void, ApiRequestError, PullIma
 /** Variables of `useCreateTerminalSession`. */
 export interface CreateTerminalSessionVariables {
   hostId: string;
-  /** Columns, bounded 20-500 by the backend. */
+  /** Columns; clamped to the server's 20-500 range before the body is built. */
   cols: number;
-  /** Rows, bounded 5-200 by the backend. */
+  /** Rows; clamped to the server's 5-200 range before the body is built. */
   rows: number;
 }
 
 /**
  * Open a terminal session (`POST /hosts/{id}/terminal/sessions`).
+ *
+ * The geometry is clamped where the body is built: `TerminalSessionRequest`
+ * bounds `cols` to 20-500 and `rows` to 5-200 and answers 422 outside it, so a
+ * caller's unclamped measurement must not decide whether a session can open.
  *
  * Nothing is invalidated and nothing is cached: the response carries a
  * single-use ticket valid for 60 seconds and bound to the session (plan
@@ -933,11 +938,13 @@ export function useCreateTerminalSession(): UseMutationResult<
   CreateTerminalSessionVariables
 > {
   return useMutation<TerminalSession, ApiRequestError, CreateTerminalSessionVariables>({
-    mutationFn: ({ hostId, cols, rows }) =>
-      request<TerminalSession>(`/hosts/${seg(hostId)}/terminal/sessions`, {
+    mutationFn: ({ hostId, cols, rows }) => {
+      const geometry = clampTerminalGeometry(cols, rows);
+      return request<TerminalSession>(`/hosts/${seg(hostId)}/terminal/sessions`, {
         method: 'POST',
-        body: { cols, rows },
-      }),
+        body: { cols: geometry.cols, rows: geometry.rows },
+      });
+    },
     gcTime: 0,
   });
 }

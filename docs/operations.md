@@ -1,10 +1,93 @@
 # Fleetview operations
 
-This document records the operational decisions and documented deviations of the
-control-plane PostgreSQL schema that Fleetview applies through its Alembic migrations.
-Each section below states what the schema holds where it differs from the published
-column-level data model, why it is that way, and what an operator or developer must
-know before changing or working with it.
+This document records how long Fleetview keeps what it stores, what is lost when a store
+is wiped, and the operational decisions and documented deviations of the control-plane
+PostgreSQL schema that Fleetview applies through its Alembic migrations.
+
+## Retention windows
+
+Every store in Fleetview has a stated retention window and a mechanism that enforces it.
+The three InfluxDB buckets age themselves out; the PostgreSQL tables are pruned by the
+hourly retention worker (`backend/app/workers/retention.py`), except `log_entries`, whose
+whole-day partitions the hourly log-partition worker
+(`backend/app/workers/log_partitions.py`) drops through
+`app.services.logs.drop_expired`. The windows are a documented guarantee: changing one is
+a change to the operational contract, not a tuning knob.
+
+### InfluxDB buckets
+
+| Bucket | Retention | Shard group |
+|---|---|---|
+| `fleetview_raw` | 30 days | 1 day |
+| `fleetview_5m` | 180 days | 7 days |
+| `fleetview_1h` | 730 days | 7 days |
+
+Each bucket enforces its own retention. The backend creates a missing bucket with these
+values at startup and patches an existing bucket whose retention or shard group differs,
+so a fresh database converges without manual steps. The two rollup tasks (`raw_to_5m`
+every 5 minutes, `5m_to_1h` every hour) fill the downsampled buckets, and the hourly
+bucket's 730-day retention caps every metric query.
+
+### PostgreSQL tables
+
+| Table | Window | What the window keeps |
+|---|---|---|
+| `alert_instances` | 400 days | Resolved rows (`state = 'resolved'`); an open instance is live state and survives at any age |
+| `alert_events` | 400 days | The whole table — the contractual record the SLA reports read |
+| `host_status_events` | 400 days | Closed intervals (`ended_at IS NOT NULL`); an open interval is the host's current state |
+| `notification_deliveries` | 30 days | Rows stamped with `sent_at`; a row with a NULL `sent_at` ages out with its instance at 400 days |
+| `notification_state` | 30 days | Rows stamped with `last_sent_at`; a dedup row older than the window can no longer suppress anything, and a NULL row ages out with its instance |
+| `services_health_events` | 30 days | The whole table |
+| `job_runs` | 30 days | The whole table, including the retention worker's own progress rows |
+| `host_actions` | 180 days | The whole table |
+| `deployments` | 180 days | Every row except the latest successful deployment of each host and target, which is kept at any age because it is the rollback target |
+| `log_entries` | 14 days by default (`FLEETVIEW_LOG_RETENTION_DAYS`, 1–3650) | Whole day partitions: a partition is dropped once its day precedes `today − window`, so rows are never deleted individually and the boundary day is kept |
+
+These tables never expire, and the retention worker declares each with no window so the
+never-expiring half of the contract is stated rather than implied: `users`, `sessions`,
+`hosts`, `host_tokens`, `host_labels`, `log_sources`, `deployment_targets`,
+`service_checks`, `alert_rules`, `alert_rule_overrides` and `alert_rule_state`. `sessions`
+is on that list deliberately: an expired refresh row is refused at verification whether or
+not the row is still present, so the worker leaves session rows to the operator. The
+discovered-service inventory (`services`) is never pruned by age either: the retention
+worker has no window for it and no code path deletes its rows — they leave only with the
+host they belong to.
+
+### How retention is enforced
+
+- **One hourly loop for every row window.** `backend/app/workers/retention.py` runs each
+  hour (`INTERVAL_SECONDS = 3600.0`).
+- **Bounded batches.** Rows are deleted in a loop of
+  `DELETE ... WHERE <key> IN (SELECT <key> ... LIMIT 10000)` statements until one deletes
+  fewer than 10,000 rows, so no single delete holds a table-wide lock or grows an unbounded
+  WAL record.
+- **One savepoint per table.** Each table's work sits in its own `session.begin_nested()`;
+  a failing delete rolls back only that table, is logged and recorded as `failed`, and the
+  loop goes on. The worker takes no table lock and runs no `VACUUM`, so retention never
+  blocks inserts.
+- **Failure is visible and retried.** The worker records one `job_runs` row per pruned
+  table per UTC hour (a never-expiring table is skipped without a row); a table that
+  failed surfaces as the `retention` job's `last_error` in `GET /api/v1/system/health`,
+  and the next hourly tick retries.
+- **Log partitions.** `backend/app/workers/log_partitions.py` runs hourly: it creates
+  tomorrow's partition ahead of midnight, drops the partitions whose day has fallen past
+  `FLEETVIEW_LOG_RETENTION_DAYS`, and repairs today's partition when it has gone missing.
+  Every child name is checked against `^log_entries_[0-9]{8}$` before it is dropped. The
+  tick records `job_runs.run_key = 'partition:<date>'`, so a repeat within the same UTC day
+  is a no-op.
+- **Metric buckets.** The three InfluxDB buckets enforce their own retention and shard
+  groups; no worker deletes metric points.
+
+### What is lost when a store is wiped
+
+Wiping **InfluxDB** loses metric history and the rollups: charts and the availability
+reconciliation are lost for the retention windows, while alert history, incidents, audit
+and configuration survive and alerting keeps working. Wiping **PostgreSQL** loses identity,
+configuration, alert state and history, service health history, availability intervals,
+deployments, audit and every stored log line; metrics survive but become unattributable to
+names because their only host reference is `host_id`. PostgreSQL is therefore the store
+that must be backed up, and recovery is a restore of PostgreSQL plus a re-issuance of agent
+tokens.
 
 ## Database schema decisions
 

@@ -28,7 +28,8 @@ What the suite pins:
   ``resume``, ``close`` closes ``1000`` as ``closed_by_operator``, a ``stream.end``
   payload maps onto ``exit``/``closed`` with the documented code and audit reason, a
   dropped channel is ``host_restarted`` at ``1001``, a stream error is ``agent_error``
-  at ``1011``, an idle or expired session is closed over the socket by the watchdog, and
+  at ``1011``, a malformed text frame or a binary frame is ignored without ending the
+  relay, an idle or expired session is closed over the socket by the watchdog, and
   ``close_terminal`` is called once with the reason for every session that ran.
 * **Log hygiene.** No log record, and nothing sent to the browser, carries the ticket
   value, the operator's keystrokes or the PTY's output.
@@ -441,6 +442,10 @@ class _Peer:
     def feed(self, text: str) -> None:
         """Queue one raw text frame for the application to receive."""
         self.inbox.put_nowait({"type": "websocket.receive", "text": text})
+
+    def feed_bytes(self, payload: bytes) -> None:
+        """Queue one raw binary frame for the application to receive."""
+        self.inbox.put_nowait({"type": "websocket.receive", "bytes": payload})
 
     def feed_json(self, payload: Mapping[str, Any]) -> None:
         """Queue one browser frame as the JSON text the socket carries."""
@@ -1255,6 +1260,50 @@ async def test_an_invalid_browser_frame_is_ignored_and_its_text_is_never_logged(
     assert TYPED_TEXT not in caplog.text
     assert all(TYPED_TEXT not in str(record.__dict__) for record in caplog.records)
     assert TYPED_TEXT not in json.dumps(peer.sent)
+    assert any("terminal frame rejected" in record.getMessage() for record in caplog.records)
+
+
+async def test_a_binary_browser_frame_is_ignored_and_the_relay_keeps_running(
+    caplog: pytest.LogCaptureFixture,
+    fake_registry: _FakeRegistry,
+    completion_session: _FakeSession,
+    closed_sessions: list[tuple[str, str]],
+) -> None:
+    """A binary frame is dropped like a malformed text frame and the relay stays open.
+
+    ``WebSocket.receive_text`` indexes ``message["text"]``, which a binary frame does not
+    carry, so reading a text frame directly raises ``KeyError`` out of the browser pump
+    and ends the session as ``agent_error`` at ``1011``. Taking the ASGI message itself
+    and dropping anything that is not text keeps the relay open, and the frame's bytes
+    reach neither a log record nor the browser.
+    """
+    session = _FakeSession()
+    app = _build_app(session)
+    live = await _start_session(fake_registry, session)
+    stream = fake_registry.stream
+    payload = b"\x00\x01binary frame bytes that must never be logged"
+
+    with caplog.at_level(logging.DEBUG):
+        task, peer = _open_socket(app, live.session_id, ticket=live.ticket)
+        await _until(lambda: len(peer.sent) >= 1)
+        peer.feed_bytes(payload)
+        await _until(lambda: peer.delivered == 1)
+        await _settle()
+        assert not task.done(), "a binary frame does not end the relay"
+        peer.feed_json({"type": "input", "data": TYPED_TEXT})
+        await _until(lambda: peer.delivered == 2)
+        await _settle()
+        assert stream.controls == [(OP_PTY_INPUT, {"data": TYPED_TEXT})]
+        peer.feed_json({"type": "close"})
+        await task
+
+    assert peer.frames == [], "a binary frame is answered with nothing"
+    assert peer.close_message is not None
+    assert peer.close_message["code"] == 1000
+    assert closed_sessions == [(live.session_id, "closed_by_operator")]
+    assert "binary frame bytes" not in caplog.text
+    assert "binary frame bytes" not in json.dumps(peer.sent)
+    assert "terminal relay task failed" not in caplog.text
     assert any("terminal frame rejected" in record.getMessage() for record in caplog.records)
 
 

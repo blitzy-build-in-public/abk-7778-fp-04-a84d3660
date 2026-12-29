@@ -42,6 +42,13 @@ import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
 
 import { wsUrl as buildSocketUrl } from '../../api/client';
+import {
+  clampTerminalCols,
+  clampTerminalGeometry,
+  clampTerminalRows,
+  DEFAULT_TERMINAL_COLS,
+  DEFAULT_TERMINAL_ROWS,
+} from '../../api/terminalGeometry';
 import type { TerminalClientFrame, TerminalServerFrame } from '../../api/types';
 import {
   borderWidth,
@@ -128,9 +135,6 @@ const TEARDOWN_DEFER_MS = 0;
 /** Bounded per-session memory: an operator leaves this panel open for hours. */
 const SCROLLBACK_LINES = 5_000;
 
-const DEFAULT_COLS = 80;
-const DEFAULT_ROWS = 24;
-
 /** WebSocket close codes from the plan's terminal transport (0.4.5). */
 const WS_CLOSE_NORMAL = 1000;
 const WS_CLOSE_GOING_AWAY = 1001;
@@ -146,9 +150,9 @@ export interface TerminalProps {
   wsUrl: string;
   /** Single-use, 60 s, bound to this session and this user. */
   ticket: string;
-  /** Initial columns when nothing has been measured yet; default 80. */
+  /** Initial columns when nothing has been measured yet; default 80, clamped to 20-500. */
   cols?: number;
-  /** Initial rows when nothing has been measured yet; default 24. */
+  /** Initial rows when nothing has been measured yet; default 24, clamped to 5-200. */
   rows?: number;
   /** Idle before the session is closed; default {@link DEFAULT_IDLE_TIMEOUT_MS}. */
   idleTimeoutMs?: number;
@@ -577,15 +581,18 @@ export function Terminal({
   const onCloseRef = useRef(onClose);
   const onExitRef = useRef(onExit);
   const idleTimeoutRef = useRef(idleTimeoutMs);
-  const colsRef = useRef(positiveIntegerOr(cols, DEFAULT_COLS));
-  const rowsRef = useRef(positiveIntegerOr(rows, DEFAULT_ROWS));
+  // The requested geometry is clamped as it is taken in, so the renderer, the
+  // fallback for an unmeasured panel and the first `resize` frame all start
+  // inside the window `schemas/terminals.py` accepts.
+  const colsRef = useRef(clampTerminalCols(positiveIntegerOr(cols, DEFAULT_TERMINAL_COLS)));
+  const rowsRef = useRef(clampTerminalRows(positiveIntegerOr(rows, DEFAULT_TERMINAL_ROWS)));
 
   useEffect(() => {
     onCloseRef.current = onClose;
     onExitRef.current = onExit;
     idleTimeoutRef.current = idleTimeoutMs;
-    colsRef.current = positiveIntegerOr(cols, DEFAULT_COLS);
-    rowsRef.current = positiveIntegerOr(rows, DEFAULT_ROWS);
+    colsRef.current = clampTerminalCols(positiveIntegerOr(cols, DEFAULT_TERMINAL_COLS));
+    rowsRef.current = clampTerminalRows(positiveIntegerOr(rows, DEFAULT_TERMINAL_ROWS));
   }, [cols, onClose, onExit, idleTimeoutMs, rows]);
 
   useEffect(() => {
@@ -649,8 +656,11 @@ export function Terminal({
 
     /**
      * Fits the renderer (when there is one), then reads the dimensions the PTY
-     * will be told. A hidden or unmeasured panel yields a positive integer or
-     * the requested fallback — never `NaN` on the wire.
+     * will be told. A hidden or unmeasured panel yields the requested fallback —
+     * never `NaN` on the wire — and the fit result is clamped to the 20-500 by
+     * 5-200 window `schemas/terminals.py` accepts: the relay drops a `resize`
+     * frame outside that window while the browser records the size as sent, so
+     * the PTY would keep its previous size for the rest of the session.
      */
     const measureSize = (session: Session): TerminalSize => {
       if (session.term !== null && session.fitAddon !== null) {
@@ -663,10 +673,10 @@ export function Terminal({
       }
       const termCols = session.term === null ? undefined : session.term.cols;
       const termRows = session.term === null ? undefined : session.term.rows;
-      return {
-        cols: isPositiveInteger(termCols) ? termCols : colsRef.current,
-        rows: isPositiveInteger(termRows) ? termRows : rowsRef.current,
-      };
+      return clampTerminalGeometry(
+        isPositiveInteger(termCols) ? termCols : colsRef.current,
+        isPositiveInteger(termRows) ? termRows : rowsRef.current,
+      );
     };
 
     const armIdle = (session: Session): void => {

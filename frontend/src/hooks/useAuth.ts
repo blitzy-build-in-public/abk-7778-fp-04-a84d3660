@@ -420,6 +420,68 @@ export function refreshNow(): Promise<void> {
   return pending;
 }
 
+/**
+ * Re-read the identity this session belongs to — `GET /auth/me` (plan 0.7.3's
+ * `{id, email, role}`) — and adopt it, so every `useAuth` consumer re-evaluates
+ * the role it holds. A screen that lets an operator take their own admin access
+ * away calls this after such a save: the access token still names the session,
+ * but the backend authorises on the account row, so a store still holding the
+ * old role would keep admitting screens whose requests the server refuses.
+ *
+ * Only the identity is touched: the access token, its expiry and the refresh
+ * timer belong to the token's lifetime, not to who the session is for. A
+ * refused identity — `401`/`403`, where a deactivated account answers `403`
+ * "this account is deactivated" — means the session is over, so it ends and the
+ * server's own reason travels in `lastError` for the sign-in screen; a genuine
+ * fault (network, `5xx`) keeps the session signed in and records the message,
+ * exactly as `runRefresh` does. Never rejects: callers use
+ * `void refreshSessionUser()`.
+ */
+export async function refreshSessionUser(): Promise<void> {
+  if (state.status !== 'authenticated') {
+    // No session to re-read: nothing can be known to have changed.
+    return;
+  }
+  // The identity this read speaks for. A login, a logout or a test reset
+  // replaces it, so an answer arriving afterwards describes an identity the
+  // session no longer has and must be discarded rather than written over the
+  // newer session. A token refresh — the timed one or the API client's own —
+  // is the opposite case: `applyToken` keeps the same `user` object, because
+  // the new token belongs to the same identity the token it replaced did. The
+  // session epoch cannot make that distinction (it advances on a token refresh
+  // too), so a refresh landing mid-read would discard the one answer that says
+  // the role changed and leave the store holding the role it was re-reading.
+  const identity = state.user;
+  const superseded = (): boolean => state.status !== 'authenticated' || state.user !== identity;
+  try {
+    const user = await request<AuthUser>('/auth/me');
+    if (superseded()) {
+      return;
+    }
+    setState({ status: 'authenticated', user, lastError: null });
+  } catch (error) {
+    if (superseded()) {
+      return;
+    }
+    if (!isSessionRefusal(error)) {
+      // A network failure or a 5xx says nothing about the session: keep it and
+      // name the real fault, as `runRefresh` does.
+      setState({ lastError: errorMessage(error) });
+      return;
+    }
+    // The account behind the session was refused — a deactivated one answers
+    // `403` — so the session is over and the server's own reason is what the
+    // sign-in screen shows.
+    forgetToken();
+    setState({
+      status: 'anonymous',
+      user: null,
+      expiresAt: null,
+      lastError: errorMessage(error),
+    });
+  }
+}
+
 /** Sign in with email and password, then pin down who the session belongs to. */
 async function login(email: string, password: string): Promise<AuthUser> {
   // A login replaces whatever session was there: the previous session's timer,

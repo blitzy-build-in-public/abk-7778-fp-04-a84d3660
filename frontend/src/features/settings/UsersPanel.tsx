@@ -23,6 +23,13 @@
  *   reason before the request rather than after it. The guard is advisory: the
  *   count it reads comes from the list only, so while the list has not loaded
  *   no guard is computed and the server decides.
+ * - **An administrator who withdraws their own admin access is told before the
+ *   save, and the session re-reads who it belongs to after it.** The backend
+ *   authorises the users routes on the account row, so a self-demotion or
+ *   self-deactivation takes the screen away from the session that saved it: the
+ *   dialog names that consequence while the draft would do it, and the panel
+ *   re-reads `GET /auth/me` so `RoleGate` and the shell re-evaluate instead of
+ *   the panel issuing further refused requests (plan 0.7.3, 0.14.1).
  * - **A password exists only inside a dialog's local state.** It is never a
  *   prop, never in a query key, never in a toast, never rendered back, and it
  *   is discarded when the dialog closes (the dialog unmounts) and when the
@@ -43,7 +50,7 @@ import type { CSSProperties, ChangeEvent, FormEvent, ReactElement } from 'react'
 
 import { ApiRequestError } from '../../api/client';
 import { useCreateUser, useUpdateUser, useUsers } from '../../api/queries';
-import type { Role, User, UserCreateRequest, UserUpdateRequest } from '../../api/types';
+import type { AuthUser, Role, User, UserCreateRequest, UserUpdateRequest } from '../../api/types';
 import { StatusBadge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
@@ -54,6 +61,7 @@ import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
 import { Toast } from '../../components/ui/Toast';
 import type { ToastTone } from '../../components/ui/Toast';
+import { refreshSessionUser, useAuth } from '../../hooks/useAuth';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 
 /* ============================================================================
@@ -147,6 +155,18 @@ const EDIT_PASSWORD_HINT =
 /** The visible reason the sole-active-admin guard gives, on the fields and on Save. */
 const LAST_ADMIN_REASON = 'This is the last active admin. Promote or activate another admin first.';
 
+/**
+ * Save-time notices for an administrator editing their own account. The change
+ * is permitted while another active admin exists, and it withdraws this
+ * session's own admin access the moment it is saved — the users routes
+ * authorise on the account row — so the notice names the consequence and how
+ * the account is recovered before the request leaves the browser.
+ */
+const SELF_DEMOTION_WARNING =
+  'You are changing your own account: saving removes your admin role, so this screen and the users list are no longer available to this session. Another admin must restore your role before you can administer the fleet again.';
+const SELF_DEACTIVATION_WARNING =
+  'You are deactivating your own account: saving ends this session and the account cannot sign in again until another admin reactivates it.';
+
 /** The visible reason Save is unavailable while an edit dialog has nothing to send. */
 const NO_CHANGES_REASON = 'Change the role, status or password to save.';
 
@@ -214,6 +234,20 @@ const FORM_STYLE: CSSProperties = {
 const FORM_ERROR_STYLE: CSSProperties = {
   margin: 0,
   color: colors.criticalText,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+};
+
+/**
+ * Save-time notice for a change to the operator's own account: a live region
+ * painted in the warning text tone, the readable warning colour on the dark
+ * surfaces (plan 0.6.5). A length comes from a token or is `0`, never a literal.
+ */
+const SELF_CHANGE_WARNING_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.warningText,
   fontFamily: fonts.body,
   fontSize: fontSizes.sm,
   lineHeight: lineHeight.normal,
@@ -765,6 +799,22 @@ function CreateUserDialog({ onSaved, onCancel }: CreateUserDialogProps): ReactEl
  * Edit dialog
  * ========================================================================== */
 
+/**
+ * Whether a saved account is the signed-in one and the save changed its role or
+ * took its active flag away, so the session store has to re-read the identity
+ * it belongs to. The users routes authorise on the account row, so a store
+ * still claiming `admin` would keep admitting this screen while every request
+ * it makes is refused with `403`; `refreshSessionUser()` re-reads
+ * `GET /auth/me` and hands the decision to `RoleGate` and the shell.
+ */
+function mustRefreshSession(saved: User, sessionUser: AuthUser | null): boolean {
+  return (
+    sessionUser !== null &&
+    saved.id === sessionUser.id &&
+    (saved.role !== sessionUser.role || !saved.is_active)
+  );
+}
+
 interface EditUserDialogProps {
   /** The account the dialog edits. */
   user: User;
@@ -775,6 +825,12 @@ interface EditUserDialogProps {
    * the server decide rather than blocking on a number it does not have.
    */
   activeAdminCount: number | null;
+  /**
+   * `id` of the account the signed-in session belongs to, or `null` while that
+   * identity is not known. Compared with the edited row so the dialog can warn
+   * the operator before a save withdraws their own admin access.
+   */
+  signedInUserId: number | null;
   /** Called with the account the server updated, once the request settled successfully. */
   onSaved: (saved: User) => void;
   /** Called when the operator cancels or dismisses the dialog. */
@@ -791,10 +847,18 @@ interface EditUserDialogProps {
  * `admin` and the status control offers only Active, each with the reason as
  * its hint, and a draft that would still remove the last admin keeps Save
  * unavailable with the same reason. The server's `409` remains authoritative.
+ *
+ * When the account is the signed-in operator's own, a draft that drops the role
+ * below admin or clears Active shows a save-time notice naming the consequence
+ * and its recovery. Save stays available for it, because the backend permits a
+ * self-change while another active admin exists; the panel re-reads the session
+ * after the save so the screens re-evaluate against the account the server now
+ * authorises.
  */
 function EditUserDialog({
   user,
   activeAdminCount,
+  signedInUserId,
   onSaved,
   onCancel,
 }: EditUserDialogProps): ReactElement {
@@ -822,6 +886,20 @@ function EditUserDialog({
     : STATUS_VALUES;
   const wouldLeaveZeroAdmins = soleActiveAdmin && (role !== 'admin' || !isActive);
   const changed = role !== user.role || isActive !== user.is_active || password !== '';
+
+  // Editing the signed-in operator's own account: a draft that drops the role
+  // below admin or clears Active withdraws this session's admin access when it
+  // is saved. The sole-active-admin guard takes precedence — it keeps Save
+  // unavailable with its own reason — so the notice is shown only where the
+  // save is permitted.
+  const editingOwnAccount = signedInUserId !== null && signedInUserId === user.id;
+  const withdrawingOwnAccess = editingOwnAccount && (role !== 'admin' || !isActive);
+  let selfChangeWarning: string | null = null;
+  if (withdrawingOwnAccess && !wouldLeaveZeroAdmins) {
+    // Deactivation is the wider consequence — the account cannot sign in at all
+    // — so it is the sentence shown when the draft does both.
+    selfChangeWarning = !isActive ? SELF_DEACTIVATION_WARNING : SELF_DEMOTION_WARNING;
+  }
 
   let saveDisabledReason: string | undefined;
   if (wouldLeaveZeroAdmins) {
@@ -941,6 +1019,11 @@ function EditUserDialog({
           </p>
         )}
         <p style={MUTED_TEXT_STYLE}>{`Account: ${user.email}`}</p>
+        {selfChangeWarning === null ? null : (
+          <p role="status" style={SELF_CHANGE_WARNING_STYLE}>
+            {selfChangeWarning}
+          </p>
+        )}
         <Field
           label={ROLE_LABEL}
           htmlFor={controlId('role')}
@@ -1012,7 +1095,10 @@ function EditUserDialog({
 /**
  * The user-administration panel of the admin-only `/settings` screen
  * (plan 0.7.5). Takes no props: it reads `GET /api/v1/users` through
- * `useUsers()` and owns the two dialogs and the single toast.
+ * `useUsers()` and owns the two dialogs and the single toast. It reads the
+ * session identity through `useAuth()` — identity only, because the admin gate
+ * for the screen is `RoleGate`'s job — to recognise the operator's own row in
+ * the edit dialog and to re-read the session after a change to it.
  *
  * The list is never blank and never silently empty: while loading the table
  * shows its loading state, an empty list says "No users yet.", and a failed
@@ -1021,6 +1107,7 @@ function EditUserDialog({
  */
 export function UsersPanel(): ReactElement {
   const usersQuery = useUsers();
+  const { user: sessionUser } = useAuth();
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -1052,6 +1139,13 @@ export function UsersPanel(): ReactElement {
   const handleUpdated = (saved: User): void => {
     setDialog(null);
     setToast({ tone: 'success', message: `User ${saved.email} updated` });
+    if (mustRefreshSession(saved, sessionUser)) {
+      // The session store still holds the access this save just withdrew.
+      // Re-reading `GET /auth/me` makes `RoleGate`, the shell and this panel
+      // re-evaluate against the account the server now authorises, instead of
+      // leaving a screen whose every request the users routes refuse.
+      void refreshSessionUser();
+    }
   };
 
   const columns: TableColumn<User>[] = [
@@ -1136,6 +1230,7 @@ export function UsersPanel(): ReactElement {
           key={`edit-user-${dialog.user.id}`}
           user={dialog.user}
           activeAdminCount={activeAdminCount}
+          signedInUserId={sessionUser?.id ?? null}
           onSaved={handleUpdated}
           onCancel={closeDialog}
         />

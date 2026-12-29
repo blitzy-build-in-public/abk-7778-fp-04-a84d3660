@@ -559,12 +559,7 @@ async def test_repeat_firing_is_suppressed_through_notification_state(db: _Db) -
     transitions = await _evaluate(db, _report(usage_idle=4.0, sequence=3), t2)
     assert transitions == []
     deliveries = await _rows(db, NotificationDelivery)
-    assert _channels(deliveries) == [
-        ("email", "queued"),
-        ("email", "suppressed"),
-        ("slack", "queued"),
-        ("slack", "suppressed"),
-    ]
+    assert _channels(deliveries) == [("email", "queued"), ("slack", "queued")]
     assert _drain_jobs() == []
     states = await _rows(db, NotificationState)
     assert sorted(row.suppressed_count for row in states) == [1, 1]

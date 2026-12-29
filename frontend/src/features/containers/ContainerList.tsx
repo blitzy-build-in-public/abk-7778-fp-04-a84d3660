@@ -527,18 +527,6 @@ const ACTIONS_CELL_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
-/**
- * Scroll region around the table. Seven columns cannot reflow narrower than
- * their content, so below roughly a thousand pixels the table would otherwise
- * run past the card and push the Actions column — the row controls — off the
- * page. A scroll container keeps every column reachable without inventing a
- * breakpoint the design does not define (UI4); `auto` is an exempt value.
- */
-const TABLE_SCROLL_STYLE: CSSProperties = {
-  overflowX: 'auto',
-  minWidth: 0,
-};
-
 /* ============================================================================
  * Component
  * ========================================================================== */
@@ -727,16 +715,14 @@ export function ContainerList({
   }
 
   const table = (
-    <div style={TABLE_SCROLL_STYLE}>
-      <Table
-        columns={columns}
-        rows={rows}
-        rowKey={rowKey}
-        loading={isLoading}
-        empty={EMPTY_MESSAGE}
-        caption={TABLE_CAPTION}
-      />
-    </div>
+    <Table
+      columns={columns}
+      rows={rows}
+      rowKey={rowKey}
+      loading={isLoading}
+      empty={EMPTY_MESSAGE}
+      caption={TABLE_CAPTION}
+    />
   );
 
   // A failed read is its own state; a failed refetch keeps the rows already on

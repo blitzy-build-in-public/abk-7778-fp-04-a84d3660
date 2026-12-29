@@ -13,11 +13,14 @@ What the suite pins, and why each pin matters:
 
 * **The five health components.** ``database``, ``influx``, ``agent_channels``, ``workers``
   and ``static_bundle`` are always present, each in its documented shape; a failing worker
-  job turns ``workers.ok`` false and names the job in ``detail``; an influx store whose ping
-  fails or whose bootstrap could not complete reports ``ok=False`` with
-  ``detail="storage_unavailable"``; an unreachable database is still answered ``200``
-  because this endpoint is a report and not the readiness gate; and no detail ever carries
-  a DSN or a URL, even when the store's exception does.
+  job turns ``workers.ok`` false and names the job in ``detail``, and the ``notifications``
+  dispatcher job is published after the scheduled loops; an influx store whose ping fails
+  or whose bootstrap could not complete reports ``ok=False`` with
+  ``detail="storage_unavailable"``; a database probe that reports the store unreachable is
+  reported as ``database.ok = False`` in the ``200`` body of an authenticated caller, since
+  this route is a report and not the readiness gate — an outage that stopped the caller's
+  user row from being read fails earlier, in authentication; and no detail ever carries a
+  DSN or a URL, even when the store's exception does.
 * **Channel status carries no secret.** The body is exactly
   ``{email: {enabled, from}, slack: {enabled}}``; the SMTP host, username, password and the
   Slack webhook URL never appear in the raw response text.
@@ -70,8 +73,11 @@ from app.security import jwt as jwt_module
 from app.security.jwt import REFRESH_COOKIE_NAME, create_access_token, format_refresh_cookie
 from app.security.passwords import hash_password
 from app.security.tickets import TicketResource, params_digest, reset_tickets, tickets
+from app.services import notifications as notifications_module
 from app.services import realtime
+from app.services.notifications import NotificationHealth
 from app.workers import scheduler
+from app.workers.scheduler import JOB_NOTIFICATIONS, Job, Scheduler
 
 # The dashboard user every token is minted for and the second account a ticket is minted
 # for when the suite checks the "another user" refusal.
@@ -217,9 +223,21 @@ class _Probes:
             WorkerStatus(job="agent_channels"),
             WorkerStatus(job="influx_tasks"),
         ]
+        self.notifications = NotificationHealth(
+            ok=True,
+            detail="email notification dispatcher running",
+            last_failure_at=None,
+            last_error=None,
+            channels={},
+        )
 
     def install(self, monkeypatch: pytest.MonkeyPatch, static_dir: Path) -> None:
-        """Replace every probe the route reads, so no test touches a store or the disk."""
+        """Replace every probe the route reads, so no test touches a store or the disk.
+
+        The process scheduler is replaced rather than ``scheduler.status`` itself, so
+        the route still runs the module-level composition that appends the
+        ``notifications`` job from the dispatcher's report.
+        """
 
         async def _check_database() -> bool:
             return self.database_ok
@@ -227,8 +245,30 @@ class _Probes:
         monkeypatch.setattr(db_session, "check_database", _check_database)
         monkeypatch.setattr(influx_client, "get_influx", lambda: self.influx)
         monkeypatch.setattr(hub_registry, "stats", lambda: {"connected": self.connected})
-        monkeypatch.setattr(scheduler, "status", lambda: list(self.jobs))
+        monkeypatch.setattr(scheduler, "scheduler", _scheduler_reporting(self.jobs))
+        monkeypatch.setattr(notifications_module, "health", lambda: self.notifications)
         monkeypatch.setattr(routes_system, "STATIC_DIR", static_dir)
+
+
+def _scheduler_reporting(jobs: list[WorkerStatus]) -> Scheduler:
+    """Return a process scheduler whose registered jobs report ``jobs`` verbatim."""
+    return Scheduler(
+        [
+            Job(
+                name=status.job,
+                interval_seconds=30.0,
+                tick=_noop_tick,
+                last_run_at=status.last_run_at,
+                last_error=status.last_error,
+            )
+            for status in jobs
+        ]
+    )
+
+
+async def _noop_tick() -> None:
+    """A tick the health route never runs: the probe reads the job records alone."""
+    return None
 
 
 # --- The application under test --------------------------------------------------
@@ -381,7 +421,13 @@ async def test_health_reports_every_component_for_a_viewer(
         "topology",
         "agent_channels",
         "influx_tasks",
+        JOB_NOTIFICATIONS,
     ]
+    assert body["workers"]["jobs"][-1] == {
+        "job": JOB_NOTIFICATIONS,
+        "last_run_at": None,
+        "last_error": None,
+    }
     assert body["static_bundle"] == {"ok": True, "detail": None}
     assert probes.influx.pings == 1
 
@@ -389,7 +435,12 @@ async def test_health_reports_every_component_for_a_viewer(
 async def test_health_reports_the_missing_bundle_and_database_outage_without_503(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """An unreachable database and a missing bundle are reported in a 200 body, not as 503."""
+    """An authenticated caller reads the probe results in the 200 body, not as a 503.
+
+    The caller's user row was read from PostgreSQL to authenticate the request, so the
+    store answered; the database probe reporting itself unreachable is a component state
+    in the body and never a status code on this route.
+    """
     probes = _Probes()
     probes.database_ok = False
     probes.install(monkeypatch, tmp_path / "absent")
@@ -421,8 +472,37 @@ async def test_health_names_the_failing_workers_and_reports_ok_false(
     workers = response.json()["workers"]
     assert workers["ok"] is False
     assert workers["detail"] == "failing jobs: retention"
-    assert [job["job"] for job in workers["jobs"]] == ["topology", "retention"]
+    assert [job["job"] for job in workers["jobs"]] == ["topology", "retention", JOB_NOTIFICATIONS]
     assert workers["jobs"][1]["last_error"] == "delete failed"
+
+
+async def test_health_names_a_failing_notifications_dispatcher_in_the_workers_component(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A degraded dispatcher report turns ``workers.ok`` false and carries its sentence."""
+    failed_at = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
+    detail = "email dispatcher is not running; slack circuit breaker is open"
+    probes = _Probes()
+    probes.notifications = NotificationHealth(
+        ok=False,
+        detail=detail,
+        last_failure_at=failed_at,
+        last_error="relay refused",
+        channels={},
+    )
+    probes.install(monkeypatch, tmp_path)
+    app = _build_app(FakeSession())
+
+    response = await _request(app, "GET", "/api/v1/system/health", headers=_bearer("viewer"))
+
+    assert response.status_code == 200
+    workers = response.json()["workers"]
+    assert workers["ok"] is False
+    assert workers["detail"] == f"failing jobs: {JOB_NOTIFICATIONS}"
+    job = workers["jobs"][-1]
+    assert job["job"] == JOB_NOTIFICATIONS
+    assert job["last_error"] == detail
+    assert datetime.fromisoformat(job["last_run_at"].replace("Z", "+00:00")) == failed_at
 
 
 @pytest.mark.parametrize(

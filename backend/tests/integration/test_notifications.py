@@ -8,8 +8,8 @@ recorded inside it, and a full queue is recorded as ``queue_full`` after the
 commit — a delivered job lands ``sent`` with its attempt count, ``sent_at`` and
 ``latency_ms``, the ``notification_state`` row is created by the first send and
 updated in place — keeping its ``suppressed_count`` — by the next, a repeat
-inside ``repeat_interval_seconds`` writes a ``suppressed`` row and increments
-that counter, a state change sends again immediately, and ``stop`` marks every
+inside ``repeat_interval_seconds`` increments that counter and writes no
+delivery row, a state change sends again immediately, and ``stop`` marks every
 still-queued row ``failed`` with ``error="shutdown"``.
 
 The transports are a loopback SMTP sink and a loopback HTTP sink rather than
@@ -41,7 +41,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -631,8 +631,8 @@ async def test_a_repeat_is_suppressed_and_a_state_change_sends_again(stack: _Sta
     later = datetime.now(tz=UTC) + timedelta(seconds=30)
     suppressed_ids = await _enqueue(stack, channels=[EMAIL], now=later)
     rows = await _deliveries(stack)
-    assert suppressed_ids == [2]
-    assert rows[1].status == DeliveryStatus.suppressed
+    assert suppressed_ids == []
+    assert [row.status for row in rows] == [DeliveryStatus.sent]
     assert notifications._queues[EMAIL].qsize() == 0
     state = (await _states(stack))[0]
     assert state.suppressed_count == 1
@@ -645,8 +645,8 @@ async def test_a_repeat_is_suppressed_and_a_state_change_sends_again(stack: _Sta
     await notifications._process_job(resolved_job)
 
     rows = await _deliveries(stack)
-    assert resolved_ids == [3]
-    assert rows[2].status == DeliveryStatus.sent
+    assert resolved_ids == [2]
+    assert [row.status for row in rows] == [DeliveryStatus.sent, DeliveryStatus.sent]
     state = (await _states(stack))[0]
     assert state.last_status == "resolved"
     assert state.suppressed_count == 1
@@ -786,3 +786,39 @@ async def test_a_temporary_rcpt_refusal_hides_the_address_and_health_clears_on_s
     assert recovered.detail == "email and slack notification dispatchers running"
 
     await notifications.stop()
+
+
+async def test_a_delivery_whose_alert_instance_was_deleted_is_recorded_quietly(
+    stack: _Stack, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A send that lands after its instance was deleted must not trip the bookkeeping.
+
+    Deleting the alert instance cascades to its ``notification_deliveries`` and
+    ``notification_state`` rows, so a job that delivers afterwards finds its
+    delivery row gone. Recording the outcome must not insert a
+    ``notification_state`` row for the vanished instance (the instance foreign key
+    would reject it at commit), and must not log an ERROR for a delivery that did
+    reach the recipient.
+    """
+    caplog.set_level(logging.DEBUG, logger="app.services.notifications")
+    ids = await _enqueue(stack, channels=[EMAIL])
+    assert len(ids) == 1
+    job = notifications._queues[EMAIL].get_nowait()
+    notifications._queues[EMAIL].task_done()
+
+    async with stack.sessionmaker() as session:
+        await session.execute(delete(AlertInstance).where(AlertInstance.id == stack.instance_id))
+        await session.commit()
+    assert await _deliveries(stack) == []
+
+    await notifications._process_job(job)
+
+    assert len(stack.smtp.messages) == 1
+    assert await _deliveries(stack) == []
+    assert await _states(stack) == []
+    assert "no longer exists" in caplog.text
+    assert [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR and record.name == "app.services.notifications"
+    ] == []

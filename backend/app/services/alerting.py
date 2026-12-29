@@ -1008,8 +1008,9 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
     own, so re-evaluating an unchanged value produces no transition. It then
     touches nothing but ``last_evaluated_at``, except that a firing instance
     re-enqueues its repeat firing just as ingest does, which
-    :func:`app.services.notifications.enqueue` turns into a suppressed delivery
-    row per channel until ``repeat_interval_seconds`` elapses.
+    :func:`app.services.notifications.enqueue` suppresses through
+    ``notification_state`` — incrementing ``suppressed_count`` and writing no
+    delivery row — until ``repeat_interval_seconds`` elapses.
 
     A host is skipped when it has never reported (there is nothing to judge) and
     when its last report is more than :data:`SWEEP_SILENT_INTERVALS` report

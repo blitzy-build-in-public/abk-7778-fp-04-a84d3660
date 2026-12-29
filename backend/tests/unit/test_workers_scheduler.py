@@ -25,6 +25,8 @@ from app.schemas.system import WorkerStatus
 from app.security import tickets as tickets_module
 from app.security.tickets import TicketResource
 from app.services import actions as actions_module
+from app.services import notifications
+from app.services.notifications import NotificationHealth
 from app.workers import evaluation, liveness, log_partitions, retention, topology_worker
 from app.workers import scheduler as scheduler_module
 from app.workers.scheduler import (
@@ -37,8 +39,10 @@ from app.workers.scheduler import (
     JOB_INFLUX_TASKS,
     JOB_LIVENESS,
     JOB_LOG_PARTITIONS,
+    JOB_NOTIFICATIONS,
     JOB_RETENTION,
     JOB_TOPOLOGY,
+    MAX_ERROR_CHARS,
     Job,
     Scheduler,
     bootstrap_influx,
@@ -69,6 +73,28 @@ async def _wait_until(predicate: Callable[[], bool], *, within_seconds: float = 
 async def _noop() -> None:
     """A tick that does nothing, for jobs whose behaviour the test does not exercise."""
     return None
+
+
+def _dispatcher_report(
+    *,
+    ok: bool = True,
+    detail: str = "email notification dispatcher running",
+    last_failure_at: datetime | None = None,
+) -> NotificationHealth:
+    """Return the report ``notifications.health()`` would build, without reading settings.
+
+    The real ``health()`` reads the process configuration through
+    ``app.settings.get_settings`` and inspects the live per-channel worker tasks; the
+    unit suite runs with no ``FLEETVIEW_*`` environment, so every test that reaches
+    ``app.workers.scheduler.status()`` stubs the probe with one of these instead.
+    """
+    return NotificationHealth(
+        ok=ok,
+        detail=detail,
+        last_failure_at=last_failure_at,
+        last_error=None if last_failure_at is None else "simulated delivery failure",
+        channels={},
+    )
 
 
 # --- The registered jobs -----------------------------------------------------------
@@ -389,7 +415,10 @@ def test_status_reports_every_registered_job_as_a_worker_status() -> None:
     assert statuses[0].model_dump() == {"job": "first", "last_run_at": None, "last_error": None}
 
 
-def test_reset_scheduler_replaces_the_process_scheduler_with_fresh_jobs() -> None:
+def test_reset_scheduler_replaces_the_process_scheduler_with_fresh_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(notifications, "health", lambda: _dispatcher_report())
     scheduler_module.reset_scheduler()
     first = scheduler_module.scheduler
     first_jobs = scheduler_module.scheduler.jobs()
@@ -406,9 +435,90 @@ def test_reset_scheduler_replaces_the_process_scheduler_with_fresh_jobs() -> Non
         JOB_INFLUX_TASKS,
         JOB_AGENT_CHANNELS,
         JOB_HOUSEKEEPING,
+        JOB_NOTIFICATIONS,
     ]
     for stale, fresh in zip(first_jobs, scheduler_module.scheduler.jobs(), strict=True):
         assert stale is not fresh
+
+
+def test_the_notifications_dispatcher_is_not_one_of_the_scheduled_loops() -> None:
+    """The dispatcher is composed into ``status()``, never registered as a tick.
+
+    ``notifications.start()`` owns its per-channel tasks and the lifespan starts them
+    only when PostgreSQL answered at startup, so the dispatcher is a queue consumer the
+    scoped status appends rather than a loop :func:`default_jobs` schedules.
+    """
+    assert JOB_NOTIFICATIONS not in [job.name for job in default_jobs()]
+
+
+def test_status_appends_a_healthy_notifications_job_without_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A healthy report leaves the job's ``last_run_at`` and ``last_error`` unset."""
+    monkeypatch.setattr(notifications, "health", lambda: _dispatcher_report())
+    scheduler_module.reset_scheduler()
+
+    statuses = scheduler_module.status()
+
+    assert [status.job for status in statuses] == [job.name for job in default_jobs()] + [
+        JOB_NOTIFICATIONS
+    ]
+    assert statuses[-1] == WorkerStatus(job=JOB_NOTIFICATIONS, last_run_at=None, last_error=None)
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected_last_error"),
+    [
+        pytest.param(
+            "email dispatcher is not running; email circuit breaker is open",
+            "email dispatcher is not running; email circuit breaker is open",
+            id="short-detail",
+        ),
+        pytest.param(
+            "email delivery failed: " + "x" * (MAX_ERROR_CHARS * 2),
+            ("email delivery failed: " + "x" * (MAX_ERROR_CHARS * 2))[: MAX_ERROR_CHARS - 1]
+            + "\u2026",
+            id="detail-cut-at-max-error-chars",
+        ),
+    ],
+)
+def test_a_failing_notifications_report_becomes_the_jobs_error_and_failure_time(
+    monkeypatch: pytest.MonkeyPatch, detail: str, expected_last_error: str
+) -> None:
+    """``ok=False`` maps ``detail`` to ``last_error`` and ``last_failure_at`` to ``last_run_at``."""
+    failed_at = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
+    report = _dispatcher_report(ok=False, detail=detail, last_failure_at=failed_at)
+    monkeypatch.setattr(notifications, "health", lambda: report)
+    scheduler_module.reset_scheduler()
+
+    job = scheduler_module.status()[-1]
+
+    assert job.job == JOB_NOTIFICATIONS
+    assert job.last_run_at == failed_at
+    assert job.last_error == expected_last_error
+    assert job.last_error is not None
+    assert len(job.last_error) <= MAX_ERROR_CHARS
+
+
+def test_a_raising_notifications_probe_becomes_the_jobs_error_and_status_still_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A health probe that raises reports the dispatcher degraded instead of the endpoint."""
+
+    def broken() -> NotificationHealth:
+        raise RuntimeError("dispatcher state unavailable")
+
+    monkeypatch.setattr(notifications, "health", broken)
+    scheduler_module.reset_scheduler()
+
+    statuses = scheduler_module.status()
+
+    assert len(statuses) == len(default_jobs()) + 1
+    assert statuses[-1] == WorkerStatus(
+        job=JOB_NOTIFICATIONS,
+        last_run_at=None,
+        last_error="RuntimeError: dispatcher state unavailable",
+    )
 
 
 # --- Start and stop ----------------------------------------------------------------

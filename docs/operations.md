@@ -269,8 +269,9 @@ and keeps`) is not in the dump either — a restore is a restart.
 Each playbook names what an operator sees, what the control plane does meanwhile, and what
 to do. The signals are the same in any deployment: `GET /healthz` for readiness,
 `GET /api/v1/system/health` for a signed-in caller, the dashboard's screens, the rows in
-PostgreSQL and the backend's JSON log lines. No failure is silent: every scheduled job's
-failure is reported in `GET /api/v1/system/health`, every delivery failure is recorded in
+PostgreSQL and the backend's JSON log lines. No failure is silent: every background job's
+failure — the eight scheduled loops and the notification dispatcher —
+is reported in `GET /api/v1/system/health`, every delivery failure is recorded in
 `notification_deliveries`, every store failure has its own health detail, and an
 unreachable store, host or daemon reads differently on the dashboard.
 
@@ -455,10 +456,17 @@ characters; `GET /healthz` reports the same `workers` component. The backend log
 
 **How a job behaves.** A failing tick never stops its loop: the error is recorded, the
 loop sleeps until its next tick and retries, and the next successful tick clears
-`last_error` and moves `last_run_at`. One job cannot delay or cancel another. Each job
-runs its first tick immediately at startup.
+`last_error` and moves `last_run_at`. One job cannot delay or cancel another. Each of the
+eight scheduled loops runs its first tick immediately at startup.
 
-| Job | Cadence | What a failure means and what to do |
+The `notifications` row is the one continuous job rather than a tick: it is the
+notification dispatcher, whose per-channel workers `app.services.notifications.start()`
+owns and which the backend starts at startup only when PostgreSQL answered. Its
+`last_error` is the dispatcher's detail sentence naming every problem found, and its
+`last_run_at` is the most recent failure time — `null` until the dispatcher has failed —
+because a queue consumer has no tick to stamp.
+
+| Job | Cadence or trigger | What a failure means and what to do |
 |---|---|---|
 | `liveness` | 15 s | Host status transitions are not being swept. The cause is almost always PostgreSQL; fix the store. |
 | `evaluation` | 15 s | The alert sweep over stored rule state is not running; on-ingest evaluation still runs. Fix the cause named in `last_error`. |
@@ -468,9 +476,12 @@ runs its first tick immediately at startup.
 | `influx_tasks` | 10 min | Bucket or rollup-task bootstrap failed; storage is reported degraded (`influx.detail: "storage_unavailable"`) rather than the job failing. Fix InfluxDB. |
 | `agent_channels` | 10 s | Dead control channels are not being reaped. Fix the cause named in `last_error`. |
 | `housekeeping` | 1 min | Expired stream tickets are not purged and idle terminal sessions are not closed. Fix the cause named in `last_error`. |
+| `notifications` | Queue consumer, continuous | The notification dispatcher is degraded: an enabled channel has no running worker (the dispatcher was never started or its task ended), a channel's circuit breaker is open after five consecutive failures, or a delivery failed. `last_error` names which. Read the failed rows in `notification_deliveries`, fix the cause — usually the SMTP relay or the Slack webhook — and restart the backend if a channel's worker is not running. |
 
 A job that fails because PostgreSQL is unreachable clears its `last_error` on the first
-tick that succeeds after the store returns.
+tick that succeeds after the store returns. `notifications` clears on the next successful
+delivery on each failing channel, because the dispatcher's last-failure record is per
+channel.
 
 ### Logs stop landing or search is missing today's lines
 

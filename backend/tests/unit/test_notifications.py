@@ -10,9 +10,9 @@ suite pins them without a database, a network or a real sleep:
 * ``enqueue`` writes a ``queued`` row and hands the job to the channel's queue,
   never touching an adapter, and fails the row when the queue is full;
 * repeat suppression lives in ``notification_state``: a repeat of the same state
-  inside ``repeat_interval_seconds`` writes a ``suppressed`` row and queues
-  nothing, a state change sends again, and the schema's 60-second floor is
-  honoured;
+  inside ``repeat_interval_seconds`` increments ``suppressed_count`` and writes
+  no delivery row, a state change sends again, and the schema's 60-second floor
+  is honoured;
 * a disabled channel produces no row and a warning, and a silenced instance
   produces nothing at all;
 * the worker records ``sent`` with its attempt count and latency and advances
@@ -687,13 +687,9 @@ async def test_enqueue_suppresses_a_repeat_inside_the_repeat_interval(wire: Any)
         now=NOW,
     )
 
-    assert ids == [1]
-    rows = wiring.session.rows
-    assert len(rows) == 1
-    assert rows[0].status == DeliveryStatus.suppressed
-    assert rows[0].instance_id == INSTANCE_ID
-    assert rows[0].recipient == RECIPIENT
-    assert rows[0].error is None
+    assert ids == []
+    assert wiring.session.rows == []
+    assert wiring.session.flushes == 0
     assert state.suppressed_count == 3
     assert notifications._queues[EMAIL].qsize() == 0
 
@@ -734,7 +730,7 @@ async def test_enqueue_honours_the_sixty_second_floor_of_the_repeat_interval(
         channels=[EMAIL],
         now=NOW,
     )
-    assert wiring.session.rows[0].status == DeliveryStatus.suppressed
+    assert wiring.session.rows == []
 
     state.last_sent_at = NOW - timedelta(seconds=60)
     await enqueue(
@@ -745,7 +741,8 @@ async def test_enqueue_honours_the_sixty_second_floor_of_the_repeat_interval(
         channels=[EMAIL],
         now=NOW,
     )
-    assert wiring.session.rows[1].status == DeliveryStatus.queued
+    assert len(wiring.session.rows) == 1
+    assert wiring.session.rows[0].status == DeliveryStatus.queued
 
 
 async def test_enqueue_sends_when_the_state_row_never_sent(wire: Any) -> None:
@@ -1900,9 +1897,10 @@ async def test_a_successful_send_updates_an_existing_state_row_in_place(wire: An
     assert state.last_sent_at is not None
 
 
-async def test_recording_a_sent_delivery_whose_row_vanished_still_updates_state(
-    wire: Any,
+async def test_recording_a_sent_delivery_whose_row_vanished_writes_no_state(
+    wire: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.DEBUG, logger="app.services.notifications")
     wiring = wire()
     job = await _queued_job(wiring, channel=EMAIL)
     wiring.session.deliveries.clear()
@@ -1910,7 +1908,9 @@ async def test_recording_a_sent_delivery_whose_row_vanished_still_updates_state(
     await notifications._record_sent(job, 1, 12)
 
     assert wiring.session.rows == []
-    assert wiring.session.states[0].last_status == "firing"
+    assert wiring.session.states == []
+    assert "no longer exists" in caplog.text
+    assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []
 
 
 async def test_stop_logs_a_worker_that_ended_with_an_error(
@@ -2217,3 +2217,33 @@ async def test_health_never_carries_a_secret(wire: Any, monkeypatch: pytest.Monk
     assert WEBHOOK_URL not in rendered
     assert _WEBHOOK_PATH not in rendered
     assert SMTP_PASSWORD not in rendered
+
+
+async def test_a_send_whose_delivery_row_vanished_is_recorded_quietly(
+    wire: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A delivery deleted under the worker is a no-op, not a bookkeeping failure.
+
+    The alert instance was deleted while the send was in flight, and its
+    ``notification_deliveries`` and ``notification_state`` rows cascade with it,
+    so the row's absence means there is nothing left to record. The send itself
+    succeeded: no ERROR is logged, no state row is created for the instance that
+    no longer exists, and the channel stays healthy.
+    """
+    caplog.set_level(logging.DEBUG, logger="app.services.notifications")
+    wiring = wire()
+    job = await _queued_job(wiring, channel=EMAIL)
+    wiring.session.deliveries.clear()
+
+    await notifications._process_job(job)
+
+    assert len(wiring.smtp.messages) == 1
+    assert wiring.session.rows == []
+    assert wiring.session.states == []
+    assert "no longer exists" in caplog.text
+    assert [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR and record.name == "app.services.notifications"
+    ] == []
+    assert notifications.health().channels[EMAIL].last_error is None

@@ -1,12 +1,14 @@
 /**
  * MetricChart — the threshold-aware metric time series (plan 0.6.2, 0.6.4 gap 1).
  *
- * Plan 0.6.4 gap 1 is why the alert threshold is drawn here rather than by the
- * screen: the rule row the evaluator reads carries the threshold, the screen
- * hands that same value over, and this component draws it as a Recharts
- * `ReferenceLine` over the series the rule judges, so the operator sees how
- * close a host is to the value that pages. A chart whose rule does not apply
- * passes no threshold, and then no line is drawn at all.
+ * Plan 0.6.4 gap 1 is why alert thresholds are drawn here rather than by the
+ * screen: the rule rows the evaluator reads carry the thresholds, the screen
+ * hands those same values over, and this component draws one Recharts
+ * `ReferenceLine` per threshold over the series the rules judge, so the
+ * operator sees how close a host is to every value that pages. A family with
+ * several enabled rules (a 70% warning beside an 85% critical, 0.4.6) gets one
+ * line per rule; a chart whose rules do not apply passes no threshold, and then
+ * no line is drawn at all.
  *
  * Three plan rules shape the rest of the file:
  *
@@ -91,6 +93,19 @@ export interface MetricChartRow {
   [seriesKey: string]: number | null;
 }
 
+/**
+ * One alert threshold to draw: the rule's effective threshold and the line's
+ * label. A non-finite `value` draws no line, and an omitted `label` defaults to
+ * the value formatted in the chart's `unit`, the same formatter the axis ticks
+ * and the tooltip use (plan 0.6.4 gap 1).
+ */
+export interface MetricChartThreshold {
+  /** Threshold value to draw; a non-finite value draws no line. */
+  value: number;
+  /** Label of the threshold line; defaults to `formatMetricValue(unit, value)`. */
+  label?: string;
+}
+
 /** y-axis bounds; `'auto'` lets Recharts take that end of the domain from the data. */
 type YDomain = [number | 'auto', number | 'auto'];
 
@@ -111,6 +126,13 @@ export interface MetricChartProps {
   threshold?: number;
   /** Label of the threshold line; defaults to the threshold formatted in `unit`. */
   thresholdLabel?: string;
+  /**
+   * Further alert thresholds to draw, one `ReferenceLine` per finite entry, so
+   * every enabled rule on the metric gets its own line (plan 0.4.6, 0.7.5).
+   * Drawn alongside `threshold` rather than replacing it; an entry whose
+   * `value` is not finite draws no line.
+   */
+  thresholds?: readonly MetricChartThreshold[];
   /** y-axis bounds; a percentage chart is 0-100 unless this overrides it. */
   yDomain?: YDomain;
   /** Plot height in pixels; defaults to `DEFAULT_CHART_HEIGHT`. */
@@ -598,9 +620,9 @@ function chartAriaLabel(
  * ========================================================================== */
 
 /**
- * Threshold-aware metric time series: one line (or filled area) per series, the
- * alert threshold as a `ReferenceLine` when a rule supplies one, and a
- * `StateMessage` wherever the window holds nothing to plot.
+ * Threshold-aware metric time series: one line (or filled area) per series, one
+ * `ReferenceLine` per alert threshold a rule supplies, and a `StateMessage`
+ * wherever the window holds nothing to plot.
  */
 export function MetricChart({
   title,
@@ -609,6 +631,7 @@ export function MetricChart({
   unit,
   threshold,
   thresholdLabel,
+  thresholds,
   yDomain,
   height = DEFAULT_CHART_HEIGHT,
   loading = false,
@@ -690,14 +713,24 @@ export function MetricChart({
   const chartHeight = Number.isFinite(height) && height > 0 ? height : DEFAULT_CHART_HEIGHT;
   const domain: YDomain = yDomain ?? (unit === '%' ? [0, 100] : [0, 'auto']);
 
-  // Plan 0.6.4 gap 1: the threshold line exists only when a rule supplies a
-  // finite threshold. `ifOverflow="extendDomain"` keeps a threshold above the
+  // Plan 0.6.4 gap 1: a threshold line exists only for a finite threshold a
+  // rule supplies. `threshold` is the single-threshold prop of plan 0.6.2 and
+  // `thresholds` carries every enabled rule's threshold for the family; both
+  // are drawn, one `ReferenceLine` per finite value, so no rule's line is
+  // silently dropped. `ifOverflow="extendDomain"` keeps a threshold above the
   // current data maximum visible instead of clipping it away.
-  const thresholdLine =
-    threshold !== undefined && Number.isFinite(threshold) ? (
+  const thresholdInputs: readonly MetricChartThreshold[] = [
+    ...(threshold === undefined ? [] : [{ value: threshold, label: thresholdLabel }]),
+    ...(thresholds ?? []),
+  ];
+  const thresholdLines: ReactNode[] = thresholdInputs.flatMap((entry, index) => {
+    if (!Number.isFinite(entry.value)) {
+      return [];
+    }
+    return [
       <ReferenceLine
-        key="threshold"
-        y={threshold}
+        key={`threshold-${String(index)}`}
+        y={entry.value}
         {...THRESHOLD_LINE_PROPS}
         strokeWidth={borderWidth}
         ifOverflow="extendDomain"
@@ -705,14 +738,15 @@ export function MetricChart({
           // The default reads in the same format as the axis ticks and the
           // tooltip, so a bytes or rate threshold prints `1.0 KiB` / `1.0 MiB/s`
           // instead of the raw number glued to the unit's spelling.
-          value: thresholdLabel ?? formatMetricValue(unit, threshold),
+          value: entry.label ?? formatMetricValue(unit, entry.value),
           position: 'insideTopRight',
           fill: chart.threshold.stroke,
           fontSize: chart.tick.fontSize,
           fontFamily: chart.tick.fontFamily,
         }}
-      />
-    ) : null;
+      />,
+    ];
+  });
 
   const chrome: ReactNode[] = [
     <CartesianGrid key="grid" {...GRID_PROPS} />,
@@ -755,9 +789,7 @@ export function MetricChart({
     />,
   ];
 
-  if (thresholdLine !== null) {
-    chrome.push(thresholdLine);
-  }
+  chrome.push(...thresholdLines);
 
   // `connectNulls={false}` is what makes a gap visible; `isAnimationActive`
   // stays off because the design layer animates state changes, not data

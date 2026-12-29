@@ -4,7 +4,7 @@
 plan 0.7.3 publishes for the control plane's own state and for the dashboard's push
 channel:
 
-* ``GET /api/v1/system/health`` (viewer+) reports each dependency and each background loop
+* ``GET /api/v1/system/health`` (viewer+) reports each dependency and each background job
   separately — ``database``, ``influx``, ``agent_channels``, ``workers`` and
   ``static_bundle`` — and answers ``200`` whenever the request itself succeeds;
 * ``GET /api/v1/settings/channels`` (admin+) reports whether the email and Slack channels
@@ -31,14 +31,21 @@ The decisions a reader would otherwise reasonably take the other way:
   caller's id and nothing else — not the value, not the params, not the request body — and
   the socket's reader logs a rejected message with fixed text, never the text a client
   sent.
-* **Health mirrors ``GET /healthz`` without importing ``app.main``.** ``app.main`` imports
-  this module to mount it, so importing ``app.main`` back would close a cycle at import
-  time. Both endpoints build the same five components from the same probes — the database
-  check, the InfluxDB ping plus bootstrap state, the agent registry's connection count, the
-  scheduler's per-job outcome and the fixed dashboard directory — and only the readiness
-  rule differs: ``/healthz`` answers ``503`` when PostgreSQL is unreachable because it
-  gates the container, while this endpoint is a report for a signed-in caller and always
-  answers ``200``.
+* **Health mirrors ``GET /healthz`` without importing ``app.main``, and its behaviour during
+  a PostgreSQL outage differs because this route authenticates.** ``app.main`` imports this
+  module to mount it, so importing ``app.main`` back would close a cycle at import time.
+  Both endpoints build the same five components from the same probes — the database check,
+  the InfluxDB ping plus bootstrap state, the agent registry's connection count, the job
+  outcomes :func:`app.workers.scheduler.status` reports for the eight scheduled loops and
+  the ``notifications`` dispatcher job, and the fixed dashboard directory. The readiness
+  rule is ``/healthz``'s alone: it needs no sign-in and answers ``503`` when PostgreSQL is
+  unreachable because it gates the container. This endpoint never answers ``503``; when it
+  is reached and its own database probe finds the store unreachable it answers ``200`` with
+  ``database.ok = False``, so the dashboard renders that component's state instead of an
+  error page. A PostgreSQL outage that stops the caller's user row from being read never
+  reaches the handler — the authentication dependency
+  (:func:`app.api.deps.get_current_user`) fails first and the request answers ``500`` with
+  the uniform error envelope's ``internal_error``.
 * **The stream socket sends no application-level ping frame.** The 25-second heartbeat of
   plan 0.7.3 is the ASGI server's protocol-level ping, which uvicorn sends without this
   handler doing anything; ``SERVER_PING_INTERVAL_SECONDS`` bounds only the writer's idle
@@ -201,19 +208,27 @@ async def _influx_reachable() -> bool:
     responses=_error_responses(401, 403),
 )
 async def system_health(_user: ViewerDep) -> HealthReport:
-    """Report every dependency and background loop separately, always answering ``200``.
+    """Report every dependency and background job separately, answering ``200`` when reached.
 
     This is the report ``GET /healthz`` builds, for a signed-in caller: the same five
-    components from the same probes, assembled without importing ``app.main``. Only the
-    readiness rule differs — ``/healthz`` gates a container and answers ``503`` when
-    PostgreSQL is unreachable, while this endpoint is a read and answers ``200`` with
-    ``database.ok = False`` so the dashboard renders the outage instead of an error page.
+    components from the same probes, assembled without importing ``app.main``. The
+    readiness rule belongs to ``/healthz`` alone — it needs no sign-in and answers ``503``
+    when PostgreSQL is unreachable, which is what fails the container's healthcheck. This
+    endpoint never answers ``503``: when it is reached and its own database probe reports
+    the store unreachable it answers ``200`` with ``database.ok = False``, so the dashboard
+    renders that component's state instead of an error page. A PostgreSQL outage that stops
+    the caller's user row from being read never reaches this handler, because the
+    authentication dependency fails first and the request answers ``500`` with the uniform
+    error envelope's ``internal_error``.
 
     The two store probes are independent and each bounded at two seconds, so they run
     together: one stalled store costs the answer two seconds rather than four. The worker
     component is ``ok`` only when no job's ``last_error`` is set, and its ``detail`` names
-    the failing jobs (plan 0.7.4). No detail or job text carries a DSN, a URL or a token:
-    the fixed strings above and the redacted job errors are the whole vocabulary.
+    the failing jobs (plan 0.7.4); its ``jobs`` list holds the eight scheduled loops plus
+    the ``notifications`` dispatcher job, composed by
+    :func:`app.workers.scheduler.status` from the dispatcher's own health report. No detail
+    or job text carries a DSN, a URL or a token: the fixed strings above and the redacted
+    job errors are the whole vocabulary.
     """
     database_ok, influx_ok = await asyncio.gather(db_session.check_database(), _influx_reachable())
     channels = hub_registry.stats()

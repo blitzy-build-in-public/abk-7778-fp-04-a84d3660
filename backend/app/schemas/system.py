@@ -40,19 +40,25 @@ _RelayAddress = Annotated[str, AfterValidator(validate_email_address)]
 
 
 class WorkerStatus(BaseModel):
-    """Last outcome of one background loop, as ``GET /api/v1/system/health`` reports it.
+    """Last outcome of one background job, as ``GET /api/v1/system/health`` reports it.
 
-    ``job`` is the scheduler's job name — ``liveness``, ``evaluation``, ``topology``,
-    ``log_partitions``, ``retention``, ``influx_tasks``, ``agent_channels`` or
-    ``housekeeping`` (plan 0.7.4). The dashboard
-    contract names the field ``job`` (``frontend/src/api/types.ts``), so that is what
-    the wire carries; ``name`` is accepted as an input alias so code that speaks of a
+    ``job`` is the job's name — the scheduler's eight loops ``liveness``, ``evaluation``,
+    ``topology``, ``log_partitions``, ``retention``, ``influx_tasks``, ``agent_channels``
+    and ``housekeeping``, or ``notifications`` for the continuous notification dispatcher
+    that :func:`app.workers.scheduler.status` publishes beside them (plan 0.7.4). The
+    dashboard contract names the field ``job`` (``frontend/src/api/types.ts``), so that is
+    what the wire carries; ``name`` is accepted as an input alias so code that speaks of a
     job's name validates against the same model.
 
-    ``last_error`` is the last failure text with credentials already redacted by the
-    redaction filter in :mod:`app.settings`, so a worker that failed against a
-    credential-bearing URL shows the reason and never the credential.
-    ``app.workers.scheduler.status()`` returns ``list[WorkerStatus]``.
+    ``last_run_at`` is the last successful tick of a periodic loop. For ``notifications``,
+    which is a queue consumer with no tick, it is the dispatcher's most recent failure
+    time and stays ``None`` until the first delivery failure. ``last_error`` is the last
+    failure text with credentials already redacted by the redaction filter in
+    :mod:`app.settings`, so a worker that failed against a credential-bearing URL shows
+    the reason and never the credential; for ``notifications`` it is the dispatcher's
+    detail sentence, naming every problem found (a channel with no running worker, an open
+    circuit breaker, a failed delivery). ``app.workers.scheduler.status()`` returns
+    ``list[WorkerStatus]``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -69,6 +75,9 @@ class WorkersHealth(HealthComponent):
     0.7.4 requires every background job's failure to be visible in the same response.
     This subclass is both: ``ok`` is ``False`` whenever any job's ``last_error`` is set,
     ``detail`` says in a sentence what is wrong, and ``jobs`` names the job that failed.
+    ``jobs`` carries the eight scheduled loops and the ``notifications`` dispatcher job,
+    so a dispatcher that is not running, an open circuit breaker or a failed delivery
+    marks this component ``ok=False`` with ``failing jobs: notifications`` in ``detail``.
     Unknown keys are forbidden through :class:`HealthComponent`'s closed configuration.
     """
 
@@ -92,8 +101,9 @@ class HealthReport(BaseModel):
       task is missing.
     - ``agent_channels``: the control-channel registry; ``detail`` may carry a count
       such as ``"3 connected"``.
-    - ``workers``: the background loops, ``ok=False`` when any job's ``last_error`` is
-      set, with the per-job detail in ``jobs``.
+    - ``workers``: the background loops and the ``notifications`` dispatcher,
+      ``ok=False`` when any job's ``last_error`` is set, with the per-job detail in
+      ``jobs``.
     - ``static_bundle``: whether the built dashboard was found at the fixed
       ``/app/static`` path.
 

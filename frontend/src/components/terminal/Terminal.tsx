@@ -78,7 +78,7 @@ export type TerminalState = 'connecting' | 'open' | 'reconnecting' | 'closed';
  */
 export type TerminalCloseReason =
   | 'exit' // the PTY process ended (server `exit` frame)
-  | 'host_restarted' // close code 1001, or a server `closed` frame with that reason
+  | 'host_restarted' // close code 1001, or a server `closed` frame with reason `host_restarted` or `agent_restarted`
   | 'session_expired' // close code 4408, or the local idle watchdog
   | 'auth_error' // close codes 4401 / 4403 - missing, expired, used or foreign ticket
   | 'connection_lost' // transient drop with no way back: spent ticket or exhausted retry budget
@@ -819,8 +819,15 @@ export function Terminal({
       if (session.disposed || session.closed) {
         return;
       }
+      // The server names an agent cancellation `agent_restarted` (plan 0.4.5: a
+      // host or agent restart is one end state) and closes with code 1001; it
+      // gets the host-restart presentation rather than the raw wire word.
       const mapped: TerminalCloseReason =
-        reason === 'host_restarted' || reason === 'session_expired' ? reason : 'closed';
+        reason === 'agent_restarted' || reason === 'host_restarted'
+          ? 'host_restarted'
+          : reason === 'session_expired'
+            ? 'session_expired'
+            : 'closed';
       resolveClosed(
         session,
         mapped,

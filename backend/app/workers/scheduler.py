@@ -13,6 +13,15 @@ the eight loops ``GET /api/v1/system/health`` publishes (``liveness``, ``evaluat
 ``topology``, ``log_partitions``, ``retention``, ``influx_tasks``, ``agent_channels``,
 ``housekeeping``) — the last two being the agent-channel sweep and the housekeeping tick.
 
+Plan 0.7.4's notification dispatcher is published beside them as the ninth job,
+``notifications``, from the report ``app.services.notifications.health()`` returns. It is
+not in :func:`default_jobs`: it is a continuous queue consumer rather than a tick loop,
+``app.services.notifications.start()`` owns its per-channel tasks, and the lifespan starts
+it only when PostgreSQL answered at startup (plan 0.7.4, plan 0.4.6). :func:`status`
+composes the two, so ``GET /healthz`` and ``GET /api/v1/system/health`` report the
+dispatcher's state — an enabled channel with no running worker, an open circuit breaker, a
+failed delivery — beside every periodic loop's last outcome.
+
 * ``liveness`` every :data:`app.workers.liveness.INTERVAL_SECONDS` (15 s), calling
   ``await app.workers.liveness.run()``: the host liveness sweep that marks a host
   ``degraded`` past 1.5 report intervals and ``down`` at three, opening and closing
@@ -100,7 +109,7 @@ from app.agent_hub import registry as hub_registry
 from app.influx import client as influx_client
 from app.schemas.system import WorkerStatus
 from app.security import tickets
-from app.services import actions
+from app.services import actions, notifications
 from app.settings import redact
 from app.workers import (
     evaluation,
@@ -121,6 +130,7 @@ __all__ = [
     "JOB_INFLUX_TASKS",
     "JOB_LIVENESS",
     "JOB_LOG_PARTITIONS",
+    "JOB_NOTIFICATIONS",
     "JOB_RETENTION",
     "JOB_TOPOLOGY",
     "Job",
@@ -153,9 +163,10 @@ HOUSEKEEPING_INTERVAL_SECONDS: Final[float] = 60.0
 INFLUX_TASKS_INTERVAL_SECONDS: Final[float] = 600.0
 
 #: Job names, spelled once: they are the ``WorkerStatus.job`` values the health
-#: endpoints report and the names a log line carries. The eight loop names are the ones
-#: ``app.schemas.system.WorkerStatus`` and ``docs/api.md`` publish in the ``workers.jobs``
-#: list.
+#: endpoints report and the names a log line carries. The eight loop names and
+#: ``notifications``, the continuous notification dispatcher :func:`status` publishes
+#: beside them, are the ones ``app.schemas.system.WorkerStatus`` and ``docs/api.md``
+#: list for the ``workers.jobs`` member.
 JOB_LIVENESS: Final[str] = "liveness"
 JOB_EVALUATION: Final[str] = "evaluation"
 JOB_TOPOLOGY: Final[str] = "topology"
@@ -164,6 +175,7 @@ JOB_RETENTION: Final[str] = "retention"
 JOB_INFLUX_TASKS: Final[str] = "influx_tasks"
 JOB_AGENT_CHANNELS: Final[str] = "agent_channels"
 JOB_HOUSEKEEPING: Final[str] = "housekeeping"
+JOB_NOTIFICATIONS: Final[str] = "notifications"
 
 #: How long :meth:`Scheduler.stop` waits for cancelled tasks before giving up on them.
 #: The lifespan shutdown has a 10-second SIGTERM budget shared by every close step
@@ -178,6 +190,19 @@ MAX_ERROR_CHARS: Final[int] = 300
 _ELLIPSIS: Final[str] = "\u2026"
 
 
+def _bounded(text: str) -> str:
+    """Return ``text`` cut to :data:`MAX_ERROR_CHARS` with an ellipsis when it is longer.
+
+    The one truncation rule for everything this module puts in a job's ``last_error``:
+    a failure rendered by :func:`_failure_text` and the dispatcher's own detail
+    sentence are both bounded here, so neither can grow a health answer past what an
+    operator reads.
+    """
+    if len(text) <= MAX_ERROR_CHARS:
+        return text
+    return text[: MAX_ERROR_CHARS - 1] + _ELLIPSIS
+
+
 def _failure_text(error: BaseException) -> str:
     """Return ``error`` as one redacted line for a log record and ``last_error``.
 
@@ -188,9 +213,7 @@ def _failure_text(error: BaseException) -> str:
     """
     message = redact(str(error)).strip()
     text = f"{type(error).__name__}: {message}" if message else type(error).__name__
-    if len(text) <= MAX_ERROR_CHARS:
-        return text
-    return text[: MAX_ERROR_CHARS - 1] + _ELLIPSIS
+    return _bounded(text)
 
 
 @dataclass
@@ -508,9 +531,51 @@ async def stop(budget_seconds: float = DEFAULT_STOP_TIMEOUT) -> None:
     await scheduler.stop(budget_seconds=budget_seconds)
 
 
+def _notification_dispatcher_status() -> WorkerStatus:
+    """Return the notification dispatcher's health as the ``notifications`` job.
+
+    The dispatcher is a continuous queue consumer rather than a tick loop, so it is
+    not one of :func:`default_jobs`: ``app.services.notifications.start`` owns its
+    per-channel tasks and the lifespan starts it only when PostgreSQL answered at
+    startup (plan 0.7.4, plan 0.4.6). Its report is mapped onto a ``WorkerStatus``
+    here so the dispatcher's failure is visible beside every loop's in both health
+    endpoints (plan 0.14.2).
+
+    ``last_error`` is the report's ``detail`` sentence when the report is not ``ok``,
+    because that one sentence names every problem the dispatcher found — an enabled
+    channel with no running worker, an open circuit breaker, a failed delivery — and
+    the dispatcher has already redacted it. ``last_run_at`` is ``last_failure_at``:
+    the dispatcher has no tick to stamp, so the field carries the most recent time
+    it went wrong and stays ``None`` until the first failure.
+
+    A probe that raises is recorded as the job's ``last_error`` rather than
+    propagated: a health endpoint that raises is worse than one that reports the
+    dispatcher degraded.
+    """
+    try:
+        report = notifications.health()
+    except Exception as error:
+        return WorkerStatus(
+            job=JOB_NOTIFICATIONS,
+            last_run_at=None,
+            last_error=_failure_text(error),
+        )
+    return WorkerStatus(
+        job=JOB_NOTIFICATIONS,
+        last_run_at=report.last_failure_at,
+        last_error=None if report.ok else _bounded(report.detail),
+    )
+
+
 def status() -> list[WorkerStatus]:
-    """Return the process-wide scheduler's jobs as ``WorkerStatus`` records."""
-    return scheduler.status()
+    """Return every background job the health endpoints publish, as ``WorkerStatus`` records.
+
+    The scheduler's registered loops come first, in registration order, and the
+    continuous notification dispatcher follows them: one composition point, so
+    ``GET /healthz`` and ``GET /api/v1/system/health`` cannot disagree about what the
+    backend is running (plan 0.7.4, plan 0.14.2).
+    """
+    return [*scheduler.status(), _notification_dispatcher_status()]
 
 
 def reset_scheduler() -> None:

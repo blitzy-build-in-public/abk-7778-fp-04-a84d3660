@@ -278,6 +278,42 @@ describe('MetricChart', () => {
     expect(container.textContent).not.toContain('90.0%');
   });
 
+  it('draws one line per finite thresholds entry, labelled from each entry', () => {
+    const { container } = renderChart({
+      thresholds: [
+        { value: 70, label: 'CPU warning > 70%' },
+        { value: Number.NaN, label: 'CPU ignored' },
+        { value: 85, label: 'CPU critical > 85%' },
+      ],
+    });
+
+    // A second rule on the same metric keeps its own line; a non-finite entry
+    // draws none rather than a line at zero.
+    expect(referenceLines(container)).toHaveLength(2);
+    expect(thresholdLabels(container)).toEqual(['CPU warning > 70%', 'CPU critical > 85%']);
+  });
+
+  it('labels a thresholds entry without a label with the value formatted in the unit', () => {
+    const { container } = renderChart({ thresholds: [{ value: 85 }] });
+
+    expect(referenceLines(container)).toHaveLength(1);
+    expect(thresholdLabels(container)).toEqual(['85.0%']);
+  });
+
+  it('draws the threshold line beside every thresholds entry when both are supplied', () => {
+    const { container } = renderChart({
+      threshold: 90,
+      thresholdLabel: 'CPU rule',
+      thresholds: [
+        { value: 70, label: 'CPU warning > 70%' },
+        { value: 85, label: 'CPU critical > 85%' },
+      ],
+    });
+
+    expect(referenceLines(container)).toHaveLength(3);
+    expect(thresholdLabels(container)).toEqual(['CPU rule', 'CPU warning > 70%', 'CPU critical > 85%']);
+  });
+
   it.each(EMPTY_WINDOW_CASES)(
     'says the window is empty for $name and draws no axis and no series',
     ({ props }) => {

@@ -1,6 +1,6 @@
 /**
  * MetricsTab — the four metric families of one host, each chart drawn against
- * the alert threshold of the rule that judges it (plan 0.6.2, 0.6.4 gap 1,
+ * the alert thresholds of the rules that judge it (plan 0.6.2, 0.6.4 gap 1,
  * 0.7.5, 0.10.2 feature 1).
  *
  * The tab is the `metrics` child route of `/hosts/:id`. It reads CPU, memory,
@@ -13,12 +13,12 @@
  *   (`raw` up to 6 h, `5m` up to 30 d, `1h` beyond). The feedback is
  *   display-only — `useMetricRange` never derives the window from the
  *   resolution — so it cannot refetch or loop.
- * - **The threshold belongs to the rule, not to this file (plan 0.4.6, 0.6.4
- *   gap 1).** `effectiveThreshold` reads the same `alert_rules` row the
- *   evaluator reads, honouring this host's override, and hands its value to
- *   `MetricChart`, which draws it as a `ReferenceLine`. A family with no rule,
- *   a disabled rule or a rule that has not loaded yet draws no line: no default
- *   threshold is invented here.
+ * - **The thresholds belong to the rules, not to this file (plan 0.4.6, 0.6.4
+ *   gap 1).** `effectiveThresholds` reads every `alert_rules` row the evaluator
+ *   reads for a metric family, honouring this host's override on each, and
+ *   hands them all to `MetricChart`, which draws one `ReferenceLine` per rule.
+ *   A family with no rule, a disabled rule or a rule that has not loaded yet
+ *   draws no line: no default threshold is invented here.
  * - **An empty window says so (plan 0.7.5, N3).** `MetricChart` renders its own
  *   `StateMessage` when a window holds no finite sample, so the tab draws no
  *   empty axis and stacks no second empty state on top of it; a failed read is
@@ -125,10 +125,10 @@ const EM_DASH = '—';
 const PERCENT_DOMAIN: [number, number] = [0, 100];
 
 /* ============================================================================
- * Threshold lookup — the rule row the evaluator reads
+ * Threshold lookup — the rule rows the evaluator reads
  * ========================================================================== */
 
-/** The threshold one host is judged by, with the comparison and its line label. */
+/** One threshold a host is judged by, with the comparison and its line label. */
 interface ThresholdInfo {
   readonly value: number;
   readonly comparison: 'gt' | 'lt';
@@ -136,65 +136,80 @@ interface ThresholdInfo {
 }
 
 /**
- * The threshold this host is judged by, read from the same `alert_rules` row
- * the evaluator reads rather than from a constant in this file (plan 0.4.6,
- * 0.6.4 gap 1). A constant would keep drawing 90% after an operator changed
- * the rule, and the operator would be reading a chart the pager no longer
- * agrees with.
+ * Every threshold this host is judged by for one metric family, read from the
+ * same `alert_rules` rows the evaluator reads rather than from a constant in
+ * this file (plan 0.4.6, 0.6.4 gap 1). A constant would keep drawing 90% after
+ * an operator changed the rule, and the operator would be reading a chart the
+ * pager no longer agrees with.
+ *
+ * Every rule of the family enabled for this host is returned, not only the
+ * first. `alert_rules` constrains `name` alone, so a 70% warning beside an 85%
+ * critical are two rows; taking the first would leave the second rule's line
+ * undrawn and let the API's id order decide which threshold an operator sees.
  *
  * Override precedence is the evaluator's: a row in `alert_rule_overrides` for
  * this host replaces `threshold` and `enabled`, and a null override field means
  * "inherit", which is why each falls back with `??` rather than by truthiness.
  * A disabled rule, an `absent` rule (which compares presence, not a number) or
- * a rule set that has not arrived yields `null`, and then no `ReferenceLine` is
- * drawn.
+ * a rule whose effective threshold is not a finite number is skipped, and a
+ * rule set that has not arrived yields no thresholds and so draws no line. The
+ * result is sorted ascending by threshold value so the drawn order comes from
+ * the values rather than the API's order, with equal values keeping rule order.
  */
-function effectiveThreshold(
+function effectiveThresholds(
   ruleSet: readonly AlertRuleWithOverrides[] | undefined,
   hostId: string,
   metric: AlertMetric,
-): ThresholdInfo | null {
+): ThresholdInfo[] {
   if (ruleSet === undefined) {
-    return null;
+    return [];
   }
-  const entry = ruleSet.find((candidate) => candidate.rule.metric === metric);
-  if (entry === undefined) {
-    return null;
-  }
+  const thresholds: ThresholdInfo[] = [];
+  for (const entry of ruleSet) {
+    if (entry.rule.metric !== metric) {
+      continue;
+    }
+    const override = entry.overrides.find((candidate) => candidate.host_id === hostId);
+    const enabled = override?.enabled ?? entry.rule.enabled;
+    if (!enabled) {
+      continue;
+    }
+    if (entry.rule.comparison === 'absent') {
+      continue;
+    }
 
-  const override = entry.overrides.find((candidate) => candidate.host_id === hostId);
-  const enabled = override?.enabled ?? entry.rule.enabled;
-  if (!enabled) {
-    return null;
-  }
-  if (entry.rule.comparison === 'absent') {
-    return null;
-  }
+    const value = override?.threshold ?? entry.rule.threshold;
+    if (value === null || !Number.isFinite(value)) {
+      continue;
+    }
 
-  const value = override?.threshold ?? entry.rule.threshold;
-  if (value === null || !Number.isFinite(value)) {
-    return null;
+    const comparison = entry.rule.comparison === 'lt' ? 'lt' : 'gt';
+    const operator = comparison === 'lt' ? '<' : '>';
+    thresholds.push({
+      value,
+      comparison,
+      label: `${entry.rule.name} ${operator} ${value}${entry.rule.unit}`,
+    });
   }
-
-  const comparison = entry.rule.comparison === 'lt' ? 'lt' : 'gt';
-  const operator = comparison === 'lt' ? '<' : '>';
-  return {
-    value,
-    comparison,
-    label: `${entry.rule.name} ${operator} ${value}${entry.rule.unit}`,
-  };
+  // `Array.prototype.sort` is stable, so two rules sharing a threshold value
+  // keep their rule order instead of swapping between renders.
+  thresholds.sort((left, right) => left.value - right.value);
+  return thresholds;
 }
 
 /**
- * Whether an observed value breaches a threshold, using the evaluator's own
- * comparison (plan 0.4.6): `gt` fires above the threshold, `lt` below it, and
- * equality never breaches.
+ * Whether an observed value breaches any of a family's thresholds, using the
+ * evaluator's own comparison for each (plan 0.4.6): `gt` fires above the
+ * threshold, `lt` below it, and equality never breaches. A value over one
+ * rule's threshold is over the line whichever rule drew it.
  */
-function breachesThreshold(value: number | null, threshold: ThresholdInfo | null): boolean {
-  if (value === null || threshold === null) {
+function breachesThreshold(value: number | null, thresholds: readonly ThresholdInfo[]): boolean {
+  if (value === null) {
     return false;
   }
-  return threshold.comparison === 'lt' ? value < threshold.value : value > threshold.value;
+  return thresholds.some((threshold) =>
+    threshold.comparison === 'lt' ? value < threshold.value : value > threshold.value,
+  );
 }
 
 /* ============================================================================
@@ -561,17 +576,17 @@ function errorState(error: ApiRequestError, onRetry: () => void): ReactElement {
 
 /**
  * The filesystem breakdown below the disk chart: the newest reading of every
- * mount, with the two marks the plan gives a row — a mount over the effective
- * threshold, and a `tmpfs` mount, which is stored but never alerted (plan
- * 0.4.6). The table renders nothing when the window returned no filesystem,
- * because the chart's empty state already explains the card.
+ * mount, with the two marks the plan gives a row — a mount over any of the
+ * effective thresholds, and a `tmpfs` mount, which is stored but never alerted
+ * (plan 0.4.6). The table renders nothing when the window returned no
+ * filesystem, because the chart's empty state already explains the card.
  */
 function DiskBreakdown({
   rows,
-  threshold,
+  thresholds,
 }: {
   rows: readonly DiskMount[];
-  threshold: ThresholdInfo | null;
+  thresholds: readonly ThresholdInfo[];
 }): ReactElement | null {
   if (rows.length === 0) {
     return null;
@@ -590,7 +605,7 @@ function DiskBreakdown({
           <span>{formatMetricValue('%', row.usedPercent)}</span>
           {row.tmpfs ? (
             <StatusBadge tone="neutral" label="not alerted" />
-          ) : breachesThreshold(row.usedPercent, threshold) ? (
+          ) : breachesThreshold(row.usedPercent, thresholds) ? (
             <StatusBadge tone="warning" label="over threshold" />
           ) : null}
         </span>
@@ -626,7 +641,7 @@ function DiskBreakdown({
 
 /**
  * The Metrics tab: CPU, memory, disk and network for the host named in the
- * route, each chart drawn against the alert threshold of the rule that judges
+ * route, each chart drawn against the alert thresholds of the rules that judge
  * it, and the resolution the server chose named on every chart.
  */
 export function MetricsTab(): ReactElement {
@@ -651,7 +666,7 @@ export function MetricsTab(): ReactElement {
   const diskQuery = useHostMetrics(hostId, { family: 'disk', from, to, rangeKey: range });
   const netQuery = useHostMetrics(hostId, { family: 'net', from, to, rangeKey: range });
   // Rules and their per-host overrides arrive together, which is what lets this
-  // host's effective threshold be resolved here (plan 0.4.6).
+  // host's effective thresholds be resolved here (plan 0.4.6).
   const rulesQuery = useAlertRules({ enabled: hostId !== '' });
 
   const cpuResolution = cpuQuery.data?.resolution;
@@ -670,16 +685,16 @@ export function MetricsTab(): ReactElement {
   }
 
   const rules = rulesQuery.data;
-  const cpuThreshold = useMemo(
-    () => effectiveThreshold(rules, hostId, CPU_RULE_METRIC),
+  const cpuThresholds = useMemo(
+    () => effectiveThresholds(rules, hostId, CPU_RULE_METRIC),
     [rules, hostId],
   );
-  const memThreshold = useMemo(
-    () => effectiveThreshold(rules, hostId, MEM_RULE_METRIC),
+  const memThresholds = useMemo(
+    () => effectiveThresholds(rules, hostId, MEM_RULE_METRIC),
     [rules, hostId],
   );
-  const diskThreshold = useMemo(
-    () => effectiveThreshold(rules, hostId, DISK_RULE_METRIC),
+  const diskThresholds = useMemo(
+    () => effectiveThresholds(rules, hostId, DISK_RULE_METRIC),
     [rules, hostId],
   );
 
@@ -754,8 +769,7 @@ export function MetricsTab(): ReactElement {
                 series={cpuSeries}
                 unit="%"
                 yDomain={PERCENT_DOMAIN}
-                threshold={cpuThreshold?.value}
-                thresholdLabel={cpuThreshold?.label}
+                thresholds={cpuThresholds}
                 loading={cpuQuery.isLoading}
                 emptyMessage={EMPTY_WINDOW_MESSAGE}
                 resolutionLabel={resolutionLabel}
@@ -779,8 +793,7 @@ export function MetricsTab(): ReactElement {
                 series={memSeries}
                 unit="%"
                 yDomain={PERCENT_DOMAIN}
-                threshold={memThreshold?.value}
-                thresholdLabel={memThreshold?.label}
+                thresholds={memThresholds}
                 loading={memQuery.isLoading}
                 emptyMessage={EMPTY_WINDOW_MESSAGE}
                 resolutionLabel={resolutionLabel}
@@ -821,15 +834,14 @@ export function MetricsTab(): ReactElement {
                     yDomain={PERCENT_DOMAIN}
                     // A `tmpfs` mount is stored but never evaluated (plan 0.4.6),
                     // so its chart carries no threshold to suggest otherwise.
-                    threshold={mount.tmpfs ? undefined : diskThreshold?.value}
-                    thresholdLabel={mount.tmpfs ? undefined : diskThreshold?.label}
+                    thresholds={mount.tmpfs ? undefined : diskThresholds}
                     loading={diskQuery.isLoading}
                     emptyMessage={EMPTY_WINDOW_MESSAGE}
                     resolutionLabel={resolutionLabel}
                   />
                 ))
               )}
-              <DiskBreakdown rows={diskMounts} threshold={diskThreshold} />
+              <DiskBreakdown rows={diskMounts} thresholds={diskThresholds} />
             </>
           )}
         </div>

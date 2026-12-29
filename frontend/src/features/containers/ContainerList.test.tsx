@@ -9,6 +9,10 @@
  * the defect pinned here was the pull card's note reading "The host's agent is
  * not connected" beside a panel that said the daemon could not be reached.
  *
+ * The table's scroll region is pinned the same way: `Table` owns the focusable
+ * horizontal scroller, so this screen adds none of its own and the region's
+ * focus ring is never clipped by a wrapper above it.
+ *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub through
  * `test/render.tsx` and renders through `renderWithProviders`, so no query
  * cache, no route entry and no handler table outlives it; the auth store the
@@ -54,6 +58,13 @@ const CONTAINER: Container = {
   ports: [],
   labels: {},
 };
+
+/**
+ * The caption the inventory table carries, and the accessible name the
+ * primitive's scroll region takes from it (`Table.tsx`).
+ */
+const TABLE_CAPTION = 'Containers on this host';
+const SCROLL_REGION_NAME = `Scrollable table: ${TABLE_CAPTION}`;
 
 /**
  * The two causes, as the panel above the table states them and as the pull
@@ -121,6 +132,18 @@ function installStub(inventory: () => StubResponse): FetchStub {
   });
   stub.install();
   return stub;
+}
+
+/**
+ * Every element between `element` and the render root that holds it, the root
+ * itself excluded: the boxes a screen could have wrapped around the region.
+ */
+function ancestorsBetween(element: HTMLElement, root: HTMLElement): HTMLElement[] {
+  const ancestors: HTMLElement[] = [];
+  for (let node = element.parentElement; node !== null && node !== root; node = node.parentElement) {
+    ancestors.push(node);
+  }
+  return ancestors;
 }
 
 beforeEach(() => {
@@ -192,5 +215,41 @@ describe('ContainerList: the pull card states the cause the panel states', () =>
     expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeEnabled();
     expect(screen.queryByText(AGENT_OFFLINE_PULL_REASON)).toBeNull();
     expect(screen.queryByText(DAEMON_UNREACHABLE_PULL_REASON)).toBeNull();
+  });
+});
+
+/* ============================================================================
+ * Scroll region: the table primitive owns the only one
+ * ========================================================================== */
+
+describe('ContainerList: the table primitive owns the only horizontal scroll region', () => {
+  it('leaves the sideways scrolling to the primitive region, with no wrapper above it', async () => {
+    installStub(() => ({ body: [CONTAINER] }));
+
+    const { container } = renderWithProviders(<ContainerList hostId={HOST_ID} />);
+    expect(await screen.findByText('fleetview-edge')).toBeInTheDocument();
+
+    // The primitive's region is the table's scroller: a tab stop named from the
+    // caption, and the box the `<table>` itself sits in.
+    const region = screen.getByRole('region', { name: SCROLL_REGION_NAME });
+    expect(region).toHaveAttribute('tabindex', '0');
+    expect(region.style.overflowX).toBe('auto');
+    expect(region.contains(screen.getByRole('table'))).toBe(true);
+
+    // It is the only element on the screen that scrolls sideways. A wrapper of
+    // the screen's own would be a second scroll container, nesting the region
+    // inside it.
+    const scrollers = Array.from(container.querySelectorAll<HTMLElement>('*')).filter(
+      (element) => element.style.overflowX === 'auto',
+    );
+    expect(scrollers).toHaveLength(1);
+    expect(scrollers[0]).toBe(region);
+
+    // No ancestor of the region, up to the rendered root, scrolls sideways by
+    // any other means: such a box clips the region's focus ring away.
+    const ancestorOverflow = ancestorsBetween(region, container).map(
+      (ancestor) => window.getComputedStyle(ancestor).overflowX,
+    );
+    expect(ancestorOverflow).not.toContain('auto');
   });
 });

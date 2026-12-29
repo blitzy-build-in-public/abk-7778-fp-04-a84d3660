@@ -365,9 +365,10 @@ interface ClosedFrameCase {
   readonly text: string;
 }
 
-/** Server `closed` frames: the two named reasons, and any other rendered verbatim. */
+/** Server `closed` frames: the named reasons, and any other rendered verbatim. */
 const CLOSED_FRAME_CASES: readonly ClosedFrameCase[] = [
   { reason: 'host_restarted', expected: 'host_restarted', text: 'Disconnected - host restarted.' },
+  { reason: 'agent_restarted', expected: 'host_restarted', text: 'Disconnected - host restarted.' },
   { reason: 'session_expired', expected: 'session_expired', text: 'Session expired.' },
   { reason: 'kernel panic', expected: 'closed', text: 'Disconnected - kernel panic.' },
   { reason: '', expected: 'closed', text: 'Disconnected - connection closed.' },

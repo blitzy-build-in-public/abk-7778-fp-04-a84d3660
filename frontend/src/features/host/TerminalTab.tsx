@@ -22,6 +22,11 @@
  *   sends SIGHUP and the audit row closes (plan 0.4.3, 0.4.5). Unmounting the
  *   tab does the same; an orphan the browser never reached is reaped by the
  *   agent within 30 s, so there is no DELETE endpoint to call.
+ * - The panel is keyed on the host id, so moving to another host on the
+ *   `/hosts/:id/terminal` route unmounts the old panel — closing its socket and
+ *   PTY — instead of keeping one host's live session under another host's
+ *   header. Isolation is structural: a session belongs to the host it was
+ *   opened on (plan 0.4.5).
  *
  * Every colour, length, radius and font value below is a `theme.ts` token and
  * every control is a `Button` primitive (plan 0.6.5).
@@ -340,10 +345,13 @@ const HINT_STYLE: CSSProperties = {
  * One host's terminal session: create it, hold it, end it.
  *
  * Mounted only inside the operator `RoleGate`, so every request this panel can
- * make is one the signed-in role is allowed to request. Unmounting the panel
- * sends no request of its own: `Terminal`'s cleanup closes the socket, and a
- * session whose socket was never joined is reaped by the agent within 30 s
- * (plan 0.4.5).
+ * make is one the signed-in role is allowed to request. Its route entry renders
+ * it with `key={hostId}`, so a change of host unmounts this instance — state,
+ * live session and socket alike — and mounts a fresh idle panel for the new
+ * host rather than carrying one host's PTY under another host's header (plan
+ * 0.4.5). Unmounting the panel sends no request of its own: `Terminal`'s
+ * cleanup closes the socket, and a session whose socket was never joined is
+ * reaped by the agent within 30 s (plan 0.4.5).
  */
 function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactElement {
   const [phase, setPhase] = useState<Phase>('idle');
@@ -519,6 +527,10 @@ function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactEleme
  * shell anywhere, so it says so; every other visitor is gated on the operator
  * role, which renders the reason a viewer cannot open a shell rather than a
  * control that would fail (plan 0.4.3, 0.7.3).
+ *
+ * The panel is keyed on the host id: a route-param change re-renders this
+ * element with the same type at the same position, so without the key React
+ * would keep the previous host's panel and its live session (plan 0.4.5).
  */
 export function TerminalTab(): ReactElement {
   const { id } = useParams<{ id: string }>();
@@ -529,7 +541,7 @@ export function TerminalTab(): ReactElement {
 
   return (
     <RoleGate required="operator">
-      <TerminalSessionPanel hostId={id} />
+      <TerminalSessionPanel key={id} hostId={id} />
     </RoleGate>
   );
 }

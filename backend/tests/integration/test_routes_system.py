@@ -59,7 +59,9 @@ from app.schemas.common import AppError, ErrorCode
 from app.security import jwt as jwt_module
 from app.security.jwt import create_access_token
 from app.security.tickets import TicketResource, params_digest, reset_tickets, tickets
-from app.services import realtime
+from app.services import notifications, realtime
+from app.services.notifications import NotificationHealth
+from app.workers.scheduler import JOB_NOTIFICATIONS
 
 pytestmark = pytest.mark.integration
 
@@ -264,6 +266,17 @@ async def test_health_probes_the_real_database_and_reports_a_degraded_store(
     """A viewer reads all five components; PostgreSQL answers and the store is unavailable."""
     monkeypatch.setattr(db_session, "get_engine", lambda: database.engine)
     monkeypatch.setattr(influx_client, "get_influx", lambda: _FakeInflux())
+    monkeypatch.setattr(
+        notifications,
+        "health",
+        lambda: NotificationHealth(
+            ok=True,
+            detail="email notification dispatcher running",
+            last_failure_at=None,
+            last_error=None,
+            channels={},
+        ),
+    )
     monkeypatch.setattr(routes_system, "STATIC_DIR", tmp_path)
     app = _build_app(database)
 
@@ -287,6 +300,7 @@ async def test_health_probes_the_real_database_and_reports_a_degraded_store(
     assert body["workers"]["detail"] is None
     for job in body["workers"]["jobs"]:
         assert set(job) == {"job", "last_run_at", "last_error"}
+    assert body["workers"]["jobs"][-1]["job"] == JOB_NOTIFICATIONS
     assert body["static_bundle"] == {"ok": True, "detail": None}
 
 

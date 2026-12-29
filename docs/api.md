@@ -276,12 +276,19 @@ accepted again once the host is re-enabled.
 `HealthComponent & { jobs: WorkerStatus[] }`) is a `HealthComponent` whose `ok` is `false`
 whenever any job's `last_error` is set, plus `jobs: WorkerStatus[]` — additive to the
 plan's literal shape, see [Additive contract members](#additive-contract-members). Each
-`WorkerStatus` is `{job, last_run_at, last_error}`: `job` is the scheduler's job name
-(`liveness`, `evaluation`, `topology`, `log_partitions`, `retention`, `influx_tasks`,
-`agent_channels`, `housekeeping`),
-`last_run_at` is `UtcDatetime | null` and `last_error` is the last failure text with
-credentials already redacted. `name` is accepted as a validation alias for `job`; the
-wire always carries `job`.
+`WorkerStatus` is `{job, last_run_at, last_error}`: `job` is the job name — the eight
+scheduled loops `liveness`, `evaluation`, `topology`, `log_partitions`, `retention`,
+`influx_tasks`, `agent_channels`, `housekeeping`, followed by `notifications` for the
+continuous notification dispatcher that `app.workers.scheduler.status()` publishes beside
+them from `app.services.notifications.health()`. For a loop, `last_run_at` is its last
+successful tick and `last_error` its last failure text with credentials already redacted.
+For `notifications`, which is a queue consumer with no tick, `last_run_at` is the
+dispatcher's most recent failure time (`null` until the first failure) and `last_error` is
+the report's `detail` sentence whenever the report is not `ok` — it names an enabled
+channel with no running worker, an open circuit breaker and a failed delivery — so a
+dispatcher failure turns `workers.ok` `false` with `failing jobs: notifications` in
+`detail` (§0.14.2). `name` is accepted as a validation alias for `job`; the wire always
+carries `job`.
 
 `GET /api/v1/settings/channels` answers `ChannelStatus`
 (`app.schemas.system.ChannelStatus`; TS `ChannelStatus`):
@@ -615,7 +622,7 @@ mirror).
 | 7 | `SlaReportResponse.window` | required closed `SlaWindow` `{from, to}` of `UtcDatetime` | `app.schemas.reports.SlaWindow` · TS `SlaWindow` | Additive to the plan's `{per_host, fleet, incidents}`. Echoes the window exactly as the server resolved it, so a relative request is answered with concrete instants the client can display and re-request; a report that named no window is rejected rather than serialised as an empty object |
 | 8 | `SlaReportResponse.target` | number, default `99.9` | `app.schemas.reports.SlaReportResponse` · TS `SlaReportResponse` | Additive to the plan's report shape. Echoes the `target` the request named (the endpoint's own query parameter); `hosts_below_target` and each host row's `meets_target` are judged against it |
 | 9 | `TopologyResponse.stale` | boolean, default `false` | `app.schemas.topology.TopologyResponse` · TS `TopologySnapshot` | Additive to the plan's `{nodes, links, generated_at}`. True when the 30-second refresh failed and the previous in-memory snapshot is being served, so the screen says so instead of showing an empty fleet (§0.7.4). Distinct from `TopologyNode.stale`, which marks one host that stopped reporting |
-| 10 | `WorkersHealth.jobs` | `WorkerStatus[]`, default `[]`; each `{job, last_run_at, last_error}` | `app.schemas.system.WorkersHealth` · TS `WorkersHealth` | Additive to the plan's `workers` component. Every background loop's last outcome, so every job's failure is visible in `GET /api/v1/system/health` (§0.7.4, §0.14.2). `workers.ok` is `false` whenever any job's `last_error` is set. The field is `job` on the wire; `name` is accepted as a validation alias |
+| 10 | `WorkersHealth.jobs` | `WorkerStatus[]`, default `[]`; each `{job, last_run_at, last_error}` | `app.schemas.system.WorkersHealth` · TS `WorkersHealth` | Additive to the plan's `workers` component. Every background job's last outcome — the eight scheduled loops plus the `notifications` dispatcher job — so every job's failure is visible in `GET /api/v1/system/health` (§0.7.4, §0.14.2). `workers.ok` is `false` whenever any job's `last_error` is set. For `notifications`, `last_error` is the dispatcher's detail sentence when its report is not `ok` and `last_run_at` is its most recent failure time. The field is `job` on the wire; `name` is accepted as a validation alias |
 | 11 | `HostSummary.labels` | `Record<string, string>` | TS `HostSummary` · `models.py` `HostLabel` (`host_labels`) | The column contract's only home for host labels; omitted from the plan's literal fleet-list row. The host scope selector, the label chips and the `?label=` filter all read this one table |
 | 12 | `HostSummary.agent_version` | `string \| null` | TS `HostSummary` · `models.py` `Host.agent_version` | `hosts.agent_version` in the column contract, reported in every agent report (§0.4.2); omitted from the plan's literal fleet-list row. Shows the agent build each host runs |
 | 13 | `DeploymentTarget.compose_file` | `string \| null` | TS `DeploymentTarget` · `models.py` `DeploymentTarget.compose_file` | `deployment_targets.compose_file` in the column contract; omitted from the plan's literal target list. The file the compose restart argv names: `docker compose -f <compose_file> up -d --no-deps <service>` (§0.4.3). `DeploymentTargetCreateRequest.compose_file` is optional |
@@ -642,7 +649,12 @@ mirror).
   `WorkersHealth` — a bare `HealthComponent` is rejected by `HealthReport`, which is how
   the jobs list is kept from being dropped. `WorkerStatus.last_error` is the last failure
   text after the settings redaction filter, so a worker that failed against a
-  credential-bearing URL shows the reason and never the credential.
+  credential-bearing URL shows the reason and never the credential. The `notifications`
+  job is composed in `app.workers.scheduler.status()` from
+  `app.services.notifications.health()`, so `GET /healthz` and
+  `GET /api/v1/system/health` publish the dispatcher's state from one call: the
+  dispatcher has no tick, so its `last_run_at` is the most recent failure time and its
+  `last_error` is the report's detail sentence when the report is not `ok`.
 - **`DeploymentCreateRequest.request_id` / `RollbackRequest.request_id`.** Idempotency
   rows live in `job_runs`; no request id is stored on the `deployments` row, and a
   rollback is its own `deployments` row with `kind='rollback'`.

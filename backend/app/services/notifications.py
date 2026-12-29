@@ -24,7 +24,10 @@ and a slow channel can never slow alert evaluation down.
   ``notification_state`` for ``(instance, channel)`` shows the instance still in
   the state the previous send reported and the rule's ``repeat_interval_seconds``
   has not elapsed since that send. ``notification_deliveries`` is the audit log
-  of attempts and carries no dedup decision.
+  of attempts and carries no dedup decision: a suppressed repeat increments the
+  state row's ``suppressed_count`` and writes no delivery row, because the
+  30-day retention window keys that table on ``sent_at`` and a row written with
+  no timestamp could never age out (plan 0.4.4).
 * **Secrets never leave the process.** The SMTP password and the Slack webhook
   URL come from :mod:`app.settings` and appear in no log line, no exception
   message and no stored error: the Slack adapter reports a status code or a
@@ -850,8 +853,12 @@ async def enqueue(
        warning and no row: the operator learns a channel is disabled from
        ``GET /settings/channels``, not from one failed row per alert.
     2. A repeat inside the rule's ``repeat_interval_seconds`` while the instance
-       is still in the state the last send reported is suppressed here — a
-       ``suppressed`` row, an incremented ``suppressed_count``, nothing queued.
+       is still in the state the last send reported is suppressed here — the
+       ``notification_state`` row's ``suppressed_count`` is incremented and no
+       delivery row is written, because ``notification_deliveries`` is the audit
+       log of attempts and a row with no ``sent_at`` could never age out of its
+       30-day retention window while the instance stays open for 400 days
+       (plan 0.4.4, 0.4.6).
     3. A silenced instance sends nothing: the overlay keeps the alert visible
        without notifying it (plan 0.4.6).
     4. Otherwise a ``queued`` row is flushed now and the job reaches the channel's
@@ -866,7 +873,7 @@ async def enqueue(
        after the commit rather than blocking the caller.
 
     The returned ids are the rows this call created, in the order the channels
-    were given.
+    were given; a suppressed repeat creates no row and so contributes no id.
     """
     settings = get_settings()
     moment = _as_utc(now) if now is not None else datetime.now(tz=UTC)
@@ -903,17 +910,14 @@ async def enqueue(
         recipient_label = _recipient_label(channel, recipients)
         state = await _find_state(session, read.id, channel)
         if state is not None and _suppresses(state, read, facts, moment):
+            # No delivery row is written: ``notification_deliveries`` is the
+            # per-attempt audit log (plan 0.4.6) and the 30-day retention window
+            # keys it on ``sent_at`` (plan 0.4.4), so a suppressed row written
+            # with ``sent_at`` NULL would never age and one never-resolving alert
+            # would accumulate a row per channel per evaluation until the
+            # instance is deleted at 400 days. The state row's counter records
+            # the suppression instead.
             state.suppressed_count = int(state.suppressed_count or 0) + 1
-            suppressed = NotificationDelivery(
-                instance_id=read.id,
-                channel=channel,
-                recipient=recipient_label,
-                status=DeliveryStatus.suppressed,
-                attempts=0,
-            )
-            session.add(suppressed)
-            await session.flush()
-            delivery_ids.append(suppressed.id)
             logger.info(
                 "repeat notification for instance %d on %s suppressed (count %d)",
                 read.id,
@@ -1400,17 +1404,16 @@ def _join_channels(channels: Sequence[str]) -> str:
 
 
 def health() -> NotificationHealth:
-    """Report the notification dispatcher's process state for ``GET /system/health``.
+    """Report the notification dispatcher's process state for the health endpoints.
 
     This is the producer for the ``notifications`` dispatcher job (plan 0.7.4,
-    plan 0.7.3): ``app/api/routes_system.py`` renders the job inside the
-    ``workers`` component, mapping this report onto a ``WorkerStatus`` —
-    ``last_error`` from :attr:`NotificationHealth.last_error` and ``last_run_at``
-    from :attr:`NotificationHealth.last_failure_at`, the most recent outcome the
-    dispatcher recorded (``None`` while nothing has failed) — and
-    :attr:`NotificationHealth.detail` onto the component's ``detail``.
-    ``app.workers.scheduler`` reports the same job from the same report, so both
-    surfaces show one truth.
+    plan 0.7.3): ``app.workers.scheduler`` composes this report into the
+    ``notifications`` ``WorkerStatus`` that its module-level ``status()`` feeds to
+    ``GET /healthz`` and ``GET /api/v1/system/health``. That mapping takes
+    ``last_run_at`` from :attr:`NotificationHealth.last_failure_at` (``None`` while
+    nothing has failed, because the dispatcher is a queue consumer with no tick to
+    stamp) and ``last_error`` from :attr:`NotificationHealth.detail` when ``ok`` is
+    ``False``, so the job's error text is the one sentence naming what is wrong.
 
     The call is synchronous, side-effect free and touches no store: it reads the
     process-wide state this module already holds — worker tasks, queues, circuit
@@ -1582,18 +1585,32 @@ async def _record_sent(job: DeliveryJob, attempts: int, latency_ms: int) -> None
     what makes a later state change send immediately. The channel's recorded
     failure is cleared here: a delivery that went out means the channel works
     again (plan 0.7.4).
+
+    A delivery row that has already vanished has no outcome left to record: the
+    alert instance was deleted while the send was in flight, and
+    ``notification_deliveries`` and ``notification_state`` both cascade from
+    ``alert_instances``, so the state row went with it and there is nothing to
+    create either. Carrying on would insert a ``notification_state`` row for an
+    instance that no longer exists, which the instance foreign key rejects at
+    commit; the send itself did succeed, so it is logged and nothing else.
     """
     sent_at = datetime.now(tz=UTC)
     _last_failures.pop(job.channel, None)
     try:
         async with session_scope() as session:
             row = await session.get(NotificationDelivery, job.delivery_id)
-            if row is not None:
-                row.status = DeliveryStatus.sent
-                row.attempts = attempts
-                row.sent_at = sent_at
-                row.latency_ms = latency_ms
-                row.error = None
+            if row is None:
+                logger.info(
+                    "notification delivery %d no longer exists (its alert instance was "
+                    "deleted); the sent outcome and notification state were not recorded",
+                    job.delivery_id,
+                )
+                return
+            row.status = DeliveryStatus.sent
+            row.attempts = attempts
+            row.sent_at = sent_at
+            row.latency_ms = latency_ms
+            row.error = None
             state = await _find_state(session, job.instance.id, job.channel)
             if state is None:
                 session.add(

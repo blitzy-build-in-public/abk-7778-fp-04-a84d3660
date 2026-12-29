@@ -19,6 +19,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,9 +48,10 @@ from app.main import (
 from app.schemas.common import AppError, ErrorCode
 from app.security.ratelimit import reset_limiter
 from app.services import notifications, uptime
+from app.services.notifications import NotificationHealth
 from app.settings import Settings
 from app.workers import scheduler as scheduler_module
-from app.workers.scheduler import Job, Scheduler
+from app.workers.scheduler import JOB_NOTIFICATIONS, Job, Scheduler
 
 # Assembled from parts so no credential-shaped literal sits in this file; these are
 # unit-test values, never deployed secrets.
@@ -230,6 +232,34 @@ def idle_scheduler(monkeypatch: pytest.MonkeyPatch) -> Scheduler:
     replacement = Scheduler([])
     monkeypatch.setattr(scheduler_module, "scheduler", replacement)
     return replacement
+
+
+def _dispatcher_report(
+    *,
+    ok: bool = True,
+    detail: str = "email notification dispatcher running",
+    last_failure_at: datetime | None = None,
+) -> NotificationHealth:
+    """Return the report ``notifications.health()`` builds, without reading process settings."""
+    return NotificationHealth(
+        ok=ok,
+        detail=detail,
+        last_failure_at=last_failure_at,
+        last_error=None if last_failure_at is None else "simulated delivery failure",
+        channels={},
+    )
+
+
+@pytest.fixture(autouse=True)
+def _healthy_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the notification dispatcher probe healthy so no test reads ``FLEETVIEW_*``.
+
+    Every ``/healthz`` request reaches ``app.services.notifications.health()`` through
+    ``app.workers.scheduler.status()``, and the real probe reads the process
+    configuration, which this unit suite has none of. A test that needs a degraded
+    dispatcher replaces ``notifications.health`` with its own report.
+    """
+    monkeypatch.setattr(notifications, "health", lambda: _dispatcher_report())
 
 
 @pytest.fixture
@@ -483,7 +513,9 @@ async def test_healthz_answers_503_when_postgres_is_unreachable(
     assert body["influx"] == {"ok": False, "detail": "storage_unavailable"}
     assert body["agent_channels"]["ok"] is True
     assert body["workers"]["ok"] is True
-    assert body["workers"]["jobs"] == []
+    assert body["workers"]["jobs"] == [
+        {"job": JOB_NOTIFICATIONS, "last_run_at": None, "last_error": None}
+    ]
     assert body["static_bundle"]["ok"] is False
 
 
@@ -571,6 +603,36 @@ async def test_healthz_surfaces_a_failing_job_and_never_raises(
     assert workers["ok"] is False
     assert workers["jobs"][0]["job"] == "topology"
     assert "topology refresh failed" in workers["jobs"][0]["last_error"]
+
+
+async def test_healthz_surfaces_a_degraded_notifications_dispatcher(
+    monkeypatch: pytest.MonkeyPatch, influx: _FakeInfluxStore, idle_scheduler: Scheduler
+) -> None:
+    """A dispatcher that is not running marks ``workers`` false with its own sentence."""
+    failed_at = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
+    detail = "email dispatcher is not running"
+
+    async def reachable() -> bool:
+        return True
+
+    monkeypatch.setattr(db_session, "check_database", reachable)
+    monkeypatch.setattr(
+        notifications,
+        "health",
+        lambda: _dispatcher_report(ok=False, detail=detail, last_failure_at=failed_at),
+    )
+
+    response = await _request(_app(), "GET", HEALTHZ_PATH)
+
+    assert response.status_code == 200
+    workers = response.json()["workers"]
+    assert workers["ok"] is False
+    assert workers["detail"] == f"failing jobs: {JOB_NOTIFICATIONS}"
+    assert len(workers["jobs"]) == 1
+    job = workers["jobs"][0]
+    assert job["job"] == JOB_NOTIFICATIONS
+    assert job["last_error"] == detail
+    assert datetime.fromisoformat(job["last_run_at"].replace("Z", "+00:00")) == failed_at
 
 
 async def test_healthz_never_carries_a_credential_in_any_detail(

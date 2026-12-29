@@ -251,7 +251,11 @@ metric `number | null` before the first report.
 
 `POST /api/v1/hosts` answers `{host, agent_token}` and `POST /api/v1/hosts/{id}/token`
 answers `{agent_token}`. The token is 32 random bytes and is returned exactly once: the
-backend stores its argon2id hash and last four characters only.
+backend stores its argon2id hash and last four characters only. `PATCH /api/v1/hosts/{id}`
+with `disabled: true` moves the host to `disabled` and leaves that token row intact: the
+host's agent is refused `401` at authentication on every request and every channel
+handshake while the status stands, and the same token is accepted again once the host is
+re-enabled.
 
 ### System health and channels
 
@@ -748,7 +752,10 @@ server memory.
 Agent routes live under `/api/v1/agent/*`, accept only an agent token plus
 `X-Fleetview-Host-Id`, and can only submit reports and logs and hold the control channel.
 A mismatched or revoked token is `401`, is counted, and five failures revoke the token
-and mark the host `auth_failed`.
+and mark the host `auth_failed`. A host an administrator has disabled is refused the same
+`401` — and the channel handshake the same `1008` close — before the token is verified;
+that refusal is not counted, and the token row is left intact so `disabled: false`
+resumes the same token.
 
 ### `POST /api/v1/agent/reports`
 

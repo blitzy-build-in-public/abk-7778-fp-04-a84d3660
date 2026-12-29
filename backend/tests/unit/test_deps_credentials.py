@@ -19,7 +19,9 @@ This suite pins that both do, and that handing them off changed nothing else:
 * **The agent gate behaves as before.** A valid token returns the host row, clears the host's
   failure count and verifies nothing else; a wrong one raises the uniform ``401`` with the
   message ``agent authentication failed`` and counts one failure; a revoked token row is
-  refused before any verification runs; and the fifth consecutive failure commits the durable
+  refused before any verification runs; a host whose status an administrator set to
+  ``disabled`` is refused the same ``401`` before any verification runs and without a failure
+  being counted or anything committed; and the fifth consecutive failure commits the durable
   revocation — ``revoked_at`` set on the token row and the host moved to ``auth_failed``.
 * **The browser-socket gate behaves as before.** A live session whose ``refresh_hash`` matches
   the cookie's secret returns the active user; each of the seven refusal causes still returns
@@ -120,11 +122,14 @@ class FakeSession:
 
 
 def _agent_rows(
-    *, revoked_at: datetime | None = None, token_hash: str = MINTED.token_hash
+    *,
+    revoked_at: datetime | None = None,
+    status: str = "up",
+    token_hash: str = MINTED.token_hash,
 ) -> tuple[SimpleNamespace, SimpleNamespace]:
     """Return the ``(host, host_token)`` row ``_verify_agent_host`` loads."""
     return (
-        SimpleNamespace(id=HOST_ID, status="up"),
+        SimpleNamespace(id=HOST_ID, status=status),
         SimpleNamespace(host_id=HOST_ID, token_hash=token_hash, revoked_at=revoked_at),
     )
 
@@ -327,6 +332,41 @@ async def test_a_revoked_agent_token_is_refused_before_any_verification(
     assert verified == []
     assert len(session.statements) == 1, "the row is read, then its revocation is checked"
     assert auth_failures.failures(HOST_ID) == 0
+    assert session.commits == 0
+
+
+async def test_a_disabled_host_is_refused_before_any_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A disabled host's token is refused with the uniform 401, uncounted, before argon2id.
+
+    The host's status is an administrator's decision, so the refusal is not a failed
+    authentication: counting it would revoke the token after five refused reports and
+    ``disabled: false`` could never resume the same credential.
+    """
+    verified: list[tuple[Any, ...]] = []
+
+    def _never(token: str, token_hash: str) -> bool:
+        verified.append((token, token_hash))
+        return True
+
+    monkeypatch.setattr(deps, "verify_agent_token", _never)
+    host, token_row = _agent_rows(status="disabled")
+    session = FakeSession(row=(host, token_row))
+
+    with pytest.raises(AppError) as refused:
+        await deps._verify_agent_host(
+            session, host_id=HOST_ID, authorization=f"Bearer {MINTED.token}"
+        )
+
+    assert refused.value.status_code == 401
+    assert refused.value.code == ErrorCode.unauthorized
+    assert refused.value.message == AGENT_REFUSAL
+    assert refused.value.details == {}
+    assert verified == [], "a disabled host is refused without spending any verification"
+    assert len(session.statements) == 1, "the row is read, then the host's status is checked"
+    assert auth_failures.failures(HOST_ID) == 0, "the refusal is not counted"
+    assert token_row.revoked_at is None
     assert session.commits == 0
 
 

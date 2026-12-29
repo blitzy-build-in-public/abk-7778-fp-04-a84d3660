@@ -158,7 +158,8 @@ _HOST_MISMATCH_MESSAGE: Final[str] = "the body names a host other than the authe
 _ERROR_DESCRIPTIONS: Final[dict[int, str]] = {
     401: (
         "The agent credential was refused: a missing header, an unknown host, a revoked "
-        "token or a token that does not match the host's stored hash."
+        "token, a host an administrator disabled, or a token that does not match the "
+        "host's stored hash."
     ),
     403: "The body names a host other than the one the agent token authenticates.",
     404: "The batch names a log source this host does not have, or one that is disabled.",

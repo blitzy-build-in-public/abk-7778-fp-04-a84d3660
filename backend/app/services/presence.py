@@ -18,7 +18,13 @@ shutdown.
 is already at least :data:`DOWN_AFTER_INTERVALS` report intervals old: three intervals,
 90 s at the default 30 s report interval. The registry's own reason token is logged
 beside the host id and never stored, so the interval's cause stays inside the
-vocabulary the uptime service publishes.
+vocabulary the uptime service publishes. A host an administrator disabled is admin-owned
+and neither transition moves it: ``_ADMIN_OWNED_STATUSES`` in
+:mod:`app.services.ingest` keeps ``disabled`` on the report path and
+:mod:`app.workers.liveness`'s candidate query excludes it, so the listener neither
+lifts ``disabled`` to ``up`` nor opens a ``down`` interval that would replace the
+status and re-admit the refused agent credential. Only ``PATCH /hosts/{id}`` reverses a
+disable.
 
 **Why a disconnect alone does not mark a host down.** Ingest is a second, independent
 HTTPS channel (plan 0.3.2): an agent whose control socket dropped keeps reporting
@@ -46,7 +52,7 @@ from typing import Final
 
 from app.agent_hub.registry import PresenceListener
 from app.db import session as db_session
-from app.db.models import Host
+from app.db.models import Host, HostStatus
 from app.services import uptime
 from app.settings import redact
 
@@ -114,9 +120,11 @@ class UptimePresenceListener(PresenceListener):
         """Mark the host up when its control channel connects (plan 0.3.2 step 2).
 
         An unknown host id is a no-op logged at INFO: a socket can outlive a deleted host
-        row, and there is nothing to mark up for a host that does not exist. ``mark_up``
-        is idempotent, so a reconnect while the host is already up writes no second
-        interval; an interval opened by this connect is logged at INFO.
+        row, and there is nothing to mark up for a host that does not exist. A host whose
+        status is ``disabled`` is admin-owned and left exactly as the administrator set
+        it: no ``up`` interval opens, because only ``PATCH /hosts/{id}`` reverses a
+        disable. ``mark_up`` is idempotent, so a reconnect while the host is already up
+        writes no second interval; an interval opened by this connect is logged at INFO.
         """
         try:
             now = self._now()
@@ -125,6 +133,18 @@ class UptimePresenceListener(PresenceListener):
                 if host is None:
                     logger.info(
                         "control channel connected for an unknown host; nothing to mark up",
+                        extra={"host_id": host_id},
+                    )
+                    return
+                # A host an administrator disabled is admin-owned: ``_ADMIN_OWNED_STATUSES``
+                # in app.services.ingest protects that status on the report path and the
+                # liveness sweep's candidate query excludes it, so the presence listener
+                # must neither lift ``disabled`` to ``up`` nor open a ``down`` interval
+                # that would replace it and re-admit the refused agent credential.
+                if host.status == HostStatus.disabled.value:
+                    logger.info(
+                        "control channel connected for a disabled host; "
+                        "leaving its status to the administrator",
                         extra={"host_id": host_id},
                     )
                     return
@@ -139,9 +159,12 @@ class UptimePresenceListener(PresenceListener):
 
         A disconnect while reports are still current leaves the host alone and is logged
         at INFO: ingest is a separate channel that may keep delivering, and the liveness
-        sweep owns the down transition for silence (plan 0.4.6). A host that never
-        reported gets no down interval — there is no availability to close. When the host
-        is already silent at or past :data:`DOWN_AFTER_INTERVALS` report intervals,
+        sweep owns the down transition for silence (plan 0.4.6). A host whose status is
+        ``disabled`` is admin-owned and left alone whatever its last report age: no
+        ``down`` interval opens, because replacing the status would re-admit the agent
+        credential the verifier refuses for a disabled host. A host that never reported
+        gets no down interval — there is no availability to close. When the host is
+        already silent at or past :data:`DOWN_AFTER_INTERVALS` report intervals,
         :func:`app.services.uptime.mark_down` opens the ``down`` interval with the
         documented ``agent_disconnected`` cause; an unknown host id is a no-op logged at
         INFO.
@@ -153,6 +176,16 @@ class UptimePresenceListener(PresenceListener):
                 if host is None:
                     logger.info(
                         "control channel disconnected for an unknown host; nothing to mark down",
+                        extra={"host_id": host_id, "reason": reason},
+                    )
+                    return
+                # The same admin-owned rule as on_connected: a disabled host's status is
+                # the administrator's, so a disconnect must not open a ``down`` interval
+                # that would replace it and re-admit the refused agent credential.
+                if host.status == HostStatus.disabled.value:
+                    logger.info(
+                        "control channel disconnected for a disabled host; "
+                        "leaving its status to the administrator",
                         extra={"host_id": host_id, "reason": reason},
                     )
                     return

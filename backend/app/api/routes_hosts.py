@@ -931,10 +931,13 @@ async def update_host(
     history; ``false`` restores the status its last availability interval
     records, or ``pending`` when it never had one, and clears the consecutive
     agent authentication failures counted for the host so a re-enabled host does
-    not resume one failure from the revocation threshold (plan 0.4.2). Nothing
-    here reaches the agent — a host's own identity and enablement are
-    control-plane state, not agent configuration (plan 0.4.2). The updated host
-    is answered under ``host``, as plan 0.7.3 publishes the write.
+    not resume one failure from the revocation threshold (plan 0.4.2). While a
+    host stands disabled, its agent's requests and channel handshake are refused
+    at authentication by :mod:`app.api.deps`, with the token row left intact so
+    ``disabled: false`` resumes the same token. Nothing here reaches the agent —
+    a host's own identity and enablement are control-plane state, not agent
+    configuration (plan 0.4.2). The updated host is answered under ``host``, as
+    plan 0.7.3 publishes the write.
     """
     host = await _get_host(session, id)
     changes = body.model_dump(exclude_unset=True)

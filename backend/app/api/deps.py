@@ -14,7 +14,10 @@ security contracts are stated once here:
 * **0.4.2 — agent authentication is its own scheme, keyed on the host.** The host id
   travels in ``X-Fleetview-Host-Id`` beside the token, the host's single
   ``host_tokens`` row is the credential, and five consecutive failures revoke that
-  token durably and mark the host ``auth_failed``.
+  token durably and mark the host ``auth_failed``. A host an administrator disabled has
+  its agent refused too — the same ``401`` on ingest and ``1008`` close on the channel —
+  before the token is verified and without a failure being counted, so disabling a host
+  is an enforced decision rather than a display state.
 * **0.4.5 — browser sockets authenticate with a single-use ticket.** A browser cannot
   set request headers on a WebSocket handshake, so a ticket is minted over HTTP and
   presented as a query parameter; :func:`ticket_dependency` consumes it before
@@ -342,9 +345,9 @@ AdminDep = Annotated[User, Depends(require_role("admin"))]
 def _agent_unauthorized() -> AppError:
     """Return the single refusal every failed agent authentication gets.
 
-    Unknown host, missing token row, revoked token and wrong token are one answer with
-    one message (plan 0.4.2): an agent has no reason to distinguish them, and neither
-    has anyone probing the endpoint.
+    Unknown host, missing token row, revoked token, disabled host and wrong token are
+    one answer with one message (plan 0.4.2): an agent has no reason to distinguish
+    them, and neither has anyone probing the endpoint.
     """
     return _unauthorized("agent authentication failed")
 
@@ -403,6 +406,16 @@ async def _verify_agent_host(
     raised. A success after fewer than five failures clears the count, so the threshold
     measures consecutive failures rather than lifetime ones.
 
+    A host whose status an administrator set to ``disabled`` is refused that same
+    ``401`` before the presented token is verified, and the refusal is not counted: the
+    disable leaves the token row intact so ``disabled: false`` resumes the same
+    credential, and counting every refused report would revoke it after five reports —
+    about two and a half minutes at the 30-second cadence — with
+    ``POST /hosts/{id}/token`` the only path that clears ``revoked_at`` again. The check
+    covers every request and every handshake that reaches this function, so a request or
+    a channel handshake arriving while the host is disabled is refused; a control channel
+    already open when the host was disabled is not re-authenticated and stays up.
+
     A dashboard access JWT presented here is refused like any other wrong token: it is
     not a 32-byte agent token, so ``argon2id(pepper + presented)`` cannot match the
     stored hash. That is the whole of the scheme separation on this side (plan 0.7.3).
@@ -425,7 +438,16 @@ async def _verify_agent_host(
         raise _agent_unauthorized()
     host: Host = row[0]
     token_row: HostToken = row[1]
-    if token_row.revoked_at is not None:
+    # Both refusals answer before argon2id, so neither spends a digest. A revoked token is
+    # dead, and a disabled host's credential is not accepted either: disabling a host is an
+    # administrator's decision that only PATCH /hosts/{id} reverses, so its agent's reports,
+    # log batches and channel handshakes are refused while the host stands disabled. The
+    # refusal is the uniform one _agent_unauthorized gives, so a probe cannot tell a valid
+    # token on a disabled host from a wrong token (plan 0.4.2). Neither is counted: five
+    # counted refusals would revoke the token after about two and a half minutes of
+    # 30-second reports, and ``disabled: false`` could then never resume the same token,
+    # because POST /hosts/{id}/token is the only path that clears ``revoked_at``.
+    if token_row.revoked_at is not None or host.status == HostStatus.disabled.value:
         raise _agent_unauthorized()
 
     if await asyncio.to_thread(verify_agent_token, token, token_row.token_hash):

@@ -779,6 +779,140 @@ async def test_a_channel_with_a_wrong_token_is_closed_with_1008(database: _Datab
     assert auth_failures.failures(database.host_id) == 1
 
 
+# -------------------------------------------------------------------- disabled host
+#
+# ``PATCH /hosts/{id}`` with ``disabled: true`` sets ``hosts.status`` and leaves the
+# ``host_tokens`` row intact, so the enforcement has to live in agent authentication: a
+# disabled host's valid token is refused the same ``401`` (and the channel the same
+# ``1008``), the refusal is not counted, and the token still works once the host is
+# re-enabled.
+
+
+async def _set_host_status(database: _Database, status: str) -> None:
+    """Set the host row's status and commit it, as ``PATCH /hosts/{id}`` does."""
+    host = await database.session.get(Host, database.host_id)
+    assert host is not None
+    host.status = status
+    await database.session.commit()
+
+
+async def _host_token_row(database: _Database) -> HostToken:
+    """Return the host's single ``host_tokens`` row, re-read from the database."""
+    return (
+        await database.session.execute(
+            select(HostToken).where(HostToken.host_id == database.host_id)
+        )
+    ).scalar_one()
+
+
+def _uniform_refusal() -> dict[str, Any]:
+    """Return the one ``401`` envelope every refused agent credential answers."""
+    return {
+        "error": {
+            "code": ErrorCode.unauthorized.value,
+            "message": "agent authentication failed",
+            "details": {},
+        }
+    }
+
+
+async def test_a_disabled_host_is_refused_401_on_both_ingest_routes(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A disabled host's valid token stores nothing on either route and counts no failure."""
+    influx = _RecordingInflux()
+    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
+    ingest.set_evaluator(_RecordingEvaluator())
+    await _set_host_status(database, "disabled")
+    app = _build_app(database.session)
+
+    report = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/reports",
+        payload=_report(database.host_id, 1),
+        headers=_agent_headers(database),
+    )
+    batch = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/logs",
+        payload=_log_batch(database.host_id, database.source_id),
+        headers=_agent_headers(database),
+    )
+
+    for response in (report, batch):
+        assert response.status_code == 401
+        assert response.json() == _uniform_refusal()
+    assert influx.writes == [], "no report reached the time-series store"
+    stored = (
+        await database.session.execute(select(func.count()).select_from(LogEntry))
+    ).scalar_one()
+    assert stored == 0
+    assert auth_failures.failures(database.host_id) == 0
+    assert (await _host_token_row(database)).revoked_at is None
+    host = await database.session.get(Host, database.host_id)
+    assert host is not None
+    assert host.status == "disabled"
+    assert host.last_report_at is None
+
+
+async def test_a_disabled_hosts_channel_is_closed_with_1008(database: _Database) -> None:
+    """A disabled host's valid token opens no channel: the accept then the ``1008`` close."""
+    await _set_host_status(database, "disabled")
+    app = _build_app(database.session)
+    peer = _ChannelPeer()
+    await peer.push({"type": "websocket.connect"})
+
+    await app(_channel_scope(database.host_id, database.host_token), peer.receive, peer.send)
+
+    assert [message["type"] for message in peer.sent] == ["websocket.accept", "websocket.close"]
+    assert peer.sent[1]["code"] == CLOSE_AUTH_FAILED
+    assert peer.sent[1]["reason"] == "agent authentication failed"
+    assert hub_registry.registry.stats()["connected"] == 0
+    assert not hub_registry.registry.is_connected(database.host_id)
+    assert auth_failures.failures(database.host_id) == 0
+    assert (await _host_token_row(database)).revoked_at is None
+
+
+async def test_re_enabling_a_host_resumes_the_same_agent_token(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The token refused while the host was disabled is accepted again once it is restored."""
+    influx = _RecordingInflux()
+    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
+    ingest.set_evaluator(_RecordingEvaluator())
+    app = _build_app(database.session)
+    await _set_host_status(database, "disabled")
+
+    refused = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/reports",
+        payload=_report(database.host_id, 1),
+        headers=_agent_headers(database),
+    )
+    assert refused.status_code == 401
+    assert refused.json() == _uniform_refusal()
+
+    await _set_host_status(database, "up")
+    accepted = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/reports",
+        payload=_report(database.host_id, 1),
+        headers=_agent_headers(database),
+    )
+
+    assert accepted.status_code == 202
+    assert accepted.json() == {"accepted": True, "duplicate": False}
+    assert len(influx.writes) == 1
+    host = await database.session.get(Host, database.host_id)
+    assert host is not None
+    assert host.status == "up"
+    assert host.last_report_at is not None
+
+
 # ------------------------------------------------------------------------- publishing
 
 

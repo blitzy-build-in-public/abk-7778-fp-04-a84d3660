@@ -21,7 +21,10 @@ exists because a simpler rule would page wrongly:
   ``alert_events`` row the incident timeline reads and publishes ``alert.state``
   and ``alert.event`` on the ``alerts`` topic. Evaluation and the operator
   actions all go through it, so no path can change a state without leaving the
-  record behind (plan 0.4.6).
+  record behind (plan 0.4.6). Both callers read the row they judge under
+  ``FOR UPDATE``, so a decision is always applied to the state that is still
+  there: an acknowledge that loaded the row before a resolve waits for it and
+  then reads it as resolved.
 * **Silence is an overlay, never a state.** ``silenced_until`` suppresses
   delivery while the alert stays visible, stays open and stays in the SLA
   arithmetic (plan 0.4.6), so :func:`silence` writes an event and never touches
@@ -828,11 +831,29 @@ def _group_instances(
 async def _state_rows_for(
     session: AsyncSession, host_ids: list[str]
 ) -> dict[str, dict[int, dict[str, AlertRuleState]]]:
-    """Load the state rows of ``host_ids`` in one statement."""
+    """Load the state rows of ``host_ids`` under a row lock, in one statement.
+
+    ``FOR UPDATE`` holds the rows the evaluation is about to judge until the
+    caller's transaction ends, so a report and the 15-second sweep cannot both
+    read the same breach count and each count the same report. The rows are
+    ordered by their whole key so two transactions always take the locks in one
+    order and cannot deadlock.
+    """
     if not host_ids:
         return {}
     rows = (
-        (await session.execute(select(AlertRuleState).where(AlertRuleState.host_id.in_(host_ids))))
+        (
+            await session.execute(
+                select(AlertRuleState)
+                .where(AlertRuleState.host_id.in_(host_ids))
+                .order_by(
+                    AlertRuleState.host_id,
+                    AlertRuleState.rule_id,
+                    AlertRuleState.target,
+                )
+                .with_for_update()
+            )
+        )
         .scalars()
         .all()
     )
@@ -842,7 +863,14 @@ async def _state_rows_for(
 async def _open_instances_for(
     session: AsyncSession, host_ids: list[str]
 ) -> dict[str, dict[int, dict[str, AlertInstance]]]:
-    """Load the non-resolved instances of ``host_ids`` in one statement."""
+    """Load the non-resolved instances of ``host_ids`` under a row lock.
+
+    Locked for the same reason as the state rows: the instance a decision applies
+    to must be the one that is still there when the decision is written. A
+    concurrent operator acknowledge or resolve waits for this transaction and the
+    next evaluation reads the state that was committed — a resolved instance is
+    excluded by the ``state`` filter, so a manual resolve is never overwritten.
+    """
     if not host_ids:
         return {}
     rows = (
@@ -854,6 +882,7 @@ async def _open_instances_for(
                     AlertInstance.state != RESOLVED,
                 )
                 .order_by(AlertInstance.id)
+                .with_for_update()
             )
         )
         .scalars()
@@ -987,7 +1016,9 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
     intervals old: from that point the liveness sweep owns the host and its
     metric alerts are left intact but not re-evaluated (plan 0.4.6). A host
     whose evaluation is in flight is skipped for the same reason ingest skips
-    one.
+    one, and the claim every due host holds is taken before its state rows are
+    read, so a report that lands mid-tick is never judged against the copy of
+    the state it has already advanced.
 
     Flushes and **does not commit**: the caller — ``app.workers.evaluation``
     through ``session_scope`` — owns the transaction.
@@ -1021,11 +1052,7 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
         due.append(host)
     if not due:
         return []
-    due_ids = [str(host.id) for host in due]
-    rules = await _load_rules(session)
-    states = await _state_rows_for(session, due_ids)
-    instances = await _open_instances_for(session, due_ids)
-    transitions: list[Transition] = []
+    claimed: list[Host] = []
     for host in due:
         host_id = str(host.id)
         if host_id in _in_flight:
@@ -1035,7 +1062,21 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
             )
             continue
         _in_flight.add(host_id)
-        try:
+        claimed.append(host)
+    if not claimed:
+        return []
+    try:
+        # The claim is taken before the rows are read, not after: an ingest
+        # evaluation that ran between the read and the judgement would leave this
+        # tick judging a copy of the state it has already advanced, and the two
+        # could take the same transition twice.
+        due_ids = [str(host.id) for host in claimed]
+        rules = await _load_rules(session)
+        states = await _state_rows_for(session, due_ids)
+        instances = await _open_instances_for(session, due_ids)
+        transitions: list[Transition] = []
+        for host in claimed:
+            host_id = str(host.id)
             host_states = states.get(host_id, {})
             host_instances = instances.get(host_id, {})
             for rule_id in sorted(host_states):
@@ -1068,17 +1109,28 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
                     )
                     if transition is not None:
                         transitions.append(transition)
-        finally:
-            _in_flight.discard(host_id)
-    return transitions
+        return transitions
+    finally:
+        for host in claimed:
+            _in_flight.discard(str(host.id))
 
 
 # ------------------------------------------------------------------- operator actions
 
 
 async def _load_instance(session: AsyncSession, alert_id: int) -> AlertInstance:
-    """Return the alert instance ``alert_id``, or raise the 404 the API publishes."""
-    instance = await session.get(AlertInstance, alert_id)
+    """Return the alert instance ``alert_id`` under a row lock, or raise the 404.
+
+    ``FOR UPDATE`` is what keeps two operators from interleaving: the second
+    acknowledge, resolve or silence waits for the first transaction to end and
+    then reads the state it committed, so an acknowledge that loaded the row
+    before a resolve cannot write ``acknowledged`` over the resolved instance —
+    which would leave a resolved alert open again and hold the partial unique
+    index ``uq_alert_instances_open`` against the next breach. The lock lasts no
+    longer than the caller's transaction, and nothing here awaits the network
+    while it is held.
+    """
+    instance = await session.get(AlertInstance, alert_id, with_for_update=True)
     if instance is None:
         raise AppError(
             ErrorCode.not_found,

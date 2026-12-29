@@ -1,0 +1,873 @@
+/**
+ * MetricsTab — the four metric families of one host, each chart drawn against
+ * the alert threshold of the rule that judges it (plan 0.6.2, 0.6.4 gap 1,
+ * 0.7.5, 0.10.2 feature 1).
+ *
+ * The tab is the `metrics` child route of `/hosts/:id`. It reads CPU, memory,
+ * disk and network from `GET /api/v1/hosts/{id}/metrics` through
+ * `useHostMetrics`, and three plan rules shape everything below.
+ *
+ * - **The server chooses the resolution (plan 0.4.4).** The range becomes a
+ *   `from`/`to` window in `useMetricRange` and nothing else: this file asks for
+ *   no resolution of its own, and it only *displays* what the response echoed
+ *   (`raw` up to 6 h, `5m` up to 30 d, `1h` beyond). The feedback is
+ *   display-only — `useMetricRange` never derives the window from the
+ *   resolution — so it cannot refetch or loop.
+ * - **The threshold belongs to the rule, not to this file (plan 0.4.6, 0.6.4
+ *   gap 1).** `effectiveThreshold` reads the same `alert_rules` row the
+ *   evaluator reads, honouring this host's override, and hands its value to
+ *   `MetricChart`, which draws it as a `ReferenceLine`. A family with no rule,
+ *   a disabled rule or a rule that has not loaded yet draws no line: no default
+ *   threshold is invented here.
+ * - **An empty window says so (plan 0.7.5, N3).** `MetricChart` renders its own
+ *   `StateMessage` when a window holds no finite sample, so the tab draws no
+ *   empty axis and stacks no second empty state on top of it; a failed read is
+ *   an error state with a retry, never an empty chart.
+ *
+ * Polling is `useHostMetrics`' own 30-second cadence, one report interval
+ * (plan 0.4.5): this file starts no timer and overrides no interval. The tab
+ * performs no host action (plan 0.9.2) — the only controls it holds are the
+ * `TimeRangePicker` and the retry buttons of its error states.
+ *
+ * Every colour, spacing, font and length comes from `theme.ts` (plan 0.6.5).
+ * No raw `<button>`, `<input>`, `<select>` or `<table>` appears here: the
+ * controls and the breakdown grid are the `TimeRangePicker`, `StateMessage`,
+ * `StatusBadge` and `Table` primitives.
+ */
+import { useMemo, useState } from 'react';
+import type { CSSProperties, ReactElement } from 'react';
+import { useParams } from 'react-router';
+
+import type { ApiRequestError } from '../../api/client';
+import { useAlertRules, useHostMetrics } from '../../api/queries';
+import type {
+  AlertMetric,
+  AlertRuleWithOverrides,
+  MetricResolution,
+  MetricSeries,
+  SeriesPoint,
+} from '../../api/types';
+import { MetricChart, formatMetricValue } from '../../components/charts/MetricChart';
+import type { MetricChartSeries, MetricUnit } from '../../components/charts/MetricChart';
+import { TimeRangePicker } from '../../components/charts/TimeRangePicker';
+import { StatusBadge } from '../../components/ui/Badge';
+import { Card } from '../../components/ui/Card';
+import { StateMessage } from '../../components/ui/StateMessage';
+import { Table } from '../../components/ui/Table';
+import type { TableColumn } from '../../components/ui/Table';
+import { useMetricRange } from '../../hooks/useMetricRange';
+import { chartColors, colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+
+/* ============================================================================
+ * Rule metrics, wire field names and series keys
+ * ========================================================================== */
+
+/** The three numeric rule metrics the charts draw a threshold for (plan 0.4.6). */
+const CPU_RULE_METRIC: AlertMetric = 'cpu.usage_total';
+const MEM_RULE_METRIC: AlertMetric = 'mem.used_percent';
+const DISK_RULE_METRIC: AlertMetric = 'disk.used_percent';
+
+/** InfluxDB fields of the four families as the metrics endpoint returns them (plan 0.4.2). */
+const CPU_FIELD_TOTAL = 'usage_total';
+const CPU_FIELD_IDLE = 'usage_idle';
+const MEM_FIELD_USED_PERCENT = 'used_percent';
+const DISK_FIELD_USED_PERCENT = 'used_percent';
+const DISK_FIELD_FREE_BYTES = 'free_bytes';
+const DISK_FIELD_INODES_FREE = 'inodes_free';
+const NET_FIELD_RECV_BPS = 'recv_bps';
+const NET_FIELD_SENT_BPS = 'sent_bps';
+
+/**
+ * `usage_total` is never stored: the evaluator derives it as `100 − usage_idle`
+ * (plan 0.4.6). The chart applies the same derivation so the plotted line and
+ * the threshold drawn over it judge the same number.
+ */
+const CPU_TOTAL_BASE = 100;
+
+/** `tmpfs` is stored but excluded from alert evaluation, so its rows say so (plan 0.4.6). */
+const TMPFS_FSTYPE = 'tmpfs';
+
+/** Series keys, which is what `MetricChart` resolves the family colour from. */
+const CPU_SERIES_KEY = 'cpu';
+const MEM_SERIES_KEY = 'mem';
+const DISK_SERIES_KEY = 'disk';
+
+/**
+ * The two network directions cannot share the family key: `MetricChart` uses a
+ * series' `key` both as the row column it plots and as its lookup into
+ * `theme.chartColors`, so a second series keyed `net` would overwrite the first
+ * and both lines would draw the same values. The palette defines one colour per
+ * family, so the direction is carried by the label and both series carry the
+ * family token `chartColors.net` from `theme.ts` (plan 0.6.3).
+ */
+const NET_RECEIVED_KEY = 'net-received';
+const NET_SENT_KEY = 'net-sent';
+
+/** Labels for a tag value a host left blank, so no legend or cell is empty. */
+const FALLBACK_MOUNT_LABEL = 'filesystem';
+const FALLBACK_INTERFACE_LABEL = 'interface';
+
+/** The sentence an empty window carries (plan 0.7.5): a chart never shows a blank axis. */
+const EMPTY_WINDOW_MESSAGE =
+  'No data in this window. The host may have stopped reporting; check its status above.';
+
+/** The backend's code for an unreachable metrics store (plan 0.3.3). */
+const STORAGE_UNAVAILABLE_CODE = 'storage_unavailable';
+
+/** Said in place of the store's own error, because the host's monitoring is unaffected. */
+const STORAGE_UNAVAILABLE_MESSAGE =
+  "Metrics storage is unavailable. Charts cannot be read right now — the host's monitoring is unaffected.";
+
+/** Rendered where a value could not be read: never a zero (plan N3). */
+const EM_DASH = '—';
+
+/** The y-domain of a percentage chart (plan 0.6.2): percentages live in 0–100. */
+const PERCENT_DOMAIN: [number, number] = [0, 100];
+
+/* ============================================================================
+ * Threshold lookup — the rule row the evaluator reads
+ * ========================================================================== */
+
+/** The threshold one host is judged by, with the comparison and its line label. */
+interface ThresholdInfo {
+  readonly value: number;
+  readonly comparison: 'gt' | 'lt';
+  readonly label: string;
+}
+
+/**
+ * The threshold this host is judged by, read from the same `alert_rules` row
+ * the evaluator reads rather than from a constant in this file (plan 0.4.6,
+ * 0.6.4 gap 1). A constant would keep drawing 90% after an operator changed
+ * the rule, and the operator would be reading a chart the pager no longer
+ * agrees with.
+ *
+ * Override precedence is the evaluator's: a row in `alert_rule_overrides` for
+ * this host replaces `threshold` and `enabled`, and a null override field means
+ * "inherit", which is why each falls back with `??` rather than by truthiness.
+ * A disabled rule, an `absent` rule (which compares presence, not a number) or
+ * a rule set that has not arrived yields `null`, and then no `ReferenceLine` is
+ * drawn.
+ */
+function effectiveThreshold(
+  ruleSet: readonly AlertRuleWithOverrides[] | undefined,
+  hostId: string,
+  metric: AlertMetric,
+): ThresholdInfo | null {
+  if (ruleSet === undefined) {
+    return null;
+  }
+  const entry = ruleSet.find((candidate) => candidate.rule.metric === metric);
+  if (entry === undefined) {
+    return null;
+  }
+
+  const override = entry.overrides.find((candidate) => candidate.host_id === hostId);
+  const enabled = override?.enabled ?? entry.rule.enabled;
+  if (!enabled) {
+    return null;
+  }
+  if (entry.rule.comparison === 'absent') {
+    return null;
+  }
+
+  const value = override?.threshold ?? entry.rule.threshold;
+  if (value === null || !Number.isFinite(value)) {
+    return null;
+  }
+
+  const comparison = entry.rule.comparison === 'lt' ? 'lt' : 'gt';
+  const operator = comparison === 'lt' ? '<' : '>';
+  return {
+    value,
+    comparison,
+    label: `${entry.rule.name} ${operator} ${value}${entry.rule.unit}`,
+  };
+}
+
+/**
+ * Whether an observed value breaches a threshold, using the evaluator's own
+ * comparison (plan 0.4.6): `gt` fires above the threshold, `lt` below it, and
+ * equality never breaches.
+ */
+function breachesThreshold(value: number | null, threshold: ThresholdInfo | null): boolean {
+  if (value === null || threshold === null) {
+    return false;
+  }
+  return threshold.comparison === 'lt' ? value < threshold.value : value > threshold.value;
+}
+
+/* ============================================================================
+ * Series construction
+ * ========================================================================== */
+
+/** The series of `field` in a family response, matched exactly. */
+function findField(series: readonly MetricSeries[], field: string): MetricSeries | undefined {
+  return series.find((entry) => entry.field === field);
+}
+
+/**
+ * The series of `field`, falling back to the only series a response holds:
+ * with one series there is no choice to make, and the server's own field name
+ * then stands for whatever it sent.
+ */
+function pickSeries(series: readonly MetricSeries[], field: string): MetricSeries | undefined {
+  const matched = findField(series, field);
+  if (matched !== undefined) {
+    return matched;
+  }
+  return series.length === 1 ? series[0] : undefined;
+}
+
+/**
+ * The value of a series' newest finite sample, or `null` when it holds none.
+ * Timestamps are compared as epoch milliseconds rather than trusted to arrive
+ * sorted, and a sample whose timestamp or value cannot be read is skipped: a
+ * gap is the truth, a zero would not be (plan N3).
+ */
+function latestValue(points: readonly SeriesPoint[]): number | null {
+  let latest: number | null = null;
+  let latestMs = Number.NEGATIVE_INFINITY;
+  for (const [timestamp, value] of points) {
+    const ms = Date.parse(timestamp);
+    if (!Number.isFinite(ms) || !Number.isFinite(value)) {
+      continue;
+    }
+    if (ms > latestMs) {
+      latestMs = ms;
+      latest = value;
+    }
+  }
+  return latest;
+}
+
+/** The newest finite value of every field a response carries, keyed by field. */
+function latestByField(series: readonly MetricSeries[]): Map<string, number> {
+  const values = new Map<string, number>();
+  for (const entry of series) {
+    const value = latestValue(entry.points);
+    if (value !== null) {
+      values.set(entry.field, value);
+    }
+  }
+  return values;
+}
+
+/**
+ * The whole-host CPU total: a `usage_total` series when one ever arrives, else
+ * `100 − usage_idle` point by point — the derivation the evaluator applies
+ * (plan 0.4.6), so the chart and the threshold agree — else whichever single
+ * series the response holds.
+ */
+function cpuTotalPoints(series: readonly MetricSeries[]): SeriesPoint[] {
+  const total = findField(series, CPU_FIELD_TOTAL);
+  if (total !== undefined) {
+    return total.points;
+  }
+  const idle = findField(series, CPU_FIELD_IDLE);
+  if (idle !== undefined) {
+    return idle.points.map(
+      ([timestamp, value]): SeriesPoint => [timestamp, CPU_TOTAL_BASE - value],
+    );
+  }
+  return pickSeries(series, CPU_FIELD_TOTAL)?.points ?? [];
+}
+
+/** One mounted filesystem as the breakdown table and its chart read it. */
+interface DiskMount {
+  readonly key: string;
+  readonly label: string;
+  readonly device: string;
+  readonly fstype: string;
+  readonly tmpfs: boolean;
+  readonly usedPercent: number | null;
+  readonly freeBytes: number | null;
+  readonly inodesFree: number | null;
+  /** The `used_percent` series as a one-entry chart series list, empty when absent. */
+  readonly chartSeries: MetricChartSeries[];
+}
+
+/**
+ * Groups a disk response into one entry per filesystem: a disk read answers one
+ * series per field per filesystem (plan 0.4.2), and the tag tuple
+ * `device`/`path`/`fstype` is what identifies one. The mount path is the label
+ * and the alert target a disk rule opens its instance on (plan 0.4.6), falling
+ * back to the device when a host reports no path.
+ */
+function groupDiskMounts(series: readonly MetricSeries[]): DiskMount[] {
+  interface DiskGroup {
+    readonly device: string;
+    readonly path: string;
+    readonly fstype: string;
+    readonly fields: Map<string, MetricSeries>;
+  }
+
+  const groups = new Map<string, DiskGroup>();
+  for (const entry of series) {
+    const device = entry.tag.device ?? '';
+    const path = entry.tag.path ?? '';
+    const fstype = entry.tag.fstype ?? '';
+    const key = `${device}|${path}|${fstype}`;
+    let group = groups.get(key);
+    if (group === undefined) {
+      group = { device, path, fstype, fields: new Map<string, MetricSeries>() };
+      groups.set(key, group);
+    }
+    // The first series of a field wins, so a duplicated record can never
+    // replace a value the server already sent.
+    if (!group.fields.has(entry.field)) {
+      group.fields.set(entry.field, entry);
+    }
+  }
+
+  const mounts: DiskMount[] = [];
+  for (const [key, group] of groups) {
+    const label =
+      group.path !== '' ? group.path : group.device !== '' ? group.device : FALLBACK_MOUNT_LABEL;
+    const usedPoints = group.fields.get(DISK_FIELD_USED_PERCENT)?.points ?? [];
+    mounts.push({
+      key,
+      label,
+      device: group.device,
+      fstype: group.fstype,
+      tmpfs: group.fstype.trim().toLowerCase() === TMPFS_FSTYPE,
+      usedPercent: latestValue(usedPoints),
+      freeBytes: latestValue(group.fields.get(DISK_FIELD_FREE_BYTES)?.points ?? []),
+      inodesFree: latestValue(group.fields.get(DISK_FIELD_INODES_FREE)?.points ?? []),
+      chartSeries:
+        usedPoints.length === 0 ? [] : [{ key: DISK_SERIES_KEY, label, points: usedPoints }],
+    });
+  }
+  return mounts;
+}
+
+/** One network interface: both directions as chart series, either may be absent. */
+interface NetInterface {
+  readonly key: string;
+  readonly chartSeries: MetricChartSeries[];
+}
+
+/**
+ * Groups a network response into one entry per interface, each holding the
+ * `recv_bps` and `sent_bps` series it reported (plan 0.4.2).
+ */
+function groupNetInterfaces(series: readonly MetricSeries[]): NetInterface[] {
+  interface NetGroup {
+    received?: MetricSeries;
+    sent?: MetricSeries;
+  }
+
+  const groups = new Map<string, NetGroup>();
+  for (const entry of series) {
+    const name = entry.tag.interface ?? '';
+    let group = groups.get(name);
+    if (group === undefined) {
+      group = {};
+      groups.set(name, group);
+    }
+    if (entry.field === NET_FIELD_RECV_BPS && group.received === undefined) {
+      group.received = entry;
+    } else if (entry.field === NET_FIELD_SENT_BPS && group.sent === undefined) {
+      group.sent = entry;
+    }
+  }
+
+  const interfaces: NetInterface[] = [];
+  for (const [name, group] of groups) {
+    const label = name !== '' ? name : FALLBACK_INTERFACE_LABEL;
+    const chartSeries: MetricChartSeries[] = [];
+    if (group.received !== undefined) {
+      chartSeries.push({
+        key: NET_RECEIVED_KEY,
+        label: `${label} received`,
+        points: group.received.points,
+        color: chartColors.net,
+      });
+    }
+    if (group.sent !== undefined) {
+      chartSeries.push({
+        key: NET_SENT_KEY,
+        label: `${label} sent`,
+        points: group.sent.points,
+        color: chartColors.net,
+      });
+    }
+    interfaces.push({ key: label, chartSeries });
+  }
+  return interfaces;
+}
+
+/* ============================================================================
+ * Latest values and formatting
+ * ========================================================================== */
+
+/** One field of a family's latest-value definition list. */
+interface LatestField {
+  readonly field: string;
+  readonly label: string;
+  readonly unit: MetricUnit;
+}
+
+/** The five CPU fields a report carries (plan 0.4.2), all percentages. */
+const CPU_LATEST_FIELDS: readonly LatestField[] = [
+  { field: 'usage_user', label: 'User', unit: '%' },
+  { field: 'usage_system', label: 'System', unit: '%' },
+  { field: 'usage_idle', label: 'Idle', unit: '%' },
+  { field: 'usage_iowait', label: 'IO wait', unit: '%' },
+  { field: 'usage_steal', label: 'Steal', unit: '%' },
+];
+
+/** The memory fields worth a line beside the chart: used, total, available, cached and swap. */
+const MEM_LATEST_FIELDS: readonly LatestField[] = [
+  { field: 'used_percent', label: 'Used', unit: '%' },
+  { field: 'total_bytes', label: 'Total', unit: 'bytes' },
+  { field: 'available_bytes', label: 'Available', unit: 'bytes' },
+  { field: 'cached_bytes', label: 'Cached', unit: 'bytes' },
+  { field: 'swap_used_percent', label: 'Swap', unit: '%' },
+];
+
+/**
+ * Integer grouping for inode counts. The locale is pinned because the dashboard
+ * is single-locale (plan 0.9.2 excludes internationalisation), so the same
+ * count prints the same way on every machine.
+ */
+const COUNT_FORMAT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+
+/** A whole count with grouping, or an em dash when no count could be read. */
+function formatCount(value: number | null): string {
+  return value === null || !Number.isFinite(value) ? EM_DASH : COUNT_FORMAT.format(value);
+}
+
+/** A tag value as a table cell: the value itself, or an em dash when it is blank. */
+function cellText(value: string): string {
+  return value === '' ? EM_DASH : value;
+}
+
+/* ============================================================================
+ * Styles — every value comes from theme.ts (plan 0.6.5)
+ * ========================================================================== */
+
+const PAGE_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[4],
+  minWidth: 0,
+};
+
+const TOOLBAR_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: space[3],
+  minWidth: 0,
+};
+
+const TOOLBAR_NOTE_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+};
+
+const CARD_BODY_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[5],
+  minWidth: 0,
+};
+
+const LATEST_LIST_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  rowGap: space[3],
+  columnGap: space[6],
+  margin: 0,
+  minWidth: 0,
+};
+
+const LATEST_ITEM_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  minWidth: 0,
+};
+
+const LATEST_TERM_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.tight,
+};
+
+const LATEST_VALUE_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.text,
+  fontFamily: fonts.mono,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.tight,
+};
+
+const CELL_STACK_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: space[2],
+  minWidth: 0,
+};
+
+/* ============================================================================
+ * Small pieces of the tab
+ * ========================================================================== */
+
+/**
+ * A family's newest values as a definition list. Rendered only once a field has
+ * a value: before that the chart's own loading or empty state is the whole
+ * story, and a list of em dashes would say nothing an operator can use.
+ */
+function LatestValues({
+  values,
+  fields,
+}: {
+  values: Map<string, number> | null;
+  fields: readonly LatestField[];
+}): ReactElement | null {
+  if (values === null || values.size === 0) {
+    return null;
+  }
+  return (
+    <dl style={LATEST_LIST_STYLE}>
+      {fields.map((item) => (
+        <div key={item.field} style={LATEST_ITEM_STYLE}>
+          <dt style={LATEST_TERM_STYLE}>{item.label}</dt>
+          <dd style={LATEST_VALUE_STYLE}>{formatMetricValue(item.unit, values.get(item.field))}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/**
+ * The error state of one family. An unreachable store is named as an outage,
+ * with the sentence that keeps the host's monitoring in view (plan 0.3.3,
+ * 0.7.5); any other failure carries the server's own message. Both offer the
+ * retry, and neither draws a chart.
+ */
+function errorState(error: ApiRequestError, onRetry: () => void): ReactElement {
+  const message =
+    error.code === STORAGE_UNAVAILABLE_CODE ? STORAGE_UNAVAILABLE_MESSAGE : error.message;
+  return <StateMessage kind="error" message={message} onRetry={onRetry} />;
+}
+
+/**
+ * The filesystem breakdown below the disk chart: the newest reading of every
+ * mount, with the two marks the plan gives a row — a mount over the effective
+ * threshold, and a `tmpfs` mount, which is stored but never alerted (plan
+ * 0.4.6). The table renders nothing when the window returned no filesystem,
+ * because the chart's empty state already explains the card.
+ */
+function DiskBreakdown({
+  rows,
+  threshold,
+}: {
+  rows: readonly DiskMount[];
+  threshold: ThresholdInfo | null;
+}): ReactElement | null {
+  if (rows.length === 0) {
+    return null;
+  }
+
+  const columns: TableColumn<DiskMount>[] = [
+    { key: 'mount', header: 'Mount', render: (row) => row.label },
+    { key: 'device', header: 'Device', render: (row) => cellText(row.device) },
+    { key: 'fstype', header: 'Type', render: (row) => cellText(row.fstype) },
+    {
+      key: 'used',
+      header: 'Used %',
+      align: 'right',
+      render: (row) => (
+        <span style={CELL_STACK_STYLE}>
+          <span>{formatMetricValue('%', row.usedPercent)}</span>
+          {row.tmpfs ? (
+            <StatusBadge tone="neutral" label="not alerted" />
+          ) : breachesThreshold(row.usedPercent, threshold) ? (
+            <StatusBadge tone="warning" label="over threshold" />
+          ) : null}
+        </span>
+      ),
+    },
+    {
+      key: 'free',
+      header: 'Free',
+      align: 'right',
+      render: (row) => formatMetricValue('bytes', row.freeBytes),
+    },
+    {
+      key: 'inodes',
+      header: 'Inodes free',
+      align: 'right',
+      render: (row) => formatCount(row.inodesFree),
+    },
+  ];
+
+  return (
+    <Table
+      caption="Filesystems in this window"
+      columns={columns}
+      rows={[...rows]}
+      rowKey={(row) => row.key}
+    />
+  );
+}
+
+/* ============================================================================
+ * Component
+ * ========================================================================== */
+
+/**
+ * The Metrics tab: CPU, memory, disk and network for the host named in the
+ * route, each chart drawn against the alert threshold of the rule that judges
+ * it, and the resolution the server chose named on every chart.
+ */
+export function MetricsTab(): ReactElement {
+  const { id } = useParams<{ id: string }>();
+  const hostId = id ?? '';
+
+  // The resolution the last response echoed. It is kept only so the chart
+  // caption can name it: `useMetricRange` never derives `from`, `to`, `range`
+  // or the poll cadence from the resolution, so this feedback cannot refetch
+  // or loop (plan 0.4.4).
+  const [serverResolution, setServerResolution] = useState<MetricResolution | undefined>(undefined);
+  const { range, setRange, from, to, resolutionLabel } = useMetricRange({
+    initialRange: '1h',
+    resolution: serverResolution,
+  });
+
+  // One hook per family, each on its own 30-second poll (plan 0.4.5). An empty
+  // host id leaves every read disabled, which is how a route without an id
+  // costs no request.
+  const cpuQuery = useHostMetrics(hostId, { family: 'cpu', from, to, rangeKey: range });
+  const memQuery = useHostMetrics(hostId, { family: 'mem', from, to, rangeKey: range });
+  const diskQuery = useHostMetrics(hostId, { family: 'disk', from, to, rangeKey: range });
+  const netQuery = useHostMetrics(hostId, { family: 'net', from, to, rangeKey: range });
+  // Rules and their per-host overrides arrive together, which is what lets this
+  // host's effective threshold be resolved here (plan 0.4.6).
+  const rulesQuery = useAlertRules({ enabled: hostId !== '' });
+
+  const cpuResolution = cpuQuery.data?.resolution;
+  const memResolution = memQuery.data?.resolution;
+  const diskResolution = diskQuery.data?.resolution;
+  const netResolution = netQuery.data?.resolution;
+
+  // The server's answer is copied into state during render — the adjustment
+  // React documents for a value derived from outside the component — because
+  // `useMetricRange` runs before the queries whose data carries it. The guard
+  // makes the copy idempotent: once stored, the value is never written again,
+  // so the render settles on the first answer instead of looping.
+  const chosenResolution = cpuResolution ?? memResolution ?? diskResolution ?? netResolution;
+  if (chosenResolution !== undefined && chosenResolution !== serverResolution) {
+    setServerResolution(chosenResolution);
+  }
+
+  const rules = rulesQuery.data;
+  const cpuThreshold = useMemo(
+    () => effectiveThreshold(rules, hostId, CPU_RULE_METRIC),
+    [rules, hostId],
+  );
+  const memThreshold = useMemo(
+    () => effectiveThreshold(rules, hostId, MEM_RULE_METRIC),
+    [rules, hostId],
+  );
+  const diskThreshold = useMemo(
+    () => effectiveThreshold(rules, hostId, DISK_RULE_METRIC),
+    [rules, hostId],
+  );
+
+  const cpuSeries = useMemo<MetricChartSeries[]>(() => {
+    if (cpuQuery.data === undefined) {
+      return [];
+    }
+    const points = cpuTotalPoints(cpuQuery.data.series);
+    return points.length === 0 ? [] : [{ key: CPU_SERIES_KEY, label: 'total', points }];
+  }, [cpuQuery.data]);
+
+  const memSeries = useMemo<MetricChartSeries[]>(() => {
+    if (memQuery.data === undefined) {
+      return [];
+    }
+    const used = pickSeries(memQuery.data.series, MEM_FIELD_USED_PERCENT);
+    if (used === undefined || used.points.length === 0) {
+      return [];
+    }
+    return [{ key: MEM_SERIES_KEY, label: 'used', points: used.points }];
+  }, [memQuery.data]);
+
+  const cpuLatest = useMemo<Map<string, number> | null>(
+    () => (cpuQuery.data === undefined ? null : latestByField(cpuQuery.data.series)),
+    [cpuQuery.data],
+  );
+  const memLatest = useMemo<Map<string, number> | null>(
+    () => (memQuery.data === undefined ? null : latestByField(memQuery.data.series)),
+    [memQuery.data],
+  );
+
+  const diskMounts = useMemo<DiskMount[]>(
+    () => (diskQuery.data === undefined ? [] : groupDiskMounts(diskQuery.data.series)),
+    [diskQuery.data],
+  );
+  const netInterfaces = useMemo<NetInterface[]>(
+    () => (netQuery.data === undefined ? [] : groupNetInterfaces(netQuery.data.series)),
+    [netQuery.data],
+  );
+
+  // A route that names no host can read nothing, and the hooks above are
+  // disabled while that is true, so the tab says what is missing.
+  if (hostId === '') {
+    return (
+      <StateMessage
+        kind="error"
+        message="No host is named in this address, so there are no metrics to show."
+      />
+    );
+  }
+
+  // One chart per filesystem and per interface, because `MetricChart` keys both
+  // the row column it plots and the family colour by a series' `key`: two
+  // filesystems keyed `disk` would share one column, and the second would
+  // overwrite the first.
+  const diskCharts = diskMounts.filter((mount) => mount.chartSeries.length > 0);
+  const netCharts = netInterfaces.filter((entry) => entry.chartSeries.length > 0);
+
+  return (
+    <div style={PAGE_STYLE}>
+      <div role="group" aria-label="Metric range" style={TOOLBAR_STYLE}>
+        <TimeRangePicker value={range} onChange={setRange} />
+        <p style={TOOLBAR_NOTE_STYLE}>Resolution is chosen by the server for this range.</p>
+      </div>
+
+      <Card title="CPU">
+        <div style={CARD_BODY_STYLE}>
+          {cpuQuery.error === null ? (
+            <>
+              <MetricChart
+                title="CPU usage"
+                series={cpuSeries}
+                unit="%"
+                yDomain={PERCENT_DOMAIN}
+                threshold={cpuThreshold?.value}
+                thresholdLabel={cpuThreshold?.label}
+                loading={cpuQuery.isLoading}
+                emptyMessage={EMPTY_WINDOW_MESSAGE}
+                resolutionLabel={resolutionLabel}
+              />
+              <LatestValues values={cpuLatest} fields={CPU_LATEST_FIELDS} />
+            </>
+          ) : (
+            errorState(cpuQuery.error, () => {
+              void cpuQuery.refetch();
+            })
+          )}
+        </div>
+      </Card>
+
+      <Card title="Memory">
+        <div style={CARD_BODY_STYLE}>
+          {memQuery.error === null ? (
+            <>
+              <MetricChart
+                title="Memory usage"
+                series={memSeries}
+                unit="%"
+                yDomain={PERCENT_DOMAIN}
+                threshold={memThreshold?.value}
+                thresholdLabel={memThreshold?.label}
+                loading={memQuery.isLoading}
+                emptyMessage={EMPTY_WINDOW_MESSAGE}
+                resolutionLabel={resolutionLabel}
+              />
+              <LatestValues values={memLatest} fields={MEM_LATEST_FIELDS} />
+            </>
+          ) : (
+            errorState(memQuery.error, () => {
+              void memQuery.refetch();
+            })
+          )}
+        </div>
+      </Card>
+
+      <Card title="Disk">
+        <div style={CARD_BODY_STYLE}>
+          {diskQuery.error !== null ? (
+            errorState(diskQuery.error, () => {
+              void diskQuery.refetch();
+            })
+          ) : (
+            <>
+              {diskCharts.length === 0 ? (
+                <MetricChart
+                  series={[]}
+                  unit="%"
+                  yDomain={PERCENT_DOMAIN}
+                  loading={diskQuery.isLoading}
+                  emptyMessage={EMPTY_WINDOW_MESSAGE}
+                  resolutionLabel={resolutionLabel}
+                />
+              ) : (
+                diskCharts.map((mount) => (
+                  <MetricChart
+                    key={mount.key}
+                    series={mount.chartSeries}
+                    unit="%"
+                    yDomain={PERCENT_DOMAIN}
+                    // A `tmpfs` mount is stored but never evaluated (plan 0.4.6),
+                    // so its chart carries no threshold to suggest otherwise.
+                    threshold={mount.tmpfs ? undefined : diskThreshold?.value}
+                    thresholdLabel={mount.tmpfs ? undefined : diskThreshold?.label}
+                    loading={diskQuery.isLoading}
+                    emptyMessage={EMPTY_WINDOW_MESSAGE}
+                    resolutionLabel={resolutionLabel}
+                  />
+                ))
+              )}
+              <DiskBreakdown rows={diskMounts} threshold={diskThreshold} />
+            </>
+          )}
+        </div>
+      </Card>
+
+      <Card title="Network">
+        <div style={CARD_BODY_STYLE}>
+          {netQuery.error !== null ? (
+            errorState(netQuery.error, () => {
+              void netQuery.refetch();
+            })
+          ) : netCharts.length === 0 ? (
+            // The network family has no alert rule in plan 0.4.6, so no chart
+            // here ever draws a threshold line.
+            <MetricChart
+              series={[]}
+              unit="B/s"
+              loading={netQuery.isLoading}
+              emptyMessage={EMPTY_WINDOW_MESSAGE}
+              resolutionLabel={resolutionLabel}
+            />
+          ) : (
+            netCharts.map((entry) => (
+              <MetricChart
+                key={entry.key}
+                series={entry.chartSeries}
+                unit="B/s"
+                loading={netQuery.isLoading}
+                emptyMessage={EMPTY_WINDOW_MESSAGE}
+                resolutionLabel={resolutionLabel}
+              />
+            ))
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+export default MetricsTab;
+

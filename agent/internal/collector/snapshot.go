@@ -515,14 +515,6 @@ type Deps struct {
 	LookPath func(string) (string, error)
 }
 
-// netBaselineSample is one interface's cumulative counters at a moment in time,
-// kept so the next collection can turn two monotonic counters into a rate.
-type netBaselineSample struct {
-	at   time.Time
-	recv uint64
-	sent uint64
-}
-
 // checkRun is the last time a configured health check ran and what it answered,
 // kept so a check with an interval_seconds of its own is probed on its cadence
 // while still reporting a result on every report.
@@ -744,7 +736,7 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 	if v, err := c.collectDisks(ctx, disk.PartitionsWithContext, disk.UsageWithContext); err == nil {
 		snap.Metrics.Disk = v
 	}
-	if v, err := c.collectNet(ctx, gopsnet.IOCountersWithContext); err == nil {
+	if v, err := c.collectNet(ctx, gopsnet.IOCountersWithContext, c.now); err == nil {
 		snap.Metrics.Net = v
 	}
 	if ctx.Err() != nil {
@@ -945,78 +937,6 @@ func resolvConfDomains(text string) []string {
 	return domains
 }
 
-// collectInterfaces turns gopsutil's interface list into the report's, filling
-// the backend's `addresses` list and the plan's per-family `ipv4`/`ipv6` slices
-// from one pass so the two views cannot disagree.
-//
-// An address that cannot be parsed as an IP literal is dropped: an inventory
-// entry no consumer can match against a connection's remote address is worse
-// than its absence, and the topology map is built by matching addresses (plan
-// 0.4.8). The list is sorted by interface name and cut at maxReportInterfaces.
-func (c *Collector) collectInterfaces(
-	ctx context.Context,
-	list func(context.Context) (gopsnet.InterfaceStatList, error),
-) ([]Interface, error) {
-	stats, err := list(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("collector: network interfaces: %w", err)
-	}
-	out := make([]Interface, 0, len(stats))
-	for _, stat := range stats {
-		ifaces := Interface{
-			Name:      stat.Name,
-			MAC:       stat.HardwareAddr,
-			Addresses: []string{},
-			IPv4:      []string{},
-			IPv6:      []string{},
-			Up:        slices.Contains(stat.Flags, interfaceUpFlag),
-		}
-		for _, addr := range stat.Addrs {
-			literal, family := interfaceAddrLiteral(addr.Addr)
-			if literal == "" {
-				continue
-			}
-			ifaces.Addresses = append(ifaces.Addresses, literal)
-			if family == 4 {
-				ifaces.IPv4 = append(ifaces.IPv4, literal)
-			} else {
-				ifaces.IPv6 = append(ifaces.IPv6, literal)
-			}
-		}
-		out = append(out, ifaces)
-	}
-	slices.SortFunc(out, func(a, b Interface) int { return strings.Compare(a.Name, b.Name) })
-	if len(out) > maxReportInterfaces {
-		out = out[:maxReportInterfaces]
-	}
-	return out, nil
-}
-
-// interfaceAddrLiteral turns one address as the standard library prints it
-// ("192.168.1.5/24", "fe80::1%eth0/64") into the bare literal the report
-// carries — plan 0.4.2 stores addresses unscoped — together with the address
-// family it belongs to. An IPv4-mapped IPv6 address is unmapped first, because
-// a connection's remote address resolves to the IPv4 host, and the two would
-// otherwise never match.
-func interfaceAddrLiteral(raw string) (string, int) {
-	literal := raw
-	if i := strings.IndexByte(literal, '/'); i >= 0 {
-		literal = literal[:i]
-	}
-	addr, err := netip.ParseAddr(literal)
-	if err != nil {
-		return "", 0
-	}
-	addr = addr.WithZone("")
-	if addr.Is4In6() {
-		addr = addr.Unmap()
-	}
-	if addr.Is4() {
-		return addr.String(), 4
-	}
-	return addr.String(), 6
-}
-
 // collectLogSources reports what the agent can see of each configured log
 // source: the file's current size and inode, the identity the tailer follows
 // across a rename-and-create rotation. A source whose path is missing or
@@ -1047,69 +967,6 @@ func inodeOf(info os.FileInfo) uint64 {
 	return 0
 }
 
-// collectNet turns cumulative interface byte counters into the per-interface
-// rates of plan 0.4.2.
-//
-// A rate is a difference over the interval since the previous collection, so
-// the counters are kept on the Collector as netBaseline, under the same mutex
-// as the CPU baseline. The cycle that has no baseline records one and emits no
-// point at all: the backend's NetMetrics declares recv_bps and sent_bps
-// required, so a point cannot omit them and a zero would state that the
-// interface moved nothing. An empty net list for one report is the honest
-// version of "not measured yet", and every report after it carries real rates.
-//
-// An interface seen for the first time (a veth created between two reports) gets
-// a baseline and no point in the same way. A counter that moved backwards — an
-// interface reset — reports zero for that interface instead of a negative rate.
-// The elapsed time is measured from the clock, not assumed to be the configured
-// interval, so a slow collection does not inflate the rate.
-func (c *Collector) collectNet(
-	ctx context.Context,
-	counters func(context.Context, bool) ([]gopsnet.IOCountersStat, error),
-) ([]Net, error) {
-	stats, err := counters(ctx, true)
-	if err != nil {
-		return nil, fmt.Errorf("collector: network counters: %w", err)
-	}
-	now := c.now()
-
-	c.mu.Lock()
-	previous := c.netBaseline
-	next := make(map[string]netBaselineSample, len(stats))
-	out := make([]Net, 0, len(stats))
-	for _, stat := range stats {
-		if stat.Name == "" {
-			continue
-		}
-		next[stat.Name] = netBaselineSample{at: now, recv: stat.BytesRecv, sent: stat.BytesSent}
-		base, seen := previous[stat.Name]
-		if !seen {
-			continue
-		}
-		elapsed := now.Sub(base.at).Seconds()
-		if elapsed <= 0 {
-			continue
-		}
-		recv := nonNegativeRate(counterDelta(stat.BytesRecv, base.recv) / elapsed)
-		sent := nonNegativeRate(counterDelta(stat.BytesSent, base.sent) / elapsed)
-		out = append(out, Net{
-			Interface:  stat.Name,
-			RecvBPS:    &recv,
-			SentBPS:    &sent,
-			RecvErrors: stat.Errin,
-			SentErrors: stat.Errout,
-		})
-	}
-	c.netBaseline = next
-	c.mu.Unlock()
-
-	slices.SortFunc(out, func(a, b Net) int { return strings.Compare(a.Interface, b.Interface) })
-	if len(out) > maxReportNetInterfaces {
-		out = out[:maxReportNetInterfaces]
-	}
-	return out, nil
-}
-
 // processNamesByPID indexes a process table by pid, so a socket's owner is a
 // map lookup instead of another /proc read.
 func processNamesByPID(processes []Process) map[int32]string {
@@ -1135,18 +992,6 @@ func clampPercent(value float64) float64 {
 		return 100
 	}
 	return rounded
-}
-
-// counterDelta is the increase between two cumulative uint64 counters, floored
-// at zero. Subtracting in unsigned arithmetic is the trap this exists for: an
-// interface whose counters were reset between two collections would wrap to a
-// number near 2^64, and dividing that by the interval would report a colossal
-// spike instead of no traffic.
-func counterDelta(current, previous uint64) float64 {
-	if current <= previous {
-		return 0
-	}
-	return float64(current - previous)
 }
 
 // nonNegativeRate makes a measurement safe for a float field that must not be

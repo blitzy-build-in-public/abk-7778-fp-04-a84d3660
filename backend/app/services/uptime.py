@@ -567,6 +567,7 @@ async def totals(
     stop: datetime,
     *,
     now: datetime | None = None,
+    rows: Sequence[AvailabilityIntervalRead] | None = None,
 ) -> dict[str, float]:
     """Return the ``GET /api/v1/uptime`` totals of one window, derived from the intervals.
 
@@ -587,15 +588,24 @@ async def totals(
       when the window has no width at all, because an empty window has no unavailable
       time to report.
 
-    The sum comes from :func:`intervals`, so the list and the totals a single response
-    carries can never disagree. These are the interval figures; the contractual SLA
-    report recomputes its own from the same rows (plan 0.7.2).
+    The sum comes from the window's intervals — :func:`intervals` unless the caller hands
+    its own rows in through ``rows`` — so the list and the totals a single response carries
+    can never disagree. ``rows`` is for a caller that has already read the window: the
+    ``GET /api/v1/uptime`` route passes the rows it is about to return, so the response is
+    answered from one read in one snapshot instead of two reads a concurrent commit could
+    put out of step (a statement-per-statement snapshot under READ COMMITTED would let the
+    list and the figures describe different interval sets). The rows handed in must be
+    those :func:`intervals` returned for the same window and scope, already clipped to it.
+    These are the interval figures; the contractual SLA report recomputes its own from the
+    same rows (plan 0.7.2).
     """
     begin, end = _check_window(start, stop)
-    rows = await intervals(session, host_id, begin, end, now=now)
+    window_rows = (
+        await intervals(session, host_id, begin, end, now=now) if rows is None else list(rows)
+    )
     up_seconds = 0.0
     down_seconds = 0.0
-    for row in rows:
+    for row in window_rows:
         row_end = row.ended_at if row.ended_at is not None else end
         seconds = max(0.0, (row_end - row.started_at).total_seconds())
         if row.status == "up":

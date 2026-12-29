@@ -162,10 +162,12 @@ async def read_uptime(
     host-time so ``availability_percent`` stays a fraction of 100.
 
     The rows and the totals both come from ``app.services.uptime`` — the module that owns
-    ``host_status_events`` — so the list and the figures in one response cannot disagree.
-    An empty interval list is never an error: a host that has not reported yet (or a window
-    before it was enrolled) answers ``200`` with ``intervals: []`` and its totals, and the
-    dashboard says "no availability data" rather than showing downtime.
+    ``host_status_events`` — and the totals are taken from the very rows the list carries,
+    so one read of the window answers both halves of the response and the figures cannot
+    describe a different interval set from the list beside them. An empty interval list is
+    never an error: a host that has not reported yet (or a window before it was enrolled)
+    answers ``200`` with ``intervals: []`` and its totals, and the dashboard says "no
+    availability data" rather than showing downtime.
     """
     start, stop = parse_window(from_, to)
     scope = _filter_value(host_id)
@@ -176,7 +178,10 @@ async def read_uptime(
     # closed in the past keeps clipping an open interval to its own end.
     reference = stop if to is None else None
     rows = await uptime.intervals(session, scope, start, stop, now=reference)
-    figures = await uptime.totals(session, scope, start, stop, now=reference)
+    # The totals are summed from ``rows`` rather than re-read: a second select would take
+    # its own snapshot, and an interval written between the two reads would make the list
+    # and the figures of one response disagree.
+    figures = await uptime.totals(session, scope, start, stop, now=reference, rows=rows)
     return UptimeResponse(intervals=rows, totals=UptimeTotals.model_validate(figures))
 
 

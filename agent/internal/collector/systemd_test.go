@@ -11,8 +11,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fleetview/fleetview/agent/internal/config"
+	"github.com/fleetview/fleetview/agent/internal/probe"
 )
 
 // recordedSystemctlShow is the output of
@@ -174,6 +176,13 @@ func TestCollectUnitsRunsFixedArgv(t *testing.T) {
 	}
 	if !slices.Equal(gotArgs, wantArgs) {
 		t.Errorf("argv = %q, want %q", gotArgs, wantArgs)
+	}
+	// Every element is a constant of systemd.go: no unit name, path or request
+	// value reaches the command line (plan 0.4.3).
+	for _, arg := range gotArgs {
+		if strings.Contains(arg, ".service") {
+			t.Errorf("argv element %q names a unit, want only the fixed constants", arg)
+		}
 	}
 	if !slices.Equal(units, wantRecordedUnits) {
 		t.Errorf("units = %+v, want %+v", units, wantRecordedUnits)
@@ -529,4 +538,56 @@ func TestCollectCarriesUnitsAndDegradesSeparately(t *testing.T) {
 			t.Errorf("inventory.units = %+v, want an empty list", snap.Inventory.Units)
 		}
 	})
+}
+
+// systemdHealthyProbe answers every health check as healthy without touching
+// the network, so the Collect below dials nothing whatever services this build
+// host happens to run.
+func systemdHealthyProbe(_ context.Context, checks []probe.Check) []probe.Result {
+	results := make([]probe.Result, len(checks))
+	for i, check := range checks {
+		results[i] = probe.Result{Name: check.Name, Status: probe.StatusOK}
+	}
+	return results
+}
+
+// TestCollectUnitsAbsentProbeReportsSystemdFalse covers plan 0.4.3's inventory
+// flag for the branch every simulated host takes (plan 0.10.1): where the
+// startup probe found no systemctl, Collect reports systemd: false with an
+// empty unit list and never attempts the command. The other half — the probe
+// succeeded, so inventory.systemd is true — is covered by
+// TestCollectCarriesUnitsAndDegradesSeparately.
+func TestCollectUnitsAbsentProbeReportsSystemdFalse(t *testing.T) {
+	c, err := New(&config.Config{ReportInterval: config.Duration(30 * time.Second)}, Deps{
+		Probe: systemdHealthyProbe,
+		LookPath: func(string) (string, error) {
+			return "", errors.New(`exec: "systemctl": executable file not found in $PATH`)
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if c.SystemdAvailable() {
+		t.Fatal("SystemdAvailable() = true after a failed probe, want false")
+	}
+	// Wired to fail the test if reached: the startup probe settled the answer,
+	// so Collect must not issue the command (plan 0.4.3).
+	c.runSystemctl = func(context.Context, string, ...string) ([]byte, error) {
+		t.Error("Collect executed systemctl on a host whose probe found none")
+		return nil, errors.New("systemctl must not run")
+	}
+
+	snap, err := c.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if snap.Inventory.Systemd {
+		t.Error("inventory.systemd = true on a host whose probe found no systemctl, want false")
+	}
+	if snap.Inventory.Units == nil {
+		t.Error("inventory.units = nil, want the empty slice Collect starts with so the report serialises []")
+	}
+	if len(snap.Inventory.Units) != 0 {
+		t.Errorf("inventory.units = %+v, want an empty list", snap.Inventory.Units)
+	}
 }

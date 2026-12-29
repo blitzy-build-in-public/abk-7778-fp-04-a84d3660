@@ -7,7 +7,7 @@
  * (AAP 0.4.5). It draws what it is given and reports a selection through
  * `onSelect`.
  *
- * Three rules the canvas keeps true:
+ * Four rules the canvas keeps true:
  *
  * - The snapshot objects are never handed to the force simulation.
  *   `react-force-graph-2d` writes `x`/`y`/`vx`/`vy` onto the nodes it lays out
@@ -21,6 +21,17 @@
  *   marker beside its name and its last known ports still drawn underneath
  *   (AAP 0.7.5, N3, 0.10.2 row 8). No node is hidden because its data went
  *   quiet.
+ * - Labels are placed once per frame, never one node at a time, and painted
+ *   after every shape. They keep a constant on-screen size, so where the
+ *   layout parks two nodes closer than the sum of their label half-widths the
+ *   name lines collide and one node's port line lands under a neighbour's
+ *   name. `onRenderFramePost` plans every block in screen px — the selection
+ *   first, then hosts, then external leaves — nudging a colliding block below
+ *   the ones already placed and dropping its port line, or the whole label,
+ *   when the displacement budget runs out, and then draws what it placed once
+ *   every node shape is down, so a shape painted late in the frame cannot
+ *   cover a label painted early. The node keeps its shape, its tooltip and its
+ *   row in the page's node list either way.
  * - Colour, font and opacity come only from `theme.graphPalette` (AAP 0.6.3,
  *   0.6.5). The numbers canvas drawing needs — radii, ring gaps, label sizes,
  *   the simulation's tick budget — are the named constants below, beside the
@@ -148,9 +159,34 @@ const PORT_SEPARATOR = ' · ';
 /**
  * Zoom below which the port line is left to the node's tooltip: the labels keep
  * a constant on-screen size, so once the view is zoomed out far enough the
- * extra line would collide with neighbouring nodes.
+ * extra line would collide with neighbouring nodes. The placement planner
+ * applies the rule, which is why it measures in screen px.
  */
 const MIN_PORT_LABEL_ZOOM = 0.7;
+
+/**
+ * Height of a label's name line on screen, in px: the palette's label size at
+ * the labels' line spacing. The placement planner lays the blocks out in screen
+ * px because labels keep a constant on-screen size however far the view is
+ * zoomed; the tokens are therefore the only numbers involved (AAP 0.6.5).
+ */
+const NAME_LINE_PX = graphPalette.labelFontSize * LABEL_LINE_HEIGHT;
+/** Height of a node's port line on screen, in px: the ratio-scaled port font at the same line spacing. */
+const PORT_LINE_PX = graphPalette.labelFontSize * PORT_LABEL_FONT_RATIO * LABEL_LINE_HEIGHT;
+/**
+ * Clearance the placement planner keeps between two label blocks, in screen
+ * px: one spacing step, so a stack of labels still reads as separate blocks.
+ */
+const LABEL_CLEARANCE_PX = spacePx[1];
+/**
+ * Furthest the placement planner may move a label down from its natural anchor,
+ * in screen px: two label blocks, each a name line, a port line and the
+ * clearance that follows it. The budget exists because a label pushed further
+ * from its own node would sit nearer another node than the one it names, which
+ * misreads the graph; past it the label is left undrawn until zooming in
+ * separates the nodes again.
+ */
+const LABEL_MAX_SHIFT_PX = (NAME_LINE_PX + PORT_LINE_PX + LABEL_CLEARANCE_PX) * 2;
 
 /** Edge geometry: a thin line, thicker for a link that carries several connections. */
 const LINK_WIDTH = 1;
@@ -390,6 +426,214 @@ function escapeHtml(value: string): string {
 }
 
 /* ============================================================================
+ * Label placement
+ *
+ * Labels keep a constant on-screen size, so the force layout can park two
+ * nodes closer than the sum of their label half-widths and leave the name
+ * lines overlapping. The planner below places every label block in screen px,
+ * once per frame, in priority order; `paintLabels` draws exactly what it
+ * placed, so what was measured is what is drawn and no two blocks collide.
+ * ========================================================================== */
+
+/**
+ * The name line as the canvas draws it: the truncated name plus the status
+ * marker word when the node carries one. Composed here once so the planner
+ * measures the very string `paintLabels` draws — the two cannot drift apart.
+ */
+function labelNameText(node: GraphNode): string {
+  const name = truncateLabel(node.label);
+  const marker = markerFor(node);
+  return marker === null ? name : `${name} (${marker})`;
+}
+
+/**
+ * One node's label as the placement planner sees it: where the simulation has
+ * put the node, in graph units, and the two lines its label block is made of.
+ */
+export interface LabelLayout {
+  /** Node id — the key the returned placement map is read by. */
+  readonly id: string;
+  /** Node kind; a host outranks an external leaf when two labels compete for the same space. */
+  readonly kind: TopologyNodeKind;
+  /** Node centre across the canvas, in graph units. */
+  readonly x: number;
+  /** Node centre down the canvas, in graph units. */
+  readonly y: number;
+  /** Node radius in graph units; the label block starts below the shape. */
+  readonly radius: number;
+  /** The name line exactly as drawn: truncated, with any status marker word. */
+  readonly name: string;
+  /** The port line as drawn, or `null` when the node exposes no ports. */
+  readonly ports: string | null;
+}
+
+/**
+ * How one node's label block is drawn this frame: a downward displacement from
+ * the block's natural anchor and whether its port line fits under the name. A
+ * node absent from the returned map is drawn with no label at all this frame.
+ */
+export interface LabelPlacement {
+  /** Downward displacement from the natural anchor, in screen px; never negative. */
+  readonly shiftPx: number;
+  /** Whether the port line is drawn under the name line. */
+  readonly showPorts: boolean;
+}
+
+/**
+ * One form a label block can take — the full block with its port line, or the
+ * name alone — with the screen size of the box it needs.
+ */
+interface LabelForm {
+  readonly showPorts: boolean;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** A placed label block in screen px: the box the collision test compares. */
+interface LabelRect {
+  readonly left: number;
+  readonly right: number;
+  readonly top: number;
+  readonly bottom: number;
+}
+
+/**
+ * Rank of a label in the placement order: the selection first, then hosts, then
+ * the external leaves the hosts talked to. With the id tie-break in
+ * {@link planLabelPlacements} the order is the same on every frame, so two
+ * frames of a 30-second poll — or two zoom levels — never swap which label
+ * yields.
+ */
+function labelRank(label: LabelLayout, selectedId: string | null): number {
+  if (label.id === selectedId) {
+    return 0;
+  }
+  return label.kind === 'host' ? 1 : 2;
+}
+
+/**
+ * The first position at or below the natural anchor that keeps a label block
+ * clear of every block already placed, or `null` when clearing them would push
+ * it further down than `LABEL_MAX_SHIFT_PX`. Each collision moves the block to
+ * just below its blocker plus the clearance — a tight stack rather than a
+ * coarse grid — which strictly increases `top`, so the loop terminates.
+ */
+function placeRect(
+  left: number,
+  right: number,
+  naturalTop: number,
+  heightPx: number,
+  placed: readonly LabelRect[],
+): LabelRect | null {
+  let top = naturalTop;
+  for (;;) {
+    const bottom = top + heightPx;
+    const blocker = placed.find(
+      (block) =>
+        left < block.right + LABEL_CLEARANCE_PX &&
+        block.left < right + LABEL_CLEARANCE_PX &&
+        top < block.bottom + LABEL_CLEARANCE_PX &&
+        block.top < bottom + LABEL_CLEARANCE_PX,
+    );
+    if (blocker === undefined) {
+      return { left, right, top, bottom };
+    }
+    top = blocker.bottom + LABEL_CLEARANCE_PX;
+    if (top - naturalTop > LABEL_MAX_SHIFT_PX) {
+      return null;
+    }
+  }
+}
+
+/**
+ * Plans where each node's label block is drawn this frame, in screen px.
+ *
+ * `scale` is the zoom factor the frame was painted at and must be positive —
+ * the component clamps a non-positive scale to 1 before calling, because a
+ * zero scale would collapse every block onto the origin. `measure` returns the
+ * width of `text` at `fontSizePx` in screen px, which the frame's canvas
+ * context answers with `measureText` while the labels' on-screen size stays
+ * the palette's size.
+ *
+ * A node's port line is offered only at or above `MIN_PORT_LABEL_ZOOM`, and a
+ * port line that will not fit is dropped before the name: each label is tried
+ * with its port line and without it, and the placement that moves it least
+ * wins, a tie keeping the port line. A label no form can place inside
+ * `LABEL_MAX_SHIFT_PX` gets no entry, which leaves it undrawn this frame.
+ */
+export function planLabelPlacements(
+  labels: readonly LabelLayout[],
+  measure: (text: string, fontSizePx: number) => number,
+  scale: number,
+  selectedId: string | null,
+): Map<string, LabelPlacement> {
+  const ordered = [...labels].sort((first, second) => {
+    const byRank = labelRank(first, selectedId) - labelRank(second, selectedId);
+    if (byRank !== 0) {
+      return byRank;
+    }
+    if (first.id < second.id) {
+      return -1;
+    }
+    return first.id > second.id ? 1 : 0;
+  });
+
+  const placements = new Map<string, LabelPlacement>();
+  const placed: LabelRect[] = [];
+  const portLineEligible = scale >= MIN_PORT_LABEL_ZOOM;
+
+  for (const label of ordered) {
+    const naturalTop = label.y * scale + (label.radius + LABEL_GAP) * scale;
+    const nameWidth = measure(label.name, graphPalette.labelFontSize);
+    const ports = portLineEligible ? label.ports : null;
+
+    const forms: LabelForm[] = [];
+    if (ports !== null) {
+      const portWidth = measure(ports, graphPalette.labelFontSize * PORT_LABEL_FONT_RATIO);
+      forms.push({
+        showPorts: true,
+        width: Math.max(nameWidth, portWidth),
+        height: NAME_LINE_PX + PORT_LINE_PX,
+      });
+    }
+    forms.push({ showPorts: false, width: nameWidth, height: NAME_LINE_PX });
+
+    let chosen: { readonly placement: LabelPlacement; readonly rect: LabelRect } | null = null;
+    for (const form of forms) {
+      const centreX = label.x * scale;
+      const rect = placeRect(
+        centreX - form.width / 2,
+        centreX + form.width / 2,
+        naturalTop,
+        form.height,
+        placed,
+      );
+      if (rect === null) {
+        continue;
+      }
+      const shiftPx = rect.top - naturalTop;
+      // The port-line form is tried first and only a strictly smaller shift
+      // replaces it, so a tie keeps the port line.
+      if (chosen === null || shiftPx < chosen.placement.shiftPx) {
+        chosen = { placement: { shiftPx, showPorts: form.showPorts }, rect };
+      }
+    }
+
+    if (chosen === null) {
+      // No form fits within the budget, so the label is left undrawn this
+      // frame. The node keeps its shape, its tooltip and its row in the page's
+      // node list, and zooming in separates the nodes while the labels keep
+      // their on-screen size, so the name returns.
+      continue;
+    }
+    placements.set(label.id, chosen.placement);
+    placed.push(chosen.rect);
+  }
+
+  return placements;
+}
+
+/* ============================================================================
  * Component
  * ========================================================================== */
 
@@ -424,9 +668,11 @@ export function TopologyGraph({
    * link's endpoints — so handing it the query cache's own objects would
    * rewrite server state in place (AAP 0.14.1). A link whose endpoint is not
    * among the nodes the page passed is dropped rather than left dangling for
-   * the engine to strand.
+   * the engine to strand. The nodes are typed as the engine's own laid-out
+   * node because these copies are what it writes `x` and `y` onto, which the
+   * label planner reads.
    */
-  const graphNodes = useMemo<GraphNode[]>(
+  const graphNodes = useMemo<SimNode[]>(
     () =>
       nodes.map((node) => ({
         id: node.id,
@@ -579,13 +825,12 @@ export function TopologyGraph({
 
   /*
    * Node painting replaces the library's own drawing (`nodeCanvasObjectMode`
-   * defaults to `replace`). Each node is its shape in its fill, dimmed when its
-   * data is stale or its host unhealthy, with the dashed ring and marker word
-   * that say so; labels and port lines are drawn at a constant on-screen size
-   * by dividing the theme's size by the zoom scale.
+   * defaults to `replace`). It draws the node's shape only — its fill, dimmed
+   * when its data is stale or its host unhealthy, the dashed ring that says so
+   * and the selection ring — and leaves the label to `paintLabels`.
    */
   const paintNode = useCallback(
-    (node: SimNode, ctx: CanvasRenderingContext2D, globalScale: number): void => {
+    (node: SimNode, ctx: CanvasRenderingContext2D): void => {
       const x = node.x ?? 0;
       const y = node.y ?? 0;
       const radius = radiusFor(node, degreeById.get(node.id) ?? 0);
@@ -623,26 +868,69 @@ export function TopologyGraph({
         ctx.stroke();
         ctx.restore();
       }
-
-      const scale = globalScale > 0 ? globalScale : 1;
-      const labelSize = graphPalette.labelFontSize / scale;
-      const labelY = y + radius + LABEL_GAP;
-      const marker = markerFor(node);
-      const name = truncateLabel(node.label);
-
-      ctx.save();
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      ctx.fillStyle = graphPalette.label;
-      ctx.font = `${labelSize}px ${graphPalette.labelFont}`;
-      ctx.fillText(marker === null ? name : `${name} (${marker})`, x, labelY);
-      if (node.ports.length > 0 && scale >= MIN_PORT_LABEL_ZOOM) {
-        ctx.font = `${labelSize * PORT_LABEL_FONT_RATIO}px ${graphPalette.labelFont}`;
-        ctx.fillText(formatPorts(node.ports), x, labelY + labelSize * LABEL_LINE_HEIGHT);
-      }
-      ctx.restore();
     },
     [degreeById, effectiveSelectedId],
+  );
+
+  /*
+   * The label pass, run by the library once every node has been painted
+   * (`onRenderFramePost`), so a shape drawn late in the frame cannot cover a
+   * label drawn earlier: the library paints nodes one at a time, and a label
+   * that shared its node's paint was being erased by the next node's disc where
+   * the layout crowded them.
+   *
+   * Placement and painting happen in this one pass, from the positions the
+   * frame has just laid out — planning a frame ahead of them would put a label
+   * where its node no longer is while the simulation and the fit animation move
+   * it. Labels keep a constant on-screen size, which makes their widths the
+   * palette's sizes in screen px whatever the zoom; the frame's own context
+   * measures them through `measureText`, and the planner compares the blocks
+   * from each node's `x * scale` / `y * scale` — the frame transform is a
+   * uniform translate and scale, and the translate is common to every node, so
+   * leaving it out changes no comparison. A node the planner left out carries
+   * no label this frame, and the block it did place is drawn with its planned
+   * displacement scaled back into graph units.
+   */
+  const paintLabels = useCallback(
+    (ctx: CanvasRenderingContext2D, globalScale: number): void => {
+      const scale = globalScale > 0 ? globalScale : 1;
+      const labelSize = graphPalette.labelFontSize / scale;
+      const measure = (text: string, fontSizePx: number): number => {
+        ctx.font = `${fontSizePx}px ${graphPalette.labelFont}`;
+        return ctx.measureText(text).width;
+      };
+      const layouts = graphNodes.map<LabelLayout>((node) => ({
+        id: node.id,
+        kind: node.kind,
+        x: node.x ?? 0,
+        y: node.y ?? 0,
+        radius: radiusFor(node, degreeById.get(node.id) ?? 0),
+        name: labelNameText(node),
+        ports: node.ports.length > 0 ? formatPorts(node.ports) : null,
+      }));
+      const placements = planLabelPlacements(layouts, measure, scale, effectiveSelectedId);
+
+      for (const label of layouts) {
+        const placement = placements.get(label.id);
+        if (placement === undefined) {
+          continue;
+        }
+        const { x, y, radius } = label;
+        const labelY = y + radius + LABEL_GAP + placement.shiftPx / scale;
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = graphPalette.label;
+        ctx.font = `${labelSize}px ${graphPalette.labelFont}`;
+        ctx.fillText(label.name, x, labelY);
+        if (placement.showPorts && label.ports !== null) {
+          ctx.font = `${labelSize * PORT_LABEL_FONT_RATIO}px ${graphPalette.labelFont}`;
+          ctx.fillText(label.ports, x, labelY + labelSize * LABEL_LINE_HEIGHT);
+        }
+        ctx.restore();
+      }
+    },
+    [graphNodes, degreeById, effectiveSelectedId],
   );
 
   /*
@@ -740,6 +1028,7 @@ export function TopologyGraph({
         height={canvasHeight}
         backgroundColor={graphPalette.background}
         nodeRelSize={HOST_NODE_RADIUS}
+        onRenderFramePost={paintLabels}
         nodeCanvasObject={paintNode}
         nodePointerAreaPaint={paintPointerArea}
         nodeLabel={nodeTooltip}

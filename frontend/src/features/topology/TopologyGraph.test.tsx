@@ -1,6 +1,6 @@
 /**
- * Behavioural tests for the topology graph's wrapper (AAP 0.6.2, 0.6.5, 0.7.5,
- * 0.14.2).
+ * Behavioural tests for the topology graph's wrapper and its label placement
+ * planner (AAP 0.6.2, 0.6.5, 0.7.5, 0.14.2).
  *
  * The canvas is `react-force-graph-2d`'s to paint and jsdom has neither a
  * layout engine nor a real 2d context, so what is asserted here is the frame
@@ -9,13 +9,23 @@
  * than written as a bare length — 560px when the page passes none, and the
  * page's own height when it passes one — and an explicit message instead of an
  * empty force graph when the snapshot has no nodes (AAP 0.7.5).
+ *
+ * Label placement is asserted through `planLabelPlacements`, the pure planner
+ * the frame's `onRenderFramePre` pass feeds. Labels keep a constant on-screen
+ * size, so where the force layout parks two nodes closer than the sum of their
+ * label half-widths their name lines collide and one node's port line lands
+ * under a neighbour's name. The planner takes its text measurement as an
+ * argument — there is no 2d context to measure with here — so the cases below
+ * supply a deterministic one and assert each shift as arithmetic on the
+ * palette's line sizes.
  */
 import { render } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
-import type { TopologyLink, TopologyNode } from '../../api/types';
-import { spacePx } from '../../theme';
-import { TopologyGraph } from './TopologyGraph';
+import type { TopologyLink, TopologyNode, TopologyNodeKind } from '../../api/types';
+import { graphPalette, spacePx } from '../../theme';
+import { TopologyGraph, planLabelPlacements } from './TopologyGraph';
+import type { LabelLayout, LabelPlacement } from './TopologyGraph';
 
 /**
  * The default wrapper height, derived from the spacing scale exactly as the
@@ -127,5 +137,207 @@ describe('TopologyGraph wrapper', () => {
     expect(container.textContent).toBe('No topology in this snapshot.');
     expect(container.querySelector('[role="status"]')).not.toBeNull();
     expect(container.querySelector('[role="img"]')).toBeNull();
+  });
+});
+
+/* ============================================================================
+ * Label placement
+ * ========================================================================== */
+
+/**
+ * A host's unconnected radius in graph units — TopologyGraph's
+ * `HOST_NODE_RADIUS` — so each case's anchor arithmetic is explicit.
+ */
+const NODE_RADIUS = 6;
+
+/**
+ * The line geometry the planner derives from the palette: `LABEL_LINE_HEIGHT`
+ * and `PORT_LABEL_FONT_RATIO` are private to the component, so they are
+ * restated here and the line heights computed from the same tokens rather than
+ * copied from a number a previous run produced (AAP 0.6.5).
+ */
+const LABEL_LINE_HEIGHT = 1.2;
+const PORT_LABEL_FONT_RATIO = 0.85;
+const NAME_LINE_PX = graphPalette.labelFontSize * LABEL_LINE_HEIGHT;
+const PORT_LINE_PX = graphPalette.labelFontSize * PORT_LABEL_FONT_RATIO * LABEL_LINE_HEIGHT;
+/** One spacing step: the clearance the planner keeps between two label blocks. */
+const LABEL_CLEARANCE_PX = spacePx[1];
+/** The component's private `MIN_PORT_LABEL_ZOOM`: at it the port line is still eligible. */
+const MIN_PORT_LABEL_ZOOM = 0.7;
+
+/**
+ * Deterministic text metric: a glyph advances half the font size, so a string
+ * is `characters × fontSizePx / 2` wide and every expected shift below is
+ * arithmetic rather than a captured measurement.
+ */
+function measureHalfEm(text: string, fontSizePx: number): number {
+  return (text.length * fontSizePx) / 2;
+}
+
+/** One planner input: a node of `kind` at (x, y) in graph units, `NODE_RADIUS` wide, with its two lines. */
+function labelLayout(
+  id: string,
+  kind: TopologyNodeKind,
+  name: string,
+  x: number,
+  y: number,
+  ports: string | null,
+): LabelLayout {
+  return { id, kind, x, y, radius: NODE_RADIUS, name, ports };
+}
+
+/**
+ * One planner case: the labels, zoom and selection the planner is called with,
+ * and the placement it must return per node id. A `null` expectation asserts
+ * that the node gets no entry at all — the frame leaves its label undrawn.
+ */
+interface PlacementCase {
+  readonly name: string;
+  readonly labels: readonly LabelLayout[];
+  readonly scale: number;
+  readonly selectedId: string | null;
+  readonly expected: readonly (readonly [string, LabelPlacement | null])[];
+}
+
+/**
+ * All six placement situations, written as inputs to the one planner:
+ *
+ * - (a) nodes far enough apart that no block reaches another;
+ * - (b) two hosts whose name lines overlap, the lower-ranked one pushed to just
+ *   below the higher-ranked block plus the clearance;
+ * - (c) a selected external leaf that outranks a host which otherwise wins;
+ * - (d) the port line withheld below `MIN_PORT_LABEL_ZOOM` and kept at it;
+ * - (e) a label a stack pushes past the displacement budget, left undrawn;
+ * - (f) a name that fits where its port line would collide with the node below.
+ */
+const PLACEMENT_CASES: readonly PlacementCase[] = [
+  {
+    name: '(a) labels far apart keep their natural anchor and their port line',
+    labels: [
+      labelLayout('host-a', 'host', 'sim-host-a', 100, 100, '8080'),
+      labelLayout('host-b', 'host', 'sim-host-b', 400, 100, '9090'),
+    ],
+    scale: 1,
+    selectedId: null,
+    expected: [
+      ['host-a', { shiftPx: 0, showPorts: true }],
+      ['host-b', { shiftPx: 0, showPorts: true }],
+    ],
+  },
+  {
+    name: '(b) overlapping name lines: the lower-ranked label drops one full block below the other',
+    labels: [
+      labelLayout('host-a', 'host', 'sim-host-a', 100, 100, '8080'),
+      labelLayout('host-b', 'host', 'sim-host-b', 120, 100, '9090'),
+    ],
+    scale: 1,
+    selectedId: null,
+    expected: [
+      ['host-a', { shiftPx: 0, showPorts: true }],
+      // host-a's name and port lines plus the clearance below them.
+      ['host-b', { shiftPx: NAME_LINE_PX + PORT_LINE_PX + LABEL_CLEARANCE_PX, showPorts: true }],
+    ],
+  },
+  {
+    name: '(c) the selected external leaf keeps its anchor over a host that would otherwise win',
+    labels: [
+      labelLayout('host-a', 'host', 'sim-host-a', 100, 100, '8080'),
+      labelLayout('external-1', 'external', '203.0.113.7', 100, 100, null),
+    ],
+    scale: 1,
+    selectedId: 'external-1',
+    expected: [
+      ['external-1', { shiftPx: 0, showPorts: false }],
+      ['host-a', { shiftPx: NAME_LINE_PX + LABEL_CLEARANCE_PX, showPorts: true }],
+    ],
+  },
+  {
+    name: '(c) with nothing selected the host wins the same anchor instead',
+    labels: [
+      labelLayout('host-a', 'host', 'sim-host-a', 100, 100, '8080'),
+      labelLayout('external-1', 'external', '203.0.113.7', 100, 100, null),
+    ],
+    scale: 1,
+    selectedId: null,
+    expected: [
+      ['host-a', { shiftPx: 0, showPorts: true }],
+      [
+        'external-1',
+        { shiftPx: NAME_LINE_PX + PORT_LINE_PX + LABEL_CLEARANCE_PX, showPorts: false },
+      ],
+    ],
+  },
+  {
+    name: '(d) below the port-label zoom the port line is dropped and the name kept',
+    labels: [labelLayout('host-a', 'host', 'sim-host-a', 100, 100, '8080')],
+    scale: MIN_PORT_LABEL_ZOOM - 0.2,
+    selectedId: null,
+    expected: [['host-a', { shiftPx: 0, showPorts: false }]],
+  },
+  {
+    name: '(d) at the port-label zoom the port line is still offered',
+    labels: [labelLayout('host-a', 'host', 'sim-host-a', 100, 100, '8080')],
+    scale: MIN_PORT_LABEL_ZOOM,
+    selectedId: null,
+    expected: [['host-a', { shiftPx: 0, showPorts: true }]],
+  },
+  {
+    // host-a and host-b stack from y=100; host-c's anchor at y=99 would have to
+    // drop 71.16 px, past the budget of two blocks (70.16 px).
+    name: '(e) a label a stack pushes past the shift budget is left undrawn',
+    labels: [
+      labelLayout('host-a', 'host', 'sim-host-a', 100, 100, '8080'),
+      labelLayout('host-b', 'host', 'sim-host-b', 100, 100, '8080'),
+      labelLayout('host-c', 'host', 'sim-host-c', 100, 99, '8080'),
+    ],
+    scale: 1,
+    selectedId: null,
+    expected: [
+      ['host-a', { shiftPx: 0, showPorts: true }],
+      ['host-b', { shiftPx: NAME_LINE_PX + PORT_LINE_PX + LABEL_CLEARANCE_PX, showPorts: true }],
+      ['host-c', null],
+    ],
+  },
+  {
+    // host-b's name-only block ends 7.2 px above host-a's — 3.2 px more than the
+    // clearance — while its port line would put the block's bottom 7.08 px
+    // inside host-a's block, so the name fits untouched and the port line does not.
+    name: '(f) a name that fits where its port line does not: the port line is dropped, the name stays put',
+    labels: [
+      labelLayout('host-a', 'host', 'sim-host-a', 100, 200, null),
+      labelLayout('host-b', 'host', 'sim-host-b', 100, 176, '8080'),
+    ],
+    scale: 1,
+    selectedId: null,
+    expected: [
+      ['host-a', { shiftPx: 0, showPorts: false }],
+      ['host-b', { shiftPx: 0, showPorts: false }],
+    ],
+  },
+];
+
+describe('planLabelPlacements', () => {
+  it.each(PLACEMENT_CASES)('$name', ({ labels, scale, selectedId, expected }) => {
+    const placements = planLabelPlacements(labels, measureHalfEm, scale, selectedId);
+
+    expect(placements.size, 'placed labels').toBe(
+      expected.filter(([, placement]) => placement !== null).length,
+    );
+    for (const [id, placement] of expected) {
+      const actual = placements.get(id);
+      if (placement === null) {
+        expect(actual, `${id} is left undrawn`).toBeUndefined();
+        continue;
+      }
+      if (actual === undefined) {
+        throw new Error(`expected a placement for ${id}, got none`);
+      }
+      if (placement.shiftPx === 0) {
+        expect(actual.shiftPx, `${id} stays at its natural anchor`).toBe(0);
+      } else {
+        expect(actual.shiftPx, `${id} shift`).toBeCloseTo(placement.shiftPx, 9);
+      }
+      expect(actual.showPorts, `${id} port line`).toBe(placement.showPorts);
+    }
   });
 });

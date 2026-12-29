@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -494,7 +495,7 @@ func TestNewAppliesDefaultsAndCreatesItsState(t *testing.T) {
 	}
 }
 
-func TestReportPostsTheStampedPayload(t *testing.T) {
+func TestReportAccepted(t *testing.T) {
 	ts := newTestServer(t, acceptAll)
 	rep := newTestReporter(t, ts, "", nil)
 
@@ -606,7 +607,7 @@ func TestReportPostsTheStampedPayload(t *testing.T) {
 	}
 }
 
-func TestReportClassifiesADuplicateAcknowledgement(t *testing.T) {
+func TestReportDuplicate(t *testing.T) {
 	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
 		writeJSON(w, http.StatusAccepted, duplicateBody)
 	})
@@ -625,68 +626,146 @@ func TestReportClassifiesADuplicateAcknowledgement(t *testing.T) {
 	if result.Spooled {
 		t.Errorf("a duplicate acknowledgement spooled the report")
 	}
-	if len(ts.recorded()) != 1 {
-		t.Errorf("the server saw %d requests, want 1", len(ts.recorded()))
+	if got := len(ts.recorded()); got != 1 {
+		t.Errorf("the server saw %d requests, want 1", got)
+	}
+	if got := rep.spool.Len(); got != 0 {
+		t.Errorf("the spool holds %d records after a duplicate, want 0", got)
 	}
 }
 
-func TestSequenceIsPersistedBeforeTheReportIsAttempted(t *testing.T) {
-	stateDir := t.TempDir()
+func TestReportSequencePersistedAndMonotonic(t *testing.T) {
+	// The sequence is the report's idempotency key: it is stamped and persisted
+	// before the report is sent or spooled, and a restart continues from the
+	// persisted counter instead of reusing a number the control plane would read
+	// as a duplicate and skip evaluating (AAP §0.4.2).
+	t.Run("persisted before the attempt and continued across a restart", func(t *testing.T) {
+		stateDir := t.TempDir()
 
-	var mu sync.Mutex
-	var inFlight string
-	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-		data, err := os.ReadFile(filepath.Join(stateDir, sequenceFileName))
-		mu.Lock()
-		switch {
-		case err != nil:
-			inFlight = "read failed: " + err.Error()
-		default:
-			inFlight = strings.TrimSpace(string(data))
+		var mu sync.Mutex
+		var inFlight string
+		ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+			data, err := os.ReadFile(filepath.Join(stateDir, sequenceFileName))
+			mu.Lock()
+			switch {
+			case err != nil:
+				inFlight = "read failed: " + err.Error()
+			default:
+				inFlight = strings.TrimSpace(string(data))
+			}
+			mu.Unlock()
+			writeJSON(w, http.StatusAccepted, acceptedBody)
+		})
+		rep := newTestReporter(t, ts, stateDir, nil)
+
+		// A missing sequence file is a first start: the counter is 0, so the
+		// first report this host ever sends carries sequence 1.
+		if got := rep.lastSequence; got != 0 {
+			t.Errorf("lastSequence = %d with no sequence file, want 0", got)
 		}
+
+		if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+
+		mu.Lock()
+		seen := inFlight
 		mu.Unlock()
-		writeJSON(w, http.StatusAccepted, acceptedBody)
+		if seen != "1" {
+			t.Errorf("the sequence file held %q while sequence 1 was in flight, want 1", seen)
+		}
+
+		data, err := os.ReadFile(filepath.Join(stateDir, sequenceFileName))
+		if err != nil {
+			t.Fatalf("read the sequence file: %v", err)
+		}
+		if got := strings.TrimSpace(string(data)); got != "1" {
+			t.Errorf("the sequence file holds %q after the report, want 1", got)
+		}
+		info, err := os.Stat(filepath.Join(stateDir, sequenceFileName))
+		if err != nil {
+			t.Fatalf("stat the sequence file: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != stateFileMode {
+			t.Errorf("the sequence file mode is %o, want %o", perm, stateFileMode)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, sequenceTempName)); !os.IsNotExist(err) {
+			t.Errorf("the temporary sequence file was left behind: %v", err)
+		}
+
+		// A second reporter over the same state directory continues from the
+		// persisted counter instead of reusing a sequence.
+		restarted := newTestReporter(t, ts, stateDir, nil)
+		if got := restarted.lastSequence; got != 1 {
+			t.Errorf("a restarted reporter loaded sequence %d, want 1", got)
+		}
+		if _, err := restarted.Report(context.Background(), testSnapshot()); err != nil {
+			t.Fatalf("Report after restart: %v", err)
+		}
+		got := ts.sequences()
+		if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+			t.Fatalf("sequences across a restart = %v, want [1 2]", got)
+		}
+		t.Logf("the report before the restart carried sequence %d; the report after it carried sequence %d",
+			got[0], got[1])
+		if got[1] <= got[0] {
+			t.Errorf("the sequence after a restart (%d) is not greater than the one before it (%d)", got[1], got[0])
+		}
 	})
-	rep := newTestReporter(t, ts, stateDir, nil)
 
-	if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
-		t.Fatalf("Report: %v", err)
-	}
+	t.Run("stamped before the report is spooled", func(t *testing.T) {
+		stateDir := t.TempDir()
+		closed := newTestServer(t, acceptAll)
+		backendURL := closed.srv.URL
+		closed.srv.Close()
 
-	mu.Lock()
-	seen := inFlight
-	mu.Unlock()
-	if seen != "1" {
-		t.Errorf("the sequence file held %q while sequence 1 was in flight, want 1", seen)
-	}
+		cfg := &config.Config{BackendURL: backendURL, HostID: testHostID, StateDir: stateDir}
+		rep, err := New(cfg, Options{
+			Token:        testToken,
+			AgentVersion: testAgentVersion,
+			Logger:       discardLogger(),
+			Now:          testNow,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = rep.Close() })
 
-	data, err := os.ReadFile(filepath.Join(stateDir, sequenceFileName))
-	if err != nil {
-		t.Fatalf("read the sequence file: %v", err)
-	}
-	if got := strings.TrimSpace(string(data)); got != "1" {
-		t.Errorf("the sequence file holds %q after the report, want 1", got)
-	}
-	info, err := os.Stat(filepath.Join(stateDir, sequenceFileName))
-	if err != nil {
-		t.Fatalf("stat the sequence file: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != stateFileMode {
-		t.Errorf("the sequence file mode is %o, want %o", perm, stateFileMode)
-	}
-	if _, err := os.Stat(filepath.Join(stateDir, sequenceTempName)); !os.IsNotExist(err) {
-		t.Errorf("the temporary sequence file was left behind: %v", err)
-	}
+		result, err := rep.Report(context.Background(), testSnapshot())
+		if err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+		if !result.Spooled {
+			t.Fatalf("the report was not spooled although the backend was unreachable")
+		}
 
-	// A second reporter over the same state directory continues from the
-	// persisted counter instead of reusing a sequence.
-	restarted := newTestReporter(t, ts, stateDir, nil)
-	if _, err := restarted.Report(context.Background(), testSnapshot()); err != nil {
-		t.Fatalf("Report after restart: %v", err)
-	}
-	if got := ts.sequences(); len(got) != 2 || got[0] != 1 || got[1] != 2 {
-		t.Errorf("sequences across a restart = %v, want [1 2]", got)
-	}
+		written, err := os.ReadFile(filepath.Join(stateDir, sequenceFileName))
+		if err != nil {
+			t.Fatalf("read the sequence file: %v", err)
+		}
+		persisted := strings.TrimSpace(string(written))
+
+		records, err := rep.spool.Peek(1)
+		if err != nil {
+			t.Fatalf("peek the spool: %v", err)
+		}
+		if len(records) != 1 {
+			t.Fatalf("the spool holds %d records, want 1", len(records))
+		}
+		var spooled struct {
+			Sequence int64 `json:"sequence"`
+		}
+		if err := json.Unmarshal(records[0], &spooled); err != nil {
+			t.Fatalf("decode the spooled payload: %v", err)
+		}
+		if fmt.Sprint(spooled.Sequence) != persisted {
+			t.Errorf("the spooled payload carries sequence %d while the sequence file holds %q: the number is stamped before the report is spooled",
+				spooled.Sequence, persisted)
+		}
+		if spooled.Sequence != 1 {
+			t.Errorf("the spooled payload carries sequence %d, want 1", spooled.Sequence)
+		}
+	})
 }
 
 func TestDamagedSequenceFileRestartsAtOne(t *testing.T) {
@@ -713,7 +792,10 @@ func TestDamagedSequenceFileRestartsAtOne(t *testing.T) {
 	}
 }
 
-func TestRejectedReportsAreNeverSpooledOrRetried(t *testing.T) {
+func TestReportRejectedNotRetried(t *testing.T) {
+	// A 4xx is a permanent refusal of this payload: it is never retried and
+	// never spooled, and the operator has to see it, so the outcome is logged at
+	// Warn with the status the control plane answered (AAP §0.4.2, §0.14.1).
 	for _, status := range []int{
 		http.StatusBadRequest,
 		http.StatusForbidden,
@@ -724,10 +806,11 @@ func TestRejectedReportsAreNeverSpooledOrRetried(t *testing.T) {
 		http.StatusTooManyRequests,
 	} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
+			logs := &syncBuffer{}
 			ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
 				writeEnvelope(w, status, "refused", "the control plane refused the report")
 			})
-			rep := newTestReporter(t, ts, "", nil)
+			rep := newTestReporter(t, ts, "", withLogger(logs))
 
 			result, err := rep.Report(context.Background(), testSnapshot())
 			if err != nil {
@@ -747,6 +830,17 @@ func TestRejectedReportsAreNeverSpooledOrRetried(t *testing.T) {
 			}
 			if got := rep.spool.Len(); got != 0 {
 				t.Errorf("the spool holds %d records after a rejection, want 0", got)
+			}
+
+			out := logs.String()
+			if !strings.Contains(out, "level=WARN") {
+				t.Errorf("the rejection was not logged at Warn: %s", out)
+			}
+			if !strings.Contains(out, fmt.Sprintf("status=%d", status)) {
+				t.Errorf("the warning does not name the status %d: %s", status, out)
+			}
+			if strings.Contains(out, testToken) {
+				t.Errorf("the agent token reached the log: %s", out)
 			}
 		})
 	}
@@ -774,6 +868,11 @@ func TestAnUnexpectedRedirectIsRejected(t *testing.T) {
 }
 
 func TestRateLimitIsRejectedAndLogsRetryAfter(t *testing.T) {
+	// A 429 is classified as a rejection and never retried: the backend's ingest
+	// ceiling is 10 reports per minute per host against a 2-per-minute cadence,
+	// so being told to slow down means the limit or the interval was
+	// misconfigured rather than that the control plane is under load (AAP
+	// §0.7.3). The Retry-After the answer carried is logged for the operator.
 	logs := &syncBuffer{}
 	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
 		w.Header().Set("Retry-After", "30")
@@ -791,6 +890,12 @@ func TestRateLimitIsRejectedAndLogsRetryAfter(t *testing.T) {
 	if result.Spooled {
 		t.Errorf("a 429 was spooled; the rate ceiling is a misconfiguration, not load")
 	}
+	if got := len(ts.recorded()); got != 1 {
+		t.Errorf("the server saw %d requests, want 1 (a 429 is not retried)", got)
+	}
+	if got := rep.spool.Len(); got != 0 {
+		t.Errorf("the spool holds %d records after a 429, want 0", got)
+	}
 	out := logs.String()
 	if !strings.Contains(out, "retry_after=30s") {
 		t.Errorf("the Retry-After value is missing from the log: %s", out)
@@ -800,7 +905,11 @@ func TestRateLimitIsRejectedAndLogsRetryAfter(t *testing.T) {
 	}
 }
 
-func TestAuthenticationFailureIsNeverSpooled(t *testing.T) {
+func TestReportAuthFailureNotSpooled(t *testing.T) {
+	// A refused credential is not a transient failure: spooling it would fill
+	// the bounded spool with reports that can never be sent until the token is
+	// rotated, so each report is attempted once, refused, logged at Error and
+	// dropped (AAP §0.4.2).
 	logs := &syncBuffer{}
 	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
 		writeEnvelope(w, http.StatusUnauthorized, "unauthorized", "unknown agent token")
@@ -826,71 +935,83 @@ func TestAuthenticationFailureIsNeverSpooled(t *testing.T) {
 		t.Errorf("the server saw %d requests, want 2 (one per report, never retried)", got)
 	}
 	out := logs.String()
-	if !strings.Contains(out, "rotate it in the dashboard") {
-		t.Errorf("the auth refusal was not logged with its remedy: %s", out)
+	if !strings.Contains(out, "level=ERROR") {
+		t.Errorf("the auth refusal was not logged at Error: %s", out)
 	}
 	if !strings.Contains(out, testHostID) {
-		t.Errorf("the auth refusal was not logged with the host id: %s", out)
+		t.Errorf("the error line does not name the host id %q: %s", testHostID, out)
+	}
+	if !strings.Contains(out, "rotate it in the dashboard") {
+		t.Errorf("the auth refusal was not logged with its remedy: %s", out)
 	}
 	if strings.Contains(out, testToken) {
 		t.Errorf("the agent token reached the log: %s", out)
 	}
 }
 
-func TestPartialFailureIsRetriedOnceThenSpooled(t *testing.T) {
-	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-		writeJSON(w, http.StatusAccepted,
-			`{"accepted":false,"duplicate":false,"error":{"code":"partial","message":"evaluation deferred"}}`)
-	})
-	rep := newTestReporter(t, ts, "", nil)
+func TestReportPartialRetriedOnce(t *testing.T) {
+	// A 2xx that carries an error field is a partial acceptance: the report is
+	// retried once immediately and spooled if the retry is partial too (AAP
+	// §0.4.2). The retry is one attempt, never a loop.
+	partialBody := `{"accepted":false,"duplicate":false,"error":{"code":"partial","message":"evaluation deferred"}}`
 
-	result, err := rep.Report(context.Background(), testSnapshot())
-	if err != nil {
-		t.Fatalf("Report: %v", err)
-	}
-	if result.Outcome != OutcomePartial {
-		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomePartial)
-	}
-	if result.Attempts != 2 {
-		t.Errorf("attempts = %d, want 2 (one retry)", result.Attempts)
-	}
-	if !result.Spooled {
-		t.Errorf("a report that is still partial after its retry was not spooled")
-	}
-	if got := len(ts.recorded()); got != 2 {
-		t.Errorf("the server saw %d requests, want 2", got)
-	}
-	if got := rep.spool.Len(); got != 1 {
-		t.Errorf("the spool holds %d records, want 1", got)
-	}
-}
+	t.Run("still partial on the retry, so the report is spooled", func(t *testing.T) {
+		ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+			writeJSON(w, http.StatusAccepted, partialBody)
+		})
+		rep := newTestReporter(t, ts, "", nil)
 
-func TestPartialFailureThatRecoversOnTheRetryIsAccepted(t *testing.T) {
-	ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
-		if call == 1 {
-			writeJSON(w, http.StatusAccepted, `{"accepted":false,"duplicate":false,"error":"try again"}`)
-			return
+		result, err := rep.Report(context.Background(), testSnapshot())
+		if err != nil {
+			t.Fatalf("Report: %v", err)
 		}
-		writeJSON(w, http.StatusAccepted, acceptedBody)
+		if result.Outcome != OutcomePartial {
+			t.Errorf("outcome = %q, want %q", result.Outcome, OutcomePartial)
+		}
+		if result.Attempts != 2 {
+			t.Errorf("attempts = %d, want 2 (one retry)", result.Attempts)
+		}
+		if !result.Spooled {
+			t.Errorf("a report that is still partial after its retry was not spooled")
+		}
+		if got := len(ts.recorded()); got != 2 {
+			t.Errorf("the server saw %d requests, want 2: the retry is once, not a loop", got)
+		}
+		if got := rep.spool.Len(); got != 1 {
+			t.Errorf("the spool holds %d records, want 1", got)
+		}
 	})
-	rep := newTestReporter(t, ts, "", nil)
 
-	result, err := rep.Report(context.Background(), testSnapshot())
-	if err != nil {
-		t.Fatalf("Report: %v", err)
-	}
-	if result.Outcome != OutcomeAccepted {
-		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeAccepted)
-	}
-	if result.Attempts != 2 {
-		t.Errorf("attempts = %d, want 2", result.Attempts)
-	}
-	if result.Spooled {
-		t.Errorf("a report accepted on its retry was spooled")
-	}
-	if got := rep.spool.Len(); got != 0 {
-		t.Errorf("the spool holds %d records, want 0", got)
-	}
+	t.Run("accepted on the retry", func(t *testing.T) {
+		ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
+			if call == 1 {
+				writeJSON(w, http.StatusAccepted, `{"accepted":false,"duplicate":false,"error":"try again"}`)
+				return
+			}
+			writeJSON(w, http.StatusAccepted, acceptedBody)
+		})
+		rep := newTestReporter(t, ts, "", nil)
+
+		result, err := rep.Report(context.Background(), testSnapshot())
+		if err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+		if result.Outcome != OutcomeAccepted {
+			t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeAccepted)
+		}
+		if result.Attempts != 2 {
+			t.Errorf("attempts = %d, want 2", result.Attempts)
+		}
+		if result.Spooled {
+			t.Errorf("a report accepted on its retry was spooled")
+		}
+		if got := len(ts.recorded()); got != 2 {
+			t.Errorf("the server saw %d requests, want 2", got)
+		}
+		if got := rep.spool.Len(); got != 0 {
+			t.Errorf("the spool holds %d records, want 0", got)
+		}
+	})
 }
 
 func TestPartialFailureRefusedOnTheRetryIsRejected(t *testing.T) {
@@ -918,7 +1039,11 @@ func TestPartialFailureRefusedOnTheRetryIsRejected(t *testing.T) {
 	}
 }
 
-func TestServerErrorSpoolsAndTheRetryKeepsItsSequence(t *testing.T) {
+func TestReportServerErrorThenSuccessKeepsSequence(t *testing.T) {
+	// The plan's headline case (AAP §0.10.1 item 3): a 5xx from a storage outage
+	// spools the report, and the replay reaches the backend with the sequence
+	// number the failed attempt carried, so ingest recognises it as the same
+	// report and deduplicates it instead of scoring a breach twice.
 	ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
 		if call == 1 {
 			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the time-series store is down")
@@ -945,101 +1070,171 @@ func TestServerErrorSpoolsAndTheRetryKeepsItsSequence(t *testing.T) {
 		t.Errorf("the spool holds %d records, want 1", got)
 	}
 
-	second, err := rep.Report(context.Background(), testSnapshot())
+	// The next cycle replays the spool.
+	flushed, err := rep.Flush(context.Background())
 	if err != nil {
-		t.Fatalf("second Report: %v", err)
+		t.Fatalf("Flush: %v", err)
 	}
-	if second.Outcome != OutcomeAccepted {
-		t.Errorf("second outcome = %q, want %q", second.Outcome, OutcomeAccepted)
-	}
-	if second.Spooled {
-		t.Errorf("the second report was spooled although the backend accepted")
+	if flushed != 1 {
+		t.Errorf("Flush delivered %d records, want 1", flushed)
 	}
 	if got := rep.spool.Len(); got != 0 {
-		t.Errorf("the spool holds %d records after recovery, want 0", got)
+		t.Errorf("the spool holds %d records after the successful replay, want 0", got)
 	}
 
-	// The 5xx report reached the backend on the retry with its original
-	// sequence number, byte for byte.
+	observed := ts.sequences()
+	if len(observed) != 2 {
+		t.Fatalf("the server saw %d requests, want 2 (the failed attempt and its replay)", len(observed))
+	}
+	t.Logf("the 5xx attempt carried sequence %d; the successful replay carried sequence %d", observed[0], observed[1])
+	if observed[0] != observed[1] {
+		t.Errorf("the replayed report carried sequence %d, want the original %d", observed[1], observed[0])
+	}
+
+	// The replay is the payload that failed, not a re-stamped one.
 	recs := ts.recorded()
-	if len(recs) != 3 {
-		t.Fatalf("the server saw %d requests, want 3 (the failed one, its retry, the live report)", len(recs))
-	}
-	if got := ts.sequences(); got[0] != 1 || got[1] != 1 || got[2] != 2 {
-		t.Errorf("sequences = %v, want [1 1 2]: the retry must carry the original sequence", got)
-	}
 	if !bytes.Equal(recs[0].body, recs[1].body) {
-		t.Errorf("the spooled report was re-stamped before its retry:\n first: %s\n retry: %s", recs[0].body, recs[1].body)
+		t.Errorf("the spooled report was re-stamped before its replay:\n first: %s\n retry: %s", recs[0].body, recs[1].body)
+	}
+	if got := decodeReport[int64](t, recs[1], "sequence"); got != observed[0] {
+		t.Errorf("the replayed payload carries sequence %d, want %d", got, observed[0])
+	}
+	firstCollected := decodeReport[string](t, recs[0], "collected_at")
+	replayedCollected := decodeReport[string](t, recs[1], "collected_at")
+	if firstCollected != replayedCollected {
+		t.Errorf("the replayed payload carries collected_at %q, want the original %q", replayedCollected, firstCollected)
 	}
 }
 
-func TestUnreachableBackendSpoolsTheReport(t *testing.T) {
-	ts := newTestServer(t, acceptAll)
-	backendURL := ts.srv.URL
-	ts.srv.Close()
+func TestReportUnreachableSpools(t *testing.T) {
+	// A refused connection, a request that times out and a cancelled context are
+	// the same outcome from the report's point of view: no response arrived, so
+	// the payload is spooled with the sequence it was stamped with (AAP §0.4.2).
+	t.Run("connection refused", func(t *testing.T) {
+		ts := newTestServer(t, acceptAll)
+		backendURL := ts.srv.URL
+		ts.srv.Close()
 
-	cfg := &config.Config{BackendURL: backendURL, HostID: testHostID, StateDir: t.TempDir()}
-	rep, err := New(cfg, Options{
-		Token:        testToken,
-		AgentVersion: testAgentVersion,
-		Logger:       discardLogger(),
-		Now:          testNow,
+		cfg := &config.Config{BackendURL: backendURL, HostID: testHostID, StateDir: t.TempDir()}
+		rep, err := New(cfg, Options{
+			Token:        testToken,
+			AgentVersion: testAgentVersion,
+			Logger:       discardLogger(),
+			Now:          testNow,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = rep.Close() })
+
+		result, err := rep.Report(context.Background(), testSnapshot())
+		if err != nil {
+			t.Fatalf("an unreachable backend returned an error: %v", err)
+		}
+		if result.Outcome != OutcomeUnreachable {
+			t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeUnreachable)
+		}
+		if result.StatusCode != 0 {
+			t.Errorf("status = %d, want 0 when no response arrived", result.StatusCode)
+		}
+		if !result.Spooled {
+			t.Errorf("an unreachable backend did not spool the report")
+		}
+		if result.Attempts != 1 {
+			t.Errorf("attempts = %d, want 1", result.Attempts)
+		}
+		if result.Latency <= 0 {
+			t.Errorf("latency = %v, want a positive duration", result.Latency)
+		}
+		if got := rep.spool.Len(); got != 1 {
+			t.Errorf("the spool holds %d records, want 1", got)
+		}
+
+		// What the spool holds is the stamped payload that would have been sent.
+		records, perr := rep.spool.Peek(1)
+		if perr != nil {
+			t.Fatalf("peek the spool: %v", perr)
+		}
+		if len(records) != 1 {
+			t.Fatalf("the spool peeked %d records, want 1", len(records))
+		}
+		var spooled struct {
+			SchemaVersion int    `json:"schema_version"`
+			HostID        string `json:"host_id"`
+			Sequence      int64  `json:"sequence"`
+		}
+		if jerr := json.Unmarshal(records[0], &spooled); jerr != nil {
+			t.Fatalf("decode the spooled payload: %v", jerr)
+		}
+		if spooled.SchemaVersion != reportSchemaVersion {
+			t.Errorf("the spooled payload carries schema_version %d, want %d", spooled.SchemaVersion, reportSchemaVersion)
+		}
+		if spooled.HostID != testHostID {
+			t.Errorf("the spooled payload carries host_id %q, want %q", spooled.HostID, testHostID)
+		}
+		if spooled.Sequence != 1 {
+			t.Errorf("the spooled payload carries sequence %d, want 1", spooled.Sequence)
+		}
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = rep.Close() })
 
-	result, err := rep.Report(context.Background(), testSnapshot())
-	if err != nil {
-		t.Fatalf("an unreachable backend returned an error: %v", err)
-	}
-	if result.Outcome != OutcomeUnreachable {
-		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeUnreachable)
-	}
-	if result.StatusCode != 0 {
-		t.Errorf("status = %d, want 0 when no response arrived", result.StatusCode)
-	}
-	if !result.Spooled {
-		t.Errorf("an unreachable backend did not spool the report")
-	}
-	if result.Attempts != 1 {
-		t.Errorf("attempts = %d, want 1", result.Attempts)
-	}
-	if result.Latency <= 0 {
-		t.Errorf("latency = %v, want a positive duration", result.Latency)
-	}
-	if got := rep.spool.Len(); got != 1 {
-		t.Errorf("the spool holds %d records, want 1", got)
-	}
+	t.Run("request timeout", func(t *testing.T) {
+		// The reporter's own budget is ten seconds; a client with a shorter
+		// timeout proves the same classification without waiting it out.
+		ts := newTestServer(t, slowAccept)
+		rep := newTestReporter(t, ts, "", func(_ *config.Config, opts *Options) {
+			opts.HTTPClient = &http.Client{Timeout: 50 * time.Millisecond}
+		})
+
+		result, err := rep.Report(context.Background(), testSnapshot())
+		if err != nil {
+			t.Fatalf("a timed-out report returned an error: %v", err)
+		}
+		if result.Outcome != OutcomeUnreachable {
+			t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeUnreachable)
+		}
+		if result.StatusCode != 0 {
+			t.Errorf("status = %d, want 0", result.StatusCode)
+		}
+		if !result.Spooled {
+			t.Errorf("a timed-out report was discarded rather than spooled")
+		}
+		if got := rep.spool.Len(); got != 1 {
+			t.Errorf("the spool holds %d records, want 1", got)
+		}
+	})
+
+	t.Run("cancelled context", func(t *testing.T) {
+		ts := newTestServer(t, slowAccept)
+		rep := newTestReporter(t, ts, "", nil)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		result, err := rep.Report(ctx, testSnapshot())
+		if err != nil {
+			t.Fatalf("a cancelled report returned an error: %v", err)
+		}
+		if result.Outcome != OutcomeUnreachable {
+			t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeUnreachable)
+		}
+		if result.StatusCode != 0 {
+			t.Errorf("status = %d, want 0", result.StatusCode)
+		}
+		if !result.Spooled {
+			t.Errorf("a cancelled report was discarded rather than spooled")
+		}
+		if got := rep.spool.Len(); got != 1 {
+			t.Errorf("the spool holds %d records, want 1", got)
+		}
+	})
 }
 
-func TestCancelledContextSpoolsTheReport(t *testing.T) {
-	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-		time.Sleep(150 * time.Millisecond)
-		writeJSON(w, http.StatusAccepted, acceptedBody)
-	})
-	rep := newTestReporter(t, ts, "", nil)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-
-	result, err := rep.Report(ctx, testSnapshot())
-	if err != nil {
-		t.Fatalf("a cancelled report returned an error: %v", err)
-	}
-	if result.Outcome != OutcomeUnreachable {
-		t.Errorf("outcome = %q, want %q", result.Outcome, OutcomeUnreachable)
-	}
-	if result.StatusCode != 0 {
-		t.Errorf("status = %d, want 0", result.StatusCode)
-	}
-	if !result.Spooled {
-		t.Errorf("a cancelled report was discarded rather than spooled")
-	}
-	if got := rep.spool.Len(); got != 1 {
-		t.Errorf("the spool holds %d records, want 1", got)
-	}
+// slowAccept is the one deliberately slow handler in this file: it answers well
+// after the client has given up, which is what proves the timeout path without
+// waiting out the reporter's ten-second budget.
+func slowAccept(w http.ResponseWriter, _ int, _ recordedRequest) {
+	time.Sleep(200 * time.Millisecond)
+	writeJSON(w, http.StatusAccepted, acceptedBody)
 }
 
 func TestUnreadableAcknowledgementIsTreatedAsAccepted(t *testing.T) {
@@ -1068,10 +1263,12 @@ func TestUnreadableAcknowledgementIsTreatedAsAccepted(t *testing.T) {
 	}
 }
 
-func TestClockOffsetIsInitialisedExactlyThenSmoothed(t *testing.T) {
-	// The Date header is what the control plane answered with; each response is
-	// a different distance from the host clock.
-	skew := []time.Duration{2 * time.Second, 3 * time.Second, -7 * time.Second}
+func TestReportClockOffsetSmoothing(t *testing.T) {
+	// Each Date header the control plane answers with is a different distance
+	// from the host clock the test froze. The first sample sets the offset
+	// exactly; every later one moves it a fraction of the way toward the new
+	// measurement (AAP §0.4.2, "Clock handling").
+	skew := []time.Duration{2 * time.Second, 6 * time.Second, -7 * time.Second}
 	ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
 		if call <= len(skew) {
 			w.Header().Set("Date", testNow().Add(skew[call-1]).Format(http.TimeFormat))
@@ -1088,27 +1285,30 @@ func TestClockOffsetIsInitialisedExactlyThenSmoothed(t *testing.T) {
 		t.Errorf("first offset = %d ms, want the exact sample 2000", first.ClockOffsetMS)
 	}
 
+	// 2000 + clockOffsetAlpha*(6000-2000) = 3000.
+	wantSecond := int64(2000) + int64(clockOffsetAlpha*float64(6000-2000))
 	second, err := rep.Report(context.Background(), testSnapshot())
 	if err != nil {
 		t.Fatalf("second Report: %v", err)
 	}
-	if second.ClockOffsetMS != 2250 {
-		t.Errorf("second offset = %d ms, want 2250 (2000 + a quarter of the 1000 ms change)", second.ClockOffsetMS)
+	if second.ClockOffsetMS != wantSecond {
+		t.Errorf("second offset = %d ms, want %d (2000 plus %v of the 4000 ms change)",
+			second.ClockOffsetMS, wantSecond, clockOffsetAlpha)
 	}
 
+	wantThird := wantSecond + int64(clockOffsetAlpha*float64(-7000-wantSecond))
 	third, err := rep.Report(context.Background(), testSnapshot())
 	if err != nil {
 		t.Fatalf("third Report: %v", err)
 	}
-	// 2250 + int64(0.25 * (-7000 - 2250)) = 2250 - 2312 = -62.
-	if third.ClockOffsetMS != -62 {
-		t.Errorf("third offset = %d ms, want -62", third.ClockOffsetMS)
+	if third.ClockOffsetMS != wantThird {
+		t.Errorf("third offset = %d ms, want %d", third.ClockOffsetMS, wantThird)
 	}
 
-	// The offset reported by a call is the one the next payload carries.
+	// The offset a call reports is the one the next payload carries.
 	last := ts.recorded()[2]
-	if got := decodeReport[int64](t, last, "clock_offset_ms"); got != 2250 {
-		t.Errorf("the third payload carried clock_offset_ms = %d, want 2250", got)
+	if got := decodeReport[int64](t, last, "clock_offset_ms"); got != wantSecond {
+		t.Errorf("the third payload carried clock_offset_ms = %d, want %d", got, wantSecond)
 	}
 }
 
@@ -1122,8 +1322,14 @@ func TestClockOffsetIgnoresRefusalsAndUnreadableDates(t *testing.T) {
 		case 2:
 			w.Header().Set("Date", testNow().Add(9*time.Second).Format(http.TimeFormat))
 			writeJSON(w, http.StatusAccepted, acceptedBody)
-		default:
+		case 3:
 			w.Header().Set("Date", "not-a-date")
+			writeJSON(w, http.StatusAccepted, acceptedBody)
+		default:
+			// A response with no Date header at all. net/http adds one to every
+			// response unless the handler suppresses it by setting the key to
+			// nil, which is what a proxy that strips the header looks like here.
+			w.Header()["Date"] = nil
 			writeJSON(w, http.StatusAccepted, acceptedBody)
 		}
 	})
@@ -1151,6 +1357,14 @@ func TestClockOffsetIgnoresRefusalsAndUnreadableDates(t *testing.T) {
 	}
 	if third.ClockOffsetMS != 9000 {
 		t.Errorf("offset = %d ms after an unreadable Date, want it untouched at 9000", third.ClockOffsetMS)
+	}
+
+	fourth, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("fourth Report: %v", err)
+	}
+	if fourth.ClockOffsetMS != 9000 {
+		t.Errorf("offset = %d ms after a response with no Date header, want it untouched at 9000", fourth.ClockOffsetMS)
 	}
 }
 
@@ -1183,9 +1397,12 @@ func TestClampOffsetBoundsTheStoredValue(t *testing.T) {
 	}
 }
 
-func TestSpoolDroppedIsReportedOnceAndAcknowledged(t *testing.T) {
-	// Measure one stamped payload, so the spool cap below can be set to hold
-	// exactly one record and force a drop on the second append.
+func TestReportSpoolDroppedOnce(t *testing.T) {
+	// Measure one stamped payload, so the spool cap below holds exactly one
+	// record: every further report pushes the record before it out and adds to
+	// the pending drop count, which travels on the next accepted report and is
+	// cleared by it (AAP §0.4.2). The 32 bytes of headroom let a payload that
+	// already carries spool_dropped still fit in the one-record spool.
 	measure := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
 		writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
 	})
@@ -1208,7 +1425,7 @@ func TestSpoolDroppedIsReportedOnceAndAcknowledged(t *testing.T) {
 		writeJSON(w, http.StatusAccepted, acceptedBody)
 	})
 	rep := newTestReporter(t, ts, "", func(cfg *config.Config, _ *Options) {
-		cfg.SpoolMaxBytes = recordBytes + 8
+		cfg.SpoolMaxBytes = recordBytes + 32
 	})
 
 	for i := 0; i < 2; i++ {
@@ -1227,35 +1444,55 @@ func TestSpoolDroppedIsReportedOnceAndAcknowledged(t *testing.T) {
 		t.Fatalf("the spool holds %d records, want 1", got)
 	}
 
+	// A failed attempt does not clear the count: the report built during the
+	// outage carries the drop it could not get acknowledged, and the count stays
+	// pending for the report that is finally accepted.
+	whileDown, err := rep.Report(context.Background(), testSnapshot())
+	if err != nil {
+		t.Fatalf("Report during the outage: %v", err)
+	}
+	if !whileDown.Spooled {
+		t.Errorf("the report built during the outage was not spooled")
+	}
+	if whileDown.Dropped != 1 {
+		t.Errorf("the report built during the outage carried %d drops, want the 1 still pending", whileDown.Dropped)
+	}
+	if got := rep.spool.PendingDropped(); got != 2 {
+		t.Errorf("pending dropped = %d after the failed attempt, want 2: a failure must not clear the count", got)
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Errorf("the spool holds %d records after the failed attempt, want 1", got)
+	}
+
 	mu.Lock()
 	accepting = true
 	mu.Unlock()
 
-	third, err := rep.Report(context.Background(), testSnapshot())
+	accepted, err := rep.Report(context.Background(), testSnapshot())
 	if err != nil {
-		t.Fatalf("third Report: %v", err)
+		t.Fatalf("Report after recovery: %v", err)
 	}
-	if third.Outcome != OutcomeAccepted {
-		t.Fatalf("third outcome = %q, want %q", third.Outcome, OutcomeAccepted)
+	if accepted.Outcome != OutcomeAccepted {
+		t.Fatalf("outcome = %q, want %q", accepted.Outcome, OutcomeAccepted)
 	}
-	if third.Dropped != 1 {
-		t.Errorf("the accepted report carried %d drops, want 1", third.Dropped)
+	if accepted.Dropped != 2 {
+		t.Errorf("the accepted report carried %d drops, want the 2 that were pending", accepted.Dropped)
 	}
 	recs := ts.recorded()
 	live := recs[len(recs)-1]
-	if got := decodeReport[int64](t, live, "spool_dropped"); got != 1 {
-		t.Errorf("the accepted payload carried spool_dropped = %d, want 1", got)
+	if got := decodeReport[int64](t, live, "spool_dropped"); got != 2 {
+		t.Errorf("the accepted payload carried spool_dropped = %d, want 2", got)
 	}
 	if got := rep.spool.PendingDropped(); got != 0 {
 		t.Errorf("pending dropped = %d after the accepted report, want 0", got)
 	}
 
-	fourth, err := rep.Report(context.Background(), testSnapshot())
+	quiet, err := rep.Report(context.Background(), testSnapshot())
 	if err != nil {
-		t.Fatalf("fourth Report: %v", err)
+		t.Fatalf("Report after the acknowledgement: %v", err)
 	}
-	if fourth.Dropped != 0 {
-		t.Errorf("the next report carried %d drops, want 0", fourth.Dropped)
+	if quiet.Dropped != 0 {
+		t.Errorf("the next report carried %d drops, want 0", quiet.Dropped)
 	}
 	recs = ts.recorded()
 	after := recs[len(recs)-1]
@@ -1264,7 +1501,7 @@ func TestSpoolDroppedIsReportedOnceAndAcknowledged(t *testing.T) {
 	}
 }
 
-func TestFlushDeliversOldestFirstUpToTheCyclesBound(t *testing.T) {
+func TestFlushOrderAndBound(t *testing.T) {
 	var mu sync.Mutex
 	accepting := false
 	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
@@ -1281,13 +1518,13 @@ func TestFlushDeliversOldestFirstUpToTheCyclesBound(t *testing.T) {
 		opts.MaxFlushPerCycle = 2
 	})
 
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 5; i++ {
 		if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
 			t.Fatalf("Report %d: %v", i+1, err)
 		}
 	}
-	if got := rep.spool.Len(); got != 3 {
-		t.Fatalf("the spool holds %d records while the backend is down, want 3", got)
+	if got := rep.spool.Len(); got != 5 {
+		t.Fatalf("the spool holds %d records while the backend is down, want 5", got)
 	}
 	before := len(ts.recorded())
 
@@ -1302,24 +1539,45 @@ func TestFlushDeliversOldestFirstUpToTheCyclesBound(t *testing.T) {
 	if flushed != 2 {
 		t.Errorf("first Flush delivered %d records, want 2 (the cycle bound)", flushed)
 	}
-	if got := rep.spool.Len(); got != 1 {
-		t.Errorf("the spool holds %d records after the first Flush, want 1", got)
+	if got := rep.spool.Len(); got != 3 {
+		t.Errorf("the spool holds %d records after the first Flush, want 3", got)
+	}
+	// The two records that reached the backend are the two oldest, ascending.
+	delivered := ts.sequences()[before:]
+	if len(delivered) != 2 || delivered[0] != 1 || delivered[1] != 2 {
+		t.Fatalf("the first Flush replayed %v, want the two smallest sequences [1 2]", delivered)
 	}
 
 	flushed, err = rep.Flush(context.Background())
 	if err != nil {
 		t.Fatalf("second Flush: %v", err)
 	}
+	if flushed != 2 {
+		t.Errorf("second Flush delivered %d records, want 2", flushed)
+	}
+	if got := rep.spool.Len(); got != 1 {
+		t.Errorf("the spool holds %d records after the second Flush, want 1", got)
+	}
+
+	flushed, err = rep.Flush(context.Background())
+	if err != nil {
+		t.Fatalf("third Flush: %v", err)
+	}
 	if flushed != 1 {
-		t.Errorf("second Flush delivered %d records, want 1", flushed)
+		t.Errorf("third Flush delivered %d records, want 1", flushed)
 	}
 	if got := rep.spool.Len(); got != 0 {
-		t.Errorf("the spool holds %d records after the second Flush, want 0", got)
+		t.Errorf("the spool holds %d records after the third Flush, want 0", got)
 	}
 
 	replayed := ts.sequences()[before:]
-	if len(replayed) != 3 || replayed[0] != 1 || replayed[1] != 2 || replayed[2] != 3 {
-		t.Errorf("replayed sequences = %v, want [1 2 3] oldest first", replayed)
+	if len(replayed) != 5 {
+		t.Fatalf("the three Flushes replayed %d records, want 5", len(replayed))
+	}
+	for i, seq := range replayed {
+		if seq != int64(i+1) {
+			t.Fatalf("replayed sequences = %v, want [1 2 3 4 5] strictly ascending and complete", replayed)
+		}
 	}
 }
 
@@ -1491,53 +1749,185 @@ func TestFlushOnAnEmptySpoolDoesNothing(t *testing.T) {
 	}
 }
 
-func TestReportReturnsAnErrorOnlyWhenTheReportCannotBeSpooled(t *testing.T) {
-	ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
-		writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
-	})
-	rep := newTestReporter(t, ts, "", func(cfg *config.Config, _ *Options) {
-		// A spool smaller than one record cannot take a report at all.
-		cfg.SpoolMaxBytes = 1
+func TestReportErrorOnlyWhenUndeliverable(t *testing.T) {
+	// Report returns an error only when the report could neither be delivered nor
+	// spooled — the one case in which the agent has genuinely lost it (AAP
+	// §0.14.1).
+	t.Run("the spool cannot take the report", func(t *testing.T) {
+		ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+		})
+		rep := newTestReporter(t, ts, "", func(cfg *config.Config, _ *Options) {
+			// A spool smaller than one record cannot take a report at all.
+			cfg.SpoolMaxBytes = 1
+		})
+
+		result, err := rep.Report(context.Background(), testSnapshot())
+		if err == nil {
+			t.Fatal("Report succeeded although the report could be neither delivered nor spooled")
+		}
+		if !strings.Contains(err.Error(), "spool report sequence 1") {
+			t.Errorf("error = %q, want it to name the sequence it could not spool", err.Error())
+		}
+		if result.Spooled {
+			t.Errorf("Result.Spooled = true although nothing was spooled")
+		}
+		if result != (Result{}) {
+			t.Errorf("a failed Report returned a Result: %+v", result)
+		}
+		if got := rep.spool.Len(); got != 0 {
+			t.Errorf("the spool holds %d records, want 0", got)
+		}
 	})
 
-	result, err := rep.Report(context.Background(), testSnapshot())
-	if err == nil {
-		t.Fatal("Report succeeded although the report could be neither delivered nor spooled")
-	}
-	if !strings.Contains(err.Error(), "spool report sequence 1") {
-		t.Errorf("error = %q, want it to name the sequence it could not spool", err.Error())
-	}
-	if result != (Result{}) {
-		t.Errorf("a failed Report returned a Result: %+v", result)
-	}
-	if got := rep.spool.Len(); got != 0 {
-		t.Errorf("the spool holds %d records, want 0", got)
-	}
+	t.Run("the sequence cannot be persisted", func(t *testing.T) {
+		ts := newTestServer(t, acceptAll)
+		rep := newTestReporter(t, ts, "", nil)
+
+		// Renaming the temporary file onto a directory fails, which is the state
+		// a report must not be sent from: reusing a sequence would read as a
+		// duplicate. The path is obstructed rather than made read-only with
+		// chmod, because the agent runs as an unprivileged user on a host while
+		// this test runs as root, where a 0500 directory is still writable.
+		blocker := filepath.Join(rep.stateDir, sequenceFileName)
+		if err := os.Mkdir(blocker, 0o700); err != nil {
+			t.Fatalf("create the blocker: %v", err)
+		}
+
+		result, err := rep.Report(context.Background(), testSnapshot())
+		if err == nil {
+			t.Fatal("Report succeeded although its sequence could not be persisted")
+		}
+		if !strings.Contains(err.Error(), "sequence") {
+			t.Errorf("error = %q, want it to name the sequence it could not persist", err.Error())
+		}
+		if result.Spooled {
+			t.Errorf("Result.Spooled = true although the report was never spooled")
+		}
+		if result != (Result{}) {
+			t.Errorf("a failed Report returned a Result: %+v", result)
+		}
+		if got := len(ts.recorded()); got != 0 {
+			t.Errorf("the server saw %d requests, want 0: the report must not be sent without its sequence", got)
+		}
+		if got := rep.spool.Len(); got != 0 {
+			t.Errorf("the spool holds %d records, want 0: the report must not be spooled without its sequence", got)
+		}
+	})
+
+	// The converse contract, which is the one that keeps the agent running: every
+	// network outcome a report can meet is a Result and a nil error, so the
+	// report loop can log the network's state without mistaking it for a fatal
+	// condition (AAP §0.14.1).
+	t.Run("every network outcome returns no error", func(t *testing.T) {
+		closed := newTestServer(t, acceptAll)
+		unreachableURL := closed.srv.URL
+		closed.srv.Close()
+
+		cases := []struct {
+			name    string
+			backend string
+			respond func(w http.ResponseWriter, _ int, _ recordedRequest)
+		}{
+			{name: "accepted", respond: acceptAll},
+			{name: "duplicate", respond: func(w http.ResponseWriter, _ int, _ recordedRequest) {
+				writeJSON(w, http.StatusAccepted, duplicateBody)
+			}},
+			{name: "partial", respond: func(w http.ResponseWriter, _ int, _ recordedRequest) {
+				writeJSON(w, http.StatusAccepted, `{"accepted":false,"error":"evaluation deferred"}`)
+			}},
+			{name: "server error", respond: func(w http.ResponseWriter, _ int, _ recordedRequest) {
+				writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+			}},
+			{name: "rejected", respond: func(w http.ResponseWriter, _ int, _ recordedRequest) {
+				writeEnvelope(w, http.StatusBadRequest, "invalid_report", "the report does not validate")
+			}},
+			{name: "auth failure", respond: func(w http.ResponseWriter, _ int, _ recordedRequest) {
+				writeEnvelope(w, http.StatusUnauthorized, "unauthorized", "unknown agent token")
+			}},
+			{name: "unreachable", backend: unreachableURL},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				backend := tc.backend
+				if backend == "" {
+					ts := newTestServer(t, tc.respond)
+					backend = ts.srv.URL
+				}
+				cfg := &config.Config{BackendURL: backend, HostID: testHostID, StateDir: t.TempDir()}
+				rep, err := New(cfg, Options{
+					Token:        testToken,
+					AgentVersion: testAgentVersion,
+					Logger:       discardLogger(),
+					Now:          testNow,
+				})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				t.Cleanup(func() { _ = rep.Close() })
+
+				if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+					t.Errorf("Report returned an error for the %s outcome: %v", tc.name, err)
+				}
+			})
+		}
+	})
 }
 
-func TestReportFailsWhenTheSequenceCannotBePersisted(t *testing.T) {
-	ts := newTestServer(t, acceptAll)
+func TestAuthHeadersOnEveryRequest(t *testing.T) {
+	// The credential and the host id travel on every request the reporter makes:
+	// the live report, the retry of a partial acceptance and each record a flush
+	// replays out of the spool. Nothing else may carry the token.
+	ts := newTestServer(t, func(w http.ResponseWriter, call int, _ recordedRequest) {
+		switch call {
+		case 1:
+			// The live report is spooled, so a flush has something to replay.
+			writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+		case 2:
+			// The flush's first attempt is partial, so it is retried once.
+			writeJSON(w, http.StatusAccepted, `{"accepted":false,"error":"evaluation deferred"}`)
+		default:
+			writeJSON(w, http.StatusAccepted, acceptedBody)
+		}
+	})
 	rep := newTestReporter(t, ts, "", nil)
 
-	// Renaming the temporary file onto a directory fails, which is the state a
-	// report must not be sent from: reusing a sequence would read as a duplicate.
-	blocker := filepath.Join(rep.stateDir, sequenceFileName)
-	if err := os.Mkdir(blocker, 0o700); err != nil {
-		t.Fatalf("create the blocker: %v", err)
+	if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+		t.Fatalf("live Report: %v", err)
+	}
+	if _, err := rep.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+		t.Fatalf("second Report: %v", err)
 	}
 
-	result, err := rep.Report(context.Background(), testSnapshot())
-	if err == nil {
-		t.Fatal("Report succeeded although its sequence could not be persisted")
+	recs := ts.recorded()
+	if len(recs) != 4 {
+		t.Fatalf("the server saw %d requests, want 4 (the spooled report, its partial attempt, its retry and the second live report)", len(recs))
 	}
-	if result != (Result{}) {
-		t.Errorf("a failed Report returned a Result: %+v", result)
+	for i, rec := range recs {
+		if rec.authorization != "Bearer "+testToken {
+			t.Errorf("request %d carried Authorization %q, want the bearer token", i+1, rec.authorization)
+		}
+		if rec.hostHeader != testHostID {
+			t.Errorf("request %d carried X-Fleetview-Host-Id %q, want %q", i+1, rec.hostHeader, testHostID)
+		}
+		if rec.contentType != "application/json" {
+			t.Errorf("request %d carried Content-Type %q, want application/json", i+1, rec.contentType)
+		}
+		if rec.method != http.MethodPost || rec.path != "/api/v1/agent/reports" {
+			t.Errorf("request %d was %s %s, want POST /api/v1/agent/reports", i+1, rec.method, rec.path)
+		}
 	}
-	if got := len(ts.recorded()); got != 0 {
-		t.Errorf("the server saw %d requests, want 0: the report must not be sent without its sequence", got)
+	// The retry of a partial acceptance re-sends the same bytes, so the two
+	// blobs on the wire are one report and the credential alone identifies it.
+	if !bytes.Equal(recs[1].body, recs[2].body) {
+		t.Errorf("the retried partial report was re-stamped:\n first: %s\n retry: %s", recs[1].body, recs[2].body)
 	}
-	if got := rep.spool.Len(); got != 0 {
-		t.Errorf("the spool holds %d records, want 0: the report must not be spooled without its sequence", got)
+	if seqs := ts.sequences(); seqs[0] != 1 || seqs[1] != 1 || seqs[2] != 1 || seqs[3] != 2 {
+		t.Errorf("sequences = %v, want [1 1 1 2]", seqs)
 	}
 }
 

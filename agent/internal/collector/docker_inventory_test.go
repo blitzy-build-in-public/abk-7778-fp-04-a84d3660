@@ -1,12 +1,21 @@
+// This file needs no Docker daemon. The collector's whole container surface is
+// the allowlisted ContainerLister.List interface, so every test either supplies
+// a hand-written fake lister or points internal/docker's real client at a socket
+// path that cannot exist. Nothing here dials a daemon, and nothing here can: the
+// collector imports no Docker SDK at all (see
+// TestCollectorPackageImportsNoDockerSDK), which is what keeps the seven-verb
+// allowlist of plan 0.4.3 the only daemon surface the agent compiles.
 package collector
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"go/parser"
 	"go/token"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -95,6 +104,30 @@ func TestCollectContainersFiltersToThisHostsContainers(t *testing.T) {
 	if lister.calls != 1 {
 		t.Errorf("List called %d times, want 1", lister.calls)
 	}
+
+	// An empty filter is the documented real-host default: a host with its own
+	// daemon reports every container on it (plan 0.4.2). The filter is applied
+	// here as well as in internal/docker because the check is idempotent and it
+	// defends against a client that forgets: three simulated hosts share one
+	// outer daemon (plan 0.10.1), so a filter silently skipped would show one
+	// host another host's containers.
+	both, runtimeErr, err := (&Collector{}).collectContainers(
+		context.Background(),
+		&fakeLister{containers: []docker.Container{
+			{ID: "b", Name: "db", Labels: map[string]string{"fleetview.host": "sim-host-b"}},
+			{ID: "a", Name: "web", Labels: map[string]string{"fleetview.host": "sim-host-a"}},
+		}},
+		labelFilterMatcher(nil),
+	)
+	if err != nil {
+		t.Fatalf("collectContainers with an empty filter: unexpected error: %v", err)
+	}
+	if runtimeErr != "" {
+		t.Errorf("runtimeErr with an empty filter = %q, want empty", runtimeErr)
+	}
+	if len(both) != 2 {
+		t.Fatalf("containers with an empty filter = %d entries, want both: %+v", len(both), both)
+	}
 }
 
 // TestCollectContainersCopiesEveryField checks the docker.Container →
@@ -149,11 +182,16 @@ func TestCollectContainersCopiesEveryField(t *testing.T) {
 		t.Errorf("Labels = %v, want %v", c.Labels, original)
 	}
 
-	// The labels map in the snapshot is the collector's own: changing it must
-	// not reach the map the client handed over.
-	c.Labels["injected"] = "1"
-	if _, leaked := original["injected"]; leaked {
+	// The labels map in the snapshot is the collector's own, in both directions:
+	// whoever holds the client's map cannot change the report, and whoever holds
+	// the report cannot change the client's map.
+	c.Labels["written-to-the-report"] = "1"
+	if _, leaked := original["written-to-the-report"]; leaked {
 		t.Error("the snapshot's labels alias the client's map")
+	}
+	original["written-to-the-client"] = "1"
+	if _, leaked := c.Labels["written-to-the-client"]; leaked {
+		t.Error("the snapshot's labels follow a later change to the client's map")
 	}
 }
 
@@ -173,11 +211,26 @@ func TestCollectContainersNeverEmitsNilCollections(t *testing.T) {
 	if got[0].Labels == nil {
 		t.Error("Labels = nil, want an empty map")
 	}
+	if len(got[0].Labels) != 0 {
+		t.Errorf("Labels = %v, want an empty map for a container with no labels", got[0].Labels)
+	}
 	if got[0].Ports == nil {
 		t.Error("Ports = nil, want an empty slice")
 	}
 	if got[0].ComposeProject != "" {
 		t.Errorf("ComposeProject = %q, want empty for a container started outside compose", got[0].ComposeProject)
+	}
+
+	// The wire shape the backend validates: a dict and a list, never null.
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"labels":{}`) {
+		t.Errorf("payload = %s, want labels as an empty object", raw)
+	}
+	if !strings.Contains(string(raw), `"ports":[]`) {
+		t.Errorf("payload = %s, want ports as an empty list", raw)
 	}
 }
 
@@ -201,6 +254,48 @@ func TestCollectContainersSortsByNameThenID(t *testing.T) {
 	}
 	if !slices.Equal(names, want) {
 		t.Errorf("order = %v, want %v", names, want)
+	}
+}
+
+// TestCollectContainersMarshalIsStableAcrossCalls pins the reason for the sort:
+// two reports of an unchanged host must serialise to the same bytes whatever
+// order the daemon listed its containers in, so a diff of two reports shows only
+// what actually changed.
+func TestCollectContainersMarshalIsStableAcrossCalls(t *testing.T) {
+	forwards := []docker.Container{
+		{ID: "z9", Name: "web", State: "running"},
+		{ID: "b2", Name: "api", State: "running"},
+		{ID: "a1", Name: "api", State: "exited"},
+	}
+	backwards := []docker.Container{forwards[2], forwards[1], forwards[0]}
+
+	first, _, err := (&Collector{}).collectContainers(
+		context.Background(),
+		&fakeLister{containers: forwards},
+		labelFilterMatcher(nil),
+	)
+	if err != nil {
+		t.Fatalf("first collectContainers: %v", err)
+	}
+	second, _, err := (&Collector{}).collectContainers(
+		context.Background(),
+		&fakeLister{containers: backwards},
+		labelFilterMatcher(nil),
+	)
+	if err != nil {
+		t.Fatalf("second collectContainers: %v", err)
+	}
+
+	firstJSON, err := json.Marshal(first)
+	if err != nil {
+		t.Fatalf("marshal first: %v", err)
+	}
+	secondJSON, err := json.Marshal(second)
+	if err != nil {
+		t.Fatalf("marshal second: %v", err)
+	}
+	if !bytes.Equal(firstJSON, secondJSON) {
+		t.Errorf("two reports of one unchanged host differ:\n first = %s\nsecond = %s", firstJSON, secondJSON)
 	}
 }
 
@@ -292,6 +387,10 @@ func TestCollectContainersDegradesOnDaemonFailure(t *testing.T) {
 			name: "read cancelled",
 			err:  context.Canceled,
 		},
+		{
+			name: "plain error from the lister",
+			err:  errors.New("daemon exploded"),
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -316,7 +415,15 @@ func TestCollectContainersDegradesOnDaemonFailure(t *testing.T) {
 // every other family, the host's identity and the runtime_unavailable marker,
 // and Collect returns no error at all.
 func TestCollectDegradesWhenTheDockerDaemonIsUnreachable(t *testing.T) {
-	cfg := &config.Config{ReportInterval: config.Duration(30 * time.Second)}
+	// The configured check makes the services section deterministic: a process
+	// check naming nginx attaches to the catalogue's nginx row whatever this
+	// machine happens to be running, and okProbe answers it without a dial.
+	cfg := &config.Config{
+		ReportInterval: config.Duration(30 * time.Second),
+		ServiceChecks: []config.ServiceCheck{
+			{ID: "1", Name: "nginx present", Kind: probe.KindProcess, Target: "nginx"},
+		},
+	}
 	lister := &fakeLister{err: &docker.Error{
 		Code: docker.CodeRuntimeUnavailable,
 		Verb: docker.VerbContainerList,
@@ -347,11 +454,25 @@ func TestCollectDegradesWhenTheDockerDaemonIsUnreachable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Collect returned an error for an unreachable daemon: %v", err)
 	}
+	assertFullSnapshotWithContainerFailure(t, snap)
+	if lister.calls != 2 {
+		t.Errorf("List called %d times, want once per report", lister.calls)
+	}
+}
+
+// assertFullSnapshotWithContainerFailure pins what a report still carries when
+// its Docker daemon could not be reached (plan 0.3.3): the runtime_unavailable
+// marker on an empty container list, and every other section still populated —
+// the host's identity, the four metric families and the discovered services.
+// It is the assertion of plan 0.11.1's validation step 4, shared by the fake
+// lister and the real client pointed at a socket that is not there.
+func assertFullSnapshotWithContainerFailure(t *testing.T, snap Snapshot) {
+	t.Helper()
 	if snap.Inventory.ContainerRuntimeError != string(docker.CodeRuntimeUnavailable) {
 		t.Errorf("inventory.container_runtime_error = %q, want %q", snap.Inventory.ContainerRuntimeError, docker.CodeRuntimeUnavailable)
 	}
-	if len(snap.Inventory.Containers) != 0 {
-		t.Errorf("inventory.containers = %d entries, want 0", len(snap.Inventory.Containers))
+	if snap.Inventory.Containers == nil || len(snap.Inventory.Containers) != 0 {
+		t.Errorf("inventory.containers = %v, want an empty non-nil slice", snap.Inventory.Containers)
 	}
 	if snap.Inventory.Hostname == "" {
 		t.Error("inventory.hostname is empty, want the host's name")
@@ -369,8 +490,91 @@ func TestCollectDegradesWhenTheDockerDaemonIsUnreachable(t *testing.T) {
 		snap.Metrics.Cpu.UsageIowait + snap.Metrics.Cpu.UsageSteal; busy <= 0 {
 		t.Errorf("metrics.cpu = %+v, want at least one non-zero field", snap.Metrics.Cpu)
 	}
-	if lister.calls != 2 {
-		t.Errorf("List called %d times, want once per report", lister.calls)
+	if len(snap.Services) == 0 {
+		t.Fatal("services is empty, want the configured nginx check to produce a service")
+	}
+	found := false
+	for _, service := range snap.Services {
+		if service.Signature == "nginx" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("services = %+v, want an nginx row", snap.Services)
+	}
+}
+
+// TestCollectDegradesWhenTheDockerSocketIsAbsent runs the same path through
+// internal/docker's real client pointed at a socket that does not exist. A host
+// with no Docker installed is an ordinary host, not a failure: the client
+// reports runtime_unavailable from its preflight stat (plan 0.3.3) instead of
+// panicking or blocking, and the report still carries every other family.
+func TestCollectDegradesWhenTheDockerSocketIsAbsent(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "absent.sock")
+	cli, err := docker.New(config.Docker{SocketPath: socketPath})
+	if err != nil {
+		t.Fatalf("docker.New: %v", err)
+	}
+	if cli.SocketPath() != socketPath {
+		t.Fatalf("SocketPath = %q, want %q", cli.SocketPath(), socketPath)
+	}
+	if _, err := cli.List(context.Background()); !docker.IsUnavailable(err) {
+		t.Fatalf("List against an absent socket: err = %v, want runtime_unavailable", err)
+	}
+
+	cfg := &config.Config{
+		ReportInterval: config.Duration(30 * time.Second),
+		ServiceChecks: []config.ServiceCheck{
+			{ID: "1", Name: "nginx present", Kind: probe.KindProcess, Target: "nginx"},
+		},
+	}
+	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
+	c, err := New(cfg, Deps{
+		Containers: cli,
+		Probe:      okProbe,
+		Clock:      clock.Now,
+		LookPath:   noSystemctl,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// The first collection establishes the CPU and network baselines; the
+	// second is the report that carries measured rates alongside the marker.
+	if _, err := c.Collect(context.Background()); err != nil {
+		t.Fatalf("first Collect: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	clock.Advance(30 * time.Second)
+
+	snap, err := c.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect returned an error for an absent Docker socket: %v", err)
+	}
+	assertFullSnapshotWithContainerFailure(t, snap)
+}
+
+// TestCollectWithoutAListerReportsNoRuntimeError pins the third state of the
+// container section: a host with no Docker configured at all. The report carries
+// containers: [] and no marker, so an operator can tell it from a host whose
+// daemon is configured but unreachable (plan 0.3.3).
+func TestCollectWithoutAListerReportsNoRuntimeError(t *testing.T) {
+	cfg := &config.Config{ReportInterval: config.Duration(30 * time.Second)}
+	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
+	c, err := New(cfg, Deps{Probe: okProbe, Clock: clock.Now, LookPath: noSystemctl})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	snap, err := c.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if snap.Inventory.ContainerRuntimeError != "" {
+		t.Errorf("inventory.container_runtime_error = %q, want empty when no Docker is configured", snap.Inventory.ContainerRuntimeError)
+	}
+	if snap.Inventory.Containers == nil || len(snap.Inventory.Containers) != 0 {
+		t.Errorf("inventory.containers = %v, want an empty non-nil slice", snap.Inventory.Containers)
 	}
 }
 

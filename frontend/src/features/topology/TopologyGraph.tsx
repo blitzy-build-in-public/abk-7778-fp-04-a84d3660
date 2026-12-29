@@ -106,10 +106,16 @@ type PortEntry = { port: number };
 /* ============================================================================
  * Canvas constants
  *
- * `react-force-graph-2d` draws in graph units scaled by the zoom transform, so
- * these grow and shrink with the viewport. They are named here, next to the
- * drawing code, because a bare number in a paint callback is unreadable; none
- * of them is a colour, and every colour comes from `graphPalette`.
+ * `react-force-graph-2d` paints under a `translate` + `scale(zoom)` canvas
+ * transform, so every length written in a paint callback is multiplied by the
+ * zoom factor on screen. The node shapes, link widths and arrow heads are
+ * graph units and scale with the map. The label block and the two rings beside
+ * a node must keep their on-screen size instead, so their lengths are named
+ * `_PX` here and divided by the frame's scale at paint time through
+ * {@link pxToGraphUnits} — leaving them in graph units would push a label or a
+ * ring tens of pixels away from its node at a high zoom. They are named next
+ * to the drawing code because a bare number in a paint callback is unreadable;
+ * none of them is a colour, and every colour comes from `graphPalette`.
  * ========================================================================== */
 
 /**
@@ -136,19 +142,25 @@ const MAX_DEGREE_STEPS = 4;
 /** Slack around the drawn shape so a small node is still clickable. */
 const POINTER_PADDING = spacePx[1];
 
-/** Dashed ring drawn around a stale or unhealthy node, outside its shape. */
-const STALE_RING_GAP = 3;
-const STALE_RING_WIDTH = 1;
-const STALE_RING_DASH = [3, 2];
-/** Selection ring sits beyond the stale ring so both can be seen at once. */
-const SELECTION_RING_GAP = STALE_RING_GAP + STALE_RING_WIDTH + 1;
-const SELECTION_RING_WIDTH = 2;
+/**
+ * Dashed ring drawn around a stale or unhealthy node, outside its shape:
+ * clearance, stroke width and dash pattern in screen px, converted to graph
+ * units at paint time so the ring keeps its on-screen size at every zoom.
+ */
+const STALE_RING_GAP_PX = 3;
+const STALE_RING_WIDTH_PX = 1;
+const STALE_RING_DASH_PX = [3, 2];
+/** Selection ring sits beyond the stale ring so both can be seen at once; its lengths are screen px too. */
+const SELECTION_RING_GAP_PX = STALE_RING_GAP_PX + STALE_RING_WIDTH_PX + 1;
+const SELECTION_RING_WIDTH_PX = 2;
 
 /**
- * Label metrics: the gap below the shape (wide enough to clear the selection
- * ring), and the line spacing of the label and port lines.
+ * Label metrics: the gap below the shape in screen px (wide enough to clear
+ * the selection ring), converted to graph units at paint time so the label
+ * block stays the same distance below its node however far the view is zoomed
+ * in; and the line spacing of the label and port lines.
  */
-const LABEL_GAP = spacePx[2];
+const LABEL_GAP_PX = spacePx[2];
 const LABEL_LINE_HEIGHT = 1.2;
 /** Longer names are cut with an ellipsis rather than running into a neighbour. */
 const LABEL_MAX_CHARACTERS = 24;
@@ -220,6 +232,26 @@ const DEGRADED_MARKER = 'degraded';
 const UNKNOWN_ENDPOINT_LABEL = 'unknown endpoint';
 const EMPTY_MESSAGE = 'No topology in this snapshot.';
 const ELLIPSIS = '…';
+
+/* ============================================================================
+ * Canvas geometry
+ * ========================================================================== */
+
+/**
+ * A screen-px length as graph units for the frame's zoom factor.
+ *
+ * Every paint callback runs under the frame's `scale(zoom)` transform, so a
+ * length drawn in graph units is multiplied by the zoom on screen: a ring gap
+ * or a label gap that should measure the same number of screen px at every
+ * zoom has to be divided by the frame's scale before it is written to the
+ * context. A non-finite or non-positive scale falls back to 1 — the fallback
+ * the label pass applies to its own `globalScale` — so a bad transform cannot
+ * divide a length to `Infinity` or turn a dash pattern into `NaN`.
+ */
+function pxToGraphUnits(px: number, scale: number): number {
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  return px / safeScale;
+}
 
 /*
  * The wrapper fills its parent horizontally and takes its height from the
@@ -555,6 +587,11 @@ function placeRect(
  * context answers with `measureText` while the labels' on-screen size stays
  * the palette's size.
  *
+ * A block's natural anchor is the bottom of its node's shape plus
+ * `LABEL_GAP_PX`: the radius is graph units and scales with `scale`, the gap
+ * is screen px and is added after the scaling, so the block sits the same
+ * distance below its node at every zoom.
+ *
  * A node's port line is offered only at or above `MIN_PORT_LABEL_ZOOM`, and a
  * port line that will not fit is dropped before the name: each label is tried
  * with its port line and without it, and the placement that moves it least
@@ -583,7 +620,7 @@ export function planLabelPlacements(
   const portLineEligible = scale >= MIN_PORT_LABEL_ZOOM;
 
   for (const label of ordered) {
-    const naturalTop = label.y * scale + (label.radius + LABEL_GAP) * scale;
+    const naturalTop = (label.y + label.radius) * scale + LABEL_GAP_PX;
     const nameWidth = measure(label.name, graphPalette.labelFontSize);
     const ports = portLineEligible ? label.ports : null;
 
@@ -827,10 +864,14 @@ export function TopologyGraph({
    * Node painting replaces the library's own drawing (`nodeCanvasObjectMode`
    * defaults to `replace`). It draws the node's shape only — its fill, dimmed
    * when its data is stale or its host unhealthy, the dashed ring that says so
-   * and the selection ring — and leaves the label to `paintLabels`.
+   * and the selection ring — and leaves the label to `paintLabels`. The
+   * library passes the frame's zoom factor as `globalScale`; the shape stays in
+   * graph units, while the ring clearances, stroke widths and dash pattern are
+   * screen px and go through `pxToGraphUnits`, so a ring hugs its node at every
+   * zoom instead of standing tens of pixels off it.
    */
   const paintNode = useCallback(
-    (node: SimNode, ctx: CanvasRenderingContext2D): void => {
+    (node: SimNode, ctx: CanvasRenderingContext2D, globalScale: number): void => {
       const x = node.x ?? 0;
       const y = node.y ?? 0;
       const radius = radiusFor(node, degreeById.get(node.id) ?? 0);
@@ -849,10 +890,10 @@ export function TopologyGraph({
       }
       if (opacity < FULL_OPACITY) {
         ctx.beginPath();
-        ctx.setLineDash(STALE_RING_DASH);
-        ctx.lineWidth = STALE_RING_WIDTH;
+        ctx.setLineDash(STALE_RING_DASH_PX.map((px) => pxToGraphUnits(px, globalScale)));
+        ctx.lineWidth = pxToGraphUnits(STALE_RING_WIDTH_PX, globalScale);
         ctx.strokeStyle = fill;
-        ctx.arc(x, y, radius + STALE_RING_GAP, 0, FULL_CIRCLE);
+        ctx.arc(x, y, radius + pxToGraphUnits(STALE_RING_GAP_PX, globalScale), 0, FULL_CIRCLE);
         ctx.stroke();
       }
       // `restore` also rolls back globalAlpha and the line dash, so a later node
@@ -862,9 +903,9 @@ export function TopologyGraph({
       if (node.id === effectiveSelectedId) {
         ctx.save();
         ctx.beginPath();
-        ctx.lineWidth = SELECTION_RING_WIDTH;
+        ctx.lineWidth = pxToGraphUnits(SELECTION_RING_WIDTH_PX, globalScale);
         ctx.strokeStyle = graphPalette.linkHighlight;
-        ctx.arc(x, y, radius + SELECTION_RING_GAP, 0, FULL_CIRCLE);
+        ctx.arc(x, y, radius + pxToGraphUnits(SELECTION_RING_GAP_PX, globalScale), 0, FULL_CIRCLE);
         ctx.stroke();
         ctx.restore();
       }
@@ -888,8 +929,11 @@ export function TopologyGraph({
    * from each node's `x * scale` / `y * scale` — the frame transform is a
    * uniform translate and scale, and the translate is common to every node, so
    * leaving it out changes no comparison. A node the planner left out carries
-   * no label this frame, and the block it did place is drawn with its planned
-   * displacement scaled back into graph units.
+   * no label this frame, and the block it did place hangs off its node's own
+   * centre: the graph-unit radius plus the screen-px `LABEL_GAP_PX` and planned
+   * displacement divided by the frame's scale, which is the anchor the planner
+   * laid the block out from, so the gap stays the same number of screen px at
+   * every zoom.
    */
   const paintLabels = useCallback(
     (ctx: CanvasRenderingContext2D, globalScale: number): void => {
@@ -916,7 +960,7 @@ export function TopologyGraph({
           continue;
         }
         const { x, y, radius } = label;
-        const labelY = y + radius + LABEL_GAP + placement.shiftPx / scale;
+        const labelY = y + radius + (LABEL_GAP_PX + placement.shiftPx) / scale;
         ctx.save();
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';

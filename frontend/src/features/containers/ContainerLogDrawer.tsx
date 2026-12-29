@@ -18,7 +18,10 @@
  *   not yet committed to the DOM — because that is the quantity that drains:
  *   the retained buffer only grows to the cap, so marks on it could pause once
  *   and never resume. The drawer never queues frames: what does not fit is
- *   dropped and reported.
+ *   dropped and reported. The same notice reports the lines the host stream
+ *   coalesced when its own bounded queue overflowed, carried in a `log` frame's
+ *   `dropped` count: one tally holds both, so the operator sees a single count
+ *   of everything that did not reach the screen.
  * - Single-use tickets (plan 0.4.5). Each connection mints its own 60-second
  *   ticket for `resource: 'containers'` bound to this host and container and
  *   presents it as `?ticket=`. A spent or expired ticket is never reused: a
@@ -161,6 +164,13 @@ const PHASE_BADGES: Record<DrawerPhase, { readonly tone: StatusTone; readonly la
  * JSON, a JSON value that is not an object, and a `type` this union does not
  * declare all arrive as `null`, so a malformed frame leaves the drawer exactly
  * as it was instead of tearing it down (plan 0.14.1).
+ *
+ * A `log` frame keeps its `line` only when it is a string and its `dropped`
+ * count only when it is a finite number above zero, truncated to an integer; a
+ * frame carrying neither — no usable line and no coalesced count — is ignored
+ * like any other malformed frame. A frame carrying only the coalesced notice
+ * keeps `line: null` so the drawer shows the notice and adds no row
+ * (plan 0.4.5).
  */
 function parseContainerLogFrame(data: unknown): ContainerLogFrame | null {
   if (typeof data !== 'string') {
@@ -180,7 +190,13 @@ function parseContainerLogFrame(data: unknown): ContainerLogFrame | null {
   }
   if (parsed.type === 'log') {
     const line = 'line' in parsed ? parsed.line : undefined;
-    return typeof line === 'string' ? { type: 'log', line } : null;
+    const dropped = 'dropped' in parsed ? parsed.dropped : undefined;
+    const text = typeof line === 'string' ? line : null;
+    const count =
+      typeof dropped === 'number' && Number.isFinite(dropped) && dropped > 0
+        ? Math.trunc(dropped)
+        : null;
+    return text === null && count === null ? null : { type: 'log', line: text, dropped: count };
   }
   if (parsed.type === 'end') {
     const reason = 'reason' in parsed ? parsed.reason : undefined;
@@ -490,6 +506,21 @@ export function ContainerLogDrawer({
   }, [sendFrame]);
 
   /**
+   * Add `count` discarded lines to the one tally the "N lines dropped" notice
+   * renders, whether the drawer's own buffer trim dropped them or the host
+   * stream coalesced them before they reached the browser (plan 0.4.5). The
+   * ref mirrors the state because a burst of frames is handled in one task and
+   * every frame must see the total the previous one left.
+   */
+  const noteDropped = useCallback((count: number): void => {
+    if (count <= 0) {
+      return;
+    }
+    droppedRef.current += count;
+    setDroppedCount(droppedRef.current);
+  }, []);
+
+  /**
    * Append one line, trim the buffer to the cap and run the flow-control water
    * marks.
    *
@@ -507,10 +538,7 @@ export function ContainerLogDrawer({
       const discarded = uncappedCount - nextCount;
 
       lineCountRef.current = nextCount;
-      if (discarded > 0) {
-        droppedRef.current += discarded;
-        setDroppedCount(droppedRef.current);
-      }
+      noteDropped(discarded);
 
       lineKeyRef.current += 1;
       const entry: LogLine = { key: lineKeyRef.current, text };
@@ -523,7 +551,7 @@ export function ContainerLogDrawer({
 
       applyFlow();
     },
-    [applyFlow],
+    [applyFlow, noteDropped],
   );
 
   /**
@@ -666,9 +694,21 @@ export function ContainerLogDrawer({
             return;
           }
           switch (frame.type) {
-            case 'log':
-              appendLine(frame.line);
+            case 'log': {
+              // A coalesced frame reports how many log frames the server
+              // discarded in its own bounded queue and carries the line that
+              // followed the gap, or no line when the notice is all there is
+              // (plan 0.4.5): the count joins the drawer's tally and a missing
+              // line adds no row.
+              const dropped = frame.dropped ?? 0;
+              if (dropped > 0) {
+                noteDropped(dropped);
+              }
+              if (frame.line !== null) {
+                appendLine(frame.line);
+              }
               break;
+            }
             case 'end':
               finishStream(endOutcomeFor(frame.reason));
               break;
@@ -737,7 +777,17 @@ export function ContainerLogDrawer({
       }
       resetStream();
     };
-  }, [appendLine, attempt, containerId, finishStream, hostId, open, resetStream, tailLines]);
+  }, [
+    appendLine,
+    attempt,
+    containerId,
+    finishStream,
+    hostId,
+    noteDropped,
+    open,
+    resetStream,
+    tailLines,
+  ]);
 
   // The drain half of the flow control: every commit of `lines` takes un-rendered
   // lines off the backlog, so record the newest key that reached the DOM and
@@ -783,7 +833,9 @@ export function ContainerLogDrawer({
     <div style={styles.body}>
       {droppedNotice}
       {lines.length === 0 ? (
-        <p style={styles.waiting}>Waiting for log output…</p>
+        // A closed stream that reported dropped lines keeps only the notice:
+        // nothing more is coming, so there is nothing to wait for.
+        phase === 'closed' ? null : <p style={styles.waiting}>Waiting for log output…</p>
       ) : (
         <div
           ref={viewportRef}
@@ -830,7 +882,7 @@ export function ContainerLogDrawer({
               </Button>
             ) : null}
           </StateMessage>
-          {lines.length > 0 ? buffer : null}
+          {lines.length > 0 || droppedCount > 0 ? buffer : null}
         </>
       );
       break;

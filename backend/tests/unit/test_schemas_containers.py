@@ -558,7 +558,58 @@ def test_container_log_frame_accepts_the_log_and_end_shapes(
     frame = ContainerLogFrame.model_validate(payload)
 
     assert (frame.line, frame.reason) == (line, reason)
-    assert frame.model_dump() == {"type": payload["type"], "line": line, "reason": reason}
+    assert frame.model_dump() == {
+        "type": payload["type"],
+        "line": line,
+        "dropped": None,
+        "reason": reason,
+    }
+
+
+@pytest.mark.parametrize("dropped", [0, 3, 1_000_000, "7"])
+def test_container_log_frame_accepts_a_non_negative_dropped_count(dropped: object) -> None:
+    """A coalesced ``log`` frame carries the "N lines dropped" count and no line.
+
+    Plan 0.4.5 reports an overflowing container-log queue as a notice instead of
+    queuing the excess, so the frame that carries it is a ``log`` frame with
+    ``dropped`` set and ``line`` absent.
+    """
+    frame = ContainerLogFrame.model_validate({"type": "log", "dropped": dropped})
+    count = int(str(dropped))
+
+    assert (frame.line, frame.dropped, frame.reason) == (None, count, None)
+    assert frame.model_dump(mode="json", exclude_none=True) == {"type": "log", "dropped": count}
+
+
+@pytest.mark.parametrize(
+    ("dropped", "expected"),
+    [
+        (-1, ("greater_than_equal", ("dropped",), "Input should be greater than or equal to 0")),
+        (
+            1.5,
+            (
+                "int_from_float",
+                ("dropped",),
+                "Input should be a valid integer, got a number with a fractional part",
+            ),
+        ),
+        (
+            "many",
+            (
+                "int_parsing",
+                ("dropped",),
+                "Input should be a valid integer, unable to parse string as an integer",
+            ),
+        ),
+    ],
+)
+def test_container_log_frame_refuses_a_bad_dropped_count(
+    dropped: object, expected: Expected
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ContainerLogFrame.model_validate({"type": "log", "dropped": dropped})
+
+    assert _errors(excinfo) == [expected]
 
 
 def test_container_log_frame_round_trips_the_end_frame_reason() -> None:
@@ -569,6 +620,7 @@ def test_container_log_frame_round_trips_the_end_frame_reason() -> None:
     assert json.loads(dumped) == {
         "type": "end",
         "line": None,
+        "dropped": None,
         "reason": "container stopped",
     }
     assert ContainerLogFrame.model_validate_json(dumped) == frame

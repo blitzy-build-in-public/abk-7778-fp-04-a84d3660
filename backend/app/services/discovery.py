@@ -674,10 +674,19 @@ async def _other_services(
     host_id: str,
     handled: set[int],
 ) -> list[Service]:
-    """Return the host's service rows this report did not show running."""
-    statement = select(Service).where(Service.host_id == host_id).order_by(Service.id)
+    """Return the host's service rows this report did not show running, in id order.
+
+    The exclusion is a predicate in the query rather than a filter in Python: this
+    runs for every accepted report of every host, so PostgreSQL answers only the
+    rows the caller still has to mark ``down``. The predicate is applied only when
+    ``handled`` is non-empty, where it would exclude nothing.
+    """
+    statement = select(Service).where(Service.host_id == host_id)
+    if handled:
+        statement = statement.where(Service.id.not_in(handled))
+    statement = statement.order_by(Service.id)
     rows = (await session.execute(statement)).scalars().all()
-    return [row for row in rows if int(row.id) not in handled]
+    return list(rows)
 
 
 async def _append_event(
@@ -973,15 +982,22 @@ async def health_history(
     service_id: int,
     start: datetime | None = None,
     stop: datetime | None = None,
-    limit: int = 500,
+    limit: int | None = 500,
 ) -> list[ServiceHealthEventRead]:
-    """Return one service's health transitions oldest-first.
+    """Return one service's health transitions oldest-first inside a half-open window.
+
+    The window is ``created_at >= start AND created_at < stop``: ``start`` is
+    inclusive and ``stop`` is not, so two adjacent windows never both report the
+    transition on their shared boundary. Both bounds are aware timestamps — a
+    naive bound is ``validation_error`` — and an inverted window (``start`` after
+    ``stop``) is ``invalid_range`` at 400. ``limit=None`` applies no row cap and
+    returns every transition in the window, which is what the route asks for
+    because the parsed window already bounds the answer; an explicit ``limit`` is
+    clamped to this module's page bound.
 
     An empty list is the honest answer for a service that has never changed
-    status. A ``service_id`` that names no service is ``not_found``, not an empty
-    history: the route can then answer 404 instead of letting a mistyped id look
-    like a service that never moved. ``start`` and ``stop`` are inclusive aware
-    bounds; an inverted window is ``invalid_range``.
+    status. A ``service_id`` that names no service is ``404 not_found``, not an
+    empty history, so a mistyped id never looks like a service that never moved.
     """
     if start is not None:
         start = _aware_moment(start, "start")
@@ -995,7 +1011,7 @@ async def health_history(
             details={"start": start.isoformat(), "stop": stop.isoformat()},
         )
 
-    page_size = _page_size(limit)
+    page_size = _page_size(limit) if limit is not None else None
     found = await session.scalar(select(Service.id).where(Service.id == service_id))
     if found is None:
         raise AppError(
@@ -1009,10 +1025,10 @@ async def health_history(
     if start is not None:
         statement = statement.where(ServiceHealthEvent.created_at >= start)
     if stop is not None:
-        statement = statement.where(ServiceHealthEvent.created_at <= stop)
-    statement = statement.order_by(
-        ServiceHealthEvent.created_at.asc(), ServiceHealthEvent.id.asc()
-    ).limit(page_size)
+        statement = statement.where(ServiceHealthEvent.created_at < stop)
+    statement = statement.order_by(ServiceHealthEvent.created_at.asc(), ServiceHealthEvent.id.asc())
+    if page_size is not None:
+        statement = statement.limit(page_size)
     events = (await session.execute(statement)).scalars().all()
     return [
         ServiceHealthEventRead(

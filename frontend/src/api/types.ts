@@ -160,12 +160,18 @@ export interface HostStatusPayload {
   since: string;
 }
 
-/** `host.metric_summary` payload: the four families' headline values for one host. */
+/**
+ * `host.metric_summary` payload: the four families' headline values for one
+ * host. `disk_percent` is the fullest filesystem's `used_percent`, and the
+ * backend publishes `max(..., default=None)` — a JSON `null` — for a report
+ * whose host carried no filesystem, matching `HostLatestMetrics`. The other
+ * five members are computed arithmetically and are never `null`.
+ */
 export interface HostMetricSummaryPayload {
   host_id: string;
   cpu_percent: number;
   mem_percent: number;
-  disk_percent: number;
+  disk_percent: number | null;
   net_recv_bps: number;
   net_sent_bps: number;
 }
@@ -530,9 +536,29 @@ export type ImagePullFrame = {
   error?: string | null;
 };
 
-/** Frame of `WS /api/v1/hosts/{id}/containers/{cid}/logs`. */
+/**
+ * Frame of `WS /api/v1/hosts/{id}/containers/{cid}/logs` (plan 0.7.3).
+ *
+ * A `log` frame carries one line of the container's output as the daemon
+ * emitted it, never interpreted. `line` is `null` when the frame carries only
+ * the coalesced notice: the control plane's `ContainerLogFrame` defaults `line`
+ * to `None` and its relay serialises frames with `exclude_none`, so a frame
+ * with no line omits or nulls it.
+ *
+ * `dropped` is the number of log frames discarded when the host stream's
+ * bounded queue overflowed — the excess is coalesced under an "N lines dropped"
+ * notice rather than queued (plan 0.4.5) — and is absent or `null` when nothing
+ * was dropped, mirroring `LogTailFrame.dropped` in `backend/app/schemas/logs.py`.
+ * It is additive to the frame shape plan 0.7.3 prints (`{type:"log", line}`).
+ * It counts only the lines the server coalesced: the lines the drawer's own
+ * buffer trim discards are tallied separately and the one notice renders the
+ * sum of the two.
+ *
+ * An `end` frame carries the `reason` the container stopped or the server
+ * closed the stream. There is no other frame.
+ */
 export type ContainerLogFrame =
-  | { type: 'log'; line: string }
+  | { type: 'log'; line: string | null; dropped?: number | null }
   | { type: 'end'; reason: string };
 
 /* ============================================================================

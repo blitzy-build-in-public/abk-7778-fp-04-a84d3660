@@ -343,6 +343,17 @@ async def test_stopping_redis_flips_its_status_and_clears_its_ports(database: _D
     assert history.status_code == 200
     assert [event["status"] for event in history.json()["events"]] == ["ok", "down"]
 
+    # Half-open on ``to``: the ``down`` transition at exactly NOW+30s is outside a window
+    # that ends there, so only the transition at NOW comes back.
+    bounded = await _get(
+        app,
+        f"/api/v1/services/{redis_id}/health",
+        params={"from": _iso(NOW - timedelta(minutes=1)), "to": _iso(NOW + timedelta(seconds=30))},
+        headers=_bearer(database),
+    )
+    assert bounded.status_code == 200
+    assert [event["status"] for event in bounded.json()["events"]] == ["ok"]
+
 
 # --------------------------------------------------------------------------- error paths
 

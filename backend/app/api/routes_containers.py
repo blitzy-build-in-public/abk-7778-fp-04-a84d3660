@@ -72,19 +72,23 @@ minting route parses, so the two ends spell one ticket's parameters the same way
 
 The socket then relays the ``docker.logs`` stream the agent opened for it
 (``app.services.actions.open_container_logs``) as :class:`ContainerLogFrame` frames:
-``{"type": "log", "line": ...}`` for each line the daemon emitted and one
-``{"type": "end", "line": null, "reason": ...}`` when the stream ends, after which the
-socket closes ``1000`` (plan 0.7.3). A host or agent that goes away mid-stream closes
-the socket ``1001``, which the dashboard renders as the host or agent restarting rather
-than as a quiet end; a failure the browser cannot act on closes ``1011``.
+``{"type": "log", "line": ...}`` for each line the daemon emitted, one
+``{"type": "log", "dropped": N}`` notice whenever the host's bounded queue discarded
+lines, and one ``{"type": "end", "line": null, "reason": ...}`` when the stream ends,
+after which the socket closes ``1000`` (plan 0.7.3). A host or agent that goes away
+mid-stream closes the socket ``1001``, which the dashboard renders as the host or agent
+restarting rather than as a quiet end; a failure the browser cannot act on closes
+``1011``.
 
 The browser sends exactly three frames on this socket (plan 0.4.5): ``pause``,
 ``resume`` and ``close``. A paused stream stops draining the host's handle, so the
 bounded queue on :class:`app.agent_hub.registry.StreamHandle` drops the oldest frames
-instead of growing this process's memory; anything else the browser sends is ignored
-rather than refused, so a malformed frame leaves the stream as it was. No application
-heartbeat is invented: uvicorn sends the protocol-level WebSocket ping every 20 s, which
-is the heartbeat plan 0.7.3 gives this surface.
+instead of growing this process's memory; the excess is coalesced into a
+``{"type": "log", "dropped": N}`` notice the browser renders as "N lines dropped"
+rather than queued (plan 0.4.5). Anything else the browser sends is ignored rather than
+refused, so a malformed frame leaves the stream as it was. No application heartbeat is
+invented: uvicorn sends the protocol-level WebSocket ping every 20 s, which is the
+heartbeat plan 0.7.3 gives this surface.
 
 The audit row and the connection
 --------------------------------
@@ -541,14 +545,28 @@ def _log_frame(line: str) -> dict[str, Any]:
     return ContainerLogFrame(type="log", line=line).model_dump(mode="json", exclude_none=True)
 
 
+def _dropped_frame(dropped: int) -> dict[str, Any]:
+    """Serialise the "N lines dropped" notice as a ``log`` frame carrying no line.
+
+    Plan 0.4.5 coalesces a container-log overflow into a notice rather than queueing the
+    excess: the frame names how many lines the host's bounded queue discarded, and the
+    browser renders that count in place of the missing lines. Both this notice and the
+    line frames go through :class:`ContainerLogFrame`, the one response model of the
+    socket (plan 0.14.1).
+    """
+    return ContainerLogFrame(type="log", dropped=dropped).model_dump(mode="json", exclude_none=True)
+
+
 def _end_frame(reason: str) -> dict[str, Any]:
     """Serialise the terminal ``end`` frame, with ``line`` present as ``null``.
 
     ``docs/api.md`` publishes the frame as ``{type: "end", line: null, reason}``, so the
     null member is kept here rather than dropped the way a ``log`` frame's absent members
-    are.
+    are. ``dropped`` is the one member excluded, because a notice count belongs on the
+    coalesced ``log`` frame alone and a null there would claim one an ``end`` frame never
+    carries.
     """
-    return ContainerLogFrame(type="end", reason=reason).model_dump(mode="json")
+    return ContainerLogFrame(type="end", reason=reason).model_dump(mode="json", exclude={"dropped"})
 
 
 async def _send_frame(websocket: WebSocket, frame: Mapping[str, Any]) -> bool:
@@ -609,8 +627,11 @@ async def _relay_container_log(
     ``log`` frame per line. Whichever finishes first decides the outcome and the other is
     cancelled. While paused the pump stops draining the host's :class:`StreamHandle`, so
     its bounded queue drops the oldest frames instead of growing this process's memory
-    (plan 0.4.5); a browser that disconnects is noticed by the reader whether or not the
-    host is sending anything.
+    (plan 0.4.5); the pump reports what the handle discarded as one
+    ``{"type": "log", "dropped": N}`` notice ahead of the next frame it relays, or ahead
+    of the ``end`` frame when the stream ends with drops outstanding, so the operator sees
+    how many lines the gap stands for. A browser that disconnects is noticed by the reader
+    whether or not the host is sending anything.
     """
     resumed = asyncio.Event()
     resumed.set()
@@ -632,12 +653,24 @@ async def _relay_container_log(
                 return _SocketOutcome(_CLOSE_NORMAL, _REASON_CLOSED_BY_OPERATOR, end_frame=False)
 
     async def pump() -> _SocketOutcome:
+        reported_dropped = 0
         while True:
             await resumed.wait()
             try:
                 frame = await log_session.stream.recv()
             except AppError as error:
                 return _outcome_for_failure(error)
+            # The handle counts every frame its bounded queue discarded and never resets
+            # the count, so only the growth since the last notice is reported; the notice
+            # goes out before the frame that follows the gap (plan 0.4.5).
+            dropped = log_session.stream.dropped
+            if dropped > reported_dropped:
+                notice = _dropped_frame(dropped - reported_dropped)
+                if not await _send_frame(websocket, notice):
+                    return _SocketOutcome(
+                        _CLOSE_NORMAL, _REASON_CLIENT_DISCONNECTED, end_frame=False
+                    )
+                reported_dropped = dropped
             if frame is None:
                 return _SocketOutcome(_CLOSE_NORMAL, _REASON_STREAM_ENDED, end_frame=True)
             line = _payload_line(frame.payload)
@@ -712,7 +745,8 @@ async def stream_container_log(
     After the accept, the host is resolved, the agent's ``docker.logs`` stream is opened
     through ``app.services.actions.open_container_logs`` — which validates the container
     id, confirms it is on that host and audits the read — and the frames are relayed as
-    the ``ContainerLogFrame`` union: a ``log`` frame per line and one ``end`` frame when
+    the ``ContainerLogFrame`` union: a ``log`` frame per line, a ``log`` frame carrying
+    ``dropped`` when the host's bounded queue discarded lines, and one ``end`` frame when
     the stream ends, then close ``1000``. An agent that goes away closes ``1001`` and a
     failure the browser cannot act on closes ``1011``. The socket keeps no heartbeat of
     its own: uvicorn sends the protocol-level ping every 20 s, which is the heartbeat

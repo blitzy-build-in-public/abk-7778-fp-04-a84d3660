@@ -27,17 +27,15 @@ an unbounded table into memory. Rows are ordered by host name, then signature, u
 id: one host's services sit together in an order that does not move between refreshes,
 and the trailing id makes it total.
 
-The health history keeps its own SQL in this router instead of delegating to
-``app.services.discovery.health_history``, because the two differ on the contract a
-client sees. The router resolves the window with ``app.influx.queries.parse_window`` —
-which owns the ``422 invalid_range`` refusal for an inverted, unparseable or over-wide
-window and the six-hour default — and filters half-open, ``created_at >= start AND
+The health history is ``app.services.discovery.health_history``: the router resolves
+the window with ``app.influx.queries.parse_window`` — which owns the ``422
+invalid_range`` refusal for an inverted, unparseable or over-wide window and the
+six-hour default — and calls that function with ``limit=None`` because the window
+already bounds the answer. The service owns the existence check that turns an unknown
+id into ``404 not_found`` and the half-open window rule, ``created_at >= start AND
 created_at < stop``, so two adjacent windows never both report a transition on their
-shared boundary, with no row cap because the window already bounds the answer. The
-discovery helper takes aware ``start``/``stop`` bounds inclusively and raises its own
-``400`` errors, so delegating would change both the status code and the boundary rule.
-Its two statements are the existence check that turns an unknown id into ``404`` and the
-filtered history read.
+shared boundary. Its two statements are that existence check and the filtered history
+read.
 
 What the response carries
 -------------------------
@@ -66,7 +64,8 @@ agent's on-demand ``probe.run``, so this router has none.
 Errors and empty answers
 ------------------------
 Failures are the uniform :class:`app.schemas.common.AppError` envelope and nothing else:
-``not_found`` at ``404`` for an unknown service id, ``invalid_range`` at ``422`` for a
+``not_found`` at ``404`` for an unknown service id, which
+``app.services.discovery.health_history`` raises, and ``invalid_range`` at ``422`` for a
 window that is inverted, unparseable or wider than the hourly bucket's retention —
 ``app.influx.queries.parse_window`` decides all three. An empty result is never an error.
 A host with no discovered service answers ``200`` with ``[]``, which the Services tab
@@ -78,27 +77,19 @@ No user rules govern this file (plan 0.12 records that none were provided).
 
 from __future__ import annotations
 
-from typing import Annotated, Final
+from typing import Annotated
 
 from fastapi import APIRouter, Query
-from sqlalchemy import select
 
 from app.api.deps import SessionDep, ViewerDep
-from app.db.models import Service, ServiceHealthEvent
 from app.influx.queries import parse_window
-from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
-from app.schemas.services import (
-    ServiceHealthEventRead,
-    ServiceHealthResponse,
-    ServiceWithStatus,
-)
+from app.schemas.common import ErrorEnvelope
+from app.schemas.services import ServiceHealthResponse, ServiceWithStatus
 from app.services import discovery
 
 __all__ = ["router"]
 
 router = APIRouter(prefix="/services", tags=["services"])
-
-_SERVICE_NOT_FOUND_MESSAGE: Final[str] = "no discovered service has that id"
 
 
 def _filter_value(raw: str | None) -> str | None:
@@ -194,48 +185,15 @@ async def read_service_health(
     ``app.influx.queries.parse_window``, which defaults to the last six hours and refuses
     a window that is inverted, unparseable or longer than the store retains.
 
+    The read is ``app.services.discovery.health_history`` with ``limit=None``: that
+    function owns the half-open predicate and the existence check, and applies no row
+    cap because the parsed window already bounds the answer.
+
     A known service with no transition in the window answers ``200`` with an empty
     ``events`` list. An id that names no service is ``404 not_found``: an operator asking
     about a service that has been deleted should be told that, not shown an empty history
     that reads like a quiet week.
     """
     start, stop = parse_window(from_, to)
-
-    found = await session.scalar(select(Service.id).where(Service.id == service_id))
-    if found is None:
-        raise AppError(
-            code=ErrorCode.not_found,
-            message=_SERVICE_NOT_FOUND_MESSAGE,
-            status_code=404,
-            details={"service_id": service_id},
-        )
-
-    # No row cap here on purpose: the table's retention is 30 days (plan 0.4.4) and its rows
-    # are transitions rather than samples, so the parsed window already bounds the answer.
-    rows = (
-        await session.execute(
-            select(
-                ServiceHealthEvent.status,
-                ServiceHealthEvent.latency_ms,
-                ServiceHealthEvent.detail,
-                ServiceHealthEvent.created_at,
-            )
-            .where(
-                ServiceHealthEvent.service_id == service_id,
-                ServiceHealthEvent.created_at >= start,
-                ServiceHealthEvent.created_at < stop,
-            )
-            .order_by(ServiceHealthEvent.created_at.asc(), ServiceHealthEvent.id.asc())
-        )
-    ).all()
-    return ServiceHealthResponse(
-        events=[
-            ServiceHealthEventRead(
-                status=row.status,
-                latency_ms=row.latency_ms,
-                detail=row.detail,
-                created_at=row.created_at,
-            )
-            for row in rows
-        ]
-    )
+    events = await discovery.health_history(session, service_id, start=start, stop=stop, limit=None)
+    return ServiceHealthResponse(events=events)

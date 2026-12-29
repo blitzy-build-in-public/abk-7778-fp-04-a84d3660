@@ -23,9 +23,11 @@ Four contracts shape the cases below:
   reference is a ``400 validation_error`` recorded ``denied`` that never reaches the host,
   and an offline agent is a ``503`` with the uniform envelope.
 * **The log socket frames what the host sent and says how it ended.** ``log`` frames for
-  each line, one ``end`` frame with ``line: null`` and a ``reason``, then close ``1000``;
-  an agent that goes away closes ``1001``; a browser ``close`` frame ends the stream and
-  completes the audit row with the operator's own reason.
+  each line, one ``log`` frame carrying ``dropped`` and no ``line`` whenever the host
+  stream's bounded queue discarded lines, one ``end`` frame with ``line: null`` and a
+  ``reason``, then close ``1000``; an agent that goes away closes ``1001``; a browser
+  ``close`` frame ends the stream and completes the audit row with the operator's own
+  reason.
 
 The harness follows ``tests/integration/test_routes_deployments.py``: a small FastAPI
 application carrying the router under ``/api/v1``, the project's ``AppError`` and
@@ -118,20 +120,38 @@ def _database_url() -> str:
 # ------------------------------------------------------------------------------- fakes
 
 
+@dataclass(frozen=True, slots=True)
+class _Gap:
+    """A scripted queue overflow: ``dropped`` frames were discarded before the next item.
+
+    A real :class:`app.agent_hub.registry.StreamHandle` counts every frame its bounded
+    queue dropped while the consumer was not draining, so the count has grown by the time
+    the next frame ``recv`` returns — or by the time it returns ``None`` at the stream's
+    end.
+    """
+
+    dropped: int
+
+
 class _FakeStream:
     """One stream handle: a scripted sequence of frames and a record of its closes."""
 
     def __init__(self, *items: Any) -> None:
         self.items: list[Any] = list(items)
         self.closes: list[bool] = []
+        #: Frames the bounded queue discarded, as ``StreamHandle.dropped`` counts them.
+        self.dropped = 0
 
     async def recv(self) -> Frame | None:
-        if not self.items:
-            return None
-        item = self.items.pop(0)
-        if isinstance(item, BaseException):
-            raise item
-        return item
+        while self.items:
+            item = self.items.pop(0)
+            if isinstance(item, _Gap):
+                self.dropped += item.dropped
+                continue
+            if isinstance(item, BaseException):
+                raise item
+            return item
+        return None
 
     async def aclose(self, *, notify_agent: bool = True) -> None:
         self.closes.append(notify_agent)
@@ -142,6 +162,8 @@ class _QuietStream:
 
     def __init__(self) -> None:
         self.closes: list[bool] = []
+        #: Frames the bounded queue discarded, as ``StreamHandle.dropped`` counts them.
+        self.dropped = 0
         self._closed = asyncio.Event()
 
     async def recv(self) -> Frame | None:
@@ -1278,6 +1300,95 @@ async def test_a_pause_frame_holds_the_socket_until_a_resume_arrives(
         ("mark", "resume"),
         ("frame", {"type": "log", "line": "after pause"}),
         ("frame", {"type": "end", "line": None, "reason": "stream_ended"}),
+    ]
+    assert _closed_with(sent)[0] == 1000
+
+
+async def test_drops_are_reported_once_before_the_line_that_follows_the_gap(
+    database: _Database, fake_registry: _FakeRegistry, scoped: None
+) -> None:
+    """The handle's counted drops become one notice, ahead of the next line and only once."""
+    fake_registry.stream = _FakeStream(
+        _stream_data({"line": "before"}, seq=1),
+        _Gap(3),
+        _stream_data({"line": "after"}, seq=2),
+        _stream_data({"line": "later"}, seq=3),
+    )
+    ticket = await _mint_container_ticket(database, CONTAINER_A)
+    app = _build_app(database.session)
+
+    sent = await _drive_socket(
+        app,
+        _logs_path(database.host_id, CONTAINER_A),
+        query=f"ticket={ticket}",
+        cookie=database.operator_cookie,
+    )
+
+    assert _sent_frames(sent) == [
+        {"type": "log", "line": "before"},
+        {"type": "log", "dropped": 3},
+        {"type": "log", "line": "after"},
+        {"type": "log", "line": "later"},
+        {"type": "end", "line": None, "reason": "stream_ended"},
+    ]
+    assert _closed_with(sent)[0] == 1000
+
+
+async def test_drops_that_accumulated_while_paused_are_reported_on_resume(
+    database: _Database, fake_registry: _FakeRegistry, scoped: None
+) -> None:
+    """The overflow a paused stream accumulates is reported when the pump drains again."""
+    fake_registry.stream = _FakeStream(_Gap(4), _stream_data({"line": "after pause"}, seq=1))
+    ticket = await _mint_container_ticket(database, CONTAINER_A)
+    app = _build_app(database.session)
+
+    sent = await _drive_socket(
+        app,
+        _logs_path(database.host_id, CONTAINER_A),
+        query=f"ticket={ticket}",
+        cookie=database.operator_cookie,
+        inbound=[
+            {"type": "websocket.receive", "text": json.dumps({"type": "pause"})},
+            _Marked(
+                "resume",
+                {"type": "websocket.receive", "text": json.dumps({"type": "resume"})},
+            ),
+        ],
+    )
+
+    timeline = [
+        ("mark", item["name"]) if item["type"] == "mark" else ("frame", json.loads(item["text"]))
+        for item in sent
+        if item["type"] in {"mark", "websocket.send"}
+    ]
+    assert timeline == [
+        ("mark", "resume"),
+        ("frame", {"type": "log", "dropped": 4}),
+        ("frame", {"type": "log", "line": "after pause"}),
+        ("frame", {"type": "end", "line": None, "reason": "stream_ended"}),
+    ]
+    assert _closed_with(sent)[0] == 1000
+
+
+async def test_drops_pending_when_the_stream_ends_are_reported_before_the_end_frame(
+    database: _Database, fake_registry: _FakeRegistry, scoped: None
+) -> None:
+    """A stream that ends with drops outstanding reports the count ahead of the ``end``."""
+    fake_registry.stream = _FakeStream(_stream_data({"line": "last"}, seq=1), _Gap(2))
+    ticket = await _mint_container_ticket(database, CONTAINER_A)
+    app = _build_app(database.session)
+
+    sent = await _drive_socket(
+        app,
+        _logs_path(database.host_id, CONTAINER_A),
+        query=f"ticket={ticket}",
+        cookie=database.operator_cookie,
+    )
+
+    assert _sent_frames(sent) == [
+        {"type": "log", "line": "last"},
+        {"type": "log", "dropped": 2},
+        {"type": "end", "line": None, "reason": "stream_ended"},
     ]
     assert _closed_with(sent)[0] == 1000
 

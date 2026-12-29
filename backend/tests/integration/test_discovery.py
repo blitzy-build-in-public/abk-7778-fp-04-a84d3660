@@ -440,6 +440,46 @@ async def test_an_empty_inventory_returns_no_transitions_and_writes_nothing(
     ]
 
 
+async def test_an_inventory_matching_no_signature_marks_every_service_down(
+    database: _Database,
+) -> None:
+    """A report that detects nothing handles no row, so every stored service goes down.
+
+    The process the report lists matches no catalogue signature and it holds no
+    listening socket, so ``handled`` is empty: the read must still return every
+    service row the host already had — one ``down`` event each — and no generic
+    row is invented for the unmatched process.
+    """
+    await _report(database, _sim_inventory(), now=NOW)
+    before = {service.signature: service for service in await _services(database.session)}
+    database.published()
+
+    transitions = await _report(
+        database,
+        _inventory(processes=[ProcessInfo(pid=91, name="anotherd")]),
+        now=NOW + timedelta(seconds=30),
+    )
+
+    assert [(item.signature, item.from_status, item.to_status) for item in transitions] == [
+        ("nginx", "ok", "down"),
+        ("redis", "ok", "down"),
+    ]
+    after = {service.signature: service for service in await _services(database.session)}
+    assert set(after) == {"nginx", "redis"}
+    for signature, service in after.items():
+        assert service.id == before[signature].id
+        events = await _events(database.session, service.id)
+        assert [event.status for event in events] == ["ok", "down"]
+        assert events[-1].detail == "process missing"
+        assert events[-1].created_at == NOW + timedelta(seconds=30)
+
+    published = database.published()
+    assert [(item[0], item[1]["signature"]) for item in published] == [
+        ("service.health", "nginx"),
+        ("service.health", "redis"),
+    ]
+
+
 async def test_a_signal_only_signature_is_recorded_as_down(database: _Database) -> None:
     """A check naming a catalogue signature the host does not run reads down."""
     await _report(
@@ -713,6 +753,16 @@ async def test_health_history_returns_transitions_oldest_first_within_the_window
         database.session, redis.id, stop=NOW + timedelta(seconds=10)
     )
     assert [event.status for event in bounded] == ["ok"]
+
+    # Half-open on ``stop``: the transition at exactly NOW+30s falls outside a window that
+    # ends there, while ``start`` includes the transition at exactly NOW.
+    half_open = await discovery.health_history(
+        database.session, redis.id, stop=NOW + timedelta(seconds=30)
+    )
+    assert [event.status for event in half_open] == ["ok"]
+
+    inclusive_start = await discovery.health_history(database.session, redis.id, start=NOW)
+    assert [event.status for event in inclusive_start] == ["ok", "down"]
 
     capped = await discovery.health_history(database.session, redis.id, limit=1)
     assert [event.status for event in capped] == ["ok"]

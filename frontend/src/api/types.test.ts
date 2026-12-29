@@ -1,6 +1,6 @@
 /**
  * Contract tests for the dashboard wire contract in `src/api/types.ts`,
- * guarding ten field sets against the backend models and payloads they
+ * guarding twelve field sets against the backend models and payloads they
  * mirror (AAP §0.7.2/§0.7.3): `ApiErrorBody.details` is always an object,
  * `Incident` carries both spellings of the display host, `HostAction` keeps the
  * two NOT NULL argument columns non-null while `host_name` and `duration_ms`
@@ -19,7 +19,12 @@
  * `DeploymentStatusPayload` carries `to_sha` optional-nullable: its producer
  * always publishes the key and sends `null` when no commit was resolved
  * (`backend/app/services/deployments.py`), while an envelope that omits it
- * still validates.
+ * still validates, `HostMetricSummaryPayload.disk_percent` is nullable because
+ * `_metric_summary` publishes `max(..., default=None)` for a report whose host
+ * carried no filesystem (`backend/app/services/ingest.py`), and
+ * `ContainerLogFrame` carries `dropped` optional-nullable beside a nullable
+ * `line` for the coalesced-frame notice of AAP 0.4.5
+ * (`backend/app/schemas/containers.py`).
  *
  * The assertions are type-level only, so `npm run typecheck` (`tsc --noEmit`)
  * is what checks them; the test runner executes each as a no-op.
@@ -29,8 +34,10 @@ import { describe, expectTypeOf, it } from 'vitest';
 import type {
   AlertInstance,
   ApiErrorBody,
+  ContainerLogFrame,
   DeploymentStatusPayload,
   HostAction,
+  HostMetricSummaryPayload,
   HostStatus,
   HostStatusPayload,
   ImagePullFrame,
@@ -101,5 +108,18 @@ describe('dashboard wire contract', () => {
       'deployment_id' | 'host_id' | 'status' | 'to_sha'
     >();
     expectTypeOf<DeploymentStatusPayload['to_sha']>().toEqualTypeOf<string | null | undefined>();
+  });
+
+  it('admits a null disk_percent on the metric summary payload', () => {
+    expectTypeOf<HostMetricSummaryPayload['disk_percent']>().toEqualTypeOf<number | null>();
+    expectTypeOf<HostMetricSummaryPayload['cpu_percent']>().toEqualTypeOf<number>();
+  });
+
+  it('states the container log frames, including the coalesced dropped count', () => {
+    expectTypeOf<ContainerLogFrame['type']>().toEqualTypeOf<'log' | 'end'>();
+    expectTypeOf<Extract<ContainerLogFrame, { type: 'log' }>['line']>().toEqualTypeOf<string | null>();
+    expectTypeOf<Extract<ContainerLogFrame, { type: 'log' }>['dropped']>().toEqualTypeOf<
+      number | null | undefined
+    >();
   });
 });

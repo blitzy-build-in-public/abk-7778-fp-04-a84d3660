@@ -210,6 +210,12 @@ class ContainerLogFrame(BaseModel):
     the ``reason`` the stream closed, and the socket closes with code ``1000``
     after it (plan 0.7.3).
 
+    A ``log`` frame carrying ``dropped`` and no ``line`` is the coalesced notice
+    plan 0.4.5 requires when the stream's bounded queue overflows: it says that
+    many lines were discarded rather than queued, so a browser slower than the
+    daemon cannot grow this process's memory per stream. The count is the delta
+    since the previous notice, which the client renders as "N lines dropped".
+
     ``reason`` is additive to the frame shape plan 0.7.3 prints
     (``{type:"log", line}``), mirroring ``LogTailFrame`` in
     :mod:`app.schemas.logs`. It is what the dashboard's ``ContainerLogFrame``
@@ -222,6 +228,9 @@ class ContainerLogFrame(BaseModel):
 
     type: Literal["log", "end"]
     line: str | None = None
+    # The "N lines dropped" notice on a coalesced `log` frame; None when nothing
+    # was dropped.
+    dropped: int | None = Field(default=None, ge=0)
     # Why an `end` frame closed the stream, e.g. "container stopped"; None on
     # every `log` frame and on an `end` frame whose emitter named none.
     reason: str | None = None

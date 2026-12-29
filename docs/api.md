@@ -380,10 +380,13 @@ write endpoints) is `{id, kind, target, port, path, interval_seconds}` with `kin
 `WS /api/v1/logs/tail` pushes `{type: "log", lines: LogEntry[], dropped?}` batches and
 `{type: "end", reason}` when the source is removed or the client closes. `dropped` is the
 "N lines dropped" notice for frames coalesced under backpressure.
-`WS /api/v1/hosts/{id}/containers/{cid}/logs` pushes `{type: "log", line}` frames and
-`{type: "end", line: null, reason}` when the container stopped or the daemon's log stream
-closed; the socket closes with code `1000` after the `end` frame, and `reason` is what the
-drawer words its close sentence from (see [Additive contract members](#additive-contract-members)).
+`WS /api/v1/hosts/{id}/containers/{cid}/logs` pushes `{type: "log", line}` frames, a
+`{type: "log", dropped}` notice carrying no `line` when the stream's bounded queue
+discarded lines under backpressure — the same "N lines dropped" count the log tail
+reports — and `{type: "end", line: null, reason}` when the container stopped or the
+daemon's log stream closed; the socket closes with code `1000` after the `end` frame, and
+`reason` is what the drawer words its close sentence from (see
+[Additive contract members](#additive-contract-members)).
 
 ### Alerts
 
@@ -616,6 +619,7 @@ mirror).
 | 18 | `MetricSeries.field` | required `string` | `app.schemas.metrics.MetricSeries` · TS `MetricSeries` | Additive to the plan's literal `{tag, points}` series shape (§0.7.3). The InfluxDB `_field` the series was grouped by, echoed on the wire: one tag tuple answers one series per field, so the five fields of a cpu read (`usage_user`, `usage_system`, `usage_idle`, `usage_iowait`, `usage_steal`) would otherwise share the identical `{"cpu": "cpu-total"}` tag with nothing to tell them apart. `tag` keeps only the family's tag columns, `host_id` stays out, and the series ordering (field, then tag values) is unchanged |
 | 19 | `ContainerLogFrame.reason` | `string \| null`, default `null` | `app.schemas.containers.ContainerLogFrame` · TS `ContainerLogFrame` | Additive to the plan's `{type: "log", line}` frame shape (§0.7.3). Says why an `end` frame closed the stream, mirroring `LogTailFrame.reason` on `WS /api/v1/logs/tail`; the dashboard's end variant declares `reason: string` and `ContainerLogDrawer` words its close sentence from it, falling back to the generic sentence when it is absent |
 | 20 | `AlertInstance.value` | `number \| null` | `app.schemas.alerts.AlertInstanceRead` · TS `AlertInstance` | `alert_rule_state.last_value` is the only stored copy — `alert_instances` has no `value` column — and the service fills the instance's `value` from it: the breaching value while the alert is open, `null` when the instance was resolved and the state row has moved on to a later evaluation. Kept because the plan's alert shape and the dashboard type carry the observed value (§0.4.6, §0.10.2) |
+| 21 | `ContainerLogFrame.dropped` | `integer \| null`, default `null` | `app.schemas.containers.ContainerLogFrame` · TS `ContainerLogFrame` | Additive to the plan's `{type: "log", line}` frame shape (§0.7.3). The "N lines dropped" notice the plan's backpressure rule requires (§0.4.5): a `log` frame carrying `dropped` and no `line`, emitted ahead of the next line — or of the `end` frame — for the lines the host stream's bounded queue discarded while the browser was paused, mirroring `LogTailFrame.dropped` on `WS /api/v1/logs/tail`. `ContainerLogDrawer` adds the count to the tally its notice renders for the lines its own buffer trim discarded, so one notice accounts for both; an `end` frame excludes the member |
 
 ### Notes on individual members
 
@@ -644,6 +648,14 @@ mirror).
   socket sends; `null` when a frame carries no reason (any `log` frame, and an `end` frame
   whose emitter named none). The model declares no cross-field rule, so the emitter's
   contract — `line` is `null` on `end` — is not enforced by an extra validator.
+- **`ContainerLogFrame.dropped`.** Carried on a coalesced `log` frame only and counted as
+  the growth of `StreamHandle.dropped` since the previous notice, never the cumulative
+  total, so no line is reported twice: the relay keeps its own reported baseline and sends
+  one `{"type": "log", "dropped": N}` frame ahead of the line that follows the gap, or
+  ahead of the `end` frame when drops are outstanding as the stream ends. The frame omits
+  `line` (`exclude_none`), which is why the dashboard's `log` variant declares
+  `line: string | null` and its parser reads an absent line as `null`; the `end` frame
+  excludes the member so its published `{type, line: null, reason}` shape is unchanged.
 
 ### Pydantic contract to dashboard type
 

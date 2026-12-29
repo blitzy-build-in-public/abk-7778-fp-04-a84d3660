@@ -55,6 +55,15 @@ export function rangeToWindow(range: TimeRange, now: number): { from: string; to
 export interface MetricRangeOptions {
   initialRange?: TimeRange;
   resolution?: MetricResolution | null;
+  /**
+   * Whether the window slides forward once per report interval. Defaults to
+   * `true` for the polled chart screens, whose data must be at most one report
+   * interval old (plan N5). A screen whose `from`/`to` keys an on-demand report
+   * query passes `false`, so the window stays fixed on the instant it mounted
+   * or the range was last chosen and only a parameter change re-runs the
+   * report (plan 0.4.5).
+   */
+  slideWindow?: boolean;
 }
 
 export interface MetricRange {
@@ -70,18 +79,25 @@ export interface MetricRange {
 export function useMetricRange(options?: MetricRangeOptions): MetricRange {
   const [range, setRangeState] = useState<TimeRange>(options?.initialRange ?? DEFAULT_RANGE);
   const [anchorMs, setAnchorMs] = useState<number>(() => Date.now());
+  const slideWindow = options?.slideWindow ?? true;
 
   // Slides the window once per report interval so chart data is at most one
   // report interval old. The metrics query is keyed by `range`, not by
-  // `from`/`to`, so advancing `to` refetches the same cache entry.
+  // `from`/`to`, so advancing `to` refetches the same cache entry. A caller
+  // whose window keys an on-demand report query turns the slide off: no timer
+  // is scheduled at all, so its reports re-run only on a parameter change
+  // (plan 0.4.5).
   useEffect(() => {
+    if (!slideWindow) {
+      return;
+    }
     const timer = setInterval(() => {
       setAnchorMs(Date.now());
     }, REPORT_INTERVAL_MS);
     return () => {
       clearInterval(timer);
     };
-  }, []);
+  }, [slideWindow]);
 
   // Re-anchors in the same update as the range change, so a newly chosen range
   // is measured from now rather than from whenever the component mounted.

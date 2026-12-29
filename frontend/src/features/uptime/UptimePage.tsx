@@ -23,7 +23,9 @@
  *   the reports are requested over. No `step`, `bucket`, `resolution` or
  *   `interval` parameter is ever produced here: resolution is the server's
  *   decision (plan 0.4.4), and this screen displays no resolution label.
- *   `pollIntervalMs` is deliberately ignored.
+ *   `pollIntervalMs` is deliberately ignored and the window is fixed: the
+ *   hook's anchor timer is off (`slideWindow: false`), so `from`/`to` change
+ *   only when a range is chosen — the reports are per-query (plan 0.4.5).
  * - **A parameter only re-runs what depends on it.** `target` enters the SLA
  *   query alone; the host filter enters all three and is omitted entirely when
  *   no host is selected (`host_id` on `/uptime` and `/incidents`, `host_ids` as
@@ -383,8 +385,10 @@ export function UptimePage(): ReactElement {
 
   // The window: the dashboard's one range control, with no `initialRange` so
   // the one-hour default the acceptance walkthrough uses stays the default.
-  // `pollIntervalMs` is ignored — these reports are per-query (plan 0.4.5).
-  const { range, setRange, from, to } = useMetricRange();
+  // The window is fixed — `slideWindow: false` leaves the anchor timer off, so
+  // `from`/`to` re-anchor only when a range is chosen and the three per-query
+  // reports re-run only on a parameter change (plan 0.4.5).
+  const { range, setRange, from, to } = useMetricRange({ slideWindow: false });
   const requestedWindow: TimeWindow = { from, to };
 
   // The host scope: controlled, so this page owns the one value all three

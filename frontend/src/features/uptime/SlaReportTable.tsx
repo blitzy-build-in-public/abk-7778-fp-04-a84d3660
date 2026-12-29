@@ -577,7 +577,7 @@ export function SlaReportTable(props: SlaReportTableProps): ReactElement {
     report === undefined ? undefined : (
       <>
         {loading && hasRows ? <span style={HEADER_NOTE_STYLE}>{UPDATING_LABEL}</span> : null}
-        <span style={HEADER_NOTE_STYLE}>Target {formatPercent(report.target)}</span>
+        <span style={HEADER_NOTE_STYLE}>Target {formatPercent(report.target, 1)}</span>
       </>
     );
 

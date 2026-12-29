@@ -5,7 +5,11 @@
  *
  * One half of the file pins arithmetic: every range maps to the window its name
  * promises, measured from the instant it was chosen, and slides forward once
- * per report interval so chart data is at most one interval old (AAP N5).
+ * per report interval so chart data is at most one interval old (AAP N5). A
+ * screen whose window keys an on-demand report query switches the slide off
+ * (`slideWindow: false`), so its window stays on the instant it mounted or the
+ * range was last chosen and its reports re-run only on a parameter change
+ * (AAP 0.4.5).
  *
  * The other half pins a negative, which is why the hook is tested directly: the
  * server chooses the resolution from the window it is asked for (raw ≤ 6h, 5m ≤
@@ -205,6 +209,41 @@ describe('useMetricRange', () => {
 
     expect(result.current.to).toBe(iso(NOW + REPORT_INTERVAL_MS));
     expect(Date.parse(result.current.to) - Date.parse(result.current.from)).toBe(lengthBefore);
+  });
+
+  it.each([1, 4])(
+    'keeps a fixed window unchanged after %i report intervals when the slide is off',
+    (intervals) => {
+      const { result } = renderHook(() => useMetricRange({ slideWindow: false }));
+      const window = rangeToWindow('1h', NOW);
+
+      act(() => {
+        vi.advanceTimersByTime(REPORT_INTERVAL_MS * intervals);
+      });
+
+      expect(result.current.range).toBe('1h');
+      expect(result.current.from).toBe(window.from);
+      expect(result.current.to).toBe(window.to);
+    },
+  );
+
+  it('re-anchors a fixed window at the chosen instant when a range is chosen later', () => {
+    const { result } = renderHook(() =>
+      useMetricRange({ slideWindow: false, initialRange: '24h' }),
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(REPORT_INTERVAL_MS * 3);
+    });
+    expect(result.current.to).toBe(iso(NOW));
+
+    act(() => {
+      result.current.setRange('6h');
+    });
+
+    expect(result.current.range).toBe('6h');
+    expect(result.current.to).toBe(iso(NOW + REPORT_INTERVAL_MS * 3));
+    expect(result.current.from).toBe(iso(NOW + REPORT_INTERVAL_MS * 3 - 21_600_000));
   });
 });
 

@@ -3,19 +3,22 @@
  * AAP 0.4.5 the `/api/v1/stream` envelope and its topics, 0.14.1 the stream
  * hook only invalidating the query cache).
  *
- * Three payloads this module dispatches are pinned to what their producers
+ * Four payloads this module dispatches are pinned to what their producers
  * actually publish: a `service.health` envelope carries
  * `{service_id, signature, status, latency_ms}` on topic `host:<host_id>`
  * (`backend/app/services/discovery.py`), so the changed host comes from the
  * topic; a `deployment.status` envelope carries `to_sha`, which the
  * producer sends as `null` when no commit was resolved
  * (`backend/app/services/deployments.py`) — an envelope that omits the key is
- * still accepted; and a `stream.lagged` envelope carries `{dropped, topics}`
- * (`api/types.ts`), so both the dropped count and the topics to refetch come
- * from the payload. Every case drives the real module over the real
- * `api/client.ts`, with only `fetch` and `WebSocket`
- * replaced by the hand-written doubles in `src/test/render.tsx` — AAP 0.5.4
- * pins no mocking library.
+ * still accepted; a `host.metric_summary` envelope carries `{host_id,
+ * cpu_percent, mem_percent, disk_percent, net_recv_bps, net_sent_bps}` on
+ * topic `fleet` (`backend/app/services/ingest.py` `_metric_summary`), so the
+ * host whose metrics just moved is on the payload rather than the topic; and a
+ * `stream.lagged` envelope carries `{dropped, topics}` (`api/types.ts`), so
+ * both the dropped count and the topics to refetch come from the payload.
+ * Every case drives the real module over the real `api/client.ts`, with only
+ * `fetch` and `WebSocket` replaced by the hand-written doubles in
+ * `src/test/render.tsx` — AAP 0.5.4 pins no mocking library.
  *
  * Determinism (AAP 0.14.2): the clock is pinned, the auth and stream
  * module-scope singletons are reset before every case, and what the push did is
@@ -264,6 +267,43 @@ describe('stream push invalidation', () => {
     expect(isInvalidated(queryClient, queryKeys.deployment(DEPLOYMENT_ID))).toBe(true);
     // `host_id` is on the payload, but a deployment push covers deployments only.
     expect(isInvalidated(queryClient, queryKeys.host(HOST_ID))).toBe(false);
+  });
+
+  it('invalidates the changed host from a host.metric_summary envelope', async () => {
+    const { queryClient, socket, lastEventAt } = await mountStream({ stub, registry });
+    queryClient.setQueryData(queryKeys.hosts(), {});
+    queryClient.setQueryData(queryKeys.host(OTHER_HOST_ID), {});
+    queryClient.setQueryData(queryKeys.host(HOST_ID), {});
+
+    // The payload the backend publishes on topic `fleet` for every report whose
+    // samples landed (`backend/app/services/ingest.py` `_metric_summary`,
+    // docs/api.md): the four families' headline values and the host they belong
+    // to.
+    const envelope: StreamEnvelope = {
+      v: 1,
+      type: 'host.metric_summary',
+      topic: 'fleet',
+      ts: '2026-05-04T10:15:30Z',
+      seq: 1,
+      data: {
+        host_id: HOST_ID,
+        cpu_percent: 41.5,
+        mem_percent: 62.25,
+        disk_percent: 71,
+        net_recv_bps: 1024,
+        net_sent_bps: 2048,
+      },
+    };
+
+    deliver(socket, envelope);
+
+    expect(lastEventAt()).toBe(NOW);
+    expect(isInvalidated(queryClient, queryKeys.hosts())).toBe(true);
+    // `['host', id]` is the key the fleet overview's top-consumer panels read
+    // with no poll interval of their own: this push is what keeps those metrics
+    // within one report interval of the host (N5).
+    expect(isInvalidated(queryClient, queryKeys.host(HOST_ID))).toBe(true);
+    expect(isInvalidated(queryClient, queryKeys.host(OTHER_HOST_ID))).toBe(false);
   });
 });
 

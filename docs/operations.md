@@ -1,8 +1,14 @@
 # Fleetview operations
 
-This document records how long Fleetview keeps what it stores, what is lost when a store
-is wiped, and the operational decisions and documented deviations of the control-plane
-PostgreSQL schema that Fleetview applies through its Alembic migrations.
+This document is the operator runbook for a running Fleetview control plane. It records
+how long each store keeps what it holds and what is lost when a store is wiped
+(`## Retention windows`), what must be backed up and how a restore is performed
+(`## Backups and restore`), what to do for each failure an operator can meet
+(`## Failure playbooks`), the scale the deployment is sized for and the limits that bound
+it (`## Scale limits`), the capabilities deliberately left out of the product
+(`## Out-of-scope limitations`), and the operational decisions and documented deviations
+of the control-plane PostgreSQL schema that Fleetview applies through its Alembic
+migrations (`## Database schema decisions`).
 
 ## Retention windows
 
@@ -87,7 +93,629 @@ configuration, alert state and history, service health history, availability int
 deployments, audit and every stored log line; metrics survive but become unattributable to
 names because their only host reference is `host_id`. PostgreSQL is therefore the store
 that must be backed up, and recovery is a restore of PostgreSQL plus a re-issuance of agent
-tokens.
+tokens; `## Backups and restore` gives the procedure and says exactly when a token must be
+re-issued.
+
+## Backups and restore
+
+Nothing in Fleetview performs backups. There is no schedule, no snapshot job and no
+restore command in the product; the steps below are what an operator runs, and
+`## Out-of-scope limitations` records the boundary.
+
+### What must be backed up
+
+**PostgreSQL is the store that must be backed up.** Everything that cannot be rebuilt
+from the fleet lives there: identity and configuration, alert state and history, service
+health history, availability intervals, deployments, audit and every stored log line
+(`### What is lost when a store is wiped` above states what each store loses). One
+logical dump of the `fleetview` database captures all of it:
+
+| Part of the database | Why it is irreplaceable |
+|---|---|
+| `users`, `sessions`, `hosts`, `host_tokens`, `host_labels`, `log_sources`, `deployment_targets`, `service_checks`, `alert_rules`, `alert_rule_overrides`, `alert_rule_state`, `services` | Identity, configuration and alert state. These never expire, so nothing re-creates them. |
+| `alert_instances`, `alert_events`, `host_status_events`, `notification_state`, `notification_deliveries`, `services_health_events`, `deployments`, `host_actions`, `job_runs` | Alert history and the contractual SLA record, deployment history, audit trail and worker progress (`job_runs` also carries the deployment idempotency rows). |
+| `log_entries` (day partitions) | Every stored log line. In a normal deployment this is the largest part of a dump, bounded by `FLEETVIEW_LOG_RETENTION_DAYS`. |
+
+**The secrets are in the environment, not the database.** `backend/app/settings.py`
+reads every credential from the environment (`.env` under the composed stack) and none is
+stored in PostgreSQL, so a dump alone cannot bring the control plane back. Keep the
+environment file, or the deployment's secret store, beside the database backup:
+
+- `FLEETVIEW_AGENT_TOKEN_PEPPER` is mixed into every agent token hash
+  (`argon2id(pepper + token)`, stored in `host_tokens.token_hash`). Restoring with the
+  same pepper keeps every issued agent token valid, so agents reconnect without
+  re-enrolment. Restoring with a different pepper, or into an environment rebuilt without
+  it, makes every stored hash fail verification: each host's token must then be re-issued
+  (see `### Re-issuing an agent token` below).
+- `FLEETVIEW_JWT_SECRET` signs the 15-minute access tokens. A different value invalidates
+  every access token already issued; a client holding a live refresh cookie obtains a new
+  one on its next refresh, and everyone else signs in again. The refresh sessions
+  themselves live in `sessions` and come back with the dump.
+- `FLEETVIEW_INFLUX_URL`, `FLEETVIEW_INFLUX_TOKEN`, `FLEETVIEW_INFLUX_ORG` and the three
+  bucket names must match the InfluxDB the restored control plane will talk to; a token
+  that no longer matches answers every write and query with `401`.
+- `FLEETVIEW_DATABASE_URL` and the `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB`
+  values it must agree with; the SMTP settings (`FLEETVIEW_SMTP_HOST`, `_PORT`,
+  `_STARTTLS`, `_USERNAME`, `_PASSWORD`, `_FROM`) and `FLEETVIEW_SLACK_WEBHOOK_URL`, which
+  is itself the credential; `FLEETVIEW_LOG_RETENTION_DAYS`; and `FLEETVIEW_PUBLIC_URL`,
+  which alert emails and Slack messages build their deep links from.
+- The bootstrap administrator (`FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL` and
+  `FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD`) is read by the seed CLI only. It is not needed to
+  restore a dump that already holds the administrator's row.
+
+**Agent tokens live on the hosts.** The plaintext of each host's token exists only in the
+agent's `/etc/fleetview/agent.token` (mode `0600`); the control plane holds the hash and
+the last four characters. The token files are part of the fleet's configuration and stay
+valid as long as the restored database and the same pepper are in force.
+
+**InfluxDB need not be backed up.** It holds only metric samples and their rollups, which
+age out within the windows above and are rebuilt from new reports: the backend recreates
+missing buckets and both Flux rollup tasks at startup and every 10 minutes, and agents
+refill the raw bucket within a report interval. Restoring InfluxDB is worth doing only to
+keep metric history and the availability reconciliation; alert history, incidents, audit
+and configuration are all in PostgreSQL.
+
+### Taking a backup
+
+The supported backup is a logical dump of the database. Under
+`deploy/compose/docker-compose.yml` the database is the `postgres` service, its data lives
+in the `postgres-data` volume, and the commands below use the same environment file as the
+stack:
+
+```bash
+docker compose -f deploy/compose/docker-compose.yml --env-file .env \
+  exec -T postgres pg_dump -U fleetview -d fleetview --format=custom \
+  > fleetview-$(date -u +%Y%m%dT%H%M%SZ).dump
+```
+
+- `pg_dump` takes a consistent snapshot while the control plane keeps running; there is no
+  need to stop the backend.
+- `--format=custom` writes the compressed archive `pg_restore` reads below. Dumping the
+  whole database rather than selected tables keeps foreign-key order and the partitioned
+  `log_entries` table with its day partitions intact.
+- The user and database are `POSTGRES_USER` and `POSTGRES_DB` (`fleetview` for both in
+  `.env.example`), which must match the user and database in `FLEETVIEW_DATABASE_URL`.
+- A filesystem snapshot of the `postgres-data` volume is only safe with PostgreSQL
+  stopped; a logical dump is taken online and is the form the restore below expects.
+- A dump holds every credential hash and every stored log line, so store it with the same
+  care as the environment file. It does not contain the environment itself, which must be
+  backed up separately.
+
+### Restoring
+
+1. **Stop the control plane.** `docker compose -f deploy/compose/docker-compose.yml
+   --env-file .env stop backend`. Agents keep running and spool their reports (64 MB per
+   host, oldest dropped first) while the backend is down; the same applies to the
+   simulated hosts in the composed stack.
+2. **Restore the database.** Start only the database and wait for it to report healthy
+   (`docker compose ... up -d postgres`), then clear the schema and load the dump as the
+   database's owner (`POSTGRES_USER`):
+
+   ```bash
+   docker compose -f deploy/compose/docker-compose.yml --env-file .env \
+     exec -T postgres psql -U fleetview -d fleetview \
+     -c 'DROP SCHEMA public CASCADE' -c 'CREATE SCHEMA public'
+   docker compose -f deploy/compose/docker-compose.yml --env-file .env \
+     exec -T postgres pg_restore -U fleetview -d fleetview --no-owner \
+     < fleetview-<timestamp>.dump
+   ```
+
+   Dropping and recreating the `public` schema clears whatever the database still holds —
+   a partly lost volume, or the empty schema the `postgres` image creates on first boot —
+   without dropping the database itself, and the restore then runs with no `--clean` pass.
+   `--clean --if-exists` over a populated database is not equivalent: PostgreSQL refuses to
+   drop a partition's inherited primary-key constraint, so `pg_restore` reports that error
+   even though the rows land. Run the restore before the backend starts: the backend
+   migrates and serves on its own startup.
+3. **Restore the environment.** Put back the `.env` values (or the deployment's secret
+   store) that were in force when the dump was taken — above all
+   `FLEETVIEW_AGENT_TOKEN_PEPPER`, `FLEETVIEW_JWT_SECRET`, `FLEETVIEW_DATABASE_URL` and
+   the `FLEETVIEW_INFLUX_*` group. A changed pepper turns every host's valid token into an
+   authentication failure, and a changed JWT secret invalidates every access token already
+   issued (a client with a live refresh cookie refreshes on its own; everyone else signs
+   in again).
+4. **Start the control plane.** `docker compose ... up -d backend`. On start the backend:
+
+   - runs `alembic upgrade head` in its image entrypoint, so a dump taken at an older
+     schema revision is migrated to the running code's head before the API serves. A dump
+     whose recorded revision is newer than the running image cannot be upgraded: restore
+     it with the image that produced it;
+   - probes PostgreSQL and creates any missing InfluxDB bucket and Flux rollup task, so a
+     fresh InfluxDB converges without a manual step;
+   - reconciles open uptime intervals that the outage left open against `hosts.status`;
+   - starts the notification workers and the scheduler, whose jobs each run their first
+     tick immediately.
+5. **Verify.**
+   - `curl -s http://localhost:8000/healthz` answers `200` with `database.ok: true` and
+     `workers.ok: true` (`503` with `detail: "database unreachable"` while PostgreSQL is
+     still unreachable; see `## Failure playbooks`).
+   - `GET /api/v1/system/health` (any signed-in user) reports the same five components —
+     `database`, `influx`, `agent_channels`, `workers`, `static_bundle`.
+   - `GET /api/v1/hosts` shows the hosts reporting again. Agents reconnect on their own
+     and flush the spool oldest-first; a retried report is a duplicate on
+     `(host_id, sequence)`, so it is not evaluated again and its samples still land at
+     their original `collected_at`.
+6. **Re-issue agent tokens only where the old ones can no longer verify** — the pepper
+   changed or was lost, or a host's `host_tokens` row is missing (see `### Re-issuing an
+   agent token`).
+
+**What a restore does not bring back.** Everything written after the dump was taken:
+reports, alerts, log lines, deployments, audit rows, and any change to users, hosts or
+rules since. Metric points are back only if the InfluxDB volumes were restored too;
+otherwise the buckets are recreated and metric history starts from the next report. The
+in-process state listed in `## Failure playbooks` (`### What a control-plane restart loses
+and keeps`) is not in the dump either — a restore is a restart.
+
+### Re-issuing an agent token
+
+1. `POST /api/v1/hosts/{id}/token` (admin) mints a new 32-byte token, rewrites the host's
+   single `host_tokens` row in place (new hash, new last four characters, `revoked_at`
+   cleared), resets the host's authentication-failure count and returns
+   `{"agent_token": "..."}` exactly once — the plaintext is never readable again.
+2. Write the plaintext into the host's `/etc/fleetview/agent.token` (mode `0600`) with
+   whatever host-side tooling owns that file, and restart the agent
+   (`systemctl restart fleetview-agent`). In the composed stack each simulated host copies
+   its token from `/seed/<host-name>.token` in the `seed-data` volume at boot, so a
+   re-issued token has to be written there before the host starts.
+3. Until the host presents the new token, its requests answer `401`; five consecutive
+   failures revoke the row again (`revoked_at` set, host marked `auth_failed`).
+
+## Failure playbooks
+
+Each playbook names what an operator sees, what the control plane does meanwhile, and what
+to do. The signals are the same in any deployment: `GET /healthz` for readiness,
+`GET /api/v1/system/health` for a signed-in caller, the dashboard's screens, the rows in
+PostgreSQL and the backend's JSON log lines. No failure is silent: every scheduled job's
+failure is reported in `GET /api/v1/system/health`, every delivery failure is recorded in
+`notification_deliveries`, every store failure has its own health detail, and an
+unreachable store, host or daemon reads differently on the dashboard.
+
+### PostgreSQL is unreachable
+
+**Symptoms.** `GET /healthz` — the one endpoint that needs no sign-in — answers `503` with
+`database: {"ok": false, "detail": "database unreachable"}`, which is what fails the
+backend container's healthcheck. Every authenticated request, `GET /api/v1/system/health`
+included, answers the uniform error envelope (`500` with code `internal_error`), because
+the user, session and token lookups live in PostgreSQL too; the dashboard shows those
+failures.
+
+**What the control plane does meanwhile.** A backend that starts with PostgreSQL
+unreachable stays up so the readiness probe can say why: it skips the notification workers
+and the uptime reconciliation and starts the scheduler, whose database-backed jobs record a
+`last_error` when a tick fails. No report is ingested, so no alert is evaluated and no
+availability interval changes; agents receive errors and spool their reports (64 MB per
+host, oldest dropped first) while retrying with backoff.
+
+**Action.**
+1. Check the store: `docker compose -f deploy/compose/docker-compose.yml --env-file .env ps
+   postgres`, then `docker compose ... exec postgres pg_isready -U fleetview -d fleetview`.
+2. If the container is down, read its log (`docker compose ... logs postgres`), check that
+   the `postgres-data` volume has space, and confirm `POSTGRES_USER`,
+   `POSTGRES_PASSWORD` and `POSTGRES_DB` agree with `FLEETVIEW_DATABASE_URL`.
+3. If the volume is lost, follow `## Backups and restore`. A restore taken after the
+   outage began loses everything written since the dump.
+4. When PostgreSQL answers again, the backend's connection pool reconnects without a
+   restart. If the container was replaced, restart the backend so the startup pass runs
+   again — uptime reconciliation, notification workers, InfluxDB bootstrap:
+   `docker compose ... restart backend`.
+5. Agents flush their spool oldest-first. A retried report is a duplicate on
+   `(host_id, sequence)`: it is not re-evaluated — so a retry cannot advance a breach count
+   twice — and its samples are still written at their original `collected_at`.
+
+**Afterwards.** A host silent for three report intervals was marked `down` (90 s at the
+default 30 s interval), with its `down` interval opening at
+`last_report_at + 3 × interval`; the incident timeline shows `host_down`. The next accepted
+report marks the host `up` and closes the interval.
+
+### InfluxDB is unreachable
+
+**Symptoms.** `GET /api/v1/system/health` and `GET /healthz` report
+`influx: {"ok": false, "detail": "storage_unavailable"}`; chart and metric requests answer
+the `storage_unavailable` error code and `POST /api/v1/agent/reports` answers `503`;
+`/healthz` still answers `200`, because readiness gates on PostgreSQL alone. Alerting,
+notifications, logs, audit and configuration are unaffected.
+
+**What the control plane does meanwhile.** Ingest evaluates the report in hand and commits
+the evaluation, discovery, host row and availability interval before it writes the
+samples, so alerts and notifications continue through the outage; the write fails, ingest
+answers `503`, and the agent spools and retries the same report. A bucket or rollup task
+that could not be ensured reports storage degraded the same way, even while the server
+itself answers its health check.
+
+**Action.**
+1. Check the store: `docker compose ... ps influxdb`, then `curl -s
+   http://127.0.0.1:8086/health` on the host (inside the compose network,
+   `http://influxdb:8086/health`), which answers `{"status":"pass"}` when the server is up.
+2. Confirm `FLEETVIEW_INFLUX_URL`, `FLEETVIEW_INFLUX_TOKEN` and `FLEETVIEW_INFLUX_ORG`
+   match the instance (`DOCKER_INFLUXDB_INIT_ORG` and `DOCKER_INFLUXDB_INIT_ADMIN_TOKEN`
+   in the local stack), and that the `influxdb-data` and `influxdb-config` volumes exist.
+3. Once the server answers, the `influx_tasks` job (at startup and every 10 minutes)
+   recreates any missing bucket and both Flux rollup tasks, and the next successful
+   bootstrap clears the recorded failure; `docker compose ... restart backend` runs the
+   startup pass immediately.
+4. Spooled reports drain on their retry and their samples land at the original
+   `collected_at`. Metric points that fell outside the bucket retentions are gone.
+
+**Data loss.** Metric history and the rollups for the retention windows, as
+`### What is lost when a store is wiped` states. If InfluxDB was wiped, buckets and tasks
+are recreated and metric history starts again from the next report: the 5m and 1h rollups
+only cover points written after the wipe.
+
+### A host is degraded or down
+
+**Symptoms.** The host shows `degraded` after 1.5 report intervals without an accepted
+report (45 s at the default 30 s), then `down` at three intervals (90 s);
+`host_status_events` gets a closed `up` interval and an open `down` interval starting at
+`last_report_at + 3 × interval`; `GET /api/v1/incidents` shows `host_down`. A host whose
+token was revoked reads `auth_failed`.
+
+**Diagnosis.**
+1. On the host: `systemctl status fleetview-agent` and `journalctl -u fleetview-agent -n
+   100`; the composed stack runs the same binary in its simulated hosts, so `docker
+   compose ... logs sim-host-a` applies there.
+2. The backend's answer to the agent's requests: `401` is an authentication failure. Five
+   consecutive failures revoke the host's `host_tokens` row (`revoked_at` set) and mark
+   the host `auth_failed`; the revocation is durable, so restarting the backend does not
+   clear it.
+3. `GET /api/v1/system/health` reports `agent_channels.detail` as the number of connected
+   control channels (for example `3 connected`). A host missing from that count has no
+   control channel: terminal, container actions and deploys answer `agent_offline` while
+   its metrics may still flow (next playbook).
+4. Check the agent's configuration on the host (`/etc/fleetview/agent.yaml`):
+   `backend_url`, `host_id`, `token_file` and `report_interval`.
+
+**Action.**
+1. Fix the host's reachability or the agent process and restart the agent
+   (`systemctl restart fleetview-agent`).
+2. If the token was revoked or lost, re-issue it: `POST /api/v1/hosts/{id}/token` returns
+   the new `agent_token` once; write it to the host's `/etc/fleetview/agent.token` and
+   restart the agent.
+3. The next accepted report marks the host `up` and closes the `down` interval, and its
+   alert rules are evaluated again from that report: a silent host's metric alerts were
+   left intact but not re-evaluated.
+
+### The control channel is down while metrics still flow
+
+**Symptoms.** Charts and host status update, but opening a terminal, a container action
+or a deploy fails with `agent_offline` (`503`), or the terminal reports that the connection
+closed; `agent_channels` in `GET /api/v1/system/health` shows fewer connections than hosts.
+
+**How the channel behaves.** The control plane pings each agent every 20 s, the
+`agent_channels` job closes a connection silent for 30 s, and a dead channel is detected
+within 10 s of that. Close codes: `1001` when the backend shuts down — the agent
+reconnects with backoff — `1008` on an authentication failure, after which the agent stops
+and logs rather than retrying in a storm, and `1011` on a protocol error. On the agent the
+two channels are independent: ingest (HTTPS) keeps working while the control channel (WSS)
+is down, and the dashboard shows exactly that split.
+
+**Action.**
+1. Confirm the token: a host marked `auth_failed` has a revoked token and needs
+   `POST /api/v1/hosts/{id}/token` (see the previous playbook).
+2. Restart the agent once the cause is fixed; it reconnects and registers its host id
+   again.
+3. A deployment in flight when the backend stopped is recorded `failed` with the marker
+   `deployment cancelled on shutdown`; a run left `running` by a backend that crashed is
+   closed `failed` with `deployment interrupted: the control plane restarted while the run
+   was in flight` when its stream is read. Roll back to the previous commit with
+   `POST /api/v1/deployments/{id}/rollback`, which records a new `rollback` row and
+   redeploys the previously recorded commit.
+
+### Alerts fire but no notification is delivered
+
+**Symptoms.** An alert instance is `firing` and visible in the dashboard, but no email
+reached the recipients and no Slack message arrived.
+
+**Diagnosis.**
+1. `GET /api/v1/settings/channels` (admin) reports `{email: {enabled, from}, slack:
+   {enabled}}`. Email is enabled only when `FLEETVIEW_SMTP_HOST` and `FLEETVIEW_SMTP_FROM`
+   are set; Slack only when `FLEETVIEW_SLACK_WEBHOOK_URL` is set. A channel left unset is
+   disabled with a startup warning, and each rule's own `channels` list decides which
+   channels it notifies.
+2. `notification_deliveries` holds one row per delivery with `channel`, `recipient`,
+   `status` (`queued`, `sent`, `failed`, `suppressed`), `attempts`, `error`, `sent_at` and
+   `latency_ms`; the backend log carries `notification delivery <id> on <channel> failed
+   after N attempt(s): <error>` lines, with no secret and no recipient address in the
+   text.
+3. `notification_state` holds the dedup decision for each `(instance, channel)`: a repeat
+   is suppressed until `last_sent_at` plus the rule's `repeat_interval_seconds` (default
+   3600) passes or the instance's state changes, and `suppressed_count` rises while it is.
+   Rising suppressions with `sent` rows are dedup working, not a failure.
+
+**How delivery behaves.** Each channel has its own bounded queue (100 jobs) and its own
+worker: a 10 s per-attempt timeout, up to 3 attempts with 1 s / 2 s / 4 s backoff plus
+jitter, `429` answers honoured through `Retry-After`, Slack posts serialised, and a
+circuit breaker that opens after 5 consecutive failures for 60 s. A delivery attempted
+while the breaker is open is recorded `failed` with `circuit_open`; a delivery whose
+channel queue is full is recorded `failed` with `queue_full`. An HTTP 4xx refusal other
+than `429` (a bad recipient or payload) and an SMTP 5xx answer are permanent and are not
+retried; a timeout, `429`, an HTTP 5xx and an SMTP 4xx are retried. A failing SMTP relay
+never delays Slack or the other
+way round, and evaluation never waits for delivery. On a clean shutdown the queued
+deliveries are marked `failed` with `shutdown`, so an operator sees what was not sent.
+
+**Action.**
+1. Correct the channel configuration in the environment (`.env`) and restart the backend:
+   settings are validated once at startup.
+2. A failed row is not sent again automatically; the next state change, or the next
+   repeat once `repeat_interval_seconds` has elapsed, notifies again.
+3. In the local stack, Mailpit exposes captured messages at `http://localhost:8025` and
+   the Slack stub records posts on port 8099.
+
+### A background job is failing
+
+**Symptoms.** `GET /api/v1/system/health` reports `workers.ok: false` with `detail`
+naming the failing jobs (for example `failing jobs: retention`), and each failing job's
+`last_error` carries the failure text with credentials already redacted and cut at 300
+characters; `GET /healthz` reports the same `workers` component. The backend log carries a
+`Background job <name> failed: ...` line for each failing tick.
+
+**How a job behaves.** A failing tick never stops its loop: the error is recorded, the
+loop sleeps until its next tick and retries, and the next successful tick clears
+`last_error` and moves `last_run_at`. One job cannot delay or cancel another. Each job
+runs its first tick immediately at startup.
+
+| Job | Cadence | What a failure means and what to do |
+|---|---|---|
+| `liveness` | 15 s | Host status transitions are not being swept. The cause is almost always PostgreSQL; fix the store. |
+| `evaluation` | 15 s | The alert sweep over stored rule state is not running; on-ingest evaluation still runs. Fix the cause named in `last_error`. |
+| `topology` | 30 s | The snapshot could not be rebuilt. The previous snapshot is kept and `GET /api/v1/topology` reports `stale: true`; nothing is lost. Fix the cause named in `last_error`. |
+| `log_partitions` | 1 h | See `### Logs stop landing or search is missing today's lines`. |
+| `retention` | 1 h | A table's delete failed; its own savepoint rolled back, so the other tables were still pruned. The failed table is recorded `failed` in `job_runs` and the next hourly tick retries it. |
+| `influx_tasks` | 10 min | Bucket or rollup-task bootstrap failed; storage is reported degraded (`influx.detail: "storage_unavailable"`) rather than the job failing. Fix InfluxDB. |
+| `agent_channels` | 10 s | Dead control channels are not being reaped. Fix the cause named in `last_error`. |
+| `housekeeping` | 1 min | Expired stream tickets are not purged and idle terminal sessions are not closed. Fix the cause named in `last_error`. |
+
+A job that fails because PostgreSQL is unreachable clears its `last_error` on the first
+tick that succeeds after the store returns.
+
+### Logs stop landing or search is missing today's lines
+
+**Symptoms.** The agent is tailing a configured source and shipping batches, but
+`GET /api/v1/logs` shows no new lines for the day; or the `log_partitions` job carries a
+`last_error`.
+
+**Cause and behaviour.** `log_entries` is partitioned by day and a line can only land in
+a partition that exists. The `log_partitions` worker runs hourly: it creates tomorrow's
+partition ahead of midnight, drops the partitions whose day has fallen past
+`FLEETVIEW_LOG_RETENTION_DAYS`, and repairs today's partition when it has gone missing —
+a repair is logged loudly. It records `job_runs.run_key = 'partition:<date>'` for the day
+it prepares, so a repeat inside the same UTC day is a no-op; a tick that fails part-way
+commits neither the partition change nor its `job_runs` row and retries next hour. Rows
+for a day whose partition has been dropped by retention cannot be inserted again: the drop
+is the retention enforcement, not a fault.
+
+**Action.**
+1. Read the failing job's `last_error` in `GET /api/v1/system/health`.
+2. Restart the backend to run every job's first tick immediately
+   (`docker compose ... restart backend`).
+3. Check the host's sources (`GET /api/v1/hosts/{id}/log-sources`) and the agent's
+   `allowed_roots`: the agent opens only paths inside its configured roots and follows
+   rename-and-create rotation and truncation, persisting its positions so a restart
+   resumes instead of re-shipping a file.
+
+### A deploy or rollback fails
+
+**Symptoms.** The deployment row is `failed`, with the streamed output in
+`output_excerpt`; or the request itself answered `agent_offline` (`503`).
+
+**Causes an operator meets.**
+- `agent_offline`: the host has no control channel (see `### The control channel is down
+  while metrics still flow`).
+- `systemd_unavailable`: the target is `service_kind=systemd` but the host has no systemd
+  (a container, or a non-systemd host). Configure the target as `compose`, as the
+  simulated hosts are.
+- A git step or the service restart failed: the failure is in the streamed output and the
+  deployment is recorded `failed`; the pre-deploy commit is retained as the rollback
+  target.
+
+**Action.** Read the streamed output and fix the cause on the host (repository state,
+credentials, unit). To return to the previous revision,
+`POST /api/v1/deployments/{id}/rollback` — always available, because the latest
+successful deployment of each host and target is kept at any age — records a new
+`kind=rollback` row and redeploys the previously recorded commit. A deploy is idempotent
+per request id, so a retried request cannot restart the service twice.
+
+### A terminal session ends unexpectedly
+
+**Behaviour.** Terminal sessions live in the backend's process memory. A backend restart
+closes every session by design, and the agent's orphaned-PTY reaper closes any stream
+whose pings have stopped within 30 s, so no shell is left behind. A host or agent restart
+closes the browser socket and the terminal reports that the host restarted instead of
+pretending to be connected. A session is closed after 15 minutes without a frame
+(`PTY_IDLE_TIMEOUT_SECONDS = 900`), at its hard maximum of 8 hours
+(`PTY_MAX_SESSION_SECONDS = 28800`), and by the housekeeping tick when it finds it idle;
+at most two sessions may be open per host, and a third is refused with `conflict` and
+`details.max_sessions = 2`.
+
+**Action.** Open a new session. The `host_actions` audit row records the actor, host,
+action, result, arguments summary and duration of the closed session; the session's
+keystrokes are never recorded.
+
+### The backend refuses to start
+
+**Symptoms.** The process exits during startup with a message naming an environment
+variable, and the container restarts in a loop.
+
+**Cause.** `backend/app/settings.py` validates every key once at startup and refuses an
+unusable one instead of failing at first use: `FLEETVIEW_JWT_SECRET` and
+`FLEETVIEW_AGENT_TOKEN_PEPPER` are required and at least 32 characters;
+`FLEETVIEW_DATABASE_URL` must be a `postgresql+asyncpg://` URL; `FLEETVIEW_SMTP_FROM` is
+required whenever `FLEETVIEW_SMTP_HOST` is set; an unparsable `FLEETVIEW_INFLUX_URL` or
+`FLEETVIEW_PUBLIC_URL`, a `FLEETVIEW_LOG_RETENTION_DAYS` outside 1–3650, a
+`FLEETVIEW_SLACK_WEBHOOK_URL` that is neither `https` nor a loopback or private-network
+`http` URL, and one bootstrap-administrator variable set without its pair are refused the
+same way. Error messages name the variable and never echo a secret value.
+
+**Action.** Correct the value in `.env` (or the deployment's secret store) and restart the
+container. A store that is merely unreachable does not stop the process — it starts and
+reports the outage through `/healthz`.
+
+### The topology graph is empty or stale
+
+**Behaviour.** The topology snapshot is derived, memory-only state: the `topology` job
+rebuilds it every 30 s from the inventories the hosts' reports carry and the `hosts` rows.
+A failed refresh keeps the previous snapshot and `GET /api/v1/topology` reports
+`stale: true` rather than an empty graph. Right after a backend restart the graph is empty
+until hosts report again and the next refresh tick runs — up to one report interval plus
+one 30 s tick.
+
+**Action.** If `stale` stays true, read the `topology` job's `last_error` (usually
+PostgreSQL). An empty graph right after a restart is expected and fills in once the hosts
+have reported and a refresh tick has run.
+
+### What a control-plane restart loses and keeps
+
+The backend keeps no state on disk except through PostgreSQL and InfluxDB, so a restart —
+planned, a crash or a redeploy — loses and keeps exactly this:
+
+**Lost on restart.**
+- Dashboard stream subscriptions: clients reconnect with close code `1012` and resubscribe.
+- Stream tickets (60 s, single-use) and the notification queues: a clean stop marks queued
+  deliveries `failed` with `shutdown`, a crash leaves those rows `queued`.
+- Terminal sessions: the agent's PTY reaper closes each one within 30 s.
+- Rate-limit token buckets, and the ingest dedupe window (64 sequences per host,
+  process-local).
+- The topology snapshot, rebuilt by the next refresh tick once hosts report.
+- In-flight deployment runner tasks: each is recorded failed (see
+  `### The control channel is down while metrics still flow`).
+
+**Kept, because it is in PostgreSQL or InfluxDB.** Alert rule state and breach counts
+(`alert_rule_state`), open alert instances, availability intervals (open intervals left
+behind are reconciled at startup), notification dedup (`notification_state`) and delivery
+rows, deployments, audit rows, configuration, users and sessions, stored log lines, metric
+samples and rollups.
+
+## Scale limits
+
+The sizing target is **200 hosts × 4 metric families × 2 samples per minute** — the
+default 30-second report interval. At that size the control plane receives about 400
+reports a minute. Each host carries nine InfluxDB series: one `cpu`, one `mem`, one per
+filesystem (four) and one per network interface (three). Two hundred hosts is therefore
+about 1,800 series overall — 200 `cpu`, 200 `mem`, 800 `disk`, 600 `net` — and at the 30 s
+cadence about 2,880 points per series per day, an order of magnitude below where a
+single-node InfluxDB needs attention. Per-core CPU series, per-container series, PIDs and
+log text are deliberately not tags: each multiplies the same way while adding nothing the
+dashboard queries group by.
+
+This is a **stated sizing, not a benchmark**. No load or performance harness ships with
+the product; behaviour above 200 hosts and two samples per minute is unmeasured.
+
+### One backend process
+
+The backend is a single uvicorn process that owns every server-side responsibility. Several
+pieces of state live only inside it and assume there is exactly one:
+
+| In-process state | Consequence of a second replica |
+|---|---|
+| Realtime hub (topic subscriptions and per-connection queues) | a browser connected to one replica never receives what the other publishes; stream routing silently splits |
+| Agent channel registry (`host_id → socket`) | a host's control channel is known to one replica only, so operator actions routed to the other fail with `agent_offline` |
+| Alert evaluation and its per-host single-flight guard | two replicas evaluate the same host concurrently and can advance a breach count twice |
+| Ingest sequence dedupe window (`(host_id, sequence)`) | a retried report can be evaluated twice |
+| Rate-limit token buckets | each replica grants its own budget for every limit |
+| Stream tickets, terminal session map, notification queues | a ticket, session or queued delivery created on one replica is unknown to the other |
+
+Running two backend replicas against one database is therefore not supported. The limit
+is documented rather than half-solved: one process, scaled vertically, is the deployment
+model, and horizontal scale-out is out of scope (`## Out-of-scope limitations`).
+
+### Bounded limits
+
+Every value below is a fixed limit, not a tuning knob.
+
+| Limit | Value | Where it is enforced |
+|---|---|---|
+| Report interval | 30 s default, configurable per host; the agent jitters ±1 s | agent configuration, `hosts.report_interval_seconds` |
+| Host liveness | `degraded` past 1.5 intervals, `down` at three intervals | `backend/app/workers/liveness.py` |
+| Agent spool | 64 MB (`spool_max_bytes`), oldest dropped first; the dropped count is reported as `spool_dropped` on the next accepted report | `agent/internal/reporter/spool.go` |
+| Agent memory | target resident set ≤ 50 MB (`GOMEMLIMIT=48MiB`) | the agent's systemd unit |
+| Agent inventory per report | at most 512 systemd units, 512 listening ports and 512 connections (guards against a pathological host) | `agent/internal/collector/snapshot.go` |
+| Agent log tail | 1,000-line ring buffer per source; 8 KiB of text per line | `agent/internal/tailer/tailer.go` |
+| Ingest dedupe window | 64 newest sequences per host, at most 1,000 hosts, process-local | `backend/app/services/ingest.py` |
+| Dashboard stream | 50 topics per connection; a 1,000-envelope queue per subscriber; overflow drops the oldest and sends `stream.lagged` | `backend/app/services/realtime.py` |
+| Agent channel stream queue | 256 frames per open stream, oldest dropped beyond that | `backend/app/agent_hub/registry.py` |
+| Terminal session | 2 concurrent sessions per host; 15-minute idle timeout; 8-hour hard maximum; orphaned PTY reaped 30 s after pings stop; geometry 20–500 columns × 5–200 rows | `backend/app/services/actions.py` |
+| Log tail stream | 500 ms batching window, at most 200 lines per frame | `backend/app/services/logs.py` |
+| Notification delivery | a 100-job queue per channel; 3 attempts; 10 s per attempt; backoff 1 s / 2 s / 4 s; circuit breaker 5 failures for 60 s; Slack posts serialised | `backend/app/services/notifications.py` |
+| List pages | `GET /api/v1/alerts` returns at most 2,000 rows; `GET /api/v1/logs` clamps the page size to 1–500 and pages with `cursor` | `backend/app/services/alerting.py`, `backend/app/services/logs.py` |
+| Retention | the windows in `## Retention windows`; the 730-day hourly bucket caps every metric query | bucket configuration, `backend/app/workers/retention.py` |
+
+### Rate limits
+
+Every limit is an in-process token bucket keyed on the authenticated principal — a client
+IP for login, a host id for agent ingest, a user id for everything else — and a rejection
+answers `429` with `Retry-After`. The six published limits are:
+
+| Limit | Principal | Budget |
+|---|---|---|
+| Login | Client IP | 5 per minute |
+| Agent reports | Host | 10 per minute |
+| Agent log batches | Host | 60 per minute |
+| Host actions | Authenticated user | 30 per minute |
+| Terminal session creation | Authenticated user | 10 per minute |
+| Log search | Authenticated user | 60 per minute |
+
+Because the counters live in the one process, a restart resets them, and a second replica
+would grant a second budget for each limit.
+
+### Where growth is bounded — and where it is not
+
+- **Log storage** grows with the lines the fleet writes and is bounded by the day-partition
+  window (14 days by default): a fleet writing more than its disk allows needs a shorter
+  `FLEETVIEW_LOG_RETENTION_DAYS` or more disk.
+- **Metric history** is bounded by the bucket retentions (30, 180 and 730 days), which is
+  also the furthest any chart or availability reconciliation can read.
+- **No quota rejects a host or a rule.** Nothing caps the number of host records, alert
+  rules or log sources; capacity is a sizing question, checked against the table above and
+  the 200-host target, not an enforced limit.
+- **Host count above 200, or a report interval shorter than 30 s at that count, is
+  unmeasured** — see `## Out-of-scope limitations`.
+
+## Out-of-scope limitations
+
+The capabilities below are deliberately not part of Fleetview. Each is a boundary the
+request does not name, none removes something the request asks for, and an operator should
+learn each one from this document rather than from an incident.
+
+1. **Kubernetes, Helm, Terraform or any orchestrator deployment.** Fleetview is not
+   provisioned by an orchestrator: the composed stack plus the agent installer is the
+   deployment story.
+2. **High availability and horizontal scale-out.** The realtime hub and the agent channel
+   registry are single-process by design; running two backend replicas would silently
+   split alert state and stream routing. The limit is documented rather than half-solved
+   (see `### One backend process`).
+3. **Multi-tenancy.** No organisation, project or tenant isolation: a single organisation,
+   with roles only.
+4. **SSO, OIDC, LDAP, SAML, MFA.** Local accounts only.
+5. **Non-Linux managed hosts** — Windows, macOS, BSD — and container-platform agents.
+6. **Mobile or native clients.** The dashboard is a browser application only.
+7. **SNMP, IPMI, GPU, RAID-controller and hypervisor monitoring**, and any hardware vendor
+   integration.
+8. **Arbitrary command execution, cron or scheduled jobs on hosts, file browsing and file
+   transfer.** The only host write paths are the allowlisted container operations, the
+   deploy/rollback runner and the interactive shell.
+9. **Agent auto-update.** Upgrading an agent is an explicit administrator action
+   (`install.sh --upgrade`).
+10. **Alert routing beyond the four channels-per-rule model.** No escalation policies,
+    on-call schedules, per-user notification preferences, grouping rules, inhibition rules
+    or maintenance windows. An operator can silence an alert, but a silenced host still
+    counts as down in the SLA report.
+11. **Log shipping to external systems** (SIEM, Loki, Elasticsearch) and log parsing beyond
+    the built-in format heuristics.
+12. **APM, distributed tracing, profiling**, and application-level instrumentation of the
+    monitored services.
+13. **Embedded Grafana or Grafana-compatible dashboards**, and user-authored dashboards:
+    the views are the product's own screens.
+14. **InfluxDB 3.x**, and any migration path to it.
+15. **Backup and restore automation.** This document states what must be backed up and
+    what is lost; nothing in the product performs a backup or a restore.
+16. **TLS termination, reverse proxy and certificate management in the composed stack.** The
+    local stack is plain HTTP on a trusted host network; the agent already accepts an
+    `https` backend URL, so a production deployment terminates TLS externally.
+17. **Load or performance testing at 200-host scale.** The sizing is stated in
+    `## Scale limits`; no benchmark harness is delivered.
+18. **Internationalisation, theming beyond the single dark token set, and accessibility
+    conformance certification.** Accessible semantics and keyboard paths are part of the
+    product; an accessibility audit is not.
 
 ## Database schema decisions
 

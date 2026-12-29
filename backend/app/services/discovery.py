@@ -47,8 +47,12 @@ one row with ``unit IS NULL`` whatever its signature; ``display_name`` is the
 first unclaimed process name in order, or ``Service`` when the host could not
 name a socket's owner. The schema has no process column, so the process name is
 carried in the health event's ``detail`` instead and the row is identified by
-its ports. The agent aggregates the same way, so the two sides never disagree
-about how many generic rows a host has.
+its ports. A socket bound to a loopback address other than 127.0.0.1 or ::1 is
+not a service at all: Docker's embedded resolver listens on 127.0.0.11 inside
+every container, and that socket is the host's sandbox, so it is left out of
+the catalogue attribution and never becomes a generic detection. The agent
+aggregates the same way, so the two sides never disagree about how many generic
+rows a host has.
 
 What this module does not do
 ----------------------------
@@ -60,6 +64,7 @@ and read back over the usual 30-second poll (plan 0.4.5).
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 from collections import OrderedDict
@@ -174,7 +179,12 @@ class Signature:
 
 # The fixed catalogue (plan 0.4.4). Extending it is a reviewed code change.
 SIGNATURES: Final[tuple[Signature, ...]] = (
-    Signature("nginx", "nginx", ("nginx.service",), ("nginx",), (80, 443), "http"),
+    # nginx lists 8080 alongside its standard ports because the local stack's
+    # nginx listens there (plan 0.10.1) and an unprivileged agent cannot name
+    # the owner of a root-owned socket, so the port has to be identified by the
+    # catalogue rather than by the process table. The agent's catalogue carries
+    # the same three ports.
+    Signature("nginx", "nginx", ("nginx.service",), ("nginx",), (80, 443, 8080), "http"),
     Signature(
         "postgres",
         "PostgreSQL",
@@ -285,6 +295,36 @@ def _reported_unit(matched: Sequence[SystemdUnit]) -> str | None:
     return matched[0].name if matched else None
 
 
+# Loopback addresses that name a service the host itself exposes. Docker's
+# embedded resolver holds a TCP socket and a UDP one on 127.0.0.11 inside every
+# container: that is the host's sandbox, not a service, so a listener bound to
+# any other loopback address is skipped — the same rule a topology node's ports
+# apply in ``app.services.topology``.
+_CANONICAL_LOOPBACK: Final[frozenset[str]] = frozenset({"127.0.0.1", "::1"})
+
+
+def _sandbox_listener(port: ListeningPort) -> bool:
+    """Return whether a listening socket is the host's sandbox rather than a service.
+
+    Only a socket bound to a loopback address other than 127.0.0.1 or ::1 is
+    excluded: Docker's embedded resolver answers on 127.0.0.11 inside every
+    container at an ephemeral TCP port as well as on 53/udp, and reporting it
+    would make the host's own sandbox a ``generic`` service whose implicit tcp
+    check reads down. An address that cannot be parsed is kept, because it names
+    a socket the host reported and might not be loopback at all.
+    """
+    text = port.address.strip().split("/", 1)[0].split("%", 1)[0]
+    if not text:
+        return False
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback and str(address) not in _CANONICAL_LOOPBACK
+
+
 def _matched_process(
     signature: Signature,
     processes: Sequence[ProcessInfo],
@@ -327,24 +367,30 @@ def match_signature(
     matched process is bound to. Sockets no signature claims collapse into one
     ``generic`` detection: its ports are the unclaimed ones and its name is the
     first unclaimed process name in sorted order (``Service`` when no socket
-    owner was resolvable).
+    owner was resolvable). A socket bound to a non-canonical loopback address is
+    Docker's sandbox resolver, not a service: it takes no part in the matching,
+    the reported ports or the generic detection.
     """
+    # Docker's embedded resolver binds 127.0.0.11 inside every container, and a
+    # loopback address other than 127.0.0.1 or ::1 is the host's sandbox rather
+    # than an address a client reaches the host on, so those sockets are left
+    # out here exactly as a topology node leaves them out of its ports.
+    listeners = [port for port in listening_ports if not _sandbox_listener(port)]
+
     detections: list[DetectedService] = []
     claimed_ports: set[int] = set()
     claimed_processes: set[str] = set()
 
     for signature in SIGNATURES:
         matched_units = _matched_units(signature, units)
-        process_name = _matched_process(signature, processes, listening_ports)
-        signature_ports = sorted(
-            {port.port for port in listening_ports if port.port in signature.ports}
-        )
+        process_name = _matched_process(signature, processes, listeners)
+        signature_ports = sorted({port.port for port in listeners if port.port in signature.ports})
         if not matched_units and process_name is None and not signature_ports:
             continue
         ports = signature_ports or sorted(
             {
                 port.port
-                for port in listening_ports
+                for port in listeners
                 if port.process is not None and port.process in signature.processes
             }
         )
@@ -368,7 +414,7 @@ def match_signature(
 
     unmatched = [
         port
-        for port in listening_ports
+        for port in listeners
         if port.port not in claimed_ports
         and not (port.process is not None and port.process in claimed_processes)
     ]

@@ -169,8 +169,14 @@ async def read_uptime(
     """
     start, stop = parse_window(from_, to)
     scope = _filter_value(host_id)
-    rows = await uptime.intervals(session, scope, start, stop)
-    figures = await uptime.totals(session, scope, start, stop)
+    # An omitted ``to`` resolves to the instant ``parse_window`` read the clock for, so that
+    # instant is the reference the interval read has to judge openness against: a second,
+    # later clock reading would place the window end microseconds in the past and close an
+    # interval that is still open with an ``ended_at`` it does not have. A window that
+    # closed in the past keeps clipping an open interval to its own end.
+    reference = stop if to is None else None
+    rows = await uptime.intervals(session, scope, start, stop, now=reference)
+    figures = await uptime.totals(session, scope, start, stop, now=reference)
     return UptimeResponse(intervals=rows, totals=UptimeTotals.model_validate(figures))
 
 

@@ -41,6 +41,23 @@
 #                  inter-host edge fixtures/topology-expected.json expects, held
 #                  between the agent's 30-second samples by nginx's
 #                  keepalive_timeout of one hour.
+#   the workload   one container seeded on the outer Docker daemon with
+#                  `docker run`, labelled `fleetview.host=<host-name>`. The
+#                  simulated hosts take their containers from that daemon
+#                  through the mounted /var/run/docker.sock, and this label is
+#                  what the co-located agent's `container_label_filter`
+#                  (deploy/simhost/agent.yaml) matches, so the agent lists the
+#                  container seeded for it and none of the containers the other
+#                  simulated hosts seed on the same daemon (plan 0.10.1). It is
+#                  the container acceptance row 3 acts on: it echoes a line a
+#                  second on stdout, which is what the container-log stream
+#                  tails, and exits on SIGTERM, so a stop completes promptly.
+#                  Its name is `fleetview-workload-<host-name>-<first 12 of the
+#                  host id>`, so every host of every stack sharing a daemon has
+#                  its own and a restart of this container finds the one it
+#                  seeded instead of creating a second. The image is the one
+#                  this host's image is built from, so it is on the daemon
+#                  already and is never pulled.
 #   the agent      as the fleetview user, started directly (never through a
 #                  renaming wrapper) so that `pgrep -x fleetview-agent` — the
 #                  compose healthcheck — finds it and so SIGTERM reaches it.
@@ -75,7 +92,11 @@
 # every service; the script then reaps them and exits 0, so `docker stop` is
 # clean and the agent receives the SIGTERM it drains on. If the agent exits on
 # its own, the script stops the rest and exits with the agent's status, which is
-# what makes the compose restart policy bring the container back.
+# what makes the compose restart policy bring the container back. Either way the
+# seeded workload container is stopped and removed from the outer daemon on the
+# way out, by its exact name: `docker compose down` removes only the compose
+# project's own containers, and the seeded one sits outside every project on the
+# shared daemon.
 
 set -eu
 umask 022
@@ -92,6 +113,22 @@ LOGROTATE_STATE_DIR=/var/lib/logrotate
 LOGROTATE_STATE="$LOGROTATE_STATE_DIR/fleetview.state"
 SEED_DIR=/seed
 DOCKER_SOCKET=/var/run/docker.sock
+# The seeded workload container (plan 0.10.1, 0.10.2 row 3). The image is the
+# one this simulated host's own image is built from, so the daemon already
+# carries it after the stack's image build and the seed never pulls. The command
+# prints a line a second for the container-log stream and exits on SIGTERM, so a
+# stop completes well inside the agent's grace period. The host name reaches it
+# as $1 in argv rather than written into the command text: no shell invocation
+# in the repository carries interpolated text (plan 0.14.2), and PID 1 of a
+# container is only stopped promptly by a signal it handles.
+WORKLOAD_IMAGE=debian:13.8-slim
+WORKLOAD_COMMAND="trap 'exit 0' TERM INT; while :; do echo \"fleetview demo workload \$1\"; sleep 1; done"
+# The outer daemon is shared with every other stack on the host, so each docker
+# CLI call the seeding and its cleanup make is bounded: a stalled socket must
+# never hold the simulated host's startup open or its shutdown past `docker
+# stop`'s grace period.
+DOCKER_SEED_TIMEOUT=30
+DOCKER_CLEANUP_TIMEOUT=5
 NGINX_PORT=8080
 REDIS_PORT=6379
 EDGE_SOURCE_HOST=sim-host-a
@@ -105,6 +142,7 @@ REAP_ATTEMPTS=10
 HOST_NAME=""
 HOST_ID=""
 TOKEN=""
+workload_container=""
 agent_pid=""
 child_pids=""
 shutdown_requested=0
@@ -151,6 +189,13 @@ resolve_identity() {
     die "the host id in $host_id_file is not a ULID: it must be the one-line host id the seed job wrote"
     ;;
   esac
+
+  # The name of the workload container this host seeds on the outer daemon: the
+  # host's name plus the first 12 characters of its ULID. The ULID is issued per
+  # seeded stack, so this host's container stays apart from the same-named host
+  # of any other stack sharing the daemon, and a restart of this container finds
+  # the container it seeded before rather than creating a second.
+  workload_container="fleetview-workload-$HOST_NAME-$(printf '%.12s' "$HOST_ID")"
 
   TOKEN=$(cat "$token_source")
   case "$TOKEN" in
@@ -405,6 +450,84 @@ edge_holder() {
 }
 
 # ---------------------------------------------------------------------------
+# The seeded workload container
+# ---------------------------------------------------------------------------
+
+# seed_workload_container makes sure this host's workload container exists on the
+# outer Docker daemon and is running. A container carrying the name is started
+# when it is not running and left alone when it is; a container is created only
+# when none carries the name. The image is named with --pull=never, so the seed
+# can never reach a registry: the image is the base this host's own image is
+# built from and is on the daemon already.
+#
+# Nothing here may keep the simulated host from coming up. A missing socket, an
+# absent image or any docker error is logged and the host continues without its
+# seeded container, so the agent still starts and reports (plan 0.3.3: a host
+# with no usable Docker daemon is a normal condition, not a fatal one).
+seed_workload_container() {
+  if [ ! -S "$DOCKER_SOCKET" ]; then
+    log "no Docker socket at $DOCKER_SOCKET: the seeded workload container is not created and this host's container inventory stays empty"
+    return 0
+  fi
+
+  if timeout "$DOCKER_SEED_TIMEOUT" docker container inspect "$workload_container" >/dev/null 2>&1; then
+    running=$(timeout "$DOCKER_SEED_TIMEOUT" docker container inspect --format '{{.State.Running}}' "$workload_container" 2>/dev/null || true)
+    if [ "$running" = "true" ]; then
+      log "the seeded workload container $workload_container is already running"
+      return 0
+    fi
+    if timeout "$DOCKER_SEED_TIMEOUT" docker start "$workload_container" >/dev/null 2>&1; then
+      log "started the existing seeded workload container $workload_container"
+    else
+      log "the seeded workload container $workload_container exists but could not be started; this host continues without it"
+    fi
+    return 0
+  fi
+
+  if workload_id=$(timeout "$DOCKER_SEED_TIMEOUT" docker run \
+      --detach \
+      --name "$workload_container" \
+      --label "fleetview.host=$HOST_NAME" \
+      --pull=never \
+      "$WORKLOAD_IMAGE" \
+      /bin/sh -c "$WORKLOAD_COMMAND" \
+      fleetview-workload "$HOST_NAME" 2>&1); then
+    log "seeded the workload container $workload_container (${workload_id}, image $WORKLOAD_IMAGE, label fleetview.host=$HOST_NAME)"
+  else
+    # The daemon's error can span several lines; the log line stays one line.
+    workload_error=$(printf '%s' "$workload_id" | tr '\n' ' ')
+    log "could not seed the workload container $workload_container from image $WORKLOAD_IMAGE: $workload_error; this host continues without it"
+  fi
+  return 0
+}
+
+# remove_workload_container stops and removes this host's seeded container by its
+# exact name: `docker compose down` removes only the compose project's own
+# containers, and the seeded one is the host's own to clean up on the shared
+# daemon. The exact name is the only match used, so a container another host or
+# another stack seeded is never touched, and nothing is pruned. Every failure is
+# logged and swallowed: the host is already on its way down.
+remove_workload_container() {
+  if [ -z "$workload_container" ] || [ ! -S "$DOCKER_SOCKET" ]; then
+    return 0
+  fi
+  if ! timeout "$DOCKER_CLEANUP_TIMEOUT" docker container inspect "$workload_container" >/dev/null 2>&1; then
+    return 0
+  fi
+  if timeout "$DOCKER_CLEANUP_TIMEOUT" docker stop --time 3 "$workload_container" >/dev/null 2>&1 &&
+    timeout "$DOCKER_CLEANUP_TIMEOUT" docker rm "$workload_container" >/dev/null 2>&1; then
+    log "stopped and removed the seeded workload container $workload_container"
+    return 0
+  fi
+  if timeout "$DOCKER_CLEANUP_TIMEOUT" docker rm --force "$workload_container" >/dev/null 2>&1; then
+    log "removed the seeded workload container $workload_container with a forced stop"
+    return 0
+  fi
+  log "could not remove the seeded workload container $workload_container; it stays on the shared daemon"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # The agent
 # ---------------------------------------------------------------------------
 
@@ -498,6 +621,7 @@ main() {
   # startup here and takes the ordinary shutdown path below.
   if [ "$shutdown_requested" -eq 1 ]; then
     reap_children
+    remove_workload_container
     log "stopped"
     exit 0
   fi
@@ -506,6 +630,10 @@ main() {
   if [ "$HOST_NAME" = "$EDGE_SOURCE_HOST" ]; then
     start_service edge_holder
   fi
+
+  # Seeded before the agent starts, so the agent's first report already carries
+  # the container in its inventory.
+  seed_workload_container
 
   start_agent
   log "simulated host $HOST_NAME is up (host id $HOST_ID, agent pid $agent_pid)"
@@ -529,10 +657,12 @@ main() {
     log "the agent exited with status $agent_status; stopping the simulated host's other processes"
     stop_children
     reap_children
+    remove_workload_container
     exit "$agent_status"
   done
 
   reap_children
+  remove_workload_container
   log "stopped"
   exit 0
 }

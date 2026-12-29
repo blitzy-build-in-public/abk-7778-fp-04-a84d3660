@@ -7,10 +7,10 @@
 * ``seed`` creates the reference data the composed stack cannot boot without
   (plan 0.4.4, 0.10.1): the bootstrap administrator from
   ``FLEETVIEW_BOOTSTRAP_ADMIN_*``, the three simulated hosts with their agent
-  tokens, the four default alert rules, one service check and one deployment
-  target per host, and the two seed-volume files per host the simulated hosts
-  read their identity from. The compose seed job runs it on every ``make up``, so
-  it is idempotent: a row that already exists is left untouched.
+  tokens, the four default alert rules, one service check, one deployment target
+  and the two log sources per host, and the two seed-volume files per host the
+  simulated hosts read their identity from. The compose seed job runs it on every
+  ``make up``, so it is idempotent: a row that already exists is left untouched.
 * ``create-user`` creates one local dashboard account.
 * ``rotate-token`` replaces one host's agent token and prints the plaintext once.
 
@@ -68,6 +68,7 @@ from app.db.models import (
     Host,
     HostStatus,
     HostToken,
+    LogSource,
     ServiceCheck,
     User,
 )
@@ -79,7 +80,7 @@ from app.schemas.alerts import (
 )
 from app.schemas.common import new_ulid
 from app.schemas.deployments import DeploymentTargetCreate
-from app.schemas.hosts import ServiceCheckCreate
+from app.schemas.hosts import LogSourceCreate, ServiceCheckCreate
 from app.schemas.users import ROLES, UserCreate
 from app.security.passwords import hash_password
 from app.security.tokens import MintedAgentToken, mint_agent_token, verify_agent_token
@@ -88,6 +89,7 @@ from app.settings import Settings, get_settings, install_log_redaction, redact
 __all__ = [
     "DEFAULT_ALERT_RULES",
     "DEFAULT_DEPLOYMENT_TARGET",
+    "DEFAULT_LOG_SOURCES",
     "DEFAULT_SEED_DIR",
     "DEFAULT_SERVICE_CHECK",
     "SIMULATED_HOST_NAMES",
@@ -245,6 +247,29 @@ DEFAULT_DEPLOYMENT_TARGET: Final[DeploymentTargetCreate] = DeploymentTargetCreat
     compose_file="/srv/app/docker-compose.yml",
 )
 
+# The two files each simulated host's `loggen.sh` writes and `logrotate` rotates
+# (plan 0.10.1), in the order the agent configuration numbers them: deploy/simhost/agent.yaml
+# follows the same two paths under the same single root, and deploy/simhost/entrypoint.sh
+# renders the control-plane ids of these rows into it, so the seeded rows are what makes
+# `POST /api/v1/agent/logs` accept the host's batches at all. The names are the source
+# tokens fixtures/log-corpus.ndjson carries, so a searched line reports `app` or `access`.
+# Each definition is validated through :class:`LogSourceCreate`, which judges the path
+# against the root with the same allowlist the API applies.
+DEFAULT_LOG_SOURCES: Final[tuple[LogSourceCreate, ...]] = (
+    LogSourceCreate(
+        name="app",
+        path="/var/log/fleetview/app.log",
+        allowed_root="/var/log/fleetview",
+        enabled=True,
+    ),
+    LogSourceCreate(
+        name="access",
+        path="/var/log/fleetview/access.log",
+        allowed_root="/var/log/fleetview",
+        enabled=True,
+    ),
+)
+
 
 @dataclass(slots=True)
 class _SeedSummary:
@@ -266,6 +291,8 @@ class _SeedSummary:
     checks_kept: int = 0
     targets_created: int = 0
     targets_kept: int = 0
+    log_sources_created: int = 0
+    log_sources_kept: int = 0
     notes: list[str] = field(default_factory=list)
 
 
@@ -797,6 +824,48 @@ async def _seed_deployment_target(session: AsyncSession, host: Host, summary: _S
     )
 
 
+async def _seed_log_sources(session: AsyncSession, host: Host, summary: _SeedSummary) -> None:
+    """Create the host's two log sources in the order the agent configuration names them.
+
+    The rows are what the host's agent ships lines against: deploy/simhost/agent.yaml
+    follows ``/var/log/fleetview/app.log`` and ``access.log`` under the one root
+    ``/var/log/fleetview`` (plan 0.10.1), and the backend accepts a log batch only when an
+    enabled ``log_sources`` row matches the host and the batch's ``source_id`` (plan 0.7.2).
+
+    Each row is matched on ``(host_id, name)`` — the table's unique constraint — so a source
+    an administrator repathed or disabled is kept exactly as it is, never duplicated and
+    never reverted. The rows are flushed one at a time so their identity ids follow the
+    configured order: ``app`` then ``access`` per host, hosts in
+    :data:`SIMULATED_HOST_NAMES` order, which is the ``log_sources.id`` numbering
+    deploy/simhost/entrypoint.sh renders into each agent's configuration (1..6 on a fresh
+    database). A change to that order must move both places together.
+    """
+    for source in DEFAULT_LOG_SOURCES:
+        existing = await session.scalar(
+            select(LogSource.id).where(
+                LogSource.host_id == host.id,
+                LogSource.name == source.name,
+            )
+        )
+        if existing is not None:
+            summary.log_sources_kept += 1
+            continue
+        session.add(
+            LogSource(
+                host_id=host.id,
+                name=source.name,
+                path=source.path,
+                allowed_root=source.allowed_root,
+                enabled=source.enabled,
+            )
+        )
+        await session.flush()
+        summary.log_sources_created += 1
+        summary.notes.append(
+            f"created the {source.name} log source {source.path} for host {host.name}"
+        )
+
+
 def _alert_rule_row(payload: AlertRuleCreate) -> AlertRule:
     """Build the ``alert_rules`` row a validated create body describes.
 
@@ -862,7 +931,8 @@ def _report_seed_summary(summary: _SeedSummary) -> None:
         f"agent tokens reissued={summary.tokens_reissued} | "
         f"alert rules created={summary.rules_created} kept={summary.rules_kept} | "
         f"service checks created={summary.checks_created} kept={summary.checks_kept} | "
-        f"deployment targets created={summary.targets_created} kept={summary.targets_kept}"
+        f"deployment targets created={summary.targets_created} kept={summary.targets_kept} | "
+        f"log sources created={summary.log_sources_created} kept={summary.log_sources_kept}"
     )
 
 
@@ -884,6 +954,7 @@ async def _seed(settings: Settings, seed_dir: Path) -> int:
             host = await _seed_host(session, settings, name, seed_dir, summary, writes)
             await _seed_service_check(session, host, summary)
             await _seed_deployment_target(session, host, summary)
+            await _seed_log_sources(session, host, summary)
         await _seed_alert_rules(session, summary)
     for pending in writes:
         try:

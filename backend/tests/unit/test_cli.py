@@ -18,9 +18,10 @@ store is asserted here:
   from :mod:`app.agent_hub.protocol` (never hardcoded), no root log handler is installed,
   and a malformed environment is reported as one line naming the variable, not a
   traceback.
-* **The seed defaults.** The four alert rules, the per-host service check and the compose
-  deployment target are validated through the API's own create models, so the seeded
-  definitions are ones ``POST /alert-rules``, ``POST /hosts/{id}/service-checks`` and
+* **The seed defaults.** The four alert rules, the two per-host log sources, the per-host
+  service check and the compose deployment target are validated through the API's own
+  create models, so the seeded definitions are ones ``POST /alert-rules``,
+  ``POST /hosts/{id}/log-sources``, ``POST /hosts/{id}/service-checks`` and
   ``POST /hosts/{id}/deployment-targets`` would accept.
 """
 
@@ -43,7 +44,7 @@ import app.settings as settings_module
 from app.agent_hub.protocol import PONG_TIMEOUT, SERVER_PING_INTERVAL
 from app.schemas.alerts import AlertRuleCreate
 from app.schemas.deployments import DeploymentTargetCreate
-from app.schemas.hosts import ServiceCheckCreate
+from app.schemas.hosts import LogSourceCreate, ServiceCheckCreate
 from app.schemas.users import ROLES
 from app.security.allowlist import validate_host_name
 
@@ -287,6 +288,34 @@ def test_default_deployment_target_takes_the_compose_path() -> None:
         "compose_file": "/srv/app/docker-compose.yml",
     }
     assert DeploymentTargetCreate.model_validate(target.model_dump()) == target
+
+
+def test_default_log_sources_cover_the_simulated_host_log_files() -> None:
+    """The two files deploy/simhost/agent.yaml follows, in its own order.
+
+    ``access`` after ``app`` is the order the seeded rows take their ids in, which
+    deploy/simhost/entrypoint.sh renders into each agent's configuration, so the tuple's
+    order is part of the contract rather than cosmetic.
+    """
+    sources = cli.DEFAULT_LOG_SOURCES
+    assert [type(source) for source in sources] == [LogSourceCreate, LogSourceCreate]
+    assert [source.model_dump() for source in sources] == [
+        {
+            "name": "app",
+            "path": "/var/log/fleetview/app.log",
+            "allowed_root": "/var/log/fleetview",
+            "enabled": True,
+        },
+        {
+            "name": "access",
+            "path": "/var/log/fleetview/access.log",
+            "allowed_root": "/var/log/fleetview",
+            "enabled": True,
+        },
+    ]
+    # Each definition is one the API's own create contract validates unchanged.
+    for source in sources:
+        assert LogSourceCreate.model_validate(source.model_dump()) == source
 
 
 # ------------------------------------------------------------------------- create-user

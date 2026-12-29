@@ -3,7 +3,9 @@
 What is asserted here needs no database: the fixed signature catalogue, the way a
 report's units, processes and listening sockets become detections, the merge of the
 agent's own ``services[]`` signals, and the health precedence that makes a stopped
-process read ``down`` whatever a stale probe said.
+process read ``down`` whatever a stale probe said. A listening socket bound to a
+loopback address other than 127.0.0.1 or ::1 is Docker's embedded resolver on the
+host's sandbox and yields no detection at all.
 
 The database half — one row per service under ``UNIQUE NULLS NOT DISTINCT``, a
 health event only on a transition, a ``service.health`` push per change and the
@@ -44,8 +46,13 @@ def _process(name: str, pid: int = 100) -> ProcessInfo:
     return ProcessInfo(pid=pid, name=name)
 
 
-def _port(port: int, process: str | None = None, protocol: str = "tcp") -> ListeningPort:
-    return ListeningPort(protocol=protocol, address="127.0.0.1", port=port, process=process)
+def _port(
+    port: int,
+    process: str | None = None,
+    protocol: str = "tcp",
+    address: str = "127.0.0.1",
+) -> ListeningPort:
+    return ListeningPort(protocol=protocol, address=address, port=port, process=process)
 
 
 def _check(
@@ -130,7 +137,7 @@ def test_the_catalogue_is_the_documented_five_signatures_plus_the_fallback() -> 
 
     assert catalogue["nginx"].units == ("nginx.service",)
     assert catalogue["nginx"].processes == ("nginx",)
-    assert catalogue["nginx"].ports == (80, 443)
+    assert catalogue["nginx"].ports == (80, 443, 8080)
     assert catalogue["nginx"].default_check == "http"
 
     assert catalogue["postgres"].units == ("postgresql.service", "postgresql@*.service")
@@ -287,7 +294,7 @@ def test_nginx_ports_are_the_intersection_with_its_signature_ports_and_nothing_e
     detections = match_signature(
         units=[],
         processes=[_process("nginx")],
-        listening_ports=[_port(80, "nginx"), _port(8080, "nginx")],
+        listening_ports=[_port(80, "nginx"), _port(8443, "nginx")],
     )
 
     found = _by_signature(detections)
@@ -295,15 +302,89 @@ def test_nginx_ports_are_the_intersection_with_its_signature_ports_and_nothing_e
     assert found["nginx"].ports == (80,)
 
 
+def test_nginx_on_the_stack_port_is_attributed_when_the_socket_owner_is_unknown() -> None:
+    """The simulated host's nginx binds 8080 as root, so the catalogue names the port."""
+    detections = match_signature(
+        units=[],
+        processes=[_process("nginx")],
+        listening_ports=[_port(8080, None)],
+    )
+
+    found = _by_signature(detections)
+    assert sorted(found) == ["nginx"]
+    assert found["nginx"].ports == (8080,)
+    assert found["nginx"].process_name == "nginx"
+
+
 def test_a_signature_matched_only_by_its_process_reports_the_ports_it_holds() -> None:
     detections = match_signature(
         units=[],
         processes=[_process("nginx")],
-        listening_ports=[_port(8080, "nginx"), _port(8443, "nginx")],
+        listening_ports=[_port(8443, "nginx"), _port(9000, "nginx")],
     )
 
     found = _by_signature(detections)
-    assert found["nginx"].ports == (8080, 8443)
+    assert found["nginx"].ports == (8443, 9000)
+
+
+def test_the_sandbox_resolver_sockets_yield_no_generic_detection() -> None:
+    """Docker's embedded resolver on 127.0.0.11 is the host's sandbox, not a service."""
+    detections = match_signature(
+        units=[],
+        processes=[],
+        listening_ports=[
+            _port(53, None, protocol="udp", address="127.0.0.11"),
+            _port(35041, None, address="127.0.0.11"),
+        ],
+    )
+
+    assert detections == []
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        pytest.param("127.0.0.11", id="docker-resolver"),
+        pytest.param("127.0.0.2", id="other-loopback"),
+        pytest.param("::ffff:127.0.0.11", id="ipv4-mapped-loopback"),
+        pytest.param("127.0.0.11/8", id="loopback-with-prefix"),
+    ],
+)
+def test_a_non_canonical_loopback_listener_is_skipped_even_for_a_signature_port(
+    address: str,
+) -> None:
+    detections = match_signature(
+        units=[],
+        processes=[_process("nginx")],
+        listening_ports=[_port(8080, None, address=address), _port(9100, None, address=address)],
+    )
+
+    found = _by_signature(detections)
+    assert sorted(found) == ["nginx"]
+    assert found["nginx"].ports == ()
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        pytest.param("127.0.0.1", id="canonical-ipv4-loopback"),
+        pytest.param("::1", id="canonical-ipv6-loopback"),
+        pytest.param("::ffff:127.0.0.1", id="mapped-canonical-loopback"),
+        pytest.param("10.0.0.5", id="interface-address"),
+        pytest.param("not-an-address", id="unparseable-address"),
+        pytest.param("", id="empty-address"),
+    ],
+)
+def test_a_listener_a_client_can_reach_still_becomes_generic(address: str) -> None:
+    detections = match_signature(
+        units=[],
+        processes=[],
+        listening_ports=[_port(9100, None, address=address)],
+    )
+
+    found = _by_signature(detections)
+    assert sorted(found) == ["generic"]
+    assert found["generic"].ports == (9100,)
 
 
 def test_an_unknown_process_on_a_port_yields_one_generic_detection() -> None:

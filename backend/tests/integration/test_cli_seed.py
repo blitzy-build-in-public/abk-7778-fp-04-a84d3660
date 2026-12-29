@@ -13,9 +13,11 @@ What is asserted here:
 
 * One seed run creates exactly the bootstrap administrator, three hosts named the
   fixture names, three host tokens, the four default alert rules with their exact
-  thresholds, three service checks and three deployment targets, plus the two seed-volume
-  files per host (the token file at mode 0600, the token verifying against the stored
-  digest).
+  thresholds, three service checks, three deployment targets and six log sources — ids
+  1..6 in host order (sim-host-a: app 1, access 2; sim-host-b: 3, 4; sim-host-c: 5, 6),
+  the numbering deploy/simhost/entrypoint.sh renders into the agents' configuration —
+  plus the two seed-volume files per host (the token file at mode 0600, the token
+  verifying against the stored digest).
 * A second run creates nothing and changes nothing: same ids, same token digests, same
   row counts, same files.
 * An unusable agent credential — a missing token file, a stale token file or a revoked
@@ -64,6 +66,7 @@ from app.db.models import (
     DeploymentTarget,
     Host,
     HostToken,
+    LogSource,
     ServiceCheck,
     User,
 )
@@ -212,6 +215,7 @@ class _Snapshot:
     rules: tuple[tuple[object, ...], ...]
     checks: tuple[tuple[str, str, str, int | None, str | None, int], ...]
     targets: tuple[tuple[str, str, str, str, str, str, str | None], ...]
+    log_sources: tuple[tuple[int, str, str, str, str, bool], ...]
 
 
 async def _admin_statement(dsn: str, statement: str) -> None:
@@ -299,6 +303,12 @@ async def _snapshot(dsn: str) -> _Snapshot:
                     )
                 ).all()
             )
+            log_sources = tuple(
+                (row.id, row.host_id, row.name, row.path, row.allowed_root, row.enabled)
+                for row in (
+                    await session.scalars(sa.select(LogSource).order_by(LogSource.id))
+                ).all()
+            )
     finally:
         await engine.dispose()
     return _Snapshot(
@@ -308,6 +318,7 @@ async def _snapshot(dsn: str) -> _Snapshot:
         rules=rules,
         checks=checks,
         targets=targets,
+        log_sources=log_sources,
     )
 
 
@@ -472,6 +483,29 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
             "/srv/app/docker-compose.yml",
         )
 
+    # Six log sources, two per host, numbered 1..6 in host order with app before access:
+    # deploy/simhost/entrypoint.sh renders exactly this table into each simulated host's
+    # agent configuration, and deploy/simhost/agent.yaml follows the same two paths.
+    host_ids = {name: host_id for host_id, name, _, _ in snapshot.hosts}
+    assert snapshot.log_sources == tuple(
+        (
+            index,
+            host_ids[name],
+            source_name,
+            f"/var/log/fleetview/{source_name}.log",
+            "/var/log/fleetview",
+            True,
+        )
+        for index, (name, source_name) in enumerate(
+            [
+                (name, source_name)
+                for name in cli.SIMULATED_HOST_NAMES
+                for source_name in ("app", "access")
+            ],
+            start=1,
+        )
+    )
+
     # The seed volume holds one host id and one agent token per host, and each token
     # verifies against the digest the database stored for that host.
     token_files = {
@@ -496,12 +530,18 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
     printed = first_output.out + first_output.err
     for name in cli.SIMULATED_HOST_NAMES:
         assert f"created host {name}" in printed
+        for source_name in ("app", "access"):
+            assert (
+                f"created the {source_name} log source "
+                f"/var/log/fleetview/{source_name}.log for host {name}"
+            ) in printed
     assert "seed summary:" in printed
     assert "administrators created=1 kept=0" in printed
     assert "hosts created=3 kept=0" in printed
     assert "alert rules created=4 kept=0" in printed
     assert "service checks created=3 kept=0" in printed
     assert "deployment targets created=3 kept=0" in printed
+    assert "log sources created=6 kept=0" in printed
     assert _ADMIN_PASSWORD not in printed
     assert _PEPPER not in printed
     assert "$argon2id$" not in printed
@@ -519,7 +559,10 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
     assert "alert rules created=0 kept=4" in second_output.out
     assert "service checks created=0 kept=3" in second_output.out
     assert "deployment targets created=0 kept=3" in second_output.out
+    assert "log sources created=0 kept=6" in second_output.out
     assert "created host" not in second_output.out
+    assert "created the app log source" not in second_output.out
+    assert "created the access log source" not in second_output.out
 
 
 @pytest.mark.parametrize("damage", ["token-file-missing", "token-file-mismatch", "token-revoked"])
@@ -603,6 +646,7 @@ def test_seed_skips_the_administrator_when_the_bootstrap_pair_is_unset(
     assert snapshot.rules == _EXPECTED_RULES
     assert len(snapshot.checks) == 3
     assert len(snapshot.targets) == 3
+    assert len(snapshot.log_sources) == 6
 
 
 def test_seed_leaves_an_existing_administrator_untouched(
@@ -624,6 +668,41 @@ def test_seed_leaves_an_existing_administrator_untouched(
     assert _read(database).users == ((_ADMIN_EMAIL, "operator", True, changed_hash),)
 
 
+def test_seed_leaves_an_existing_log_source_untouched(
+    database: _Database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A log source an administrator repathed or disabled is kept, never duplicated.
+
+    ``log_sources`` is unique on ``(host_id, name)``, so the seed matches a host's sources
+    on that pair: a row the administrator changed is left exactly as they made it rather
+    than duplicated or reverted, and the run counts it as kept.
+    """
+    assert _seed(database) == 0
+    capsys.readouterr()
+    host_id, host_name, _, _ = _read(database).hosts[0]
+    assert host_name == "sim-host-a"
+    _write(
+        database,
+        sa.update(LogSource)
+        .where(LogSource.host_id == host_id, LogSource.name == "app")
+        .values(path="/var/log/fleetview/renamed.log", enabled=False),
+    )
+    edited = _read(database)
+    edited_rows = [row for row in edited.log_sources if row[1] == host_id]
+    assert [(row[2], row[3], row[4], row[5]) for row in edited_rows] == [
+        ("app", "/var/log/fleetview/renamed.log", "/var/log/fleetview", False),
+        ("access", "/var/log/fleetview/access.log", "/var/log/fleetview", True),
+    ]
+
+    assert _seed(database) == 0
+    output = capsys.readouterr().out
+    assert "log sources created=0 kept=6" in output
+    assert "created the app log source" not in output
+    # No row added, none renumbered and none rewritten back to the seeded values.
+    assert _read(database) == edited
+    assert [row[0] for row in edited.log_sources] == [1, 2, 3, 4, 5, 6]
+
+
 def test_seed_fails_cleanly_when_the_seed_directory_cannot_be_written(
     database: _Database, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -638,6 +717,7 @@ def test_seed_fails_cleanly_when_the_seed_directory_cannot_be_written(
     assert snapshot.users == ()
     assert snapshot.hosts == ()
     assert snapshot.rules == ()
+    assert snapshot.log_sources == ()
 
 
 # --------------------------------------------------------------------------- create-user

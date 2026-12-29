@@ -1841,7 +1841,12 @@ type serviceSignature struct {
 // report's services[] is deterministic. "generic" is not a row here: it is the
 // fallback for what no row matched, assembled per host by inferServices.
 var serviceCatalogue = [...]serviceSignature{
-	{signature: "nginx", units: []string{"nginx.service"}, processes: []string{"nginx"}, ports: []int{80, 443}},
+	// nginx lists 8080 alongside its standard ports because the local stack's
+	// nginx listens there (plan 0.10.1) and the agent runs unprivileged, so it
+	// cannot name the owner of a root-owned socket: the port has to be
+	// identified by the catalogue rather than by the process table. The
+	// backend's catalogue carries the same three ports.
+	{signature: "nginx", units: []string{"nginx.service"}, processes: []string{"nginx"}, ports: []int{80, 443, 8080}},
 	{signature: "postgres", units: []string{"postgresql.service"}, processes: []string{"postgres"}, ports: []int{5432}},
 	{signature: "redis", units: []string{"redis-server.service", "redis.service"}, processes: []string{"redis-server"}, ports: []int{6379}},
 	{signature: "mysql", units: []string{"mysql.service", "mariadb.service"}, processes: []string{"mysqld"}, ports: []int{3306}},
@@ -1855,6 +1860,45 @@ var serviceCatalogue = [...]serviceSignature{
 type plannedCheck struct {
 	check    probe.Check
 	interval time.Duration
+}
+
+// canonicalLoopback is the loopback addresses a service the host exposes may
+// listen on. Any other loopback address names the host's container sandbox:
+// Docker's embedded DNS resolver listens on 127.0.0.11 inside every container,
+// holding a TCP socket at an ephemeral port as well as its UDP one, and that
+// socket is not a service. The backend's topology ports leave it out for the
+// same reason.
+var canonicalLoopback = [...]netip.Addr{
+	netip.MustParseAddr("127.0.0.1"),
+	netip.MustParseAddr("::1"),
+}
+
+// isSandboxListener reports whether a listening socket belongs to the host's
+// container sandbox rather than to a service the host exposes.
+//
+// Service inference skips these sockets the same way the backend's service
+// discovery does, so the agent's detections and the backend's agree: folded
+// into a service they would become a generic row whose implicit tcp check reads
+// down. An address that cannot be parsed is kept, because it is a socket the
+// host reported and may not be loopback at all.
+func isSandboxListener(port ListeningPort) bool {
+	// The same normalisation the backend applies: a prefix length or a zone id
+	// is not part of the address that decides loopback membership.
+	text := strings.TrimSpace(port.Address)
+	text, _, _ = strings.Cut(text, "/")
+	text, _, _ = strings.Cut(text, "%")
+	if text == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(text)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsLoopback() {
+		return false
+	}
+	return addr != canonicalLoopback[0] && addr != canonicalLoopback[1]
 }
 
 // discoveredService is one service while inferServices assembles it: the row it
@@ -1881,7 +1925,11 @@ type discoveredService struct {
 //
 // There is exactly one generic row per host, not one per unmatched port,
 // because the backend's services table is keyed on (host_id, signature, unit)
-// and could only hold one generic row per host anyway (plan 0.7.2).
+// and could only hold one generic row per host anyway (plan 0.7.2). A socket
+// bound to a loopback address other than 127.0.0.1 or ::1 is Docker's embedded
+// resolver on the host's sandbox rather than a service, so it takes no part in
+// the attribution or the generic row — the same exclusion the backend's
+// service discovery applies.
 //
 // The checks run as one batched probe.Run call, capped at maxReportChecks; a
 // check with an interval_seconds of its own runs on that cadence and reports
@@ -1899,16 +1947,27 @@ func (c *Collector) inferServices(ctx context.Context, inv *Inventory) []Service
 		}
 	}
 
+	// Docker's embedded resolver binds a non-canonical loopback address
+	// (127.0.0.11) inside every container: that is the host's sandbox, not a
+	// service, so its sockets take no part in the catalogue attribution or the
+	// generic row below.
+	listening := make([]ListeningPort, 0, len(inv.ListeningPorts))
+	for _, port := range inv.ListeningPorts {
+		if !isSandboxListener(port) {
+			listening = append(listening, port)
+		}
+	}
+
 	// Each listening socket is attributed to at most one catalogue row: by the
 	// port it listens on or by the process that owns it. Walking the catalogue
 	// in order makes the attribution deterministic when two rows could claim
 	// the same socket.
-	assignment := make([]int, len(inv.ListeningPorts))
+	assignment := make([]int, len(listening))
 	for i := range assignment {
 		assignment[i] = -1
 	}
 	for index, sig := range serviceCatalogue {
-		for i, port := range inv.ListeningPorts {
+		for i, port := range listening {
 			if assignment[i] >= 0 {
 				continue
 			}
@@ -1937,7 +1996,7 @@ func (c *Collector) inferServices(ctx context.Context, inv *Inventory) []Service
 			}
 		}
 		portMatched := false
-		for i, port := range inv.ListeningPorts {
+		for i, port := range listening {
 			if assignment[i] == index {
 				draft.ports = append(draft.ports, int(port.Port))
 				portMatched = true
@@ -1970,7 +2029,7 @@ func (c *Collector) inferServices(ctx context.Context, inv *Inventory) []Service
 	}
 
 	genericPorts := []int{}
-	for i, port := range inv.ListeningPorts {
+	for i, port := range listening {
 		if assignment[i] < 0 {
 			genericPorts = append(genericPorts, int(port.Port))
 		}

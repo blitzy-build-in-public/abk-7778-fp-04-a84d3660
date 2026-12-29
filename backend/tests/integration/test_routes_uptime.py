@@ -418,6 +418,42 @@ async def test_an_open_interval_is_clipped_to_the_window_end(database: _Database
     }
 
 
+async def test_an_open_interval_stays_open_in_a_window_that_reaches_now(
+    database: _Database,
+) -> None:
+    """A window with no ``to`` reaches the present, so a still-open interval carries no end.
+
+    ``docs/api.md`` publishes ``ended_at`` as ``null`` while the interval is open, and the
+    only window that closes one is a window whose end lies in the past. ``from`` alone
+    resolves the window end to the request's own instant, so the interval read has to be
+    handed that same instant: a second, later clock reading would put the window end
+    microseconds before the reference and answer the open row with a fabricated end.
+    """
+    started = datetime.now(tz=UTC) - timedelta(minutes=5)
+    _status(database, HOST_A, "down", started, ended_at=None, reason="silence")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, "from": "-1h"},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["intervals"]) == 1
+    interval = body["intervals"][0]
+    assert interval["status"] == "down"
+    assert interval["reason"] == "silence"
+    assert interval["ended_at"] is None, (
+        f"an interval that is still open answered ended_at={interval['ended_at']!r}; the "
+        "window reaches the present, so nothing has closed it"
+    )
+    assert body["totals"]["down_seconds"] > 0.0
+
+
 async def test_fleet_scope_totals_measure_host_time(database: _Database) -> None:
     """Without ``host_id`` the read covers the fleet and its totals are time-weighted."""
     _status(database, HOST_A, "up", T0, ended_at=WINDOW_END, reason="report")

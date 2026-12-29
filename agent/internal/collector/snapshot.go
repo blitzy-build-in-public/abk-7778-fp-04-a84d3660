@@ -1242,36 +1242,6 @@ func deltaPercent(current, previous, total float64) float64 {
 	return clampPercent(100 * delta / total)
 }
 
-// collectMem reads whole-host memory and swap.
-//
-// Swap is optional in a way memory is not: a host can have none configured, and
-// a kernel that refuses the read leaves swap_used_percent at 0 rather than
-// failing the family the four metric families are built on.
-func (c *Collector) collectMem(
-	ctx context.Context,
-	virtual func(context.Context) (*mem.VirtualMemoryStat, error),
-	swap func(context.Context) (*mem.SwapMemoryStat, error),
-) (Mem, error) {
-	vm, err := virtual(ctx)
-	if err != nil {
-		return Mem{}, fmt.Errorf("collector: memory: %w", err)
-	}
-	if vm == nil {
-		return Mem{}, errors.New("collector: memory: empty answer")
-	}
-	out := Mem{
-		UsedPercent:    clampPercent(vm.UsedPercent),
-		UsedBytes:      vm.Used,
-		AvailableBytes: vm.Available,
-		TotalBytes:     vm.Total,
-		CachedBytes:    vm.Cached,
-	}
-	if sw, err := swap(ctx); err == nil && sw != nil {
-		out.SwapUsedPercent = clampPercent(sw.UsedPercent)
-	}
-	return out, nil
-}
-
 // collectDisks reads one entry per filesystem.
 //
 // Two partition reads are combined, and the reason is a filesystem type, not a

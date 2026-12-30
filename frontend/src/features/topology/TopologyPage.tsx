@@ -32,7 +32,12 @@
  *   failure). The server serves the previous snapshot marked `stale` when its
  *   own rebuild failed (plan 0.7.4), and this page is what turns that into a
  *   truthful screen instead of a graph that presents itself as current
- *   (plan 0.7.5, plan 0.14.1).
+ *   (plan 0.7.5, plan 0.14.1). The failed read with nothing cached also keeps
+ *   its error through the 30 s poll that follows it: query-core clears `error`
+ *   and reports `status: 'pending'` while it fetches a query that holds no
+ *   `data` (`fetchState`), so the last failure is retained here while the cache
+ *   holds no snapshot, and a successful read clears it on the render it sets
+ *   data (plan 0.4.5, 0.7.5, 0.14.1).
  * - **A host that stopped reporting stays on screen.** It keeps its shape, its
  *   row and its last known ports with a staleness marker (plan 0.10.2 row 8,
  *   requirement N3): the only thing that removes a node from the arrays is an
@@ -710,8 +715,9 @@ const NODE_COLUMNS: TableColumn<TopologyNode>[] = [
  * The `/topology` screen: the toolbar, the force graph, the selected node's
  * detail panel and the node list, over one snapshot read on the hook's own
  * cadence. The component owns the view state — the external switch, the host
- * and port filters and the selected node id — and nothing else: every server
- * value is read from the query cache on render.
+ * and port filters and the selected node id — plus the last read failure, held
+ * only while the cache holds no snapshot so a poll cannot blank the error
+ * state: every server value is read from the query cache on render.
  */
 export function TopologyPage(): ReactElement {
   // One read, on the hook's 30-second cadence (plan 0.4.5). The full snapshot
@@ -729,23 +735,50 @@ export function TopologyPage(): ReactElement {
   const [hostFilter, setHostFilter] = useState<string>(ALL_HOSTS);
   const [portFilter, setPortFilter] = useState<string>('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [lastFailure, setLastFailure] = useState<ApiRequestError | null>(null);
+
+  // query-core's `fetchState` clears `error` and sets `status: 'pending'` on
+  // every fetch of a query that holds no `data`
+  // (`...data === void 0 && { error: null, status: 'pending' }`), so the 30 s
+  // poll of a failed read with nothing cached would drop the failure for the
+  // length of the request and flash the loading message. Remember the error
+  // and keep showing it while the cache still holds no snapshot; a successful
+  // read sets `data` on the same render the failure clears, so a stale error
+  // can never sit beside a snapshot (plan 0.4.5, 0.7.5, 0.14.1).
+  if (topology.error !== null) {
+    if (lastFailure !== topology.error) {
+      setLastFailure(topology.error);
+    }
+  } else if (!topology.isFetching && lastFailure !== null) {
+    setLastFailure(null);
+  }
 
   const snapshot = topology.data;
   const error = topology.error;
+  // The failure to render while the cache holds no snapshot: the query's own
+  // error when it has one, otherwise the last one it reported, because
+  // query-core clears `error` for the length of the poll that follows a failed
+  // read with no data (plan 0.4.5, 0.7.5, 0.14.1).
+  const retainedFailure = snapshot === undefined ? lastFailure : null;
+  const shownError = error ?? retainedFailure;
 
   const retry = (): void => {
     void topology.refetch();
   };
 
   // No snapshot yet: either the first read is in flight or it failed, and
-  // those are two different states (plan 0.7.5, plan 0.14.1).
+  // those are two different states (plan 0.7.5, plan 0.14.1). The failure is
+  // read from `shownError` so the poll that follows a failed read keeps it on
+  // screen instead of swapping to the loading message for the length of the
+  // request; the snapshot-defined branch below keeps reading `error`, where
+  // the cached snapshot keeps query-core from clearing it.
   if (snapshot === undefined) {
     return (
       <section aria-label={REGION_LABEL} style={styles.root}>
-        {error === null ? (
+        {shownError === null ? (
           <StateMessage kind="loading" message={MESSAGE_LOADING} />
         ) : (
-          <StateMessage kind="error" message={describeError(error)} onRetry={retry} />
+          <StateMessage kind="error" message={describeError(shownError)} onRetry={retry} />
         )}
       </section>
     );

@@ -14,6 +14,13 @@
  *   simulated host is one, so the Unit / process column names the process from
  *   the service's own `display_name` alongside its listening ports instead of
  *   leaving the cell blank, and the table says once that the host has no units.
+ * - A failed read keeps its error through the 30 s poll. TanStack Query's
+ *   query-core clears `error` and reports `status: 'pending'` while it fetches
+ *   a query that holds no `data` (`fetchState`), so the poll that follows a
+ *   failed, rowless read would swap the failure for the loading table for the
+ *   length of the request; the last failure is retained here while the cache
+ *   holds no rows for this host, and a successful read clears it on the render
+ *   it sets data (plan 0.4.5, 0.7.5, 0.14.1).
  *
  * No host action lives here: the plan exposes no probe trigger through this
  * screen and signatures are code rather than rows (plan 0.4.4), so the tab has
@@ -573,17 +580,35 @@ function ServiceHealthHistory({
  * ========================================================================== */
 
 /**
+ * The last failed services read, remembered for the host it belongs to.
+ *
+ * The query cache cannot hand the failure back during a poll: query-core's
+ * `fetchState` (5.108.9) replaces the state with `{ error: null, status:
+ * 'pending' }` whenever it fetches a query that holds no `data`, so the error
+ * an operator is reading disappears for the length of the request and the card
+ * falls back to the loading table. This component remembers the error instead
+ * and shows it only while the cache still holds no rows for the same host
+ * (plan 0.4.5, 0.7.5, 0.14.1).
+ */
+interface RetainedFailure {
+  readonly hostId: string;
+  readonly error: ApiRequestError;
+}
+
+/**
  * The `services` child route of `/hosts/:id`.
  *
  * It reads the host id from the route and the services from
  * `GET /api/v1/services?host_id=`; the tab holds no server state of its own
- * (plan 0.14.1) — the only local state is which row is selected, and the only
- * timer is the display clock above.
+ * (plan 0.14.1) — the only local state is which row is selected, the display
+ * clock and the last read failure, held only while the cache holds no rows for
+ * this host so a poll cannot blank the error state.
  *
  * The states are mutually exclusive and each is visible (plan 0.7.5): a failed
- * read is an error with a retry, the first load is the table's loading state, an
- * empty list is an explanation of why no service has been recognised, and a
- * populated list is the table plus the selected service's history beneath it.
+ * read is an error with a retry that stays on screen across the 30 s poll, the
+ * first load is the table's loading state, an empty list is an explanation of
+ * why no service has been recognised, and a populated list is the table plus
+ * the selected service's history beneath it.
  */
 export function ServicesTab(): ReactElement {
   const { id } = useParams<{ id: string }>();
@@ -592,8 +617,32 @@ export function ServicesTab(): ReactElement {
   // host's services.
   const services = useServices({ host_id: hostId }, { enabled: hostId !== '' });
   const [selectedServiceId, setSelectedServiceId] = useState<number | null>(null);
+  const [lastFailure, setLastFailure] = useState<RetainedFailure | null>(null);
   const now = useDisplayClock();
 
+  // query-core's `fetchState` clears `error` and sets `status: 'pending'` on
+  // every fetch of a query that holds no `data`
+  // (`...data === void 0 && { error: null, status: 'pending' }`), so the 30 s
+  // poll of a failed, rowless read would drop the failure for the length of
+  // the request and flash the loading table. Remember the error for the host
+  // it came from and keep showing it while the cache still holds no rows; a
+  // successful read sets `data` on the same render the failure clears, so a
+  // stale sentence can never sit above fresh rows (plan 0.4.5, 0.7.5, 0.14.1).
+  if (services.error !== null) {
+    if (
+      lastFailure === null ||
+      lastFailure.hostId !== hostId ||
+      lastFailure.error !== services.error
+    ) {
+      setLastFailure({ hostId, error: services.error });
+    }
+  } else if (!services.isFetching && lastFailure !== null) {
+    setLastFailure(null);
+  }
+
+  const retained =
+    lastFailure !== null && lastFailure.hostId === hostId ? lastFailure.error : null;
+  const shownError = services.error ?? (services.data === undefined ? retained : null);
   const rows = services.data ?? EMPTY_SERVICES;
   const selectedService =
     selectedServiceId === null
@@ -663,13 +712,14 @@ export function ServicesTab(): ReactElement {
   return (
     <div style={styles.root}>
       <Card title={SERVICES_TITLE}>
-        {services.isError ? (
-          // `isError` first: a background refetch that fails leaves the previous
-          // rows in `data`, and an operator has to see the failure instead of
-          // stale rows presented as current.
+        {shownError !== null ? (
+          // `shownError` first: a background refetch that fails leaves the
+          // previous rows in `data`, and a failed rowless read keeps its
+          // failure through the poll that follows it, so an operator always
+          // sees the failure instead of stale rows or a loading table.
           <StateMessage
             kind="error"
-            message={errorMessage(services.error, SERVICES_ERROR_FALLBACK)}
+            message={errorMessage(shownError, SERVICES_ERROR_FALLBACK)}
             onRetry={() => {
               void services.refetch();
             }}
@@ -691,7 +741,7 @@ export function ServicesTab(): ReactElement {
           </div>
         )}
       </Card>
-      {selectedService === null || services.isError ? null : (
+      {selectedService === null || shownError !== null ? null : (
         <ServiceHealthHistory
           // One mounted history per selected service: the query belongs to the
           // row, so selecting another row starts that row's history rather than

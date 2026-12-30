@@ -8,28 +8,32 @@ and ``app.settings.install_log_redaction`` deliberately adds none, so the entry 
 owns the handler. What is asserted here is that :func:`app.main.configure_logging`
 attaches exactly one handler without lowering a level an operator raised, that a record
 — the real access line included — reaches that handler as one line of JSON carrying the
-structured fields, that the formatter never raises, that the redaction filter reaches
-the line, and that the lifespan installs the handler.
+structured fields, that the request id a request is served under is stamped onto every
+record the request produces and cleared once it has been answered, that the formatter
+never raises, that the redaction filter reaches the line, and that the lifespan installs
+the handler.
 """
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from app import main as main_module
 from app.db import session as db_session
 from app.influx import client as influx_client
-from app.main import JsonLogFormatter, configure_logging, create_app
+from app.main import JsonLogFormatter, RequestLogMiddleware, configure_logging, create_app
 from app.services import notifications, uptime
 from app.settings import Settings, install_log_redaction
 from app.workers import scheduler as scheduler_module
@@ -100,6 +104,24 @@ def _payloads(text: str) -> list[dict[str, object]]:
 async def _no_session() -> None:
     """Stand in for ``get_session`` so a request under test opens no database session."""
     return None
+
+
+def _add_probe_route(app: FastAPI, path: str, endpoint: Callable[[], Awaitable[object]]) -> None:
+    """Add a probe route ahead of the SPA catch-all, which is always registered last."""
+    app.add_api_route(path, endpoint, methods=["GET"])
+    app.router.routes.insert(0, app.router.routes.pop())
+
+
+def _logging_probe(tag: str) -> Callable[[], Awaitable[object]]:
+    """Return a route endpoint that logs one service record tagged ``tag`` (plan 0.14.1)."""
+
+    async def endpoint() -> object:
+        logging.getLogger("app.services.ingest").info(
+            "probe %s evaluated", tag, extra={"host_id": "01J0HOST"}
+        )
+        return {"probe": tag}
+
+    return endpoint
 
 
 @asynccontextmanager
@@ -290,6 +312,162 @@ async def test_the_access_line_of_a_real_request_reaches_the_log_as_json(
     assert isinstance(line["latency_ms"], float)
     assert line["latency_ms"] >= 0.0
     assert "principal_id" in line
+
+
+# ------------------------------------------------------------------- the request id stamp
+
+
+async def test_a_record_a_request_produces_carries_the_id_of_that_request(
+    json_lines: io.StringIO,
+) -> None:
+    app = create_app(_settings())
+    _add_probe_route(app, "/api/v1/probe", _logging_probe("alpha"))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get("/api/v1/probe")
+
+    assert response.status_code == 200
+    payloads = _payloads(json_lines.getvalue())
+    access = [
+        payload
+        for payload in payloads
+        if payload["logger"] == "app.main" and payload["message"].startswith("GET /api/v1/probe")
+    ]
+    service = [payload for payload in payloads if payload["logger"] == "app.services.ingest"]
+    assert len(access) == 1
+    assert len(service) == 1
+    line = service[0]
+    assert line["request_id"] == response.headers["X-Request-Id"]
+    assert line["request_id"] == access[0]["request_id"]
+    assert line["message"] == "probe alpha evaluated"
+    assert line["host_id"] == "01J0HOST"
+    assert set(line) == {"ts", "level", "logger", "message", "host_id", "request_id"}
+
+
+async def test_a_record_that_brings_its_own_request_id_keeps_it(json_lines: io.StringIO) -> None:
+    async def endpoint() -> object:
+        ingest = logging.getLogger("app.services.ingest")
+        ingest.info("named its own", extra={"request_id": "01J0EXPLICIT"})
+        ingest.info("left it to the filter")
+        return {"probe": "alpha"}
+
+    app = create_app(_settings())
+    _add_probe_route(app, "/api/v1/probe", endpoint)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get("/api/v1/probe")
+
+    payloads = _payloads(json_lines.getvalue())
+    explicit = [payload for payload in payloads if payload["message"] == "named its own"]
+    stamped = [payload for payload in payloads if payload["message"] == "left it to the filter"]
+    assert len(explicit) == 1
+    assert len(stamped) == 1
+    assert explicit[0]["request_id"] == "01J0EXPLICIT"
+    assert stamped[0]["request_id"] == response.headers["X-Request-Id"]
+
+
+async def test_a_record_logged_once_a_request_is_answered_carries_no_request_id(
+    json_lines: io.StringIO,
+) -> None:
+    app = create_app(_settings())
+    _add_probe_route(app, "/api/v1/probe", _logging_probe("alpha"))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        await client.get("/api/v1/probe")
+
+    logging.getLogger("app.services.uptime").info(
+        "after the request", extra={"host_id": "01J0HOST"}
+    )
+
+    after = [
+        payload
+        for payload in _payloads(json_lines.getvalue())
+        if payload["message"] == "after the request"
+    ]
+    assert len(after) == 1
+    assert "request_id" not in after[0]
+    assert set(after[0]) == {"ts", "level", "logger", "message", "host_id"}
+
+
+async def test_the_request_id_is_cleared_when_the_application_raises(
+    json_lines: io.StringIO,
+) -> None:
+    async def failing_app(scope: object, receive: object, send: object) -> None:
+        raise RuntimeError("the application raised")
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, object]) -> None:
+        return None
+
+    middleware = RequestLogMiddleware(failing_app)
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/v1/probe",
+        "query_string": b"",
+        "headers": [],
+        "state": {},
+    }
+
+    with pytest.raises(RuntimeError, match="the application raised"):
+        await middleware(scope, receive, send)
+
+    logging.getLogger("app.services.uptime").info("after the failure")
+
+    payloads = _payloads(json_lines.getvalue())
+    access = [
+        payload
+        for payload in payloads
+        if payload["logger"] == "app.main" and payload["message"].startswith("GET /api/v1/probe")
+    ]
+    after = [payload for payload in payloads if payload["message"] == "after the failure"]
+    assert len(access) == 1
+    assert access[0]["status"] == 500
+    assert isinstance(access[0]["request_id"], str)
+    assert len(after) == 1
+    assert "request_id" not in after[0]
+
+
+async def test_concurrent_requests_each_keep_their_own_request_id(
+    json_lines: io.StringIO,
+) -> None:
+    barrier = asyncio.Barrier(2)
+
+    def _probe(tag: str) -> Callable[[], Awaitable[object]]:
+        async def endpoint() -> object:
+            # Both requests are held here until the other has arrived, so the record each
+            # one logs is written while the other is genuinely in flight beside it.
+            async with asyncio.timeout(5.0):
+                await barrier.wait()
+            logging.getLogger("app.services.ingest").info(
+                "probe %s evaluated", tag, extra={"host_id": "01J0HOST"}
+            )
+            return {"probe": tag}
+
+        return endpoint
+
+    app = create_app(_settings())
+    _add_probe_route(app, "/api/v1/probe-alpha", _probe("alpha"))
+    _add_probe_route(app, "/api/v1/probe-beta", _probe("beta"))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        first, second = await asyncio.gather(
+            client.get("/api/v1/probe-alpha"), client.get("/api/v1/probe-beta")
+        )
+
+    assert first.headers["X-Request-Id"] != second.headers["X-Request-Id"]
+    payloads = _payloads(json_lines.getvalue())
+    for response, tag in ((first, "alpha"), (second, "beta")):
+        service = [
+            payload
+            for payload in payloads
+            if payload["message"] == f"probe {tag} evaluated"
+            and payload["logger"] == "app.services.ingest"
+        ]
+        assert len(service) == 1
+        assert service[0]["request_id"] == response.headers["X-Request-Id"]
 
 
 def test_an_exception_record_carries_its_traceback_in_exc(json_lines: io.StringIO) -> None:

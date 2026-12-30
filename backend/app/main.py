@@ -27,9 +27,12 @@ The pieces
 * **Logging.** The lifespan calls :func:`configure_logging`, which attaches one
   stderr handler carrying :class:`JsonLogFormatter` to the root logger, so every
   ``app.*`` record — the access line included — reaches the log as one JSON object
-  per line (plan 0.14.1). ``app.settings.install_log_redaction`` attaches no handler
-  on purpose and uvicorn configures only its own loggers, so the entry point owns
-  it; importing this module still configures no logging.
+  per line (plan 0.14.1). The handler also carries :class:`RequestIdFilter`, which
+  stamps the id of the request being served onto every record the request produces,
+  so one report follows from its receipt through evaluation to the write.
+  ``app.settings.install_log_redaction`` attaches no handler on purpose and uvicorn
+  configures only its own loggers, so the entry point owns it; importing this module
+  still configures no logging.
 * **Middleware.** Pure-ASGI middleware for the request id and access log, the
   dashboard's security headers (plan 0.14.2) and CORS from the configured origins.
   Pure ASGI rather than ``BaseHTTPMiddleware`` because the latter buffers a streaming
@@ -56,6 +59,7 @@ import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -223,10 +227,13 @@ _FRAMEWORK_ERROR_RESPONSE: Final[tuple[ErrorCode, str]] = (
 LOG_LEVEL: Final[int] = logging.INFO
 
 #: Every attribute a :class:`logging.LogRecord` already carries. What a record has beyond
-#: these are the members its caller passed as ``extra``, and those are the fields the
-#: formatter emits under their own keys: the access line's ``request_id``, ``method``,
-#: ``path``, ``status``, ``latency_ms`` and ``principal_id``, and the ``host_id``,
-#: ``error_code`` and ``source_id`` the routers and the agent hub log (plan 0.14.1).
+#: these are the members its caller passed as ``extra`` — or :class:`RequestIdFilter`
+#: added — and those are the fields the formatter emits under their own keys: the
+#: ``request_id`` every record a request produces carries (stamped by the filter when
+#: the caller passed none, with the access line's own winning), the access line's
+#: ``method``, ``path``, ``status``, ``latency_ms`` and ``principal_id``, and the
+#: ``host_id``, ``error_code`` and ``source_id`` the routers and the agent hub log
+#: (plan 0.14.1).
 _STANDARD_RECORD_ATTRIBUTES: Final[frozenset[str]] = frozenset(
     {
         "args",
@@ -263,6 +270,15 @@ _JSON_HANDLER_MARKER: Final[str] = "_fleetview_json_log_handler"
 #: writing it cannot fail in turn.
 _UNRENDERABLE_RECORD: Final[str] = '{"level": "ERROR", "message": "unrenderable log record"}'
 
+#: The id of the request the current task is serving, or ``None`` outside a request.
+#: A context variable and not a module global or an attribute on the logger: it is
+#: task-local, so two requests served concurrently on the one event loop each read their
+#: own id and neither can overwrite the other's, and :class:`RequestLogMiddleware` resets
+#: it in its ``finally``, so whatever runs next on the same task sees no request. The
+#: background worker loops are started from the lifespan's context, where no request was
+#: ever set, and belong to no request — their records carry no request id.
+_CURRENT_REQUEST_ID: ContextVar[str | None] = ContextVar("fleetview_request_id", default=None)
+
 
 def _utc_timestamp(created: float) -> str:
     """Return a record's creation time as UTC ISO-8601 with milliseconds and an offset."""
@@ -291,7 +307,10 @@ class JsonLogFormatter(logging.Formatter):
     members rather than inside its message, so each one is emitted under its own key
     beside ``ts``, ``level``, ``logger`` and ``message``: a collector filters on them
     without parsing prose, and no key name is invented here that a call site does not
-    already use. A rendered traceback rides in ``exc`` and a stack dump in ``stack``.
+    already use. The ``request_id`` every record a request produces shares is stamped
+    onto the record by :class:`RequestIdFilter` on its way to the handler, so this class
+    still renders only the members the record holds. A rendered traceback rides in
+    ``exc`` and a stack dump in ``stack``.
 
     Formatting a record never raises. The access line is written in a middleware's
     ``finally`` block, after the response has gone out, so an exception here would
@@ -348,6 +367,29 @@ class JsonLogFormatter(logging.Formatter):
             return _UNRENDERABLE_RECORD
 
 
+class RequestIdFilter(logging.Filter):
+    """Stamp the current request's id onto every record emitted while it is served.
+
+    The access line already carries the ``request_id`` it was logged with; a router,
+    service or worker record produced inside a request carries none of its own. This
+    filter fills that gap on the way to the handler: a record that has no
+    ``request_id`` attribute takes the id :data:`_CURRENT_REQUEST_ID` holds for the task
+    serving the request, and a record that carries one — the access line's own
+    ``extra`` — keeps it. A record emitted outside any request is left exactly as its
+    caller logged it, with no ``request_id`` key at all rather than a null one
+    (plan 0.14.1).
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not hasattr(record, "request_id"):
+            request_id = _CURRENT_REQUEST_ID.get()
+            if request_id is not None:
+                # The record's own members are what :class:`JsonLogFormatter` emits, so the
+                # stamp goes where a caller's ``extra`` would: into ``record.__dict__``.
+                record.__dict__["request_id"] = request_id
+        return True
+
+
 def configure_logging() -> None:
     """Give the process the root handler that writes one JSON object per record.
 
@@ -362,11 +404,13 @@ def configure_logging() -> None:
 
     The handler writes to ``sys.stderr``, where uvicorn's own startup, error and
     shutdown lines go — its access log is the one stream uvicorn puts on stdout — so
-    the application's records interleave in order with the server's diagnostics. The
-    call is idempotent: a second one finds the handler it installed and changes
-    nothing, neither stacking a duplicate nor lowering a level a server or operator
-    raised. It is called from :func:`lifespan` and never at import time, because
-    importing this module has no side effects — and because
+    the application's records interleave in order with the server's diagnostics. It
+    carries :class:`RequestIdFilter` beside :class:`JsonLogFormatter`, so every record
+    a request produces leaves with the id of the request that produced it. The call is
+    idempotent: a second one finds the handler it installed and changes nothing,
+    neither stacking a duplicate nor lowering a level a server or operator raised. It
+    is called from :func:`lifespan` and never at import time, because importing this
+    module has no side effects — and because
     :func:`app.settings.install_log_redaction`, which attaches its filter to this
     handler, runs in the lifespan just after it.
     """
@@ -374,6 +418,7 @@ def configure_logging() -> None:
     if not any(getattr(handler, _JSON_HANDLER_MARKER, False) for handler in root.handlers):
         handler = logging.StreamHandler(sys.stderr)
         handler.setFormatter(JsonLogFormatter())
+        handler.addFilter(RequestIdFilter())
         setattr(handler, _JSON_HANDLER_MARKER, True)
         root.addHandler(handler)
     # Only ever raise the root level: a server or operator that configured DEBUG, or left
@@ -697,10 +742,14 @@ class RequestLogMiddleware:
     """Mint a request id per request, return it, and log one access line.
 
     The id is a ULID (``X-Request-Id`` on the response) shared by the log line and the
-    operator's bug report. The access line carries the method, the path, the status,
-    the latency in milliseconds and the authenticated principal id when a dependency
-    resolved one — never the query string, which is where a browser socket handshake
-    carries its single-use ticket, and never a request or response body (plan 0.14.1).
+    operator's bug report. It is published to the records the request produces through
+    :data:`_CURRENT_REQUEST_ID` for exactly as long as the request is being served, so
+    every router, service and worker record written inside it carries the same id, and
+    it is cleared afterwards so no later work on the task inherits it. The access line
+    carries the method, the path, the status, the latency in milliseconds and the
+    authenticated principal id when a dependency resolved one — never the query string,
+    which is where a browser socket handshake carries its single-use ticket, and never a
+    request or response body (plan 0.14.1).
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -723,16 +772,21 @@ class RequestLogMiddleware:
                 message = _with_headers(message, ((REQUEST_ID_HEADER, request_id),))
             await send(message)
 
+        token = _CURRENT_REQUEST_ID.set(request_id)
         try:
             await self.app(scope, receive, send_with_request_id)
         finally:
-            # An access line is observability, never part of the response: a failure while
-            # writing it must not surface as an ASGI error on a request whose answer has
-            # already gone out.
             try:
+                # An access line is observability, never part of the response: a failure
+                # while writing it must not surface as an ASGI error on a request whose
+                # answer has already gone out.
                 _log_access(method, path, status_code, started, request_id, _principal_id(scope))
             except Exception as error:  # pragma: no cover - defensive
                 logger.warning("Access log line could not be written: %s", type(error).__name__)
+            finally:
+                # Last, so the warning above still carries the request's id, and reached
+                # whether the access line was written or the application raised.
+                _CURRENT_REQUEST_ID.reset(token)
 
 
 # ---------------------------------------------------------------- SPA and static files

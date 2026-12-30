@@ -600,14 +600,14 @@ func TestCollectCPUFoldsNiceAndInterruptTime(t *testing.T) {
 func TestCollectCPUDegradesToZeroWhenTheSourceFails(t *testing.T) {
 	cfg := &config.Config{ReportInterval: config.Duration(30 * time.Second)}
 	clock := &advancingClock{at: time.Date(2026, 5, 4, 10, 15, 30, 0, time.UTC)}
-	c, err := New(cfg, Deps{
+	c, err := New(cfg, snapshotCounterDeps(Deps{
 		Probe: okProbe,
 		CPUTimes: func(context.Context, bool) ([]cpu.TimesStat, error) {
 			return nil, errors.New("/proc/stat: permission denied")
 		},
 		Clock:    clock.Now,
 		LookPath: noSystemctl,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -631,16 +631,19 @@ func TestCollectCPUDegradesToZeroWhenTheSourceFails(t *testing.T) {
 		}
 		// The network family has no rate to report until an interval exists
 		// behind it (see collectNet), so the second report is the one that shows
-		// it still being measured while the CPU section is not.
+		// it still being measured while the CPU section is not. The counters it
+		// measures against are the eth0 seam snapshotCounterDeps injected, not
+		// the build host's /proc/net/dev, so the interfaces asserted here are
+		// the test's own wherever it runs (plan 0.14.2).
 		if report > 0 && len(snap.Metrics.Net) == 0 {
-			t.Errorf("report %d: metrics.net is empty, want the host's interfaces: only the CPU section degrades", report+1)
+			t.Errorf("report %d: metrics.net is empty, want the injected eth0 interface: only the CPU section degrades", report+1)
 		}
 		clock.Advance(30 * time.Second)
 	}
 
 	// The seam is what Collect reads rather than something it merely tolerates:
 	// with a source that answers, the same two reports carry a measured CPU.
-	answering, err := New(cfg, Deps{
+	answering, err := New(cfg, snapshotCounterDeps(Deps{
 		Probe: okProbe,
 		CPUTimes: (&cpuSequence{answers: []cpuAnswer{
 			{stats: []cpu.TimesStat{{User: 900, Idle: 900}}},
@@ -648,7 +651,7 @@ func TestCollectCPUDegradesToZeroWhenTheSourceFails(t *testing.T) {
 		}}).times,
 		Clock:    clock.Now,
 		LookPath: noSystemctl,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

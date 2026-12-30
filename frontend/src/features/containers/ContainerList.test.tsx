@@ -14,18 +14,24 @@
  * horizontal scroller, so this screen adds none of its own and the region's
  * focus ring is never clipped by a wrapper above it.
  *
+ * The 15-second poll of a failed read that holds no rows is pinned the same
+ * way: query-core clears the error and reports `pending` while it fetches a
+ * query with no data, so one case holds a poll's answer open and asserts the
+ * `runtime unavailable` state, the absent loading table and the inert pull
+ * form survive the whole request (AAP 0.4.5, 0.7.5, 0.14.1).
+ *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub through
  * `test/render.tsx` and renders through `renderWithProviders`, so no query
  * cache, no route entry and no handler table outlives it; the auth store the
  * row controls gate on is reset around every case, and no clock is read.
  */
-import { fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AuthUser, Container } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { createFetchStub, renderWithProviders } from '../../test/render';
-import type { FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
+import type { FetchStub, FetchStubHandlers, StubHandler, StubResponse } from '../../test/render';
 import { ContainerList } from './ContainerList';
 
 /* ============================================================================
@@ -134,9 +140,11 @@ const SESSION_HANDLERS: FetchStubHandlers = {
 /**
  * Installs a fetch stub with the session handlers plus the case's inventory
  * answer. `user` is the identity `GET /api/v1/auth/me` reports, which is what
- * the role gates resolve against; it defaults to the operator.
+ * the role gates resolve against; it defaults to the operator. The inventory
+ * handler may hold its answer open (`StubHandler` returns a promise), which is
+ * how a case observes the screen while a poll is in flight.
  */
-function installStub(inventory: () => StubResponse, user: AuthUser = OPERATOR): FetchStub {
+function installStub(inventory: StubHandler, user: AuthUser = OPERATOR): FetchStub {
   const stub = createFetchStub({
     ...SESSION_HANDLERS,
     'GET /api/v1/auth/me': () => ({ body: user }),
@@ -144,6 +152,60 @@ function installStub(inventory: () => StubResponse, user: AuthUser = OPERATOR): 
   });
   stub.install();
   return stub;
+}
+
+/** One inventory answer the case decides when to send. */
+interface HeldResponse {
+  /** Handed back to the stub, which awaits it before it builds a `Response`. */
+  readonly promise: Promise<StubResponse>;
+  /** Sends the answer, letting the in-flight request finish. */
+  readonly release: (response: StubResponse) => void;
+}
+
+/** Builds a response the case releases when it has finished asserting. */
+function holdResponse(): HeldResponse {
+  let send: ((response: StubResponse) => void) | null = null;
+  const promise = new Promise<StubResponse>((resolve) => {
+    send = resolve;
+  });
+  return {
+    promise,
+    release: (response: StubResponse): void => {
+      send?.(response);
+    },
+  };
+}
+
+/**
+ * Let the promise chains a case started settle, and run the zero-delay
+ * `setTimeout` TanStack Query schedules its notifications with: the fake clock
+ * runs a timer scheduled at the current instant only once it moves past it, so
+ * the advance is one millisecond rather than none, and a held poll still leaves
+ * the 15 s cadence untouched (AAP 0.14.2).
+ */
+async function settle(): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+}
+
+/**
+ * Poll `assert` across those advances until it stops throwing, so a case waits
+ * for the state it describes rather than for a duration. The assertion's own
+ * failure is re-thrown once the passes run out.
+ */
+async function waitUntil(assert: () => void, passes = 50): Promise<void> {
+  for (let pass = 0; ; pass += 1) {
+    try {
+      assert();
+      return;
+    } catch (error) {
+      if (pass >= passes) {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    await settle();
+  }
 }
 
 /**
@@ -298,5 +360,85 @@ describe('ContainerList: the table primitive owns the only horizontal scroll reg
       (ancestor) => window.getComputedStyle(ancestor).overflowX,
     );
     expect(ancestorOverflow).not.toContain('auto');
+  });
+});
+
+/* ============================================================================
+ * A failed read keeps its state while the poll is in flight
+ * ========================================================================== */
+
+/** The inventory poll cadence `useContainers` carries (AAP 0.4.5). */
+const CONTAINER_POLL_MS = 15_000;
+
+describe('ContainerList: a failed read stays on screen while its poll is in flight', () => {
+  beforeEach(() => {
+    // AAP 0.14.2: no wall clock. The 15 s poll starts only when a case advances
+    // the fake clock, and the answer a case holds open pins the in-flight state.
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('keeps the runtime-unavailable state and the inert pull form until the poll answers', async () => {
+    const held = holdResponse();
+    let reads = 0;
+    const stub = installStub(() => {
+      reads += 1;
+      if (reads === 1) {
+        return { status: 503, body: errorEnvelope('agent_offline', 'The agent is not connected.') };
+      }
+      // The 15 s poll: the case decides when the answer arrives.
+      return reads === 2 ? held.promise : { body: [CONTAINER] };
+    });
+
+    renderWithProviders(<ContainerList hostId={HOST_ID} />);
+
+    // The first read fails: the panel states the cause and the pull form is
+    // inert for the same reason (AAP 0.7.5).
+    await waitUntil(() => {
+      expect(screen.getByText(AGENT_OFFLINE_PANEL)).toBeInTheDocument();
+    });
+    await waitUntil(() => {
+      expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeDisabled();
+      expect(screen.getByText(AGENT_OFFLINE_PULL_REASON)).toBeVisible();
+    });
+    expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(1);
+
+    // Advance one poll interval: the second read is issued and held open.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CONTAINER_POLL_MS);
+    });
+    await waitUntil(() => {
+      expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(2);
+    });
+
+    // WHILE that poll is in flight the query holds no data and query-core has
+    // cleared its error and reported `pending`. The panel must keep the failure
+    // instead of swapping to the loading table, and the pull form must stay
+    // inert for the same cause (AAP 0.4.5, 0.7.5, 0.14.1).
+    expect(screen.getByRole('alert')).toHaveTextContent(AGENT_OFFLINE_PANEL);
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByRole('region', { name: SCROLL_REGION_NAME })).toBeNull();
+    // Neither the loading table (`<table aria-busy>`) nor the loading state
+    // message (`StateMessage kind="loading"`, also `aria-busy`) is on screen.
+    expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeDisabled();
+    expect(screen.getByText(AGENT_OFFLINE_PULL_REASON)).toBeVisible();
+
+    // The held poll answers with the inventory: the failure clears, the row
+    // appears and the pull form becomes usable again.
+    await act(async () => {
+      held.release({ body: [CONTAINER] });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await waitUntil(() => {
+      expect(screen.getByText('fleetview-edge')).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(AGENT_OFFLINE_PANEL)).toBeNull();
+    expect(screen.queryByText(AGENT_OFFLINE_PULL_REASON)).toBeNull();
+    expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeEnabled();
   });
 });

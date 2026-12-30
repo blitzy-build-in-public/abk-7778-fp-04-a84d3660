@@ -24,7 +24,11 @@
  * Neither may degrade into an empty table: a host whose daemon is unreachable
  * must never look merely quiet. Both offer a retry, and a failure during a
  * refetch keeps the rows already on screen with the error above them instead
- * of blanking the panel (plan 0.7.5, 0.14.1).
+ * of blanking the panel (plan 0.7.5, 0.14.1). A failed read that holds no rows
+ * keeps its sentence through every 15-second poll as well: query-core clears
+ * `error` and reports `status: 'pending'` when it fetches a query that has no
+ * `data` (`fetchState`), so the last failure is retained here for the length
+ * of the request rather than letting the panel fall back to a loading table.
  *
  * What the component owns besides the table:
  *
@@ -545,10 +549,26 @@ interface SelectedContainer {
 }
 
 /**
+ * The last failed inventory read, remembered for the host it belongs to.
+ *
+ * The query cache cannot hand the failure back during a poll: query-core's
+ * `fetchState` (5.108.9) replaces the state with `{ error: null, status:
+ * 'pending' }` whenever it fetches a query that holds no `data`, so the error
+ * an operator is reading disappears for the length of the request. This
+ * component remembers the error instead and shows it only while the cache
+ * still holds no rows for the same host (plan 0.7.5, 0.14.1).
+ */
+interface RetainedFailure {
+  readonly hostId: string;
+  readonly error: ApiRequestError;
+}
+
+/**
  * One host's container inventory: the table, the pull-image form for that host
  * and the log drawer a row opens. Every piece of server state comes from the
  * `useContainers` cache on render; the only local state is which container's
- * log drawer this component opened.
+ * log drawer this component opened and the last read failure, held only while
+ * the cache has no rows so a poll cannot blank the error state.
  */
 export function ContainerList({
   hostId,
@@ -560,10 +580,29 @@ export function ContainerList({
   // and the `action.result` invalidation live in the hook and the stream hook.
   const { data, error, isLoading, isFetching, refetch } = useContainers(hostId, { all: true });
   const [selected, setSelected] = useState<SelectedContainer | null>(null);
+  const [lastFailure, setLastFailure] = useState<RetainedFailure | null>(null);
+
+  // query-core's `fetchState` clears `error` and sets `status: 'pending'` on
+  // every fetch of a query that holds no `data`
+  // (`...data === void 0 && { error: null, status: 'pending' }`), so the 15 s
+  // poll of a failed, rowless read would drop the failure for the length of
+  // the request and flash the loading table. Remember the error for the host
+  // it came from and keep showing it while the cache still holds no rows; a
+  // successful read sets `data` on the same render the failure clears, so a
+  // stale sentence can never sit above fresh rows (plan 0.7.5, 0.14.1).
+  if (error !== null) {
+    if (lastFailure === null || lastFailure.hostId !== hostId || lastFailure.error !== error) {
+      setLastFailure({ hostId, error });
+    }
+  } else if (!isFetching && lastFailure !== null) {
+    setLastFailure(null);
+  }
 
   const rows = data ?? EMPTY_ROWS;
-  const errorText = error === null ? null : errorSentence(error);
-  const pullReason = pullUnavailableReason(error);
+  const retained = lastFailure !== null && lastFailure.hostId === hostId ? lastFailure.error : null;
+  const shownError = error ?? (data === undefined ? retained : null);
+  const errorText = shownError === null ? null : errorSentence(shownError);
+  const pullReason = pullUnavailableReason(shownError);
   const refreshing = isFetching && !isLoading;
   const markedContainerId = selectedContainerId ?? selected?.id ?? null;
 

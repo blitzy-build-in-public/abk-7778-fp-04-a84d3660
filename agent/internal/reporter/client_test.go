@@ -1851,6 +1851,106 @@ func TestAcceptedReportLogsAnUnrecordableDropCount(t *testing.T) {
 	}
 }
 
+func TestSpoolAppendFailureLogsRedactedAndBoundedText(t *testing.T) {
+	// A spool that cannot take the report is the failure that leaves it neither
+	// delivered nor durable, so it is logged at ERROR. The error text comes from
+	// the filesystem, outside this package, and reaches the log the way every
+	// other external text does: bounded by capText and scrubbed by redact, so a
+	// filesystem message or path that carries the agent token is truncated and
+	// redacted before it is written (AAP §0.14.1).
+	failure := errors.New("injected spool open failure for " + testToken + ": " + strings.Repeat("x", 400))
+
+	assertLoggedError := func(t *testing.T, logs *syncBuffer, wantMessage string) {
+		t.Helper()
+		out := logs.String()
+		if !strings.Contains(out, wantMessage) {
+			t.Fatalf("the spool append failure was not logged with %q: %s", wantMessage, out)
+		}
+		if strings.Contains(out, testToken) {
+			t.Fatalf("the agent token reached a log line: %s", out)
+		}
+		if !strings.Contains(out, "[redacted]") {
+			t.Errorf("the token in the spool error was not redacted: %s", out)
+		}
+		if strings.Contains(out, strings.Repeat("x", maxErrorCauseBytes+1)) {
+			t.Errorf("the unbounded spool error text reached a log line: %s", out)
+		}
+		var (
+			value string
+			found bool
+		)
+		for _, line := range strings.Split(out, "\n") {
+			if !strings.Contains(line, wantMessage) {
+				continue
+			}
+			idx := strings.Index(line, `error="`)
+			if idx < 0 {
+				t.Fatalf("the log line carries no error attribute: %s", line)
+			}
+			value = strings.TrimSuffix(line[idx+len(`error="`):], `"`)
+			found = true
+		}
+		if !found {
+			t.Fatalf("no log line carried %q: %s", wantMessage, out)
+		}
+		if len(value) > maxErrorCauseBytes+len("...") {
+			t.Errorf("the logged error attribute is %d bytes, want at most %d", len(value), maxErrorCauseBytes+len("..."))
+		}
+		if !strings.HasSuffix(value, "...") {
+			t.Errorf("the logged error attribute was not marked as truncated: %q", value)
+		}
+	}
+
+	cases := []struct {
+		name        string
+		wantMessage string
+		// seed is the backlog the reporter holds when the failing append runs: an
+		// empty spool is the live report failing on its own, and a queued backlog
+		// whose flush fails with a spoolable outcome is the live report spooled
+		// behind it.
+		seed int
+	}{
+		{name: "live report", wantMessage: "report could not be delivered or spooled", seed: 0},
+		{name: "live report behind a failing flush", wantMessage: "report could not be spooled behind the backlog", seed: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &syncBuffer{}
+			ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+				writeEnvelope(w, http.StatusInternalServerError, "storage_unavailable", "the store is down")
+			})
+			rep := newTestReporter(t, ts, "", withLogger(logs))
+
+			for i := 0; i < tc.seed; i++ {
+				if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+					t.Fatalf("seeding report %d: %v", i+1, err)
+				}
+			}
+
+			// A healthy filesystem running as root will not refuse to open the
+			// records file, so the spool's filesystem seam answers the append's
+			// open with the failure whose text a log line must not carry raw. Only
+			// the append's own open fails: the flush that runs ahead of the live
+			// report still reads the records it is replaying.
+			target := filepath.Join(rep.spool.dir, spoolRecordsFile)
+			patchSpoolFS(t, func(fs *spoolFilesystem) {
+				open := fs.openFile
+				fs.openFile = func(name string, flag int, perm os.FileMode) (spoolFile, error) {
+					if name == target && flag&os.O_APPEND != 0 {
+						return nil, failure
+					}
+					return open(name, flag, perm)
+				}
+			})
+
+			if _, err := rep.Report(context.Background(), testSnapshot()); err == nil {
+				t.Fatal("Report succeeded although the report could neither be delivered nor spooled")
+			}
+			assertLoggedError(t, logs, tc.wantMessage)
+		})
+	}
+}
+
 func TestFlushOrderAndBound(t *testing.T) {
 	var mu sync.Mutex
 	accepting := false

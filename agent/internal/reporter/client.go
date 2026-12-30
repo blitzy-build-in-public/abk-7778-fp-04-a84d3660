@@ -661,7 +661,8 @@ func (r *Reporter) conclude(sequence, dropped int64, body []byte, attempt attemp
 		// it again and the field stays exact across a restart mid-send.
 		if err := r.spool.Append(body); err != nil {
 			r.log().Error("reporter: the report could not be delivered or spooled",
-				"sequence", sequence, "outcome", string(attempt.outcome), "error", err.Error())
+				"sequence", sequence, "outcome", string(attempt.outcome),
+				"error", r.redact(capText(err.Error(), maxErrorCauseBytes)))
 			return Result{}, fmt.Errorf("reporter: spool report sequence %d: %w", sequence, err)
 		}
 		result.Spooled = true
@@ -693,7 +694,8 @@ func (r *Reporter) spoolLiveAfterFlushFailure(body []byte, sequence, dropped int
 	if spoolable(result.Outcome) {
 		if err := r.spool.Append(body); err != nil {
 			r.log().Error("reporter: the report could not be spooled behind the backlog",
-				"sequence", sequence, "error", err.Error())
+				"sequence", sequence,
+				"error", r.redact(capText(err.Error(), maxErrorCauseBytes)))
 			return Result{}, fmt.Errorf("reporter: spool report sequence %d: %w", sequence, err)
 		}
 		result.Spooled = true

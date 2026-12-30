@@ -50,6 +50,24 @@ What the suite pins:
 * **The timeline.** Kinds and one-sentence summaries for host status changes, alert events
   and failed deployments; ascending order with a deterministic tiebreak; and the wire body
   carrying the window under ``{"from", "to"}``.
+* **The availability arithmetic directly.** ``overlap_seconds`` clips the window at both
+  ends — to the host's enrolment and to the present instant — reads every instant as UTC,
+  and never returns a negative width, so a zero-width window, an inverted request and a
+  window that has not started all read ``0.0``; ``availability_percent`` reads a zero-width
+  window as full and rounds to four decimals; ``mean_seconds`` answers ``None`` rather than
+  ``0.0`` for an empty sample.
+* **The interval bookkeeping of ``app.services.uptime``.** The closing section drives
+  ``mark_up``, ``mark_down``, ``close_open_interval``, ``current_status``,
+  ``reconcile_open_intervals`` and ``totals`` over a minimal in-memory session double that
+  records the writes it is asked to make and answers each statement with the semantics its
+  SQL carries: an open interval is one whose ``ended_at`` is still NULL, the guarded
+  ``UPDATE ... WHERE ended_at IS NULL`` closes a row once and reports whether it did, and an
+  insert lands in the same table the next lookup reads. That is what proves a repeated
+  worker tick writes no second interval, ``degraded`` never becomes an interval at all, and
+  an orphaned open interval is repaired without touching a consistent one (plan 0.4.6,
+  plan 0.7.4). No database is opened anywhere in this module: the DB-backed proof of the
+  same rules, with its row locks and its restart reconciliation, is
+  ``tests/integration/test_uptime_sla.py``.
 """
 
 from __future__ import annotations
@@ -57,8 +75,9 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -66,10 +85,11 @@ import pytest
 from sqlalchemy.dialects import postgresql
 
 from app.api import routes_uptime
+from app.db.models import Host, HostStatus, HostStatusEvent
 from app.influx import client as influx_client
 from app.schemas.common import AppError, ErrorCode
 from app.schemas.reports import DEFAULT_SLA_TARGET, IncidentRead
-from app.services import sla
+from app.services import sla, uptime
 
 # Three canonical 26-character ULIDs: two hosts this suite seeds and one that names none.
 HOST_A = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -161,6 +181,24 @@ class _FakeSession:
         raise AssertionError(f"unexpected statement issued by the service: {sql}")
 
 
+class _StatementSession(_FakeSession):
+    """A fake session that keeps each statement object beside its SQL text.
+
+    The predicates a test asserts on — the half-open overlap of an incident, the firing
+    subquery, the absence of any maintenance-window filter — live in the statement the
+    service builds rather than in the rows a double answers, so the statement objects are
+    kept for compilation against the PostgreSQL dialect.
+    """
+
+    def __init__(self, data: _Data) -> None:
+        super().__init__(data)
+        self.issued: list[Any] = []
+
+    async def execute(self, statement: Any) -> _FakeResult:
+        self.issued.append(statement)
+        return await super().execute(statement)
+
+
 class _FakeStore:
     """A store double that answers the report's one grouped reconciliation query.
 
@@ -248,6 +286,14 @@ def _error(raised: pytest.ExceptionInfo[AppError]) -> AppError:
 def _naive(moment: datetime) -> datetime:
     """Return ``moment`` without its zone, as a caller that forgot one would send it."""
     return moment.replace(tzinfo=None)
+
+
+def _literal_sql(statement: Any) -> str:
+    """Return ``statement`` compiled with its binds inlined, whitespace collapsed."""
+    compiled = statement.compile(
+        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+    )
+    return " ".join(str(compiled).split())
 
 
 # ----------------------------------------------------------------------------- refusals
@@ -380,16 +426,33 @@ async def test_a_window_wholly_in_the_future_has_no_width_and_is_refused(
 
 
 async def test_a_future_stop_is_clamped_to_the_wall_clock_when_no_now_is_injected(
-    store: _FakeStore,
+    store: _FakeStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    start = datetime.now(UTC) - timedelta(hours=1)
-    stop = datetime.now(UTC) + timedelta(hours=1)
+    """A caller that injects no ``now`` is answered over the time that has elapsed.
+
+    The service reads the wall clock for its reference instant when none is passed, so the
+    clock is frozen here rather than waited on: a window ending an hour after the frozen
+    instant is answered over the elapsed hour, and the still-open ``up`` interval covers it.
+    """
+    frozen = STOP - timedelta(minutes=30)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return frozen.astimezone(tz) if tz is not None else frozen.replace(tzinfo=None)
+
+    monkeypatch.setattr(sla, "datetime", _FrozenDatetime)
+    start = frozen - timedelta(hours=1)
+    stop = frozen + timedelta(hours=1)
     data = _window_data(intervals=[(HOST_A, "up", start, None)])
 
     result = await sla.report(_FakeSession(data), start=start, stop=stop)
 
-    assert start < result.window.to <= datetime.now(UTC)
+    assert result.window.from_ == start
+    assert result.window.to == frozen
     row = result.per_host[0]
+    assert row.total_seconds == pytest.approx(3600.0)
+    assert row.available_seconds == pytest.approx(3600.0)
     assert row.downtime_seconds == 0.0
     assert row.availability_percent == 100.0
 
@@ -477,6 +540,56 @@ async def test_per_host_availability_clips_to_the_window_and_the_enrolment(
     assert row.available_seconds == pytest.approx(2100.0)
     assert row.downtime_seconds == pytest.approx(900.0)
     assert row.availability_percent == pytest.approx(70.0)
+
+
+async def test_a_window_with_no_downtime_reads_full_availability_and_no_incidents(
+    store: _FakeStore,
+) -> None:
+    """The negative case of plan 0.10.2 #9: nothing went down, so nothing is reported."""
+    data = _window_data(intervals=[(HOST_A, "up", START, STOP)])
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    row = result.per_host[0]
+    assert row.available_seconds == pytest.approx(3600.0)
+    assert row.total_seconds == pytest.approx(3600.0)
+    assert row.downtime_seconds == 0.0
+    assert row.availability_percent == 100.0
+    assert row.incident_count == 0
+    assert row.incident_downtime_seconds == 0.0
+    assert row.mtta_seconds is None
+    assert row.mttr_seconds is None
+    assert result.fleet.available_seconds == pytest.approx(3600.0)
+    assert result.fleet.total_seconds == pytest.approx(3600.0)
+    assert result.fleet.downtime_seconds == 0.0
+    assert result.fleet.availability_percent == 100.0
+    assert result.fleet.incident_count == 0
+    assert result.fleet.hosts_below_target == 0
+    assert result.incidents == []
+
+
+async def test_an_uncovered_gap_in_the_record_counts_as_downtime(store: _FakeStore) -> None:
+    """Downtime is the window minus availability, so an uncovered gap is downtime too.
+
+    Two ten-minute ``up`` intervals in an hour leave forty minutes nobody covered: the
+    record is silent about them, and silence is not availability (plan 0.4.4 — the report
+    is served from the intervals, not from what did not happen).
+    """
+    data = _window_data(
+        intervals=[
+            (HOST_A, "up", START, START + timedelta(minutes=10)),
+            # 12:10 to 12:20 holds no interval at all.
+            (HOST_A, "up", START + timedelta(minutes=20), START + timedelta(minutes=30)),
+        ]
+    )
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    row = result.per_host[0]
+    assert row.available_seconds == pytest.approx(1200.0)
+    assert row.total_seconds == pytest.approx(3600.0)
+    assert row.downtime_seconds == pytest.approx(2400.0)
+    assert row.availability_percent == pytest.approx(33.3333)
 
 
 async def test_host_enrolled_after_the_window_reads_full_availability(store: _FakeStore) -> None:
@@ -615,17 +728,6 @@ async def test_the_alert_instance_statement_requires_a_fired_instance_in_sql(
     four columns the report reads.
     """
 
-    class _StatementSession(_FakeSession):
-        """A fake session that keeps each statement object beside its SQL text."""
-
-        def __init__(self, data: _Data) -> None:
-            super().__init__(data)
-            self.issued: list[Any] = []
-
-        async def execute(self, statement: Any) -> _FakeResult:
-            self.issued.append(statement)
-            return await super().execute(statement)
-
     session = _StatementSession(_window_data())
     await sla.report(session, start=START, stop=STOP)
 
@@ -646,6 +748,90 @@ async def test_the_alert_instance_statement_requires_a_fired_instance_in_sql(
         "acknowledged_at",
         "resolved_at",
     ]
+
+
+async def test_the_alert_instance_statement_overlaps_the_window_half_open_without_silence(
+    store: _FakeStore,
+) -> None:
+    """The window overlap is two SQL predicates, and silence is not one of them.
+
+    ``started_at < end`` and ``resolved_at IS NULL OR resolved_at > begin`` make the window
+    half-open: an instance resolved at the window start and one starting at the window end
+    do not overlap it, while an instance overlapping by a single second does. Nothing filters
+    on ``alert_instances.silenced_until`` or on the acknowledged and resolved states, because
+    a silenced or acknowledged alert still counts its downtime (plan 0.4.6, plan 0.10.2 #9).
+    """
+    session = _StatementSession(_window_data())
+    await sla.report(session, start=START, stop=STOP)
+
+    statement = next(stmt for stmt in session.issued if "FROM alert_instances" in str(stmt))
+    sql = _literal_sql(statement)
+    compiled = statement.compile(dialect=postgresql.dialect())
+
+    assert re.search(r"alert_instances\.started_at < '", sql)
+    assert re.search(
+        r"\(alert_instances\.resolved_at IS NULL OR alert_instances\.resolved_at > '", sql
+    )
+    # The two bounds the service binds are the window's own instants, not a widened span.
+    bound_instants = {value for value in compiled.params.values() if isinstance(value, datetime)}
+    assert bound_instants == {START, STOP}
+    # No maintenance-window filter: silence suppresses delivery and nothing else.
+    assert "silenced_until" not in sql
+    assert "silence_reason" not in sql
+
+
+async def test_a_silenced_instance_still_counts_its_incident_and_its_downtime(
+    store: _FakeStore,
+) -> None:
+    """A silenced alert stays visible and still counts (plan 0.4.6's stated resolution).
+
+    The instance is read through the same four columns an unsilenced one is, and the
+    statement carries no ``silenced_until`` predicate, so it contributes its count and the
+    seconds it covers inside the window exactly as a paging alert would (plan 0.10.2 #9).
+    """
+    data = _window_data(
+        intervals=[(HOST_A, "up", START, START + timedelta(minutes=10))],
+        # Started at 12:10 and never resolved: 50 of the window's 60 minutes.
+        instances=[(HOST_A, START + timedelta(minutes=10), None, None)],
+    )
+    session = _StatementSession(data)
+
+    result = await sla.report(session, start=START, stop=STOP)
+
+    row = result.per_host[0]
+    assert row.incident_count == 1
+    assert row.incident_downtime_seconds == pytest.approx(3000.0)
+    assert row.downtime_seconds == pytest.approx(3000.0)
+    assert result.fleet.incident_count == 1
+    assert result.fleet.incident_downtime_seconds == pytest.approx(3000.0)
+    alert_sql = _literal_sql(
+        next(stmt for stmt in session.issued if "FROM alert_instances" in str(stmt))
+    )
+    assert "silenced_until" not in alert_sql
+    assert "alert_instances.state != 'pending'" in alert_sql
+
+
+async def test_mtta_averages_only_the_acknowledged_instances(store: _FakeStore) -> None:
+    """An unacknowledged incident contributes no sample rather than a zero (plan 0.4.6)."""
+    data = _window_data(
+        instances=[
+            # Acknowledged 100 s after it started.
+            (HOST_A, START + timedelta(minutes=1), START + timedelta(minutes=2, seconds=40), None),
+            # Never acknowledged and never resolved: no sample for either mean.
+            (HOST_A, START + timedelta(minutes=5), None, None),
+        ]
+    )
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    row = result.per_host[0]
+    assert row.incident_count == 2
+    # 100 s, not the 50 s an unacknowledged instance counted as zero would produce.
+    assert row.mtta_seconds == 100.0
+    assert row.mttr_seconds is None
+    assert result.fleet.incident_count == 2
+    assert result.fleet.mtta_seconds == 100.0
+    assert result.fleet.mttr_seconds is None
 
 
 async def test_incident_downtime_sums_each_instance_overlap_inside_the_window(
@@ -798,6 +984,47 @@ async def test_fleet_rollup_is_time_weighted_and_pools_response_times(store: _Fa
     # and reported in whole seconds so the figure does not move in the decimal places.
     assert fleet.mtta_seconds == 333.0
     assert fleet.mttr_seconds == pytest.approx(600.0)
+
+
+async def test_fleet_availability_weights_the_per_host_totals_not_their_percentages(
+    store: _FakeStore,
+) -> None:
+    """Weighting rule: 10 s at 100 % beside 1,000 s at 0 % is 0.9901 %, not 50 %.
+
+    The fleet figure is the ratio of the summed seconds (10 / 1010), so a host that existed
+    for ten seconds cannot outvote one that existed for a thousand. The mean of the two
+    percentages would be 50.0, which is the number this test rules out.
+    """
+    data = _Data(
+        hosts=[
+            # Enrolled ten seconds before the window closed: 10 s of judged time, all up.
+            (HOST_A, "host-a", STOP - timedelta(seconds=10)),
+            # Enrolled 1,000 s before the window closed: 1,000 s of judged time, none up.
+            (HOST_B, "host-b", STOP - timedelta(seconds=1000)),
+        ],
+        intervals=[(HOST_A, "up", STOP - timedelta(seconds=10), None)],
+    )
+
+    result = await sla.report(_FakeSession(data), start=START, stop=STOP)
+
+    host_a, host_b = result.per_host
+    assert host_a.total_seconds == 10.0
+    assert host_a.available_seconds == 10.0
+    assert host_a.availability_percent == 100.0
+    assert host_a.meets_target is True
+    assert host_b.total_seconds == 1000.0
+    assert host_b.available_seconds == 0.0
+    assert host_b.availability_percent == 0.0
+    assert host_b.meets_target is False
+
+    fleet = result.fleet
+    assert fleet.available_seconds == 10.0
+    assert fleet.total_seconds == 1010.0
+    assert fleet.downtime_seconds == 1000.0
+    # round(10 / 1010 * 100, 4) — the mean of 100.0 and 0.0 would be 50.0.
+    assert fleet.availability_percent == 0.9901
+    assert fleet.host_count == 2
+    assert fleet.hosts_below_target == 1
 
 
 # ------------------------------------------------------------------------ reconciliation
@@ -1149,40 +1376,25 @@ async def test_each_timeline_source_is_bounded_in_sql(store: _FakeStore) -> None
     the boundary rows, which no longer computes ``lag()`` over the host's whole history.
     """
 
-    class _StatementSession(_FakeSession):
-        """A fake session that keeps each statement object beside its SQL text."""
-
-        def __init__(self, data: _Data) -> None:
-            super().__init__(data)
-            self.issued: list[Any] = []
-
-        async def execute(self, statement: Any) -> _FakeResult:
-            self.issued.append(statement)
-            return await super().execute(statement)
-
     session = _StatementSession(_window_data())
     await sla.incidents(session, start=START, stop=STOP)
 
-    def _literal_sql(fragment: str) -> str:
-        statement = next(stmt for stmt in session.issued if fragment in str(stmt))
-        compiled = statement.compile(
-            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
-        )
-        return " ".join(str(compiled).split())
+    def statement_sql(fragment: str) -> str:
+        return _literal_sql(next(stmt for stmt in session.issued if fragment in str(stmt)))
 
-    alert_sql = _literal_sql("FROM alert_events")
+    alert_sql = statement_sql("FROM alert_events")
     assert (
         "ORDER BY alert_events.created_at DESC, alert_events.id DESC "
         f"LIMIT {sla.MAX_INCIDENTS}" in alert_sql
     )
 
-    deployment_sql = _literal_sql("FROM deployments")
+    deployment_sql = statement_sql("FROM deployments")
     assert (
         "ORDER BY coalesce(deployments.finished_at, deployments.started_at) DESC, "
         f"deployments.id DESC LIMIT {sla.MAX_INCIDENTS}" in deployment_sql
     )
 
-    boundary_sql = _literal_sql("FROM host_status_events")
+    boundary_sql = statement_sql("FROM host_status_events")
     assert "lag(" not in boundary_sql
     assert re.search(
         r"\(host_status_events_\d+\.started_at, host_status_events_\d+\.id\) "
@@ -1303,17 +1515,6 @@ async def test_a_report_wider_than_the_incident_ceiling_keeps_its_figures_and_sh
 
     monkeypatch.setattr(sla, "status_transitions", _spy)
 
-    class _StatementSession(_FakeSession):
-        """A fake session that keeps each statement object beside its SQL text."""
-
-        def __init__(self, data: _Data) -> None:
-            super().__init__(data)
-            self.issued: list[Any] = []
-
-        async def execute(self, statement: Any) -> _FakeResult:
-            self.issued.append(statement)
-            return await super().execute(statement)
-
     session = _StatementSession(data)
     result = await sla.report(session, start=start, stop=STOP)
 
@@ -1363,6 +1564,503 @@ def test_overlap_seconds_clips_the_window_to_enrolment_and_now() -> None:
     assert (
         sla.overlap_seconds(
             _naive(START), _naive(STOP), host_registered_at=_naive(ENROLLED), now=_naive(STOP)
+        )
+        == 3600.0
+    )
+
+
+# -------------------------------------------------------------- uptime interval bookkeeping
+
+# ``degraded`` is a ``hosts.status`` value and never an interval status (plan 0.4.6): it is
+# absent from the two the table's CHECK admits, and a row carrying it is an invariant
+# failure rather than a guess. These tests drive ``app.services.uptime`` over the minimal
+# double below so the interval writes themselves are proved without a database.
+
+
+def _utc(moment: datetime) -> datetime:
+    """Return ``moment`` as an aware UTC instant, reading a naive value as UTC."""
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+
+def _interval(
+    event_id: int,
+    status: str,
+    started_at: datetime,
+    *,
+    ended_at: datetime | None = None,
+    reason: str | None = None,
+    host_id: str = HOST_A,
+) -> HostStatusEvent:
+    """Return one detached ``host_status_events`` row for the fake uptime session."""
+    return HostStatusEvent(
+        id=event_id,
+        host_id=host_id,
+        status=status,
+        started_at=started_at,
+        ended_at=ended_at,
+        reason=reason,
+    )
+
+
+def _host(status: HostStatus) -> Host:
+    """Return one detached ``hosts`` row in ``status``, enrolled long before the window."""
+    return Host(
+        id=HOST_A,
+        name="web-1",
+        status=status.value,
+        last_report_at=START,
+        registered_at=ENROLLED,
+    )
+
+
+class _UptimeScalars:
+    """The slice of ``sqlalchemy.ScalarResult`` that ``app.services.uptime`` reads."""
+
+    def __init__(self, rows: Sequence[Any]) -> None:
+        self._rows = list(rows)
+
+    def all(self) -> list[Any]:
+        return list(self._rows)
+
+
+class _UptimeResult:
+    """The three slices of ``sqlalchemy.Result`` that ``app.services.uptime`` reads."""
+
+    def __init__(self, rows: Sequence[Any] = (), *, scalar: Any = None) -> None:
+        self._rows = list(rows)
+        self._scalar = scalar
+
+    def all(self) -> list[Any]:
+        return list(self._rows)
+
+    def scalar_one_or_none(self) -> Any:
+        return self._scalar
+
+    def scalars(self) -> _UptimeScalars:
+        return _UptimeScalars(self._rows)
+
+
+class _FakeUptimeSession:
+    """A minimal session double over an in-memory ``host_status_events`` table.
+
+    It answers only the statements ``app.services.uptime`` issues, and it answers each with
+    the semantics its SQL carries rather than with a canned result: an open interval is one
+    whose ``ended_at`` is still NULL, the guarded ``UPDATE ... WHERE ended_at IS NULL``
+    closes a row only while it is still open and returns the id it closed, and an insert
+    lands in the same table the next lookup reads. Every write is recorded — ``added``,
+    ``updates``, ``flushes`` — so an idempotent path can be asserted to have written nothing
+    at all. ``raced_open_row`` models the row another caller closed between the lookup and
+    the update: the lookup returns it, and the guarded update then matches nothing.
+
+    ``hosts`` holds ``(host_id, status, last_report_at, registered_at)`` tuples, which is
+    what the reconciler's state read and the totals' judged-window read between them need.
+    No database, transaction or network is involved.
+    """
+
+    def __init__(
+        self,
+        intervals: Sequence[HostStatusEvent] = (),
+        hosts: Sequence[tuple[str, str, datetime | None, datetime]] = (),
+        *,
+        raced_open_row: HostStatusEvent | None = None,
+    ) -> None:
+        self.intervals = list(intervals)
+        self.hosts = list(hosts)
+        self.raced_open_row = raced_open_row
+        self.statements: list[str] = []
+        self.added: list[HostStatusEvent] = []
+        self.updates: list[dict[str, Any]] = []
+        self.flushes = 0
+        self._next_id = max((row.id or 0 for row in self.intervals), default=0) + 1
+
+    def add(self, row: HostStatusEvent) -> None:
+        if row.id is None:
+            row.id = self._next_id
+            self._next_id += 1
+        self.added.append(row)
+        self.intervals.append(row)
+
+    async def flush(self) -> None:
+        self.flushes += 1
+
+    async def execute(self, statement: Any) -> _UptimeResult:
+        sql = " ".join(str(statement).split())
+        self.statements.append(sql)
+        params = statement.compile().params
+        if sql.startswith("UPDATE host_status_events"):
+            return _UptimeResult(scalar=self._apply_close(params))
+        if "FROM hosts" in sql:
+            return _UptimeResult(self._select_hosts(sql, params))
+        if "FOR UPDATE" in sql:
+            raced = self.raced_open_row
+            newest = raced if raced is not None else self._newest_open(params)
+            return _UptimeResult(scalar=newest)
+        if sql.startswith("SELECT host_status_events.status FROM"):
+            newest = self._newest_open(params)
+            return _UptimeResult(scalar=None if newest is None else newest.status)
+        if "ORDER BY host_status_events.host_id ASC" in sql:
+            return _UptimeResult(self._every_open())
+        return _UptimeResult(self._select_intervals(params))
+
+    def _apply_close(self, params: dict[str, Any]) -> int | None:
+        """Apply one guarded ``UPDATE``; return the closed id, or ``None`` if it matched none."""
+        target_id = params["id_1"]
+        self.updates.append(
+            {
+                "id": target_id,
+                "ended_at": params.get("ended_at"),
+                "reason": params.get("coalesce_1"),
+            }
+        )
+        hit = next((row for row in self.intervals if row.id == target_id), None)
+        if hit is None or hit.ended_at is not None:
+            return None
+        hit.ended_at = params.get("ended_at")
+        # ``reason=func.coalesce(reason, :coalesce_1)`` fills a null cause and never replaces one.
+        if "coalesce_1" in params and hit.reason is None:
+            hit.reason = params["coalesce_1"]
+        return target_id
+
+    def _select_hosts(self, sql: str, params: dict[str, Any]) -> list[Any]:
+        wanted = params.get("id_1")
+        if isinstance(wanted, list):
+            selected = [row for row in self.hosts if row[0] in wanted]
+        elif wanted is None:
+            selected = list(self.hosts)
+        else:
+            selected = [row for row in self.hosts if row[0] == wanted]
+        if "hosts.status" in sql:
+            return [(row[0], row[1], row[2]) for row in selected]
+        return [(row[0], row[3]) for row in selected]
+
+    def _newest_open(self, params: dict[str, Any]) -> HostStatusEvent | None:
+        wanted = params.get("host_id_1")
+        open_rows = [
+            row
+            for row in self.intervals
+            if row.ended_at is None and (wanted is None or row.host_id == wanted)
+        ]
+        if not open_rows:
+            return None
+        return max(open_rows, key=lambda row: (row.started_at, row.id or 0))
+
+    def _every_open(self) -> list[HostStatusEvent]:
+        """Return every open row in the reconciler's order: host then newest first."""
+        grouped: dict[str, list[HostStatusEvent]] = {}
+        for row in self.intervals:
+            if row.ended_at is None:
+                grouped.setdefault(row.host_id, []).append(row)
+        ordered: list[HostStatusEvent] = []
+        for host_id in sorted(grouped):
+            ordered.extend(
+                sorted(
+                    grouped[host_id],
+                    key=lambda row: (row.started_at, row.id or 0),
+                    reverse=True,
+                )
+            )
+        return ordered
+
+    def _select_intervals(self, params: dict[str, Any]) -> list[tuple[Any, ...]]:
+        """Return the six-column interval rows the window's two bounds select."""
+        end = params["started_at_1"]
+        begin = params["ended_at_1"]
+        wanted = params.get("host_id_1")
+        selected = [
+            row
+            for row in self.intervals
+            if (wanted is None or row.host_id == wanted)
+            and _utc(row.started_at) < end
+            and (row.ended_at is None or _utc(row.ended_at) > begin)
+        ]
+        selected.sort(key=lambda row: (_utc(row.started_at), row.id or 0))
+        return [
+            (row.id, row.host_id, row.status, row.started_at, row.ended_at, row.reason)
+            for row in selected
+        ]
+
+
+async def test_mark_up_on_a_host_already_up_writes_no_interval() -> None:
+    """The path every accepted report takes: one ``up`` interval, not one per report."""
+    open_row = _interval(1, "up", START, reason="report")
+    host = _host(HostStatus.up)
+    session = _FakeUptimeSession([open_row])
+
+    assert await uptime.mark_up(session, host, now=START + timedelta(minutes=2)) is None
+
+    assert session.added == []
+    assert session.updates == []
+    assert session.intervals == [open_row]
+    assert open_row.ended_at is None
+    assert host.status == "up"
+    # The status write is flushed; no interval write was attempted at all.
+    assert session.flushes == 1
+
+
+async def test_mark_up_from_down_closes_the_down_interval_and_opens_an_up_one() -> None:
+    """Recovery leaves exactly one closed ``down`` interval between two ``up`` ones."""
+    request_time = START + timedelta(minutes=2)
+    down_row = _interval(1, "down", START, reason="silence")
+    host = _host(HostStatus.down)
+    session = _FakeUptimeSession([down_row])
+
+    reopened = await uptime.mark_up(session, host, at=request_time)
+
+    assert reopened is not None
+    assert reopened.status == "up"
+    assert reopened.started_at == request_time
+    assert reopened.reason == "report"
+    assert down_row.ended_at == request_time
+    assert [row.status for row in session.intervals] == ["down", "up"]
+    assert session.updates == [{"id": 1, "ended_at": request_time, "reason": None}]
+    assert host.status == "up"
+
+
+async def test_mark_down_on_a_host_already_down_writes_no_second_interval() -> None:
+    """A sweep firing every 15 s writes one ``down`` interval for an outage, not one a tick."""
+    down_row = _interval(1, "down", START, reason="silence")
+    # The sweep had marked the host degraded over the same down interval.
+    host = _host(HostStatus.degraded)
+    session = _FakeUptimeSession([down_row])
+
+    assert await uptime.mark_down(session, host, "silence", now=START + timedelta(seconds=15)) is (
+        None
+    )
+
+    assert session.added == []
+    assert session.updates == []
+    assert session.intervals == [down_row]
+    assert host.status == "down"
+
+
+async def test_close_open_interval_on_a_closed_interval_writes_nothing() -> None:
+    """Closing an already-closed interval is a no-op, which is what makes a retry safe.
+
+    The open-interval lookup is the ``ended_at IS NULL`` read, so an interval that already
+    carries its end is not even returned: not one ``UPDATE`` is issued and nothing raises
+    (plan 0.4.6, plan 0.7.4).
+    """
+    closed_at = START + timedelta(minutes=5)
+    closed_row = _interval(1, "up", START, ended_at=closed_at, reason="report")
+    host = _host(HostStatus.up)
+    session = _FakeUptimeSession([closed_row])
+
+    assert await uptime.close_open_interval(session, host, at=START + timedelta(minutes=10)) is None
+
+    assert session.updates == []
+    assert session.added == []
+    assert closed_row.ended_at == closed_at
+    assert closed_row.reason == "report"
+    assert host.status == "up"
+    assert "host_status_events.ended_at IS NULL" in session.statements[0]
+
+
+async def test_close_open_interval_on_an_open_interval_writes_one_update() -> None:
+    """An open interval is closed once, at the instant given, with the reason recorded."""
+    closed_at = START + timedelta(minutes=15)
+    open_row = _interval(1, "up", START, reason=None)
+    host = _host(HostStatus.up)
+    session = _FakeUptimeSession([open_row])
+
+    returned = await uptime.close_open_interval(session, host, at=closed_at)
+
+    assert returned is open_row
+    assert session.updates == [{"id": 1, "ended_at": closed_at, "reason": "closed"}]
+    assert open_row.ended_at == closed_at
+    assert open_row.reason == "closed"
+    assert session.added == []
+    # ``host.status`` is left to the liveness sweep and the two transition functions.
+    assert host.status == "up"
+
+
+async def test_close_open_interval_keeps_the_reason_the_interval_opened_with() -> None:
+    """The SQL fills a null cause only: an interval opened ``silence`` still ends ``silence``."""
+    closed_at = START + timedelta(minutes=15)
+    open_row = _interval(1, "down", START, reason="silence")
+    host = _host(HostStatus.down)
+    session = _FakeUptimeSession([open_row])
+
+    returned = await uptime.close_open_interval(session, host, at=closed_at, reason="closed")
+
+    assert returned is open_row
+    assert len(session.updates) == 1
+    assert session.updates[0]["reason"] == "closed"
+    assert open_row.reason == "silence"
+    assert open_row.ended_at == closed_at
+
+
+async def test_a_guarded_close_that_matches_no_open_row_writes_nothing_and_does_not_raise() -> None:
+    """The ``ended_at IS NULL`` predicate is the guard against two callers closing one row.
+
+    The lookup handed back a row another caller had read open; by the time the guarded
+    ``UPDATE`` runs the row is closed, so it matches nothing and the call answers ``None``
+    rather than closing the interval a second time.
+    """
+    closed_at = START + timedelta(minutes=5)
+    raced = _interval(1, "up", START, ended_at=closed_at, reason="report")
+    host = _host(HostStatus.up)
+    session = _FakeUptimeSession([raced], raced_open_row=raced)
+
+    assert await uptime.close_open_interval(session, host, at=START + timedelta(minutes=10)) is None
+
+    assert len(session.updates) == 1
+    assert session.updates[0]["id"] == 1
+    assert closed_at == raced.ended_at == START + timedelta(minutes=5)
+    assert session.added == []
+
+
+async def test_a_degraded_host_writes_no_interval_and_leaves_the_totals_unchanged() -> None:
+    """``degraded`` is a display state: it opens nothing and moves no availability figure.
+
+    A host past 1.5 report intervals is marked ``degraded`` on ``hosts.status`` and its open
+    interval stays an ``up`` one (plan 0.4.6), so the recovery path only lifts the status
+    back: no interval is opened, no row is closed, and the totals the window reports are the
+    ones it reported while the host read ``degraded``.
+    """
+    open_row = _interval(1, "up", START, reason="report")
+    host = _host(HostStatus.degraded)
+    session = _FakeUptimeSession([open_row], [(HOST_A, "up", START, ENROLLED)])
+    window_stop = START + timedelta(minutes=30)
+
+    before = await uptime.totals(session, HOST_A, START, window_stop, now=window_stop)
+    assert await uptime.mark_up(session, host, now=START + timedelta(minutes=10)) is None
+    after = await uptime.totals(session, HOST_A, START, window_stop, now=window_stop)
+
+    assert session.added == []
+    assert session.updates == []
+    assert [row.status for row in session.intervals] == ["up"]
+    assert host.status == "up"
+    assert before == after
+    assert before == {
+        "up_seconds": 1800.0,
+        "down_seconds": 0.0,
+        "total_seconds": 1800.0,
+        "availability_percent": 100.0,
+    }
+
+
+async def test_an_interval_row_carrying_degraded_is_an_invariant_failure() -> None:
+    """``degraded`` can never be read as an availability interval, let alone written as one."""
+    session = _FakeUptimeSession([_interval(1, "degraded", START)])
+
+    with pytest.raises(AppError) as raised:
+        await uptime.intervals(session, HOST_A, START, STOP, now=STOP)
+
+    error = _error(raised)
+    assert error.code is ErrorCode.internal_error
+    assert error.status_code == 500
+
+
+async def test_current_status_reads_the_newest_open_interval_and_none_when_none_is_open() -> None:
+    """The open interval is the state: no interval at all means the host has never reported."""
+    closed = _interval(1, "up", START, ended_at=START + timedelta(minutes=1), reason="report")
+    opened = _interval(2, "down", START + timedelta(minutes=1), reason="silence")
+    session = _FakeUptimeSession([closed, opened])
+
+    assert await uptime.current_status(session, HOST_A) == "down"
+
+    all_closed = _FakeUptimeSession([closed])
+    assert await uptime.current_status(all_closed, HOST_A) is None
+
+
+async def test_reconcile_closes_an_orphaned_open_interval_and_leaves_a_consistent_one() -> None:
+    """A host recorded ``down`` over an open ``up`` interval is repaired; a consistent one is not.
+
+    Host A's open ``up`` interval contradicts its ``down`` status, so it is closed at the
+    host's last accepted report and a ``down`` interval opens at that instant; host B's open
+    ``up`` interval agrees with its status and is left exactly as it is.
+    """
+    orphan = _interval(1, "up", START, reason="report")
+    consistent = _interval(2, "up", START, reason="report", host_id=HOST_B)
+    repaired_at = START + timedelta(minutes=4)
+    session = _FakeUptimeSession(
+        [orphan, consistent],
+        [
+            (HOST_A, HostStatus.down.value, repaired_at, ENROLLED),
+            (HOST_B, HostStatus.up.value, START + timedelta(minutes=1), ENROLLED),
+        ],
+    )
+
+    repairs = await uptime.reconcile_open_intervals(session, now=START + timedelta(minutes=10))
+
+    assert repairs == 1
+    assert orphan.ended_at == repaired_at
+    assert consistent.ended_at is None
+    assert len(session.added) == 1
+    opened = session.added[0]
+    assert (opened.host_id, opened.status, opened.started_at, opened.reason) == (
+        HOST_A,
+        "down",
+        repaired_at,
+        "host_down",
+    )
+    # Idempotent by construction: a second pass finds nothing left to repair.
+    assert await uptime.reconcile_open_intervals(session, now=START + timedelta(minutes=11)) == 0
+
+
+async def test_reconcile_closes_duplicate_open_intervals_at_the_newest_one_start() -> None:
+    """Two open rows would count one moment twice, so the older is closed where the newer began."""
+    older = _interval(1, "up", START, reason="report")
+    newer = _interval(2, "up", START + timedelta(minutes=5), reason="report")
+    session = _FakeUptimeSession(
+        [older, newer], [(HOST_A, HostStatus.up.value, START + timedelta(minutes=6), ENROLLED)]
+    )
+
+    repairs = await uptime.reconcile_open_intervals(session, now=START + timedelta(minutes=10))
+
+    assert repairs == 1
+    assert older.ended_at == START + timedelta(minutes=5)
+    assert newer.ended_at is None
+    assert session.added == []
+
+
+@pytest.mark.parametrize(
+    "status",
+    [HostStatus.pending, HostStatus.auth_failed, HostStatus.disabled],
+    ids=["pending", "auth-failed", "disabled"],
+)
+async def test_reconcile_leaves_a_host_whose_status_implies_no_interval(status: HostStatus) -> None:
+    """A host that never reported, failed authentication or is disabled is left exactly as it is."""
+    open_row = _interval(1, "up", START, reason="report")
+    session = _FakeUptimeSession([open_row], [(HOST_A, status.value, START, ENROLLED)])
+
+    assert await uptime.reconcile_open_intervals(session, now=START + timedelta(minutes=10)) == 0
+    assert open_row.ended_at is None
+    assert session.added == []
+
+
+def test_overlap_seconds_never_returns_a_negative_width() -> None:
+    """A zero-width window, an inverted request and a future window all read 0.0."""
+    assert sla.overlap_seconds(START, START, host_registered_at=ENROLLED, now=STOP) == 0.0
+    assert sla.overlap_seconds(STOP, START, host_registered_at=ENROLLED, now=STOP) == 0.0
+    assert sla.overlap_seconds(START, STOP, host_registered_at=ENROLLED, now=START) == 0.0
+    # Touching boundaries: the window opens at the instant the host enrolled, and the
+    # reference clock stands at the window's start.
+    assert sla.overlap_seconds(START, STOP, host_registered_at=START, now=STOP) == 3600.0
+    assert sla.overlap_seconds(START, STOP, host_registered_at=STOP, now=STOP) == 0.0
+
+
+def test_overlap_seconds_clips_both_ends_and_reads_any_offset_as_utc() -> None:
+    """Enrolment clips the start and the reference clock clips the end, in one figure."""
+    # Enrolled 15 minutes in and asked 30 minutes in: only the 15 minutes between them.
+    assert (
+        sla.overlap_seconds(
+            START,
+            STOP,
+            host_registered_at=START + timedelta(minutes=15),
+            now=START + timedelta(minutes=30),
+        )
+        == 900.0
+    )
+    # A +05:30 spelling of the same four instants is the same width: every argument is read
+    # as an absolute moment, not as a wall-clock reading.
+    offset = timezone(timedelta(hours=5, minutes=30))
+    assert (
+        sla.overlap_seconds(
+            START.astimezone(offset),
+            STOP.astimezone(offset),
+            host_registered_at=ENROLLED.astimezone(offset),
+            now=STOP.astimezone(offset),
         )
         == 3600.0
     )
@@ -1420,3 +2118,158 @@ async def test_two_reports_of_the_same_window_serialise_identically(store: _Fake
     )
 
     assert first.model_dump_json() == second.model_dump_json()
+
+
+async def test_mark_up_on_a_host_with_no_interval_opens_the_first_up_one() -> None:
+    """A host's first accepted report opens one ``up`` interval and nothing else."""
+    host = _host(HostStatus.pending)
+    session = _FakeUptimeSession()
+
+    opened = await uptime.mark_up(session, host, at=START)
+
+    assert opened is not None
+    assert (opened.status, opened.started_at, opened.reason) == ("up", START, "report")
+    assert session.updates == []
+    assert session.added == [opened]
+    assert host.status == "up"
+
+
+async def test_mark_down_on_an_up_host_closes_it_and_opens_a_down_interval() -> None:
+    """The end of one interval and the start of the next meet exactly: no time falls between."""
+    down_at = START + timedelta(minutes=20)
+    up_row = _interval(1, "up", START, reason="report")
+    host = _host(HostStatus.up)
+    session = _FakeUptimeSession([up_row])
+
+    opened = await uptime.mark_down(session, host, "silence", at=down_at)
+
+    assert opened is not None
+    assert (opened.status, opened.started_at, opened.reason) == ("down", down_at, "silence")
+    assert up_row.ended_at == down_at
+    assert [row.status for row in session.intervals] == ["up", "down"]
+    assert session.updates == [{"id": 1, "ended_at": down_at, "reason": None}]
+    assert host.status == "down"
+
+
+async def test_totals_splits_up_and_down_seconds_over_the_judged_window() -> None:
+    """The same rows the interval list carries give the up, down and total figures."""
+    down_at = START + timedelta(minutes=20)
+    session = _FakeUptimeSession(
+        [
+            _interval(1, "up", START, ended_at=down_at, reason="report"),
+            _interval(2, "down", down_at, reason="silence"),
+        ],
+        [(HOST_A, HostStatus.down.value, down_at, ENROLLED)],
+    )
+
+    figures = await uptime.totals(session, HOST_A, START, STOP, now=STOP)
+
+    assert figures["up_seconds"] == 1200.0
+    assert figures["down_seconds"] == 2400.0
+    assert figures["total_seconds"] == 3600.0
+    assert figures["availability_percent"] == pytest.approx(1200.0 / 3600.0 * 100.0)
+
+
+async def test_intervals_clips_each_row_to_the_window_and_keeps_an_ongoing_row_open() -> None:
+    """A closed row is clipped at both ends; an open one ends only where the window does."""
+    rows = [
+        # Began ten minutes before the window and ended five minutes into it.
+        _interval(
+            1,
+            "up",
+            START - timedelta(minutes=10),
+            ended_at=START + timedelta(minutes=5),
+            reason="report",
+        ),
+        _interval(2, "down", START + timedelta(minutes=10), reason="silence"),
+    ]
+    session = _FakeUptimeSession(rows)
+
+    ongoing = await uptime.intervals(session, HOST_A, START, STOP, now=STOP)
+    assert [(row.status, row.started_at, row.ended_at) for row in ongoing] == [
+        ("up", START, START + timedelta(minutes=5)),
+        # The window reaches the reference clock, so the open row stays ongoing.
+        ("down", START + timedelta(minutes=10), None),
+    ]
+
+    closed_window = await uptime.intervals(
+        session, HOST_A, START, STOP, now=STOP + timedelta(hours=1)
+    )
+    assert [(row.status, row.ended_at) for row in closed_window] == [
+        ("up", START + timedelta(minutes=5)),
+        # The window closed in the past, so the open row ends at the window end.
+        ("down", STOP),
+    ]
+
+
+async def test_interval_reads_treat_a_naive_instant_as_utc() -> None:
+    """A naive window bound and a naive stored instant both mean UTC, not local time."""
+    session = _FakeUptimeSession(
+        [_interval(1, "up", _naive(START), ended_at=_naive(STOP), reason="report")]
+    )
+
+    clipped = await uptime.intervals(session, HOST_A, _naive(START), _naive(STOP), now=_naive(STOP))
+
+    assert [(row.started_at, row.ended_at) for row in clipped] == [(START, STOP)]
+
+
+@pytest.mark.parametrize(
+    ("start", "stop"),
+    [(START, START), (STOP, START)],
+    ids=["empty", "inverted"],
+)
+async def test_the_interval_reads_refuse_a_window_with_no_width(
+    start: datetime, stop: datetime
+) -> None:
+    session = _FakeUptimeSession([_interval(1, "up", START)])
+
+    with pytest.raises(AppError) as raised:
+        await uptime.intervals(session, HOST_A, start, stop, now=STOP)
+
+    error = _error(raised)
+    assert error.code is ErrorCode.invalid_range
+    assert error.status_code == 422
+    assert "ends before it starts" in error.message
+    assert session.statements == []
+
+
+async def test_the_interval_reads_refuse_a_window_wider_than_the_retention() -> None:
+    """Four hundred days is all ``host_status_events`` keeps; a wider answer would be partial."""
+    session = _FakeUptimeSession([_interval(1, "up", START)])
+
+    with pytest.raises(AppError) as raised:
+        await uptime.intervals(
+            session, HOST_A, STOP - timedelta(days=400, seconds=1), STOP, now=STOP
+        )
+
+    error = _error(raised)
+    assert error.code is ErrorCode.invalid_range
+    assert error.status_code == 422
+    assert "400-day retention" in error.message
+    assert error.details == {"max_days": 400}
+    assert session.statements == []
+
+
+async def test_a_reason_that_is_not_a_controlled_token_is_refused() -> None:
+    """A reason is a snake_case token, never free text from a request (plan 0.4.3)."""
+    host = _host(HostStatus.up)
+    session = _FakeUptimeSession([_interval(1, "up", START, reason="report")])
+
+    with pytest.raises(AppError) as raised:
+        await uptime.mark_down(session, host, "host went down; rm -rf /", now=START)
+
+    error = _error(raised)
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 400
+    assert error.details == {"allowed": list(uptime.OPEN_REASONS)}
+    assert session.statements == []
+    assert session.added == []
+    assert host.status == "up"
+
+
+async def test_reconcile_on_an_empty_table_repairs_nothing() -> None:
+    session = _FakeUptimeSession()
+
+    assert await uptime.reconcile_open_intervals(session, now=START) == 0
+    assert session.added == []
+    assert session.updates == []

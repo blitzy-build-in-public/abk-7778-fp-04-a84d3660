@@ -8,14 +8,16 @@ consecutive failures revoke the token and mark the host ``auth_failed``.
 
 The suite pins the relations the module and function docstrings state: the 43-character
 URL-safe token, the ``$argon2id$`` encoding that never contains the plaintext, both pepper
-paths (an explicit keyword argument and the configured value), the quiet ``False`` for every
-rejected credential — including an empty token or hash, which is refused before the pepper
-is resolved — and the tracker's threshold semantics.
+paths (an explicit keyword argument and the configured value, the latter against a real
+``Settings`` as well as a stub), the quiet ``False`` for every rejected credential —
+including an empty token or hash, which is refused before the pepper is resolved — and the
+tracker's threshold semantics.
 
-No test reads the environment. The pepper arrives through the keyword argument or through a
-``get_settings`` stub monkeypatched onto the module, the token is random so only its
-properties are asserted, and the process-wide ``auth_failures`` singleton is reset before
-and after every test so no failure count leaks into another module.
+No test needs its own environment. The pepper arrives through the keyword argument, through
+a ``get_settings`` stub monkeypatched onto the module, or through the session ``settings``
+fixture; the token is random so only its properties are asserted, and the process-wide
+``auth_failures`` singleton is reset before and after every test so no failure count leaks
+into another module.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ from app.security.tokens import (
     mint_agent_token,
     verify_agent_token,
 )
+from app.settings import Settings
 
 # Assembled at run time so no credential-shaped literal sits in this file; neither value is
 # a real pepper.
@@ -68,13 +71,29 @@ def _mutate_last(token: str) -> str:
     return token[:-1] + ("A" if token[-1] != "A" else "B")
 
 
-#: One-character and shape mutations of a valid token, each of which must fail verification.
+def _flip_case(token: str) -> str:
+    """Swap the case of one alphabetic character, keeping the length identical.
+
+    Falls back to a character replacement for the astronomically unlikely token with no
+    letter in it, so the mutation is always a real change to the token.
+    """
+    for index, character in enumerate(token):
+        if character.isalpha():
+            return token[:index] + character.swapcase() + token[index + 1 :]
+    return _mutate_first(token)
+
+
+#: One-character, whitespace, case and shape mutations of a valid token, each of which must
+#: fail verification: the comparison is exact, so nothing is trimmed or case-folded first.
 MUTATIONS: dict[str, Callable[[str], str]] = {
     "first-character": _mutate_first,
     "middle-character": _mutate_middle,
     "last-character": _mutate_last,
+    "case-flipped": _flip_case,
     "truncated": lambda token: token[:-1],
     "extended": lambda token: token + "A",
+    "trailing-space": lambda token: token + " ",
+    "leading-space": lambda token: " " + token,
     "empty": lambda token: "",
 }
 MUTATION_LABELS = tuple(MUTATIONS)
@@ -163,6 +182,37 @@ def test_mint_agent_token_returns_the_three_forms_its_caller_needs(
     assert minted.last_four == minted.token[-TOKEN_LAST_FOUR:]
     assert minted.token_hash.startswith("$argon2id$")
     assert minted.token not in minted.token_hash
+
+
+def test_a_minted_token_is_frozen_and_cannot_be_rewritten(configured_pepper: str) -> None:
+    minted = mint_agent_token()
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        minted.token = "replacement"
+
+
+def test_the_configured_pepper_of_a_real_settings_object_binds_the_token(
+    settings: Settings,
+    settings_factory: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pepper path the application uses: ``get_settings().agent_token_pepper``.
+
+    ``configured_pepper`` proves the plumbing with a stub; this proves the object production
+    actually resolves — a real ``Settings``, whose pepper is a validated string — binds a
+    token, and that a rotated pepper takes effect on the very next call, because ``_pepper``
+    reads the setting per call instead of caching it at import.
+    """
+    minted = mint_agent_token(pepper=settings.agent_token_pepper)
+    monkeypatch.setattr(tokens, "get_settings", lambda: settings)
+    assert verify_agent_token(minted.token, minted.token_hash) is True
+
+    rotated = settings_factory(agent_token_pepper=OTHER_PEPPER)
+    monkeypatch.setattr(tokens, "get_settings", lambda: rotated)
+    assert verify_agent_token(minted.token, minted.token_hash) is False
+
+    monkeypatch.setattr(tokens, "get_settings", lambda: settings)
+    assert verify_agent_token(minted.token, minted.token_hash) is True
 
 
 def test_minting_twice_draws_a_fresh_token_and_a_fresh_hash(configured_pepper: str) -> None:
@@ -302,7 +352,47 @@ def test_reset_forgets_the_count_and_restarts_the_sequence() -> None:
 
     assert tracker.failures("host-a") == 0
     assert tracker.is_revoked("host-a") is False
+    # The count restarts rather than resuming at the threshold, so the next four failures
+    # leave the host unrevoked and only the fifth revokes it again.
+    assert [tracker.record_failure("host-a") for _ in range(4)] == [1, 2, 3, 4]
+    assert tracker.is_revoked("host-a") is False
+    assert tracker.record_failure("host-a") == MAX_AUTH_FAILURES
+    assert tracker.is_revoked("host-a") is True
+
+
+def test_a_successful_verification_path_leaves_the_host_unrevoked() -> None:
+    # AAP 0.4.2: a successful verification resets the counter. ``verify_agent_token`` cannot
+    # reach the tracker — it is handed a hash and nothing else — so ``app/api/deps.py`` calls
+    # ``reset`` after a verification it accepted. This is the sequence that wiring produces.
+    tracker = AgentAuthFailureTracker()
+    assert [tracker.record_failure("host-a") for _ in range(3)] == [1, 2, 3]
+
+    tracker.reset("host-a")
+
+    assert tracker.is_revoked("host-a") is False
+    assert tracker.failures("host-a") == 0
     assert tracker.record_failure("host-a") == 1
+
+
+def test_each_failing_host_holds_one_entry_that_a_reset_removes() -> None:
+    # The tracker documents its memory as one entry per host that has failed since its last
+    # success: repeating failures for one host adds none, and a successful verification takes
+    # its entry away, so the map is sized by the hosts currently failing.
+    tracker = AgentAuthFailureTracker()
+    for _ in range(1000):
+        tracker.record_failure("host-a")
+    assert tracker.failures("host-a") == 1000
+    assert tracker.is_revoked("host-a") is True
+
+    hosts = [f"host-{index:04d}" for index in range(500)]
+    assert [tracker.record_failure(host) for host in hosts] == [1] * len(hosts)
+    assert [tracker.failures(host) for host in hosts] == [1] * len(hosts)
+    assert not any(tracker.is_revoked(host) for host in hosts)
+
+    for host in hosts:
+        tracker.reset(host)
+    assert [tracker.failures(host) for host in hosts] == [0] * len(hosts)
+    assert tracker.is_revoked("host-a") is True
 
 
 def test_hosts_are_counted_independently() -> None:

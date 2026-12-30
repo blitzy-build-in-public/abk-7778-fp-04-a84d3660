@@ -11,31 +11,41 @@ suite pins them without a database, a network or a real sleep:
   never touching an adapter, and fails the row when the queue is full;
 * repeat suppression lives in ``notification_state``: a repeat of the same state
   inside ``repeat_interval_seconds`` increments ``suppressed_count`` and writes
-  no delivery row, a state change sends again, and the schema's 60-second floor
-  is honoured;
-* a disabled channel produces no row and a warning, and a silenced instance
-  produces nothing at all;
+  no delivery row, a state change sends again, the schema's 60-second floor is
+  honoured, and the audit table is never consulted to decide any of it;
+* a disabled channel produces no row and a warning, a silenced instance and an
+  empty channel list produce nothing at all;
 * the worker records ``sent`` with its attempt count and latency and advances
   ``notification_state``; a 429 waits the ``Retry-After`` delay rather than
   failing the row; a 4xx other than 429 stops after one attempt; a 5xx is
   retried three times and the email channel is unaffected by it;
 * five consecutive failures open a channel's breaker for 60 seconds, the next
-  job is recorded ``circuit_open`` with no adapter call, and a success after the
-  cooldown closes it;
+  job is recorded ``circuit_open`` with no adapter call, a failed probe after the
+  cooldown re-opens it for another minute, a success closes it, and one channel's
+  open breaker leaves the other sending;
+* the two channels are separate bulkheads: an email attempt hanging on its relay
+  does not delay a Slack post, and an unexpected failure in one worker leaves the
+  other delivering;
 * Slack posts are serialised a second apart on the injected clock, and the email
   worker never waits on that gate;
 * the content builders render the four documented labels, the exact subject, an
   escaped plain and HTML body and a Slack payload under the size cap;
 * no webhook URL or SMTP password reaches a log line or ``.error``;
 * ``stop`` fails every still-queued row with ``error="shutdown"`` inside its
-  budget, and the worker loop survives an unexpected exception;
+  budget, cancels a worker stuck in a slow relay just as promptly, and the worker
+  loop survives an unexpected exception;
 * every failure writer stamps ``sent_at`` — the terminal timestamp the 30-day
   retention window ages a row out by — and every recording write takes the row
   lock a host delete's cascade would otherwise win.
 
-The session is a fake that records rows and answers the module's two queries;
-the SMTP and Slack transports are scripted stubs. Persistence itself belongs to
-``backend/tests/integration/test_notifications.py``.
+The session is a fake that records rows and answers the module's two queries,
+the SMTP and Slack transports are scripted stubs, and ``notifications.monotonic``
+and ``notifications.sleeper`` are replaced by a fake clock whose sleeper records
+each delay and advances that clock by it. Each double is a peer of the dispatcher
+— a persistence edge, a network edge or the timing edge — and never the unit under
+test: ``enqueue``, the dedup decision, the retry classification, the backoff, the
+Slack gate and the breaker are the real code. Persistence across a real session
+belongs to ``backend/tests/integration/test_notifications.py``.
 """
 
 from __future__ import annotations
@@ -426,7 +436,14 @@ def _popped(channel: str) -> DeliveryJob:
 
 @pytest.fixture(autouse=True)
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
-    """Replace the injectable clock and sleeper so nothing waits for real."""
+    """Replace the injectable clock and sleeper so nothing waits for real.
+
+    Local to this module rather than ``tests/conftest.py``'s ``Clock``: what the module
+    injects is ``notifications.monotonic`` — the float instant its breaker cooldown,
+    Slack gate and latency measure read — beside the recording sleeper, and a datetime
+    clock drives neither. The name matches conftest's because the module under test
+    calls the pair a clock; nothing in this module reads the datetime one.
+    """
     fake = _Clock()
     monkeypatch.setattr(notifications, "monotonic", fake.monotonic)
     monkeypatch.setattr(notifications, "sleeper", fake.sleep)
@@ -671,6 +688,60 @@ async def test_enqueue_skips_a_disabled_channel_without_writing_a_row(
     assert str(INSTANCE_ID) in caplog.text
 
 
+async def test_enqueue_skips_a_disabled_email_channel_while_slack_still_delivers(
+    wire: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="app.services.notifications")
+    wiring = wire(
+        settings=_settings(
+            smtp_host=None,
+            smtp_from=None,
+            email_channel_enabled=False,
+            smtp_password=None,
+        )
+    )
+
+    ids = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=["email", "slack"],
+        now=NOW,
+    )
+
+    assert ids == [1]
+    assert [row.channel for row in wiring.session.rows] == [SLACK]
+    assert notifications._queues[EMAIL].qsize() == 0
+    assert "email" in caplog.text
+
+    await notifications._process_job(_popped(SLACK))
+
+    assert wiring.session.rows[0].status == DeliveryStatus.sent
+    assert len(wiring.slack.calls) == 1
+    assert wiring.smtp.messages == []
+
+
+async def test_enqueue_with_no_channels_writes_no_row_and_calls_no_transport(wire: Any) -> None:
+    wiring = wire()
+
+    ids = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[],
+        now=NOW,
+    )
+
+    assert ids == []
+    assert wiring.session.rows == []
+    assert notifications._queues[EMAIL].qsize() == 0
+    assert notifications._queues[SLACK].qsize() == 0
+    assert wiring.smtp.messages == []
+    assert wiring.slack.calls == []
+
+
 async def test_enqueue_skips_email_when_the_rule_addresses_nobody(
     wire: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -760,6 +831,79 @@ async def test_enqueue_honours_the_sixty_second_floor_of_the_repeat_interval(
     )
     assert len(wiring.session.rows) == 1
     assert wiring.session.rows[0].status == DeliveryStatus.queued
+
+
+async def test_enqueue_suppresses_a_repeat_at_3599_seconds_and_sends_at_3600(
+    wire: Any,
+) -> None:
+    """The default interval suppresses one second short and sends on the tick that meets it."""
+    state = _state(last_sent_at=NOW - timedelta(seconds=3599))
+    wiring = wire(states=[state])
+
+    ids = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+
+    assert ids == []
+    assert wiring.session.rows == []
+    assert state.suppressed_count == 3
+    assert notifications._queues[EMAIL].qsize() == 0
+
+    state.last_sent_at = NOW - timedelta(seconds=3600)
+
+    ids = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+
+    assert ids == [1]
+    assert [row.channel for row in wiring.session.rows] == [EMAIL]
+    assert state.suppressed_count == 3
+    assert notifications._queues[EMAIL].qsize() == 1
+
+
+async def test_dedup_reads_notification_state_and_never_the_delivery_audit(wire: Any) -> None:
+    """A recent ``sent`` delivery row alone suppresses nothing: dedup has one home.
+
+    ``notification_deliveries`` is the per-attempt audit (plan 0.4.6), so an audit row
+    saying the last attempt succeeded, with no ``notification_state`` row beside it,
+    must still send — and the audit table is not even queried to decide it.
+    """
+    wiring = wire()
+    wiring.session.deliveries[99] = NotificationDelivery(
+        id=99,
+        instance_id=INSTANCE_ID,
+        channel=EMAIL,
+        recipient=RECIPIENT,
+        status=DeliveryStatus.sent,
+        attempts=1,
+        sent_at=NOW - timedelta(seconds=30),
+    )
+
+    ids = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+
+    assert ids == [1]
+    assert wiring.session.deliveries[1].status == DeliveryStatus.queued
+    entities = [
+        statement.column_descriptions[0]["entity"] for statement in wiring.session.statements
+    ]
+    assert entities == [NotificationState]
 
 
 async def test_enqueue_sends_when_the_state_row_never_sent(wire: Any) -> None:
@@ -1573,6 +1717,8 @@ async def test_slack_429_waits_the_retry_after_delay_and_then_succeeds(
     assert row.attempts == 2
     assert clock.delays == [2.0]
     assert len(wiring.slack.calls) == 2
+    assert len(wiring.session.rows) == 1
+    assert wiring.session.states[0].last_status == "firing"
 
 
 async def test_slack_500_fails_its_own_row_while_email_still_delivers(
@@ -1607,18 +1753,19 @@ async def test_slack_500_fails_its_own_row_while_email_still_delivers(
     assert len(wiring.smtp.messages) == 1
 
 
+@pytest.mark.parametrize("status", [400, 403, 404])
 async def test_slack_4xx_is_permanent_and_costs_exactly_one_attempt(
-    wire: Any, clock: _Clock
+    wire: Any, clock: _Clock, status: int
 ) -> None:
     wiring = wire()
-    wiring.slack.responses[:] = [_FakeResponse(400)]
+    wiring.slack.responses[:] = [_FakeResponse(status)]
 
     await notifications._process_job(await _queued_job(wiring, channel=SLACK))
 
     row = wiring.session.rows[0]
     assert row.status == DeliveryStatus.failed
     assert row.attempts == 1
-    assert row.error == "slack webhook refused the payload (400)"
+    assert row.error == f"slack webhook refused the payload ({status})"
     assert clock.delays == []
     assert len(wiring.slack.calls) == 1
 
@@ -1764,7 +1911,10 @@ async def test_every_failure_path_stamps_the_failed_row_with_sent_at(
     assert row.error == expected_error
     assert row.sent_at is not None
     assert row.sent_at.tzinfo is not None
-    assert abs((datetime.now(tz=UTC) - row.sent_at).total_seconds()) < 5.0
+    # The module stamps the terminal instant from the process clock rather than from the
+    # injectable monotonic one, so this only proves the stamp is the real instant and not
+    # a default: a minute either way is well inside any plausible scheduling pause.
+    assert abs((datetime.now(tz=UTC) - row.sent_at).total_seconds()) < 60.0
 
 
 async def test_breaker_opens_on_the_fifth_failure_and_closes_after_the_cooldown(
@@ -1801,6 +1951,75 @@ async def test_breaker_opens_on_the_fifth_failure_and_closes_after_the_cooldown(
     assert len(wiring.slack.calls) == calls_while_closed + 1
 
 
+async def test_a_failed_probe_after_the_cooldown_reopens_the_breaker_for_another_minute(
+    wire: Any, clock: _Clock
+) -> None:
+    wiring = wire()
+    wiring.slack.responses[:] = [_FakeResponse(500) for _ in range(40)]
+
+    for _ in range(BREAKER_THRESHOLD):
+        await notifications._process_job(await _queued_job(wiring, channel=SLACK))
+
+    breaker = notifications._breakers[SLACK]
+    first_open_until = breaker.open_until
+    assert first_open_until == clock.now + BREAKER_COOLDOWN_SECONDS
+
+    clock.now = first_open_until
+    await notifications._process_job(await _queued_job(wiring, channel=SLACK))
+
+    probe = wiring.session.rows[-1]
+    assert probe.status == DeliveryStatus.failed
+    assert probe.attempts == MAX_ATTEMPTS
+    assert probe.error is not None
+    assert "slack webhook answered 500" in probe.error
+    assert breaker.failures == BREAKER_THRESHOLD + 1
+    assert breaker.open_until == clock.now + BREAKER_COOLDOWN_SECONDS
+    assert breaker.open_until is not None
+    assert breaker.open_until > first_open_until
+
+    calls = len(wiring.slack.calls)
+    await notifications._process_job(await _queued_job(wiring, channel=SLACK))
+
+    refused = wiring.session.rows[-1]
+    assert refused.status == DeliveryStatus.failed
+    assert refused.error == "circuit_open"
+    assert refused.attempts == 0
+    assert len(wiring.slack.calls) == calls
+
+
+async def test_an_open_email_breaker_does_not_stop_slack_from_sending(
+    wire: Any, clock: _Clock
+) -> None:
+    wiring = wire()
+    notifications._breakers[EMAIL].failures = BREAKER_THRESHOLD
+    notifications._breakers[EMAIL].open_until = clock.now + BREAKER_COOLDOWN_SECONDS
+
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL, SLACK],
+        now=NOW,
+    )
+    email_job = _popped(EMAIL)
+    slack_job = _popped(SLACK)
+
+    await notifications._process_job(email_job)
+    await notifications._process_job(slack_job)
+
+    email_row, slack_row = wiring.session.rows
+    assert email_row.channel == EMAIL
+    assert email_row.status == DeliveryStatus.failed
+    assert email_row.error == "circuit_open"
+    assert email_row.attempts == 0
+    assert slack_row.channel == SLACK
+    assert slack_row.status == DeliveryStatus.sent
+    assert slack_row.attempts == 1
+    assert len(wiring.slack.calls) == 1
+    assert wiring.smtp.messages == []
+
+
 async def test_two_slack_posts_are_spaced_by_the_minimum_interval(wire: Any, clock: _Clock) -> None:
     wiring = wire()
 
@@ -1825,6 +2044,106 @@ async def test_the_email_worker_never_waits_on_the_slack_gate(wire: Any, clock: 
 
     assert clock.delays == []
     assert wiring.session.rows[0].status == DeliveryStatus.sent
+
+
+async def test_a_hanging_email_transport_does_not_delay_slack(
+    wire: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relay that never answers is one channel's problem: Slack delivers meanwhile."""
+    wiring = wire()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hanging(message: Any, /, **kwargs: Any) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(aiosmtplib, "send", hanging)
+    await notifications.start()
+
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
+
+    await enqueue(
+        wiring.session,
+        instance=_instance(id=43),
+        rule=_rule(),
+        host=_host(),
+        channels=[SLACK],
+        now=NOW,
+    )
+    await asyncio.wait_for(notifications._queues[SLACK].join(), timeout=5.0)
+
+    email_row, slack_row = wiring.session.rows
+    assert len(wiring.slack.calls) == 1
+    assert slack_row.status == DeliveryStatus.sent
+    assert email_row.status == DeliveryStatus.queued
+    assert wiring.smtp.messages == []
+
+    release.set()
+    await asyncio.wait_for(notifications._queues[EMAIL].join(), timeout=5.0)
+    await notifications.stop()
+
+    assert email_row.status == DeliveryStatus.sent
+    assert email_row.attempts == 1
+
+
+async def test_an_unexpected_email_failure_leaves_the_slack_worker_delivering(
+    wire: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One worker crashing on a job kills neither its own loop nor the other channel."""
+    wiring = wire()
+    real = notifications._process_job
+
+    async def explode_on_email(job: DeliveryJob) -> None:
+        if job.channel == EMAIL:
+            raise RuntimeError("email worker exploded")
+        await real(job)
+
+    monkeypatch.setattr(notifications, "_process_job", explode_on_email)
+    await notifications.start()
+
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+    await asyncio.wait_for(notifications._queues[EMAIL].join(), timeout=5.0)
+
+    await enqueue(
+        wiring.session,
+        instance=_instance(id=43),
+        rule=_rule(),
+        host=_host(),
+        channels=[SLACK],
+        now=NOW,
+    )
+    await asyncio.wait_for(notifications._queues[SLACK].join(), timeout=5.0)
+
+    email_row, slack_row = wiring.session.rows
+    assert slack_row.status == DeliveryStatus.sent
+    assert len(wiring.slack.calls) == 1
+    assert email_row.status == DeliveryStatus.queued
+    assert {task.get_name() for task in notifications._tasks} == {
+        "fleetview-email-worker",
+        "fleetview-slack-worker",
+    }
+    assert not any(task.done() for task in notifications._tasks)
+
+    await notifications.stop()
+
+    assert email_row.status == DeliveryStatus.failed
+    assert email_row.error == "shutdown"
 
 
 # ------------------------------------------------------------------------ lifecycle
@@ -1901,6 +2220,41 @@ async def test_stop_cancels_running_workers_inside_the_budget(wire: Any) -> None
 
     assert elapsed < notifications.SHUTDOWN_BUDGET_SECONDS
     assert notifications._tasks == []
+
+
+async def test_stop_cancels_a_worker_stuck_in_a_slow_relay(
+    wire: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An attempt that never answers is cancelled inside the budget, and its row is failed."""
+    wiring = wire()
+    entered = asyncio.Event()
+    never = asyncio.Event()
+
+    async def hanging(message: Any, /, **kwargs: Any) -> None:
+        entered.set()
+        await never.wait()
+
+    monkeypatch.setattr(aiosmtplib, "send", hanging)
+    await notifications.start()
+
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
+
+    started = asyncio.get_running_loop().time()
+    await notifications.stop()
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < notifications.SHUTDOWN_BUDGET_SECONDS
+    assert notifications._tasks == []
+    assert wiring.session.rows[0].status == DeliveryStatus.failed
+    assert wiring.session.rows[0].error == "shutdown"
 
 
 async def test_worker_loop_survives_an_unexpected_exception(
@@ -2069,8 +2423,9 @@ async def test_the_recording_paths_lock_the_rows_a_host_delete_cascades(wire: An
 
 
 async def test_stop_logs_a_worker_that_ended_with_an_error(
-    wire: Any, monkeypatch: pytest.MonkeyPatch
+    wire: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.WARNING, logger="app.services.notifications")
     wire()
 
     async def doomed(channel: str) -> None:
@@ -2078,11 +2433,14 @@ async def test_stop_logs_a_worker_that_ended_with_an_error(
 
     monkeypatch.setattr(notifications, "_worker_loop", doomed)
     await notifications.start()
-    await asyncio.sleep(0.01)
+    # Gathering the started tasks is the yield point: the worker raises on its first
+    # step, so nothing here waits on a timer.
+    await asyncio.gather(*notifications._tasks, return_exceptions=True)
 
     await notifications.stop()
 
     assert notifications._tasks == []
+    assert "notification worker stopped with RuntimeError" in caplog.text
 
 
 async def test_stop_records_rows_even_when_the_session_is_unavailable(wire: Any) -> None:

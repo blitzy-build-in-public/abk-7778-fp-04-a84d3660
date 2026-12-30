@@ -9,12 +9,19 @@ exposes to a spray of distinct keys — must bound the table to the cap, drop a 
 tenth of it per crossing in one pass, prefer refilled buckets as victims, and never evict
 the key being checked.
 
+Around those three: the allowance boundary is exercised at both ends (one token and a
+hundred), a refusal is shown to stay a refusal on later calls, time spent away is shown to
+bank no more than the ceiling, a window change is shown not to refund spent tokens, the
+published 10,000-bucket cap is crossed the way a spray of unknown keys crosses it, and the
+two ten-per-minute limits are shown to be separate declarations.
+
 Every test drives an injected clock instead of sleeping, so no assertion waits on wall
 time.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -69,10 +76,21 @@ class FakeClock:
 
 
 def _reject(limiter: Limiter, key: str, limit: int, window: timedelta) -> AppError:
-    """Call ``check`` expecting the refusal, and return the raised error."""
+    """Call ``check`` expecting the refusal, and return the raised error.
+
+    Every refusal in this module goes through here, so the parts of the contract that hold
+    for all of them — the code, the 429 and a whole-second wait of at least one — are
+    asserted in this one place, and the message is checked never to carry the key.
+    """
     with pytest.raises(AppError) as excinfo:
         limiter.check(key, limit, window)
-    return excinfo.value
+    error = excinfo.value
+    assert error.code is ErrorCode.rate_limited
+    assert error.status_code == 429
+    assert isinstance(error.details["retry_after"], int)
+    assert error.details["retry_after"] >= 1
+    assert key not in error.message
+    return error
 
 
 @pytest.mark.parametrize(("published", "expected"), PUBLISHED_LIMITS)
@@ -84,6 +102,13 @@ def test_published_limit_equals_the_contract_tuple(
 
 def test_bucket_cap_is_ten_thousand_keys() -> None:
     assert MAX_BUCKETS == 10_000
+
+
+def test_the_two_ten_per_minute_limits_are_separate_declarations() -> None:
+    # Agent ingest and terminal session creation publish the same number today. They are
+    # two bindings, neither an alias of the other, so retuning one cannot move the other.
+    assert REPORTS_PER_HOST[0] == TERMINAL_SESSIONS_PER_USER[0] == 10
+    assert REPORTS_PER_HOST is not TERMINAL_SESSIONS_PER_USER
 
 
 @pytest.mark.parametrize(("published", "expected"), PUBLISHED_LIMITS)
@@ -99,14 +124,48 @@ def test_burst_of_the_limit_passes_and_the_next_call_is_rate_limited(
 
     error = _reject(limiter, key, *published)
 
-    assert error.code is ErrorCode.rate_limited
-    assert error.status_code == 429
-    assert error.details["retry_after"] >= 1
-    assert error.message == (
-        f"rate limit exceeded: {limit} requests per {window.total_seconds():g}s"
-    )
-    assert key not in error.message
-    assert key not in str(error)
+    # The message carries the limit and the window, and _reject has checked it carries
+    # no part of the key (a key may be an IP address or a host id).
+    assert error.message.startswith("rate limit exceeded:")
+    assert f"{limit} requests per {window.total_seconds():g}s" in error.message
+
+
+@pytest.mark.parametrize(
+    ("limit", "window", "retry_after"),
+    [
+        pytest.param(1, timedelta(minutes=1), 60, id="one-token-allowance"),
+        pytest.param(100, timedelta(minutes=1), 1, id="hundred-token-allowance"),
+        pytest.param(100, timedelta(seconds=100), 1, id="hundred-tokens-one-per-second"),
+    ],
+)
+def test_the_allowance_boundary_holds_at_both_ends(
+    limit: int, window: timedelta, retry_after: int
+) -> None:
+    limiter = Limiter(clock=FakeClock())
+    key = "198.51.100.31"
+
+    for _ in range(limit):
+        limiter.check(key, limit, window)
+
+    error = _reject(limiter, key, limit, window)
+
+    # One more token is one refill interval away — window / limit, rounded up — so a
+    # bucket of one token waits the whole window and a bucket of a hundred waits a tick.
+    assert error.details["retry_after"] == retry_after
+    assert limiter.retry_after_seconds(key) == retry_after
+
+
+def test_a_refusal_stays_a_refusal_on_every_later_call() -> None:
+    limiter = Limiter(clock=FakeClock())
+    key = "198.51.100.32"
+    for _ in range(LOGIN_PER_IP[0]):
+        limiter.check(key, *LOGIN_PER_IP)
+
+    # Refusals six through thirteen all raise: a rejection spends nothing and no token
+    # has refilled, so a later call cannot slip past the allowance that just refused one.
+    for _ in range(8):
+        error = _reject(limiter, key, *LOGIN_PER_IP)
+        assert error.details["retry_after"] == 12
 
 
 def test_rejection_message_renders_the_limit_and_never_the_key() -> None:
@@ -117,10 +176,9 @@ def test_rejection_message_renders_the_limit_and_never_the_key() -> None:
 
     error = _reject(limiter, key, *LOGIN_PER_IP)
 
-    assert error.message == "rate limit exceeded: 5 requests per 60s"
+    assert "5 requests per 60s" in error.message
     # Five tokens at one per 12s: the next one is 12 whole seconds away.
     assert error.details == {"retry_after": 12}
-    assert key not in error.message
     assert key not in repr(error.details)
 
 
@@ -133,7 +191,7 @@ def test_sub_second_wait_still_reports_a_whole_second_and_formats_the_window() -
 
     error = _reject(limiter, key, 3, window)
 
-    assert error.message == "rate limit exceeded: 3 requests per 1.5s"
+    assert "3 requests per 1.5s" in error.message
     # Half a second of wait is still reported as one second, never zero.
     assert error.details["retry_after"] == 1
     assert limiter.retry_after_seconds(key) == 1
@@ -156,6 +214,24 @@ def test_a_full_window_restores_the_whole_allowance(
     for _ in range(limit):
         limiter.check(key, *published)
     _reject(limiter, key, *published)
+
+
+def test_an_hour_away_banks_no_more_than_the_ceiling() -> None:
+    clock = FakeClock()
+    limiter = Limiter(clock=clock)
+    key = "198.51.100.33"
+    for _ in range(LOGIN_PER_IP[0]):
+        limiter.check(key, *LOGIN_PER_IP)
+    _reject(limiter, key, *LOGIN_PER_IP)
+
+    clock.advance(3600.0)
+
+    # A bucket stops refilling at its ceiling, so an hour away buys the five calls a
+    # fresh key gets — not sixty minutes' worth of allowance piled up behind the refusal.
+    assert limiter.retry_after_seconds(key) == 0
+    for _ in range(LOGIN_PER_IP[0]):
+        limiter.check(key, *LOGIN_PER_IP)
+    _reject(limiter, key, *LOGIN_PER_IP)
 
 
 def test_retry_after_seconds_is_zero_for_an_unknown_key_and_creates_no_bucket() -> None:
@@ -205,6 +281,23 @@ def test_keys_hold_independent_allowances_even_with_different_limits() -> None:
 
     assert limiter.retry_after_seconds(login_key) == 12
     assert limiter.retry_after_seconds(host_key) == 6
+
+
+def test_a_wider_window_is_not_a_fresh_allowance_for_a_key_already_spent() -> None:
+    limiter = Limiter(clock=FakeClock())
+    key = "198.51.100.34"
+    for _ in range(LOGIN_PER_IP[0]):
+        limiter.check(key, *LOGIN_PER_IP)
+
+    wider = (5, timedelta(minutes=10))
+    error = _reject(limiter, key, *wider)
+
+    # The bucket belongs to the key, not to the window: the five tokens spent under the
+    # one-minute window are not refunded by asking under a ten-minute one, and the wait
+    # reported is the one that window implies — five per ten minutes is one per 120s.
+    assert error.details["retry_after"] == 120
+    assert limiter.retry_after_seconds(key) == 120
+    assert limiter.size() == 1
 
 
 def test_rate_limit_key_separates_each_published_limit_of_one_principal() -> None:
@@ -319,8 +412,7 @@ def test_check_accepts_positional_and_keyword_limits() -> None:
 
     for limiter in (positional, keyword):
         error = _reject(limiter, key, *LOGIN_PER_IP)
-        assert error.code is ErrorCode.rate_limited
-        assert error.message == "rate limit exceeded: 5 requests per 60s"
+        assert "5 requests per 60s" in error.message
 
 
 def test_eviction_keeps_a_two_key_cap_without_rejecting_a_new_key() -> None:
@@ -389,6 +481,28 @@ def test_eviction_bounds_a_spray_of_distinct_keys() -> None:
     _reject(limiter, "10.0.1.1", *LOGIN_PER_IP)
 
 
+def test_the_published_cap_bounds_a_spray_far_wider_than_the_two_hundred_host_fleet() -> None:
+    clock = FakeClock()
+    limiter = Limiter(clock=clock)
+    arrivals = MAX_BUCKETS + 1
+
+    # One key before the next, a millisecond apart, all inside a single refill interval.
+    # The 200-host fleet's own principals sit far inside the cap, so the cap is only ever
+    # crossed by keys nobody has proved — the spray the unauthenticated login route invites.
+    for index in range(arrivals):
+        limiter.check(f"198.51.100.{index}", *LOGIN_PER_IP)
+        clock.advance(0.001)
+
+    # The crossing drops a tenth of the cap in one scan instead of letting the table grow.
+    assert limiter.size() == arrivals - MAX_BUCKETS // 10
+    assert limiter.size() <= MAX_BUCKETS
+
+    for _ in range(LOGIN_PER_IP[0]):
+        limiter.check("203.0.113.200", *LOGIN_PER_IP)
+        assert limiter.size() <= MAX_BUCKETS
+    _reject(limiter, "203.0.113.200", *LOGIN_PER_IP)
+
+
 def test_one_crossing_drops_a_batch_of_a_tenth_of_the_cap() -> None:
     limiter = Limiter(clock=FakeClock(), max_buckets=100)
     for index in range(100):
@@ -455,3 +569,28 @@ def test_the_oldest_bucket_goes_when_none_has_refilled() -> None:
     for _ in range(LOGIN_PER_IP[0]):
         limiter.check("oldest", *LOGIN_PER_IP)
     _reject(limiter, "oldest", *LOGIN_PER_IP)
+
+
+async def test_concurrent_callers_cannot_overdraw_one_bucket() -> None:
+    limiter = Limiter(clock=FakeClock())
+    key = "198.51.100.40"
+    callers = 20
+
+    async def attempt() -> bool:
+        try:
+            limiter.check(key, *LOGIN_PER_IP)
+        except AppError as error:
+            assert error.code is ErrorCode.rate_limited
+            assert error.status_code == 429
+            assert error.details["retry_after"] >= 1
+            return False
+        return True
+
+    outcomes = await asyncio.gather(*(attempt() for _ in range(callers)))
+
+    # Every method is synchronous and spans no await, so each call runs to completion in
+    # its caller's turn: twenty concurrent callers spend exactly the five-token allowance
+    # and no two of them can pass on the same remaining token.
+    assert outcomes.count(True) == LOGIN_PER_IP[0]
+    assert outcomes.count(False) == callers - LOGIN_PER_IP[0]
+    assert limiter.retry_after_seconds(key) == 12

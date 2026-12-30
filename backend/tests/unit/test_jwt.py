@@ -31,6 +31,10 @@ never through the environment: ``_secret`` reads it per call, and a test proves 
 repointing the stub at a second key and watching a live token stop verifying. ``create_*``
 tests inject ``now``; the one call that exercises the default path only asserts the lifetimes,
 never a wall-clock value. Nothing here touches a database, a network or a sleep.
+
+The scheme boundary of AAP 0.3.2 is asserted here too: this module carries no host-token
+helper and :func:`decode_token` is not ``app.security.tokens.verify_agent_token``, so a
+dashboard session and an agent token are never checked by the same code.
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ import pytest
 from app.schemas.common import AppError, ErrorCode
 from app.schemas.users import ROLES as ROLE_VOCABULARY
 from app.security import jwt as jwt_module
+from app.security import tokens
 from app.security.jwt import (
     ACCESS_TTL,
     ALGORITHM,
@@ -258,6 +263,29 @@ def test_the_lifetimes_and_algorithm_are_the_published_contract() -> None:
     assert set(REFRESH_COOKIE_NAME) <= frozenset(string.ascii_letters + string.digits + "_-")
 
 
+# -------------------------------------------------------------------- scheme separation
+
+
+def test_the_session_and_agent_schemes_share_no_verifier_or_helper() -> None:
+    """AAP 0.3.2: agent tokens and dashboard sessions are separate authentication schemes.
+
+    The agent side — that ``app.security.tokens`` can mint and verify nothing a session can
+    present — is owned by ``test_tokens.py``. This asserts the other direction: the dashboard
+    module carries no host-token helper, and the two verifiers are distinct callables, so a
+    credential minted by one scheme is never checked by the other's code.
+    """
+    for name in (
+        "AGENT_TOKEN_BYTES",
+        "AgentAuthFailureTracker",
+        "auth_failures",
+        "mint_agent_token",
+        "verify_agent_token",
+    ):
+        assert not hasattr(jwt_module, name), name
+        assert name not in jwt_module.__all__, name
+    assert decode_token is not tokens.verify_agent_token
+
+
 # ------------------------------------------------------------------ create_access_token
 
 
@@ -423,6 +451,30 @@ def test_decode_token_accepts_the_largest_bigint_user_id() -> None:
 @pytest.mark.parametrize("token", MALFORMED_TOKENS)
 def test_decode_token_refuses_a_string_that_is_not_a_token(token: str) -> None:
     _assert_refused(token, INVALID_MESSAGE)
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        pytest.param(None, id="none"),
+        pytest.param(7, id="integer"),
+        pytest.param(3.5, id="float"),
+        pytest.param(True, id="boolean"),
+        pytest.param(b"bytes-not-a-token", id="bytes"),
+        pytest.param(["a", "b", "c"], id="list"),
+        pytest.param({"sub": "7"}, id="mapping"),
+    ],
+)
+def test_decode_token_refuses_an_input_that_is_not_a_string(token: object) -> None:
+    # A caller forwarding an unset header value reaches here with None; whatever the type,
+    # the module answers its one 401 refusal instead of letting a TypeError escape as a 500.
+    with pytest.raises(AppError) as excinfo:
+        decode_token(token)  # type: ignore[arg-type]
+
+    error = excinfo.value
+    assert error.code is ErrorCode.unauthorized
+    assert error.status_code == 401
+    assert error.message == INVALID_MESSAGE
 
 
 def test_decode_token_refuses_a_token_whose_signature_does_not_match() -> None:
@@ -621,5 +673,21 @@ def test_parse_refresh_cookie_refuses_a_malformed_value(value: str) -> None:
         assert value not in error.message
 
 
-def test_parse_refresh_cookie_accepts_the_largest_bigint_session_id() -> None:
-    assert parse_refresh_cookie(f"{MAX_BIGINT}.abc") == (MAX_BIGINT, "abc")
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param("7.abc", (7, "abc"), id="single-digit-id"),
+        pytest.param("1.abc", (1, "abc"), id="smallest-positive-id"),
+        pytest.param("42.abc", (42, "abc"), id="multi-digit-id"),
+        pytest.param(f"{MAX_BIGINT}.abc", (MAX_BIGINT, "abc"), id="largest-bigint-id"),
+        pytest.param(
+            f"7.{'a' * REFRESH_SECRET_LENGTH}",
+            (7, "a" * REFRESH_SECRET_LENGTH),
+            id="full-length-secret",
+        ),
+    ],
+)
+def test_parse_refresh_cookie_accepts_a_well_formed_value(
+    value: str, expected: tuple[int, str]
+) -> None:
+    assert parse_refresh_cookie(value) == expected

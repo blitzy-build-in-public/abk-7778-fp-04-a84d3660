@@ -24,6 +24,10 @@ Plan 0.4.6 is the requirement each section pins:
   resolved machine, and the notification the firing and the resolution hand over.
 * **sweep** — the 15-second safety net: re-judging stored values without counting a
   breach, skipping silent and in-flight hosts, and committing each batch.
+* **the synthetic host_down alert** — the system-owned ``host.alive`` rule: created on first
+  use, opened once per outage at the backdated threshold instant, resolved with the
+  resolution announced only when a firing was, and skipped by both the metric evaluation
+  and the sweep, which leaves the liveness worker as the rule's only writer.
 * **operator actions** — acknowledge, resolve and silence with their error contract.
 * **rule CRUD and alert reads** — the rule, override and alert reads the routers call,
   with the wire shapes they return.
@@ -231,7 +235,13 @@ class _Session:
 
 @dataclass(frozen=True)
 class _Queued:
-    """One delivery the engine handed to the notification dispatcher."""
+    """One delivery the engine handed to the notification dispatcher.
+
+    ``flushed`` is the session's flush count at the moment of the call: the
+    dispatcher hands a job to its channel queue only once the transaction that
+    wrote the delivery rows commits, so a test reads the ordering of the flush and
+    the enqueue straight off this number.
+    """
 
     instance: AlertInstance
     rule: Any
@@ -240,6 +250,7 @@ class _Queued:
     event_type: str
     value: float | None
     now: datetime | None
+    flushed: int
 
 
 class _Outbox:
@@ -269,6 +280,7 @@ class _Outbox:
                 event_type=event_type,
                 value=value,
                 now=now,
+                flushed=int(getattr(session, "flushes", 0)),
             )
         )
         return []
@@ -1446,6 +1458,23 @@ async def test_evaluate_report_skips_a_rule_that_observes_no_target() -> None:
     assert session.added == []
 
 
+async def test_evaluate_report_skips_the_system_owned_host_down_rule() -> None:
+    """No report observes ``host.alive``: only ``host_down``/``host_up`` judge that rule."""
+    host_down_rule = _host_down_rule(
+        id=9, overrides=[_override(rule_id=9, enabled=True, target="nginx.service")]
+    )
+    rule = _rule()
+    session = _Session(_rows(host_down_rule, rule), _rows(), _rows())
+    transitions = await alerting.evaluate_report(
+        _host(), _report(usage_idle=5.0), session=session, now=NOW
+    )
+    # The override is never consulted: the skip sits before the override is resolved, so
+    # no per-host override can switch a host's outage alert on or off.
+    assert transitions == [Transition(1, HOST_ID, RULE_ID, "", None, PENDING, None, 95.0)]
+    assert [row.rule_id for row in session.added_of(AlertRuleState)] == [RULE_ID]
+    assert [row.rule_id for row in session.added_of(AlertInstance)] == [RULE_ID]
+
+
 async def test_evaluate_report_judges_the_union_of_observed_stored_and_open_targets(
     outbox: _Outbox,
 ) -> None:
@@ -1648,6 +1677,199 @@ async def test_sweep_releases_its_claims_and_commits_nothing_when_a_batch_fails(
         await alerting.sweep(session, now=NOW)
     assert alerting._in_flight == set()
     assert session.commits == 0
+
+
+async def test_sweep_skips_the_system_owned_host_down_rule() -> None:
+    """The liveness worker owns ``host.alive`` instances; the sweep only reads the state."""
+    state = _state(rule_id=9, breach_count=1, state=PENDING, last_value=None, last_evaluated_at=NOW)
+    session = _Session(_rows(_host()), _rows(_host_down_rule(id=9)), _rows(state), _rows())
+    assert await alerting.sweep(session, now=NOW) == []
+    assert (state.breach_count, state.state, state.last_value) == (1, PENDING, None)
+    assert session.added == []
+    assert session.flushes == 1
+    assert session.commits == 1
+
+
+# ----------------------------------------------------------- synthetic host_down alert
+
+
+async def test_get_or_create_host_down_rule_returns_the_stored_system_rule() -> None:
+    stored = _host_down_rule()
+    session = _Session(_rows(stored))
+    found = await alerting.get_or_create_host_down_rule(session)
+    assert found is stored
+    assert session.added == []
+    assert session.flushes == 0
+    assert session.commits == 0
+    # The rule is found by its liveness metric, the identity no request body may name.
+    assert "alert_rules.metric = 'host.alive'" in session.sqls[0]
+
+
+async def test_get_or_create_host_down_rule_creates_the_rule_with_the_documented_defaults() -> None:
+    session = _Session(_rows())
+    created = await alerting.get_or_create_host_down_rule(session)
+    assert session.added == [created]
+    assert session.flushes == 1
+    assert session.commits == 0
+    assert created.id == 1
+    assert (
+        created.name,
+        created.metric,
+        created.comparison,
+        created.threshold,
+        created.unit,
+        created.target,
+        created.consecutive_breaches,
+        created.severity,
+        created.repeat_interval_seconds,
+        created.enabled,
+    ) == ("Host down", "host.alive", "absent", None, "", "", 1, "critical", 3600, True)
+    assert list(created.channels) == ["email", "slack"]
+    assert created.channel_config == {"recipients": list(alerting.HOST_DOWN_RECIPIENTS)}
+
+
+async def test_host_down_opens_a_firing_instance_backdated_to_the_threshold_instant(
+    outbox: _Outbox, published: list[_Published]
+) -> None:
+    opened_at = NOW - timedelta(seconds=90)
+    session = _Session(_rows(_host_down_rule()), _rows())
+    taken = await alerting.host_down(session, _host(), opened_at=opened_at, now=NOW)
+    assert taken == Transition(1, HOST_ID, RULE_ID, "", None, FIRING, EVENT_FIRING, None)
+    opener = session.added_of(AlertInstance)
+    assert [(row.state, row.target, row.severity, row.started_at) for row in opener] == [
+        (FIRING, "", "critical", opened_at)
+    ]
+    # The incident starts at the backdated threshold instant; the event records when the
+    # sweep decided it (plan 0.4.6, 0.10.2 row 9).
+    assert [
+        (event.instance_id, event.event_type, event.value, event.actor, event.created_at)
+        for event in session.added_of(AlertEvent)
+    ] == [(1, EVENT_FIRING, None, None, NOW)]
+    assert [(item.topic, item.type_) for item in published] == [
+        ("alerts", "alert.state"),
+        ("alerts", "alert.event"),
+    ]
+    assert (published[0].data["instance_id"], published[0].data["state"]) == (1, FIRING)
+    queued = outbox.queued[0]
+    assert (queued.event_type, queued.value, queued.now, queued.flushed) == ("firing", None, NOW, 2)
+    assert queued.channels == ["email", "slack"]
+    assert (queued.rule.name, queued.rule.metric, queued.rule.target) == (
+        alerting.HOST_DOWN_RULE_NAME,
+        alerting.HOST_DOWN_METRIC,
+        "",
+    )
+    # The rule lookup, then the open-instance lookup that finds none.
+    assert len(session.statements) == 2
+    assert "alert_rules.metric = 'host.alive'" in session.sqls[0]
+    assert "alert_instances.rule_id = 3" in session.sqls[1]
+    assert "alert_instances.state != 'resolved'" in session.sqls[1]
+    # One flush for the instance's id and one for its event row, both before the enqueue.
+    assert session.flushes == 2
+    assert session.commits == 0
+
+
+async def test_host_down_creates_the_system_rule_when_no_row_exists_yet(outbox: _Outbox) -> None:
+    session = _Session(_rows(), _rows())
+    taken = await alerting.host_down(session, _host(), opened_at=NOW, now=NOW)
+    assert taken == Transition(2, HOST_ID, 1, "", None, FIRING, EVENT_FIRING, None)
+    assert [type(row).__name__ for row in session.added] == [
+        "AlertRule",
+        "AlertInstance",
+        "AlertEvent",
+    ]
+    # The rule is stored first, so the instance names the id the insert generated.
+    assert session.added_of(AlertInstance)[0].rule_id == 1
+    assert [(item.event_type, item.flushed) for item in outbox.queued] == [("firing", 3)]
+
+
+async def test_host_down_leaves_an_open_instance_alone(
+    outbox: _Outbox, published: list[_Published]
+) -> None:
+    session = _Session(_rows(_host_down_rule()), _rows(_instance(id=INSTANCE_ID)))
+    assert await alerting.host_down(session, _host(), opened_at=NOW, now=NOW) is None
+    assert session.added == []
+    assert session.flushes == 0
+    assert session.commits == 0
+    assert outbox.queued == []
+    assert published == []
+
+
+async def test_host_up_resolves_the_open_instance_and_announces_the_resolution(
+    outbox: _Outbox, published: list[_Published]
+) -> None:
+    rule = _host_down_rule()
+    instance = _instance()
+    session = _Session(_rows(instance), objects=[rule])
+    taken = await alerting.host_up(session, _host(), now=NOW)
+    assert taken == Transition(
+        INSTANCE_ID, HOST_ID, RULE_ID, "", FIRING, RESOLVED, EVENT_RESOLVED, None
+    )
+    assert (instance.state, instance.resolved_at) == (RESOLVED, NOW)
+    assert [
+        (event.instance_id, event.event_type, event.value, event.actor, event.created_at)
+        for event in session.added_of(AlertEvent)
+    ] == [(INSTANCE_ID, EVENT_RESOLVED, None, None, NOW)]
+    assert [(item.topic, item.type_) for item in published] == [
+        ("alerts", "alert.state"),
+        ("alerts", "alert.event"),
+    ]
+    assert published[0].data["state"] == RESOLVED
+    assert session.gets == [(AlertRule, RULE_ID, {})]
+    queued = outbox.queued[0]
+    assert (queued.event_type, queued.value, queued.now, queued.flushed) == (
+        "resolved",
+        None,
+        NOW,
+        1,
+    )
+    assert queued.channels == ["email", "slack"]
+    # One statement under a row lock, then the transition the resolution is announced through.
+    assert len(session.statements) == 1
+    assert "JOIN alert_rules ON alert_rules.id = alert_instances.rule_id" in session.sqls[0]
+    assert "alert_rules.metric = 'host.alive'" in session.sqls[0]
+    assert "FOR UPDATE OF alert_instances" in session.sqls[0]
+    assert session.commits == 0
+
+
+async def test_host_up_returns_none_when_the_host_has_no_open_host_down_instance(
+    outbox: _Outbox, published: list[_Published]
+) -> None:
+    session = _Session(_rows())
+    assert await alerting.host_up(session, _host(), now=NOW) is None
+    assert session.gets == []
+    assert session.added == []
+    assert session.flushes == 0
+    assert outbox.queued == []
+    assert published == []
+
+
+async def test_host_up_closes_a_pending_instance_without_a_resolution_notice(
+    outbox: _Outbox,
+) -> None:
+    instance = _instance(state=PENDING)
+    session = _Session(_rows(instance), objects=[_host_down_rule()])
+    taken = await alerting.host_up(session, _host(), now=NOW)
+    assert taken == Transition(
+        INSTANCE_ID, HOST_ID, RULE_ID, "", PENDING, RESOLVED, EVENT_RESOLVED, None
+    )
+    assert (instance.state, instance.resolved_at) == (RESOLVED, NOW)
+    assert [event.event_type for event in session.added_of(AlertEvent)] == [EVENT_RESOLVED]
+    # A pending instance never sent a firing, so closing it announces no resolution.
+    assert outbox.queued == []
+
+
+async def test_host_up_skips_the_resolution_notice_when_the_rule_row_is_gone(
+    outbox: _Outbox,
+) -> None:
+    instance = _instance(state=ACKNOWLEDGED)
+    session = _Session(_rows(instance), objects=[])
+    taken = await alerting.host_up(session, _host(), now=NOW)
+    assert taken == Transition(
+        INSTANCE_ID, HOST_ID, RULE_ID, "", ACKNOWLEDGED, RESOLVED, EVENT_RESOLVED, None
+    )
+    assert instance.state == RESOLVED
+    assert session.gets == [(AlertRule, RULE_ID, {})]
+    assert outbox.queued == []
 
 
 # ------------------------------------------------------------------- operator actions
@@ -1951,6 +2173,19 @@ async def test_create_rule_refuses_a_name_another_rule_holds() -> None:
         await alerting.create_rule(session, _rule_create(name="High CPU"))
     assert (excinfo.value.code, excinfo.value.status_code) == (ErrorCode.conflict, 409)
     assert excinfo.value.details == {"name": "High CPU"}
+    assert session.added == []
+    assert session.flushes == 0
+
+
+async def test_create_rule_refuses_the_reserved_host_down_name() -> None:
+    """The system-owned rule's name stays free for the row ``get_or_create`` creates."""
+    session = _Session()
+    with pytest.raises(AppError) as excinfo:
+        await alerting.create_rule(session, _rule_create(name=alerting.HOST_DOWN_RULE_NAME))
+    assert (excinfo.value.code, excinfo.value.status_code) == (ErrorCode.conflict, 409)
+    assert excinfo.value.details == {"name": alerting.HOST_DOWN_RULE_NAME}
+    # The reserved name is refused before any statement is issued or any row is added.
+    assert session.statements == []
     assert session.added == []
     assert session.flushes == 0
 

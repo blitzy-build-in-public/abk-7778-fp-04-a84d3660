@@ -606,12 +606,14 @@ describe('stream session lifecycle', () => {
     // session after every consumer has gone — which is what a sign-out does.
     const { login, logout } = shell.result.current.auth;
 
-    // The server ends the socket for the sign-out (`1000`, plan 0.7.3) and the
-    // hook stops: this is the state the header's stopped notice is drawn from.
+    // The server closes the socket with `1000` when it revokes the user's
+    // tickets (plan 0.4.5, plan 0.7.3). That close alone says nothing about the
+    // session this browser is signed in with, so the hook schedules a retry
+    // instead of giving up.
     act(() => {
       firstSocket.emitClose(1000);
     });
-    expect(shell.result.current.stream.status).toBe('closed');
+    expect(shell.result.current.stream.status).toBe('reconnecting');
 
     // Signing out unmounts the shell and every screen that mounted the stream,
     // so no consumer is left to report the session going away (plan 0.4.5).
@@ -619,10 +621,12 @@ describe('stream session lifecycle', () => {
     await act(async () => {
       await logout();
     });
-    // The old session's ticket was spent by its socket, so nothing is minted
-    // and nothing is opened while no session is signed in.
+    // The sign-out cancels the pending retry: the old session's ticket was spent
+    // by its socket, so nothing is minted and nothing is opened while no session
+    // is signed in, and no timer is left behind.
     expect(sessionStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
     expect(registry.instances).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
 
     // Signing in again is a fresh session: it mints its own single-use ticket
     // with the new access token and opens its own socket, with no stream
@@ -639,8 +643,8 @@ describe('stream session lifecycle', () => {
     expect(secondSocket.url).toContain('ticket=stream-ticket-2');
 
     // The shell remounts for the new session and finds the store connecting
-    // again rather than stuck on the stopped notice the last session left, and
-    // the topic held across the transition is resubscribed on the new socket.
+    // again rather than holding anything the last session left, and the topic
+    // held across the transition is resubscribed on the new socket.
     const shellAgain = renderHook(() => useStream(), { wrapper: queryWrapper(queryClient) });
     expect(shellAgain.result.current.status).toBe('connecting');
     act(() => {
@@ -684,12 +688,55 @@ describe('stream session lifecycle', () => {
     expect(sessionStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
 
     // A consumer that arrives after the session ended finds the store idle — no
-    // stopped notice, no error and no reconnect — and still mints nothing.
+    // notice, no error and no reconnect — and still mints nothing.
     const observer = renderHook(() => useStream(), { wrapper: queryWrapper(queryClient) });
     expect(observer.result.current.status).toBe('idle');
     expect(observer.result.current.lastError).toBeNull();
     expect(observer.result.current.lastEventAt).toBeNull();
     expect(registry.instances).toHaveLength(1);
     expect(sessionStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
+  });
+
+  it('reconnects with a fresh ticket and resubscribes after a 1000 close while the session is still signed in', async () => {
+    const { stub: sessionStub, minted } = installReloginStub();
+    const queryClient = newQueryClient();
+    const shell = renderHook(() => useStream(), { wrapper: queryWrapper(queryClient) });
+    const firstSocket = await waitForSocket(registry, 0);
+    act(() => {
+      firstSocket.emitOpen();
+    });
+    act(() => {
+      shell.result.current.subscribe([HELD_TOPIC]);
+    });
+
+    // The server closes the socket with `1000` when it revokes the user's
+    // tickets and closes the user's sockets (plan 0.4.5, plan 0.7.3). The
+    // session this page is signed in with is untouched, so the close is
+    // transient: the hook backs off and retries rather than leaving the
+    // dashboard without live updates until a manual reload.
+    act(() => {
+      firstSocket.emitClose(1000);
+    });
+    expect(shell.result.current.status).toBe('reconnecting');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    const secondSocket = await waitForSocket(registry, 1);
+    // The retry mints its own single-use ticket — the closed socket spent the
+    // first one — and opens the socket with it (plan 0.4.5).
+    expect(minted).toEqual(['stream-ticket-1', 'stream-ticket-2']);
+    expect(sessionStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(2);
+    expect(secondSocket.url).toContain('ticket=stream-ticket-2');
+
+    act(() => {
+      secondSocket.emitOpen();
+    });
+    expect(shell.result.current.status).toBe('open');
+    expect(shell.result.current.lastError).toBeNull();
+    // The topic held across the reconnect is resubscribed on the new socket.
+    expect(secondSocket.sent<StreamClientMessage>()).toEqual([
+      { action: 'subscribe', topics: [HELD_TOPIC] },
+    ]);
   });
 });

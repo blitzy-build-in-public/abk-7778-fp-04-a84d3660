@@ -36,11 +36,11 @@
  * - **The shell opens the one shared stream, so every screen can be told live
  *   from stale.** `useStream()` connects while a session is signed in, and this
  *   header renders what it reports — the first connect, a reconnect in
- *   progress, a refused ticket, a socket the server closed for good, or an
- *   overflow the server announced with `stream.lagged` — as one sentence beside
- *   the session block. Screens keep only subscribing topics, and an operator on
- *   any route can tell whether the numbers in front of them are pushed or
- *   fallback-polled (plan 0.4.5, 0.7.5).
+ *   progress, a refused ticket, a refused subscription, or an overflow the
+ *   server announced with `stream.lagged` — as one sentence beside the session
+ *   block. Screens keep only subscribing topics, and an operator on any route
+ *   can tell whether the numbers in front of them are pushed or fallback-polled
+ *   (plan 0.4.5, 0.7.5).
  *
  * Styling is inline `CSSProperties` built from `theme.ts` tokens only (plan
  * 0.6.5): no colour, length, radius, shadow or font literal is written here, and
@@ -231,18 +231,11 @@ const STREAM_CONNECTING_MESSAGE = 'Connecting live updates…';
 const STREAM_RECONNECTING_MESSAGE = 'Live updates disconnected — reconnecting…';
 
 /**
- * The floor of the stopped-stream wording: the hook explains every stop it
- * causes itself, so this sentence only stands in if a stopped stream ever
- * arrives without one.
+ * The floor of the refused-stream wording: the hook explains every stop it
+ * causes itself, so this sentence only stands in if a refused stream ever
+ * arrives without a reason.
  */
 const STREAM_UNAVAILABLE_MESSAGE = 'Live updates are unavailable.';
-
-/**
- * A `1000` close ends the socket for good — a logout or a revoked session — and
- * the hook stops reconnecting, so the sentence names the only path back rather
- * than promising a reconnect that will not come.
- */
-const STREAM_STOPPED_MESSAGE = 'Live updates stopped — reload the page to reconnect.';
 
 /** What every overflow sentence opens with: the data on screen may be wrong. */
 const STREAM_STALE_PREFIX = 'View may be stale';
@@ -301,8 +294,6 @@ function streamNoticeMessage(
       // would otherwise believe it holds a subscription it never got.
       return error;
     }
-    case 'closed':
-      return STREAM_STOPPED_MESSAGE;
     case 'error':
       return error ?? STREAM_UNAVAILABLE_MESSAGE;
     default: {
@@ -493,11 +484,11 @@ const STREAM_DEGRADED_STYLE: CSSProperties = {
 };
 
 /*
- * The live-updates notice once the stream has stopped — a refused ticket, an
- * expired session or a `1000` close: nothing more will arrive without the
- * operator, so the tone is critical. `colors.criticalText` is the readable
- * critical tone on these dark surfaces (5.29:1 on `surface`), where the status
- * fill `colors.critical` measures 2.76:1 as text.
+ * The live-updates notice once the stream has stopped on a refusal — a refused
+ * ticket, an expired session: nothing more will arrive without the operator, so
+ * the tone is critical. `colors.criticalText` is the readable critical tone on
+ * these dark surfaces (5.29:1 on `surface`), where the status fill
+ * `colors.critical` measures 2.76:1 as text.
  */
 const STREAM_STOPPED_STYLE: CSSProperties = {
   ...HEADER_NOTICE_STYLE,
@@ -704,20 +695,18 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
              * The shared stream's state, when there is something to say. Only
              * the refused states — a rejected ticket, an expired session — are
              * an alert: they will not recover on their own and the operator has
-             * to act. A connect, a reconnect in flight, an overflow the server
-             * reported and the clean close that follows a logout are announced
-             * politely, so a notice arriving mid-sentence does not interrupt.
-             * The tone follows how far the stream has fallen: critical once it
-             * has stopped, the readable warning tone while it is degraded.
+             * to act. A connect, a reconnect in flight and an overflow the
+             * server reported are announced politely, so a notice arriving
+             * mid-sentence does not interrupt. The tone follows how far the
+             * stream has fallen: critical once it has stopped, the readable
+             * warning tone while it is degraded.
              */}
             {streamNotice === null ? null : (
               <span
                 role={streamStatus === 'error' ? 'alert' : 'status'}
                 aria-live={streamStatus === 'error' ? undefined : 'polite'}
                 style={
-                  streamStatus === 'error' || streamStatus === 'closed'
-                    ? STREAM_STOPPED_STYLE
-                    : STREAM_DEGRADED_STYLE
+                  streamStatus === 'error' ? STREAM_STOPPED_STYLE : STREAM_DEGRADED_STYLE
                 }
               >
                 {streamNotice}

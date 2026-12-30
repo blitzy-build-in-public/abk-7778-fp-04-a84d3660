@@ -34,8 +34,14 @@ import type { StreamClientMessage, StreamEnvelope, StreamLaggedPayload } from '.
 import { subscribeAuthStatus, useAuth } from './useAuth';
 import type { AuthStatus } from './useAuth';
 
-/** Lifecycle of the shared dashboard socket. */
-export type StreamStatus = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'error' | 'closed';
+/**
+ * Lifecycle of the shared dashboard socket. There is no stopped state: the store
+ * is either following the session — `idle` with nobody signed in, then
+ * `connecting`, `open` and `reconnecting` while one is — or it has stopped on a
+ * refusal it explains in `lastError` (`error`). A socket close alone never ends
+ * the session a socket belongs to.
+ */
+export type StreamStatus = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'error';
 
 /**
  * What the server reported dropped for this subscriber (plan 0.4.5): how many
@@ -255,10 +261,14 @@ function attachQueryClient(client: QueryClient): void {
 
 /**
  * Follow the session: connect while authenticated, stop on anything else.
- * Logout arrives two ways — the auth status change here and, from the server,
- * a `1000` close — and both must end with no socket and no timer. The session
- * that follows a sign-out starts from a fresh single-use ticket and its own
- * socket rather than from whatever the previous one's close left behind
+ *
+ * The auth store is the one authority on a session ending. Signing out publishes
+ * `'anonymous'` in the same commit that the server revokes this browser's
+ * tickets and closes its sockets, so this transition is what ends the connection
+ * and leaves no socket and no timer behind; a socket the server closed before
+ * that commit landed is only a close, and the hook reconnects from it. The
+ * session that follows a sign-out starts from a fresh single-use ticket and its
+ * own socket rather than from whatever the previous one's close left behind
  * (plan 0.4.5, plan 0.7.3).
  */
 function setAuthStatus(next: AuthStatus): void {
@@ -284,17 +294,16 @@ function setAuthStatus(next: AuthStatus): void {
  * screen — and so every `useStream()` consumer — in the same commit that
  * publishes `'anonymous'`, so a listener inside a consumer's effect would never
  * see the session end: the store would keep believing it was still
- * authenticated, the next sign-in would find the socket already stopped for
- * good, and the header's stopped notice would stay up on every screen until a
- * page reload (plan 0.4.5, plan 0.7.3, plan 0.14.1).
+ * authenticated, and the sign-in that follows would find the connection still
+ * held by a session that had gone (plan 0.4.5, plan 0.7.3, plan 0.14.1).
  */
 subscribeAuthStatus(setAuthStatus);
 
 /**
  * Drop the socket and every timer and invalidate any ticket request still in
  * flight. Safe at any time, including when nothing is connected. The caller
- * decides the snapshot that follows: `idle` for logout, `closed` for a `1000`
- * close, `error` for a refused ticket.
+ * decides the snapshot that follows: `idle` for logout, `error` for a refused
+ * ticket.
  */
 function teardown(): void {
   connectionEpoch += 1;
@@ -466,19 +475,25 @@ function scheduleReconnect(): void {
 }
 
 /**
- * The close-code policy of plan 0.4.5 in full. `1000` is a logout and is never
- * retried; `4401` and `4403` mean the ticket was missing, spent or belonged to
- * another user, so a retry would only repeat the refusal; `1012` is a backend
- * restart; everything else — `1006` and ordinary network loss included — is
- * transient and retried with backoff, minting a new ticket and resubscribing
- * on open.
+ * The close-code policy of plan 0.4.5 in full. `4401` and `4403` mean the
+ * ticket was missing, spent, expired, or minted for another user, another
+ * surface or another parameter set, so a retry would only repeat the refusal:
+ * the hook stops and says why.
+ *
+ * Every other close is transient and retried with backoff, minting a new ticket
+ * and resubscribing on open. That includes `1012` (backend restart), `1006` and
+ * the other transport codes (network loss), and `1000`: the server closes this
+ * socket with `1000` when it revokes the user's tickets and closes the user's
+ * sockets (plan 0.4.5, plan 0.7.3), which says nothing about the session of the
+ * browser whose socket it is — the auth store decides when a session ends, and
+ * `setAuthStatus` tears this connection down when it does. Treating `1000` as
+ * final leaves a dashboard whose own session is still valid on a stopped notice
+ * until a manual page reload. A reconnect whose session really has ended mints
+ * nothing: the ticket call answers `401`/`403`, which ends the session through
+ * the API client and leaves this hook idle.
  */
 function handleClose(code: number): void {
   switch (code) {
-    case 1000:
-      teardown();
-      setSnapshot({ status: 'closed', lastError: null });
-      return;
     case 4401:
       teardown();
       setSnapshot({ status: 'error', lastError: TICKET_REJECTED_MESSAGE });

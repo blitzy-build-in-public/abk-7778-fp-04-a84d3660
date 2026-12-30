@@ -96,8 +96,14 @@ const CHILD_WITNESS = 'routed screen';
 /** Wording the shell owns, asserted verbatim so a reworded notice fails its case. */
 const CONNECTING_MESSAGE = 'Connecting live updates…';
 const RECONNECTING_MESSAGE = 'Live updates disconnected — reconnecting…';
-const STOPPED_MESSAGE = 'Live updates stopped — reload the page to reconnect.';
 const TICKET_REJECTED_MESSAGE = 'Your stream ticket was rejected — sign in again.';
+
+/**
+ * The sentence a socket the server closed for good used to leave in the header.
+ * A `1000` close is the server's, not the session's, so the shell must never
+ * render it for a signed-in session (plan 0.4.5, plan 0.7.3).
+ */
+const RETIRED_STOPPED_MESSAGE = 'Live updates stopped — reload the page to reconnect.';
 
 /** The sentence the stream hook records when a subscription would pass the topic cap. */
 const TOPIC_LIMIT_MESSAGE = 'stream topic limit reached (50) — close another panel';
@@ -486,19 +492,25 @@ describe('AppShell — the live-updates notice', () => {
     expect(within(header()).queryByRole('status')).toBeNull();
   });
 
-  it('reports a socket the server closed for good', async () => {
+  it('reports a normal close as reconnecting rather than telling the operator to reload', async () => {
     mountShell('/');
     await openStream();
 
     const socket = harnessSocketRegistry().last();
     act(() => {
+      // `1000` is the server revoking the user's tickets and closing the user's
+      // sockets (plan 0.4.5, plan 0.7.3); the session this shell is signed in
+      // with is still live, so the hook retries with a fresh ticket.
       socket.emitClose(1000);
     });
 
     await waitUntil(() => {
-      expect(within(header()).getByRole('status')).toHaveTextContent(STOPPED_MESSAGE);
+      expect(within(header()).getByRole('status')).toHaveTextContent(RECONNECTING_MESSAGE);
     });
+    // A retry the hook is healing by itself is a status, never an alert, and the
+    // sentence that told the operator to reload the page is gone for good.
     expect(within(header()).queryByRole('alert')).toBeNull();
+    expect(within(header()).queryByText(RETIRED_STOPPED_MESSAGE)).toBeNull();
   });
 
   it.each<{ readonly dropped: number; readonly sentence: string }>([

@@ -615,6 +615,15 @@ availability_percent, incident_count, incident_downtime_seconds, host_count,
 hosts_below_target, mtta_seconds, mttr_seconds}`, its availability time-weighted rather
 than a mean of percentages and both of its downtime figures sums of the per-host rows.
 
+The report's window is capped at 400 days: a wider one is `422 invalid_range` with
+`details: {"max_days": 400}`, and an empty or inverted one is the same code — the
+availability and incident figures are read from `host_status_events` and the alert tables,
+which are retained that long (plan 0.4.4). Its `incidents` array is the same merge the
+timeline endpoint publishes — one projection in `app.services.sla` answers both — so the
+`deployment_failed` entries in it reach back only as far as the 180-day `deployments`
+retention, while `per_host` and `fleet` availability, `incident_count` and
+`incident_downtime_seconds` cover the whole 400-day window.
+
 An incident row (`GET /api/v1/incidents` and `SlaReportResponse.incidents`) is
 `IncidentRead` (`app.schemas.reports.IncidentRead`; TS `Incident`):
 
@@ -627,6 +636,20 @@ An incident row (`GET /api/v1/incidents` and `SlaReportResponse.incidents`) is
 | `host` | string \| null | The computed mirror of `host_name`: the spelling the plan's incident shape and the dashboard `Incident` type use |
 | `summary` | string | One human sentence assembled server-side; carries no credential or raw alert payload |
 | `alert_id` | integer \| null | The alert instance the row links to, `null` for rows that did not come from an alert |
+
+The timeline merges three sources: host availability boundaries (`host_status_events` —
+every `down` interval, and an `up` interval only when it recovers from a `down` one), alert
+transitions (`alert_events`) and failed deployments (`deployments` rows whose `finished_at`,
+falling back to `started_at`, falls in the window). Each source is retained for its own
+window (plan 0.4.4): `host_status_events`, `alert_instances` and `alert_events` for 400
+days, `deployments` for 180 days. `GET /api/v1/incidents` therefore refuses a window wider
+than **180 days** — the shortest of the three, so a wider one could only be answered with a
+timeline silently missing its failed deployments, which reads as a complete one — with `422
+invalid_range` and `details: {"max_days": 180}`. A window of exactly 180 days is accepted.
+
+`deployment_failed` is the one kind whose reach is shorter than the rest: it comes from
+`deployments`, retained 180 days, so such a row exists only for an event inside the 180-day
+window, while the host and alert kinds come from the 400-day tables.
 
 ### Host-action audit trail
 
@@ -845,6 +868,16 @@ only — it cannot advance a breach count twice — while its samples are still 
 their original `collected_at`, because after a storage outage the retry is the only chance
 that window has of reaching the store. Limited to 10 reports per minute per host.
 
+The request is refused in the closed error vocabulary above: `401` for a refused agent
+credential, `403` for a report naming a host other than the one the agent token
+authenticates, `422 validation_error` for a body that fails validation, `429` with
+`Retry-After` once the limit above is spent, and `503 storage_unavailable` when a store
+cannot take the work — PostgreSQL unreachable for the credential lookup, the claim, the
+evaluation, the host row or the commit, or InfluxDB unable to take the report's samples.
+On a `503` the agent keeps the report and retries it, and the retried samples are still
+written at their original `collected_at`. A sample the store rejects permanently is `422
+validation_error` instead, which the agent does not retry.
+
 The body is `AgentReport` (`app.schemas.agent`), open to unknown fields (`extra="ignore"`):
 
 | Field | Type | Notes |
@@ -901,6 +934,15 @@ supports (1), `host_id` is a ULID, `sent_at` is the agent's send instant, and `d
 counts the lines the agent's bounded ring discarded since the last accepted batch. Each
 line is an `AgentLogLine` `{ts, level, message}` with `message` capped at 65,536
 characters, matching the store-side cap. Limited to 60 batches per minute per host.
+
+The answer is `202 Accepted` with no body. A `source_id` this host does not have, or one
+that is disabled, is `404 not_found` — an agent writes only for a source its own host has
+configured — a batch naming another host is `403`, a body that fails validation is `422
+validation_error`, and the limit above answers `429` with `Retry-After`. A store that
+cannot take the batch answers `503 storage_unavailable`: a missing day partition around
+`log_entries` surfaces from the log store that way rather than as a silently dropped
+batch, and a PostgreSQL outage anywhere in the source lookup, the insert or the commit
+answers the same code. The agent keeps the batch and retries it on a `503`.
 
 ### `WS /api/v1/agent/channel`
 

@@ -49,6 +49,13 @@ bucket's 730-day retention caps every metric query.
 | `deployments` | 180 days | Every row except the latest successful deployment of each host and target, which is kept at any age because it is the rollback target |
 | `log_entries` | 14 days by default (`FLEETVIEW_LOG_RETENTION_DAYS`, 1–3650) | Whole day partitions: a partition is dropped once its day precedes `today − window`, so rows are never deleted individually and the boundary day is kept |
 
+The shortest of the windows behind the incident timeline is the 180-day `deployments` one,
+so `GET /api/v1/incidents` refuses a window wider than 180 days (`422 invalid_range`,
+`details: {"max_days": 180}`) rather than answer with a timeline silently missing its
+failed deployments; `GET /api/v1/reports/sla` keeps its 400-day window and reads the same
+merge, so its `deployment_failed` entries reach back only 180 days while its availability
+and incident figures cover the full 400-day window.
+
 These tables never expire, and the retention worker declares each with no window so the
 never-expiring half of the contract is stated rather than implied: `users`, `sessions`,
 `hosts`, `host_tokens`, `host_labels`, `log_sources`, `deployment_targets`,

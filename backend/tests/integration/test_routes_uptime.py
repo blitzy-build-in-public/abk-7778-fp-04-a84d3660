@@ -28,8 +28,9 @@ asserted here is the contract a client sees over ASGI against the real tables:
   back oldest-first with a total tie-break, each with a server-assembled summary and the
   instance id on alert rows only.
 * **Incidents, scoping and bounds.** ``?host_id=`` narrows the timeline, a blank filter is
-  no filter, the window is half-open, a window wider than 400 days is refused, and the
-  answer is bounded to the newest ``MAX_INCIDENTS`` rows.
+  no filter, the window is half-open, a window wider than the 180-day ``deployments``
+  retention is refused (the shortest of its three sources) while the SLA report keeps its
+  400-day window, and the answer is bounded to the newest ``MAX_INCIDENTS`` rows.
 * **Who may read them.** A viewer token reaches both routes; a request with no bearer token
   is ``401 unauthorized`` from the real ``get_current_user``.
 
@@ -81,7 +82,7 @@ from app.db.models import (
     User,
 )
 from app.db.session import get_session
-from app.schemas.common import AppError
+from app.schemas.common import AppError, ErrorCode
 from app.security import jwt as jwt_module
 from app.security.jwt import create_access_token
 from app.services import sla, uptime
@@ -902,6 +903,10 @@ INCIDENT_BAD_WINDOWS = [
         id="inverted",
     ),
     pytest.param(
+        {"from": _iso(T0 - timedelta(days=181)), "to": _iso(T0)},
+        id="window-beyond-deployment-retention",
+    ),
+    pytest.param(
         {"from": _iso(T0 - timedelta(days=401)), "to": _iso(T0)},
         id="window-beyond-retention",
     ),
@@ -919,6 +924,53 @@ async def test_an_unusable_incident_window_is_refused(
 
     assert response.status_code == 422
     _assert_error_envelope(response, "invalid_range")
+
+
+async def test_the_timeline_window_is_capped_at_the_deployment_retention(
+    database: _Database,
+) -> None:
+    """The timeline refuses > 180 days — ``deployments``' retention — at both entry points.
+
+    ``deployment_failed`` is one of the timeline's three sources and ``deployments`` is
+    retained 180 days (plan 0.4.4), so a wider window could only be answered with a
+    timeline silently missing its failed deployments. The SLA report is not capped with
+    it: its availability and incident figures come from the 400-day tables.
+    """
+    app = _build_app(database.session)
+
+    wide = await _get(
+        app,
+        "/api/v1/incidents",
+        params={"from": _iso(T0 - timedelta(days=181)), "to": _iso(T0)},
+        headers=_bearer(database),
+    )
+    assert wide.status_code == 422
+    assert _assert_error_envelope(wide, "invalid_range")["details"] == {"max_days": 180}
+
+    at_limit = await _get(
+        app,
+        "/api/v1/incidents",
+        params={"from": _iso(T0 - timedelta(days=180)), "to": _iso(T0)},
+        headers=_bearer(database),
+    )
+    assert at_limit.status_code == 200
+    assert at_limit.json() == []
+
+    with pytest.raises(AppError) as service:
+        await sla.timeline(database.session, start=T0 - timedelta(days=181), stop=T0, now=T0)
+    assert service.value.code is ErrorCode.invalid_range
+    assert service.value.details == {"max_days": 180}
+
+    at_limit_rows = await sla.timeline(
+        database.session, start=T0 - timedelta(days=180), stop=T0, now=T0
+    )
+    assert at_limit_rows == []
+
+    # The report's projection keeps the 400-day window: a 181-day window is a valid report
+    # window and its incidents are the same builder over the longer availability tables.
+    assert (
+        await sla.incidents(database.session, start=T0 - timedelta(days=181), stop=T0, now=T0) == []
+    )
 
 
 async def test_the_timeline_is_bounded_to_its_newest_rows(

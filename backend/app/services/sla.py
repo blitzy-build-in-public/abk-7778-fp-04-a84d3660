@@ -28,7 +28,12 @@ the report truthful, and each one is the reason a line below exists.
   clamped to the current instant, because a window reaching into the future holds no
   measured time: without the clamp a request ending tomorrow would charge every host a day
   of downtime it has not had. A window lying wholly in the future is left with no width
-  and refused as ``invalid_range`` like any other empty one.
+  and refused as ``invalid_range`` like any other empty one. The timeline alone caps its
+  window more tightly, at :data:`INCIDENT_WINDOW_MAX`: one of its three sources is
+  ``deployments``, retained 180 days, so a wider window could only be answered with a
+  timeline silently missing its ``deployment_failed`` rows (see :func:`timeline`). The
+  report keeps the 400-day window for its availability and incident figures, which come
+  from the 400-day tables.
 * **A host is judged only over the time it existed.** ``total_seconds`` is the window
   clipped to ``hosts.registered_at``, so a host enrolled yesterday is not charged for a
   month it was not in the fleet, and an ``up`` interval that started before enrolment
@@ -98,7 +103,7 @@ import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Final, NoReturn
 
 from pydantic import TypeAdapter, ValidationError
@@ -131,6 +136,7 @@ from app.schemas.reports import (
 from app.services.uptime import MAX_WINDOW, status_transitions
 
 __all__ = [
+    "INCIDENT_WINDOW_MAX",
     "MAX_INCIDENTS",
     "availability_percent",
     "incidents",
@@ -148,6 +154,15 @@ logger = logging.getLogger(__name__)
 # well below it, and the bound keeps a pathological window from streaming an unbounded
 # response into the browser.
 MAX_INCIDENTS: Final[int] = 1_000
+
+# The retention of ``deployments`` (plan 0.4.4), the shortest of the three sources the
+# incident timeline merges. A timeline window wider than this could only be answered with
+# a timeline silently missing its ``deployment_failed`` rows, which reads as a complete
+# one, so :func:`timeline` refuses it. The SLA report keeps
+# :data:`app.services.uptime.MAX_WINDOW` for its availability and incident figures, which
+# come from the 400-day tables; the ``incidents`` array it carries is the same projection
+# and reaches back over ``deployments`` only as far as this window.
+INCIDENT_WINDOW_MAX: Final[timedelta] = timedelta(days=180)
 
 # The two columns the availability reconciliation reads out of a record (plan 0.7.2): the
 # host the grouped query counted, and that host's hourly count of cpu samples. Column names,
@@ -1022,9 +1037,24 @@ async def timeline(
     what the incident endpoint documents for an id nothing matches.
 
     The window is resolved exactly as :func:`report` resolves it — refused when empty,
-    inverted or wider than the interval retention, and cut at ``now`` — so the timeline a
-    report carries is the timeline this returns for the same window.
+    inverted or wider than the interval retention, and cut at ``now`` — with one tighter
+    ceiling: a window wider than :data:`INCIDENT_WINDOW_MAX` (the 180-day ``deployments``
+    retention) is ``invalid_range`` at 422 with ``details={"max_days": 180}``. Failed
+    deployments are one of the three sources merged here, so a wider window could only be
+    answered with a timeline silently missing every ``deployment_failed`` row, which reads
+    as a complete one. The report is not capped with it: its availability and incident
+    figures come from the 400-day tables, and only its ``incidents`` array reaches back
+    over ``deployments`` as far as that table's retention.
     """
+    requested = _as_utc(stop) - _as_utc(start)
+    if requested > INCIDENT_WINDOW_MAX:
+        _fail(
+            ErrorCode.invalid_range,
+            "the requested window is wider than the 180-day retention of the deployments "
+            "the incident timeline carries",
+            details={"max_days": INCIDENT_WINDOW_MAX.days},
+            status_code=_INVALID_RANGE_STATUS,
+        )
     begin, end = _resolve_window(start, stop, now)
     statement = select(Host.id, Host.name, Host.registered_at).order_by(
         Host.name.asc(), Host.id.asc()

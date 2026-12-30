@@ -35,6 +35,11 @@ _SLACK_WEBHOOK = "https://hooks.slack" + ".com/services/" + "T00000000" + "/B000
 # The browser socket ticket is a single-use bearer credential for 60 seconds; it
 # is assembled at run time like the credentials above.
 _TICKET_VALUE = "ticket-unit" + "-value" * 3
+# The SMTP username and the bootstrap administrator password match none of the
+# credential shapes, so only registration as a known secret scrubs them. They
+# are assembled at run time like the credentials above.
+_SMTP_USERNAME = "verify-user-" + "unit"
+_BOOTSTRAP_PASSWORD = "verify-seed" + "-pass" + "-unit"
 
 # Loggers whose configuration install_log_redaction touches or the tests set up.
 _TOUCHED_LOGGER_NAMES = (
@@ -265,6 +270,61 @@ def test_install_log_redaction_covers_propagated_application_records(
     assert "***" in late_text
     for secret in secrets:
         assert secret not in late_text
+
+
+@pytest.mark.parametrize(
+    ("field_name", "literal", "secret_kwargs"),
+    [
+        pytest.param(
+            "smtp_username",
+            _SMTP_USERNAME,
+            {"smtp_username": _SMTP_USERNAME},
+            id="smtp_username",
+        ),
+        pytest.param(
+            "bootstrap_admin_password",
+            _BOOTSTRAP_PASSWORD,
+            {
+                "bootstrap_admin_email": "verify-seed" + "-admin@example.com",
+                "bootstrap_admin_password": _BOOTSTRAP_PASSWORD,
+            },
+            id="bootstrap_admin_password",
+        ),
+    ],
+)
+def test_known_secret_settings_are_scrubbed_from_redact_and_log_records(
+    field_name: str, literal: str, secret_kwargs: dict[str, str]
+) -> None:
+    """``smtp_username`` and ``bootstrap_admin_password`` are known secrets.
+
+    Neither literal matches a credential shape, so no pattern removes it; the
+    registration ``Settings`` performs is what masks it in redacted text and in
+    a record built by the installed factory.
+    """
+    settings = Settings(
+        jwt_secret="redact-unit" + "-secret" * 4,
+        agent_token_pepper="redact-unit" + "-pepper" * 4,
+        database_url="postgresql+asyncpg://fleetview@127.0.0.1:20001/fleetview",
+        influx_url="http://127.0.0.1:20002",
+        influx_token=_INFLUX_TOKEN,
+        influx_org="fleetview",
+        **secret_kwargs,
+    )
+    assert getattr(settings, field_name) == literal
+
+    sentence = f"sending with {literal} configured"
+    assert redact(sentence) == "sending with *** configured"
+
+    app_logger = logging.getLogger("app.services.ingest")
+    app_logger.handlers = []
+    app_logger.propagate = False
+    buffer = io.StringIO()
+    app_logger.addHandler(logging.StreamHandler(buffer))
+
+    install_log_redaction()
+    app_logger.warning("sending with %s configured", literal)
+
+    assert buffer.getvalue() == "sending with *** configured\n"
 
 
 def test_exception_text_carrying_a_dsn_is_redacted() -> None:

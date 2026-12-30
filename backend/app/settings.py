@@ -542,8 +542,10 @@ class Settings(BaseSettings):
             self.jwt_secret,
             self.agent_token_pepper,
             self.influx_token,
+            self.smtp_username,
             self.smtp_password,
             self.slack_webhook_url,
+            self.bootstrap_admin_password,
         )
         return tuple(value for value in candidates if value)
 

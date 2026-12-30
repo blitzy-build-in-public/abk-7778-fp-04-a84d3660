@@ -49,8 +49,9 @@ credential, no raw alert payload and no free text a user or a host supplied. ``h
 host, and every row the builder emits names one. ``at`` is inclusive of ``from`` and
 exclusive of ``to`` — the half-open window ``routes_services`` and ``routes_hosts`` use —
 so two adjacent windows never both report the event on their shared boundary. A window
-wider than the 400-day retention of the interval and alert tables is refused ``422
-invalid_range``.
+wider than the 180-day retention of ``deployments`` — the shortest of the timeline's three
+sources — is refused ``422 invalid_range``, because a wider one could only be answered
+with a timeline silently missing its failed deployments.
 
 The answer is bounded: at most :data:`app.services.sla.MAX_INCIDENTS` rows are returned,
 the newest of the window, ordered by ``at`` ascending with a total tie-break on kind, host,
@@ -84,9 +85,11 @@ __all__ = ["router"]
 
 router = APIRouter(tags=["uptime"])
 
-# ``host_status_events``, ``alert_instances`` and ``alert_events`` are retained 400 days
-# (plan 0.4.4), so a wider timeline window could only be answered partially.
-_INCIDENT_WINDOW_MAX: Final[timedelta] = uptime.MAX_WINDOW
+# The timeline merges ``host_status_events``, ``alert_instances`` and ``alert_events``
+# (retained 400 days) with ``deployments``, retained only 180 days (plan 0.4.4), so a
+# window wider than the shortest source could only be answered with a timeline silently
+# missing its failed deployments. ``sla.INCIDENT_WINDOW_MAX`` is that ceiling.
+_INCIDENT_WINDOW_MAX: Final[timedelta] = sla.INCIDENT_WINDOW_MAX
 
 
 def _filter_value(raw: str | None) -> str | None:
@@ -105,18 +108,21 @@ def _filter_value(raw: str | None) -> str | None:
 
 
 def _refuse_wide_window(start: datetime, stop: datetime) -> None:
-    """Refuse a timeline window wider than the tables that answer it are retained for.
+    """Refuse a timeline window wider than the shortest source's retention.
 
-    ``host_status_events``, ``alert_instances`` and ``alert_events`` are retained 400 days
-    (plan 0.4.4), so a wider window could only be answered with a partial timeline that
-    reads as a complete one. It is the same ``422 invalid_range`` refusal
-    :mod:`app.services.uptime` raises for an interval read of that width.
+    The failed deployments the timeline carries come from ``deployments``, retained 180
+    days (plan 0.4.4), while ``host_status_events``, ``alert_instances`` and
+    ``alert_events`` are retained 400 days. A window wider than 180 days could only be
+    answered with a timeline silently missing its ``deployment_failed`` rows, which reads
+    as a complete one. It is the same ``422 invalid_range`` refusal
+    :mod:`app.services.uptime` raises for an interval read wider than its tables.
     """
     if stop - start > _INCIDENT_WINDOW_MAX:
         raise AppError(
             code=ErrorCode.invalid_range,
             message=(
-                "the requested window is wider than the 400-day retention of the incident timeline"
+                "the requested window is wider than the 180-day retention of the deployments "
+                "the incident timeline carries"
             ),
             status_code=422,
             details={"max_days": _INCIDENT_WINDOW_MAX.days},
@@ -199,8 +205,8 @@ async def read_uptime(
         422: {
             "model": ErrorEnvelope,
             "description": (
-                "The window is inverted, unparseable or wider than the 400-day retention "
-                "of the incident timeline."
+                "The window is inverted, unparseable or wider than the 180-day retention "
+                "of the deployments the incident timeline carries."
             ),
         },
     },
@@ -236,8 +242,9 @@ async def list_incidents(
 
     An empty list is a valid answer: a quiet window has no incidents, and the timeline
     renders that as "no incidents in this window" rather than as a failure. A window that
-    is unparseable, inverted or wider than the 400-day retention of the tables that answer
-    it is ``422 invalid_range``, because a shortened timeline would read as a complete one.
+    is unparseable, inverted or wider than the 180-day retention of the deployments the
+    timeline carries is ``422 invalid_range``, because a shortened timeline would read as a
+    complete one.
     """
     start, stop = parse_window(from_, to)
     _refuse_wide_window(start, stop)

@@ -618,9 +618,11 @@ describe('hostDetailQueryOptions', () => {
     expect(call.method).toBe('GET');
     expect(requestTarget(call)).toBe('/api/v1/hosts/h1%2F..%2Fadmin%3Fx%3D1');
 
-    // One cache key has one cadence: the 15 s host-detail fallback the AAP
-    // 0.4.5 delivery table gives `useHost`, which is tighter than the
-    // one-report-interval (30 s) staleness bound N5 sets for chart data.
+    // One cache key has one cadence: the 15 s host-detail poll `useHost` runs.
+    // AAP 0.4.5 pushes no host row, so this poll is the refresh — an
+    // `action.result` invalidation of `['host', id]` only brings it forward —
+    // and 15 s is tighter than the one-report-interval (30 s) staleness bound
+    // N5 sets for chart data.
     expect(options.refetchInterval).toBe(15_000);
   });
 });
@@ -1228,7 +1230,7 @@ describe('read hooks: poll cadences (AAP 0.4.5)', () => {
     intervalMs: 15_000,
     },
     {
-    // Host detail: push with the same 15 s fallback.
+    // Host detail: a 15 s poll of its own, refreshed early on an action result.
     name: 'useHost',
     useHook: () => useHost(HOST_ID),
     response: { body: {} },

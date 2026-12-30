@@ -928,7 +928,7 @@ describe('FleetOverviewPage — top consumers', () => {
     expect(detailPaths).not.toContain(`/api/v1/hosts/${lastHost.id}`);
   });
 
-  it('keeps refreshing the consumer detail reads on the shared fallback poll with the stream down', async () => {
+  it('keeps refreshing the consumer detail reads on the shared 15 s poll with the stream down', async () => {
     const harness = mountPage(
       fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }),
     );
@@ -938,8 +938,9 @@ describe('FleetOverviewPage — top consumers', () => {
 
     // No `host.metric_summary` envelope is sent and the socket is never opened,
     // so the only thing that can refresh the three consumer charts is the 15 s
-    // host-detail fallback poll the fan-out now shares with `useHost` (AAP
-    // 0.4.5), which keeps them within N5's one-report-interval bound.
+    // host-detail poll the fan-out shares with `useHost`: AAP 0.4.5 pushes no
+    // host row, so this poll is the refresh, and at 15 s it keeps them within
+    // N5's one-report-interval bound.
     const detailReadsBefore = harness.stub.callsFor('GET', '/api/v1/hosts/:id').length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_000);

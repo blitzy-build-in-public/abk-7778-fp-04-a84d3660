@@ -14,7 +14,7 @@
  * - **Push is primary and the polls already exist.** The screen holds the
  *   `fleet` topic for its lifetime through `useStream`, whose handler
  *   invalidates `['hosts']`; the 15-second fleet fallback lives in `useHosts`,
- *   the 15-second host-detail fallback in `hostDetailQueryOptions` — which the
+ *   the 15-second host-detail poll in `hostDetailQueryOptions` — which the
  *   consumer fan-out shares with `useHost` — and the 30-second alert poll in
  *   `useAlerts` (plan 0.4.5). Nothing here opens a socket, schedules an
  *   interval or declares a cadence of its own, and the `alerts` topic stays
@@ -39,7 +39,7 @@
  * panels read `latest_metrics` from `GET /hosts/{id}` for at most
  * `CONSUMER_HOST_LIMIT` hosts, through `hostDetailQueryOptions` — the same
  * options `useHost` spreads — so the fan-out shares that read's `['host', id]`
- * cache key, path encoding, fetcher and 15-second fallback poll: a pushed
+ * cache key, path encoding, fetcher and 15-second poll: a pushed
  * invalidation refreshes them, the cache holds one entry per host, and the
  * charts keep refreshing when the stream is down.
  *
@@ -1103,7 +1103,7 @@ export function FleetOverviewPage(): ReactElement {
 
   // Bounded fan-out: at most CONSUMER_HOST_LIMIT detail reads, through the one
   // definition of that read — `hostDetailQueryOptions`, which `useHost` also
-  // spreads — so the key, path encoding, fetcher and 15 s fallback poll are
+  // spreads — so the key, path encoding, fetcher and 15 s poll are
   // shared with the host detail screen rather than copied here.
   const consumerHosts = useMemo(
     () => filteredHosts.slice(0, CONSUMER_HOST_LIMIT),

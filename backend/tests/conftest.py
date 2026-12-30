@@ -179,10 +179,12 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
-from starlette.datastructures import Address, Headers, QueryParams, State
-from starlette.websockets import WebSocketDisconnect
+from starlette.datastructures import URL, Address, Headers, QueryParams, State
+from starlette.requests import cookie_parser
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from app import main as app_main
+from app import settings as settings_module
 from app.agent_hub import protocol as hub_protocol
 from app.agent_hub import registry as hub_registry
 from app.db import models
@@ -210,8 +212,8 @@ from app.schemas.common import AppError, ErrorCode, new_ulid
 from app.security import jwt as jwt_security
 from app.security import passwords, ratelimit, tickets, tokens
 from app.security.allowlist import validate_host_name
+from app.services import ingest, realtime
 from app.services import notifications as notifications_service
-from app.services import realtime
 from app.settings import Settings, get_settings, redact, reset_settings_cache
 from app.workers import scheduler as scheduler_module
 
@@ -625,6 +627,91 @@ def _restore_logging(snapshot: _LoggingSnapshot) -> None:
         logger = logging.getLogger(name)
         logger.handlers[:] = list(handlers)
         logger.setLevel(level)
+
+
+#: The loggers the application lifespan's logging setup touches. ``configure_logging``
+#: attaches its JSON handler to the root logger and may raise its level;
+#: ``app.settings.install_log_redaction`` attaches its filter to the root logger, to the
+#: loggers in ``app.settings._REDACTED_LOGGER_NAMES`` and to the handlers they hold. The
+#: application loggers are named beside those so a handler a test attached to one of them
+#: comes back with the filter list it had.
+_LIFESPAN_LOGGER_NAMES: tuple[str, ...] = (
+    "",
+    "uvicorn",
+    "uvicorn.error",
+    "uvicorn.access",
+    "sqlalchemy.engine",
+    "influxdb_client",
+    "httpx",
+    "aiosmtplib",
+    "app",
+    "app.api",
+    "app.services",
+    "app.workers",
+)
+
+
+@dataclass(frozen=True)
+class _ProcessLogging:
+    """The process-global logging state the application lifespan replaces.
+
+    Two of the lifespan's startup steps rewrite process state rather than something a
+    fixture owns: ``app.main.configure_logging`` attaches the JSON handler to the root
+    logger, and ``app.settings.install_log_redaction`` installs its log-record factory over
+    the one it replaced and keeps that replaced factory as its delegate. Neither is undone
+    by the lifespan's shutdown, and both outlive the test that entered it.
+
+    What the leak costs is concrete: a later test that installs its own record factory on
+    top of the one still in place and then calls ``install_log_redaction`` again builds a
+    ring of two factories that call each other, and the next record built anywhere in the
+    process raises ``RecursionError``. The fixture below therefore snapshots this state
+    before the lifespan and puts it back afterwards.
+    """
+
+    record_factory: Any
+    record_factory_delegate: Any
+    loggers: tuple[
+        tuple[str, int, bool, tuple[logging.Handler, ...], tuple[logging.Filter, ...]], ...
+    ]
+    handler_filters: tuple[tuple[logging.Handler, tuple[logging.Filter, ...]], ...]
+
+
+def _snapshot_process_logging() -> _ProcessLogging:
+    """Record every logging attribute the lifespan's setup may replace."""
+    loggers: list[
+        tuple[str, int, bool, tuple[logging.Handler, ...], tuple[logging.Filter, ...]]
+    ] = []
+    handler_filters: dict[int, tuple[logging.Handler, tuple[logging.Filter, ...]]] = {}
+    for name in _LIFESPAN_LOGGER_NAMES:
+        logger = logging.getLogger(name)
+        loggers.append(
+            (name, logger.level, logger.propagate, tuple(logger.handlers), tuple(logger.filters))
+        )
+        for handler in logger.handlers:
+            handler_filters.setdefault(id(handler), (handler, tuple(handler.filters)))
+    return _ProcessLogging(
+        record_factory=logging.getLogRecordFactory(),
+        # The delegate is the factory ``install_log_redaction`` chips away from the one it
+        # installed, so restoring the factory alone would leave the redacting factory's
+        # replacement pointing at a wrapper the restored factory no longer leads to.
+        record_factory_delegate=settings_module._record_factory_delegate,
+        loggers=tuple(loggers),
+        handler_filters=tuple(handler_filters.values()),
+    )
+
+
+def _restore_process_logging(snapshot: _ProcessLogging) -> None:
+    """Put back the record factory, its delegate, the loggers and the handler filters."""
+    settings_module._record_factory_delegate = snapshot.record_factory_delegate
+    logging.setLogRecordFactory(snapshot.record_factory)
+    for name, level, propagate, handlers, filters in snapshot.loggers:
+        logger = logging.getLogger(name)
+        logger.setLevel(level)
+        logger.propagate = propagate
+        logger.handlers[:] = list(handlers)
+        logger.filters[:] = list(filters)
+    for handler, filters in snapshot.handler_filters:
+        handler.filters[:] = list(filters)
 
 
 async def _probe_database(dsn: str) -> None:
@@ -1387,17 +1474,39 @@ def fake_registry(settings: Settings) -> Iterator[FakeAgentRegistry]:
 # ---------------------------------------------------------------------------------------
 
 
+#: What the peer hanging up looks like inside a scripted inbound queue: ``receive`` reports
+#: it as ASGI's ``websocket.disconnect`` message and ``receive_json``/``receive_text`` raise
+#: ``WebSocketDisconnect``, which is how each of them ends in production.
+_PEER_DISCONNECTED: Any = object()
+
+
 class FakeWebSocket:
     """The slice of ``starlette.websockets.WebSocket`` the socket routes use.
 
-    Starlette's own container types are used for ``query_params``, ``headers``,
-    ``client`` and ``state`` so a route reads ``websocket.query_params.get("ticket")``,
-    ``websocket.headers.get("authorization")``, ``websocket.client.host`` and
-    ``websocket.state.user`` exactly as it does in production.
+    Starlette's own container types are used for ``query_params``, ``headers``, ``url``,
+    ``cookies``, ``client`` and ``state`` so a route reads ``websocket.query_params.get("ticket")``,
+    ``websocket.headers.get("authorization")``, ``websocket.url.path``,
+    ``websocket.cookies.get(name)``, ``websocket.client.host`` and ``websocket.state.user``
+    exactly as it does in production. ``url`` is a ``URL`` rather than its text, because a
+    refusal path logs ``websocket.url.path``; ``cookies`` is parsed from the ``cookie`` header
+    with Starlette's own parser, because a socket has no request object to read them from.
 
-    ``receive_json`` and ``receive_text`` pop from the scripted inbound queue and raise
-    ``WebSocketDisconnect`` once it is empty, so a handler's read loop ends the way a real
-    client hanging up ends it.
+    The two connection states are Starlette's ``WebSocketState`` members, not booleans: a
+    router that must accept a socket before refusing it reads ``client_state`` to decide
+    whether the handshake has already happened (``app.api.deps._deny`` and
+    ``app.api.routes_terminals._refuse`` both do).
+
+    ``receive`` answers in ASGI's shape — the next scripted inbound item as a
+    ``websocket.receive`` message, and ``{"type": "websocket.disconnect", "code": 1000}`` once
+    the script is spent, which is what Starlette's own ``WebSocket.receive`` returns after the
+    client hangs up. A route whose read loop tests ``message["type"]``
+    (``app.api.routes_terminals``) therefore ends the way it does in production.
+    ``receive_json`` and ``receive_text`` keep the contract the handlers that call them expect
+    and raise ``WebSocketDisconnect`` once the queue is empty.
+
+    A socket that must stay connected while something other than the browser ends the
+    conversation is built with ``hold_open=True``: ``receive`` then waits for :meth:`push` (or
+    :meth:`disconnect`) instead of reporting a disconnect, so the agent decides the ending.
     """
 
     def __init__(
@@ -1408,27 +1517,35 @@ class FakeWebSocket:
         inbound: Sequence[Any] | None = None,
         client: tuple[str, int] = ("127.0.0.1", 51820),
         path: str = "/",
+        hold_open: bool = False,
     ) -> None:
         self.query_params = QueryParams(query or "")
         self.headers = Headers(dict(headers or {}))
         self.client = Address(host=client[0], port=client[1])
-        self.url = f"ws://test{path}"
+        self.url = URL(f"ws://test{path}")
         self.path = path
+        self.cookies: dict[str, str] = cookie_parser(self.headers.get("cookie", ""))
         # The routers stash the authenticated user on ``websocket.state`` — the ticket
         # dependency sets ``state.user`` — so the double carries the same attribute and a
         # test assigns it after resolving the credential the way the dependency would.
         self.state = State()
         self.scope = {"type": "websocket", "path": path, "headers": []}
         self.accepted = False
+        self.client_state = WebSocketState.CONNECTING
+        self.application_state = WebSocketState.CONNECTING
         self.close_code: int | None = None
         self.close_reason: str | None = None
         self.sent: list[Any] = []
         self._inbound: deque[Any] = deque(inbound or ())
+        self._arrivals: asyncio.Queue[Any] = asyncio.Queue()
+        self._hold_open = hold_open
 
     async def accept(self, subprotocol: str | None = None) -> None:
         """Record the handshake acceptance."""
         del subprotocol
         self.accepted = True
+        self.client_state = WebSocketState.CONNECTED
+        self.application_state = WebSocketState.CONNECTED
 
     async def send_json(self, payload: Any) -> None:
         """Record one outbound JSON frame."""
@@ -1440,17 +1557,24 @@ class FakeWebSocket:
 
     async def receive_json(self) -> Any:
         """Return the next scripted inbound frame, or disconnect when the script is spent."""
-        item = self._pop()
+        item = await self._next_item()
+        if item is _PEER_DISCONNECTED:
+            raise WebSocketDisconnect(1000)
         return json.loads(item) if isinstance(item, str) else item
 
     async def receive_text(self) -> str:
         """Return the next scripted inbound frame as text, or disconnect when spent."""
-        item = self._pop()
+        item = await self._next_item()
+        if item is _PEER_DISCONNECTED:
+            raise WebSocketDisconnect(1000)
         return item if isinstance(item, str) else json.dumps(item)
 
     async def receive(self) -> Any:
         """Return the next inbound frame in ASGI's shape, for a handler that reads it raw."""
-        item = self._pop()
+        item = await self._next_item()
+        if item is _PEER_DISCONNECTED:
+            self.client_state = WebSocketState.DISCONNECTED
+            return {"type": "websocket.disconnect", "code": 1000}
         if isinstance(item, bytes):
             return {"type": "websocket.receive", "bytes": item}
         text = item if isinstance(item, str) else json.dumps(item)
@@ -1460,11 +1584,23 @@ class FakeWebSocket:
         """Record the close code and reason the handler chose."""
         self.close_code = code
         self.close_reason = reason
+        self.application_state = WebSocketState.DISCONNECTED
 
-    def _pop(self) -> Any:
-        if not self._inbound:
-            raise WebSocketDisconnect(1000)
-        return self._inbound.popleft()
+    def push(self, item: Any) -> None:
+        """Queue one inbound item for a socket built with ``hold_open=True``."""
+        self._arrivals.put_nowait(item)
+
+    def disconnect(self) -> None:
+        """Queue the peer hanging up, which the next ``receive`` reports as a disconnect."""
+        self._arrivals.put_nowait(_PEER_DISCONNECTED)
+
+    async def _next_item(self) -> Any:
+        """Return the next inbound item: the script, then a held-open socket's arrivals."""
+        if self._inbound:
+            return self._inbound.popleft()
+        if self._hold_open and self.client_state is not WebSocketState.DISCONNECTED:
+            return await self._arrivals.get()
+        return _PEER_DISCONNECTED
 
 
 @pytest.fixture
@@ -1473,6 +1609,8 @@ def fake_websocket() -> Callable[..., FakeWebSocket]:
 
     ``fake_websocket(query={"ticket": value}, inbound=[...])`` is the shape a ticket test
     needs: the query string the browser would present and the frames the client would send.
+    ``hold_open=True`` keeps the socket connected after the scripted frames run out, so a test
+    can let the far side end the conversation.
     """
 
     def _build(
@@ -1482,9 +1620,15 @@ def fake_websocket() -> Callable[..., FakeWebSocket]:
         inbound: Sequence[Any] | None = None,
         client: tuple[str, int] = ("127.0.0.1", 51820),
         path: str = "/",
+        hold_open: bool = False,
     ) -> FakeWebSocket:
         return FakeWebSocket(
-            query=query, headers=headers, inbound=inbound, client=client, path=path
+            query=query,
+            headers=headers,
+            inbound=inbound,
+            client=client,
+            path=path,
+            hold_open=hold_open,
         )
 
     return _build
@@ -1617,6 +1761,11 @@ async def _reset_process_singletons() -> None:
     hub_registry.reset_registry()
     _rebind_app_aliases("registry", hub_registry.registry)
     realtime.reset_hub()
+    # Ingest holds its dedupe window, a test's evaluator hook and both stage failure records
+    # in module state, and a recorded failure stays published on the health report for
+    # ``STAGE_FAILURE_VISIBILITY_SECONDS``. A test that provokes a failing ingest savepoint
+    # would otherwise leave the ``workers`` component false for every test that follows it.
+    ingest.reset_ingest_state()
     tickets.reset_tickets()
     ratelimit.reset_limiter()
     scheduler_module.reset_scheduler()
@@ -1705,13 +1854,20 @@ async def lifespan(
 
     Yields the :class:`BackgroundLoops` record, so a wiring test can assert the lifespan
     reached ``scheduler.start()``.
+
+    The process-global logging state the startup steps replace is snapshotted on the way in
+    and put back on the way out (see :class:`_ProcessLogging`): the rest of the suite runs
+    in the same process, and a redaction factory left installed beneath a later test's own
+    factory recurses until the interpreter refuses the frame.
     """
     no_background_loops.armed = True
+    logging_before = _snapshot_process_logging()
     try:
         async with app_instance.router.lifespan_context(app_instance):
             yield no_background_loops
     finally:
         no_background_loops.armed = False
+        _restore_process_logging(logging_before)
 
 
 @pytest.fixture

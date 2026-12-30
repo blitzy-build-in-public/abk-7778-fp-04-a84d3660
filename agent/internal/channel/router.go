@@ -30,6 +30,14 @@ import (
 // bad frame into a stream or request failure and keeps the connection for the
 // next operator action.
 //
+// An operation reaches its handler in one of two spellings: the op named in the
+// payload of a request or a stream.open — what the control plane's frame
+// builders send — or the op used as the frame type itself, which is the shape
+// the folder brief lists. Both are honoured. A frame type that is neither a
+// known frame type nor a known op is answered `unsupported` and logged at Warn
+// with its type and id, because frames.go's Decode lets an unknown type through
+// for forward compatibility and an unrecognised frame is never dropped silently.
+//
 // Two concurrency rules hold throughout:
 //
 //   - The frame handlers this file registers run on the connection's single
@@ -44,12 +52,23 @@ import (
 //     reads the gap in those numbers as a dropped frame, so two producers on one
 //     stream (a PTY's read loop and its closing path, say) must not interleave.
 
-// maxOpenStreams bounds the streams one connection may hold at once. Two
+// defaultMaxStreams bounds the streams one connection may hold at once. Two
 // terminals, a couple of container log streams, one pull, one deploy and a
 // backfill fit comfortably inside it; the ceiling exists so a control plane that
 // opens streams without closing them cannot grow the agent's goroutine count
-// without bound (plan 0.4.5's bounded buffering).
-const maxOpenStreams = 64
+// without bound (plan 0.4.5's bounded buffering). No request may spawn unbounded
+// goroutines, which is why the ceiling is fixed and never derived from what a
+// peer asks for. RouterOptions.MaxStreams overrides it.
+const defaultMaxStreams = 16
+
+// defaultRequestTimeout bounds one one-shot operation — a listing, an
+// inspection, a container action, an on-demand probe — so a daemon call that
+// never answers cannot hold a goroutine, and an operator's request, for ever.
+// The bound sits above the agent's 10 s container-stop grace and under the
+// control plane's own 60 s allowance for a container action, so the agent is
+// the side that answers a stuck operation, and it answers with CodeTimeout.
+// RouterOptions.RequestTimeout overrides it.
+const defaultRequestTimeout = 30 * time.Second
 
 // RouterOptions configures a Router. Config is required; every other field has
 // a defined default.
@@ -65,6 +84,18 @@ type RouterOptions struct {
 
 	// Now is the clock the router stamps on its log lines. nil uses time.Now.
 	Now func() time.Time
+
+	// MaxStreams is the ceiling on streams one connection may hold open at
+	// once. Zero or negative takes defaultMaxStreams. It is the whole bound on
+	// the goroutines a peer can cause: a stream above the ceiling is refused
+	// with CodeBusy rather than started.
+	MaxStreams int
+
+	// RequestTimeout bounds one one-shot operation. Zero or negative takes
+	// defaultRequestTimeout. An operation that outlives it is answered with
+	// CodeTimeout and its context is cancelled, which stops the daemon call or
+	// probe batch it was running.
+	RequestTimeout time.Duration
 
 	// Docker answers the docker.* operations. nil means the Docker runtime is
 	// unavailable on this host: every docker.* op is answered with
@@ -131,6 +162,12 @@ func NewRouter(opts RouterOptions) (*Router, error) {
 	if opts.Probe == nil {
 		opts.Probe = probe.Run
 	}
+	if opts.MaxStreams <= 0 {
+		opts.MaxStreams = defaultMaxStreams
+	}
+	if opts.RequestTimeout <= 0 {
+		opts.RequestTimeout = defaultRequestTimeout
+	}
 	return &Router{
 		opts:     opts,
 		cfg:      opts.Config,
@@ -156,14 +193,30 @@ func (r *Router) Config() *config.Config {
 	return r.cfg
 }
 
-// Attach registers the router's handlers on the client: the three inbound frame
-// types the agent acts on, and the disconnect callback that cancels every
-// stream the lost connection carried.
+// Attach registers the router's handlers on the client: the three control-plane
+// frame types the agent acts on, the fallback that answers a frame type this
+// build does not know, and the disconnect callback that cancels every stream
+// the lost connection carried.
 func (r *Router) Attach(c *Client) {
 	c.On(TypeRequest, r.onRequest)
 	c.On(TypeStreamOpen, r.onStreamOpen)
 	c.On(TypeConfigSync, r.onConfigSync)
+	// frames.go's Decode lets an unknown frame type through so a newer control
+	// plane is not failed at the socket (plan 0.1.3's forward compatibility).
+	// That makes answering it this file's job: without this registration the
+	// client logs it at Debug and drops it, and the operator's request never
+	// gets an answer at all.
+	c.OnUnknown(r.onUnknown)
 	c.OnDisconnect(r.connectionLost)
+}
+
+// ActiveStreams reports how many streams the router is holding open right now.
+// It is the observable form of the MaxStreams ceiling: a caller checking the
+// host's stream budget reads it instead of guessing from the configuration.
+func (r *Router) ActiveStreams() int {
+	r.streamsMu.Lock()
+	defer r.streamsMu.Unlock()
+	return len(r.streams)
 }
 
 // Close cancels every open stream and leaves the router refusing new ones. It
@@ -255,16 +308,26 @@ func (r *Router) handleRequest(ctx context.Context, f Frame) {
 		r.answerError(f, CodeInvalidPayload, "the request payload names no operation")
 		return
 	}
+	r.requestOp(ctx, f, op)
+}
+
+// requestOp runs one one-shot operation under the request deadline and answers
+// it. The deadline is derived from the connection's context, so a disconnect
+// still cancels the operation at once; expiry is answered with CodeTimeout by
+// answerOpError rather than left to the operation's own client to label.
+func (r *Router) requestOp(ctx context.Context, f Frame, op string) {
+	opCtx, cancel := context.WithTimeout(ctx, r.requestTimeout())
+	defer cancel()
 
 	switch op {
 	case OpDockerList:
-		r.handleDockerList(ctx, f)
+		r.handleDockerList(opCtx, f)
 	case OpDockerInspect:
-		r.handleDockerLifecycle(ctx, f, op)
+		r.handleDockerLifecycle(opCtx, f, op)
 	case OpDockerStart, OpDockerStop, OpDockerRestart:
-		r.handleDockerLifecycle(ctx, f, op)
+		r.handleDockerLifecycle(opCtx, f, op)
 	case OpProbeRun:
-		r.handleProbeRun(ctx, f)
+		r.handleProbeRun(opCtx, f)
 	case OpPtyOpen, OpDockerLogs, OpDockerPull, OpDeployRun, OpDeployRollback, OpLogsRead:
 		// These operations answer with a stream. A request frame cannot carry
 		// one: the control plane opens them with stream.open (frames.go's op
@@ -272,16 +335,49 @@ func (r *Router) handleRequest(ctx context.Context, f Frame) {
 		r.answerError(f, CodeUnsupported,
 			fmt.Sprintf("%s opens a stream and must arrive as stream.open", op))
 	default:
-		r.logger().Warn("refusing an unknown one-shot operation", slog.String("op", op))
+		r.logger().Warn("refusing an unknown one-shot operation",
+			slog.String("type", f.Type),
+			slog.String("id", f.ID),
+			slog.String("op", op),
+		)
 		r.answerError(f, CodeUnsupported, fmt.Sprintf("operation %q is not supported", op))
 	}
 }
 
-// onStreamOpen handles a `stream.open` frame by registering the stream and
-// starting the operation on its own goroutine. The stream is registered before
-// the goroutine starts, so a `stream.close` that arrives in the same batch of
-// frames finds it.
+// requestTimeout reads the resolved one-shot deadline.
+func (r *Router) requestTimeout() time.Duration {
+	if r.opts.RequestTimeout > 0 {
+		return r.opts.RequestTimeout
+	}
+	return defaultRequestTimeout
+}
+
+// answerOpError answers a failed one-shot operation. When the request's own
+// deadline is what ended it, the answer is CodeTimeout: the operation's client
+// reports its own cancellation as `cancelled`, which is right for a stream whose
+// caller went away but hides the fact that the request outlived the bound the
+// agent gave it.
+func (r *Router) answerOpError(ctx context.Context, f Frame, code, message string) {
+	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		r.answerError(f, CodeTimeout, "the operation did not finish before the request deadline")
+		return
+	}
+	r.answerError(f, code, message)
+}
+
+// onStreamOpen handles a `stream.open` frame: it reads the op the frame names
+// and hands it to startStream.
 func (r *Router) onStreamOpen(ctx context.Context, f Frame) {
+	if f.StreamID == "" {
+		// A stream operation that names no stream id opens nothing and has no
+		// stream to answer on, so it is answered as a response frame rather
+		// than dropped: the control plane is told the frame was malformed
+		// instead of waiting out its own request timeout.
+		r.logger().Warn("refusing a stream.open frame with no stream id",
+			slog.String("type", f.Type), slog.String("id", f.ID))
+		r.sendResponseError(f, CodeInvalidPayload, "a stream operation needs a stream_id")
+		return
+	}
 	op, err := opOf(f)
 	if err != nil {
 		r.sendStreamError(f.StreamID, CodeInvalidPayload, "the stream.open payload is not a JSON object")
@@ -291,8 +387,17 @@ func (r *Router) onStreamOpen(ctx context.Context, f Frame) {
 		r.sendStreamError(f.StreamID, CodeInvalidPayload, "the stream.open payload names no operation")
 		return
 	}
+	r.startStream(ctx, f, op)
+}
+
+// startStream registers a stream for the operation named and starts the
+// operation on its own goroutine. The stream is registered before the goroutine
+// starts, so a `stream.close` that arrives in the same batch of frames finds it.
+func (r *Router) startStream(ctx context.Context, f Frame, op string) {
 	if f.StreamID == "" {
-		r.logger().Warn("refusing a stream.open frame with no stream id", slog.String("op", op))
+		r.logger().Warn("refusing a stream operation with no stream id",
+			slog.String("type", f.Type), slog.String("id", f.ID), slog.String("op", op))
+		r.sendResponseError(f, CodeInvalidPayload, "a stream operation needs a stream_id")
 		return
 	}
 
@@ -318,7 +423,11 @@ func (r *Router) onStreamOpen(ctx context.Context, f Frame) {
 	case OpDockerList, OpDockerInspect, OpDockerStart, OpDockerStop, OpDockerRestart, OpProbeRun:
 		st.fail(CodeUnsupported, fmt.Sprintf("%s answers with a response, not a stream", op))
 	default:
-		r.logger().Warn("refusing an unknown streaming operation", slog.String("op", op))
+		r.logger().Warn("refusing an unknown streaming operation",
+			slog.String("type", f.Type),
+			slog.String("id", f.ID),
+			slog.String("op", op),
+		)
 		st.fail(CodeUnsupported, fmt.Sprintf("operation %q is not supported", op))
 	}
 }
@@ -338,6 +447,15 @@ func (r *Router) handleStreamControl(_ context.Context, f Frame) {
 		r.answerError(f, CodeInvalidPayload, "the control payload names no operation")
 		return
 	}
+	r.applyStreamControl(f, op)
+}
+
+// applyStreamControl applies one control operation to the stream it names. The
+// pty.input and pty.resize operations act on a terminal session's own stream;
+// pty.close and stream.close end it. Both spellings of the close exist — the
+// folder brief's pty.close op and the control plane's generic stream.close op —
+// and both are honoured.
+func (r *Router) applyStreamControl(f Frame, op string) {
 	st, ok := r.stream(f.StreamID)
 	if !ok {
 		r.answerError(f, CodeInvalidPayload,
@@ -356,8 +474,94 @@ func (r *Router) handleStreamControl(_ context.Context, f Frame) {
 		r.applyStreamClose(st, f)
 	default:
 		r.logger().Warn("refusing an unknown stream-control operation",
-			slog.String("op", op), slog.String("stream_id", f.StreamID))
+			slog.String("type", f.Type),
+			slog.String("id", f.ID),
+			slog.String("op", op),
+			slog.String("stream_id", f.StreamID),
+		)
 		r.answerError(f, CodeUnsupported, fmt.Sprintf("operation %q is not supported", op))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Unknown frame types and the op-as-type spelling
+// ---------------------------------------------------------------------------
+
+// onUnknown handles a frame whose type this build does not know: neither an
+// agent frame type nor a control-plane frame type (frames.go's IsInbound and
+// IsOutbound both reject it). frames.go's Decode let it through on purpose, so
+// that a newer control plane does not fail at the socket (plan 0.1.3's forward
+// compatibility), which makes answering it here the price of that tolerance.
+//
+// Two shapes reach this function. A frame type that names one of the closed op
+// set is the second spelling of an operation: the folder brief lists ops as
+// frame types, while the control plane's builders carry the op in the payload of
+// a request or a stream.open (backend/app/agent_hub/protocol.py). Both are
+// honoured, so an operation reaches the one handler that owns it whichever way
+// it was spelled. Any other type is answered `unsupported` and logged at Warn
+// with its type and id: an unrecognised frame is never dropped silently.
+func (r *Router) onUnknown(ctx context.Context, f Frame) {
+	if r.dispatchByOpName(ctx, f, f.Type) {
+		return
+	}
+	r.logger().Warn("refusing a frame of an unknown type",
+		slog.String("type", f.Type),
+		slog.String("id", f.ID),
+		slog.String("stream_id", f.StreamID),
+	)
+	// The answer is a response frame even when the frame carries a stream id:
+	// an unknown type may belong to a live stream this build does not know how
+	// to extend, and answering with stream.error would end that stream over a
+	// frame that only needed refusing.
+	r.sendResponseError(f, CodeUnsupported, fmt.Sprintf("frame type %q is not supported", f.Type))
+}
+
+// dispatchByOpName routes a frame whose type is itself an operation name to the
+// handler that operation belongs to, reporting whether the type named one.
+func (r *Router) dispatchByOpName(ctx context.Context, f Frame, op string) bool {
+	switch {
+	case isStreamControlOp(op):
+		r.applyStreamControl(f, op)
+	case isStreamOp(op):
+		r.startStream(ctx, f, op)
+	case isRequestOp(op):
+		go r.requestOp(ctx, f, op)
+	default:
+		return false
+	}
+	return true
+}
+
+// isStreamOp reports whether op opens a stream: the six operations the control
+// plane opens with a stream.open frame.
+func isStreamOp(op string) bool {
+	switch op {
+	case OpDockerLogs, OpDockerPull, OpPtyOpen, OpDeployRun, OpDeployRollback, OpLogsRead:
+		return true
+	default:
+		return false
+	}
+}
+
+// isStreamControlOp reports whether op acts on a stream an earlier stream.open
+// opened: a terminal's keystrokes, geometry and close, and the generic
+// stream.close.
+func isStreamControlOp(op string) bool {
+	switch op {
+	case OpPtyInput, OpPtyResize, OpPtyClose, OpStreamClose:
+		return true
+	default:
+		return false
+	}
+}
+
+// isRequestOp reports whether op answers with one response frame.
+func isRequestOp(op string) bool {
+	switch op {
+	case OpDockerList, OpDockerInspect, OpDockerStart, OpDockerStop, OpDockerRestart, OpProbeRun:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -381,7 +585,7 @@ func (r *Router) newStream(parent context.Context, id string) (*streamState, err
 	if _, exists := r.streams[id]; exists {
 		return nil, fmt.Errorf("stream %q is already open", id)
 	}
-	if len(r.streams) >= maxOpenStreams {
+	if limit := r.maxStreams(); len(r.streams) >= limit {
 		return nil, fmt.Errorf("the host already holds %d open streams", len(r.streams))
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -405,6 +609,14 @@ func (r *Router) Bind(c *Client) {
 	r.mu.Lock()
 	r.client = c
 	r.mu.Unlock()
+}
+
+// maxStreams reads the resolved stream ceiling.
+func (r *Router) maxStreams() int {
+	if r.opts.MaxStreams > 0 {
+		return r.opts.MaxStreams
+	}
+	return defaultMaxStreams
 }
 
 // stream looks up an open stream.
@@ -708,13 +920,13 @@ func (r *Router) handleDockerList(ctx context.Context, f Frame) {
 	op, err := r.dockerOp()
 	if err != nil {
 		code, message := FrameCode(err)
-		r.answerError(f, code, message)
+		r.answerOpError(ctx, f, code, message)
 		return
 	}
 	listed, err := op.List(ctx, req.All)
 	if err != nil {
 		code, message := FrameCode(err)
-		r.answerError(f, code, message)
+		r.answerOpError(ctx, f, code, message)
 		return
 	}
 	containers := make([]collector.Container, 0, len(listed))
@@ -743,7 +955,7 @@ func (r *Router) handleDockerLifecycle(ctx context.Context, f Frame, op string) 
 	dockerOp, err := r.dockerOp()
 	if err != nil {
 		code, message := FrameCode(err)
-		r.answerError(f, code, message)
+		r.answerOpError(ctx, f, code, message)
 		return
 	}
 
@@ -752,7 +964,7 @@ func (r *Router) handleDockerLifecycle(ctx context.Context, f Frame, op string) 
 		detail, err := dockerOp.Inspect(ctx, req.ContainerID)
 		if err != nil {
 			code, message := FrameCode(err)
-			r.answerError(f, code, message)
+			r.answerOpError(ctx, f, code, message)
 			return
 		}
 		r.answer(f, map[string]any{"container": wireContainerDetail{
@@ -766,21 +978,21 @@ func (r *Router) handleDockerLifecycle(ctx context.Context, f Frame, op string) 
 		}})
 	case OpDockerStart:
 		container, err := dockerOp.Start(ctx, req.ContainerID)
-		r.answerLifecycle(f, container, err)
+		r.answerLifecycle(ctx, f, container, err)
 	case OpDockerStop:
 		container, err := dockerOp.Stop(ctx, req.ContainerID)
-		r.answerLifecycle(f, container, err)
+		r.answerLifecycle(ctx, f, container, err)
 	case OpDockerRestart:
 		container, err := dockerOp.Restart(ctx, req.ContainerID)
-		r.answerLifecycle(f, container, err)
+		r.answerLifecycle(ctx, f, container, err)
 	}
 }
 
 // answerLifecycle sends a lifecycle answer: the container as it now stands.
-func (r *Router) answerLifecycle(f Frame, container docker.Container, err error) {
+func (r *Router) answerLifecycle(ctx context.Context, f Frame, container docker.Container, err error) {
 	if err != nil {
 		code, message := FrameCode(err)
-		r.answerError(f, code, message)
+		r.answerOpError(ctx, f, code, message)
 		return
 	}
 	r.answer(f, map[string]any{"container": wireContainer(container)})
@@ -817,6 +1029,14 @@ func (r *Router) handleProbeRun(ctx context.Context, f Frame) {
 		return
 	}
 	results := r.opts.Probe(ctx, checks)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// The run outlived the request deadline: probe.Run reports the checks it
+		// did not finish as down, but the request itself failed, and the control
+		// plane is told so rather than being handed a partial answer as a whole
+		// one.
+		r.answerOpError(ctx, f, CodeTimeout, "the probe run did not finish before the request deadline")
+		return
+	}
 	if results == nil {
 		results = []probe.Result{}
 	}

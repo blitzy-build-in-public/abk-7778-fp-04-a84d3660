@@ -254,6 +254,7 @@ type Client struct {
 
 	mu       sync.Mutex
 	handlers map[string][]FrameHandler
+	unknown  FrameHandler
 	disconns []func()
 	active   *session
 	running  bool
@@ -320,6 +321,26 @@ func (c *Client) On(typ string, h FrameHandler) {
 		c.handlers = make(map[string][]FrameHandler)
 	}
 	c.handlers[typ] = append(c.handlers[typ], h)
+}
+
+// OnUnknown registers h for a frame whose type this build does not know:
+// neither an agent frame type nor a control-plane frame type (frames.go's
+// IsInbound and IsOutbound both reject it). Decode lets such a type through so
+// that a newer control plane does not fail at the socket (plan 0.1.3's forward
+// compatibility), and this hook is how the dispatcher answers it instead of the
+// frame being dropped. One handler is kept; a second registration replaces the
+// first.
+func (c *Client) OnUnknown(h FrameHandler) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unknown = h
+}
+
+// unknownHandler returns the registered unknown-type handler, if any.
+func (c *Client) unknownHandler() FrameHandler {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.unknown
 }
 
 // OnDisconnect registers fn to run every time an established connection ends —
@@ -861,9 +882,26 @@ func (s *session) classifyRead(err error) error {
 // deliver hands one decoded frame to the handlers registered for its type.
 // Pong frames are the liveness answer and need no handler; a handler that panics
 // is contained here so one bad handler cannot take the connection's reader down.
+//
+// A type this build does not know at all — neither an agent frame type nor a
+// control-plane frame type — goes to the unknown-type handler when one is
+// registered, so it is answered rather than dropped and logged at Warn when
+// nothing is. A known type with no handler (pong, or stream.ack which this
+// control plane never sends) is simply read past.
 func (c *Client) deliver(ctx context.Context, f Frame) {
 	handlers := c.handlersFor(f.Type)
 	if len(handlers) == 0 {
+		if !IsInbound(f.Type) && !IsOutbound(f.Type) {
+			if h := c.unknownHandler(); h != nil {
+				c.invoke(ctx, h, f)
+				return
+			}
+			c.logger().Warn("channel frame of an unknown type",
+				slog.String("type", f.Type),
+				slog.String("id", f.ID),
+			)
+			return
+		}
 		if f.Type != TypePong {
 			c.logger().Debug("channel frame with no handler",
 				slog.String("type", f.Type),

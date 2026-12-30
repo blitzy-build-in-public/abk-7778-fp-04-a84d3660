@@ -144,9 +144,12 @@ def test_log_path_accepts_a_root_reached_through_a_symlink(tmp_path: Path) -> No
     ("path", "root", "expected"),
     [
         ("/var/log/app.log", "/var/log", "/var/log/app.log"),
+        ("/var/log/fleetview/app.log", "/var/log", "/var/log/fleetview/app.log"),
+        ("/var/log//fleetview/app.log", "/var/log", "/var/log/fleetview/app.log"),
         ("/var/log/app.log", "/var/log/", "/var/log/app.log"),
         ("/var/log/", "/var/log", "/var/log"),
         ("/var/log", "/var/log", "/var/log"),
+        ("/var/logs", "/var/logs", "/var/logs"),
         ("/var/log/../log/app.log", "/var/log", "/var/log/app.log"),
         ("/etc/passwd", "/", "/etc/passwd"),
     ],
@@ -161,7 +164,10 @@ def test_log_path_normalises_and_accepts_a_contained_path(
     ("path", "root"),
     [
         ("/var/logs-evil/app.log", "/var/logs"),
+        ("/var/logs-evil/x.log", "/var/logs"),
         ("/var/log/../etc/passwd", "/var/log"),
+        ("/var/log/../../../etc/shadow", "/var/log"),
+        ("/etc/shadow", "/var/log"),
         ("var/log/app.log", "/var/log"),
         ("/var/log/app.log", "var/log"),
     ],
@@ -176,6 +182,8 @@ def test_log_path_refuses_escape_and_relative_arguments(path: str, root: str) ->
 )
 def test_log_path_refuses_a_nul_byte(path: str, root: str) -> None:
     error = _rejection(validate_log_path, path, root)
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 400
     assert error.message == "value must not contain a NUL byte"
 
 
@@ -200,6 +208,7 @@ def test_repo_path_refuses_a_dotdot_segment_relative_path_or_nul(path: str) -> N
     [
         "nginx",
         "nginx:1.23",
+        "nginx:1.27",
         "nginx:v1.0.2-rc1",
         "library/nginx",
         "docker.io/library/nginx",
@@ -208,6 +217,9 @@ def test_repo_path_refuses_a_dotdot_segment_relative_path_or_nul(path: str) -> N
         f"nginx:1.23@{DIGEST}",
         "my.registry/team/app:v1.0",
         "ghcr.io/owner/img",
+        "ghcr.io/org/app:1.0.0",
+        f"ghcr.io/org/app@{DIGEST}",
+        f"ghcr.io/org/app:1.0.0@{DIGEST}",
         "localhost/app",
         "team/app.v1",
         "a" * 255,
@@ -267,9 +279,13 @@ def test_image_reference_refuses_a_reference_that_names_only_a_registry(referenc
 @pytest.mark.parametrize(
     "reference",
     [
+        "nginx; rm -rf /",
         "nginx;rm",
         "nginx rm",
+        "nginx\t1",
+        "nginx:1.27\n",
         "nginx$HOME",
+        "$(id)",
         "nginx`id`",
         "nginx\\x",
         "nginx\x00",
@@ -325,6 +341,7 @@ def test_registry_admits_a_widened_allowlist_and_refuses_the_default() -> None:
     assert validate_registry("ghcr.io/owner/img", ("ghcr.io",)) == "ghcr.io"
     assert validate_registry("localhost/app", ("localhost",)) == "localhost"
     assert _rejection(validate_registry, "ghcr.io/owner/img").code is ErrorCode.validation_error
+    assert _rejection(validate_registry, "localhost/app").code is ErrorCode.validation_error
 
 
 @pytest.mark.parametrize(
@@ -332,7 +349,9 @@ def test_registry_admits_a_widened_allowlist_and_refuses_the_default() -> None:
     [
         ("ghcr.io/owner/img", ("docker.io",)),
         ("ghcr.io/owner/img", ()),
+        ("nginx", ()),
         ("nginx", ("ghcr.io",)),
+        ("localhost/app", ("docker.io",)),
         ("index.docker.io/library/nginx", ("ghcr.io",)),
     ],
 )
@@ -378,7 +397,12 @@ def test_revision_accepts_a_branch_name(ref: str) -> None:
         "a//b",
         "a" * 39,
         "a" * 41,
+        "HEAD; rm -rf /",
+        "main --upload-pack=/bin/sh",
         "main branch",
+        "main\n",
+        "main`id`",
+        "$(id)",
         "main~1",
         "g" * 256,
     ],
@@ -392,27 +416,53 @@ def test_revision_refuses_an_option_shaped_or_traversal_shaped_ref(ref: str) -> 
 # ------------------------------------------------------------------------ ids and units
 
 
-@pytest.mark.parametrize("cid", ["abc123def456", "a" * 64])
+@pytest.mark.parametrize("cid", ["abc123def456", "abc123def4567890abcdef", "a" * 64])
 def test_container_id_accepts_dockers_alphabet_and_length_range(cid: str) -> None:
     assert validate_container_id(cid) == cid
 
 
-@pytest.mark.parametrize("cid", ["abc123def45", "ABC123DEF456", "abc123def45g", "a" * 65, ""])
+@pytest.mark.parametrize(
+    "cid",
+    ["abc123def45", "ABC123DEF456", "abc123def45g", "a" * 65, "abc123def456;rm -rf /", ""],
+)
 def test_container_id_refuses_anything_else(cid: str) -> None:
-    assert (
-        _rejection(validate_container_id, cid).message
-        == "container id must match ^[a-f0-9]{12,64}$"
-    )
+    error = _rejection(validate_container_id, cid)
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 400
+    assert error.message == "container id must match ^[a-f0-9]{12,64}$"
 
 
-@pytest.mark.parametrize("unit", ["nginx.service", "getty@tty1.service", "docker-compose:svc"])
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "nginx.service",
+        "docker.service",
+        "getty@tty1.service",
+        "php8.2-fpm.service",
+        "docker-compose:svc",
+    ],
+)
 def test_unit_name_accepts_a_systemd_unit(unit: str) -> None:
     assert validate_unit_name(unit) == unit
 
 
-@pytest.mark.parametrize("unit", ["", "nginx service", "nginx;rm", "nginx\n"])
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "",
+        "nginx service",
+        "nginx;rm",
+        "nginx\n",
+        "/bin/sh",
+        "nginx`id`",
+        "$(id)",
+        "a" * 256,
+    ],
+)
 def test_unit_name_refuses_anything_else(unit: str) -> None:
     error = _rejection(validate_unit_name, unit)
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 400
     assert error.message == "unit name must match ^[A-Za-z0-9@._:-]{1,255}$"
 
 
@@ -449,10 +499,19 @@ def test_threshold_refuses_a_non_numeric_boolean_or_non_finite_value(value: obje
     [
         ("cpu.usage_user", 90, 90.0),
         ("cpu.usage_total", 0.0, 0.0),
+        ("cpu.usage_total", 100, 100.0),
+        ("mem.used_percent", 0, 0.0),
         ("mem.used_percent", 100, 100.0),
+        ("disk.used_percent", 0, 0.0),
+        ("disk.used_percent", 100, 100.0),
         ("disk.used_percent", 85.5, 85.5),
         ("mem.used_bytes", 0, 0.0),
+        ("disk.used_bytes", 0, 0.0),
+        ("disk.free_bytes", 0, 0.0),
+        ("disk.total_bytes", 1_099_511_627_776, 1_099_511_627_776.0),
+        ("disk.inodes_free", 0, 0.0),
         ("disk.inodes_free", 5, 5.0),
+        ("net.sent_errors", 0, 0.0),
         ("net.sent_errors", 5, 5.0),
         ("process.present", 0.0, 0.0),
     ],
@@ -463,22 +522,29 @@ def test_threshold_returns_a_float_within_the_metrics_bound(
     assert validate_threshold(metric, value) == expected
 
 
-def test_threshold_bounds_follow_the_metric_unit() -> None:
-    assert _rejection(validate_threshold, "cpu.usage_user", 100.1).message == (
-        "percent threshold must be between 0 and 100"
-    )
-    assert _rejection(validate_threshold, "cpu.usage_user", -0.1).message == (
-        "percent threshold must be between 0 and 100"
-    )
-    assert _rejection(validate_threshold, "net.sent_errors", -0.1).message == (
-        "threshold for this metric must be zero or greater"
-    )
-    assert _rejection(validate_threshold, "process.present", -1).message == (
-        "threshold for this metric must be zero or greater"
-    )
-    assert _rejection(validate_threshold, "gpu.temperature", 1.0).message == (
-        "metric is not one this control plane evaluates"
-    )
+@pytest.mark.parametrize(
+    ("metric", "value", "message"),
+    [
+        ("cpu.usage_total", -1, "percent threshold must be between 0 and 100"),
+        ("cpu.usage_total", 100.1, "percent threshold must be between 0 and 100"),
+        ("cpu.usage_total", 101, "percent threshold must be between 0 and 100"),
+        ("cpu.usage_user", -0.1, "percent threshold must be between 0 and 100"),
+        ("mem.used_percent", 100.1, "percent threshold must be between 0 and 100"),
+        ("disk.used_percent", -1, "percent threshold must be between 0 and 100"),
+        ("disk.used_percent", 101, "percent threshold must be between 0 and 100"),
+        ("mem.used_bytes", -1, "threshold for this metric must be zero or greater"),
+        ("disk.free_bytes", -1, "threshold for this metric must be zero or greater"),
+        ("net.sent_errors", -0.1, "threshold for this metric must be zero or greater"),
+        ("net.sent_errors", -5, "threshold for this metric must be zero or greater"),
+        ("process.present", -1, "threshold for this metric must be zero or greater"),
+        ("gpu.temperature", 1.0, "metric is not one this control plane evaluates"),
+    ],
+)
+def test_threshold_bounds_follow_the_metric_unit(metric: str, value: float, message: str) -> None:
+    error = _rejection(validate_threshold, metric, value)
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 400
+    assert error.message == message
 
 
 # ------------------------------------------------------------------------ counts and intervals
@@ -491,9 +557,10 @@ def test_breach_count_accepts_the_fixed_range(value: int) -> None:
 
 @pytest.mark.parametrize("value", [0, 11, -1, True, False])
 def test_breach_count_refuses_outside_the_fixed_range(value: int) -> None:
-    assert _rejection(validate_breach_count, value).message == (
-        "consecutive_breaches must be between 1 and 10"
-    )
+    error = _rejection(validate_breach_count, value)
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 400
+    assert error.message == "consecutive_breaches must be between 1 and 10"
 
 
 @pytest.mark.parametrize("value", [60, 3600, 86400])
@@ -503,9 +570,10 @@ def test_repeat_interval_accepts_the_fixed_range(value: int) -> None:
 
 @pytest.mark.parametrize("value", [59, 86401, -60, True, False])
 def test_repeat_interval_refuses_outside_the_fixed_range(value: int) -> None:
-    assert _rejection(validate_repeat_interval, value).message == (
-        "repeat_interval_seconds must be between 60 and 86400"
-    )
+    error = _rejection(validate_repeat_interval, value)
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 400
+    assert error.message == "repeat_interval_seconds must be between 60 and 86400"
 
 
 # ------------------------------------------------------------------------ cursors

@@ -11,9 +11,18 @@ These cases pin the precedence order the module's comment, tuple and docstrings 
 ``FLEETVIEW_DATABASE_URL``, then the built-in default — together with the blank-value
 handling around it, and that a run exporting nothing reports no configured DSN at all, so
 the integration modules keep skipping themselves as README.md and the Makefile state.
+
+The ``base_env`` cases drive the session fixture itself, because it is what publishes the
+resolved DSN into the environment the integration modules read: a run that exported
+nothing must leave ``FLEETVIEW_DATABASE_URL`` empty there, or those modules connect to the
+built-in test database instead of skipping and a unit-only run fails without PostgreSQL.
 """
 
 from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
 
@@ -22,6 +31,7 @@ from tests.conftest import (
     _DEFAULT_TEST_DSN,
     _configured_database_url,
     _resolve_test_database_url,
+    base_env,
 )
 
 # Assembled at run time so no credential-shaped literal sits in the file; these are DSNs
@@ -115,3 +125,68 @@ def test_resolver_ignores_blank_values_and_strips_the_winner(
     monkeypatch.setenv("TEST_DATABASE_URL", "\n")
     monkeypatch.setenv("FLEETVIEW_DATABASE_URL", f"  {_CI}\n")
     assert _resolve_test_database_url() == _CI
+
+
+@contextmanager
+def _base_env_session() -> Iterator[None]:
+    """Enter the session-scoped ``base_env`` fixture and leave through its own teardown.
+
+    ``base_env`` is autouse and session-scoped, so requesting it by name yields the value
+    the fixture produced long before any case runs. Calling the function behind the fixture
+    is what lets a case observe its setup, and closing the generator runs the ``finally``
+    block that puts the environment back as it found it.
+    """
+    session = base_env._get_wrapped_function()()
+    next(session)
+    try:
+        yield
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize(
+    ("exported", "expected"),
+    [
+        pytest.param({}, None, id="nothing-exported"),
+        pytest.param({"FLEETVIEW_DATABASE_URL": "   "}, "   ", id="blank-value"),
+    ],
+)
+def test_base_env_invents_no_database_url_for_the_session(
+    monkeypatch: pytest.MonkeyPatch, exported: dict[str, str], expected: str | None
+) -> None:
+    """The integration modules skip on an empty value: the fixture must not fill one in.
+
+    A value the fixture manufactured here would also be the built-in ``fleetview_test`` DSN,
+    which no run that exported nothing has started a PostgreSQL for.
+    """
+    for variable, value in exported.items():
+        monkeypatch.setenv(variable, value)
+    with _base_env_session():
+        assert os.environ.get("FLEETVIEW_DATABASE_URL") == expected
+
+
+@pytest.mark.parametrize(
+    ("variable", "exported"),
+    [
+        pytest.param("FLEETVIEW_TEST_DATABASE_URL", _DEDICATED, id="test-only-variable"),
+        pytest.param("TEST_DATABASE_URL", _LOCAL, id="test-database-url"),
+    ],
+)
+def test_base_env_publishes_an_exported_test_database_url(
+    monkeypatch: pytest.MonkeyPatch, variable: str, exported: str
+) -> None:
+    """An exported test DSN is what the integration modules read, and teardown removes it."""
+    monkeypatch.setenv(variable, exported)
+    with _base_env_session():
+        assert os.environ["FLEETVIEW_DATABASE_URL"] == exported
+    assert os.environ.get("FLEETVIEW_DATABASE_URL") is None
+
+
+def test_base_env_keeps_the_database_url_the_operator_exported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exported product DSN stands: neither a test-only variable nor the default wins."""
+    monkeypatch.setenv("FLEETVIEW_DATABASE_URL", _CI)
+    monkeypatch.setenv("FLEETVIEW_TEST_DATABASE_URL", _DEDICATED)
+    with _base_env_session():
+        assert os.environ["FLEETVIEW_DATABASE_URL"] == _CI

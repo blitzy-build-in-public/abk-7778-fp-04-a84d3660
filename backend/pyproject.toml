@@ -124,17 +124,21 @@ filterwarnings = [
   "error",
   "ignore::DeprecationWarning:influxdb_client.*",
 ]
-# Coverage is never enabled here: the gates differ per package, so the CI invocation
-# enables it per gate (see the comment above [tool.coverage.run]).
+# Coverage is never enabled here: the gates differ per package, so the CI run turns it on
+# once and applies the gates per package over that data file (see the comment above
+# [tool.coverage.run]).
 
 # -------------------------------------------------------------------------- coverage
 
-# A single fail_under cannot express the per-package gates of the plan, so the CI
-# invocation applies them: `pytest --cov=app --cov-fail-under=70` for the overall floor
-# set below, then `pytest --cov=app.services --cov=app.security --cov=app.influx
-# --cov-fail-under=85` for the 85% package gate, then the alert state machine, the
-# breach window, token verification and allowlist validation each with
-# `--cov-branch --cov-fail-under=100`.
+# A single fail_under cannot express the per-package gates of the plan, so CI's backend
+# job runs the suite once and then gates the same .coverage file per package: `pytest
+# tests/unit tests/integration -m "not e2e" --cov=app --cov-branch --cov-fail-under=70`
+# sets the overall floor configured below (and the branch measurement), and two
+# `coverage report` steps apply the stricter gates over the data file that run wrote:
+# `--include='app/services/*,app/security/*,app/influx/*' --fail-under=85` for the 85%
+# package gate, then one `--include=<module> --fail-under=100` per module for the alert
+# state machine and its breach window (app/services/alerting.py), token verification
+# (app/security/tokens.py) and allowlist validation (app/security/allowlist.py).
 [tool.coverage.run]
 source = ["app"]
 branch = true

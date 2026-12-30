@@ -139,6 +139,17 @@ filterwarnings = [
 source = ["app"]
 branch = true
 omit = ["*/__init__.py"]
+# SQLAlchemy's async layer runs every AsyncSession call through `greenlet_spawn`, and a
+# greenlet switch discards the trace state the C tracer holds for the calling thread:
+# with default thread concurrency every statement after an awaited session call is
+# reported missing although the tests execute it (app/api/routes_agent.py's post-commit
+# and post-rollback lines, and the same shape in every async handler and service that
+# continues after one). Naming `greenlet` keys the tracer on greenlet.getcurrent, which
+# records those lines. `thread` stays beside it because it is the setting that installs
+# coverage's threading hook: with `greenlet` alone, the work the app hands to
+# `asyncio.to_thread` (argon2id hashing, the InfluxDB client's synchronous setup) stops
+# being measured.
+concurrency = ["greenlet", "thread"]
 
 [tool.coverage.report]
 fail_under = 70

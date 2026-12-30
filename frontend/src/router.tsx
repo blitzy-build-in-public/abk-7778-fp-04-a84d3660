@@ -27,7 +27,7 @@
  * renders.
  */
 import type { CSSProperties, ReactElement } from 'react';
-import { Link, Outlet, Route, Routes, useParams } from 'react-router';
+import { Link, Outlet, Route, Routes } from 'react-router';
 
 import { AppShell } from './components/ui/AppShell';
 import { StateMessage } from './components/ui/StateMessage';
@@ -35,10 +35,10 @@ import { AlertsPage } from './features/alerts/AlertsPage';
 import { LoginPage } from './features/auth/LoginPage';
 import { RequireAuth } from './features/auth/RequireAuth';
 import { RoleGate } from './features/auth/RoleGate';
-import { ContainerList } from './features/containers/ContainerList';
 import { DeploymentsPage } from './features/deployments/DeploymentsPage';
 import { AlertBanner } from './features/fleet/AlertBanner';
 import { FleetOverviewPage } from './features/fleet/FleetOverviewPage';
+import { ContainersTab } from './features/host/ContainersTab';
 import { DeploymentsTab } from './features/host/DeploymentsTab';
 import { HostDetailPage } from './features/host/HostDetailPage';
 import { LogsTab } from './features/host/LogsTab';
@@ -69,9 +69,6 @@ const NOT_FOUND_LINK_LABEL = 'Back to the fleet';
 
 /** The role `/settings` requires: the screen administers accounts and credentials. */
 const SETTINGS_ROLE = 'admin';
-
-/** The host id the Containers section is scoped to when the route carries none. */
-const NO_HOST_ID = '';
 
 /* ============================================================================
  * Styles — `theme.ts` tokens only (plan 0.6.5)
@@ -109,18 +106,6 @@ function ShellLayout(): ReactElement {
       <Outlet />
     </AppShell>
   );
-}
-
-/**
- * `/hosts/:id/containers`: `ContainerList` takes the host id as a prop while the
- * other five sections read the route parameter themselves, so this element
- * bridges the `:id` match onto the one component that asks for it. An empty id
- * is passed through rather than guarded here, because `ContainerList` already
- * renders its own `No host selected.` state for it.
- */
-function HostContainersRoute(): ReactElement {
-  const { id } = useParams<{ id: string }>();
-  return <ContainerList hostId={id ?? NO_HOST_ID} />;
 }
 
 /**
@@ -168,7 +153,7 @@ export function AppRoutes(): ReactElement {
           <Route path="hosts/:id" element={<HostDetailPage />}>
             <Route index element={<MetricsTab />} />
             <Route path="metrics" element={<MetricsTab />} />
-            <Route path="containers" element={<HostContainersRoute />} />
+            <Route path="containers" element={<ContainersTab />} />
             <Route path="services" element={<ServicesTab />} />
             <Route path="logs" element={<LogsTab />} />
             <Route path="deployments" element={<DeploymentsTab />} />

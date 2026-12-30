@@ -648,6 +648,12 @@ availability_percent, incident_count, incident_downtime_seconds, host_count,
 hosts_below_target, mtta_seconds, mttr_seconds}`, its availability time-weighted rather
 than a mean of percentages and both of its downtime figures sums of the per-host rows.
 
+A request naming neither `from` nor `to` reports the last seven days — the report's own
+default, held in `app.api.routes_reports.REPORT_DEFAULT_LOOKBACK`, because the six-hour
+width `parse_window` gives a chart read answers too little of the question a report is read
+for — while naming either end leaves the window to `parse_window`, whose width anchored at
+a named `to` is the six hours every other ranged read gets.
+
 The report's window is capped at 400 days: a wider one is `422 invalid_range` with
 `details: {"max_days": 400}`, and an empty or inverted one is the same code — the
 availability and incident figures are read from `host_status_events` and the alert tables,

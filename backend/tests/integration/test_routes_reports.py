@@ -727,6 +727,45 @@ async def test_relative_look_back_is_echoed_as_concrete_timestamps(seeded: _Seed
     assert [row["host_name"] for row in body["per_host"]] == ["web-1", "web-2"]
 
 
+async def test_a_bare_request_reports_the_last_seven_days(seeded: _Seeded) -> None:
+    # A report naming neither end covers a week, not the six-hour width a chart read
+    # defaults to, and the response echoes the instants it resolved the window to.
+    app = _build_app(seeded.session)
+
+    before = datetime.now(tz=UTC)
+    response = await _get(app, "/api/v1/reports/sla", headers=_bearer(seeded))
+    after = datetime.now(tz=UTC)
+
+    assert response.status_code == 200
+    body = response.json()
+    window_from = datetime.fromisoformat(body["window"]["from"])
+    window_to = datetime.fromisoformat(body["window"]["to"])
+    assert window_to - window_from == timedelta(days=7)
+    assert before - timedelta(seconds=5) <= window_to <= after + timedelta(seconds=5)
+    assert [row["host_name"] for row in body["per_host"]] == ["web-1", "web-2"]
+
+
+async def test_a_named_window_end_keeps_the_shared_six_hour_width(seeded: _Seeded) -> None:
+    # Only a bare request takes the report default; naming an end leaves the window to
+    # parse_window, whose width anchored at a named end is the six hours it gives every
+    # other ranged read.
+    app = _build_app(seeded.session)
+
+    response = await _get(
+        app,
+        "/api/v1/reports/sla",
+        params={"to": _iso(STOP)},
+        headers=_bearer(seeded),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    window_from = datetime.fromisoformat(body["window"]["from"])
+    window_to = datetime.fromisoformat(body["window"]["to"])
+    assert window_to == STOP
+    assert window_to - window_from == timedelta(hours=6)
+
+
 async def test_repeated_host_ids_select_a_subset_and_a_blank_one_selects_all(
     seeded: _Seeded,
 ) -> None:

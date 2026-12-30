@@ -12,11 +12,14 @@ routers kept thin). Three rules decide everything it does, and each belongs to a
 that already owns it:
 
 * **The window** is resolved by :func:`app.influx.queries.parse_window`, which owns the
-  relative look-backs (``-30m``, ``-1h``, ``-24h``, ``-7d``, ...), the six-hour default
-  when both ends are absent, ISO-8601 parsing of either end and the ``invalid_range`` 422
-  for a window that is inverted, unparseable or wider than the store retains. The service
-  refuses a window wider than the 400-day interval retention with the same code, so a
-  range the record cannot answer is never answered with a partial history.
+  relative look-backs (``-30m``, ``-1h``, ``-24h``, ``-7d``, ...), ISO-8601 parsing of
+  either end and the ``invalid_range`` 422 for a window that is inverted, unparseable or
+  wider than the store retains. A request that names neither end is answered over the last
+  seven days (:data:`REPORT_DEFAULT_LOOKBACK`) rather than the six-hour width the shared
+  parser defaults a chart read to; a request naming ``to`` alone keeps that shared width
+  anchored at ``to``. The service refuses a window wider than the 400-day interval
+  retention with the same code, so a range the record cannot answer is never answered
+  with a partial history.
 * **The host selection** is the repeated ``host_ids`` query key the dashboard sends
   (``?host_ids=<ulid>&host_ids=<ulid>``). A blank or whitespace-only entry is read as an
   absent filter — ``?host_ids=`` is what a form and several HTTP clients emit for a field
@@ -44,12 +47,18 @@ Errors use the uniform :class:`app.schemas.common.AppError` envelope and nothing
 that names no host. An InfluxDB outage is not one of them: the reconciliation figure is
 reported as ``null`` and the report still answers ``200`` from PostgreSQL (plan 0.4.6).
 
+``GET /api/v1/incidents`` is deliberately not registered here. The timeline it publishes is
+built once, in :func:`app.services.sla.timeline`, and served by
+:mod:`app.api.routes_uptime` beside the availability intervals it is read with; the report
+carries that same builder's rows in ``incidents``, so the endpoint and the report answer
+alike and this file adds no second registration of the path.
+
 No user rules govern this file (plan 0.12 records that none were provided).
 """
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Query
 
@@ -59,9 +68,19 @@ from app.schemas.common import ErrorEnvelope
 from app.schemas.reports import DEFAULT_SLA_TARGET, SlaReportResponse
 from app.services import sla
 
-__all__ = ["router"]
+__all__ = ["REPORT_DEFAULT_LOOKBACK", "router"]
 
 router = APIRouter(prefix="/reports", tags=["reports"])
+
+# The window a bare report request covers when it names neither end: the last seven days.
+# The plan fixes no default for this endpoint (0.4.6), and the six hours the shared
+# :func:`app.influx.queries.parse_window` default gives every chart read is the widest
+# window the raw bucket answers rather than a report — an availability report over a
+# quarter of a day says almost nothing about a week of service. A request that names
+# ``from``, and one that names ``to`` alone, keep the shared parser's own contract
+# untouched, and the instants the window resolved to are echoed back in ``window``, so the
+# default is stated by the response rather than left for the caller to infer.
+REPORT_DEFAULT_LOOKBACK: Final[str] = "-7d"
 
 
 def _selected_host_ids(host_ids: list[str] | None) -> list[str] | None:
@@ -130,7 +149,7 @@ async def read_sla_report(
     """Return the SLA report of a window for the selected hosts, with the timeline.
 
     The window is resolved by ``app.influx.queries.parse_window`` — both ends absent is
-    the last six hours, ``from`` accepts a relative look-back or an ISO-8601 timestamp and
+    the last seven days, ``from`` accepts a relative look-back or an ISO-8601 timestamp and
     ``to`` an ISO-8601 timestamp — and is answered as the half-open range ``[from, to)``.
     Blank ``host_ids`` entries are dropped and a selection with none left reads as the
     whole fleet; every remaining entry is validated by the service, which refuses a
@@ -142,7 +161,10 @@ async def read_sla_report(
     report is computed per request and never snapshotted (plan 0.4.6), and an InfluxDB
     outage leaves ``reconciled_sample_count`` null without failing the report.
     """
-    start, stop = parse_window(from_, to)
+    # A request naming neither end is a bare report request and takes the report's own
+    # seven-day default; naming either end hands the window to ``parse_window`` unchanged.
+    lookback = REPORT_DEFAULT_LOOKBACK if from_ is None and to is None else from_
+    start, stop = parse_window(lookback, to)
     return await sla.report(
         session,
         start=start,

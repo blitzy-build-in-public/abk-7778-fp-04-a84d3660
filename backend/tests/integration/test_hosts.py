@@ -130,14 +130,15 @@ LOG_PATH = f"{LOG_ROOT}/app.log"
 def _restore_logging_state() -> Iterator[None]:
     """Give back the process-wide logging state the application lifespan changes.
 
-    ``app.main``'s lifespan calls ``app.settings.install_log_redaction()``, which registers
-    a log-record factory for the whole process, and ``reset_singletons`` in
-    ``tests/conftest.py`` does not restore logging. Left installed, that factory makes any
-    later test which wraps the current factory and reinstalls it chain the redacting factory
-    to itself and recurse. This module therefore snapshots the factory and the loggers and
-    handlers redaction touches, and puts them back — the fixture
-    ``tests/unit/test_main_logging.py`` and ``tests/integration/test_cli_seed.py`` carry for
-    the same reason.
+    ``app.main``'s lifespan calls ``app.main.configure_logging``, which adds a handler to
+    the root logger and may raise its level, and ``app.settings.install_log_redaction``,
+    which registers a log-record factory for the whole process and attaches a redaction
+    filter to the root logger, the named loggers and the handlers they hold. While
+    ``reset_singletons`` in ``tests/conftest.py`` puts the interpreter's own factory back
+    around every test, it leaves the loggers and handlers as the lifespan left them; this
+    module therefore snapshots the factory and the loggers and handlers redaction touches,
+    and puts them back — the fixture ``tests/unit/test_main_logging.py`` and
+    ``tests/integration/test_cli_seed.py`` carry for the same reason.
     """
     factory = logging.getLogRecordFactory()
     loggers = {name: logging.getLogger(name) for name in settings_module._REDACTED_LOGGER_NAMES}

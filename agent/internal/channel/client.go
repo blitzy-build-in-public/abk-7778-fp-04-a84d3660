@@ -86,8 +86,13 @@ const (
 	DefaultMaxBackoff   = 60 * time.Second
 	DefaultWriteTimeout = 10 * time.Second
 
-	// handshakeTimeout bounds the upgrade: a control plane that never answers the
-	// WebSocket handshake must not wedge the reconnect loop on one dial.
+	// handshakeTimeout bounds one upgrade attempt: a control plane that accepts
+	// the connection and never answers the WebSocket handshake must not wedge
+	// the reconnect loop on one dial. It is the bound for a dial whose context
+	// is still alive, so 15s is a reconnect-loop figure rather than a shutdown
+	// one: a stop ends the handshake through the context instead of waiting this
+	// out, because the agent's own drain budget is shorter than this deadline
+	// (cmd/fleetview-agent's shutdownDrain). See dial for how.
 	handshakeTimeout = 15 * time.Second
 
 	// minBackoffFloor keeps a test's sub-millisecond backoff from becoming a busy
@@ -119,6 +124,13 @@ var (
 	// errPongTimeout is the session failure when the control plane's pong did not
 	// arrive within PongTimeout of the agent's ping.
 	errPongTimeout = errors.New("channel: no pong within the pong timeout")
+
+	// errDialAborted is the dial failure when the agent itself ended the
+	// handshake — its context ended or Close was called — before the connection
+	// was established, so there was nothing for the abort to close. A dial whose
+	// connection was already open fails with the transport's own error instead,
+	// because closing that connection is what ends the upgrade read.
+	errDialAborted = errors.New("channel: dial aborted")
 
 	// ErrProtocolFault means the control plane closed the channel with 1011: it
 	// decided the frames it received were invalid (plan 0.7.3's protocol-error
@@ -162,8 +174,10 @@ type ClientOptions struct {
 
 	// Dialer, when non-nil, is the WebSocket dialer used to open the socket. A
 	// test supplies one with a small handshake timeout or custom TLS config; the
-	// client copies it and sets the handshake timeout on the copy, so the
-	// caller's value is never mutated.
+	// client copies it and fills the handshake timeout on the copy only when the
+	// caller left it unset, so the caller's value is never mutated and its own
+	// bound is never overridden. nil uses the default transport configuration
+	// with this client's handshakeTimeout as the bound.
 	Dialer *websocket.Dialer
 
 	// Logger records the connection's lifecycle — connected, disconnected,
@@ -412,8 +426,9 @@ func (c *Client) Send(f Frame) error {
 	return s.send(f)
 }
 
-// Close ends the channel for good: it closes the open socket, wakes a reconnect
-// backoff sleep and makes Connect return nil. It is idempotent.
+// Close ends the channel for good: it closes the open socket, aborts a dial
+// whose handshake is still in flight, wakes a reconnect backoff sleep and makes
+// Connect return nil. It is idempotent.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	c.closed = true
@@ -629,24 +644,173 @@ func (c *Client) handlersFor(typ string) []FrameHandler {
 	return out
 }
 
-// dial opens one control socket and sends its hello frame. Every failure the
-// agent can retry is returned as an error; an authentication refusal is wrapped
-// with ErrAuthFailed so Connect stops trying.
-func (c *Client) dial(ctx context.Context) (*session, error) {
+// connAborter holds the network connection a handshake is running on, so an
+// upgrade can be ended from outside the goroutine that is blocked in it.
+//
+// gorilla's Dialer.DialContext writes the upgrade request and reads the answer
+// with http.ReadResponse on the calling goroutine. The context it is given
+// bounds the dial through the connection's deadline and nothing more: that read
+// never watches a context, so cancelling the caller's context does not end it —
+// only the deadline or closing the connection does. Closing the connection is
+// therefore what this client aborts a handshake with, which is what keeps a
+// control plane that accepts the connection and stays silent from holding the
+// dial past the caller's cancellation and the agent's shutdown drain.
+//
+// The zero value tracks nothing and is ready to use.
+type connAborter struct {
+	mu     sync.Mutex
+	conn   net.Conn
+	closed bool
+}
+
+// track records conn as the connection an abort closes, reporting whether the
+// abort has already run. A true result means the aborter had nothing to close
+// when it ran, so the caller owns closing conn itself: whoever aborted asked for
+// this connection to be dead on arrival.
+func (a *connAborter) track(conn net.Conn) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return true
+	}
+	a.conn = conn
+	return false
+}
+
+// abort closes the tracked connection and makes every later track report that
+// the abort already ran. It is safe to call before a connection is tracked, more
+// than once, and from several goroutines: the context's abort and the Close
+// watcher both reach it.
+func (a *connAborter) abort() {
+	a.mu.Lock()
+	a.closed = true
+	conn := a.conn
+	a.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+// adopt hands a freshly dialled connection to the aborter, closing it straight
+// away when the abort ran while the connection was still being established.
+func (a *connAborter) adopt(conn net.Conn) (net.Conn, error) {
+	if a.track(conn) {
+		_ = conn.Close()
+		return nil, errDialAborted
+	}
+	return conn, nil
+}
+
+// wrapDialContext wraps a dial function so the connection it opens is the one
+// abort closes. A dialer that supplies its own NetDialContext or
+// NetDialTLSContext keeps doing the dialling; only the connection it returns is
+// tracked.
+func (a *connAborter) wrapDialContext(
+	dial func(context.Context, string, string) (net.Conn, error),
+) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return a.adopt(conn)
+	}
+}
+
+// wrapDial wraps a NetDial function — one without a context — the same way.
+func (a *connAborter) wrapDial(
+	dial func(string, string) (net.Conn, error),
+) func(string, string) (net.Conn, error) {
+	return func(network, addr string) (net.Conn, error) {
+		conn, err := dial(network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return a.adopt(conn)
+	}
+}
+
+// dialer returns the WebSocket dialer one dial runs on: a copy of the caller's,
+// or the default transport configuration without gorilla's 45-second handshake
+// timeout, which would outlast every deadline this client documents. The
+// handshake timeout is filled in only when the dialer carries none of its own,
+// so a caller — a test above all — can shorten the bound and the copy never
+// mutates the caller's dialer.
+func (c *Client) dialer() websocket.Dialer {
 	dialer := c.opts.Dialer
 	if dialer == nil {
-		dialer = websocket.DefaultDialer
+		dialer = &websocket.Dialer{Proxy: http.ProxyFromEnvironment}
 	}
 	d := *dialer
 	if d.HandshakeTimeout <= 0 {
 		d.HandshakeTimeout = handshakeTimeout
 	}
+	return d
+}
+
+// dial opens one control socket and sends its hello frame. Every failure the
+// agent can retry is returned as an error; an authentication refusal is wrapped
+// with ErrAuthFailed so Connect stops trying.
+//
+// A dial ends when the caller's context ends or Close is called, whatever the
+// control plane is doing: the handshake runs on a connection tracked by a
+// connAborter, and cancelling the context or closing the client closes that
+// connection, which is the only thing that interrupts gorilla's synchronous
+// read of the upgrade answer.
+func (c *Client) dial(ctx context.Context) (*session, error) {
+	d := c.dialer()
 
 	header := http.Header{}
 	header.Set(authorizationHeader, "Bearer "+c.opts.Token)
 	header.Set(hostIDHeader, c.opts.HostID)
 
-	ws, resp, err := d.DialContext(ctx, c.url, header)
+	// dialCtx is the context the abort watches rather than ctx itself, so that
+	// this dial's own cleanup can cancel it without aborting a handshake that is
+	// already over: the defers below are ordered for exactly that.
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	defer cancelDial()
+
+	aborter := &connAborter{}
+	// stopAbort is deferred after cancelDial, so it runs first: cancelDial must
+	// never be what closes the connection of a dial that succeeded, and with the
+	// abort disarmed the cancel closes nothing. When stopAbort reports that the
+	// abort already ran, the caller's context ended while the handshake was in
+	// flight and closing the connection is the intended outcome.
+	stopAbort := context.AfterFunc(dialCtx, aborter.abort)
+	defer stopAbort()
+
+	// Close can be called while a dial is in flight and is not a context of its
+	// own, so it is watched here. The goroutine ends with the dial.
+	abortWatcherDone := make(chan struct{})
+	defer close(abortWatcherDone)
+	go func() {
+		select {
+		case <-c.closedCh:
+			aborter.abort()
+		case <-abortWatcherDone:
+		}
+	}()
+
+	// Track the connection the handshake runs on. gorilla dials a plain ws URL
+	// through NetDialContext, then NetDial, and only then through a bare
+	// net.Dialer of its own; that last fallback would give the aborter nothing
+	// to close, so a wrapped net.Dialer is supplied whenever neither of those
+	// two dial functions is set.
+	if d.NetDialTLSContext != nil {
+		d.NetDialTLSContext = aborter.wrapDialContext(d.NetDialTLSContext)
+	}
+	if d.NetDialContext != nil {
+		d.NetDialContext = aborter.wrapDialContext(d.NetDialContext)
+	}
+	if d.NetDial != nil {
+		d.NetDial = aborter.wrapDial(d.NetDial)
+	}
+	if d.NetDialContext == nil && d.NetDial == nil {
+		netDialer := &net.Dialer{}
+		d.NetDialContext = aborter.wrapDialContext(netDialer.DialContext)
+	}
+
+	ws, resp, err := d.DialContext(dialCtx, c.url, header)
 	if resp != nil && resp.Body != nil {
 		// The upgrade answer has no body worth reading; closing it returns the
 		// connection to the transport's pool.

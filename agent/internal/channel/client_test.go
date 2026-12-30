@@ -1,12 +1,14 @@
 package channel
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1318,5 +1320,252 @@ func TestClientNeverLogsTheToken(t *testing.T) {
 	}
 	if logged := logs.String(); strings.Contains(logged, token) {
 		t.Errorf("the agent token was logged; the log held:\n%s", logged)
+	}
+}
+
+// stalledControlPlane is a control plane that accepts the TCP connection and
+// never answers the WebSocket upgrade: it reads the upgrade request and then
+// says nothing, which is the failure that parks a dial inside gorilla's
+// synchronous read of the response. requested is how a case waits for its dial
+// to reach the stall before it aborts it.
+type stalledControlPlane struct {
+	origin    string
+	requested atomic.Int32
+}
+
+// startStalledControlPlane starts one on a loopback port and closes it, with
+// every connection it accepted, when the test ends.
+func startStalledControlPlane(t *testing.T) *stalledControlPlane {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen on a loopback port: %v", err)
+	}
+	plane := &stalledControlPlane{origin: "http://" + ln.Addr().String()}
+
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	})
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+			go func(c net.Conn) {
+				// Read the request line so a case can tell its upgrade request
+				// has landed, then answer nothing at all and leave the
+				// connection open.
+				_, _ = bufio.NewReader(c).ReadString('\n')
+				plane.requested.Add(1)
+			}(conn)
+		}
+	}()
+	return plane
+}
+
+// countDials returns a NetDialContext that counts every connection attempt and
+// dials normally, which is how a case asserts a stalled handshake is aborted
+// rather than retried. countPlainDials is the same for a dialer that supplies
+// NetDial instead of a context-aware dial function.
+func countDials(dials *atomic.Int32) func(context.Context, string, string) (net.Conn, error) {
+	netDialer := &net.Dialer{}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		return netDialer.DialContext(ctx, network, addr)
+	}
+}
+
+func countPlainDials(dials *atomic.Int32) func(string, string) (net.Conn, error) {
+	return func(network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		return net.Dial(network, addr)
+	}
+}
+
+// TestClientDialAbortsAStalledHandshake checks the stop path a control plane
+// that accepts the connection and never answers the upgrade puts the agent in.
+// gorilla reads the upgrade response on the dialling goroutine and watches no
+// context while it does, so only closing the connection ends that read:
+// cancelling the context must return an error wrapping context.Canceled and
+// Close must return nil, both inside the agent's shutdown drain rather than at
+// the dialer's handshake timeout, and neither may dial a second time.
+func TestClientDialAbortsAStalledHandshake(t *testing.T) {
+	// stalledHandshake is the dialer's own bound. A minute sits far past waitFor,
+	// so the size of the case's assertion window is the proof that the abort and
+	// not the handshake timeout ended the dial.
+	const stalledHandshake = time.Minute
+
+	newStalledClient := func(t *testing.T, plane *stalledControlPlane, dials func(*websocket.Dialer)) *Client {
+		t.Helper()
+		dialer := &websocket.Dialer{HandshakeTimeout: stalledHandshake}
+		dials(dialer)
+		client, _ := newTestClient(t, ClientOptions{
+			BackendURL: plane.origin,
+			HostID:     "host-1",
+			Token:      testToken,
+			Dialer:     dialer,
+			MinBackoff: 2 * time.Millisecond,
+			MaxBackoff: 5 * time.Millisecond,
+		})
+		return client
+	}
+
+	t.Run("the context is cancelled", func(t *testing.T) {
+		plane := startStalledControlPlane(t)
+		var dials atomic.Int32
+		client := newStalledClient(t, plane, func(d *websocket.Dialer) {
+			d.NetDialContext = countDials(&dials)
+		})
+
+		cancel, connectDone := startConnect(client)
+		waitUntil(t, "the upgrade request to reach the stalled control plane", func() bool {
+			return plane.requested.Load() == 1
+		})
+
+		cancel()
+		select {
+		case err := <-connectDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Connect after a cancelled context = %v, want an error wrapping context.Canceled", err)
+			}
+		case <-time.After(waitFor):
+			t.Fatal("Connect did not return after its context was cancelled mid-handshake")
+		}
+
+		time.Sleep(noRetryWindow)
+		if got := dials.Load(); got != 1 {
+			t.Errorf("the client dialled %d times around one cancelled handshake, want 1", got)
+		}
+	})
+
+	t.Run("Close is called", func(t *testing.T) {
+		plane := startStalledControlPlane(t)
+		var dials atomic.Int32
+		client := newStalledClient(t, plane, func(d *websocket.Dialer) {
+			d.NetDialContext = countDials(&dials)
+		})
+
+		_, connectDone := startConnect(client)
+		waitUntil(t, "the upgrade request to reach the stalled control plane", func() bool {
+			return plane.requested.Load() == 1
+		})
+
+		if err := client.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		select {
+		case err := <-connectDone:
+			if err != nil {
+				t.Fatalf("Connect after Close = %v, want nil", err)
+			}
+		case <-time.After(waitFor):
+			t.Fatal("Connect did not return after Close was called mid-handshake")
+		}
+
+		time.Sleep(noRetryWindow)
+		if got := dials.Load(); got != 1 {
+			t.Errorf("the client dialled %d times while one handshake stalled, want 1", got)
+		}
+	})
+
+	// A dialer that supplies only NetDial — the one dial function gorilla calls
+	// without a context — must be covered too: the abort has to close the
+	// connection that dial function opened, not just a context-aware one.
+	t.Run("the caller's dialer dials through NetDial", func(t *testing.T) {
+		plane := startStalledControlPlane(t)
+		var dials atomic.Int32
+		client := newStalledClient(t, plane, func(d *websocket.Dialer) {
+			d.NetDial = countPlainDials(&dials)
+		})
+
+		cancel, connectDone := startConnect(client)
+		waitUntil(t, "the upgrade request to reach the stalled control plane", func() bool {
+			return plane.requested.Load() == 1
+		})
+
+		cancel()
+		select {
+		case err := <-connectDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Connect after a cancelled context = %v, want an error wrapping context.Canceled", err)
+			}
+		case <-time.After(waitFor):
+			t.Fatal("Connect did not return after its context was cancelled mid-handshake")
+		}
+
+		time.Sleep(noRetryWindow)
+		if got := dials.Load(); got != 1 {
+			t.Errorf("the client dialled %d times around one cancelled handshake, want 1", got)
+		}
+	})
+}
+
+// TestClientDialerHandshakeBound checks the bound a dial runs under. With no
+// Dialer configured the client must not inherit gorilla's 45-second
+// DefaultDialer timeout — it outlasts the agent's drain budget — so it dials
+// with that dialer's transport configuration and its own handshakeTimeout; a
+// caller's own bound is kept as given, an unset one is filled, and the caller's
+// dialer is never mutated.
+func TestClientDialerHandshakeBound(t *testing.T) {
+	cases := []struct {
+		name      string
+		dialer    *websocket.Dialer
+		want      time.Duration
+		wantProxy bool
+	}{
+		{
+			name:      "no dialer configured",
+			dialer:    nil,
+			want:      handshakeTimeout,
+			wantProxy: true,
+		},
+		{
+			name:   "a caller's own bound is kept",
+			dialer: &websocket.Dialer{HandshakeTimeout: time.Minute},
+			want:   time.Minute,
+		},
+		{
+			name:   "an unset bound on a caller's dialer is filled",
+			dialer: &websocket.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+			want:   handshakeTimeout,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := time.Duration(0)
+			if tc.dialer != nil {
+				before = tc.dialer.HandshakeTimeout
+			}
+			client, _ := newTestClient(t, ClientOptions{
+				BackendURL: "https://fleetview.example.com",
+				HostID:     "host-1",
+				Token:      testToken,
+				Dialer:     tc.dialer,
+			})
+
+			d := client.dialer()
+			if d.HandshakeTimeout != tc.want {
+				t.Errorf("HandshakeTimeout = %s, want %s", d.HandshakeTimeout, tc.want)
+			}
+			if tc.wantProxy && d.Proxy == nil {
+				t.Error("the default dialer has no proxy function: a proxied deployment could not dial the control plane")
+			}
+			if tc.dialer != nil && tc.dialer.HandshakeTimeout != before {
+				t.Errorf("the caller's dialer was mutated: HandshakeTimeout = %s, want %s",
+					tc.dialer.HandshakeTimeout, before)
+			}
+		})
 	}
 }

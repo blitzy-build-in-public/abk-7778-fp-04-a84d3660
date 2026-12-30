@@ -15,10 +15,11 @@ window ``?from=&to=`` resolves through :func:`app.influx.queries.parse_window`: 
 timestamp or a look-back such as ``-1h``, six hours wide ending now when both are absent,
 and a ``422 invalid_range`` refusal for a window that is unparseable or inverted. ``host_id``
 is an optional filter: with it the read covers one host, without it the whole fleet. A
-fleet read keeps the per-host meaning of the totals — every host contributes the window's
-width to ``total_seconds`` — so ``availability_percent`` stays the time-weighted fleet
-figure and can never exceed 100 %. Every interval is clipped to the window, and a window
-wider than the 400-day retention of ``host_status_events`` is refused with
+fleet read keeps the per-host meaning of the totals — every host contributes the width of
+the window clipped to its ``registered_at`` and to ``now`` to ``total_seconds`` — so
+``availability_percent`` stays the time-weighted fleet figure and can never exceed 100 %.
+Every interval is clipped to the window, and a window wider than the 400-day retention of
+``host_status_events`` is refused with
 ``invalid_range`` rather than answered with a partial history that reads as complete
 availability. The answer carries at most :data:`app.services.uptime.MAX_INTERVALS`
 intervals: a window holding more is refused with the same ``invalid_range`` rather than

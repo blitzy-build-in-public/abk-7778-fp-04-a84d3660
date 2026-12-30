@@ -7,13 +7,19 @@ asserted here is the contract a client sees over ASGI against the real tables:
 
 * **Uptime, per host.** The intervals of a window are clipped to it, carry their recorded
   reason, and the four totals are computed from those same rows — up_seconds, down_seconds,
-  total_seconds and availability_percent (``100.0`` only when the window has no width).
-  An interval still open in a window that closed in the past ends at the window's end; an
-  unknown host answers an empty interval list with zero up and down seconds, not a failure.
+  total_seconds and availability_percent (``100.0`` only when total_seconds is zero).
+  ``total_seconds`` is the host-time those figures are measured against: the window clipped
+  to the host's ``registered_at`` and to ``now``, the rule the SLA report's ``total_seconds``
+  uses, so a host enrolled inside the window is charged only from its registration, time
+  inside its share that no interval covers still counts in the denominator, and a host
+  enrolled after the window closed reads ``100.0``. An interval still open in a window that
+  closed in the past ends at the window's end; an unknown host answers an empty interval
+  list with zero up and down seconds and no judged width at all, not a failure.
 * **Uptime, fleet scope.** Without ``host_id`` the read covers the whole fleet and its
-  totals measure host-time: every host contributes the window's width to total_seconds, so
-  a fleet of one host up and one host down over the window reports 50 % — a time-weighted
-  figure, never a count of intervals.
+  totals measure host-time: every host contributes the width of the window clipped to its
+  own ``registered_at`` and to ``now``, so a fleet of one host up and one host down over
+  the window reports 50 % — a time-weighted figure, never a count of intervals — and a
+  host enrolled part-way through the window is charged only for its share.
 * **Window refusals.** An unparseable ``from``, an inverted window and a window wider than
   the 400-day retention of ``host_status_events`` are ``422 invalid_range`` in the uniform
   error envelope, never an empty answer that reads as complete availability. A window
@@ -110,6 +116,11 @@ SECRET = "integration-uptime" + "-secret" * 8
 # half-open window boundaries are exact rather than racing the wall clock.
 T0 = datetime(2026, 5, 4, 10, 0, 0, tzinfo=UTC)
 WINDOW_END = T0 + timedelta(minutes=10)
+
+# The seeded hosts' enrolment instant: before the fixed window, so each host exists for the
+# whole of it and the pinned totals of a full-window host hold. A test that needs a host
+# enrolled inside or after the window moves its ``registered_at`` itself.
+ENROLLED = T0 - timedelta(days=30)
 
 
 def _iso(moment: datetime) -> str:
@@ -212,8 +223,18 @@ async def database() -> AsyncIterator[_Database]:
             async with factory() as session:
                 session.add_all(
                     [
-                        Host(id=HOST_A, name="sim-host-a", status="up"),
-                        Host(id=HOST_B, name="sim-host-b", status="up"),
+                        Host(
+                            id=HOST_A,
+                            name="sim-host-a",
+                            status="up",
+                            registered_at=ENROLLED,
+                        ),
+                        Host(
+                            id=HOST_B,
+                            name="sim-host-b",
+                            status="up",
+                            registered_at=ENROLLED,
+                        ),
                     ]
                 )
                 viewer = User(
@@ -319,6 +340,13 @@ def _status(
             reason=reason,
         )
     )
+
+
+async def _enrol(database: _Database, host_id: str, registered_at: datetime) -> None:
+    """Move one seeded host's ``registered_at`` to the instant its share begins at."""
+    host = await database.session.get(Host, host_id)
+    assert host is not None, f"the fixture seeds host {host_id}"
+    host.registered_at = registered_at
 
 
 async def _alert_instance(
@@ -544,8 +572,161 @@ async def test_fleet_scope_totals_measure_host_time(database: _Database) -> None
     }
 
 
+async def test_a_host_enrolled_inside_the_window_is_charged_only_from_its_registration(
+    database: _Database,
+) -> None:
+    """A host enrolled mid-window has a share from its ``registered_at`` to the window end."""
+    await _enrol(database, HOST_A, _at(120))
+    _status(database, HOST_A, "up", _at(120), ended_at=WINDOW_END, reason="report")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["totals"] == {
+        "up_seconds": 480.0,
+        "down_seconds": 0.0,
+        "total_seconds": 480.0,
+        "availability_percent": 100.0,
+    }
+
+
+async def test_a_fleet_read_sums_each_hosts_clipped_width(database: _Database) -> None:
+    """A fleet read adds every host's clipped share, not the nominal width times the fleet."""
+    await _enrol(database, HOST_B, _at(300))
+    _status(database, HOST_A, "up", T0, ended_at=WINDOW_END, reason="report")
+    _status(database, HOST_B, "up", _at(300), ended_at=_at(420), reason="report")
+    _status(database, HOST_B, "down", _at(420), ended_at=WINDOW_END, reason="silence")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["totals"] == {
+        "up_seconds": 720.0,
+        "down_seconds": 180.0,
+        "total_seconds": 900.0,
+        "availability_percent": 80.0,
+    }
+
+
+async def test_a_host_registered_after_the_window_closed_has_no_share(
+    database: _Database,
+) -> None:
+    """A host enrolled after the window closed contributes 0.0 and reads 100 %."""
+    await _enrol(database, HOST_A, WINDOW_END + timedelta(days=30))
+    _status(database, HOST_B, "up", T0, ended_at=WINDOW_END, reason="report")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    single = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert single.status_code == 200
+    assert single.json() == {
+        "intervals": [],
+        "totals": {
+            "up_seconds": 0.0,
+            "down_seconds": 0.0,
+            "total_seconds": 0.0,
+            "availability_percent": 100.0,
+        },
+    }
+
+    fleet = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert fleet.status_code == 200
+    assert fleet.json()["totals"] == {
+        "up_seconds": 600.0,
+        "down_seconds": 0.0,
+        "total_seconds": 600.0,
+        "availability_percent": 100.0,
+    }
+
+
+async def test_uncovered_time_inside_a_hosts_share_counts_in_the_denominator(
+    database: _Database,
+) -> None:
+    """Time inside a host's share that no interval covers is neither up nor down but counts."""
+    _status(database, HOST_A, "up", _at(300), ended_at=WINDOW_END, reason="report")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["totals"] == {
+        "up_seconds": 300.0,
+        "down_seconds": 0.0,
+        "total_seconds": 600.0,
+        "availability_percent": 50.0,
+    }
+
+
+async def test_a_window_reaching_into_the_future_is_clipped_to_now(
+    database: _Database,
+) -> None:
+    """A host's share ends no later than ``now``, so a future window end charges no extra.
+
+    The window is an hour back to a day ahead: the nominal width is 25 hours, while a host
+    enrolled before the hour began is judged over the hour alone. No interval covers it, so
+    the uncovered share is the whole denominator and availability reads 0 %.
+    """
+    before = datetime.now(tz=UTC)
+    future_end = before + timedelta(days=1)
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, "from": "-1h", "to": _iso(future_end)},
+        headers=_bearer(database),
+    )
+    after = datetime.now(tz=UTC)
+
+    assert response.status_code == 200
+    totals = response.json()["totals"]
+    assert totals["up_seconds"] == 0.0
+    assert totals["down_seconds"] == 0.0
+    assert totals["total_seconds"] >= 3600.0
+    assert totals["total_seconds"] <= 3600.0 + (after - before).total_seconds()
+    assert totals["total_seconds"] < (future_end - before).total_seconds() - 3600.0
+    assert totals["availability_percent"] == 0.0
+
+
 async def test_an_unknown_host_answers_an_empty_window(database: _Database) -> None:
-    """A host id nothing matches answers 200 with no interval and zero up and down seconds."""
+    """A host id nothing matches answers 200 with no interval and no judged width.
+
+    There is no ``registered_at`` to clip a share to, so the host contributes no host-time
+    at all: ``total_seconds`` is ``0.0`` and availability reads ``100.0`` — the "nothing to
+    judge" reading the SLA report gives a host judged over no time.
+    """
     app = _build_app(database.session)
 
     response = await _get(
@@ -561,8 +742,8 @@ async def test_an_unknown_host_answers_an_empty_window(database: _Database) -> N
         "totals": {
             "up_seconds": 0.0,
             "down_seconds": 0.0,
-            "total_seconds": 600.0,
-            "availability_percent": 0.0,
+            "total_seconds": 0.0,
+            "availability_percent": 100.0,
         },
     }
 

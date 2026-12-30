@@ -119,6 +119,26 @@ _REDACTED_LOGGER_NAMES = (
     "aiosmtplib",
 )
 
+# Every attribute a bare ``logging.LogRecord`` carries, read off an instance
+# rather than listed by hand so it cannot drift from the interpreter it runs on
+# (3.12 added ``taskName``) or from the set ``app.main.JsonLogFormatter``
+# treats as standard. A record member outside this set is a caller's ``extra=``
+# value — or a filter's addition — which a formatter that emits each member
+# under its own key prints verbatim, so it is what the redaction filter has to
+# scrub. ``message`` and ``asctime`` are in the set because
+# ``logging.Formatter`` sets them on the record as it renders it.
+_STANDARD_RECORD_ATTRIBUTES: frozenset[str] = frozenset(
+    logging.LogRecord(
+        name="",
+        level=logging.INFO,
+        pathname="",
+        lineno=0,
+        msg="",
+        args=(),
+        exc_info=None,
+    ).__dict__
+) | frozenset({"message", "asctime"})
+
 
 def _blank_to_none(value: object) -> object:
     """Treat an empty optional variable (``KEY=`` in an env file) as unset."""
@@ -606,6 +626,40 @@ def _redact_arguments(
     return args
 
 
+def _redact_structured_value(value: object, ancestors: frozenset[int] = frozenset()) -> object:
+    """Redact every string inside one structured record member, keeping its shape.
+
+    A record's ``extra=`` members reach a formatter as whatever objects the
+    caller passed, and a formatter that prints them under their own keys — as
+    :class:`app.main.JsonLogFormatter` does — emits them beside the message. Text
+    is redacted; a container is rebuilt member by member so a mapping stays a
+    mapping and a sequence a sequence; and a value that is not text (an id, a
+    count, a latency, ``None``) is returned untouched so its type survives.
+    ``ancestors`` holds the ids of the containers enclosing ``value``, so a
+    structure that contains itself stops recursing instead of overflowing the
+    stack, while a container referenced from two keys is still redacted under
+    each of them.
+    """
+    if isinstance(value, str):
+        # The same object when nothing changed, so a str subclass keeps its type.
+        redacted = redact(value)
+        return value if redacted == value else redacted
+    if isinstance(value, (Mapping, list, tuple, set, frozenset)):
+        if id(value) in ancestors:
+            return value
+        nested = ancestors | {id(value)}
+        if isinstance(value, Mapping):
+            return {key: _redact_structured_value(item, nested) for key, item in value.items()}
+        if isinstance(value, list):
+            return [_redact_structured_value(item, nested) for item in value]
+        if isinstance(value, tuple):
+            return tuple(_redact_structured_value(item, nested) for item in value)
+        if isinstance(value, frozenset):
+            return frozenset(_redact_structured_value(item, nested) for item in value)
+        return {_redact_structured_value(item, nested) for item in value}
+    return value
+
+
 def _render_exception(exception: BaseException | type[BaseException] | None) -> str:
     """Render a traceback for redaction; a record may carry any exc_info shape."""
     try:
@@ -626,10 +680,15 @@ def _format_matches(template: str, args: object, expected: str) -> bool:
 def _scrub_record(record: logging.LogRecord) -> logging.LogRecord:
     """Redact a record in place and return it.
 
-    The message, its arguments, the rendered traceback and the stack text are
-    every field a formatter prints, so scrubbing them covers this application's
+    The message, its arguments, the rendered traceback, the stack text and the
+    record's structured members — the ``extra=`` attributes a formatter such as
+    :class:`app.main.JsonLogFormatter` prints under their own keys — are every
+    field a formatter prints, so scrubbing them covers this application's
     formatter and any library's. One implementation serves both the record
-    factory and :class:`RedactionFilter`.
+    factory and :class:`RedactionFilter`: the factory scrubs what the record
+    already carries when it is built, and the filter scrubs the ``extra=``
+    members that ``logging.Logger.makeRecord`` attaches to the record only after
+    the factory has returned.
     """
     # Compose the message before scrubbing it: scrubbing the template alone
     # would rewrite a placeholder sitting right after a key word (``"%s"`` after
@@ -673,15 +732,27 @@ def _scrub_record(record: logging.LogRecord) -> logging.LogRecord:
         record.exc_text = redact(record.exc_text)
     if record.stack_info:
         record.stack_info = redact(record.stack_info)
+    # A member that is not one of the record's standard attributes came from the
+    # caller's ``extra=`` (or a filter), and a formatter such as
+    # ``app.main.JsonLogFormatter`` prints each one under its own key rather than
+    # inside the message. Scrubbing them here, once, for every formatter —
+    # instead of at each call site — is what keeps a credential out of the whole
+    # log line and not just its message, without relying on reviewer discipline
+    # (plan 0.4.7, 0.14.1).
+    for key, value in list(record.__dict__.items()):
+        if key not in _STANDARD_RECORD_ATTRIBUTES:
+            record.__dict__[key] = _redact_structured_value(value)
     return record
 
 
 class RedactionFilter(logging.Filter):
     """Scrub credentials from a record before any handler formats it.
 
-    Redacts the message, its arguments and the rendered traceback, so neither
-    this application's formatter nor a library's can print a secret that an
-    exception message or a debug line happened to carry.
+    Redacts the message, its arguments, the rendered traceback, the stack text
+    and the record's structured members — the ``extra=`` values a JSON formatter
+    prints under their own keys — so neither this application's formatter nor a
+    library's can print a secret that an exception message, a debug line or a
+    structured field happened to carry.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:

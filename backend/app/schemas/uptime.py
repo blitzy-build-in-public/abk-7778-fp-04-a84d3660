@@ -66,10 +66,15 @@ class UptimeTotals(BaseModel):
 
     - ``up_seconds``: time the host spent in an ``up`` interval inside the window.
     - ``down_seconds``: time the host spent in a ``down`` interval inside the window.
-    - ``total_seconds``: length of the window those two are measured against.
+    - ``total_seconds``: the host-time those two are measured against, not the
+      nominal width of the window: a host's share begins no earlier than its
+      ``registered_at`` and ends no later than ``now``, so a single-host read
+      carries that host's clipped width and a fleet read the sum of every host's
+      clipped width (``app.services.uptime.totals``, the rule
+      ``app.services.sla.overlap_seconds`` defines).
     - ``availability_percent``: ``up_seconds / total_seconds * 100``, and
-      ``100.0`` when ``total_seconds`` is zero, because an empty window has no
-      unavailable time to report.
+      ``100.0`` when ``total_seconds`` is zero or less, because a host judged
+      over no time at all has no unavailable time to report.
 
     These totals are the interval view computed from ``host_status_events`` in
     PostgreSQL (plan 0.4.4), never the contractual figure and never a sample

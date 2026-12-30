@@ -91,6 +91,13 @@ DeploymentStatus = Literal["running", "succeeded", "failed"]
 # truncates to when the run finishes and the one `DeploymentRead` enforces.
 MAX_OUTPUT_EXCERPT_LENGTH: Final[int] = 8192
 
+# The largest id ``deployment_targets.id`` can hold: the column is a signed 64-bit
+# ``BIGINT`` identity, so an id at or below zero names no row an identity column assigned
+# and a larger number cannot be bound for the lookup without a driver error. A body id
+# outside the range is a caller's mistake, so it is refused at the contract as ``422``
+# rather than reaching the query and answering ``500 internal_error``.
+_MAX_TARGET_ID: Final[int] = 2**63 - 1
+
 # A resolved commit sha, in the spelling git writes it and the deployments
 # table's `from_sha_hex`/`to_sha_hex` CHECK constraints require: 40 lower-case
 # hex characters.
@@ -268,6 +275,12 @@ class DeploymentTargetResponse(BaseModel):
 class DeploymentCreate(BaseModel):
     """Body of ``POST /api/v1/deployments``.
 
+    ``target_id`` names a configured ``deployment_targets`` row, whose id is a
+    signed 64-bit ``BIGINT`` identity: it is bounded to ``1`` through
+    ``2**63 - 1`` so a value the column cannot hold is refused at the contract
+    as ``422 validation_error`` instead of reaching the driver. An in-range id
+    that names no target is the route's ``404 not_found``.
+
     ``ref`` is the revision to land on: a 40-character commit sha, or the
     branch-shaped name the agent resolves against its remote before passing a
     resolved sha to ``git`` (plan 0.4.3). ``None`` means the target's configured
@@ -281,7 +294,7 @@ class DeploymentCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     host_id: ULID
-    target_id: int
+    target_id: int = Field(ge=1, le=_MAX_TARGET_ID)
     ref: str | None = None
     request_id: str = Field(min_length=1, max_length=64)
 

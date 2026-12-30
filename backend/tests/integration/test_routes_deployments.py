@@ -25,7 +25,10 @@ Three contracts shape the cases below:
   clicks on one deployment into one rollback. An unknown host, an unknown target, a target
   of another host and an unknown deployment are each ``404 not_found``, while a deployment
   id outside the signed 64-bit range ``deployments.id`` holds is ``422 validation_error``
-  from FastAPI's path validation before the handler runs.
+  from FastAPI's path validation before the handler runs. The deploy body's ``target_id``
+  is bounded the same way by the request model, so an id ``deployment_targets.id`` cannot
+  hold is ``422`` before the handler runs while the inclusive maximum reaches the handler
+  and answers ``404 not_found``.
 
 The harness follows ``tests/integration/test_routes_hosts.py``: a small FastAPI
 application carrying the router under ``/api/v1``, the project's ``AppError`` handler
@@ -1095,6 +1098,70 @@ async def test_a_deploy_of_another_hosts_target_is_not_found(database: _Database
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
     assert response.json()["error"]["details"] == {"target_id": database.other_target_id}
+    assert await _stored_deployments(database) == []
+
+
+@pytest.mark.parametrize("target_id", [0, 1 << 63, 2**64])
+async def test_a_deploy_target_id_outside_the_signed_64_bit_range_is_refused_422(
+    database: _Database, target_id: int
+) -> None:
+    """A body id the ``deployment_targets.id`` bigint cannot hold is ``422 validation_error``.
+
+    The bound belongs to the request model, so FastAPI refuses the body before the handler
+    runs: the driver never sees a bind it would reject and the request answers ``422``
+    rather than ``500``. No value names a row, none is echoed back, and no deployment row
+    is written.
+    """
+    app = _build_app(database.session)
+
+    response = await _request(
+        app,
+        "POST",
+        "/api/v1/deployments",
+        payload={
+            "host_id": database.host_id,
+            "target_id": target_id,
+            "request_id": REQUEST_ID,
+        },
+        headers=_operator(database),
+    )
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "validation_error"
+    assert error["message"] == "the request failed validation"
+    assert "target_id" in error["details"]["fields"]
+    assert str(target_id) not in response.text
+    assert await _stored_deployments(database) == []
+
+
+async def test_a_deploy_target_id_at_the_signed_64_bit_maximum_reaches_the_handler(
+    database: _Database,
+) -> None:
+    """The signed 64-bit maximum is inclusive: it is in range, so the handler answers ``404``.
+
+    ``deployment_targets.id`` holds ``2**63 - 1``, so the body is accepted and the lookup
+    runs; the id names no target — the identity sequence is far below it — and the route
+    answers ``404 not_found`` carrying the id rather than refusing it ``422``.
+    """
+    app = _build_app(database.session)
+    max_id = (1 << 63) - 1
+
+    response = await _request(
+        app,
+        "POST",
+        "/api/v1/deployments",
+        payload={
+            "host_id": database.host_id,
+            "target_id": max_id,
+            "request_id": REQUEST_ID,
+        },
+        headers=_operator(database),
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+    assert response.json()["error"]["details"] == {"target_id": max_id}
     assert await _stored_deployments(database) == []
 
 

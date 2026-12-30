@@ -617,17 +617,24 @@ async def totals(
 
     * ``up_seconds`` / ``down_seconds`` — time inside the window's ``up`` and ``down``
       intervals, each counted to the window end when the interval is still open.
-    * ``total_seconds`` — the width of the window those two are measured against, so
-      time before the host's first interval counts as neither up nor down but does
-      count in the denominator: a host that reported for half a window is 50% available.
-      A fleet read (``host_id`` is ``None``) measures host-time instead: every host in
-      the fleet contributes the window's width, so ``up_seconds`` and ``down_seconds``
-      are summed over the fleet and ``availability_percent`` is the time-weighted fleet
-      availability — the same figure :class:`app.schemas.reports.SlaFleetReport`
-      reports, not a mean of per-host percentages.
+    * ``total_seconds`` — the host-time those two are measured against, not the nominal
+      width of the requested window: a host's share of the window begins no earlier than
+      its ``registered_at`` and ends no later than ``now``, the rule the SLA report's
+      ``total_seconds`` uses (:func:`app.services.sla.overlap_seconds`). A single-host
+      read (``host_id`` given) contributes that host's clipped width and a fleet read
+      (``host_id`` is ``None``) the sum of every host's clipped width, so a host enrolled
+      inside the window is charged only for the time it existed. Time inside a host's
+      share that no interval covers — the span before its first report, say — is neither
+      ``up`` nor ``down`` and still counts in the denominator, so a host that was up for
+      half of its share reads 50 %. A ``host_id`` that names no host has no registration
+      to clip to: its share is ``0.0`` and availability reads ``100.0``. A fleet read
+      measures host-time, so ``up_seconds`` and ``down_seconds`` are summed over the
+      fleet and ``availability_percent`` is the time-weighted fleet availability — the
+      same figure :class:`app.schemas.reports.SlaFleetReport` reports, not a mean of
+      per-host percentages.
     * ``availability_percent`` — ``up_seconds / total_seconds * 100``, and ``100.0``
-      when the window has no width at all, because an empty window has no unavailable
-      time to report.
+      when ``total_seconds`` is zero or less, because a host judged over no time at all
+      has no unavailable time to report.
 
     The sum comes from the window's intervals — :func:`intervals` unless the caller hands
     its own rows in through ``rows`` — so the list and the totals a single response carries
@@ -641,8 +648,11 @@ async def totals(
     same rows (plan 0.7.2).
     """
     begin, end = _check_window(start, stop)
+    # One reference instant for both the interval read and the denominator, so an open
+    # interval's clipping and the host's share describe the same moment.
+    reference = _reference_now(now)
     window_rows = (
-        await intervals(session, host_id, begin, end, now=now) if rows is None else list(rows)
+        await intervals(session, host_id, begin, end, now=reference) if rows is None else list(rows)
     )
     up_seconds = 0.0
     down_seconds = 0.0
@@ -653,9 +663,9 @@ async def totals(
             up_seconds += seconds
         else:
             down_seconds += seconds
-    width = (end - begin).total_seconds()
-    host_count = 1 if host_id is not None else await _fleet_host_count(session)
-    total_seconds = width * float(host_count)
+    total_seconds = 0.0
+    for registered_at in await _host_registrations(session, host_id):
+        total_seconds += _clipped_seconds(begin, end, registered_at, now=reference)
     availability_percent = 100.0 if total_seconds <= 0.0 else up_seconds / total_seconds * 100.0
     return {
         "up_seconds": up_seconds,
@@ -665,17 +675,37 @@ async def totals(
     }
 
 
-async def _fleet_host_count(session: AsyncSession) -> int:
-    """Return how many hosts the fleet holds, the denominator multiplier of a fleet read.
+async def _host_registrations(session: AsyncSession, host_id: str | None) -> list[datetime]:
+    """Return the ``registered_at`` of every host a totals read counts.
 
-    A fleet-scope totals read measures host-time: each host contributes the width of the
-    window to ``total_seconds``, the same denominator a single host's totals use. A host
-    the control plane knows but that has never reported therefore counts its window as
-    neither up nor down, exactly as it does on its own row, and a fleet with no host at
-    all has no host-time to divide by (``total_seconds`` stays ``0.0`` and availability
-    reads ``100.0``).
+    A single-host read (``host_id`` given) counts the one host it names, so an id that
+    names no host row returns an empty list and contributes no host-time; a fleet read
+    (``host_id`` is ``None``) counts every host in the fleet. The registration instant is
+    where each host's share of the window begins.
     """
-    return int(await session.scalar(select(func.count()).select_from(Host)) or 0)
+    statement = select(Host.registered_at)
+    if host_id is not None:
+        statement = statement.where(Host.id == host_id)
+    rows = (await session.execute(statement)).all()
+    return [_as_utc(registered_at) for (registered_at,) in rows]
+
+
+def _clipped_seconds(
+    begin: datetime, end: datetime, registered_at: datetime, *, now: datetime
+) -> float:
+    """Return the seconds of ``[begin, end)`` the host is judged over.
+
+    The rule :func:`app.services.sla.overlap_seconds` defines, kept local because
+    ``app.services.sla`` imports this module at module scope: the window cut at both ends,
+    never beginning before the host was registered and never extending past ``now``. The
+    result is never negative — a host registered at or after the clipped end has no judged
+    width at all and returns ``0.0``.
+    """
+    clipped_end = min(end, now)
+    host_begin = max(begin, registered_at)
+    if clipped_end <= host_begin:
+        return 0.0
+    return (clipped_end - host_begin).total_seconds()
 
 
 @dataclass(frozen=True, slots=True)

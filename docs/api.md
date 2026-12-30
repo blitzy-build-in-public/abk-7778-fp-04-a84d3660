@@ -441,9 +441,14 @@ resolves when an accepted report or a control-channel connect brings the host ba
 `up`. No report observes `host.alive`, so it is never evaluated against a report and a
 per-host override never applies to it; the rule is hidden from `GET /api/v1/alert-rules`
 (which answers the four operator rules) and cannot be created or deleted through the API —
-`POST /api/v1/alert-rules` with the reserved name `Host down` answers `409 conflict` and an
-override addressed to its id answers `404 not_found`; it is readable as the `rule` of each
-host-down alert in `GET /api/v1/alerts`. An administrator retargets the host-silence
+`POST /api/v1/alert-rules` with the reserved name `Host down` answers `409 conflict`, and an
+override addressed to its id answers `404 not_found` unless its body carries a `threshold`:
+`routes_alerts.put_alert_rule_override` bounds a supplied threshold against the rule's
+metric before `alerting.put_override` reaches that guard, and `host.alive` is not a metric
+this control plane evaluates, so a threshold-bearing override answers `422 validation_error`
+with `details.fields.threshold` stating exactly that, while only a body with no threshold
+(absent or `null`) reaches the `404`. It is readable as the `rule` of each host-down alert
+in `GET /api/v1/alerts`. An administrator retargets the host-silence
 notification through `PATCH /api/v1/alert-rules/{id}`: the patch may carry `channels` and
 `channel_config` only — the stored row is authoritative from then on, and `email` still
 needs recipients because the merged rule is validated — while any other member (`name`,
@@ -593,6 +598,15 @@ restart a service twice, and no request id is stored on the `deployments` row.
   `UptimeTotals`) carrying `up_seconds`, `down_seconds`, `total_seconds` and
   `availability_percent` — always all four keys; `availability_percent` is
   `up_seconds / total_seconds * 100`, and `100.0` when `total_seconds` is zero.
+  `total_seconds` is the host-time the two duration figures are measured against, not the
+  nominal width of the requested window: a host's share of the window begins no earlier
+  than its `registered_at` and ends no later than `now`, the rule the SLA report's
+  `total_seconds` uses (`app.services.sla.overlap_seconds`). A single-host read (`?host_id=`)
+  contributes that host's clipped width and a fleet read the sum of every host's clipped
+  width, so a host enrolled inside the window is charged only for the time it existed.
+  Time inside a host's share that no interval covers — the span before its first report,
+  say — is neither `up` nor `down` and still counts in the denominator, so a host that was
+  up for half of its share reads 50 %.
 
 The interval list is a flat array with no pagination, so one answer carries at most
 `app.services.uptime.MAX_INTERVALS` (5,000) intervals: a window holding more — a fleet
@@ -667,6 +681,16 @@ days, `deployments` for 180 days. `GET /api/v1/incidents` therefore refuses a wi
 than **180 days** — the shortest of the three, so a wider one could only be answered with a
 timeline silently missing its failed deployments, which reads as a complete one — with `422
 invalid_range` and `details: {"max_days": 180}`. A window of exactly 180 days is accepted.
+
+The timeline is also bounded in rows: both `GET /api/v1/incidents` and
+`SlaReportResponse.incidents` answer at most `app.services.sla.MAX_INCIDENTS` (1,000) rows
+of the window — the newest rows. Each of the three sources is read newest-first up to that
+bound and the merged list is cut to its newest 1,000, so a busier window is answered with
+its recent end rather than refused — unlike the interval list above, which is refused
+rather than shortened when a window holds too many — and the same window always answers the
+same rows. A caller reading a returned timeline against the 180-day ceiling therefore
+should not take it for every event of the window: an event older than the newest 1,000 rows
+is not in the answer.
 
 `deployment_failed` is the one kind whose reach is shorter than the rest: it comes from
 `deployments`, retained 180 days, so such a row exists only for an event inside the 180-day

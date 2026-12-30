@@ -14,8 +14,10 @@ characters whenever it is present — ``from_sha`` and ``to_sha`` on a history r
 stream frame. The idempotency key of a deploy or a rollback is a 26-character Crockford ULID or a
 UUID v4 and nothing else, and a UUID is canonicalised to lower case so one key in either spelling is
 one ``job_runs.run_key``; a rollback's key is optional because the handler derives one for a
-bodyless call. ``output_excerpt`` is bounded by ``MAX_OUTPUT_EXCERPT_LENGTH``, and every timestamp
-is timezone-aware and normalised to UTC.
+bodyless call. A deploy request's ``target_id`` is bounded to the signed 64-bit range
+``deployment_targets.id`` holds, so an id the column cannot carry is refused at the contract
+while both ends of the range are accepted. ``output_excerpt`` is bounded by
+``MAX_OUTPUT_EXCERPT_LENGTH``, and every timestamp is timezone-aware and normalised to UTC.
 
 Two facts are pinned as the module implements them, because a later change could quietly reverse
 either. The allowlist validators are called directly from the field validators (imported
@@ -675,6 +677,47 @@ def test_deploy_create_refuses_a_target_id_that_is_not_an_integer() -> None:
         DeploymentCreate.model_validate(_deploy_create_payload(target_id="seven"))
 
     assert _locations(excinfo) == [("int_parsing", ("target_id",))]
+
+
+@pytest.mark.parametrize(
+    ("target_id", "error_type"),
+    [
+        pytest.param(0, "greater_than_equal", id="zero"),
+        pytest.param(-1, "greater_than_equal", id="negative"),
+        pytest.param(2**63, "less_than_equal", id="one-past-the-bigint-maximum"),
+        pytest.param(2**63 + 1, "less_than_equal", id="well-past-the-bigint-maximum"),
+    ],
+)
+def test_deploy_create_bounds_the_target_id_to_the_signed_64_bit_range(
+    target_id: int, error_type: str
+) -> None:
+    """``deployment_targets.id`` is a signed 64-bit identity: nothing else can name a row.
+
+    A value outside the range is refused at the contract, so it cannot reach the
+    ``session.get`` bind and fail there with a driver error. An id at or below zero
+    names no row an identity column assigned; one past ``2**63 - 1`` does not fit the
+    column at all.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        DeploymentCreate.model_validate(_deploy_create_payload(target_id=target_id))
+
+    assert _locations(excinfo) == [(error_type, ("target_id",))]
+
+
+@pytest.mark.parametrize(
+    "target_id",
+    [
+        pytest.param(1, id="minimum"),
+        pytest.param(2**63 - 1, id="maximum"),
+    ],
+)
+def test_deploy_create_accepts_a_target_id_inside_the_signed_64_bit_range(
+    target_id: int,
+) -> None:
+    """Both ends of the bound are inclusive: the contract leaves row existence to the route."""
+    request = DeploymentCreate.model_validate(_deploy_create_payload(target_id=target_id))
+
+    assert request.target_id == target_id
 
 
 @pytest.mark.parametrize("field", ["host_id", "target_id", "request_id"])

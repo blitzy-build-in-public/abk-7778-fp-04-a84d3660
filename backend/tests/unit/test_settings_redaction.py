@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import logging
 import sys
 from collections.abc import Iterator
@@ -28,6 +29,7 @@ _DSN_PASSWORD = "unit-" + "db-" + "password"
 _DSN = "postgresql+asyncpg://fleetview:" + _DSN_PASSWORD + "@postgres:5432/fleetview"
 _INFLUX_TOKEN = "influx-unit" + "-token" * 3
 _BASIC_CREDENTIAL = base64.b64encode(b"operator:unit-password").decode("ascii")
+_BEARER_TOKEN = "unit" + "-bearer-" + "value" * 4
 _STUB_WEBHOOK = "http://slackstub:8099/webhook"
 # The Slack-hosted webhook is assembled at run time as the credentials above
 # are, so no literal webhook URL sits in the file.
@@ -365,6 +367,156 @@ def test_stack_info_and_direct_record_are_redacted() -> None:
     assert "***" in formatted
     assert record.stack_info is not None
     assert _DSN_PASSWORD not in record.stack_info
+
+
+class _RecordCapturingHandler(logging.Handler):
+    """Keep every record it handles so its scrubbed structured members can be read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.mark.parametrize(
+    ("message", "extra", "expected_message", "expected_extra", "absent"),
+    [
+        pytest.param(
+            f"GET /api/v1/hosts/{_INFLUX_TOKEN} -> 401",
+            {"path": f"/api/v1/hosts/{_INFLUX_TOKEN}"},
+            "GET /api/v1/hosts/*** -> 401",
+            {"path": "/api/v1/hosts/***"},
+            (_INFLUX_TOKEN,),
+            id="known_secret_in_path",
+        ),
+        pytest.param(
+            f"GET {_STUB_WEBHOOK} -> 404",
+            {"path": f"/api/v1/hooks/{_STUB_WEBHOOK}"},
+            "GET *** -> 404",
+            {"path": "/api/v1/hooks/***"},
+            (_STUB_WEBHOOK, "slackstub"),
+            id="webhook_url_in_path",
+        ),
+        pytest.param(
+            f"refused Authorization: Basic {_BASIC_CREDENTIAL}",
+            {"detail": f"Authorization: Basic {_BASIC_CREDENTIAL}"},
+            "refused Authorization: ***",
+            {"detail": "Authorization: ***"},
+            (_BASIC_CREDENTIAL,),
+            id="authorization_header_in_detail",
+        ),
+        pytest.param(
+            f"GET /api/v1/stream?ticket={_TICKET_VALUE} -> 403",
+            {"path": f"/api/v1/stream?ticket={_TICKET_VALUE}"},
+            "GET /api/v1/stream?ticket=*** -> 403",
+            {"path": "/api/v1/stream?ticket=***"},
+            (_TICKET_VALUE,),
+            id="ticket_parameter_in_path",
+        ),
+        pytest.param(
+            "probe collected",
+            {
+                "headers": {"authorization": f"Authorization: Bearer {_BEARER_TOKEN}"},
+                "hop": ["ok", _STUB_WEBHOOK],
+                "status": 200,
+                "latency_ms": 1.5,
+                "principal_id": None,
+            },
+            "probe collected",
+            {
+                "headers": {"authorization": "Authorization: ***"},
+                "hop": ["ok", "***"],
+                "status": 200,
+                "latency_ms": 1.5,
+                "principal_id": None,
+            },
+            (_BEARER_TOKEN, _STUB_WEBHOOK, "slackstub"),
+            id="nested_containers_keep_their_shape_and_scalars",
+        ),
+    ],
+)
+def test_structured_extra_members_are_scrubbed_without_changing_their_shape(
+    message: str,
+    extra: dict[str, object],
+    expected_message: str,
+    expected_extra: dict[str, object],
+    absent: tuple[str, ...],
+) -> None:
+    """A record's ``extra=`` members are scrubbed, not just its message.
+
+    ``logging.Logger.makeRecord`` attaches the ``extra=`` members to the record
+    after the record factory has returned, so the factory never sees them; the
+    handler-level filter the install adds does, and a formatter that prints each
+    member under its own key — ``app.main.JsonLogFormatter`` — then emits no
+    credential the message would have had scrubbed.
+    """
+    from app.main import JsonLogFormatter
+
+    _settings_registering_influx_token()
+
+    app_logger = logging.getLogger("app.services.ingest")
+    app_logger.handlers = []
+    app_logger.propagate = True
+    root = logging.getLogger()
+    root.handlers = []
+    root.setLevel(logging.WARNING)
+    handler = _RecordCapturingHandler()
+    root.addHandler(handler)
+
+    install_log_redaction()
+    app_logger.warning("%s", message, extra=dict(extra))
+
+    assert len(handler.records) == 1
+    record = handler.records[0]
+    assert record.getMessage() == expected_message
+    for key, expected in expected_extra.items():
+        assert key in record.__dict__
+        assert record.__dict__[key] == expected
+        assert type(record.__dict__[key]) is type(expected)
+
+    line = JsonLogFormatter().format(record)
+    payload = json.loads(line)
+    assert set(payload) == {"ts", "level", "logger", "message"} | set(expected_extra)
+    assert payload["message"] == expected_message
+    for key, expected in expected_extra.items():
+        assert payload[key] == expected
+    for text in absent:
+        assert text not in line
+
+
+def test_structured_extra_sets_and_a_self_referential_mapping_are_scrubbed() -> None:
+    """A set, a frozenset and a mapping that contains itself are all scrubbed.
+
+    ``json.dumps`` refuses a cyclic value outright, so no JSON formatter can
+    print one; the guard in ``_redact_structured_value`` exists so the scrub
+    itself terminates instead of exhausting the stack on the record carrying it.
+    """
+    cyclic: dict[str, object] = {"detail": f"Authorization: Bearer {_BEARER_TOKEN}"}
+    cyclic["self"] = cyclic
+    record = logging.LogRecord(
+        "app.services.ingest", logging.WARNING, __file__, 1, "collector", (), None
+    )
+    record.__dict__.update(
+        {
+            "path": f"/hooks/{_STUB_WEBHOOK}",
+            "tags": {_STUB_WEBHOOK, "ok"},
+            "frozen": frozenset({_STUB_WEBHOOK}),
+            "cyclic": cyclic,
+        }
+    )
+
+    assert RedactionFilter().filter(record) is True
+
+    assert record.__dict__["path"] == "/hooks/***"
+    assert record.__dict__["tags"] == {"***", "ok"}
+    assert record.__dict__["frozen"] == frozenset({"***"})
+    scrubbed_cyclic = record.__dict__["cyclic"]
+    assert isinstance(scrubbed_cyclic, dict)
+    assert scrubbed_cyclic["detail"] == "Authorization: ***"
+    assert scrubbed_cyclic["self"] is cyclic
+    assert _BEARER_TOKEN not in repr(scrubbed_cyclic["detail"])
 
 
 def test_redacting_factory_keeps_the_previous_factory_and_scrubs_arguments() -> None:

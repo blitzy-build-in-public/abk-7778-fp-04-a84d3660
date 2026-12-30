@@ -44,6 +44,9 @@ from app.workers.scheduler import Scheduler
 _JWT_PADDING = "-unit-test-padding" * 2
 _PEPPER_PADDING = "-unit-test-pepper" * 2
 _BEARER_TOKEN = "unit" + "-bearer-" + "value" * 4
+# The SMTP username matches no credential shape, so only its registration as a
+# known secret scrubs it; assembled from parts like the values above.
+_SMTP_USERNAME = "verify-user-" + "json-line"
 
 # Loggers whose handlers, filters or level ``configure_logging``, the lifespan or
 # ``install_log_redaction`` may change and this fixture therefore restores.
@@ -552,6 +555,49 @@ def test_a_secret_logged_after_the_redaction_install_is_scrubbed_from_the_json_l
     payload = json.loads(lines[0])
     assert payload["message"] == "login refused: Authorization: ***"
     assert payload["request_id"] == "01J0REQ"
+
+
+def test_an_access_line_secret_in_a_structured_field_is_scrubbed_from_the_json_line(
+    json_lines: io.StringIO,
+) -> None:
+    """The access line's structured fields are scrubbed as its message is.
+
+    ``install_log_redaction`` attaches its filter to the root JSON handler, so the
+    ``extra=`` members ``JsonLogFormatter`` prints under their own keys are
+    redacted there — the path the access line logs is client-controlled and can
+    carry a configured secret while every other field keeps its value and type.
+    """
+    settings = _settings(smtp_username=_SMTP_USERNAME)
+    assert settings.smtp_username == _SMTP_USERNAME
+    install_log_redaction()
+
+    path = f"/api/v1/hosts/{_SMTP_USERNAME}"
+    logging.getLogger("app.main").info(
+        "GET %s -> 404 in 0.8 ms (request_id=01J0REQ, principal=-)",
+        path,
+        extra={
+            "request_id": "01J0REQ",
+            "method": "GET",
+            "path": path,
+            "status": 404,
+            "latency_ms": 0.8,
+            "principal_id": None,
+        },
+    )
+
+    lines = json_lines.getvalue().splitlines()
+    assert len(lines) == 1
+    assert _SMTP_USERNAME not in lines[0]
+    payload = json.loads(lines[0])
+    assert payload["message"] == (
+        "GET /api/v1/hosts/*** -> 404 in 0.8 ms (request_id=01J0REQ, principal=-)"
+    )
+    assert payload["path"] == "/api/v1/hosts/***"
+    assert payload["request_id"] == "01J0REQ"
+    assert payload["method"] == "GET"
+    assert payload["status"] == 404
+    assert payload["latency_ms"] == 0.8
+    assert payload["principal_id"] is None
 
 
 # ---------------------------------------------------------------------------- lifespan

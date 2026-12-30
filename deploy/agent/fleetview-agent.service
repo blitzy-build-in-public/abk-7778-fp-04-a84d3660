@@ -1,102 +1,122 @@
-# systemd unit for the Fleetview host agent, installed by deploy/agent/install.sh
-# as /etc/systemd/system/fleetview-agent.service and validated in CI with
-# `systemd-analyze verify deploy/agent/fleetview-agent.service`.
+# systemd unit for the Fleetview host agent. deploy/agent/install.sh installs
+# this file verbatim as /etc/systemd/system/fleetview-agent.service, enables it
+# and starts it; CI checks it with the command named at the end of this header.
 #
-# The agent is a pure outbound client: it dials the control plane, the Docker
-# daemon socket and the configured log files, and it listens on no port. It runs
-# unprivileged as the `fleetview` user; the only host authority it holds is what
-# the host administrator granted that user, namely membership of the `docker`
-# group, read access to the configured log paths and the login shell the PTY
-# spawns. None of that needs a capability or root.
+# The agent is a pure outbound client: it dials the control plane, reads the
+# Docker daemon socket and follows the log paths its configuration names, and it
+# listens on no port. Whatever it can do on the host is what the host
+# administrator granted the `fleetview` user - membership of the `docker` group,
+# read access to the configured log paths, permission to restart the units a
+# deployment target names, and a login shell for the browser terminal - so this
+# unit grants no privilege of its own.
+#
+# Validate with: systemd-analyze verify deploy/agent/fleetview-agent.service
 
 [Unit]
-Description=Fleetview host agent
-# The agent reports to the control plane and queries the Docker daemon, so it is
-# ordered after the network coming up and after dockerd when that unit exists.
-# Neither is a hard requirement: the agent spools and retries while the control
-# plane or the daemon is away, and it must start on a host that has no Docker
-# installed at all, which is why docker.service is not named under Wants=.
-After=network-online.target docker.service
+Description=Fleetview host agent (fleetview-agent) — host metrics, logs and allowlisted host actions
+
+# The agent reaches everything it uses outbound, so it waits for the network to
+# be usable. docker.service is deliberately not named under After= or Wants=:
+# the agent tolerates a daemon that is absent or unreachable and reports
+# "runtime unavailable" for that host while the rest of its monitoring
+# continues, and Docker may be absent, stopped or rootless on a host whose other
+# features still work.
+After=network-online.target
 Wants=network-online.target
+
+# An invalid agent.yaml or a token the control plane revoked makes the agent
+# exit non-zero on purpose, so this start limit is what turns such a crash loop
+# into a visible failed unit instead of an endless restart storm.
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 
 [Service]
 Type=simple
+
+# The unprivileged account install.sh creates, added to the docker group when
+# that group exists. The agent is the only component with host authority and
+# that authority is meant to be the narrow, granted one, so the unit never runs
+# as root.
 User=fleetview
 Group=fleetview
-ExecStart=/usr/local/bin/fleetview-agent --config /etc/fleetview/agent.yaml
 
-# The agent never exits on a transient failure (a control plane that is down,
-# a rejected dial, a full spool); a non-zero exit is a real startup failure such
-# as an invalid agent.yaml, so systemd restarts it and the operator sees the
-# failure in the journal.
-Restart=always
-RestartSec=5
-# AAP 0.14.1: on SIGTERM the agent drains and exits within 10s. systemd sends
-# SIGTERM first and SIGKILLs the whole control group (which includes any PTY
-# shell left open) 15s later, leaving headroom for the drain.
-TimeoutStopSec=15
+# state_dir: the spool, the tailer positions and the effective configuration
+# live here. systemd creates and owns the directory for the service user;
+# install.sh also creates the same directory on the --no-systemd path, so both
+# install paths converge on one location.
+WorkingDirectory=/var/lib/fleetview
+StateDirectory=fleetview
 
-# Driving the Go runtime's soft memory limit below the 50 MB RSS target keeps
-# the garbage collector working ahead of the ceiling instead of being capped
-# hard; the cgroup limits below are the backstop that catches a leak.
+# The one environment value the unit sets. GOMEMLIMIT keeps the Go runtime
+# working ahead of the 50 MB resident-set target rather than being capped hard.
+# No secret is placed in this unit's environment or in an environment file: the
+# agent token is read from token_file (/etc/fleetview/agent.token, mode 0600).
 Environment=GOMEMLIMIT=48MiB
 
-# Resource bounds. MemoryHigh throttles first, MemoryMax is the hard ceiling a
-# runaway allocation cannot cross, and MemorySwapMax=0 stops a leak from hiding
-# in swap and stalling the host. 128M is 2.5x the 50 MB RSS target: enough that
-# a GC lag or a burst of 128 log sources cannot kill a healthy agent, low enough
-# that a leaking one dies before the host notices.
-MemoryHigh=96M
-MemoryMax=128M
-MemorySwapMax=0
-# The agent's goroutines are bounded by design (one collector, one reporter, one
-# channel reader, one writer per active stream, one reader per log source capped
-# at 128, two terminal sessions), but its threads and any PTY children count
-# toward TaskMax: 512 leaves room for the Go runtime on a large host plus two
-# shells with their children while still bounding a fork loop in a terminal.
-TasksMax=512
-# One open file per log source (128 at most), one socket per stream and one per
-# in-flight probe against a default soft limit of 1024.
-LimitNOFILE=4096
+# The binary path install.sh writes and agent/Dockerfile installs, and the
+# configuration path is the agent's own -config default; agent.yaml is the only
+# configuration source, with no flag here overriding a key in it. The flag is
+# spelled with two dashes because the agent module's unit-contract test pins
+# that spelling, and the standard library flag parser accepts either.
+ExecStart=/usr/local/bin/fleetview-agent --config /etc/fleetview/agent.yaml
 
-# Hardening that does not take away anything the agent or its PTY needs.
-NoNewPrivileges=true
-# Empty capability sets: the agent runs as an unprivileged user and reaches the
-# Docker daemon through the socket's group ownership, never through a capability.
-CapabilityBoundingSet=
-AmbientCapabilities=
-# /usr, /boot and /etc are read-only to the service, so the binary, agent.yaml
-# and the token file cannot be rewritten by a shell opened in the browser;
-# /var/lib/fleetview (state, spool, positions), /srv and any other operator path
-# stay writable.
+# The agent never exits on a transient failure - an unreachable control plane, a
+# refused dial, a spool that filled - it spools and retries. A restart is the
+# right answer to the exits it does have: an invalid configuration, a missing
+# token, or a crash.
+Restart=always
+RestartSec=5s
+
+# On SIGTERM the agent drains every loop and exits within 10s; 20s leaves that
+# drain headroom before systemd escalates to SIGKILL. KillMode=control-group
+# keeps a shell opened in the browser, a running git or a log reader from
+# outliving the stop.
+TimeoutStopSec=20s
+KillMode=control-group
+
+# The agent logs structured JSON to stderr. journald is the operator's window
+# (journalctl -u fleetview-agent -f) and docs/agent.md points there.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fleetview-agent
+
+# One descriptor per active control-channel stream, one per followed log file
+# and one per PTY, against a default soft limit of 1024.
+LimitNOFILE=65536
+
+# Hardening that takes nothing away from an allowlisted operation. /usr, /boot
+# and /etc go read-only, so a shell opened in the browser cannot rewrite the
+# binary, agent.yaml or the token file, while the state directory, a deployment
+# checkout under a configured path such as /srv/app, the configured log paths
+# and the Docker socket stay usable.
 ProtectSystem=full
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-RestrictSUIDSGID=true
-LockPersonality=true
-RestrictRealtime=true
+# The agent's configuration, state, log and deployment paths are host paths
+# under /etc, /var and an operator-chosen root such as /srv, not a home
+# directory of another account.
+ProtectHome=yes
+# The agent's own temporary files stay private to the unit, so a shell in the
+# terminal cannot steer the paths it writes through.
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
 
-# Hardening deliberately left out, because the agent's job on this host needs it:
-# - ProtectSystem=strict: a deployment target resets a git checkout at an
-#   operator-chosen repo_path (/srv/app, /opt/web, ...) and the spool lives under
-#   /var/lib, so the whole filesystem cannot be made read-only without enumerating
-#   those paths at install time. ProtectSystem=full keeps /usr, /boot and /etc
-#   read-only, which is where the binary and its configuration live.
-# - ProtectHome and PrivateTmp: repo_path and log_sources are absolute paths the
-#   host administrator chooses, and the PTY is a login shell that must see the
-#   host's own /home and /tmp exactly as an SSH session would; hiding them would
-#   break both a checkout under /home and any file an operator expects to find
-#   from another shell on the same host.
-# - PrivateDevices: terminal sessions allocate a PTY from /dev/ptmx and
+# Hardening deliberately left out, because the work in this unit needs it:
+# - ProtectSystem in its strict setting: a deployment target resets a git
+#   checkout at an operator-chosen repo_path (/srv/app, /opt/web, ...) and the
+#   spool lives under /var/lib/fleetview, so the whole filesystem cannot be made
+#   read-only without enumerating those paths at install time. The full setting
+#   keeps /usr, /boot and /etc read-only, which is where the binary and its
+#   configuration live, and leaves deploy and rollback working.
+# - NoNewPrivileges: the interactive shell the host has granted an operator runs
+#   under the agent's own privilege, and a no-new-privileges setting would stop
+#   a setuid tool such as sudo from working inside it. Whether an operator may
+#   escalate is a decision for the host administrator, in the shell the host
+#   granted, not one this unit makes on their behalf.
+# - PrivateDevices: a terminal session allocates its PTY from /dev/ptmx and
 #   /dev/pts, so the unit stays on the host's /dev.
-# - RestrictAddressFamilies: the PTY must be able to run ordinary network tools
-#   (tcpdump needs AF_PACKET, for instance), and the agent already has no
-#   capability to abuse them with.
-# - SystemCallFilter and MemoryDenyWriteExecute: the unit supervises a git client,
-#   the systemctl and docker CLIs and an arbitrary login shell; a whitelist tuned
-#   for the agent alone would break tools an operator starts in the terminal, and
-#   an interpreter with a JIT needs W+X mappings.
+# - A capability bounding set or a system call filter: both narrow what a shell
+#   started in the terminal may do, and the service itself runs unprivileged
+#   with no capability granted.
 
 [Install]
 WantedBy=multi-user.target

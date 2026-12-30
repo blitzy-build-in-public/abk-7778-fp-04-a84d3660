@@ -2,11 +2,14 @@ package channel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,12 +47,27 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// fixture is a bare remote with two commits and a checkout sitting on the first.
+// fixture is a bare remote with two commits, a working clone that pushes to it
+// and a checkout sitting on the first commit.
 type fixture struct {
 	remote   string
+	work     string
 	checkout string
 	first    string
 	second   string
+}
+
+// commitAndPush lands a further commit on the remote's main branch from the
+// working clone, which is the shape a deploy aimed at a commit the checkout has
+// not fetched yet takes.
+func (f fixture) commitAndPush(t *testing.T, body string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.work, "app.txt"), []byte(body), 0o600); err != nil {
+		t.Fatalf("write app.txt: %v", err)
+	}
+	runGit(t, f.work, "commit", "-am", "release "+strings.TrimSpace(body))
+	runGit(t, f.work, "push", "origin", "main")
+	return runGit(t, f.work, "rev-parse", "HEAD")
 }
 
 func newFixture(t *testing.T) fixture {
@@ -92,7 +110,7 @@ func newFixture(t *testing.T) fixture {
 	if got := runGit(t, checkout, "rev-parse", "HEAD"); got != first {
 		t.Fatalf("checkout HEAD = %s, want %s", got, first)
 	}
-	return fixture{remote: remote, checkout: checkout, first: first, second: second}
+	return fixture{remote: remote, work: work, checkout: checkout, first: first, second: second}
 }
 
 // composeTarget is a target over the fixture checkout whose restart is a compose
@@ -114,6 +132,7 @@ type recorder struct {
 	mu      sync.Mutex
 	argv    [][]string
 	dirs    []string
+	envs    [][]string
 	lines   []string
 	streams []string
 	// failOn, when non-empty, makes any command whose argv[0] matches fail.
@@ -130,13 +149,18 @@ func newRecorder() *recorder {
 }
 
 // exec is the injected process boundary: git commands run for real, the
-// service-restart command is recorded instead of run.
-func (r *recorder) exec(ctx context.Context, dir string, _ []string, argv []string, emit emitter) error {
+// service-restart command is recorded instead of run. Every call is recorded in
+// order with its argv, working directory and the extra environment it was
+// handed, so a test can assert the exact vector and that no request text — and
+// no credential — was in any of them.
+func (r *recorder) exec(ctx context.Context, dir string, extraEnv []string, argv []string, emit emitter) error {
 	r.calls.Add(1)
 	r.mu.Lock()
 	argvCopy := append([]string(nil), argv...)
+	envCopy := append([]string(nil), extraEnv...)
 	r.argv = append(r.argv, argvCopy)
 	r.dirs = append(r.dirs, dir)
+	r.envs = append(r.envs, envCopy)
 	blockOn, failOn := r.blockOn, r.failOn
 	r.mu.Unlock()
 
@@ -214,6 +238,56 @@ func (r *recorder) argvFor(name string) [][]string {
 	return out
 }
 
+// recorded returns copies of every recorded command, working directory and
+// environment in the order they were handed to the process boundary.
+func (r *recorder) recorded() (argv [][]string, dirs []string, envs [][]string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range r.argv {
+		argv = append(argv, append([]string(nil), a...))
+	}
+	dirs = append([]string(nil), r.dirs...)
+	for _, e := range r.envs {
+		envs = append(envs, append([]string(nil), e...))
+	}
+	return argv, dirs, envs
+}
+
+// assertZeroCalls fails when the process boundary was reached at all. Every
+// refusal in this file states calls == 0 with it: a refused request must leave
+// the checkout exactly as the operator had it.
+func assertZeroCalls(t *testing.T, rec *recorder) {
+	t.Helper()
+	if got := rec.calls.Load(); got != 0 {
+		t.Errorf("%d commands ran for a refused request, want calls == 0 (argv: %v)", got, rec.allArgv())
+	}
+}
+
+// allArgv returns every recorded command for an error message.
+func (r *recorder) allArgv() [][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([][]string(nil), r.argv...)
+}
+
+// joinedCommandInput is every argument, working directory and environment
+// variable the deployer handed to the process boundary, flattened into one
+// string whose fields are separated by NUL: no path, argv word or env value
+// here contains a NUL, so a match cannot span two fields.
+func joinedCommandInput(t *testing.T, rec *recorder) string {
+	t.Helper()
+	argv, dirs, envs := rec.recorded()
+	var parts []string
+	for _, a := range argv {
+		parts = append(parts, a...)
+	}
+	parts = append(parts, dirs...)
+	for _, e := range envs {
+		parts = append(parts, e...)
+	}
+	return strings.Join(parts, "\x00")
+}
+
 // sink is an emitter that records what a run relays.
 type sink struct {
 	mu      sync.Mutex
@@ -274,19 +348,45 @@ func TestRunDeploysTheBranchHeadAndRestartsTheComposeService(t *testing.T) {
 	if len(restarts) != 1 {
 		t.Fatalf("docker was run %d times, want 1 (commands: %v)", len(restarts), rec.argv)
 	}
-	want := []string{
-		"docker", "compose", "-f", target.ComposeFile, "up", "-d", "--no-deps", "demo",
+	// Every command the process boundary saw is the exact vector the
+	// configuration implies (plan 0.4.3): git is handed the resolved commit sha,
+	// never the configured branch name, and the restart vector is built from the
+	// target's own fields.
+	argvs, dirs, envs := rec.recorded()
+	wantArgv := [][]string{
+		{"git", "fetch", "--prune", "origin", fx.second},
+		{"git", "reset", "--hard", fx.second},
+		{"docker", "compose", "-f", target.ComposeFile, "up", "-d", "--no-deps", "demo"},
 	}
-	if strings.Join(restarts[0], " ") != strings.Join(want, " ") {
-		t.Errorf("restart argv = %v, want %v", restarts[0], want)
+	if len(argvs) != len(wantArgv) {
+		t.Fatalf("recorded %d commands, want %d: %v", len(argvs), len(wantArgv), argvs)
 	}
-	// Every command ran in the checkout.
-	rec.mu.Lock()
-	dirs := append([]string(nil), rec.dirs...)
-	rec.mu.Unlock()
-	for _, dir := range dirs {
+	for i := range wantArgv {
+		if !slices.Equal(argvs[i], wantArgv[i]) {
+			t.Errorf("command %d argv = %v, want %v", i, argvs[i], wantArgv[i])
+		}
+	}
+	// The restart is the last thing the run does.
+	if last := argvs[len(argvs)-1]; len(last) == 0 || last[0] != "docker" {
+		t.Errorf("last command = %v, want the service restart", last)
+	}
+	// Only the fetch carries an extra environment variable, and it is git's
+	// no-prompt switch: no token, credential or request value reaches a command.
+	for i, env := range envs {
+		if i == 0 {
+			if !slices.Equal(env, []string{"GIT_TERMINAL_PROMPT=0"}) {
+				t.Errorf("fetch env = %v, want [GIT_TERMINAL_PROMPT=0]", env)
+			}
+			continue
+		}
+		if len(env) != 0 {
+			t.Errorf("command %d env = %v, want no extra environment", i, env)
+		}
+	}
+	// Every command ran in the configured checkout.
+	for i, dir := range dirs {
 		if dir != fx.checkout {
-			t.Errorf("a command ran in %q, want %q", dir, fx.checkout)
+			t.Errorf("command %d ran in %q, want the configured repo_path %q", i, dir, fx.checkout)
 		}
 	}
 	// The relayed output names the resolution, the fetch of the resolved sha,
@@ -367,9 +467,7 @@ func TestRollbackRefusesANonSha(t *testing.T) {
 			t.Errorf("Rollback(%q) code = %q (%v), want %q", sha, code, ok, CodeInvalidPayload)
 		}
 	}
-	if got := rec.calls.Load(); got != 0 {
-		t.Errorf("%d commands ran for refused rollbacks, want 0", got)
-	}
+	assertZeroCalls(t, rec)
 }
 
 // TestRunIsIdempotentPerRequestID checks the retry contract: a request id the
@@ -474,11 +572,56 @@ func TestSystemdTargetWithoutSystemctlFailsBeforeAnyGitWork(t *testing.T) {
 	if !ok || code != CodeSystemdUnavailable {
 		t.Fatalf("code = %q (%v) with result %+v, want %q", code, ok, result, CodeSystemdUnavailable)
 	}
-	if got := rec.calls.Load(); got != 0 {
-		t.Errorf("%d commands ran for a refused systemd target, want 0", got)
+	if !strings.Contains(err.Error(), CodeSystemdUnavailable) {
+		t.Errorf("error text = %q, want it to name %q", err.Error(), CodeSystemdUnavailable)
 	}
+	assertZeroCalls(t, rec)
 	if got := runGit(t, fx.checkout, "rev-parse", "HEAD"); got != fx.first {
 		t.Errorf("checkout HEAD = %s, want it left at %s", got, fx.first)
+	}
+}
+
+// TestDeployerFailsClosedWithoutASystemdProbe checks the probe-less and
+// zero-value deployer: a nil probe reads as "systemd is not available" (plan
+// 0.4.3's fail-closed direction), so a systemd target is refused with
+// systemd_unavailable before any command runs.
+func TestDeployerFailsClosedWithoutASystemdProbe(t *testing.T) {
+	rec := newRecorder()
+	d := NewDeployer(nil, nil, nil)
+	d.exec = rec.exec
+	if d.logger() == nil {
+		t.Error("a deployer built without a logger has no logger to fall back on")
+	}
+
+	target := config.DeploymentTarget{
+		ID: "1", RepoPath: "/srv/app", Remote: "origin", Branch: "main",
+		ServiceKind: "systemd", ServiceName: "nginx.service",
+	}
+	_, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", RequestID: "nil-probe",
+	}, nil)
+	if code, ok := DeployCode(err); !ok || code != CodeSystemdUnavailable {
+		t.Errorf("code = %q (%v) with error %v, want %q", code, ok, err, CodeSystemdUnavailable)
+	}
+	assertZeroCalls(t, rec)
+
+	// A zero-value deployer answers the same way, and its default process
+	// boundary is the production one rather than nil.
+	var zero Deployer
+	if zero.systemdAvailable() {
+		t.Error("a zero-value deployer reports systemd as available")
+	}
+	if zero.logger() == nil {
+		t.Error("a zero-value deployer has no logger to fall back on")
+	}
+	if zero.execFn() == nil {
+		t.Error("a zero-value deployer has no process boundary")
+	}
+	_, err = zero.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", RequestID: "zero-value",
+	}, nil)
+	if code, ok := DeployCode(err); !ok || code != CodeSystemdUnavailable {
+		t.Errorf("zero-value code = %q (%v) with error %v, want %q", code, ok, err, CodeSystemdUnavailable)
 	}
 }
 
@@ -505,6 +648,9 @@ func TestSystemdTargetRestartsWithSystemctl(t *testing.T) {
 	}
 	if result.Status != "failed" {
 		t.Fatalf("status = %q, want failed", result.Status)
+	}
+	if result.FromSHA != fx.first {
+		t.Errorf("from_sha = %q, want the pre-deploy commit %q kept as the rollback target", result.FromSHA, fx.first)
 	}
 	if result.ToSHA != fx.second {
 		t.Errorf("to_sha = %q, want %q (the commit landed before the restart failed)", result.ToSHA, fx.second)
@@ -789,36 +935,47 @@ func TestRunRedactsRemoteCredentialsFromFailureText(t *testing.T) {
 	}
 }
 
-// TestRunFailsWhenTheRevisionDoesNotExist checks that a deploy aimed at an
-// unknown ref ends as a failed result with the checkout untouched.
-func TestRunFailsWhenTheRevisionDoesNotExist(t *testing.T) {
+// TestRunFailsWhenTheRequestedRevisionDoesNotExist checks that a deploy aimed
+// at a name the remote does not advertise ends as a failed result with the
+// checkout untouched and the name still in this process: a revision that is a
+// valid ref name but names nothing is resolved against the advertisement, never
+// handed to git (plan 0.4.3). A short sha is the same case — git's abbreviation
+// rules do not apply here; only a full 40-hex sha is taken as a commit.
+func TestRunFailsWhenTheRequestedRevisionDoesNotExist(t *testing.T) {
 	fx := newFixture(t)
 	rec := newRecorder()
 	target := fx.composeTarget()
 	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
 	d.exec = rec.exec
 
-	lines := &sink{}
-	result, err := d.Run(context.Background(), target, DeployRequest{
-		TargetID: "1", Revision: "does-not-exist", RequestID: "rev-missing",
-	}, lines.emit)
-	if err != nil {
-		t.Fatalf("Run returned a protocol error for an unknown ref: %v", err)
-	}
-	if result.Status != "failed" {
-		t.Fatalf("status = %q, want failed", result.Status)
-	}
-	if result.FromSHA != fx.first {
-		t.Errorf("from_sha = %q, want %q", result.FromSHA, fx.first)
-	}
-	if result.ToSHA != "" {
-		t.Errorf("to_sha = %q, want empty for a run that landed nothing", result.ToSHA)
-	}
-	if result.Error == "" {
-		t.Error("a failed result carries no error text")
-	}
-	if got := runGit(t, fx.checkout, "rev-parse", "HEAD"); got != fx.first {
-		t.Errorf("checkout HEAD = %s, want %s", got, fx.first)
+	for _, revision := range []string{"does-not-exist", "abcdef", "release-1.0"} {
+		lines := &sink{}
+		result, err := d.Run(context.Background(), target, DeployRequest{
+			TargetID: "1", Revision: revision, RequestID: "rev-missing-" + revision,
+		}, lines.emit)
+		if err != nil {
+			t.Fatalf("Run(%q) returned a protocol error for an unknown ref: %v", revision, err)
+		}
+		if result.Status != "failed" {
+			t.Fatalf("Run(%q) status = %q, want failed", revision, result.Status)
+		}
+		if result.FromSHA != fx.first {
+			t.Errorf("Run(%q) from_sha = %q, want %q", revision, result.FromSHA, fx.first)
+		}
+		if result.ToSHA != "" {
+			t.Errorf("Run(%q) to_sha = %q, want empty for a run that landed nothing", revision, result.ToSHA)
+		}
+		if result.Error == "" {
+			t.Errorf("Run(%q) carries no error text", revision)
+		}
+		if got := runGit(t, fx.checkout, "rev-parse", "HEAD"); got != fx.first {
+			t.Errorf("Run(%q) left checkout HEAD = %s, want %s", revision, got, fx.first)
+		}
+		for _, argv := range rec.allArgv() {
+			if joined := strings.Join(argv, " "); strings.Contains(joined, revision) {
+				t.Errorf("argv %v carries the unresolved revision %q", argv, revision)
+			}
+		}
 	}
 	if got := len(rec.argvFor("docker")); got != 0 {
 		t.Errorf("the service was restarted %d times for a failed fetch, want 0", got)
@@ -842,10 +999,19 @@ func TestRevisionsOutsideTheGrammarAreRefused(t *testing.T) {
 		"main@{0}",
 		"refs//heads/main",
 		"main/",
+		"main.",
 		"main.lock",
 		"branch name",
 		"main;rm -rf /",
 		"$(id)",
+		"HEAD~1",
+		"HEAD^",
+		"refs/heads/main:refs/heads/other",
+		"*.go",
+		"a?b",
+		"a[b",
+		"a\nb",
+		"@",
 		strings.Repeat("a", maxRevisionLength+1),
 	}
 	for _, revision := range bad {
@@ -860,9 +1026,7 @@ func TestRevisionsOutsideTheGrammarAreRefused(t *testing.T) {
 			t.Errorf("Run(revision=%q) code = %q (%v), want %q", revision, code, ok, CodeInvalidPayload)
 		}
 	}
-	if got := rec.calls.Load(); got != 0 {
-		t.Errorf("%d commands ran for refused revisions, want 0", got)
-	}
+	assertZeroCalls(t, rec)
 }
 
 // TestRunRequiresARequestID checks that a run with no request id is refused
@@ -879,9 +1043,7 @@ func TestRunRequiresARequestID(t *testing.T) {
 	if !ok || code != CodeInvalidPayload {
 		t.Fatalf("code = %q (%v), want %q", code, ok, CodeInvalidPayload)
 	}
-	if got := rec.calls.Load(); got != 0 {
-		t.Errorf("%d commands ran without a request id, want 0", got)
-	}
+	assertZeroCalls(t, rec)
 }
 
 // TestLookupAndSetTargets checks the target table the router resolves a request
@@ -925,6 +1087,564 @@ func TestRestartArgvRefusesUnsafeFields(t *testing.T) {
 		if argv, err := restartArgv(target); err == nil {
 			t.Errorf("restartArgv(%+v) = %v, want a refusal", target, argv)
 		}
+	}
+}
+
+// TestDeployRestartArgvIsBuiltFromConfiguredFieldsAlone pins the exact restart
+// vectors (plan 0.4.3): the systemd form is one fixed verb and the configured
+// unit, the compose form one fixed verb set and the configured file and
+// service. Nothing a request carries can appear in either.
+func TestDeployRestartArgvIsBuiltFromConfiguredFieldsAlone(t *testing.T) {
+	cases := []struct {
+		name   string
+		target config.DeploymentTarget
+		want   []string
+	}{
+		{
+			name:   "systemd",
+			target: config.DeploymentTarget{ServiceKind: "systemd", ServiceName: "nginx.service"},
+			want:   []string{"systemctl", "restart", "nginx.service"},
+		},
+		{
+			name: "compose",
+			target: config.DeploymentTarget{
+				ServiceKind: "compose", ServiceName: "app", ComposeFile: "/srv/app/docker-compose.yml",
+			},
+			want: []string{
+				"docker", "compose", "-f", "/srv/app/docker-compose.yml", "up", "-d", "--no-deps", "app",
+			},
+		},
+	}
+	for _, tc := range cases {
+		argv, err := restartArgv(tc.target)
+		if err != nil {
+			t.Fatalf("restartArgv(%s): %v", tc.name, err)
+		}
+		if !slices.Equal(argv, tc.want) {
+			t.Errorf("restartArgv(%s) = %v, want %v", tc.name, argv, tc.want)
+		}
+	}
+}
+
+// TestDeployRequestSuppliedTextNeverReachesAnyArgv proves plan 0.4.3 at the
+// process boundary: the only request-side values a run has are the target id,
+// the revision and the request id. The revision names a branch the remote
+// advertises — it is resolved here against the advertisement and only the
+// commit sha reaches git — and the request id, which carries shell
+// metacharacters, reaches nothing at all. Joining every argument, working
+// directory and environment variable the deployer handed to a command and
+// scanning the whole string covers each of them at once.
+func TestDeployRequestSuppliedTextNeverReachesAnyArgv(t *testing.T) {
+	fx := newFixture(t)
+	const branchName = "feature/hostile-request"
+	runGit(t, fx.checkout, "branch", branchName, fx.second)
+	runGit(t, fx.checkout, "push", "origin", branchName)
+
+	rec := newRecorder()
+	target := fx.composeTarget()
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = rec.exec
+
+	const hostileID = "req-1;$(id)&&|`touch /tmp/pwned`"
+	lines := &sink{}
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", Revision: branchName, RequestID: hostileID,
+	}, lines.emit)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !result.Succeeded() {
+		t.Fatalf("result = %+v, want succeeded", result)
+	}
+	if result.ToSHA != fx.second {
+		t.Errorf("to_sha = %q, want %q (the branch's commit)", result.ToSHA, fx.second)
+	}
+
+	all := joinedCommandInput(t, rec)
+	for _, banned := range []string{
+		";", "&&", "|", "$(", "`", "\n", "/tmp/pwned", branchName, hostileID,
+	} {
+		if strings.Contains(all, banned) {
+			t.Errorf("a command input carries %q: %v", banned, rec.allArgv())
+		}
+	}
+	// The ref name and the request id reach neither the commands nor the output
+	// the operator sees.
+	text := lines.joined()
+	for _, leak := range []string{branchName, hostileID, "/tmp/pwned"} {
+		if strings.Contains(text, leak) {
+			t.Errorf("relayed output carries %q:\n%s", leak, text)
+		}
+	}
+}
+
+// TestDeployRunIgnoresTargetFieldsInTheRequestPayload proves the same property
+// across the control channel's trust boundary: a deploy.run payload may name
+// the configured target id, a revision and a request id, and nothing else. A
+// payload that also spells out a repository path, a unit, a compose file or a
+// service name is read for those three fields only, so the run still executes
+// the vector the configuration implies. The measurement is the recorded argv:
+// it is the configuration's, and none of the extra values is in it.
+func TestDeployRunIgnoresTargetFieldsInTheRequestPayload(t *testing.T) {
+	fx := newFixture(t)
+	rec := newRecorder()
+	target := fx.composeTarget()
+	deployer := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	deployer.exec = rec.exec
+	h := newHarness(t, RouterOptions{Deployer: deployer}, "")
+
+	payload := `{"op":"deploy.run","target_id":1,"revision":null,"request_id":"req-hostile",` +
+		`"repo_path":"/evil-repo-root","unit":"evil.service","compose_file":"/evil-compose.yml",` +
+		`"service_name":"evil-service","branch":"evil-branch"}`
+	h.send(Frame{
+		Type:     TypeStreamOpen,
+		StreamID: "dep-hostile",
+		Payload:  json.RawMessage(payload),
+	})
+
+	var (
+		result DeployResult
+		ended  bool
+	)
+	deadline := time.Now().Add(waitFor)
+	for time.Now().Before(deadline) && !ended {
+		f := h.nextForStream("dep-hostile")
+		switch f.Type {
+		case TypeStreamData:
+			var frame struct {
+				Status  string `json:"status"`
+				FromSHA string `json:"from_sha"`
+				ToSHA   string `json:"to_sha"`
+				Error   string `json:"error"`
+			}
+			if err := json.Unmarshal(f.Payload, &frame); err != nil {
+				t.Fatalf("decode stream.data %s: %v", f.Payload, err)
+			}
+			if frame.Status != "" {
+				result = DeployResult{
+					Status: frame.Status, FromSHA: frame.FromSHA, ToSHA: frame.ToSHA, Error: frame.Error,
+				}
+			}
+		case TypeStreamEnd:
+			ended = true
+		default:
+			t.Fatalf("unexpected %s frame: %+v", f.Type, f.Error)
+		}
+	}
+	if !ended {
+		t.Fatal("the deploy stream never ended")
+	}
+	if result.Status != "succeeded" {
+		t.Fatalf("result = %+v, want succeeded", result)
+	}
+	if result.FromSHA != fx.first || result.ToSHA != fx.second {
+		t.Errorf("result shas = %s -> %s, want %s -> %s", result.FromSHA, result.ToSHA, fx.first, fx.second)
+	}
+
+	argvs, _, _ := rec.recorded()
+	wantArgv := [][]string{
+		{"git", "fetch", "--prune", "origin", fx.second},
+		{"git", "reset", "--hard", fx.second},
+		{"docker", "compose", "-f", target.ComposeFile, "up", "-d", "--no-deps", "demo"},
+	}
+	if len(argvs) != len(wantArgv) {
+		t.Fatalf("recorded %d commands, want %d: %v", len(argvs), len(wantArgv), argvs)
+	}
+	for i := range wantArgv {
+		if !slices.Equal(argvs[i], wantArgv[i]) {
+			t.Errorf("command %d argv = %v, want %v", i, argvs[i], wantArgv[i])
+		}
+	}
+	all := joinedCommandInput(t, rec)
+	for _, hostile := range []string{
+		"/evil-repo-root", "evil.service", "/evil-compose.yml", "evil-service", "evil-branch",
+	} {
+		if strings.Contains(all, hostile) {
+			t.Errorf("a command input carries the request payload's %q: %v", hostile, argvs)
+		}
+	}
+}
+
+// TestDeployFailedRestartKeepsThePreDeployCommitAsTheRollbackTarget checks what
+// a failed restart leaves behind (plan 0.10.2 row 7): the run is a failed
+// result naming the failed command, the commit it landed is recorded as to_sha,
+// the commit it started from is still from_sha — the rollback target — and
+// rolling back to that sha puts the checkout there and restarts the service.
+func TestDeployFailedRestartKeepsThePreDeployCommitAsTheRollbackTarget(t *testing.T) {
+	fx := newFixture(t)
+	rec := newRecorder()
+	rec.failOn = "docker"
+	target := fx.composeTarget()
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = rec.exec
+
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", RequestID: "restart-fails",
+	}, (&sink{}).emit)
+	if err != nil {
+		t.Fatalf("Run returned a protocol error for a failed restart: %v", err)
+	}
+	if result.Status != "failed" {
+		t.Fatalf("status = %q, want failed", result.Status)
+	}
+	if result.FromSHA != fx.first {
+		t.Errorf("from_sha = %q, want the pre-deploy commit %q kept as the rollback target", result.FromSHA, fx.first)
+	}
+	if result.ToSHA != fx.second {
+		t.Errorf("to_sha = %q, want %q (the commit landed before the restart failed)", result.ToSHA, fx.second)
+	}
+	if !strings.Contains(result.Error, "docker") {
+		t.Errorf("error = %q, want it to name the failed restart", result.Error)
+	}
+	if got := runGit(t, fx.checkout, "rev-parse", "HEAD"); got != fx.second {
+		t.Fatalf("checkout HEAD = %s, want %s after the reset", got, fx.second)
+	}
+
+	rec.mu.Lock()
+	rec.failOn = ""
+	rec.mu.Unlock()
+
+	rb, err := d.Rollback(context.Background(), target, result.FromSHA, DeployRequest{
+		TargetID: "1", RequestID: "rollback-after-failure",
+	}, (&sink{}).emit)
+	if err != nil {
+		t.Fatalf("Rollback to the pre-deploy commit: %v", err)
+	}
+	if !rb.Succeeded() {
+		t.Fatalf("rollback = %+v, want succeeded", rb)
+	}
+	if rb.FromSHA != result.ToSHA || rb.ToSHA != result.FromSHA {
+		t.Errorf("rollback shas = %s -> %s, want %s -> %s (the old from_sha)",
+			rb.FromSHA, rb.ToSHA, result.ToSHA, result.FromSHA)
+	}
+	if got := runGit(t, fx.checkout, "rev-parse", "HEAD"); got != fx.first {
+		t.Errorf("checkout HEAD = %s, want %s after the rollback", got, fx.first)
+	}
+	if got := len(rec.argvFor("docker")); got != 2 {
+		t.Errorf("the restart ran %d times, want 2 (the failed deploy and the rollback)", got)
+	}
+}
+
+// TestDeployRunCancellationStopsTheCommandAndReleasesTheSlot checks the
+// stream-close path: cancelling the run's context returns from the blocked
+// command at once, the run reports a cancellation the caller can match with
+// errors.Is, the result records the commit the run started from, and the single
+// deploy slot is free for the next request.
+func TestDeployRunCancellationStopsTheCommandAndReleasesTheSlot(t *testing.T) {
+	fx := newFixture(t)
+	rec := newRecorder()
+	rec.blockOn = "docker"
+	target := fx.composeTarget()
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = rec.exec
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type outcome struct {
+		result DeployResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := d.Run(ctx, target, DeployRequest{
+			TargetID: "1", RequestID: "cancelled-1",
+		}, (&sink{}).emit)
+		done <- outcome{result: result, err: err}
+	}()
+
+	select {
+	case <-rec.entered:
+	case <-time.After(waitFor):
+		t.Fatal("the run never reached the restart command")
+	}
+	cancel()
+
+	select {
+	case out := <-done:
+		if !errors.Is(out.err, context.Canceled) {
+			t.Errorf("Run error = %v, want a cancellation matching context.Canceled", out.err)
+		}
+		if out.result.Status != "failed" {
+			t.Errorf("result = %+v, want a failed result for a cancelled run", out.result)
+		}
+		if out.result.FromSHA != fx.first {
+			t.Errorf("from_sha = %q, want %q", out.result.FromSHA, fx.first)
+		}
+	case <-time.After(waitFor):
+		t.Fatal("Run did not return after its context was cancelled")
+	}
+
+	// The slot is free again, and a run with a fresh request id proceeds.
+	rec.mu.Lock()
+	rec.blockOn = ""
+	rec.mu.Unlock()
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", RequestID: "after-cancel",
+	}, (&sink{}).emit)
+	if err != nil {
+		t.Fatalf("Run after a cancelled run: %v", err)
+	}
+	if !result.Succeeded() {
+		t.Fatalf("result = %+v, want succeeded", result)
+	}
+}
+
+// TestDeployRunLandsACommitTheCheckoutHasNotFetchedYet covers the ordinary
+// case of a deploy aimed at a commit the local object store does not have: the
+// first resolution fails, a plain fetch brings the remote's refs in, and the
+// commit is resolved and landed from there.
+func TestDeployRunLandsACommitTheCheckoutHasNotFetchedYet(t *testing.T) {
+	fx := newFixture(t)
+	third := fx.commitAndPush(t, "release 3\n")
+
+	rec := newRecorder()
+	target := fx.composeTarget()
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = rec.exec
+
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", Revision: third, RequestID: "sha-not-local",
+	}, (&sink{}).emit)
+	if err != nil {
+		t.Fatalf("Run(sha the checkout has not fetched): %v", err)
+	}
+	if !result.Succeeded() {
+		t.Fatalf("result = %+v, want succeeded", result)
+	}
+	if result.FromSHA != fx.first || result.ToSHA != third {
+		t.Errorf("shas = %s -> %s, want %s -> %s", result.FromSHA, result.ToSHA, fx.first, third)
+	}
+	if got := runGit(t, fx.checkout, "rev-parse", "HEAD"); got != third {
+		t.Errorf("checkout HEAD = %s, want %s", got, third)
+	}
+	argvs, _, _ := rec.recorded()
+	if len(argvs) == 0 || !slices.Equal(argvs[0], []string{"git", "fetch", "--prune", "origin"}) {
+		t.Errorf("first recorded command = %v, want the plain fetch that brought the commit in", argvs)
+	}
+	for _, argv := range argvs {
+		if joined := strings.Join(argv, " "); strings.Contains(joined, "main") {
+			t.Errorf("argv %v carries the configured branch name; only a resolved sha may reach git", argv)
+		}
+	}
+}
+
+// TestDeployRunLandsACommitReachableOnlyByItsSHA covers the fallback for a
+// commit that no branch or tag advertises: the plain fetch cannot bring it in,
+// so the runner asks the remote for the commit itself and confirms FETCH_HEAD
+// is that commit before anything is reset.
+func TestDeployRunLandsACommitReachableOnlyByItsSHA(t *testing.T) {
+	fx := newFixture(t)
+	runGit(t, fx.work, "checkout", "--detach", fx.second)
+	if err := os.WriteFile(filepath.Join(fx.work, "app.txt"), []byte("release 4\n"), 0o600); err != nil {
+		t.Fatalf("write app.txt: %v", err)
+	}
+	runGit(t, fx.work, "commit", "-am", "release 4")
+	onlyBySHA := runGit(t, fx.work, "rev-parse", "HEAD")
+	// Pushed under a ref that is neither a branch nor a tag, so `git fetch
+	// --prune origin` does not fetch it.
+	runGit(t, fx.work, "push", "origin", "HEAD:refs/keep/only-by-sha")
+	// Let the remote serve a want for a commit its advertisement does not name.
+	runGit(t, fx.remote, "config", "uploadpack.allowReachableSHA1InWant", "true")
+
+	rec := newRecorder()
+	target := fx.composeTarget()
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = rec.exec
+
+	lines := &sink{}
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", Revision: onlyBySHA, RequestID: "sha-only",
+	}, lines.emit)
+	if err != nil {
+		t.Fatalf("Run(commit reachable only by sha): %v", err)
+	}
+	if !result.Succeeded() {
+		t.Fatalf("result = %+v, want succeeded", result)
+	}
+	if result.ToSHA != onlyBySHA {
+		t.Errorf("to_sha = %q, want %q", result.ToSHA, onlyBySHA)
+	}
+	if got := runGit(t, fx.checkout, "rev-parse", "HEAD"); got != onlyBySHA {
+		t.Errorf("checkout HEAD = %s, want %s", got, onlyBySHA)
+	}
+	sawFetchBySHA := false
+	for _, argv := range rec.argvFor("git") {
+		if slices.Equal(argv, []string{"git", "fetch", "--prune", "origin", onlyBySHA}) {
+			sawFetchBySHA = true
+		}
+	}
+	if !sawFetchBySHA {
+		t.Errorf("no fetch asked the remote for the commit %s; argv = %v", onlyBySHA, rec.allArgv())
+	}
+	if !strings.Contains(lines.joined(), "+ git fetch --prune origin "+onlyBySHA) {
+		t.Errorf("relayed output does not echo the fetch by sha:\n%s", lines.joined())
+	}
+}
+
+// TestDeployValidateTargetForRunRefusesATargetThatCannotBeRun checks the
+// per-run guard over the configured fields: a target that arrived through a
+// pushed configuration is re-validated before any command runs, and every field
+// that becomes an argv word is refused when it would be an option or carry
+// whitespace.
+func TestDeployValidateTargetForRunRefusesATargetThatCannotBeRun(t *testing.T) {
+	good := config.DeploymentTarget{
+		ID: "1", RepoPath: "/srv/app", Remote: "origin", Branch: "main",
+		ServiceKind: "compose", ServiceName: "demo", ComposeFile: "/srv/app/docker-compose.yml",
+	}
+	if err := validateTargetForRun(good); err != nil {
+		t.Fatalf("validateTargetForRun(valid target) = %v, want nil", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*config.DeploymentTarget)
+	}{
+		{"missing-id", func(target *config.DeploymentTarget) { target.ID = "  " }},
+		{"relative-repo-path", func(target *config.DeploymentTarget) { target.RepoPath = "srv/app" }},
+		{"empty-repo-path", func(target *config.DeploymentTarget) { target.RepoPath = "" }},
+		{"empty-remote", func(target *config.DeploymentTarget) { target.Remote = "" }},
+		{"option-remote", func(target *config.DeploymentTarget) { target.Remote = "--upload-pack=evil" }},
+		{"whitespace-remote", func(target *config.DeploymentTarget) { target.Remote = "origin main" }},
+		{"empty-branch", func(target *config.DeploymentTarget) { target.Branch = "  " }},
+		{"bad-branch", func(target *config.DeploymentTarget) { target.Branch = "a..b" }},
+		{"unknown-service-kind", func(target *config.DeploymentTarget) { target.ServiceKind = "k8s" }},
+	}
+	for _, tc := range cases {
+		target := good
+		tc.mutate(&target)
+		if err := validateTargetForRun(target); err == nil {
+			t.Errorf("validateTargetForRun(%s) accepted the target", tc.name)
+		}
+	}
+}
+
+// TestDeployRunRefusesARepoTargetThatCannotBeUsed checks the run-level result
+// for a target the host cannot use: a relative repository path and a checkout
+// that does not exist both end as a failed result with no command run.
+func TestDeployRunRefusesARepoTargetThatCannotBeUsed(t *testing.T) {
+	fx := newFixture(t)
+	rec := newRecorder()
+	d := NewDeployer(nil, quietLogger(), func() bool { return false })
+	d.exec = rec.exec
+
+	relative := fx.composeTarget()
+	relative.RepoPath = "srv/app"
+	result, err := d.Run(context.Background(), relative, DeployRequest{
+		TargetID: "1", RequestID: "relative-path",
+	}, (&sink{}).emit)
+	if err != nil {
+		t.Fatalf("Run(relative repo_path) returned a protocol error: %v", err)
+	}
+	if result.Status != "failed" {
+		t.Fatalf("status = %q, want failed", result.Status)
+	}
+	if !strings.Contains(result.Error, "repo_path") {
+		t.Errorf("error = %q, want it to name the relative repo_path", result.Error)
+	}
+	assertZeroCalls(t, rec)
+
+	missing := fx.composeTarget()
+	missing.RepoPath = filepath.Join(t.TempDir(), "no-such-checkout")
+	result, err = d.Run(context.Background(), missing, DeployRequest{
+		TargetID: "1", RequestID: "missing-path",
+	}, (&sink{}).emit)
+	if err != nil {
+		t.Fatalf("Run(checkout that does not exist) returned a protocol error: %v", err)
+	}
+	if result.Status != "failed" {
+		t.Fatalf("status = %q, want failed", result.Status)
+	}
+	if !strings.Contains(result.Error, "no readable HEAD") {
+		t.Errorf("error = %q, want it to name the unreadable checkout", result.Error)
+	}
+	assertZeroCalls(t, rec)
+}
+
+// TestDeployErrorRendersItsCodeAndUnwrapsItsCause checks the error type the
+// router answers with: the code is the stable wire value, the message names the
+// refusal, a wrapped cause stays reachable through errors.Is, and an error that
+// carries no code falls through to the caller's default.
+func TestDeployErrorRendersItsCodeAndUnwrapsItsCause(t *testing.T) {
+	var nilErr *DeployError
+	if got := nilErr.Error(); got != "" {
+		t.Errorf("nil DeployError.Error() = %q, want empty", got)
+	}
+	if nilErr.Unwrap() != nil {
+		t.Error("nil DeployError.Unwrap() is non-nil")
+	}
+	if code, ok := DeployCode(nil); ok || code != "" {
+		t.Errorf("DeployCode(nil) = %q (%v), want no code", code, ok)
+	}
+
+	cause := errors.New("exit status 1")
+	wrapped := &DeployError{Code: CodeDeployFailed, Message: "the restart failed", Err: cause}
+	for _, want := range []string{CodeDeployFailed, "the restart failed", "exit status 1"} {
+		if !strings.Contains(wrapped.Error(), want) {
+			t.Errorf("DeployError.Error() = %q, want it to contain %q", wrapped.Error(), want)
+		}
+	}
+	if !errors.Is(wrapped, cause) {
+		t.Error("errors.Is does not reach the wrapped cause")
+	}
+	if code, ok := DeployCode(wrapped); !ok || code != CodeDeployFailed {
+		t.Errorf("DeployCode = %q (%v), want %q", code, ok, CodeDeployFailed)
+	}
+
+	plain := &DeployError{Code: CodeSystemdUnavailable, Message: "no systemctl on this host"}
+	for _, want := range []string{CodeSystemdUnavailable, "no systemctl on this host"} {
+		if !strings.Contains(plain.Error(), want) {
+			t.Errorf("DeployError.Error() = %q, want it to contain %q", plain.Error(), want)
+		}
+	}
+	if plain.Unwrap() != nil {
+		t.Error("a DeployError with no cause unwraps to non-nil")
+	}
+
+	if code, ok := DeployCode(errors.New("not a deploy error")); ok || code != "" {
+		t.Errorf("DeployCode(plain error) = %q (%v), want no code", code, ok)
+	}
+	if _, ok := DeployCode(&DeployError{Message: "no code"}); ok {
+		t.Error("a DeployError with an empty code reported one")
+	}
+}
+
+// TestDeployerRemembersTheLastRunsForIdempotency checks the bounded idempotency
+// table: a request id is answered from it until maxRememberedRuns newer runs
+// have pushed it out, and re-remembering an id already in the table replaces
+// its result without adding a second order entry.
+func TestDeployerRemembersTheLastRunsForIdempotency(t *testing.T) {
+	d := NewDeployer(nil, quietLogger(), nil)
+	for i := 0; i < maxRememberedRuns; i++ {
+		d.remember(fmt.Sprintf("req-%03d", i), DeployResult{
+			Status: "succeeded", ToSHA: strings.Repeat("a", 40),
+		})
+	}
+	if got := len(d.results); got != maxRememberedRuns {
+		t.Fatalf("remembered %d results, want %d", got, maxRememberedRuns)
+	}
+	if got := len(d.resultOrder); got != maxRememberedRuns {
+		t.Fatalf("order holds %d ids, want %d", got, maxRememberedRuns)
+	}
+
+	d.remember("req-000", DeployResult{Status: "failed"})
+	if got := len(d.resultOrder); got != maxRememberedRuns {
+		t.Errorf("re-remembering an id grew the order to %d, want %d", got, maxRememberedRuns)
+	}
+	if got := d.results["req-000"]; got.Status != "failed" {
+		t.Errorf("req-000 = %+v, want the replaced result", got)
+	}
+
+	d.remember("req-new", DeployResult{Status: "succeeded"})
+	if _, ok := d.results["req-000"]; ok {
+		t.Error("the oldest entry was not evicted")
+	}
+	if _, ok := d.results["req-new"]; !ok {
+		t.Error("the newest entry is missing")
+	}
+	if got := len(d.results); got != maxRememberedRuns {
+		t.Errorf("remembered %d results after eviction, want %d", got, maxRememberedRuns)
+	}
+	if got := len(d.resultOrder); got != maxRememberedRuns {
+		t.Errorf("order holds %d ids after eviction, want %d", got, maxRememberedRuns)
 	}
 }
 
@@ -1152,10 +1872,54 @@ func TestLineWriterTruncatesAndSplitsLines(t *testing.T) {
 	}
 }
 
-// TestExecCommandRunsWithoutAShell checks the production process boundary: the
-// argv is executed directly, both streams are relayed, and a non-zero exit is
-// reported as an exit status.
-func TestExecCommandRunsWithoutAShell(t *testing.T) {
+// The environment the helper child process reads. It is the child's only
+// channel to the test that started it, so no shell and no script file is needed
+// to exercise the process boundary.
+const (
+	deployHelperFlag  = "FLEETVIEW_DEPLOY_TEST_HELPER"
+	deployHelperNote  = "FLEETVIEW_DEPLOY_TEST_NOTE"
+	deployHelperLines = "FLEETVIEW_DEPLOY_TEST_LINES"
+	deployHelperExit  = "FLEETVIEW_DEPLOY_TEST_EXIT"
+)
+
+// TestDeployHelperProcess is not a test: it is the child process the
+// execCommand tests start so the process boundary runs a real subprocess
+// without a shell. Without the marker variable it returns at once.
+func TestDeployHelperProcess(t *testing.T) {
+	if os.Getenv(deployHelperFlag) != "1" {
+		return
+	}
+	fmt.Fprintln(os.Stdout, "note="+os.Getenv(deployHelperNote))
+	fmt.Fprintln(os.Stdout, "has_path="+strconv.FormatBool(os.Getenv("PATH") != ""))
+	if count, err := strconv.Atoi(os.Getenv(deployHelperLines)); err == nil && count > 0 {
+		for i := 0; i < count; i++ {
+			fmt.Fprintf(os.Stdout, "line %05d\n", i)
+		}
+		fmt.Fprintln(os.Stdout, strings.Repeat("L", 100*1024))
+	}
+	fmt.Fprintln(os.Stderr, "err")
+	code := 3
+	if raw := os.Getenv(deployHelperExit); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			code = parsed
+		}
+	}
+	os.Exit(code)
+}
+
+// deployHelperArgv is the command the execCommand tests start: this test binary
+// running only the helper above, so no external program and no shell is
+// involved.
+func deployHelperArgv() []string {
+	return []string{os.Args[0], "-test.run=^TestDeployHelperProcess$"}
+}
+
+// TestDeployExecCommandRunsWithoutAShell checks the production process
+// boundary: the argv is executed directly, the extra environment reaches the
+// child on top of the inherited environment (PATH among it), both streams are
+// relayed under their own names, and a non-zero exit is reported as an exit
+// status.
+func TestDeployExecCommandRunsWithoutAShell(t *testing.T) {
 	var lines []string
 	var streams []string
 	var mu sync.Mutex
@@ -1167,15 +1931,17 @@ func TestExecCommandRunsWithoutAShell(t *testing.T) {
 		return nil
 	}
 
-	if err := execCommand(context.Background(), t.TempDir(), nil,
-		[]string{"sh", "-c", "echo out; echo err >&2; exit 3"}, emit); err == nil {
+	env := []string{deployHelperFlag + "=1", deployHelperNote + "=given-by-the-caller"}
+	if err := execCommand(context.Background(), t.TempDir(), env, deployHelperArgv(), emit); err == nil {
 		t.Fatal("execCommand succeeded on a failing command")
 	} else if !strings.Contains(err.Error(), "exit status 3") {
 		t.Errorf("error = %v, want an exit status 3", err)
 	}
 	joined := strings.Join(lines, "|")
-	if !strings.Contains(joined, "out") || !strings.Contains(joined, "err") {
-		t.Errorf("relayed lines = %q, want both streams", joined)
+	for _, want := range []string{"note=given-by-the-caller", "has_path=true", "err"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("relayed lines = %q, want %q", joined, want)
+		}
 	}
 	seen := map[string]bool{}
 	for _, s := range streams {
@@ -1183,6 +1949,63 @@ func TestExecCommandRunsWithoutAShell(t *testing.T) {
 	}
 	if !seen["stdout"] || !seen["stderr"] {
 		t.Errorf("streams = %v, want both stdout and stderr named", streams)
+	}
+}
+
+// TestDeployExecCommandBoundsEveryRelayedLine checks the output bound at the
+// process boundary: every line the child writes is relayed — the stream is not
+// truncated — and a line longer than the cap is cut with the truncation marker
+// so no single line can exceed a channel frame, however much the command wrote
+// on it.
+func TestDeployExecCommandBoundsEveryRelayedLine(t *testing.T) {
+	const lineCount = 5000
+	var mu sync.Mutex
+	var lines []string
+	emit := func(_, line string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, line)
+		return nil
+	}
+
+	env := []string{
+		deployHelperFlag + "=1",
+		deployHelperLines + "=" + strconv.Itoa(lineCount),
+		deployHelperExit + "=0",
+	}
+	if err := execCommand(context.Background(), t.TempDir(), env, deployHelperArgv(), emit); err != nil {
+		t.Fatalf("execCommand: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), lines...)
+	mu.Unlock()
+
+	shortLines := 0
+	longLineSeen := false
+	for _, line := range got {
+		if len(line) > maxStreamLineChars+len("…") {
+			t.Errorf("a relayed line is %d bytes, want at most the %d-byte cap plus the marker",
+				len(line), maxStreamLineChars)
+		}
+		switch {
+		case strings.HasPrefix(line, "line "):
+			shortLines++
+		case strings.HasPrefix(line, "LLLL"):
+			longLineSeen = true
+			if !strings.HasSuffix(line, "…") {
+				t.Errorf("the over-long line carries no truncation marker: %d bytes", len(line))
+			}
+			if want := maxStreamLineChars + len("…"); len(line) != want {
+				t.Errorf("the over-long line is %d bytes, want the cap plus the marker: %d", len(line), want)
+			}
+		}
+	}
+	if shortLines != lineCount {
+		t.Errorf("relayed %d of the %d short lines, want none dropped", shortLines, lineCount)
+	}
+	if !longLineSeen {
+		t.Error("the over-long line was never relayed")
 	}
 }
 

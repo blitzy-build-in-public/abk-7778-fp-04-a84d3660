@@ -307,15 +307,21 @@ _BASE64_BLOB = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
 _BACKEND_ROOT = Path(__file__).resolve().parents[1]
 _ALEMBIC_INI = _BACKEND_ROOT / "alembic.ini"
 
-#: The DSN used when the operator named no test database. ``fleetview_test`` rather than
-#: the application's own database on purpose: ``db_clean`` truncates what it connects to,
-#: and a test run must never be able to empty a database the product is using.
+#: The DSN used when neither a test-only variable nor ``FLEETVIEW_DATABASE_URL`` names a
+#: database. ``fleetview_test`` rather than the default ``fleetview`` database on purpose:
+#: ``db_clean`` truncates what it connects to, so a run that exported nothing never lands
+#: on the database a local stack seeds. CI and the documented local run export
+#: ``FLEETVIEW_DATABASE_URL``, and the fixtures use that database.
 _DEFAULT_TEST_DSN = "postgresql+asyncpg://fleetview:fleetview@localhost:5432/fleetview_test"
 
 #: Variables consulted for the test DSN, in order. The first two are the test-only names;
 #: the third is the DSN the running product uses, so a CI job that sets only that one
 #: still has a database for the fixtures below.
-_DATABASE_URL_VARIABLES = ("FLEETVIEW_TEST_DATABASE_URL", "TEST_DATABASE_URL")
+_DATABASE_URL_VARIABLES = (
+    "FLEETVIEW_TEST_DATABASE_URL",
+    "TEST_DATABASE_URL",
+    "FLEETVIEW_DATABASE_URL",
+)
 
 #: The partial unique index on open alert instances (plan 0.7.2, revision 0003). A schema
 #: without it would let a second instance open for one ``(host, rule, target)``, so its
@@ -335,30 +341,44 @@ _user_sequence = itertools.count(1)
 _rule_sequence = itertools.count(1)
 
 
-def _resolve_test_database_url() -> str:
-    """Return the DSN the database fixtures connect to.
+def _configured_database_url() -> str | None:
+    """Return the DSN the run exported, or ``None`` when no variable names one.
 
-    ``FLEETVIEW_TEST_DATABASE_URL`` wins, then ``TEST_DATABASE_URL``, then the built-in
-    ``fleetview_test`` DSN. ``FLEETVIEW_DATABASE_URL`` is deliberately *not* consulted:
-    it names the database the product runs on, and ``db_clean`` truncates what it
-    connects to.
+    ``FLEETVIEW_TEST_DATABASE_URL`` wins, then ``TEST_DATABASE_URL``, then
+    ``FLEETVIEW_DATABASE_URL``. The built-in default is deliberately not part of this
+    answer: the integration modules skip themselves on an unset ``FLEETVIEW_DATABASE_URL``,
+    so a run that exported nothing must come back empty-handed here.
     """
     for variable in _DATABASE_URL_VARIABLES:
         value = os.environ.get(variable, "").strip()
         if value:
             return value
-    return _DEFAULT_TEST_DSN
+    return None
+
+
+def _resolve_test_database_url() -> str:
+    """Return the DSN the database fixtures connect to.
+
+    The exported DSN :func:`_configured_database_url` names, else the built-in
+    ``fleetview_test`` DSN. Every database fixture opens its connection with the returned
+    DSN and ``db_clean`` truncates the tables in it.
+    """
+    return _configured_database_url() or _DEFAULT_TEST_DSN
 
 
 def _database_fixture_hint(dsn: str) -> str:
     """Return the command that creates the database ``dsn`` names, for an error message.
 
     One sentence an operator can paste: the throwaway container the clone instructions
-    publish, with the database created beside the default one ``POSTGRES_DB`` makes.
+    publish, with the database created beside the default one ``POSTGRES_DB`` makes. The
+    fixtures resolve their DSN from ``FLEETVIEW_TEST_DATABASE_URL``, then
+    ``TEST_DATABASE_URL``, then ``FLEETVIEW_DATABASE_URL``, then the built-in
+    ``fleetview_test`` DSN.
     """
     return (
         "Start a PostgreSQL 17 service container for the suite and point "
-        "FLEETVIEW_TEST_DATABASE_URL at it, for example:\n"
+        "FLEETVIEW_TEST_DATABASE_URL, TEST_DATABASE_URL or FLEETVIEW_DATABASE_URL at it "
+        "(the first of the three that is set wins), for example:\n"
         "  docker run -d --name fleetview-test-pg -e POSTGRES_USER=fleetview "
         "-e POSTGRES_PASSWORD=fleetview -e POSTGRES_DB=fleetview_test "
         "-p 5432:5432 postgres:17.12-alpine3.25\n"
@@ -384,8 +404,11 @@ def base_env() -> Iterator[None]:
     here is restored in the teardown below.
 
     ``FLEETVIEW_DATABASE_URL`` keeps a value the operator already exported — that is the
-    database the existing integration modules read for themselves — and falls back to the
-    resolved test DSN when it is unset.
+    database the existing integration modules read for themselves — and takes a test-only
+    DSN (``FLEETVIEW_TEST_DATABASE_URL`` or ``TEST_DATABASE_URL``) when one was exported
+    and it was not. When no DSN variable was exported it stays unset, because those
+    integration modules skip themselves on an unset ``FLEETVIEW_DATABASE_URL`` (README.md,
+    Makefile); the fixtures that build ``Settings`` supply the resolved DSN themselves.
     """
     previous: dict[str, str | None] = {}
 
@@ -397,7 +420,9 @@ def base_env() -> Iterator[None]:
         for key, value in BASE_ENV.items():
             _set(key, value)
         if not os.environ.get("FLEETVIEW_DATABASE_URL", "").strip():
-            _set("FLEETVIEW_DATABASE_URL", _resolve_test_database_url())
+            exported = _configured_database_url()
+            if exported is not None:
+                _set("FLEETVIEW_DATABASE_URL", exported)
         # The first get_settings() of the session must see the values above, and no
         # cached configuration from before them may survive.
         reset_settings_cache()
@@ -413,7 +438,12 @@ def base_env() -> Iterator[None]:
 
 @pytest.fixture(scope="session")
 def test_database_url() -> str:
-    """The DSN the database fixtures use: the test database, never the product's."""
+    """The DSN the database fixtures use, resolved as the module's resolver documents.
+
+    ``FLEETVIEW_TEST_DATABASE_URL`` first, then ``TEST_DATABASE_URL``, then the
+    ``FLEETVIEW_DATABASE_URL`` the run exported (CI and the documented local run), then
+    the built-in ``fleetview_test`` DSN.
+    """
     return _resolve_test_database_url()
 
 
@@ -449,15 +479,30 @@ def secrets_are_obviously_fake() -> None:
 
 
 @pytest.fixture(scope="session")
-def settings(base_env: None) -> Settings:
+def settings(base_env: None, test_database_url: str) -> Settings:
     """The validated ``Settings`` the whole session runs against.
 
     Taken from :func:`app.settings.get_settings` rather than built again, so the object
     every fixture and every test shares is the one the application would resolve for
     itself. Nothing below re-reads ``os.environ``: configuration arrives through this
     fixture or through ``get_settings()``.
+
+    ``Settings`` demands a database DSN, and a run that exported none leaves
+    ``FLEETVIEW_DATABASE_URL`` unset so the integration modules skip themselves; the
+    resolved test DSN is therefore written for the build and the environment put back.
     """
-    return get_settings()
+    previous = os.environ.get("FLEETVIEW_DATABASE_URL")
+    if not (previous or "").strip():
+        os.environ["FLEETVIEW_DATABASE_URL"] = test_database_url
+    try:
+        reset_settings_cache()
+        return get_settings()
+    finally:
+        if not (previous or "").strip():
+            if previous is None:
+                os.environ.pop("FLEETVIEW_DATABASE_URL", None)
+            else:
+                os.environ["FLEETVIEW_DATABASE_URL"] = previous
 
 
 def _environment_key(field_name: str) -> str:
@@ -487,11 +532,23 @@ def settings_factory(base_env: None) -> Callable[..., Settings]:
     process configuration is never left mutated. A ``ValueError``/``ValidationError``
     propagates with the variable's name in it, which is what ``app.settings`` promises
     and what ``unit/test_settings*.py`` asserts.
+
+    When the run exported no database DSN — which leaves ``FLEETVIEW_DATABASE_URL`` unset
+    so the integration modules skip themselves — the build takes the resolved test DSN
+    unless the case names the database itself, so a case about another field still
+    validates that field.
     """
 
     def _build(**overrides: object) -> Settings:
         saved: dict[str, str | None] = {}
         try:
+            if (
+                not os.environ.get("FLEETVIEW_DATABASE_URL", "").strip()
+                and "FLEETVIEW_DATABASE_URL" not in overrides
+                and "database_url" not in overrides
+            ):
+                saved["FLEETVIEW_DATABASE_URL"] = os.environ.get("FLEETVIEW_DATABASE_URL")
+                os.environ["FLEETVIEW_DATABASE_URL"] = _resolve_test_database_url()
             for name, value in overrides.items():
                 key = name if name.startswith("FLEETVIEW_") else _environment_key(name)
                 saved[key] = os.environ.get(key)
@@ -691,12 +748,28 @@ async def db_engine(schema: None, test_database_url: str) -> AsyncIterator[Async
     ``NullPool`` opens a connection per checkout rather than pooling one, which keeps a
     connection from outliving the event loop that opened it and makes the truncation below
     cheap: there is no pooled connection to invalidate.
+
+    Application code under test resolves its configuration through ``get_settings()``,
+    which needs ``FLEETVIEW_DATABASE_URL``. A run that exported no DSN leaves that
+    variable unset so the integration modules skip themselves, so for the duration of the
+    test that holds this engine it is pointed at the same test DSN and put back after.
     """
+    previous = os.environ.get("FLEETVIEW_DATABASE_URL")
+    seeded = not (previous or "").strip()
+    if seeded:
+        os.environ["FLEETVIEW_DATABASE_URL"] = test_database_url
+        reset_settings_cache()
     engine = create_async_engine(test_database_url, poolclass=NullPool)
     try:
         yield engine
     finally:
         await engine.dispose()
+        if seeded:
+            if previous is None:
+                os.environ.pop("FLEETVIEW_DATABASE_URL", None)
+            else:
+                os.environ["FLEETVIEW_DATABASE_URL"] = previous
+            reset_settings_cache()
 
 
 @pytest.fixture

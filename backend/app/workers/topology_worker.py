@@ -26,10 +26,17 @@ marks it stale; it never empties the cache. An empty graph would tell an operato
 the fleet has no connections and no open ports at the moment the control plane is
 least able to know, while the last known graph is the best answer available (plan
 0.7.4, plan 0.7.5). This worker therefore never calls ``reset_topology`` and
-never writes an empty snapshot: it records its own failure, logs it with
-credentials redacted, and re-raises so the scheduler records the ``topology``
-job's ``last_error`` for ``GET /api/v1/system/health`` and retries on the next
-tick.
+never writes an empty snapshot: it records its own failure and raises it, so the
+scheduler's job-named ``error`` record is the single record of the failed tick
+and the ``topology`` job's ``last_error`` names the cause on
+``GET /api/v1/system/health`` (plan 0.7.4); the next tick retries.
+
+Nothing is logged here: the scheduler's job-named ``error`` record of the failed
+tick is the single one (plan 0.7.4), the division ``log_partitions``, ``retention``
+and ``evaluation`` keep too. That record's text comes from
+:func:`app.workers.scheduler._failure_text`, which redacts the message through
+:func:`app.settings.redact` and bounds its length, so a driver error naming the
+DSN cannot print the database password into a log line or into ``last_error``.
 
 Failure is read from ``topology.stats()["stale"]`` because ``refresh`` never
 raises by contract: a read that failed is reported as a stale snapshot, not as an
@@ -47,7 +54,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import session_scope
 from app.services import topology
-from app.settings import redact
 
 __all__ = [
     "REFRESH_INTERVAL_SECONDS",
@@ -146,26 +152,24 @@ async def refresh_once(session: AsyncSession) -> bool:
     last known connections and ports rather than a blank map (plan 0.7.5).
     ``last_refresh_at`` moves only on success, so a failing tick cannot make an
     ageing snapshot look current.
+
+    No record is emitted on either failure path: the scheduler logs the failed
+    tick once under the ``topology`` job's name, which is where the message is
+    redacted and bounded, so an operator reads the cause once rather than twice
+    (plan 0.7.4).
     """
     global last_refresh_at, _last_failed
     try:
         await topology.refresh(session)
-    except Exception as error:
+    except Exception:
+        # Marked failed before the error reaches the scheduler, so ``is_stale()`` is
+        # true for an error escaping ``refresh`` as well as for a failure ``refresh``
+        # swallowed; the text itself is logged there, redacted, under the job's name.
         _last_failed = True
-        # The message is redacted, not just the log line: a driver error can name
-        # the target, and the DSN in it carries the database password.
-        logger.error(
-            "Topology snapshot refresh failed: %s: %s",
-            type(error).__name__,
-            redact(str(error)),
-        )
         raise
     counts = topology.stats()
     if counts.get("stale"):
         _last_failed = True
-        logger.error(
-            "Topology snapshot refresh failed: the previous snapshot is being served stale"
-        )
         raise TopologyRefreshError("topology refresh failed; serving the previous snapshot")
     _last_failed = False
     last_refresh_at = _now()
@@ -185,8 +189,9 @@ async def run(now: datetime | None = None) -> None:
     tick opens exactly one session through :func:`app.db.session.session_scope` —
     the block a worker opens for itself, never the request dependency — and hands
     it to :func:`refresh_once`. The failure is deliberately not caught: the
-    scheduler records it against the ``topology`` job, the next tick retries, and
-    the previous graph keeps being served stale in the meantime.
+    scheduler records it against the ``topology`` job and logs it once at ``error``
+    under that name — the single record of the failed tick — the next tick retries,
+    and the previous graph keeps being served stale in the meantime.
 
     ``now`` is the clock a test injects to drive the cadence; the scheduler passes
     nothing, and a tick handed no clock reads the wall clock.

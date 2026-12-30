@@ -8,18 +8,20 @@ asserted here is the contract a client sees over ASGI against the real tables:
 * **Uptime, per host.** The intervals of a window are clipped to it, carry their recorded
   reason, and the four totals are computed from those same rows — up_seconds, down_seconds,
   total_seconds and availability_percent (``100.0`` only when total_seconds is zero).
-  ``total_seconds`` is the host-time those figures are measured against: the window clipped
-  to the host's ``registered_at`` and to ``now``, the rule the SLA report's ``total_seconds``
-  uses, so a host enrolled inside the window is charged only from its registration, time
-  inside its share that no interval covers still counts in the denominator, and a host
-  enrolled after the window closed reads ``100.0``. An interval still open in a window that
-  closed in the past ends at the window's end; an unknown host answers an empty interval
-  list with zero up and down seconds and no judged width at all, not a failure.
+  ``total_seconds`` is the judged host-time those figures are measured against: the
+  requested window clipped per host to its ``registered_at`` and to ``now``, the rule the
+  SLA report's ``total_seconds`` uses, so a host enrolled inside the window is charged only
+  from its registration, time inside its share that no interval covers still counts in the
+  denominator, and a host enrolled after the window closed reads ``100.0``. An interval
+  still open in a window that closed in the past ends at the window's end; an unknown host
+  answers an empty interval list with zero up and down seconds and no host-time
+  (``total_seconds`` 0.0, ``availability_percent`` 100.0), not a failure.
 * **Uptime, fleet scope.** Without ``host_id`` the read covers the whole fleet and its
-  totals measure host-time: every host contributes the width of the window clipped to its
-  own ``registered_at`` and to ``now``, so a fleet of one host up and one host down over
-  the window reports 50 % — a time-weighted figure, never a count of intervals — and a
-  host enrolled part-way through the window is charged only for its share.
+  totals measure judged host-time: every host contributes the width of the window clipped
+  to its ``registered_at`` and to the present instant, so a host enrolled mid-window is
+  charged only for the time it existed and a fleet of one host up and one host down over
+  the window reports 50 % — a time-weighted figure, never a count of intervals. Over one
+  window the fleet totals equal the SLA report's fleet figures.
 * **Window refusals.** An unparseable ``from``, an inverted window and a window wider than
   the 400-day retention of ``host_status_events`` are ``422 invalid_range`` in the uniform
   error envelope, never an empty answer that reads as complete availability. A window
@@ -103,9 +105,10 @@ pytestmark = pytest.mark.integration
 # The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
 DSN_ENV = "FLEETVIEW_DATABASE_URL"
 
-# Two canonical 26-character ULIDs, the shape `hosts.id` holds, and one that names no row.
+# Three canonical 26-character ULIDs, the shape `hosts.id` holds, and one that names no row.
 HOST_A = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
 HOST_B = "01JQ8Z6T9K4M2X5V7B1C3D5E7G"
+HOST_C = "01JQ8Z6T9K4M2X5V7B1C3D5E7H"
 UNKNOWN_HOST_ID = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
 
 # Assembled at run time so no credential-shaped literal sits in this file; this is a test
@@ -120,7 +123,7 @@ WINDOW_END = T0 + timedelta(minutes=10)
 # The seeded hosts' enrolment instant: before the fixed window, so each host exists for the
 # whole of it and the pinned totals of a full-window host hold. A test that needs a host
 # enrolled inside or after the window moves its ``registered_at`` itself.
-ENROLLED = T0 - timedelta(days=30)
+REGISTERED_AT = T0 - timedelta(days=1)
 
 
 def _iso(moment: datetime) -> str:
@@ -227,13 +230,13 @@ async def database() -> AsyncIterator[_Database]:
                             id=HOST_A,
                             name="sim-host-a",
                             status="up",
-                            registered_at=ENROLLED,
+                            registered_at=REGISTERED_AT,
                         ),
                         Host(
                             id=HOST_B,
                             name="sim-host-b",
                             status="up",
-                            registered_at=ENROLLED,
+                            registered_at=REGISTERED_AT,
                         ),
                     ]
                 )
@@ -746,6 +749,153 @@ async def test_an_unknown_host_answers_an_empty_window(database: _Database) -> N
             "availability_percent": 100.0,
         },
     }
+
+
+UPTIME_REGISTRATION_CASES = [
+    pytest.param(REGISTERED_AT, 600.0, 510.0, 90.0, 85.0, id="enrolled-before-window"),
+    pytest.param(_at(240), 360.0, 270.0, 90.0, 75.0, id="enrolled-mid-window"),
+    pytest.param(_at(300), 300.0, 210.0, 90.0, 70.0, id="enrolled-during-downtime"),
+    pytest.param(WINDOW_END, 0.0, 0.0, 0.0, 100.0, id="enrolled-at-window-end"),
+    pytest.param(
+        WINDOW_END + timedelta(minutes=5),
+        0.0,
+        0.0,
+        0.0,
+        100.0,
+        id="enrolled-after-window",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("registered_at", "expected_total", "expected_up", "expected_down", "expected_percent"),
+    UPTIME_REGISTRATION_CASES,
+)
+async def test_a_host_is_judged_from_its_registered_at(
+    database: _Database,
+    registered_at: datetime,
+    expected_total: float,
+    expected_up: float,
+    expected_down: float,
+    expected_percent: float,
+) -> None:
+    """A host's judged window starts at its ``registered_at``, clipping both totals and rows."""
+    await database.session.execute(
+        sa.update(Host).where(Host.id == HOST_A).values(registered_at=registered_at)
+    )
+    _status(database, HOST_A, "up", T0, ended_at=_at(300), reason="report")
+    _status(database, HOST_A, "down", _at(300), ended_at=_at(390), reason="silence")
+    _status(database, HOST_A, "up", _at(390), ended_at=WINDOW_END, reason="report")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["totals"] == {
+        "up_seconds": expected_up,
+        "down_seconds": expected_down,
+        "total_seconds": expected_total,
+        "availability_percent": expected_percent,
+    }
+
+
+async def test_fleet_totals_sum_each_hosts_clipped_width(database: _Database) -> None:
+    """A fleet read sums each host's clipped width and never counts an open interval past it."""
+    database.session.add(
+        Host(
+            id=HOST_C,
+            name="sim-host-c",
+            status="up",
+            registered_at=WINDOW_END + timedelta(minutes=5),
+        )
+    )
+    await database.session.execute(
+        sa.update(Host).where(Host.id == HOST_B).values(registered_at=_at(300))
+    )
+    _status(database, HOST_A, "up", T0, ended_at=WINDOW_END, reason="report")
+    _status(database, HOST_B, "up", T0, ended_at=None, reason="report")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [row["host_id"] for row in body["intervals"]] == [HOST_A, HOST_B]
+    # HOST_A is judged over the full 600 s; HOST_B is judged over the 300 s after its
+    # registration and its open interval is cut at that judged end too, so availability is
+    # 100 %, never over 100 %; HOST_C registered after the window and contributes nothing.
+    assert body["totals"] == {
+        "up_seconds": 900.0,
+        "down_seconds": 0.0,
+        "total_seconds": 900.0,
+        "availability_percent": 100.0,
+    }
+    assert body["totals"]["availability_percent"] <= 100.0
+
+
+async def test_a_window_reaching_into_the_future_is_cut_at_the_present_instant(
+    database: _Database,
+) -> None:
+    """The judged window and an open interval both end at now, so the total undercuts the window."""
+    reference = _at(300)
+    _status(database, HOST_A, "up", _at(60), ended_at=None, reason="report")
+    await database.session.commit()
+
+    figures = await uptime.totals(database.session, HOST_A, T0, WINDOW_END, now=reference)
+
+    assert figures == {
+        "up_seconds": 240.0,
+        "down_seconds": 0.0,
+        "total_seconds": 300.0,
+        "availability_percent": 80.0,
+    }
+    assert figures["total_seconds"] < (WINDOW_END - T0).total_seconds()
+    assert figures["availability_percent"] <= 100.0
+
+
+async def test_fleet_totals_agree_with_the_sla_report_over_one_window(
+    database: _Database,
+    influx_store: _OfflineInfluxStore,
+) -> None:
+    """Over one window the fleet totals equal ``sla.report``'s fleet figures key for key."""
+    await database.session.execute(
+        sa.update(Host).where(Host.id == HOST_B).values(registered_at=_at(240))
+    )
+    _status(database, HOST_A, "up", T0, ended_at=WINDOW_END, reason="report")
+    _status(database, HOST_B, "up", T0, ended_at=_at(300), reason="report")
+    _status(database, HOST_B, "down", _at(300), ended_at=WINDOW_END, reason="silence")
+    await database.session.commit()
+    app = _build_app(database.session)
+
+    response = await _get(
+        app,
+        "/api/v1/uptime",
+        params={"from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=_bearer(database),
+    )
+    report = await sla.report(database.session, start=T0, stop=WINDOW_END, now=WINDOW_END)
+
+    assert response.status_code == 200
+    totals = response.json()["totals"]
+    # HOST_A is up for its full 600 s; HOST_B registered at _at(240), is judged over 360 s
+    # and is up for the first 60 s of that judged window: 660 of 960 s available.
+    assert totals["total_seconds"] == report.fleet.total_seconds == 960.0
+    assert totals["up_seconds"] == report.fleet.available_seconds == 660.0
+    assert totals["availability_percent"] == report.fleet.availability_percent == 68.75
+    assert report.fleet.host_count == 2
+    assert influx_store.pings == 1
 
 
 UPTIME_BAD_WINDOWS = [

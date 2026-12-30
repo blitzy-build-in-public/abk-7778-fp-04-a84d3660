@@ -1320,6 +1320,27 @@ def test_service_signal_refuses_a_bad_nested_check() -> None:
     ]
 
 
+@pytest.mark.parametrize(("field", "width"), [("signature", 64), ("unit", 255)])
+def test_service_signal_bounds_follow_the_services_columns(field: str, width: int) -> None:
+    """Discovery writes both verbatim, so each is capped at its column's width.
+
+    ``services.signature`` is ``VARCHAR(64)`` and ``services.unit`` is ``VARCHAR(255)``
+    (plan 0.7.2). A longer value used to pass validation and fail the upsert with a
+    ``DataError`` inside ingest's discovery savepoint, on every later report from the
+    same host.
+    """
+    longest = "s" * width
+    payload = {"signature": "nginx", "unit": "nginx.service", field: longest}
+    assert getattr(ServiceSignalIn.model_validate(payload), field) == longest
+
+    with pytest.raises(ValidationError) as excinfo:
+        ServiceSignalIn.model_validate({**payload, field: "s" * (width + 1)})
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [
+        ("string_too_long", (field,))
+    ]
+
+
 def test_agent_log_line_defaults_and_caps() -> None:
     longest = AgentLogLine.model_validate({"ts": COLLECTED_AT, "message": "x" * 65_536})
     assert longest.level == "info"

@@ -657,9 +657,14 @@ func (a *agent) sendReport(ctx context.Context, cycle time.Time, used time.Durat
 
 	switch {
 	case reportErr != nil:
+		// The returned error names the state directory path and a filesystem
+		// message, so it can be long and can carry the token that path holds.
+		// The reporter owns both the bound and the redaction, so the rendering is
+		// asked of it rather than applied here (AAP §0.14.1: agent logs are
+		// always safe to paste).
 		a.logger.Error("the report could not be delivered",
 			slog.Time("collected_at", snap.CollectedAt),
-			slog.String("error", reportErr.Error()),
+			slog.String("error", a.reporter.SafeError(reportErr)),
 		)
 	case result.Outcome == reporter.OutcomeAuthFailure:
 		a.logger.Error("the control plane refused this host's agent token; rotate it in the dashboard",

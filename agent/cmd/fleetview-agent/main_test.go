@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +14,8 @@ import (
 	"time"
 
 	"github.com/fleetview/fleetview/agent/internal/collector"
+	"github.com/fleetview/fleetview/agent/internal/config"
+	"github.com/fleetview/fleetview/agent/internal/reporter"
 )
 
 func TestVersionFlagPrintsTheVersionAndExitsZero(t *testing.T) {
@@ -272,6 +277,108 @@ func TestDropProcessesRemovesTheNamedOnes(t *testing.T) {
 	}
 	if got := dropProcesses(nil, []string{"redis-server"}); got != nil {
 		t.Errorf("dropProcesses(nil) = %+v, want nil", got)
+	}
+}
+
+// TestSendReportLogsTheReportErrorBoundedAndRedacted drives the report loop's
+// one error path: a report that can be neither delivered nor spooled makes
+// Report hand back an error naming a path under the state directory, and the
+// ERROR record the loop logs for it must carry the reporter's bound and
+// redaction rather than the raw text. The state directory's path holds the
+// agent token, which is the shape the runtime reproduction had — a filesystem
+// message naming the full path, credential included, several hundred bytes long
+// (AAP §0.14.1: agent logs are always safe to paste).
+func TestSendReportLogsTheReportErrorBoundedAndRedacted(t *testing.T) {
+	const (
+		token = "agent-token-must-not-leak"
+		// The reporter's maxErrorCauseBytes bound, plus the ellipsis capText
+		// marks a cut text with: the attribute the agent logs may not exceed it.
+		maxLoggedErrorBytes = 200 + len("...")
+	)
+
+	// A closed loopback port stands in for the control plane, so no report can
+	// be delivered and the spool append is the call that fails below.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen on a loopback port: %v", err)
+	}
+	backendURL := "http://" + ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close the listener: %v", err)
+	}
+
+	// The token sits in the path early enough to be inside the bound and the
+	// path is long enough that the filesystem message built from it runs past
+	// it, so the logged attribute is both redacted and truncated.
+	stateDir := filepath.Join(t.TempDir(), token, "fleetview-host-state")
+	cfg := &config.Config{
+		BackendURL:    backendURL,
+		HostID:        "01JQ8Z6T9K4M2X5V7B1C3D5E7F",
+		StateDir:      stateDir,
+		SpoolMaxBytes: config.DefaultSpoolMaxBytes,
+	}
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	rep, err := reporter.New(cfg, reporter.Options{Token: token, AgentVersion: version, Logger: logger})
+	if err != nil {
+		t.Fatalf("reporter.New: %v", err)
+	}
+	t.Cleanup(func() { _ = rep.Close() })
+
+	col, err := collector.New(cfg, collector.Deps{})
+	if err != nil {
+		t.Fatalf("collector.New: %v", err)
+	}
+
+	// Break the spool once New has succeeded. Every append opens the records
+	// file by path, and a directory in its place fails that open with the
+	// filesystem's own message naming the path — the failure the reproduction
+	// hit. Obstructing the path rather than chmod'ing it is what works under
+	// both the unprivileged agent user and a root test run.
+	records := filepath.Join(stateDir, "spool", "spool.ndjson")
+	if err := os.Remove(records); err != nil {
+		t.Fatalf("remove the spool records file: %v", err)
+	}
+	if err := os.Mkdir(records, 0o700); err != nil {
+		t.Fatalf("put a directory where the spool records file was: %v", err)
+	}
+
+	a := &agent{logger: logger, reporter: rep, collector: col}
+	a.sendReport(context.Background(), time.Now(), 30*time.Second)
+
+	out := logs.String()
+	if strings.Contains(out, token) {
+		t.Fatalf("the agent token reached the agent's log: %s", out)
+	}
+
+	var (
+		value string
+		found bool
+	)
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, "the report could not be delivered") {
+			continue
+		}
+		idx := strings.Index(line, `error="`)
+		if idx < 0 {
+			t.Fatalf("the report failure was logged without an error attribute: %s", line)
+		}
+		value = strings.TrimSuffix(line[idx+len(`error="`):], `"`)
+		found = true
+	}
+	if !found {
+		t.Fatalf("no log line reported the undeliverable report: %s", out)
+	}
+	if len(value) > maxLoggedErrorBytes {
+		t.Errorf("the logged error attribute is %d bytes, want at most %d: %q", len(value), maxLoggedErrorBytes, value)
+	}
+	if !strings.HasSuffix(value, "...") {
+		t.Errorf("the logged error attribute was not marked as truncated: %q", value)
+	}
+	if !strings.Contains(value, "[redacted]") {
+		t.Errorf("the token in the logged error attribute was not redacted: %q", value)
 	}
 }
 

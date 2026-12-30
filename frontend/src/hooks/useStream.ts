@@ -17,6 +17,12 @@
  * the first and each reconnect — mints its own (plan 0.4.5). The access token
  * never reaches this module or a socket URL: the only credential in a URL is
  * the short-lived ticket `wsUrl()` appends (plan 0.4.7).
+ *
+ * The connection follows the session from module scope, never from a screen's
+ * effect: signing out unmounts every signed-in screen in the commit that
+ * publishes `'anonymous'`, and the sign-in that follows must mint a fresh
+ * ticket and open a new socket with nothing of the previous session left on
+ * screen (plan 0.4.5, plan 0.7.3, plan 0.14.1).
  */
 import { useQueryClient } from '@tanstack/react-query';
 import type { QueryClient } from '@tanstack/react-query';
@@ -25,7 +31,7 @@ import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { ApiRequestError, mintTicket, wsUrl } from '../api/client';
 import { queryKeys } from '../api/queries';
 import type { StreamClientMessage, StreamEnvelope, StreamLaggedPayload } from '../api/types';
-import { useAuth } from './useAuth';
+import { subscribeAuthStatus, useAuth } from './useAuth';
 import type { AuthStatus } from './useAuth';
 
 /** Lifecycle of the shared dashboard socket. */
@@ -142,7 +148,12 @@ const listeners = new Set<() => void>();
  */
 let attachedClient: QueryClient | null = null;
 
-/** The session status `useAuth()` last reported: `'unknown'` until the first effect runs. */
+/**
+ * The session status this store last acted on: `'unknown'` until the auth store
+ * reports one. Kept in step by the module-level subscription in the connection
+ * lifecycle below, so the socket follows the session whether or not a screen is
+ * mounted to report it.
+ */
 let authStatus: AuthStatus = 'unknown';
 
 /** The current socket, or `null`. A replaced socket's late events are ignored by identity. */
@@ -245,12 +256,16 @@ function attachQueryClient(client: QueryClient): void {
 /**
  * Follow the session: connect while authenticated, stop on anything else.
  * Logout arrives two ways — the auth status change here and, from the server,
- * a `1000` close — and both must end with no socket and no timer.
+ * a `1000` close — and both must end with no socket and no timer. The session
+ * that follows a sign-out starts from a fresh single-use ticket and its own
+ * socket rather than from whatever the previous one's close left behind
+ * (plan 0.4.5, plan 0.7.3).
  */
 function setAuthStatus(next: AuthStatus): void {
   if (next === authStatus) {
-    // A second mount reports the same status — StrictMode runs effects twice —
-    // and must not open a second socket, mint a second ticket or reset anything.
+    // The same status reported twice — StrictMode's double-invoked effects, a
+    // remount, a test reset — must not open a second socket, mint a second
+    // ticket or reset anything.
     return;
   }
   authStatus = next;
@@ -263,6 +278,17 @@ function setAuthStatus(next: AuthStatus): void {
     setSnapshot(idleSnapshot());
   }
 }
+
+/**
+ * Follow the session from module scope. A sign-out unmounts every signed-in
+ * screen — and so every `useStream()` consumer — in the same commit that
+ * publishes `'anonymous'`, so a listener inside a consumer's effect would never
+ * see the session end: the store would keep believing it was still
+ * authenticated, the next sign-in would find the socket already stopped for
+ * good, and the header's stopped notice would stay up on every screen until a
+ * page reload (plan 0.4.5, plan 0.7.3, plan 0.14.1).
+ */
+subscribeAuthStatus(setAuthStatus);
 
 /**
  * Drop the socket and every timer and invalidate any ticket request still in
@@ -720,13 +746,14 @@ function unsubscribeFromTopics(topics: readonly string[]): void {
 
 /**
  * The shared dashboard stream as a screen sees it. Every consumer shares the
- * one socket: a second mount attaches the same query client and reports the
- * same auth status again, both of which are no-ops (plan 0.9.2 — no second
- * socket per screen).
+ * one socket: a second mount attaches the same query client and reads the same
+ * snapshot, both of which are no-ops (plan 0.9.2 — no second socket per
+ * screen). The connection itself belongs to the session, not to this hook: the
+ * auth-status subscription above starts and stops it, so unmounting the
+ * consumers on sign-out leaves no stale session state behind.
  */
 export function useStream(): UseStreamResult {
   const queryClient = useQueryClient();
-  const auth = useAuth();
 
   // A TanStack Query client is only reachable through React context, so the
   // module-scoped store receives the latest one from the mounted hook. No detach
@@ -735,9 +762,11 @@ export function useStream(): UseStreamResult {
     attachQueryClient(queryClient);
   }, [queryClient]);
 
-  useEffect(() => {
-    setAuthStatus(auth.status);
-  }, [auth.status]);
+  // The session itself is asked for once while its status is `unknown`, so a
+  // screen that mounts the stream before anything else still resolves the
+  // identity it is signed in as; the connection follows the status from module
+  // scope and does not depend on this hook staying mounted.
+  useAuth();
 
   const state = useSyncExternalStore(subscribeToStore, getSnapshot);
 
@@ -757,7 +786,9 @@ export function useStream(): UseStreamResult {
 /**
  * Return the module to its post-import state for a test: no socket, no timer,
  * no topics, no query client and a fresh idle snapshot, so one test cannot
- * reach the next (plan 0.14.2).
+ * reach the next (plan 0.14.2). The auth-status subscription stays installed —
+ * there is one per module instance and its listener is a no-op while the status
+ * is `unknown`, which is what this reset puts the store back to.
  */
 export function resetStreamForTests(): void {
   authStatus = 'unknown';

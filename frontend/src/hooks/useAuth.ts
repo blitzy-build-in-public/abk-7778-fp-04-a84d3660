@@ -109,6 +109,31 @@ function subscribe(listener: () => void): () => void {
 }
 
 /**
+ * Follow the session status from module scope: `listener` is called with the
+ * new status whenever `state.status` actually changes, and never for the other
+ * fields — a token refresh moves `expiresAt` every twelve minutes and a fault
+ * writes `lastError`, and neither of those began or ended a session.
+ *
+ * Outside React this is the only way to hear a session end, and a module that
+ * owns connection state has to hear it. Signing out unmounts every signed-in
+ * screen — and with it every hook that could have reported the change — in the
+ * same commit that publishes `'anonymous'`, so a listener inside an effect
+ * would never run for that transition while the module it belonged to still
+ * held the previous session's state (plan 0.4.5: logout closes the user's
+ * sockets server-side). Returns the disposer for a caller that stops following.
+ */
+export function subscribeAuthStatus(listener: (status: AuthStatus) => void): () => void {
+  let previous = state.status;
+  return subscribe(() => {
+    if (state.status === previous) {
+      return;
+    }
+    previous = state.status;
+    listener(state.status);
+  });
+}
+
+/**
  * The access token, in module scope and nowhere else. Written only by
  * `applyToken`, cleared only by `forgetToken`, so a request always carries the
  * token of the session that is current.

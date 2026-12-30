@@ -16,7 +16,9 @@
  *    panels read their own endpoint once.
  * 2. A session below admin (`operator`, `viewer`) reads `RoleGate`'s reason in
  *    place of the whole page, heading included, and sends none of the three
- *    admin-only reads: only the session bootstrap speaks to the API.
+ *    admin-only reads: apart from the session bootstrap and the shared stream's
+ *    ticket, which every authenticated session mints (plan 0.4.5), nothing
+ *    speaks to the API.
  * 3. While the session is unresolved the page paints nothing at all — a denial
  *    announced then would tell an admin they lack a role they hold — and the
  *    page appears once the admin session resolves.
@@ -26,9 +28,9 @@
  *    exports are one component, and the exported copy is the copy rendered.
  *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub over the
- * hand-written double in `test/render.tsx` (AAP 0.5.4 pins no mocking library),
+ * hand-written doubles in `test/render.tsx` (AAP 0.5.4 pins no mocking library),
  * renders inside a fresh query cache, and resets the auth and stream stores
- * around it, so no token, timer, cache entry or route outlives its case.
+ * around it, so no token, timer, socket, cache entry or route outlives its case.
  */
 import { screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -37,8 +39,13 @@ import { queryKeys } from '../../api/queries';
 import type { AuthUser, ChannelStatus, HostSummary, Role, User } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
-import { createFetchStub, renderWithProviders } from '../../test/render';
-import type { FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import type {
+  FetchStub,
+  FetchStubHandlers,
+  StubResponse,
+  WebSocketFakeRegistry,
+} from '../../test/render';
 import DefaultSettingsPage, { PAGE_LEAD, PAGE_TITLE, SettingsPage } from './SettingsPage';
 
 /* ============================================================================
@@ -58,6 +65,9 @@ const ACCESS_TTL_SECONDS = 900;
 
 /** The bearer the session bootstrap hands out; never asserted as a secret, only sent. */
 const ACCESS_TOKEN = ['test', 'access', 'token'].join('-');
+
+/** The one-use ticket the shared stream's mint answers with (plan 0.4.5). */
+const STREAM_TICKET = { ticket: 'stream-ticket-1', expires_at: '2026-05-04T10:16:30Z' };
 
 /** The address each role's fixture session signs in with. */
 const EMAIL_BY_ROLE: Record<Role, string> = {
@@ -144,11 +154,14 @@ function tokenBody(): StubResponse {
 /**
  * Answers the session bootstrap the page triggers through `RoleGate`'s
  * `useAuth()`: the refresh cookie for an access token, then the identity read.
+ * The shared stream's ticket is minted the moment the session is authenticated,
+ * whichever screen is mounted, so every session sets it up too (plan 0.4.5).
  */
 function sessionHandlers(user: AuthUser): FetchStubHandlers {
   return {
     'POST /api/v1/auth/refresh': () => tokenBody(),
     'GET /api/v1/auth/me': () => ({ body: user }),
+    'POST /api/v1/stream/tickets': () => ({ body: STREAM_TICKET }),
   };
 }
 
@@ -194,14 +207,20 @@ function panelHeadings(): (string | null)[] {
   return screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent);
 }
 
+let registry: WebSocketFakeRegistry;
+
 beforeEach(() => {
   resetAuthForTests();
   resetStreamForTests();
+  // The shared stream opens for every authenticated session, so each case's
+  // ticket mint constructs a socket: the fake keeps it off the network.
+  registry = installWebSocketFake();
 });
 
 afterEach(() => {
   resetAuthForTests();
   resetStreamForTests();
+  registry.uninstall();
   vi.unstubAllGlobals();
 });
 
@@ -268,13 +287,16 @@ describe('SettingsPage — a session below admin', () => {
       }
 
       // The gated panels never mounted, so their admin-only reads were never
-      // sent: only the session bootstrap spoke to the API.
+      // sent: only the session bootstrap and the shared stream's ticket — which
+      // the session mints once it is signed in, whoever is mounted (plan 0.4.5)
+      // — spoke to the API.
       expect(stub.callsFor('GET', USERS_PATH)).toHaveLength(0);
       expect(stub.callsFor('GET', HOSTS_PATH)).toHaveLength(0);
       expect(stub.callsFor('GET', CHANNELS_PATH)).toHaveLength(0);
       expect(stub.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
         'POST /api/v1/auth/refresh',
         'GET /api/v1/auth/me',
+        'POST /api/v1/stream/tickets',
       ]);
     },
   );
@@ -293,6 +315,7 @@ describe('SettingsPage — session bootstrap', () => {
         return tokenBody();
       },
       'GET /api/v1/auth/me': () => ({ body: sessionUser('admin') }),
+      'POST /api/v1/stream/tickets': () => ({ body: STREAM_TICKET }),
       ...adminReadHandlers(),
     });
 

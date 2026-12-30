@@ -20,6 +20,14 @@
  * `fetch` and `WebSocket` replaced by the hand-written doubles in
  * `src/test/render.tsx` — AAP 0.5.4 pins no mocking library.
  *
+ * The session-lifecycle cases pin the connection following the session itself
+ * rather than any mounted consumer: signing out unmounts the shell and every
+ * screen in the commit that publishes `'anonymous'`, and the sign-in that
+ * follows must mint a fresh single-use ticket with the new access token, open
+ * its own socket and resubscribe the topics held across the change instead of
+ * leaving the stopped notice up for the rest of the tab's life (plan 0.4.5,
+ * plan 0.7.3, plan 0.14.1).
+ *
  * Determinism (AAP 0.14.2): the clock is pinned, the auth and stream
  * module-scope singletons are reset before every case, and what the push did is
  * read from the query cache the mounted hook attached — no component renders
@@ -35,7 +43,7 @@ import { queryKeys } from '../api/queries';
 import type { AuthUser, StreamClientMessage, StreamEnvelope } from '../api/types';
 import { createFetchStub, installWebSocketFake } from '../test/render';
 import type { FakeWebSocket, FetchStub, WebSocketFakeRegistry } from '../test/render';
-import { resetAuthForTests } from './useAuth';
+import { resetAuthForTests, useAuth } from './useAuth';
 import { resetStreamForTests, useStream } from './useStream';
 import type { StreamLagState } from './useStream';
 
@@ -65,6 +73,18 @@ const ADMIN: AuthUser = { id: 1, email: ['admin', 'fleetview.local'].join('@'), 
 
 /** The one-use ticket the stubbed `POST /api/v1/stream/tickets` hands back. */
 const STREAM_TICKET = { ticket: 'stream-ticket-1', expires_at: '2026-05-04T10:16:30Z' };
+
+/** The password the stubbed sign-in accepts; assembled at run time so no scanner reads a credential. */
+const PASSWORD = ['test', 'fixture', 'password'].join('-');
+
+/** The bearer the cold-start refresh hands out. */
+const COLD_START_TOKEN = 'cold-start-token';
+
+/** The bearer a sign-in replaces it with, so a case can tell the two sessions apart. */
+const SIGNED_IN_TOKEN = 'signed-in-again-token';
+
+/** The topic a screen holds across a session change. */
+const HELD_TOPIC = `host:${HOST_ID}`;
 
 /**
  * Let the promise chains the hook started settle without moving the clock: the
@@ -176,6 +196,59 @@ function deliver(socket: FakeWebSocket, envelope: StreamEnvelope): void {
     socket.emitOpen();
     socket.emitMessage(envelope);
   });
+}
+
+/** The query-client wrapper a mounted hook needs; a fresh cache per mount. */
+function queryWrapper(queryClient: QueryClient): (props: { children: ReactNode }) => ReactElement {
+  return ({ children }: { children: ReactNode }): ReactElement =>
+    createElement(QueryClientProvider, { client: queryClient }, children);
+}
+
+/**
+ * Drain the promise chains a case started until the socket at `index` exists.
+ * The websocket registry collects every socket in the order the hook opened
+ * them, so `index` is the connection attempt being waited for.
+ */
+async function waitForSocket(target: WebSocketFakeRegistry, index: number): Promise<FakeWebSocket> {
+  for (let pass = 0; pass < 20; pass += 1) {
+    await settle();
+    const socket = target.instances[index];
+    if (socket !== undefined) {
+      return socket;
+    }
+  }
+  throw new Error(`the stream opened no socket at index ${String(index)}`);
+}
+
+/**
+ * A fetch stub for the cases that end and start a session: the cold-start
+ * refresh, the identity read, a login, a logout, and a distinct ticket on every
+ * mint — a ticket is single-use, so a new one per attempt is what the server
+ * would hand back (plan 0.4.5). `minted` keeps them in mint order so a case can
+ * check the second socket carries the second ticket.
+ */
+function installReloginStub(): { stub: FetchStub; minted: string[] } {
+  const minted: string[] = [];
+  const reloginStub = createFetchStub({
+    'POST /api/v1/auth/refresh': () => ({
+      body: { access_token: COLD_START_TOKEN, expires_in: ACCESS_TTL_SECONDS },
+    }),
+    'POST /api/v1/auth/login': () => ({
+      body: { access_token: SIGNED_IN_TOKEN, expires_in: ACCESS_TTL_SECONDS },
+    }),
+    'POST /api/v1/auth/logout': () => ({ status: 204 }),
+    'GET /api/v1/auth/me': () => ({ body: ADMIN }),
+    'POST /api/v1/stream/tickets': () => {
+      const ticket = `stream-ticket-${String(minted.length + 1)}`;
+      minted.push(ticket);
+      return { body: { ticket, expires_at: '2026-05-04T10:16:30Z' } };
+    },
+  });
+  reloginStub.install();
+  // Handed back to the module-level variables so `afterEach` uninstalls this
+  // stub rather than the one `beforeEach` installed and this call replaced.
+  stub = reloginStub;
+  return { stub: reloginStub, minted };
 }
 
 let stub: FetchStub;
@@ -504,5 +577,119 @@ describe('stream lag reporting', () => {
 
     expect(lagged()).toEqual({ count: 2, dropped: 4, lastAt: NOW });
     expect(isInvalidated(queryClient, queryKeys.alerts())).toBe(true);
+  });
+});
+
+describe('stream session lifecycle', () => {
+  it('mints a fresh ticket and reopens the stream after a sign-out and sign-in with no consumer mounted', async () => {
+    const { stub: sessionStub, minted } = installReloginStub();
+    const queryClient = newQueryClient();
+
+    // The signed-in dashboard: the shell and its screens mount `useStream()` and
+    // hold the topics they show.
+    const shell = renderHook(() => ({ auth: useAuth(), stream: useStream() }), {
+      wrapper: queryWrapper(queryClient),
+    });
+    const firstSocket = await waitForSocket(registry, 0);
+    act(() => {
+      firstSocket.emitOpen();
+    });
+    expect(shell.result.current.stream.status).toBe('open');
+    act(() => {
+      shell.result.current.stream.subscribe([HELD_TOPIC]);
+    });
+    expect(firstSocket.sent<StreamClientMessage>(0)).toEqual([
+      { action: 'subscribe', topics: [HELD_TOPIC] },
+    ]);
+
+    // `useAuth()` hands out module-level functions, so the case can drive the
+    // session after every consumer has gone — which is what a sign-out does.
+    const { login, logout } = shell.result.current.auth;
+
+    // The server ends the socket for the sign-out (`1000`, plan 0.7.3) and the
+    // hook stops: this is the state the header's stopped notice is drawn from.
+    act(() => {
+      firstSocket.emitClose(1000);
+    });
+    expect(shell.result.current.stream.status).toBe('closed');
+
+    // Signing out unmounts the shell and every screen that mounted the stream,
+    // so no consumer is left to report the session going away (plan 0.4.5).
+    shell.unmount();
+    await act(async () => {
+      await logout();
+    });
+    // The old session's ticket was spent by its socket, so nothing is minted
+    // and nothing is opened while no session is signed in.
+    expect(sessionStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
+    expect(registry.instances).toHaveLength(1);
+
+    // Signing in again is a fresh session: it mints its own single-use ticket
+    // with the new access token and opens its own socket, with no stream
+    // consumer mounted to ask for either (plan 0.4.5).
+    await act(async () => {
+      await login(ADMIN.email, PASSWORD);
+    });
+    const secondSocket = await waitForSocket(registry, 1);
+    expect(minted).toEqual(['stream-ticket-1', 'stream-ticket-2']);
+    const remint = sessionStub.callsFor('POST', '/api/v1/stream/tickets');
+    expect(remint).toHaveLength(2);
+    expect(remint[1]?.headers['Authorization']).toBe(`Bearer ${SIGNED_IN_TOKEN}`);
+    expect(firstSocket.url).toContain('ticket=stream-ticket-1');
+    expect(secondSocket.url).toContain('ticket=stream-ticket-2');
+
+    // The shell remounts for the new session and finds the store connecting
+    // again rather than stuck on the stopped notice the last session left, and
+    // the topic held across the transition is resubscribed on the new socket.
+    const shellAgain = renderHook(() => useStream(), { wrapper: queryWrapper(queryClient) });
+    expect(shellAgain.result.current.status).toBe('connecting');
+    act(() => {
+      secondSocket.emitOpen();
+    });
+    expect(shellAgain.result.current.status).toBe('open');
+    expect(shellAgain.result.current.lastError).toBeNull();
+    expect(secondSocket.sent<StreamClientMessage>()).toEqual([
+      { action: 'subscribe', topics: [HELD_TOPIC] },
+    ]);
+    // Reading the store from a remounted consumer neither minted a ticket nor
+    // opened a socket of its own.
+    expect(registry.instances).toHaveLength(2);
+  });
+
+  it('closes the socket and clears the notice snapshot to idle when the session ends with no consumer mounted', async () => {
+    const { stub: sessionStub } = installReloginStub();
+    const queryClient = newQueryClient();
+    const shell = renderHook(() => ({ auth: useAuth(), stream: useStream() }), {
+      wrapper: queryWrapper(queryClient),
+    });
+    const socket = await waitForSocket(registry, 0);
+    act(() => {
+      socket.emitOpen();
+    });
+    act(() => {
+      shell.result.current.stream.subscribe([HELD_TOPIC]);
+    });
+    const { logout } = shell.result.current.auth;
+
+    // Every consumer is unmounted — the login screen mounts none — and the
+    // server has not closed the socket: the hook still ends the connection and
+    // its timers itself when the session goes away (plan 0.4.5, plan 0.7.3).
+    shell.unmount();
+    await act(async () => {
+      await logout();
+    });
+
+    expect(socket.closeCalls).toEqual([{ code: 1000, reason: '' }]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(sessionStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
+
+    // A consumer that arrives after the session ended finds the store idle — no
+    // stopped notice, no error and no reconnect — and still mints nothing.
+    const observer = renderHook(() => useStream(), { wrapper: queryWrapper(queryClient) });
+    expect(observer.result.current.status).toBe('idle');
+    expect(observer.result.current.lastError).toBeNull();
+    expect(observer.result.current.lastEventAt).toBeNull();
+    expect(registry.instances).toHaveLength(1);
+    expect(sessionStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
   });
 });

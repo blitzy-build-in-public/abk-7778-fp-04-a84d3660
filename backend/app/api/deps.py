@@ -682,12 +682,19 @@ async def _deny(websocket: WebSocket, code: int, reason: str) -> NoReturn:
     header: it is logged and carried on the close frame. The socket's own path is
     logged for the same purpose, and ``websocket.url.path`` holds no query string, so
     the ticket in ``?ticket=`` never reaches a log record.
+
+    The record is written at debug, not info: a refused handshake is caller-driven and
+    nothing rate-limits socket connects — ``POST /api/v1/stream/tickets`` carries no
+    limit of its own, and the ten-a-minute limit on terminal session creation covers
+    only the terminal ticket — so an info record per refusal on this shared helper would
+    let an unauthenticated client drive unbounded log volume on every
+    ticket-authenticated socket. Its structured fields are ``path`` (the socket's path
+    only, never its query string, which carries ``?ticket=``), ``close_code`` and
+    ``reason``, matching the terminal router's own refusal record.
     """
-    logger.info(
-        "browser socket handshake refused: path=%s code=%d reason=%s",
-        websocket.url.path,
-        code,
-        reason,
+    logger.debug(
+        "browser socket handshake refused",
+        extra={"path": websocket.url.path, "close_code": code, "reason": reason},
     )
     if websocket.client_state is WebSocketState.CONNECTING:
         await websocket.accept()

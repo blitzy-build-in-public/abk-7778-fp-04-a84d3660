@@ -65,7 +65,17 @@ from app.agent_hub.protocol import CLOSE_AUTH_FAILED
 from app.api import deps as deps_module
 from app.api import routes_agent
 from app.api.deps import AGENT_HOST_HEADER, AGENT_LOGS_LIMIT, AGENT_REPORTS_LIMIT
-from app.db.models import Base, Host, HostStatusEvent, HostToken, LogEntry, LogSource, User
+from app.db.models import (
+    Base,
+    Host,
+    HostStatusEvent,
+    HostToken,
+    JobRun,
+    LogEntry,
+    LogSource,
+    Service,
+    User,
+)
 from app.db.session import get_session
 from app.schemas.common import AppError, ErrorCode
 from app.security import jwt as jwt_module
@@ -485,6 +495,63 @@ async def test_a_clock_offset_outside_int32_is_refused_422_and_writes_nothing(
         .all()
     )
     assert events == []
+
+
+async def test_a_service_unit_past_its_column_is_refused_422_and_writes_nothing(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``unit`` longer than ``services.unit``'s ``VARCHAR(255)`` is ``422``, not a failed upsert.
+
+    Discovery writes a signal's signature and unit into the ``services`` row verbatim, so
+    an unbounded report failed that insert with a ``DataError`` inside ingest's discovery
+    savepoint: the report still answered ``202``, the failure was recorded as a
+    ``job_runs`` row for ``ingest_discovery``, and every later report from the same host
+    failed the identical way, freezing its discovered-service inventory. The schema now
+    refuses the value before any write, so the report leaves no trace at all.
+    """
+    influx = _RecordingInflux()
+    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
+    evaluator = _RecordingEvaluator()
+    ingest.set_evaluator(evaluator)
+    app = _build_app(database.session)
+    payload = _report(database.host_id, 52)
+    payload["services"] = [{"signature": "nginx", "unit": "u" * 300}]
+
+    response = await _request(
+        app,
+        "POST",
+        "/api/v1/agent/reports",
+        payload=payload,
+        headers=_agent_headers(database),
+    )
+
+    assert response.status_code == 422
+    assert [(error["type"], error["loc"]) for error in response.json()["detail"]] == [
+        ("string_too_long", ["body", "services", 0, "unit"])
+    ]
+    host = await database.session.get(Host, database.host_id)
+    assert host is not None
+    await database.session.refresh(host)
+    assert host.last_report_at is None
+    assert host.status == "pending"
+    assert influx.writes == []
+    assert evaluator.calls == []
+    job_runs = (
+        (
+            await database.session.execute(
+                select(JobRun).where(JobRun.job == ingest.JOB_INGEST_DISCOVERY)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert job_runs == []
+    services = (
+        (await database.session.execute(select(Service).where(Service.host_id == database.host_id)))
+        .scalars()
+        .all()
+    )
+    assert services == []
 
 
 async def test_a_retried_sequence_is_a_duplicate_and_skips_evaluation(

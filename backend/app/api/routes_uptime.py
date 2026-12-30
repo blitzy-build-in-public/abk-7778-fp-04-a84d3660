@@ -14,12 +14,13 @@ Answers :class:`app.schemas.uptime.UptimeResponse` — ``{intervals, totals}`` �
 window ``?from=&to=`` resolves through :func:`app.influx.queries.parse_window`: an ISO-8601
 timestamp or a look-back such as ``-1h``, six hours wide ending now when both are absent,
 and a ``422 invalid_range`` refusal for a window that is unparseable or inverted. ``host_id``
-is an optional filter: with it the read covers one host, without it the whole fleet. A
-fleet read keeps the per-host meaning of the totals — every host contributes the width of
-the window clipped to its ``registered_at`` and to ``now`` to ``total_seconds`` — so
-``availability_percent`` stays the time-weighted fleet figure and can never exceed 100 %.
-Every interval is clipped to the window, and a window wider than the 400-day retention of
-``host_status_events`` is refused with
+is an optional filter: with it the read covers one host, without it the whole fleet. The
+totals divide by judged host-time: the requested window clipped per host to its
+``registered_at`` and to the present instant, summed over the hosts the read covers, so a
+host enrolled mid-window is charged only for the time it existed and ``availability_percent``
+stays the time-weighted fleet figure that agrees with ``GET /api/v1/reports/sla`` over the
+same window and can never exceed 100 %. Every interval is clipped to the window, and a window
+wider than the 400-day retention of ``host_status_events`` is refused with
 ``invalid_range`` rather than answered with a partial history that reads as complete
 availability. The answer carries at most :data:`app.services.uptime.MAX_INTERVALS`
 intervals: a window holding more is refused with the same ``invalid_range`` rather than
@@ -169,8 +170,11 @@ async def read_uptime(
     The window is resolved by ``app.influx.queries.parse_window`` — the six-hour default
     when both ends are absent, a look-back such as ``-1h`` for ``from``, and ``422
     invalid_range`` for a window that is unparseable or inverted. ``host_id`` narrows the
-    read to one host; without it the answer covers the whole fleet, its totals measuring
-    host-time so ``availability_percent`` stays a fraction of 100.
+    read to one host; without it the answer covers the whole fleet. The totals measure
+    judged host-time — the requested window clipped per host to its ``registered_at`` and
+    to the present instant, summed over the hosts the read covers — so
+    ``availability_percent`` stays at most 100 and agrees with ``GET /api/v1/reports/sla``
+    over the same window.
 
     The rows and the totals both come from ``app.services.uptime`` — the module that owns
     ``host_status_events`` — and the totals are taken from the very rows the list carries,

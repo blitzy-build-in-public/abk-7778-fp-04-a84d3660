@@ -2733,6 +2733,106 @@ func TestCapTextKeepsValidTextWithinItsBound(t *testing.T) {
 	}
 }
 
+func TestSafeErrorRendersBoundedRedactedText(t *testing.T) {
+	// SafeError is the rendering the agent's report loop logs for an error Report
+	// returned, so it carries the same bound and the same redaction the
+	// reporter's own ERROR records apply: a filesystem message naming a path
+	// under the state directory reaches stderr neither at unbounded length nor
+	// with the agent token in it (AAP §0.14.1).
+	rep := &Reporter{token: testToken}
+	recordsPath := "/var/lib/fleetview/" + testToken + "/spool/spool.ndjson"
+
+	cases := []struct {
+		name         string
+		reporter     *Reporter
+		err          error
+		wantExact    string
+		wantCut      bool
+		wantRedacted bool
+	}{
+		{
+			name:      "a nil error renders as the empty string",
+			reporter:  rep,
+			wantExact: "",
+		},
+		{
+			name:      "a short error with nothing to redact is unchanged",
+			reporter:  rep,
+			err:       errors.New("reporter: report: the reporter is closed"),
+			wantExact: "reporter: report: the reporter is closed",
+		},
+		{
+			name:         "a state directory path carrying the token is redacted",
+			reporter:     rep,
+			err:          errors.New("reporter: spool append: open " + recordsPath + ": is a directory"),
+			wantExact:    "reporter: spool append: open /var/lib/fleetview/[redacted]/spool/spool.ndjson: is a directory",
+			wantRedacted: true,
+		},
+		{
+			name:     "a long error is cut at the bound and marked",
+			reporter: rep,
+			err:      errors.New("reporter: spool report sequence 7: " + strings.Repeat("x", 400)),
+			wantCut:  true,
+		},
+		{
+			name:         "a long error carrying the token is cut and redacted",
+			reporter:     rep,
+			err:          errors.New("reporter: spool append: open " + recordsPath + ": " + strings.Repeat("x", 400)),
+			wantCut:      true,
+			wantRedacted: true,
+		},
+		{
+			// The token starts at offset 185, so the 200-byte bound falls inside
+			// it. Bounded before the redaction, the token would be cut to a
+			// prefix that no longer matches redact, and a prefix of a credential
+			// is still the credential's secret: the redaction runs first.
+			name:         "a token straddling the bound is redacted rather than left as a prefix",
+			reporter:     rep,
+			err:          errors.New("reporter: spool append: open " + strings.Repeat("x", 156) + testToken + ": is a directory"),
+			wantCut:      true,
+			wantRedacted: true,
+		},
+		{
+			name:     "a reporter assembled without New still bounds the text",
+			reporter: nil,
+			err:      errors.New("reporter: " + strings.Repeat("x", 400)),
+			wantCut:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.reporter.SafeError(tc.err)
+			if len(got) > maxErrorCauseBytes+len("...") {
+				t.Errorf("SafeError returned %d bytes, want at most %d", len(got), maxErrorCauseBytes+len("..."))
+			}
+			if tc.wantCut {
+				if !strings.HasSuffix(got, "...") {
+					t.Errorf("SafeError did not mark the truncation: %q", got)
+				}
+				if !strings.HasPrefix(got, "reporter: ") {
+					t.Errorf("SafeError did not keep the start of the error: %q", got)
+				}
+			} else if got != tc.wantExact {
+				t.Errorf("SafeError = %q, want %q", got, tc.wantExact)
+			}
+			if strings.Contains(got, testToken) {
+				t.Errorf("the agent token survived the rendering: %q", got)
+			}
+			// Every case reaches the cut with the whole token in the text, so no
+			// part of it may appear: a bounded prefix of the token is still a
+			// secret. The first eight characters are distinctive enough that no
+			// other wording in these cases can collide with them.
+			if strings.Contains(got, testToken[:8]) {
+				t.Errorf("a prefix of the agent token survived the rendering: %q", got)
+			}
+			if tc.wantRedacted && !strings.Contains(got, "[redacted]") {
+				t.Errorf("the token in the error was not marked as redacted: %q", got)
+			}
+		})
+	}
+}
+
 func TestReporterFallsBackToTheDefaultClockAndLogger(t *testing.T) {
 	bare := &Reporter{}
 	if bare.clock().IsZero() {

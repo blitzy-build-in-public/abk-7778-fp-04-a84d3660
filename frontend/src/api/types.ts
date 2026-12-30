@@ -1081,9 +1081,10 @@ export interface AvailabilityInterval {
 
 /**
  * Window totals computed from the availability intervals, never from sample
- * counts. `total_seconds` is the length of the window the up and down seconds
- * are measured against, and `availability_percent` is
- * `up_seconds / total_seconds * 100` (100 when the window has no length).
+ * counts. `total_seconds` is the judged host-time denominator: the requested
+ * window clipped per host to its `registered_at` and to the present instant,
+ * summed over the hosts the read covers. `availability_percent` is
+ * `up_seconds / total_seconds * 100` (100 when that denominator is zero).
  */
 export interface UptimeTotals {
   total_seconds: number;

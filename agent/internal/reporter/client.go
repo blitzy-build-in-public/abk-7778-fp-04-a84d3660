@@ -1302,6 +1302,36 @@ func (r *Reporter) redact(text string) string {
 	return strings.ReplaceAll(text, r.token, "[redacted]")
 }
 
+// SafeError renders err for an agent log line: with the agent token removed
+// and bounded to maxErrorCauseBytes, which is the bound and the redaction the
+// reporter's own ERROR records apply to the error text they log.
+//
+// Report's returned error keeps its complete text for a caller that inspects
+// it, and that text names paths under the state directory and filesystem
+// details from outside this package, so it can run to hundreds of bytes and can
+// carry the credential when the path does. The report loop logs the returned
+// error, and this is the rendering that log line takes: a filesystem message or
+// path that carries the agent token cannot reach stderr unbounded or in the
+// clear (AAP §0.14.1: agent logs are always safe to paste). A nil error renders
+// as the empty string. A Reporter assembled without New has no token to scrub,
+// so it still bounds the text rather than panicking, the way clock and log fall
+// back to their defaults.
+//
+// The token is scrubbed before the text is bounded, and the bound is applied
+// last: a credential sitting across the cut would otherwise survive as a prefix
+// of itself, because a cut token is no longer a match for redact — and a prefix
+// of a 32-byte token is still a secret. Bounding the redacted text keeps the
+// result inside maxErrorCauseBytes even when a replacement lengthens it.
+func (r *Reporter) SafeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if r == nil {
+		return capText(err.Error(), maxErrorCauseBytes)
+	}
+	return capText(r.redact(err.Error()), maxErrorCauseBytes)
+}
+
 // capText bounds text that came from outside the agent. The cut lands on a rune
 // boundary — 0xc0 is the two-bit prefix of a UTF-8 continuation byte — so the
 // result is still valid text, and the ellipsis marks it as truncated rather than

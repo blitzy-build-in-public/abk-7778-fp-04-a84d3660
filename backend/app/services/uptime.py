@@ -42,6 +42,7 @@ caller. Every function takes the instant it acts on (``at``) and the reference c
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -601,6 +602,55 @@ async def intervals(
     return clipped
 
 
+async def _judged_windows(
+    session: AsyncSession,
+    host_id: str | None,
+    begin: datetime,
+    end: datetime,
+    reference: datetime,
+) -> dict[str, tuple[datetime, datetime]]:
+    """Return the judged window ``[host_begin, host_end)`` of every host in scope.
+
+    The judged window is the rule :func:`app.services.sla.overlap_seconds` applies — the
+    requested window cut at both ends so it cannot begin before the host was enrolled and
+    cannot extend past ``reference`` — kept local because ``app.services.sla`` imports this
+    module. A host registered mid-window is therefore judged only over the time it existed,
+    a window reaching into the future is not charged for time that has not happened, and a
+    host enrolled after the window closed carries a window with no width.
+
+    One statement reads ``hosts.id`` and ``hosts.registered_at`` for the scope: ``host_id``
+    when given, every host otherwise. An id that names no host therefore yields an empty
+    map and a fleet read yields every host's judged window — the exact set of host-times
+    the fleet denominator sums and the windows the interval rows are measured inside.
+    """
+    stop = min(end, reference)
+    statement = select(Host.id, Host.registered_at)
+    if host_id is not None:
+        statement = statement.where(Host.id == host_id)
+    return {
+        row_host_id: (max(begin, _as_utc(registered_at)), stop)
+        for row_host_id, registered_at in (await session.execute(statement)).all()
+    }
+
+
+def _clipped_seconds(
+    row: AvailabilityIntervalRead,
+    window_begin: datetime,
+    window_end: datetime,
+) -> float:
+    """Return the seconds of ``row`` inside its host's judged window ``[window_begin, window_end)``.
+
+    Both ends are clipped: the row starts no earlier than the judged window begins (the
+    requested start, cut to the host's enrolment), and it ends no later than the judged
+    window ends — at the requested end cut to ``min(end, reference)`` for an interval still
+    open — so a row cannot contribute more time than its host has judged time. The result
+    is clamped at zero for a row that lies wholly outside the judged window.
+    """
+    row_start = max(_as_utc(row.started_at), window_begin)
+    row_end = window_end if row.ended_at is None else min(_as_utc(row.ended_at), window_end)
+    return max(0.0, (row_end - row_start).total_seconds())
+
+
 async def totals(
     session: AsyncSession,
     host_id: str | None,
@@ -613,28 +663,28 @@ async def totals(
     """Return the ``GET /api/v1/uptime`` totals of one window, derived from the intervals.
 
     The four keys are :class:`app.schemas.uptime.UptimeTotals`' fields, so the route can
-    hand them straight to the model:
+    hand them straight to the model. Every figure is measured in judged host-time: the
+    requested window clipped per host to ``[max(begin, registered_at), min(end, now))``, the
+    same rule :func:`app.services.sla.overlap_seconds` applies, so a host enrolled
+    mid-window is charged only for the time it existed and a window reaching into the future
+    is not charged for time that has not happened.
 
-    * ``up_seconds`` / ``down_seconds`` — time inside the window's ``up`` and ``down``
-      intervals, each counted to the window end when the interval is still open.
-    * ``total_seconds`` — the host-time those two are measured against, not the nominal
-      width of the requested window: a host's share of the window begins no earlier than
-      its ``registered_at`` and ends no later than ``now``, the rule the SLA report's
-      ``total_seconds`` uses (:func:`app.services.sla.overlap_seconds`). A single-host
-      read (``host_id`` given) contributes that host's clipped width and a fleet read
-      (``host_id`` is ``None``) the sum of every host's clipped width, so a host enrolled
-      inside the window is charged only for the time it existed. Time inside a host's
-      share that no interval covers — the span before its first report, say — is neither
-      ``up`` nor ``down`` and still counts in the denominator, so a host that was up for
-      half of its share reads 50 %. A ``host_id`` that names no host has no registration
-      to clip to: its share is ``0.0`` and availability reads ``100.0``. A fleet read
-      measures host-time, so ``up_seconds`` and ``down_seconds`` are summed over the
-      fleet and ``availability_percent`` is the time-weighted fleet availability — the
-      same figure :class:`app.schemas.reports.SlaFleetReport` reports, not a mean of
-      per-host percentages.
-    * ``availability_percent`` — ``up_seconds / total_seconds * 100``, and ``100.0``
-      when ``total_seconds`` is zero or less, because a host judged over no time at all
-      has no unavailable time to report.
+    * ``up_seconds`` / ``down_seconds`` — the seconds of the window's ``up`` and ``down``
+      intervals that fall inside their host's judged window, so an interval still open
+      counts only up to the judged window's end and neither figure can outgrow
+      ``total_seconds``.
+    * ``total_seconds`` — the judged host-time denominator: the clipped width of every host
+      in scope summed (the single host when ``host_id`` is given, the whole fleet when it is
+      ``None``). Time before a host existed counts in neither the numerator nor the
+      denominator, a host enrolled after the window closed contributes nothing, and a host
+      id naming no host has no host-time at all — the same ``0.0`` an empty fleet reads.
+      The figure agrees with ``GET /api/v1/reports/sla``'s fleet ``total_seconds`` over the
+      same window, and ``availability_percent`` is the time-weighted fleet figure
+      :class:`app.schemas.reports.SlaFleetReport` reports, not a mean of per-host
+      percentages.
+    * ``availability_percent`` — ``up_seconds / total_seconds * 100``, and ``100.0`` when
+      the judged host-time has no width at all, because an empty judged window has no
+      unavailable time to report.
 
     The sum comes from the window's intervals — :func:`intervals` unless the caller hands
     its own rows in through ``rows`` — so the list and the totals a single response carries
@@ -643,9 +693,11 @@ async def totals(
     answered from one read in one snapshot instead of two reads a concurrent commit could
     put out of step (a statement-per-statement snapshot under READ COMMITTED would let the
     list and the figures describe different interval sets). The rows handed in must be
-    those :func:`intervals` returned for the same window and scope, already clipped to it.
-    These are the interval figures; the contractual SLA report recomputes its own from the
-    same rows (plan 0.7.2).
+    those :func:`intervals` returned for the same window and scope, already clipped to it,
+    and each is measured inside its own host's judged window; a row whose host is not in
+    the judged set — only possible for hand-supplied rows — falls back to the requested
+    window cut at the reference clock. These are the interval figures; the contractual SLA
+    report recomputes its own from the same rows (plan 0.7.2).
     """
     begin, end = _check_window(start, stop)
     # One reference instant for both the interval read and the denominator, so an open
@@ -654,18 +706,23 @@ async def totals(
     window_rows = (
         await intervals(session, host_id, begin, end, now=reference) if rows is None else list(rows)
     )
-    up_seconds = 0.0
-    down_seconds = 0.0
+    judged = await _judged_windows(session, host_id, begin, end, reference)
+    fallback = (begin, min(end, reference))
+    up_parts: list[float] = []
+    down_parts: list[float] = []
     for row in window_rows:
-        row_end = row.ended_at if row.ended_at is not None else end
-        seconds = max(0.0, (row_end - row.started_at).total_seconds())
+        window_begin, window_end = judged.get(row.host_id, fallback)
+        seconds = _clipped_seconds(row, window_begin, window_end)
         if row.status == "up":
-            up_seconds += seconds
+            up_parts.append(seconds)
         else:
-            down_seconds += seconds
-    total_seconds = 0.0
-    for registered_at in await _host_registrations(session, host_id):
-        total_seconds += _clipped_seconds(begin, end, registered_at, now=reference)
+            down_parts.append(seconds)
+    up_seconds = math.fsum(up_parts)
+    down_seconds = math.fsum(down_parts)
+    total_seconds = math.fsum(
+        max(0.0, (window_end - window_begin).total_seconds())
+        for window_begin, window_end in judged.values()
+    )
     availability_percent = 100.0 if total_seconds <= 0.0 else up_seconds / total_seconds * 100.0
     return {
         "up_seconds": up_seconds,
@@ -673,39 +730,6 @@ async def totals(
         "total_seconds": total_seconds,
         "availability_percent": availability_percent,
     }
-
-
-async def _host_registrations(session: AsyncSession, host_id: str | None) -> list[datetime]:
-    """Return the ``registered_at`` of every host a totals read counts.
-
-    A single-host read (``host_id`` given) counts the one host it names, so an id that
-    names no host row returns an empty list and contributes no host-time; a fleet read
-    (``host_id`` is ``None``) counts every host in the fleet. The registration instant is
-    where each host's share of the window begins.
-    """
-    statement = select(Host.registered_at)
-    if host_id is not None:
-        statement = statement.where(Host.id == host_id)
-    rows = (await session.execute(statement)).all()
-    return [_as_utc(registered_at) for (registered_at,) in rows]
-
-
-def _clipped_seconds(
-    begin: datetime, end: datetime, registered_at: datetime, *, now: datetime
-) -> float:
-    """Return the seconds of ``[begin, end)`` the host is judged over.
-
-    The rule :func:`app.services.sla.overlap_seconds` defines, kept local because
-    ``app.services.sla`` imports this module at module scope: the window cut at both ends,
-    never beginning before the host was registered and never extending past ``now``. The
-    result is never negative — a host registered at or after the clipped end has no judged
-    width at all and returns ``0.0``.
-    """
-    clipped_end = min(end, now)
-    host_begin = max(begin, registered_at)
-    if clipped_end <= host_begin:
-        return 0.0
-    return (clipped_end - host_begin).total_seconds()
 
 
 @dataclass(frozen=True, slots=True)

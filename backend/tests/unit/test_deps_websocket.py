@@ -34,8 +34,8 @@ What the suite pins:
   code a caller passes, such as the terminal's ``4408``;
 * the success path is unchanged: the dependency stashes the user and the ticket on
   ``websocket.state`` and leaves ``accept()`` to the route;
-* the refusal log record names the path, the code and the reason and never the ticket
-  value.
+* the refusal log record is written at debug with the path, the code and the reason as
+  structured fields, and never the ticket value.
 
 No database, no network and no sleep is touched: the session is a fake, the ticket store
 is in memory and the clock is only read through the store's own default.
@@ -564,7 +564,7 @@ async def test_a_role_below_the_surface_requirement_is_refused_with_4403() -> No
 async def test_the_refusal_log_names_the_path_code_and_reason_without_the_ticket(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.INFO, logger="app.api.deps")
+    caplog.set_level(logging.DEBUG, logger="app.api.deps")
     app = _build_app(FakeSession(row=_row()))
     ticket = await _mint()
 
@@ -575,12 +575,18 @@ async def test_the_refusal_log_names_the_path_code_and_reason_without_the_ticket
     assert close["code"] == 4401
     records = [record for record in caplog.records if record.name == "app.api.deps"]
     assert len(records) == 1
-    message = records[0].getMessage()
-    assert "path=/api/v1/stream" in message
-    assert "code=4401" in message
-    assert "reason=socket session is not valid" in message
-    assert ticket.value not in message
-    assert "ticket=" not in message
+    record = records[0]
+    # A refused handshake is caller-driven and nothing rate-limits socket connects, so
+    # the record is written at debug: an info record per refusal would let an
+    # unauthenticated client drive unbounded log volume on every ticket-authenticated
+    # socket. The fields are structured, not interpolated into the prose.
+    assert record.levelno == logging.DEBUG
+    assert record.getMessage() == "browser socket handshake refused"
+    assert getattr(record, "path", None) == "/api/v1/stream"
+    assert getattr(record, "close_code", None) == 4401
+    assert getattr(record, "reason", None) == "socket session is not valid"
+    assert ticket.value not in str(record.__dict__)
+    assert "ticket=" not in str(record.__dict__)
 
 
 # --- The success path is unchanged ------------------------------------------------

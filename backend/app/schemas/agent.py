@@ -336,12 +336,21 @@ class ServiceSignalIn(BaseModel):
     signals, upserts the ``services`` row and records a health transition when
     the status changes. ``unit`` is ``None`` on a host without systemd, and
     ``state`` is the unit or process state the signature matched.
+
+    ``signature`` and ``unit`` are bounded to the widths of the ``services``
+    columns they stand for — ``services.signature`` is ``VARCHAR(64)`` and
+    ``services.unit`` is ``VARCHAR(255)`` (plan 0.7.2) — with ``unit`` stored
+    verbatim by discovery. A longer value is refused here as a ``422``
+    ``validation_error`` instead of failing that upsert with a ``DataError``
+    inside ingest's discovery savepoint, which the accepted report would
+    swallow and repeat on every later report from the same host, freezing its
+    discovered-service inventory.
     """
 
     model_config = ConfigDict(extra="ignore")
 
-    signature: str
-    unit: str | None = None
+    signature: str = Field(max_length=64)
+    unit: str | None = Field(default=None, max_length=255)
     state: str = ""
     ports: list[int] = []
     checks: list[ServiceCheckResult] = []

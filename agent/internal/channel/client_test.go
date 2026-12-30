@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,8 +29,47 @@ const (
 	pollFor = 5 * time.Millisecond
 )
 
+// testToken is the placeholder agent credential the socket cases present. It is
+// long and distinctive on purpose: every log buffer a case captures is searched
+// for the token its client was given, so a line that printed the credential
+// fails the case that printed it (plan 0.4.2: the upgrade headers carry the
+// host token, so nothing on that path may be logged).
+const testToken = "fv-agent-test-token-8c1d0a4b"
+
+// noRetryWindow is how long a case that must not dial again waits before
+// asserting the dial count has not moved. A negative cannot be shown without
+// waiting, so the wait is named once here and bounded rather than spelled out
+// in each case.
+const noRetryWindow = 200 * time.Millisecond
+
+// quietLogger discards everything: for a client that never opens a socket, and
+// for the option-validation tables which assert on what NewClient returned.
 func quietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// newTestClient builds a client whose log records the test can read back, and
+// registers the two guarantees every socket case in this file needs: the client
+// is closed when the case ends, and no line it logged carries the token it was
+// given. Close is idempotent, so a case that closes the client itself to assert
+// on the close's effect is unaffected.
+func newTestClient(t *testing.T, opts ClientOptions) (*Client, *logBuffer) {
+	t.Helper()
+	buf := &logBuffer{}
+	opts.Logger = slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	client, err := NewClient(opts)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		// Short tokens ("t", "h") would match any line; every socket case uses
+		// testToken, so the check is meaningful wherever it runs.
+		if len(opts.Token) >= 8 && strings.Contains(buf.String(), opts.Token) {
+			t.Errorf("the agent token was logged; the log held:\n%s", buf.String())
+		}
+	})
+	return client, buf
 }
 
 // testUpgrader accepts every handshake; each test's handler does its own
@@ -101,6 +141,16 @@ func writeFrame(t *testing.T, ws *websocket.Conn, f Frame) bool {
 	return true
 }
 
+// sendClose ends a control-plane session with an abnormal close code, which is
+// how the control plane tells the agent what its ending meant (plan 0.7.3). The
+// agent reads it back as a *websocket.CloseError and classifies it by code:
+// 1001 (going away) is a reconnect, 1008 (policy violation) is a refused
+// credential that stops the client for good, and 1011 (internal error) is a
+// protocol fault that is retried once and then given up on.
+func sendClose(ws *websocket.Conn, code int, reason string) {
+	_ = ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason))
+}
+
 // drainUntilClosed reads the server side until the client closes the socket.
 func drainUntilClosed(ws *websocket.Conn) {
 	_ = ws.SetReadDeadline(time.Time{})
@@ -122,6 +172,18 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 		time.Sleep(pollFor)
 	}
 	t.Fatalf("timed out waiting for %s", what)
+}
+
+// countLoggedLines returns how many logged lines carry needle, which is how a
+// case asserts that a failure was logged once rather than once per retry.
+func countLoggedLines(logged, needle string) int {
+	n := 0
+	for _, line := range strings.Split(logged, "\n") {
+		if strings.Contains(line, needle) {
+			n++
+		}
+	}
+	return n
 }
 
 // startConnect runs Connect in a goroutine and returns its result channel.
@@ -188,17 +250,13 @@ func TestClientDialsTheChannelRouteWithAgentCredentials(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, _ := newTestClient(t, ClientOptions{
 		BackendURL:   srv.URL,
 		HostID:       "host-1",
-		Token:        "token-abc",
+		Token:        testToken,
 		AgentVersion: "1.2.3",
-		Logger:       quietLogger(),
 		PingInterval: time.Hour,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 
 	handled := make(chan struct{}, 1)
 	client.On(TypeRequest, func(_ context.Context, f Frame) {
@@ -220,7 +278,7 @@ func TestClientDialsTheChannelRouteWithAgentCredentials(t *testing.T) {
 	if got.path != controlChannelPath {
 		t.Errorf("upgrade path = %q, want %q", got.path, controlChannelPath)
 	}
-	if got.auth != "Bearer token-abc" {
+	if got.auth != "Bearer "+testToken {
 		t.Errorf("Authorization = %q, want the bearer token", got.auth)
 	}
 	if got.hostID != "host-1" {
@@ -229,6 +287,9 @@ func TestClientDialsTheChannelRouteWithAgentCredentials(t *testing.T) {
 	if got.hello.Type != TypeHello || got.hello.ID == "" {
 		t.Errorf("first frame = %+v, want a hello with an id", got.hello)
 	}
+	// The hello payload is the agent version and nothing else: the host id and
+	// the credential already travelled in the upgrade headers, and the control
+	// plane's registry.py _on_hello adopts this one field.
 	var hello struct {
 		AgentVersion string `json:"agent_version"`
 	}
@@ -300,17 +361,13 @@ func TestClientAnswersItsOwnPingWithThePeerPong(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, _ := newTestClient(t, ClientOptions{
 		BackendURL:   srv.URL,
 		HostID:       "host-1",
-		Token:        "token-abc",
-		Logger:       quietLogger(),
+		Token:        testToken,
 		PingInterval: 20 * time.Millisecond,
 		PongTimeout:  200 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 	var disconnects atomic.Int32
 	client.OnDisconnect(func() { disconnects.Add(1) })
 
@@ -349,12 +406,15 @@ func TestClientAnswersItsOwnPingWithThePeerPong(t *testing.T) {
 	}
 }
 
-// TestAuthCloseIsTerminal checks that a 1008 close ends Connect with
-// ErrAuthFailed and that the client does not dial again.
-func TestAuthCloseIsTerminal(t *testing.T) {
-	var attempts atomic.Int32
+// TestClientAuthCloseIsTerminalAndLogged checks that a 1008 close ends Connect
+// with ErrAuthFailed, that the refusal is logged once at Error with the host id
+// so an operator can tell a revoked token from a transport fault, and that the
+// client does not dial again: a revoked credential reconnects into a storm that
+// can never succeed.
+func TestClientAuthCloseIsTerminalAndLogged(t *testing.T) {
+	var dialCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts.Add(1)
+		dialCount.Add(1)
 		ws, err := testUpgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -362,25 +422,18 @@ func TestAuthCloseIsTerminal(t *testing.T) {
 		// Read the hello so the client is fully connected before the refusal.
 		_ = ws.SetReadDeadline(time.Now().Add(waitFor))
 		_, _, _ = ws.ReadMessage()
-		_ = ws.WriteMessage(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "auth failed"),
-		)
+		sendClose(ws, websocket.ClosePolicyViolation, "auth failed") // 1008
 		_ = ws.Close()
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, logs := newTestClient(t, ClientOptions{
 		BackendURL: srv.URL,
 		HostID:     "host-1",
 		Token:      "revoked-token",
-		Logger:     quietLogger(),
 		MinBackoff: 2 * time.Millisecond,
 		MaxBackoff: 5 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 
 	_, connectDone := startConnect(client)
 	select {
@@ -391,33 +444,41 @@ func TestAuthCloseIsTerminal(t *testing.T) {
 	case <-time.After(waitFor):
 		t.Fatal("Connect did not return after a 1008 close")
 	}
-	// Give a retry loop time to show itself if one existed.
-	time.Sleep(50 * time.Millisecond)
-	if got := attempts.Load(); got != 1 {
+
+	line := logs.waitForLine(t, "level=ERROR", "host_id=host-1", "credentials refused")
+	if !strings.Contains(line, "1008") {
+		t.Errorf("refusal line = %q, want the close code named", line)
+	}
+	if n := countLoggedLines(logs.String(), "level=ERROR"); n != 1 {
+		t.Errorf("%d error lines were logged for one refusal, want 1:\n%s", n, logs.String())
+	}
+
+	// A retry loop would show itself inside this window.
+	time.Sleep(noRetryWindow)
+	if got := dialCount.Load(); got != 1 {
 		t.Errorf("the client dialled %d times after an authentication refusal, want 1", got)
 	}
 }
 
-// TestUpgradeRefusalIsTerminal checks the other spelling of an authentication
-// refusal: an upgrade answered 401 before any socket exists.
-func TestUpgradeRefusalIsTerminal(t *testing.T) {
+// TestClientUpgradeRefusalIsTerminal checks the other spelling of an
+// authentication refusal: an upgrade answered 401 before any socket exists. It
+// is terminal for the same reason a 1008 close is.
+func TestClientUpgradeRefusalIsTerminal(t *testing.T) {
+	var dialCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		dialCount.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = io.WriteString(w, `{"detail":"agent_unauthenticated"}`)
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, logs := newTestClient(t, ClientOptions{
 		BackendURL: srv.URL,
 		HostID:     "host-1",
 		Token:      "bad-token",
-		Logger:     quietLogger(),
 		MinBackoff: 2 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 	_, connectDone := startConnect(client)
 	select {
 	case err := <-connectDone:
@@ -427,13 +488,20 @@ func TestUpgradeRefusalIsTerminal(t *testing.T) {
 	case <-time.After(waitFor):
 		t.Fatal("Connect did not return after a 401 upgrade refusal")
 	}
+	logs.waitForLine(t, "level=ERROR", "host_id=host-1", "credentials refused")
+
+	time.Sleep(noRetryWindow)
+	if got := dialCount.Load(); got != 1 {
+		t.Errorf("the client dialled %d times after a 401 refusal, want 1", got)
+	}
 }
 
 // TestClientReconnectsAfterGoingAway checks that a clean control-plane close
-// (1001, a backend restart) is followed by a reconnect, that the disconnect
-// callbacks run, and that the second connection serves frames again.
+// (1001, a backend restart) is followed by exactly one reconnect, that the
+// second connection opens with its own hello, that the disconnect callbacks run,
+// and that the second connection serves frames again.
 func TestClientReconnectsAfterGoingAway(t *testing.T) {
-	var connections atomic.Int32
+	var dialCount atomic.Int32
 	secondReqHandled := make(chan struct{}, 1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -442,19 +510,20 @@ func TestClientReconnectsAfterGoingAway(t *testing.T) {
 			return
 		}
 		defer func() { _ = ws.Close() }()
-		n := connections.Add(1)
+		n := dialCount.Add(1)
 
-		_ = ws.SetReadDeadline(time.Now().Add(waitFor))
-		_, _, err = ws.ReadMessage() // hello
-		if err != nil {
+		// Every connection opens with a hello, the second one included.
+		hello, ok := readFrameWithin(t, ws, waitFor)
+		if !ok {
+			return
+		}
+		if hello.Type != TypeHello {
+			t.Errorf("connection %d opened with %q, want %q", n, hello.Type, TypeHello)
 			return
 		}
 		if n == 1 {
 			// The backend is shutting down: 1001 tells the agent to come back.
-			_ = ws.WriteMessage(
-				websocket.CloseMessage,
-				websocket.FormatCloseMessage(websocket.CloseGoingAway, "host restart"),
-			)
+			sendClose(ws, websocket.CloseGoingAway, "host restart") // 1001
 			return
 		}
 		if !writeFrame(t, ws, Frame{ID: "req-after-reconnect", Type: TypeRequest}) {
@@ -464,17 +533,13 @@ func TestClientReconnectsAfterGoingAway(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, _ := newTestClient(t, ClientOptions{
 		BackendURL: srv.URL,
 		HostID:     "host-1",
-		Token:      "token-abc",
-		Logger:     quietLogger(),
+		Token:      testToken,
 		MinBackoff: 5 * time.Millisecond,
 		MaxBackoff: 20 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 	var disconnects atomic.Int32
 	client.OnDisconnect(func() { disconnects.Add(1) })
 	client.On(TypeRequest, func(_ context.Context, f Frame) {
@@ -494,8 +559,8 @@ func TestClientReconnectsAfterGoingAway(t *testing.T) {
 	case <-time.After(waitFor):
 		t.Fatal("no frame arrived on the reconnected session")
 	}
-	if got := connections.Load(); got < 2 {
-		t.Errorf("the server saw %d connections, want at least 2", got)
+	if got := dialCount.Load(); got != 2 {
+		t.Errorf("the client dialled %d times for one 1001 close, want 2", got)
 	}
 	waitUntil(t, "the disconnect callback", func() bool { return disconnects.Load() >= 1 })
 
@@ -510,44 +575,43 @@ func TestClientReconnectsAfterGoingAway(t *testing.T) {
 	}
 }
 
-// TestPongTimeoutEndsTheSessionAndReconnects checks the liveness deadline: a
-// control plane that stops answering pings loses the session, the disconnect
+// TestClientPongTimeoutEndsTheSessionAndReconnects checks the liveness deadline:
+// a control plane that stops answering pings loses the session, the disconnect
 // callbacks run, and the client dials again.
-func TestPongTimeoutEndsTheSessionAndReconnects(t *testing.T) {
-	var connections atomic.Int32
+func TestClientPongTimeoutEndsTheSessionAndReconnects(t *testing.T) {
+	var dialCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := testUpgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer func() { _ = ws.Close() }()
-		connections.Add(1)
+		dialCount.Add(1)
 		// Read and discard everything: the peer never answers a ping.
 		drainUntilClosed(ws)
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, logs := newTestClient(t, ClientOptions{
 		BackendURL:   srv.URL,
 		HostID:       "host-1",
-		Token:        "token-abc",
-		Logger:       quietLogger(),
+		Token:        testToken,
 		PingInterval: 15 * time.Millisecond,
 		PongTimeout:  15 * time.Millisecond,
 		MinBackoff:   5 * time.Millisecond,
 		MaxBackoff:   10 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 	var disconnects atomic.Int32
 	client.OnDisconnect(func() { disconnects.Add(1) })
 
 	cancel, connectDone := startConnect(client)
 	defer cancel()
 
-	waitUntil(t, "a second connection after the pong timeout", func() bool { return connections.Load() >= 2 })
+	waitUntil(t, "a second connection after the pong timeout", func() bool { return dialCount.Load() >= 2 })
 	waitUntil(t, "the disconnect callback", func() bool { return disconnects.Load() >= 1 })
+	// The deadline that ended the session is named in the log, so an operator
+	// reads a missed pong rather than a bare socket error.
+	logs.waitForLine(t, "no pong within the pong timeout")
 
 	_ = client.Close()
 	select {
@@ -557,10 +621,11 @@ func TestPongTimeoutEndsTheSessionAndReconnects(t *testing.T) {
 	}
 }
 
-// TestMalformedFrameIsSkipped checks that a frame which fails to decode is
-// logged and refused without dropping the session: the next valid frame still
-// reaches its handler.
-func TestMalformedFrameIsSkipped(t *testing.T) {
+// TestClientMalformedFrameIsSkipped checks client.go's contract for a frame that
+// fails to decode: it is logged beside its length and the connection continues,
+// so a newer control plane's bad frame cannot drop every open stream. The next
+// valid frame still reaches its handler.
+func TestClientMalformedFrameIsSkipped(t *testing.T) {
 	handled := make(chan Frame, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := testUpgrader.Upgrade(w, r, nil)
@@ -586,16 +651,12 @@ func TestMalformedFrameIsSkipped(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, logs := newTestClient(t, ClientOptions{
 		BackendURL:   srv.URL,
 		HostID:       "host-1",
-		Token:        "token-abc",
-		Logger:       quietLogger(),
+		Token:        testToken,
 		PingInterval: time.Hour,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 	client.On(TypeRequest, func(_ context.Context, f Frame) {
 		select {
 		case handled <- f:
@@ -617,68 +678,83 @@ func TestMalformedFrameIsSkipped(t *testing.T) {
 	if !client.Connected() {
 		t.Error("the session ended on a malformed frame")
 	}
+	// Each refusal is logged with the frame's length and never its body: a
+	// malformed frame may be a truncated keystroke stream.
+	logs.waitForLine(t, "level=WARN", "channel frame refused")
+	if n := countLoggedLines(logs.String(), "channel frame refused"); n != 2 {
+		t.Errorf("%d refusals were logged for two malformed frames, want 2:\n%s", n, logs.String())
+	}
+	if logged := logs.String(); strings.Contains(logged, "not json at all") {
+		t.Errorf("the refused frame's body was logged:\n%s", logged)
+	}
 
 	_ = client.Close()
 	<-connectDone
 }
 
-// TestAgentFrameTypeFromThePeerEndsTheSession checks the protocol-fault path:
-// a frame whose type belongs to the agent's own vocabulary cannot have come from
-// a correct control plane, so the session ends and the client reconnects.
-func TestAgentFrameTypeFromThePeerEndsTheSession(t *testing.T) {
-	var connections atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := testUpgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer func() { _ = ws.Close() }()
-		if connections.Add(1) == 1 {
-			_ = ws.SetReadDeadline(time.Now().Add(waitFor))
-			if _, _, err := ws.ReadMessage(); err != nil { // hello
-				return
+// TestClientAgentFrameTypeFromThePeerEndsTheSession checks the protocol-fault
+// path: a frame whose type belongs to the agent's own vocabulary (hello, ping,
+// response, stream.data, stream.end, stream.error) cannot have come from a
+// correct control plane, so the session ends there and the client reconnects —
+// the mirror of the control plane closing with 1011 when the agent sends a
+// control-plane type. stream.data is the case a mis-wired peer would most
+// plausibly send, because it is the frame an operator's stream carries in the
+// other direction.
+func TestClientAgentFrameTypeFromThePeerEndsTheSession(t *testing.T) {
+	for _, typ := range []string{TypeHello, TypeStreamData} {
+		t.Run(typ, func(t *testing.T) {
+			var dialCount atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ws, err := testUpgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer func() { _ = ws.Close() }()
+				if dialCount.Add(1) == 1 {
+					_ = ws.SetReadDeadline(time.Now().Add(waitFor))
+					if _, _, err := ws.ReadMessage(); err != nil { // hello
+						return
+					}
+					if !writeFrame(t, ws, Frame{ID: NewID(), Type: typ}) {
+						return
+					}
+				}
+				drainUntilClosed(ws)
+			}))
+			defer srv.Close()
+
+			client, logs := newTestClient(t, ClientOptions{
+				BackendURL: srv.URL,
+				HostID:     "host-1",
+				Token:      testToken,
+				MinBackoff: 10 * time.Millisecond,
+				MaxBackoff: 20 * time.Millisecond,
+			})
+			var disconnects atomic.Int32
+			client.OnDisconnect(func() { disconnects.Add(1) })
+
+			cancel, connectDone := startConnect(client)
+			defer cancel()
+
+			waitUntil(t, "the reconnect after the protocol fault", func() bool { return dialCount.Load() >= 2 })
+			if disconnects.Load() < 1 {
+				t.Error("the disconnect callback did not run for the protocol fault")
 			}
-			if !writeFrame(t, ws, Frame{ID: NewID(), Type: TypeHello}) {
-				return
+			logs.waitForLine(t, "protocol fault", typ)
+
+			_ = client.Close()
+			select {
+			case <-connectDone:
+			case <-time.After(waitFor):
+				t.Fatal("Connect did not return after Close")
 			}
-		}
-		drainUntilClosed(ws)
-	}))
-	defer srv.Close()
-
-	client, err := NewClient(ClientOptions{
-		BackendURL: srv.URL,
-		HostID:     "host-1",
-		Token:      "token-abc",
-		Logger:     quietLogger(),
-		MinBackoff: 10 * time.Millisecond,
-		MaxBackoff: 20 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	var disconnects atomic.Int32
-	client.OnDisconnect(func() { disconnects.Add(1) })
-
-	cancel, connectDone := startConnect(client)
-	defer cancel()
-
-	waitUntil(t, "the reconnect after the protocol fault", func() bool { return connections.Load() >= 2 })
-	if disconnects.Load() < 1 {
-		t.Error("the disconnect callback did not run for the protocol fault")
-	}
-
-	_ = client.Close()
-	select {
-	case <-connectDone:
-	case <-time.After(waitFor):
-		t.Fatal("Connect did not return after Close")
+		})
 	}
 }
 
-// TestSendWithoutAConnectionFails checks ErrNotConnected: a stream cannot queue
-// frames for a socket that does not exist.
-func TestSendWithoutAConnectionFails(t *testing.T) {
+// TestClientSendWithoutAConnectionFails checks ErrNotConnected: a stream cannot
+// queue frames for a socket that does not exist.
+func TestClientSendWithoutAConnectionFails(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		BackendURL: "http://127.0.0.1:1",
 		HostID:     "host-1",
@@ -701,8 +777,8 @@ func TestSendWithoutAConnectionFails(t *testing.T) {
 	}
 }
 
-// TestOversizedFrameIsRefused checks the 256 KiB bound on the write path.
-func TestOversizedFrameIsRefused(t *testing.T) {
+// TestClientOversizedFrameIsRefused checks the 256 KiB bound on the write path.
+func TestClientOversizedFrameIsRefused(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := testUpgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -713,16 +789,12 @@ func TestOversizedFrameIsRefused(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, _ := newTestClient(t, ClientOptions{
 		BackendURL:   srv.URL,
 		HostID:       "host-1",
-		Token:        "token-abc",
-		Logger:       quietLogger(),
+		Token:        testToken,
 		PingInterval: time.Hour,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 	cancel, connectDone := startConnect(client)
 	defer cancel()
 	waitUntil(t, "the connection", client.Connected)
@@ -823,9 +895,9 @@ func TestNewClientValidatesOptions(t *testing.T) {
 	}
 }
 
-// TestTimingDefaultsAreApplied checks the defaults the liveness and backoff
+// TestClientTimingDefaultsAreApplied checks the defaults the liveness and backoff
 // numbers take, including the floor that keeps a tiny backoff from busy-looping.
-func TestTimingDefaultsAreApplied(t *testing.T) {
+func TestClientTimingDefaultsAreApplied(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		BackendURL: "https://fleetview.example.com",
 		HostID:     "h",
@@ -868,14 +940,22 @@ func TestTimingDefaultsAreApplied(t *testing.T) {
 	}
 }
 
-// TestConcurrentSendsAreSerialised checks that many goroutines sending at once
-// never corrupt a frame on the wire: gorilla allows one writer at a time and the
-// session's write lock is what guarantees it.
-func TestConcurrentSendsAreSerialised(t *testing.T) {
-	const senders = 8
-	const perSender = 8
+// TestClientConcurrentSendsAreSerialised checks that twenty goroutines sending at
+// once never corrupt a frame on the wire: gorilla allows one writer at a time,
+// and the session's write lock is what guarantees it. Each frame carries a
+// kilobyte of payload, so a partial or interleaved write shows up as a message
+// that does not decode rather than fitting into one small write by luck.
+func TestClientConcurrentSendsAreSerialised(t *testing.T) {
+	const senders = 20
+	const perSender = 4
+	const want = senders * perSender
 
-	received := make(chan Frame, senders*perSender)
+	payload, err := json.Marshal(map[string]string{"padding": strings.Repeat("p", 1024)})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	received := make(chan Frame, want)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := testUpgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -890,7 +970,7 @@ func TestConcurrentSendsAreSerialised(t *testing.T) {
 			}
 			f, err := Decode(raw)
 			if err != nil {
-				t.Errorf("frame corrupted on the wire: %v", err)
+				t.Errorf("frame corrupted on the wire after %d intact frames: %v", len(received), err)
 				return
 			}
 			received <- f
@@ -898,16 +978,12 @@ func TestConcurrentSendsAreSerialised(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, _ := newTestClient(t, ClientOptions{
 		BackendURL:   srv.URL,
 		HostID:       "host-1",
-		Token:        "token-abc",
-		Logger:       quietLogger(),
+		Token:        testToken,
 		PingInterval: time.Hour,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 	cancel, connectDone := startConnect(client)
 	defer cancel()
 	waitUntil(t, "the connection", client.Connected)
@@ -918,7 +994,8 @@ func TestConcurrentSendsAreSerialised(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < perSender; j++ {
-				if err := client.Send(Frame{ID: NewID(), Type: TypePing}); err != nil {
+				frame := Frame{ID: NewID(), Type: TypePing, Payload: payload}
+				if err := client.Send(frame); err != nil {
 					t.Errorf("concurrent Send: %v", err)
 					return
 				}
@@ -929,33 +1006,40 @@ func TestConcurrentSendsAreSerialised(t *testing.T) {
 
 	deadline := time.After(waitFor)
 	seen := 0
-	for seen < senders*perSender {
+	for seen < want {
 		select {
 		case f := <-received:
 			if f.Type == TypeHello {
 				continue // the session's own opening frame
 			}
-			if f.Type != TypePing || f.ID == "" {
-				t.Fatalf("unexpected frame on the wire: %+v", f)
+			if f.Type != TypePing || f.ID == "" || string(f.Payload) != string(payload) {
+				t.Fatalf("unexpected frame on the wire: type=%s id=%s payload=%d bytes",
+					f.Type, f.ID, len(f.Payload))
 			}
 			seen++
 		case <-deadline:
-			t.Fatalf("only %d of %d frames arrived", seen, senders*perSender)
+			t.Fatalf("only %d of %d frames arrived intact", seen, want)
 		}
+	}
+	if extra := len(received); extra != 0 {
+		t.Errorf("%d frames beyond the %d sent arrived on the wire", extra, want)
 	}
 
 	_ = client.Close()
 	<-connectDone
 }
 
-// TestContextCancellationEndsTheSession checks that cancelling the context of a
-// running Connect ends the live socket and returns context.Canceled: the reader
-// blocks in ReadMessage, which cannot watch a context, so a supervisor that
-// cancels instead of calling Close must not leave Connect parked on a socket
-// that will never speak again.
-func TestContextCancellationEndsTheSession(t *testing.T) {
+// TestClientContextCancellationEndsTheSession checks that cancelling the context
+// of a running Connect ends the live socket and returns an error wrapping
+// context.Canceled: the reader blocks in ReadMessage, which cannot watch a
+// context, so a supervisor that cancels instead of calling Close must not leave
+// Connect parked on a socket that will never speak again — and must not dial
+// again afterwards.
+func TestClientContextCancellationEndsTheSession(t *testing.T) {
+	var dialCount atomic.Int32
 	closed := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dialCount.Add(1)
 		ws, err := testUpgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -966,16 +1050,12 @@ func TestContextCancellationEndsTheSession(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, _ := newTestClient(t, ClientOptions{
 		BackendURL:   srv.URL,
 		HostID:       "host-1",
-		Token:        "token-abc",
-		Logger:       quietLogger(),
+		Token:        testToken,
 		PingInterval: time.Hour,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 
 	cancel, connectDone := startConnect(client)
 	waitUntil(t, "the connection", client.Connected)
@@ -997,16 +1077,20 @@ func TestContextCancellationEndsTheSession(t *testing.T) {
 	if client.Connected() {
 		t.Error("Connected reports a live session after the context was cancelled")
 	}
+	time.Sleep(noRetryWindow)
+	if got := dialCount.Load(); got != 1 {
+		t.Errorf("the client dialled %d times around one cancelled context, want 1", got)
+	}
 }
 
-// TestProtocolErrorCloseIsRetriedOnceAndStops checks the 1011 rule: the control
-// plane reporting a protocol error means a bug rather than weather, so the
-// client reconnects once on a fresh socket and then stops with ErrProtocolFault
-// instead of dialling on into a storm that cannot succeed.
-func TestProtocolErrorCloseIsRetriedOnceAndStops(t *testing.T) {
-	var attempts atomic.Int32
+// TestClientProtocolErrorCloseIsRetriedOnceAndStops checks the 1011 rule: the
+// control plane reporting a protocol error means a bug rather than weather, so
+// the client reconnects once on a fresh socket and then stops with
+// ErrProtocolFault instead of dialling on into a storm that cannot succeed.
+func TestClientProtocolErrorCloseIsRetriedOnceAndStops(t *testing.T) {
+	var dialCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts.Add(1)
+		dialCount.Add(1)
 		ws, err := testUpgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -1016,26 +1100,19 @@ func TestProtocolErrorCloseIsRetriedOnceAndStops(t *testing.T) {
 		if _, _, err := ws.ReadMessage(); err != nil { // hello
 			return
 		}
-		_ = ws.WriteMessage(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "protocol error"),
-		)
+		sendClose(ws, websocket.CloseInternalServerErr, "protocol error") // 1011
 		_ = ws.Close()
 	}))
 	defer srv.Close()
 
-	client, err := NewClient(ClientOptions{
+	client, logs := newTestClient(t, ClientOptions{
 		BackendURL:   srv.URL,
 		HostID:       "host-1",
-		Token:        "token-abc",
-		Logger:       quietLogger(),
+		Token:        testToken,
 		MinBackoff:   2 * time.Millisecond,
 		MaxBackoff:   5 * time.Millisecond,
 		PingInterval: time.Hour,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 
 	_, connectDone := startConnect(client)
 	select {
@@ -1046,16 +1123,24 @@ func TestProtocolErrorCloseIsRetriedOnceAndStops(t *testing.T) {
 	case <-time.After(waitFor):
 		t.Fatal("Connect did not stop after a repeated 1011 close")
 	}
-	if got := attempts.Load(); got != 2 {
+	if got := dialCount.Load(); got != 2 {
 		t.Errorf("the client dialled %d times after repeated protocol errors, want 2", got)
+	}
+	// The stop is logged with the host id: an agent that has given up on the
+	// control channel has to say so where an operator will read it.
+	logs.waitForLine(t, "level=ERROR", "host_id=host-1", "repeated protocol error")
+
+	time.Sleep(noRetryWindow)
+	if got := dialCount.Load(); got != 2 {
+		t.Errorf("a third dial happened after Connect returned: dialled %d times, want 2", got)
 	}
 }
 
-// TestInjectedBackoffDrivesTheReconnectDelay checks that a supplied
+// TestClientInjectedBackoffDrivesTheReconnectDelay checks that a supplied
 // reporter.Backoff is the retry policy the reconnect loop draws from: its
 // bounds win over MinBackoff and MaxBackoff, which here would hold every retry
 // back for an hour.
-func TestInjectedBackoffDrivesTheReconnectDelay(t *testing.T) {
+func TestClientInjectedBackoffDrivesTheReconnectDelay(t *testing.T) {
 	dials := make(chan struct{}, 8)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		select {
@@ -1071,18 +1156,14 @@ func TestInjectedBackoffDrivesTheReconnectDelay(t *testing.T) {
 	policy.Min = 5 * time.Millisecond
 	policy.Max = 20 * time.Millisecond
 
-	client, err := NewClient(ClientOptions{
+	client, _ := newTestClient(t, ClientOptions{
 		BackendURL: srv.URL,
 		HostID:     "host-1",
-		Token:      "token-abc",
-		Logger:     quietLogger(),
+		Token:      testToken,
 		Backoff:    policy,
 		MinBackoff: time.Hour,
 		MaxBackoff: time.Hour,
 	})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
 
 	cancel, connectDone := startConnect(client)
 	defer cancel()
@@ -1099,5 +1180,143 @@ func TestInjectedBackoffDrivesTheReconnectDelay(t *testing.T) {
 	case <-connectDone:
 	case <-time.After(waitFor):
 		t.Fatal("Connect did not return after Close")
+	}
+}
+
+// TestClientDialUsesWSSForAnHTTPSBackend checks the scheme translation at the
+// wire: an https backend origin dials wss, not ws. The handshake is the proof —
+// a ws:// dial sends a plaintext upgrade request to a TLS listener and never
+// completes, so a session that opens against httptest's TLS server can only have
+// been opened over wss. This is the production shape; the local stack's http
+// origin, which dials ws, is what every other case in this file exercises.
+func TestClientDialUsesWSSForAnHTTPSBackend(t *testing.T) {
+	type handshake struct {
+		path string
+		tls  bool
+		auth string
+	}
+	seen := make(chan handshake, 1)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := testUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.Close() }()
+		hello, ok := readFrameWithin(t, ws, waitFor)
+		if !ok {
+			return
+		}
+		if hello.Type != TypeHello {
+			t.Errorf("first frame = %q, want %q", hello.Type, TypeHello)
+			return
+		}
+		select {
+		case seen <- handshake{
+			path: r.URL.Path,
+			tls:  r.TLS != nil,
+			auth: r.Header.Get(authorizationHeader),
+		}:
+		default:
+		}
+		drainUntilClosed(ws)
+	}))
+	defer srv.Close()
+
+	client, _ := newTestClient(t, ClientOptions{
+		BackendURL:   srv.URL, // httptest's TLS server reports an https:// origin
+		HostID:       "host-1",
+		Token:        testToken,
+		PingInterval: time.Hour,
+		Dialer:       &websocket.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		MinBackoff:   5 * time.Millisecond,
+		MaxBackoff:   20 * time.Millisecond,
+	})
+	want := "wss://" + strings.TrimPrefix(srv.URL, "https://") + controlChannelPath
+	if got := client.URL(); got != want {
+		t.Errorf("URL() = %q, want %q", got, want)
+	}
+
+	cancel, connectDone := startConnect(client)
+	defer cancel()
+
+	select {
+	case got := <-seen:
+		if !got.tls {
+			t.Error("the upgrade arrived without TLS: the client dialled ws at an https origin")
+		}
+		if got.path != controlChannelPath {
+			t.Errorf("upgrade path = %q, want %q", got.path, controlChannelPath)
+		}
+		if got.auth != "Bearer "+testToken {
+			t.Errorf("Authorization = %q, want the bearer token", got.auth)
+		}
+	case <-time.After(waitFor):
+		t.Fatal("the client never completed a wss handshake")
+	}
+	if !client.Connected() {
+		t.Error("Connected is false after a completed wss handshake")
+	}
+
+	_ = client.Close()
+	select {
+	case err := <-connectDone:
+		if err != nil {
+			t.Errorf("Connect after Close = %v, want nil", err)
+		}
+	case <-time.After(waitFor):
+		t.Fatal("Connect did not return after Close")
+	}
+}
+
+// TestClientNeverLogsTheToken drives a whole session — the upgrade, the connect
+// line, a frame the client refuses, a reconnect after a peer close — and asserts
+// no logged line carries the token. The upgrade headers hold the credential, so
+// a debug line that dumped the handshake would put it in the agent's log, which
+// an operator pastes into a ticket.
+func TestClientNeverLogsTheToken(t *testing.T) {
+	const token = "fv-agent-secret-token-3b7e9d2c"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := testUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.Close() }()
+		if _, ok := readFrameWithin(t, ws, waitFor); !ok { // hello
+			return
+		}
+		// A frame the client refuses, then a close the client reconnects after:
+		// both produce logs, so a silent logger cannot make the check vacuous.
+		_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":`))
+		sendClose(ws, websocket.CloseGoingAway, "host restart") // 1001
+		_ = ws.Close()
+	}))
+	defer srv.Close()
+
+	client, logs := newTestClient(t, ClientOptions{
+		BackendURL: srv.URL,
+		HostID:     "host-1",
+		Token:      token,
+		MinBackoff: 50 * time.Millisecond,
+		MaxBackoff: 100 * time.Millisecond,
+	})
+
+	cancel, connectDone := startConnect(client)
+	defer cancel()
+
+	logs.waitForLine(t, "level=INFO", "agent channel connected")
+	logs.waitForLine(t, "level=WARN", "channel frame refused")
+	if logged := logs.String(); strings.Contains(logged, token) {
+		t.Errorf("the agent token was logged; the log held:\n%s", logged)
+	}
+
+	_ = client.Close()
+	select {
+	case <-connectDone:
+	case <-time.After(waitFor):
+		t.Fatal("Connect did not return after Close")
+	}
+	if logged := logs.String(); strings.Contains(logged, token) {
+		t.Errorf("the agent token was logged; the log held:\n%s", logged)
 	}
 }

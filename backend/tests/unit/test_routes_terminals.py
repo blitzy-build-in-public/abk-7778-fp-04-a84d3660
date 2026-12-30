@@ -32,7 +32,10 @@ What the suite pins:
   relay, an idle or expired session is closed over the socket by the watchdog, and
   ``close_terminal`` is called once with the reason for every session that ran.
 * **Log hygiene.** No log record, and nothing sent to the browser, carries the ticket
-  value, the operator's keystrokes or the PTY's output.
+  value, the operator's keystrokes or the PTY's output; a refused handshake is a debug
+  record carrying the socket's path, close code and reason, never an INFO line, and a
+  rejected frame is a debug record carrying the session id, the error's ``loc`` and its
+  ``frame_type``.
 """
 
 from __future__ import annotations
@@ -793,8 +796,18 @@ async def test_a_ticket_bound_to_another_session_is_refused_with_4403(
     assert close["reason"] == "ticket is not bound to this session"
     assert stray.value not in json.dumps(peer.sent)
     assert stray.value not in caplog.text
-    assert "terminal socket refused" in caplog.text
-    assert f"path=/api/v1/terminals/{live.session_id}" in caplog.text
+    refused = [
+        record for record in caplog.records if record.getMessage() == "terminal socket refused"
+    ]
+    assert refused, "the refusal is logged as its own record"
+    # A refused handshake is caller-driven and nothing rate-limits socket connects, so
+    # the record is written at debug: an INFO record per refusal would let an
+    # unauthenticated client drive unbounded log volume.
+    assert all(record.levelno == logging.DEBUG for record in refused)
+    assert getattr(refused[0], "path", None) == f"/api/v1/terminals/{live.session_id}"
+    assert getattr(refused[0], "close_code", None) == 4403
+    assert getattr(refused[0], "reason", None) == "ticket is not bound to this session"
+    assert stray.value not in str(refused[0].__dict__)
     assert closed_sessions == []
     assert actions.session(live.session_id).session_id == live.session_id
 
@@ -1261,6 +1274,16 @@ async def test_an_invalid_browser_frame_is_ignored_and_its_text_is_never_logged(
     assert all(TYPED_TEXT not in str(record.__dict__) for record in caplog.records)
     assert TYPED_TEXT not in json.dumps(peer.sent)
     assert any("terminal frame rejected" in record.getMessage() for record in caplog.records)
+    rejected = [
+        record for record in caplog.records if record.getMessage() == "terminal frame rejected"
+    ]
+    assert rejected[0].levelno == logging.DEBUG
+    assert getattr(rejected[0], "session_id", None) == live.session_id
+    # ``frame_type`` carries the first pydantic error's ``type``; this frame is refused by
+    # the model validator, which reports the error type ``value_error``. Neither it nor
+    # ``loc`` carries any of the frame's text.
+    assert getattr(rejected[0], "frame_type", None) == "value_error"
+    assert TYPED_TEXT not in str(rejected[0].__dict__)
 
 
 async def test_a_binary_browser_frame_is_ignored_and_the_relay_keeps_running(
@@ -1305,6 +1328,12 @@ async def test_a_binary_browser_frame_is_ignored_and_the_relay_keeps_running(
     assert "binary frame bytes" not in json.dumps(peer.sent)
     assert "terminal relay task failed" not in caplog.text
     assert any("terminal frame rejected" in record.getMessage() for record in caplog.records)
+    rejected = [
+        record for record in caplog.records if record.getMessage() == "terminal frame rejected"
+    ]
+    assert getattr(rejected[0], "session_id", None) == live.session_id
+    assert getattr(rejected[0], "frame_type", None) == "binary"
+    assert getattr(rejected[0], "loc", "unset") is None
 
 
 async def test_no_log_record_carries_the_ticket_the_typing_or_the_output(
@@ -1352,3 +1381,29 @@ async def test_no_log_record_carries_the_ticket_the_typing_or_the_output(
         assert OUTPUT_TEXT not in dumped
     assert ticket_value not in json.dumps(peer.sent)
     assert TYPED_TEXT not in json.dumps(peer.sent)
+
+
+async def test_a_relay_task_that_raised_is_logged_with_its_session_and_class(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A task that raised is logged as structured session id and exception class alone."""
+    payload = "pty payload that must never be logged"
+
+    async def _explode() -> routes_terminals._Ending:
+        raise RuntimeError(payload)
+
+    task = asyncio.create_task(_explode())
+    done, _pending = await asyncio.wait({task})
+
+    with caplog.at_level(logging.WARNING, logger="app.api.routes_terminals"):
+        ending = routes_terminals._settle_ending(done, "01SESSION0000000000000000000A")
+
+    assert ending.code == 1011
+    assert ending.reason == "agent_error"
+    records = [
+        record for record in caplog.records if record.getMessage() == "terminal relay task failed"
+    ]
+    assert len(records) == 1
+    assert getattr(records[0], "session_id", None) == "01SESSION0000000000000000000A"
+    assert getattr(records[0], "error", None) == "RuntimeError"
+    assert payload not in caplog.text

@@ -20,7 +20,8 @@ The module owns every body that hands out a credential or opens a dashboard sock
   reserved-domain bootstrap administrator of the local stack.
 * **The subscription message.** ``SubscribeMessage`` admits ``subscribe``, ``unsubscribe`` and
   ``ping``, refuses every other action and any unknown key, refuses a ping that names topics,
-  and accepts an empty subscribe or unsubscribe list as a no-op.
+  accepts an empty subscribe or unsubscribe list as a no-op, and bounds ``topics`` at
+  ``MAX_TOPICS`` so an oversized frame fails at message validation instead of in the hub.
 
 Two vocabularies are restated inside the module because the schemas sit below ``app.security``
 in the import graph: the ticket surface enum and the Docker container-id grammar. The drift
@@ -39,6 +40,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.schemas.auth import (
+    MAX_TOPICS,
     LoginRequest,
     MeResponse,
     StreamEnvelope,
@@ -923,3 +925,33 @@ def test_topics_must_be_a_list_of_strings(
         SubscribeMessage.model_validate({"action": "subscribe", "topics": topics})
 
     assert _error_shape(excinfo) == [expected_error]
+
+
+@pytest.mark.parametrize("action", ["subscribe", "unsubscribe"])
+def test_a_subscription_at_the_topic_cap_is_accepted(action: str) -> None:
+    """``MAX_TOPICS`` topics is inside the 50-topic connection cap and round-trips."""
+    topics = ["fleet", "alerts", *[f"deploy:{index}" for index in range(MAX_TOPICS - 2)]]
+
+    message = SubscribeMessage.model_validate({"action": action, "topics": topics})
+
+    assert len(topics) == MAX_TOPICS
+    assert message.action == action
+    assert message.topics == topics
+    assert message.model_dump() == {"action": action, "topics": topics}
+    assert json.loads(message.model_dump_json()) == {"action": action, "topics": topics}
+
+
+@pytest.mark.parametrize("action", ["subscribe", "unsubscribe"])
+def test_a_subscription_past_the_topic_cap_is_refused(action: str) -> None:
+    """One topic past ``MAX_TOPICS`` is refused at message validation, before the hub.
+
+    The hub's own cumulative cap still refuses a connection that crosses 50 topics over
+    several messages; a single frame naming more than that never reaches it.
+    """
+    topics = ["fleet", "alerts", *[f"deploy:{index}" for index in range(MAX_TOPICS - 1)]]
+
+    with pytest.raises(ValidationError) as excinfo:
+        SubscribeMessage.model_validate({"action": action, "topics": topics})
+
+    assert len(topics) == MAX_TOPICS + 1
+    assert _error_shape(excinfo) == [("too_long", ("topics",))]

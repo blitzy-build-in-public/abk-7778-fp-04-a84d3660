@@ -48,8 +48,9 @@ Both refusals happen before the handshake is accepted, through this module's own
 documented code. A close sent while the socket is still connecting is the server
 refusing the upgrade, which uvicorn answers with HTTP ``403`` that a browser reports as
 ``1006``, and a second close frame is rejected by the ASGI server. ``?ticket=`` is never
-logged: the refusal log line names the socket's path only, and a path carries no query
-string.
+logged: the refusal record's ``path`` field names the socket's path only, and a path
+carries no query string. That record is written at debug, because a refused handshake is
+caller-driven and nothing rate-limits socket connects.
 
 The frame contract
 ------------------
@@ -80,11 +81,11 @@ What is never logged or stored
 ------------------------------
 What the operator types is never logged, never stored and never returned: the input
 frame's ``data`` goes only to ``pty.input`` on the session's own stream (plan 0.4.3),
-a rejected inbound frame is logged at debug with the session id and the first error's
-``loc`` and ``type`` alone — never the frame text or pydantic's message, which carries
-``input_value`` — and the ticket value appears only in the session-creation response
-that minted it. The same holds for the agent's PTY output: frames are relayed and never
-echoed into a log line.
+a rejected inbound frame is logged at debug with the structured ``session_id``, ``loc``
+and ``frame_type`` fields alone — never the frame text or pydantic's message, which
+carries ``input_value`` — and the ticket value appears only in the session-creation
+response that minted it. The same holds for the agent's PTY output: frames are relayed
+and never echoed into a log line.
 
 One recorded divergence: browser ``pause`` and ``resume`` are relay-side flow control
 ----------------------------------------------------------------------------------------
@@ -297,14 +298,17 @@ async def _refuse(websocket: WebSocket, code: int, reason: str) -> NoReturn:
     ``4403`` plan 0.7.3 documents, and a manual close after the accept would make the
     middleware send a second one, which the ASGI server rejects with ``RuntimeError``.
 
-    Only the socket's path is logged, never its query string, and ``reason`` is fixed
-    text written in this module — never a ticket, a cookie or a header.
+    The record is written at debug, not info: a refused handshake is caller-driven and an
+    unauthenticated client can open connections at will — the ten-a-minute limit covers
+    ticket minting, not socket connects — so an info record per refusal would let that
+    client drive unbounded log volume. Its structured fields are ``path`` (the socket's
+    path only, never its query string, which carries ``?ticket=``), ``close_code`` and
+    ``reason``, the last being fixed text written in this module: never a ticket, a
+    cookie or a header.
     """
-    logger.info(
-        "terminal socket refused: path=%s code=%d reason=%s",
-        websocket.url.path,
-        code,
-        reason,
+    logger.debug(
+        "terminal socket refused",
+        extra={"path": websocket.url.path, "close_code": code, "reason": reason},
     )
     if websocket.client_state is WebSocketState.CONNECTING:
         await websocket.accept()
@@ -386,8 +390,9 @@ async def _pump_agent(
     registry drops and counts the oldest frames instead of this process buffering them.
     A ``stream.data`` frame whose ``data`` is not text is ignored; a frame without a
     ``seq`` takes a local monotonic counter seeded from the last sequence number the
-    agent sent. Only the session id and the error code are logged: what the PTY printed
-    never reaches a log line.
+    agent sent. Only the session id and the error code are logged, as the structured
+    ``session_id`` and ``error_code`` fields: what the PTY printed never reaches a log
+    line.
     """
     last_seq = 0
     while True:
@@ -397,9 +402,8 @@ async def _pump_agent(
             frame = await term.stream.recv()
         except AppError as error:
             logger.warning(
-                "terminal session %s: agent stream failed: code=%s",
-                session_id,
-                error.code.value,
+                "agent stream failed",
+                extra={"session_id": session_id, "error_code": error.code.value},
             )
             if error.code is ErrorCode.agent_offline:
                 return _Ending(
@@ -430,10 +434,11 @@ async def _pump_browser(
 ) -> _Ending:
     """Relay the browser's frames to the session's PTY until it closes or disconnects.
 
-    A frame that fails validation is ignored: it is logged at debug with the session id
-    and the first error's ``loc`` and ``type`` only, never the frame text or pydantic's
-    ``str()`` — which carries ``input_value``, the operator's keystrokes. A binary frame
-    is ignored the same way, logged as a rejected frame of type ``binary`` with none of
+    A frame that fails validation is ignored: it is logged at debug with the structured
+    ``session_id``, ``loc`` and ``frame_type`` fields only — ``frame_type`` carrying the
+    first pydantic error's ``type`` — never the frame text or pydantic's ``str()``,
+    which carries ``input_value``, the operator's keystrokes. A binary frame is ignored
+    the same way, logged as a rejected frame with ``frame_type`` ``binary`` and none of
     its bytes. ``data`` travels only to :func:`app.services.actions.terminal_input`,
     which hands it to the PTY's stdin. ``pause`` and ``resume`` are this relay's own
     flow control (see the module docstring), and a ``close`` frame ends the session as
@@ -452,10 +457,8 @@ async def _pump_browser(
             # about. A non-text frame is one more message this surface does not accept,
             # so it is dropped like a malformed text frame and the relay continues.
             logger.debug(
-                "terminal frame rejected: session_id=%s loc=%s type=%s",
-                session_id,
-                None,
-                "binary",
+                "terminal frame rejected",
+                extra={"session_id": session_id, "loc": None, "frame_type": "binary"},
             )
             continue
         try:
@@ -469,10 +472,8 @@ async def _pump_browser(
                     loc = issues[0].get("loc")
                     kind = str(issues[0].get("type"))
             logger.debug(
-                "terminal frame rejected: session_id=%s loc=%s type=%s",
-                session_id,
-                loc,
-                kind,
+                "terminal frame rejected",
+                extra={"session_id": session_id, "loc": loc, "frame_type": kind},
             )
             continue
         actions.touch(session_id)
@@ -500,12 +501,12 @@ def _control_failure(session_id: str, error: AppError) -> _Ending:
     The only failures ``terminal_input`` and ``terminal_resize`` raise for a live
     session are a closed stream or a dropped connection, so the browser is told the host
     went away and the audit row says ``host_restarted``. The session id and the error
-    code are logged; the frame's content never is.
+    code are logged as the structured ``session_id`` and ``error_code`` fields; the
+    frame's content never is.
     """
     logger.warning(
-        "terminal session %s: control frame failed: code=%s",
-        session_id,
-        error.code.value,
+        "control frame failed",
+        extra={"session_id": session_id, "error_code": error.code.value},
     )
     return _Ending(_closed_frame("host_restarted"), _CLOSE_HOST_RESTART, "host_restarted")
 
@@ -539,9 +540,10 @@ async def _watchdog(session_id: str) -> _Ending:
 def _settle_ending(done: set[asyncio.Task[_Ending]], session_id: str) -> _Ending:
     """Return the ending of the finished relay task, blaming the agent on a failure.
 
-    A task that raised is logged by exception class alone — a traceback text could carry
-    a payload — and the socket is closed ``agent_error`` at ``1011``, the outcome plan
-    0.7.3 gives a relay the browser can do nothing about.
+    A task that raised is logged with the structured ``session_id`` and ``error`` fields,
+    ``error`` holding the exception class alone — a traceback text could carry a payload
+    — and the socket is closed ``agent_error`` at ``1011``, the outcome plan 0.7.3 gives
+    a relay the browser can do nothing about.
     """
     ending: _Ending | None = None
     for task in done:
@@ -550,9 +552,8 @@ def _settle_ending(done: set[asyncio.Task[_Ending]], session_id: str) -> _Ending
         failure = task.exception()
         if failure is not None:
             logger.warning(
-                "terminal relay task failed: session_id=%s error=%s",
-                session_id,
-                type(failure).__name__,
+                "terminal relay task failed",
+                extra={"session_id": session_id, "error": type(failure).__name__},
             )
             continue
         if ending is None:

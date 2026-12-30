@@ -466,18 +466,12 @@ function finiteOrNull(value: unknown): number | null {
  *
  * `AlertInstance` (api/types.ts) names it `value`, which the control plane fills
  * from `alert_rule_state.last_value` and sends as `null` when the instance was
- * resolved and that state row has since moved on; `last_value` is accepted as
- * well so the cell reads whichever of the two names the payload carries.
+ * resolved and that state row has since moved on. `value` is the only member
+ * the API declares for it, so a payload carrying the number under any other
+ * name reads as `null` here and renders the em dash, leaving the drift visible.
  */
 function readObservedValue(instance: AlertInstance): number | null {
-  const declared = finiteOrNull(instance.value);
-  if (declared !== null) {
-    return declared;
-  }
-  if ('last_value' in instance) {
-    return finiteOrNull(instance.last_value);
-  }
-  return null;
+  return finiteOrNull(instance.value);
 }
 
 /**

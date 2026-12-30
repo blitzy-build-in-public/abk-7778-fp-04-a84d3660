@@ -353,10 +353,8 @@ async def act_on_container(
         },
     )
     logger.info(
-        "container action answered: host_id=%s action=%s audit_id=%s",
-        host.id,
-        body.action,
-        response.audit_id,
+        "container action answered",
+        extra={"host_id": host.id, "action": body.action, "audit_id": response.audit_id},
     )
     return response
 
@@ -413,7 +411,10 @@ async def pull_host_image(
     host = await _get_host(session, id)
     pull = await actions.pull_image(session, host, body.reference, user)
     await session.commit()
-    logger.info("image pull stream opened: host_id=%s audit_id=%s", host.id, pull.audit_id)
+    logger.info(
+        "image pull stream opened",
+        extra={"host_id": host.id, "audit_id": pull.audit_id},
+    )
     return _NdjsonResponse(
         _pull_lines(pull),
         background=BackgroundTask(_complete_pull, pull),
@@ -676,7 +677,13 @@ async def _relay_container_log(
                 return _SocketOutcome(_CLOSE_NORMAL, _REASON_STREAM_ENDED, end_frame=True)
             line = _payload_line(frame.payload)
             if line is None:
-                logger.debug("container log stream frame carried no line; skipped")
+                logger.debug(
+                    "container log stream frame carried no line; skipped",
+                    extra={
+                        "audit_id": log_session.audit_id,
+                        "container_id": log_session.container_id,
+                    },
+                )
                 continue
             if not await _send_frame(websocket, _log_frame(line)):
                 return _SocketOutcome(_CLOSE_NORMAL, _REASON_CLIENT_DISCONNECTED, end_frame=False)
@@ -705,7 +712,14 @@ async def _relay_container_log(
     except (WebSocketDisconnect, WebSocketDisconnected):
         return _SocketOutcome(_CLOSE_NORMAL, _REASON_CLIENT_DISCONNECTED, end_frame=False)
     except Exception as error:
-        logger.warning("container log relay failed (%s)", type(error).__name__)
+        logger.warning(
+            "container log relay failed",
+            extra={
+                "audit_id": log_session.audit_id,
+                "container_id": log_session.container_id,
+                "error": type(error).__name__,
+            },
+        )
         return _SocketOutcome(_CLOSE_UNEXPECTED, _REASON_BACKEND_ERROR, end_frame=False)
 
 
@@ -773,7 +787,15 @@ async def stream_container_log(
             reason = outcome.reason
         if outcome.end_frame and not await _send_frame(websocket, _end_frame(outcome.reason)):
             outcome = _SocketOutcome(_CLOSE_NORMAL, outcome.reason, end_frame=False)
-        logger.info("container log stream ended: reason=%s", outcome.reason)
+        logger.info(
+            "container log stream ended",
+            extra={
+                "host_id": id,
+                "container_id": cid,
+                "reason": outcome.reason,
+                "audit_id": None if log_session is None else log_session.audit_id,
+            },
+        )
         await _close_quietly(websocket, outcome.close_code)
     except (WebSocketDisconnect, WebSocketDisconnected):
         return
@@ -785,7 +807,15 @@ async def stream_container_log(
         raise
     except Exception as error:
         reason = _REASON_BACKEND_ERROR
-        logger.warning("container log socket ended unexpectedly (%s)", type(error).__name__)
+        logger.warning(
+            "container log socket ended unexpectedly",
+            extra={
+                "host_id": id,
+                "container_id": cid,
+                "error": type(error).__name__,
+                "audit_id": None if log_session is None else log_session.audit_id,
+            },
+        )
         await _close_quietly(websocket, _CLOSE_UNEXPECTED)
     finally:
         # In a ``finally`` so the agent's stream is closed and the ``host_actions`` row

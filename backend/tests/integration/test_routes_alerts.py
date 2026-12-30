@@ -1461,3 +1461,40 @@ async def test_the_rows_the_routes_write_are_the_ones_the_schema_holds(
         assert [(row.state, row.target) for row in instances] == [("firing", "")]
         override_rows = (await session.execute(sa.select(AlertRuleOverride))).scalars().all()
         assert override_rows == []
+
+
+# -------------------------------------------------------------------- path id bounds
+
+
+@pytest.mark.parametrize("bad_id", [2**63, 0, -1])
+async def test_an_out_of_range_path_id_is_refused_as_a_validation_error(
+    database: _Database, bad_id: int
+) -> None:
+    """A path id outside the signed 64-bit range answers ``422``, never a driver ``500``.
+
+    Every id these five routes take is bound to a ``BIGINT`` column, and a value the driver
+    refuses would answer ``500 internal_error`` for a caller's typo. The bound refuses it at
+    the boundary instead, naming ``id`` in ``details["fields"]`` as any other rejected
+    parameter is named.
+    """
+    app = _build_app(database.session)
+    admin = _bearer(database, "admin")
+    operator = _bearer(database, "operator")
+    silence = {
+        "until": (datetime.now(tz=UTC) + timedelta(hours=1)).isoformat(),
+        "reason": "maintenance",
+    }
+
+    for method, path, headers, body in (
+        ("PATCH", f"/api/v1/alert-rules/{bad_id}", admin, {"threshold": 50}),
+        ("PUT", f"/api/v1/alert-rules/{bad_id}/overrides/{database.host_id}", admin, {}),
+        ("POST", f"/api/v1/alerts/{bad_id}/ack", operator, {}),
+        ("POST", f"/api/v1/alerts/{bad_id}/resolve", operator, {}),
+        ("POST", f"/api/v1/alerts/{bad_id}/silence", operator, silence),
+    ):
+        response = await _request(app, method, path, headers=headers, json_body=body)
+        assert response.status_code == 422, (method, path, response.status_code, response.text)
+        error = response.json()["error"]
+        assert error["code"] == "validation_error"
+        assert error["message"] == "the request failed validation"
+        assert "id" in error["details"]["fields"]

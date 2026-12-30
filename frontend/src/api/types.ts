@@ -490,11 +490,16 @@ export interface MetricQueryParams {
  * Containers
  * ========================================================================== */
 
-/** One published or exposed port of a container. */
+/**
+ * One published or exposed port of a container. `type` is a plain string on
+ * purpose — the backend types it as `str` so the daemon's protocol set (today
+ * `tcp`, `udp` and `sctp`) can grow without failing the whole read, and an
+ * unknown protocol renders as text.
+ */
 export interface ContainerPort {
   private_port: number;
   public_port: number | null;
-  type: 'tcp' | 'udp';
+  type: string;
   ip: string | null;
 }
 
@@ -636,15 +641,27 @@ export type LogTailFrame =
  * ========================================================================== */
 
 /**
- * Metric a rule evaluates, mirroring `backend/app/schemas/alerts.py`: the four
- * checks of plan 0.4.6 — `cpu.usage_total` (100 − usage_idle),
- * `disk.used_percent` per mount, `mem.used_percent` and `process.present`.
+ * Metric an operator rule evaluates, mirroring `backend/app/schemas/alerts.py`:
+ * the four checks of plan 0.4.6 — `cpu.usage_total` (100 − usage_idle),
+ * `disk.used_percent` per mount, `mem.used_percent` and `process.present`. No
+ * request body can carry any other value.
  */
 export type AlertMetric =
   | 'cpu.usage_total'
   | 'mem.used_percent'
   | 'disk.used_percent'
   | 'process.present';
+
+/**
+ * Metric a rule can hold as read back, mirroring the backend's
+ * `AlertRuleMetric` (`backend/app/schemas/alerts.py`): the four operator
+ * metrics plus `host.alive`, the liveness metric of the system-owned "Host
+ * down" rule that opens the synthetic host-down alert (plan 0.4.6). That rule
+ * is filtered out of `GET /alert-rules` by `alerting.list_rules` and no
+ * request may create or edit it, so it appears only as the `rule` of a
+ * host-down alert row in `GET /alerts`.
+ */
+export type AlertRuleMetric = AlertMetric | 'host.alive';
 
 /** Comparison a rule applies between the observed value and its threshold. */
 export type AlertComparison = 'gt' | 'lt' | 'absent';
@@ -686,6 +703,15 @@ export interface AlertRule {
   repeat_interval_seconds: number;
   enabled: boolean;
 }
+
+/**
+ * The rule `GET /api/v1/alerts` returns on an alert row: the same shape as
+ * `AlertRule` except its metric also admits the system-owned `host.alive` of
+ * the "Host down" rule (plan 0.4.6), which only ever travels as an alert row's
+ * `rule` and never through the operator rule endpoints
+ * (`backend/app/schemas/alerts.py`).
+ */
+export type AlertContextRule = Omit<AlertRule, 'metric'> & { metric: AlertRuleMetric };
 
 /**
  * Per-host override of a rule (`PUT /api/v1/alert-rules/{id}/overrides/{host_id}`).
@@ -745,11 +771,13 @@ export interface AlertInstance {
 
 /**
  * An alert instance with the rule and host it belongs to — the shape
- * `GET /api/v1/alerts` returns per row.
+ * `GET /api/v1/alerts` returns per row. `rule` is an `AlertContextRule`
+ * because a host-down alert carries the system-owned "Host down" rule, whose
+ * metric is `host.alive` (plan 0.4.6).
  */
 export interface AlertWithContext {
   instance: AlertInstance;
-  rule: AlertRule;
+  rule: AlertContextRule;
   host: HostSummary;
 }
 

@@ -1222,10 +1222,15 @@ async def test_stream_socket_refuses_a_host_topic_when_the_host_lookup_fails(
     assert "unit-webhook-credential" not in caplog.text
 
 
-async def test_stream_socket_skips_the_host_lookup_past_the_topic_cap(
+async def test_stream_socket_refuses_a_subscribe_frame_past_the_topic_bound(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """More unknown host ids than a connection may hold refuses without querying the table."""
+    """A frame naming more topics than ``MAX_TOPICS`` fails validation before any host lookup.
+
+    ``SubscribeMessage`` bounds ``topics`` at the 50-topic connection cap, so an oversized
+    frame is refused at parse time: no session is opened, no host is marked, the hub never
+    walks the list and the socket stays open for the next message.
+    """
     host_ids = [new_ulid() for _ in range(realtime.MAX_TOPICS + 1)]
     session = FakeSession(row=_socket_row(), host_ids=host_ids)
     app = _build_app(session)
@@ -1237,15 +1242,22 @@ async def test_stream_socket_skips_the_host_lookup_past_the_topic_cap(
                 {"action": "subscribe", "topics": [f"host:{host_id}" for host_id in host_ids]}
             )
             await _wait_until(
-                lambda: _logged(
-                    caplog, "stream subscribe refused: code=not_found message=unknown host"
-                )
+                lambda: _logged(caplog, "stream message rejected: not a valid subscription message")
             )
+            assert realtime.hub.stats()["topics_total"] == 0
+            assert socket.task is not None and not socket.task.done()
+
+            await socket.send_json({"action": "subscribe", "topics": ["fleet"]})
+            await _wait_until(lambda: realtime.hub.stats()["topics_total"] == 1)
+            assert realtime.hub.stats()["topics_total"] == 1
 
             assert socket.task is not None and not socket.task.done()
 
     assert session.lookups == []
     assert realtime.hub.stats()["topics_total"] == 0
+    assert "stream subscribe refused: code=not_found message=unknown host" not in caplog.text
+    for host_id in host_ids:
+        assert host_id not in caplog.text
 
 
 async def test_stream_socket_refuses_a_subscribe_past_the_topic_cap(

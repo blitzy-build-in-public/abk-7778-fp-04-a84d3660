@@ -63,15 +63,16 @@ Reading ``GET /api/v1/alerts``
 Errors are the uniform :class:`app.schemas.common.AppError` envelope and nothing
 else: ``404 not_found`` for an id that names no rule, host or alert, ``409
 conflict`` for a duplicate rule name and for an action on an instance already
-resolved, and ``422`` for a refused filter, body or merged rule. Service errors
-pass through unchanged; no handler catches one to rewrite it. The one thing a
-handler does catch is the unique-index violation a concurrent duplicate-name
-write raises at its commit — the path a name collides on when two requests pass
-the service's pre-check together — which becomes the same ``409`` the pre-check
-answers with, as ``app.api.routes_users`` and ``app.api.routes_hosts`` do for
-their own unique columns. No response carries a credential:
-``channel_config`` holds email recipients only, and the SMTP relay and the Slack
-webhook URL are process configuration that no model here can carry (plan 0.4.7).
+resolved, and ``422`` for a refused filter, a path id outside the signed 64-bit
+range the id columns hold, a body or a merged rule. Service errors pass through
+unchanged; no handler catches one to rewrite it. The one thing a handler does
+catch is the unique-index violation a concurrent duplicate-name write raises at
+its commit — the path a name collides on when two requests pass the service's
+pre-check together — which becomes the same ``409`` the pre-check answers with,
+as ``app.api.routes_users`` and ``app.api.routes_hosts`` do for their own unique
+columns. No response carries a credential: ``channel_config`` holds email
+recipients only, and the SMTP relay and the Slack webhook URL are process
+configuration that no model here can carry (plan 0.4.7).
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -82,7 +83,7 @@ import logging
 from datetime import datetime
 from typing import Annotated, Any, Final, get_args
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Path, Query
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -118,6 +119,14 @@ router = APIRouter(tags=["alerts"])
 # than copied: a state the schema cannot hold is also a state no filter may name.
 _ALLOWED_STATES: Final[frozenset[str]] = frozenset(get_args(AlertState))
 
+# The largest id the id columns of this feature hold: ``alert_rules.id``,
+# ``alert_rule_overrides.rule_id`` and ``alert_instances.id`` are signed 64-bit ``BIGINT``,
+# so a larger number cannot be bound for a comparison without a driver error, and an id at
+# or below zero names no row an identity column assigned. A path id outside the range is a
+# caller's mistake, so it is refused at the boundary as ``422`` rather than reaching the
+# query and answering ``500 internal_error``.
+_MAX_ID: Final[int] = 2**63 - 1
+
 # Rule statements. None of them interpolates a caller's value: a rejected filter is request
 # text, and the API never echoes one (plan 0.14.1, the allowlist rule).
 _RULE_NOT_FOUND_MESSAGE: Final[str] = "alert rule not found"
@@ -150,8 +159,8 @@ _ERROR_DESCRIPTIONS: Final[dict[int, str]] = {
         "instance is already resolved."
     ),
     422: (
-        "A query parameter or the request body failed validation. The uniform error "
-        "envelope carries the detail in `details`."
+        "A path parameter, query parameter or the request body failed validation. The "
+        "uniform error envelope carries the detail in `details`."
     ),
 }
 
@@ -339,7 +348,7 @@ async def create_alert_rule(
     responses=_error_responses(401, 403, 404, 409, 422),
 )
 async def edit_alert_rule(
-    id: int,
+    id: Annotated[int, Path(ge=1, le=_MAX_ID)],
     body: AlertRuleUpdate,
     session: SessionDep,
     _actor: AdminDep,
@@ -379,7 +388,7 @@ async def edit_alert_rule(
     responses=_error_responses(401, 403, 404, 422),
 )
 async def put_alert_rule_override(
-    id: int,
+    id: Annotated[int, Path(ge=1, le=_MAX_ID)],
     host_id: str,
     body: AlertRuleOverridePut,
     session: SessionDep,
@@ -475,7 +484,7 @@ async def list_alerts(
     responses=_error_responses(401, 403, 404, 409, 422),
 )
 async def acknowledge_alert(
-    id: int,
+    id: Annotated[int, Path(ge=1, le=_MAX_ID)],
     session: SessionDep,
     actor: OperatorDep,
     body: AlertAckRequest | None = None,
@@ -505,7 +514,7 @@ async def acknowledge_alert(
     responses=_error_responses(401, 403, 404, 409, 422),
 )
 async def resolve_alert(
-    id: int,
+    id: Annotated[int, Path(ge=1, le=_MAX_ID)],
     session: SessionDep,
     actor: OperatorDep,
     body: AlertResolveRequest | None = None,
@@ -535,7 +544,7 @@ async def resolve_alert(
     responses=_error_responses(401, 403, 404, 409, 422),
 )
 async def silence_alert(
-    id: int,
+    id: Annotated[int, Path(ge=1, le=_MAX_ID)],
     body: AlertSilenceRequest,
     session: SessionDep,
     actor: OperatorDep,

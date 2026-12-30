@@ -1,6 +1,6 @@
 /**
  * Contract tests for the dashboard wire contract in `src/api/types.ts`,
- * guarding twelve field sets against the backend models and payloads they
+ * guarding fourteen field sets against the backend models and payloads they
  * mirror (AAP §0.7.2/§0.7.3): `ApiErrorBody.details` is always an object,
  * `Incident` carries both spellings of the display host, `HostAction` keeps the
  * two NOT NULL argument columns non-null while `host_name` and `duration_ms`
@@ -31,7 +31,13 @@
  * measurement (`backend/app/services/ingest.py`), and
  * `ContainerLogFrame` carries `dropped` optional-nullable beside a nullable
  * `line` for the coalesced-frame notice of AAP 0.4.5
- * (`backend/app/schemas/containers.py`).
+ * (`backend/app/schemas/containers.py`), and `ContainerPort['type']` is the
+ * open `string` the backend declares rather than a `tcp`/`udp` union, because
+ * the daemon's protocol set can grow (`backend/app/schemas/containers.py`),
+ * and `AlertWithContext['rule']['metric']` admits the system-owned `host.alive`
+ * of the host-down rule while `AlertRule`, `AlertRuleCreateRequest` and
+ * `AlertRuleUpdateRequest` stay on the four operator metrics
+ * (`backend/app/schemas/alerts.py`).
  *
  * The assertions are type-level only, so `npm run typecheck` (`tsc --noEmit`)
  * is what checks them; the test runner executes each as a no-op.
@@ -40,8 +46,15 @@ import { describe, expectTypeOf, it } from 'vitest';
 
 import type {
   AlertInstance,
+  AlertMetric,
+  AlertRule,
+  AlertRuleCreateRequest,
+  AlertRuleMetric,
+  AlertRuleUpdateRequest,
+  AlertWithContext,
   ApiErrorBody,
   ContainerLogFrame,
+  ContainerPort,
   DeploymentStatusPayload,
   HostAction,
   HostMetricSummaryPayload,
@@ -130,5 +143,23 @@ describe('dashboard wire contract', () => {
     expectTypeOf<Extract<ContainerLogFrame, { type: 'log' }>['dropped']>().toEqualTypeOf<
       number | null | undefined
     >();
+  });
+
+  it('types ContainerPort.type as the open string the backend declares', () => {
+    expectTypeOf<ContainerPort['type']>().toEqualTypeOf<string>();
+  });
+
+  it('admits host.alive only on an alert row rule, keeping operator rules on the four metrics', () => {
+    expectTypeOf<AlertRuleMetric>().toEqualTypeOf<
+      | 'cpu.usage_total'
+      | 'mem.used_percent'
+      | 'disk.used_percent'
+      | 'process.present'
+      | 'host.alive'
+    >();
+    expectTypeOf<AlertWithContext['rule']['metric']>().toEqualTypeOf<AlertRuleMetric>();
+    expectTypeOf<AlertRule['metric']>().toEqualTypeOf<AlertMetric>();
+    expectTypeOf<AlertRuleCreateRequest['metric']>().toEqualTypeOf<AlertMetric>();
+    expectTypeOf<AlertRuleUpdateRequest['metric']>().toEqualTypeOf<AlertMetric | undefined>();
   });
 });

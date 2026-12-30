@@ -38,8 +38,9 @@ What the suite pins, and why each pin matters:
   ahead of the terminal ``end`` frame when the stream ends while paused; malformed or unknown
   client frames are ignored without closing the socket; an ``end`` frame closes ``1000``; a
   client disconnect ends the handler at once and leaves no pending task or subscription
-  behind; and an unexpected failure closes ``1011`` with a warning that names only the host
-  id, the source id and the code — never a log line's message.
+  behind; and an unexpected failure closes ``1011`` after a structured warning carrying the
+  host id, the source id and the code — plus, for an exception the handler did not raise
+  itself, its class and redacted message — while never logging a log line's message.
 """
 
 from __future__ import annotations
@@ -957,7 +958,7 @@ async def test_a_client_disconnect_ends_the_handler_and_releases_the_subscriptio
 
 
 @pytest.mark.parametrize(
-    ("failure", "code"),
+    ("failure", "code", "error_detail"),
     [
         pytest.param(
             AppError(
@@ -966,18 +967,23 @@ async def test_a_client_disconnect_ends_the_handler_and_releases_the_subscriptio
                 status_code=503,
             ),
             "storage_unavailable",
+            None,
             id="app-error",
         ),
         pytest.param(
-            RuntimeError("storage-is-unreachable"), "internal_error", id="unexpected-error"
+            RuntimeError("storage-is-unreachable"),
+            "internal_error",
+            "RuntimeError: storage-is-unreachable",
+            id="unexpected-error",
         ),
     ],
 )
-async def test_an_unexpected_failure_closes_1011_and_names_only_the_code(
+async def test_an_unexpected_failure_closes_1011_with_structured_fields(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     failure: BaseException,
     code: str,
+    error_detail: str | None,
 ) -> None:
     _install_source(monkeypatch, present=True)
 
@@ -995,14 +1001,16 @@ async def test_an_unexpected_failure_closes_1011_and_names_only_the_code(
 
     assert ws.closed == [1011]
     records = [record for record in caplog.records if record.name == "app.api.routes_logs"]
-    messages = [record.getMessage() for record in records]
-    assert any(
-        f"host_id={HOST_ID}" in message
-        and f"source_id={SOURCE_ID}" in message
-        and f"code={code}" in message
-        for message in messages
-    )
-    assert "storage-is-unreachable" not in caplog.text
+    assert len(records) == 1, "the unexpected failure is the only warning recorded"
+    failed = records[0]
+    assert failed.getMessage() == "log tail failed"
+    assert getattr(failed, "host_id", None) == HOST_ID
+    assert getattr(failed, "source_id", None) == SOURCE_ID
+    assert getattr(failed, "error_code", None) == code
+    assert getattr(failed, "error", None) == error_detail
+    if error_detail is None:
+        # An AppError's message is caller-facing prose and never reaches a record.
+        assert "storage-is-unreachable" not in caplog.text
 
 
 async def test_the_tail_never_logs_a_line_message(
@@ -1023,7 +1031,45 @@ async def test_the_tail_never_logs_a_line_message(
     assert ws.sent[0]["lines"][0]["message"] == secret_text
     records = [record for record in caplog.records if record.name == "app.api.routes_logs"]
     assert records, "the handler should record the closing summary"
-    assert f"host_id={HOST_ID}" in records[-1].getMessage()
-    assert f"source_id={SOURCE_ID}" in records[-1].getMessage()
-    assert "frames=2" in records[-1].getMessage()
+    closed = records[-1]
+    assert closed.getMessage() == "log tail closed"
+    assert getattr(closed, "host_id", None) == HOST_ID
+    assert getattr(closed, "source_id", None) == SOURCE_ID
+    assert getattr(closed, "frames", None) == 2
+    assert getattr(closed, "close_code", None) == 1000
     assert secret_text not in caplog.text
+    assert all(secret_text not in repr(record.__dict__) for record in records)
+
+
+async def test_an_unexpected_failure_logs_a_redacted_bounded_diagnostic(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _install_source(monkeypatch, present=True)
+    password = "hun" + "ter2"
+    dsn = f"postgresql://fleetview:{password}@db:5432/fleetview"
+    # A credential inside a verbose driver message: the record must mask the password
+    # and stay within the bound however much text the failure carried.
+    message = f"could not reach {dsn}: " + "x" * 2_000
+
+    async def _failing_frames(
+        host_id: str, source_id: int, **_kwargs: object
+    ) -> AsyncIterator[LogTailFrame]:
+        raise RuntimeError(message)
+        yield LogTailFrame(type="end")  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(logs, "tail_frames", _failing_frames)
+    caplog.set_level(logging.WARNING, logger="app.api.routes_logs")
+    ws = FakeWebSocket()
+
+    await routes_logs.tail_logs(ws, _ticket())
+
+    assert ws.closed == [1011]
+    records = [record for record in caplog.records if record.name == "app.api.routes_logs"]
+    assert len(records) == 1
+    detail = getattr(records[0], "error", None)
+    assert isinstance(detail, str)
+    assert detail.startswith("RuntimeError: ")
+    assert "postgresql://fleetview:***@db:5432/fleetview" in detail
+    assert password not in detail
+    assert password not in caplog.text
+    assert len(detail) <= 300

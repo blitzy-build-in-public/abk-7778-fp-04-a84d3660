@@ -618,6 +618,34 @@ describe('AlertsPage: the queue rows', () => {
     expect(silencedUntil).toHaveAttribute('datetime', '2099-01-01T00:00:00Z');
     expect(queue.getByRole('link', { name: HOST_B_NAME })).toBeInTheDocument();
   });
+
+  it('renders an em dash when the observed value arrives only under an undeclared name', async () => {
+    // `AlertInstance.value` is the only observed-value member the API declares
+    // (`backend/app/schemas/alerts.py` serialises `value` alone), so a payload
+    // that leaves `value` null and carries the number under `last_value` is
+    // contract drift: the cell renders the em dash it uses for a missing value
+    // rather than silently adopting the undeclared field (plan 0.14.1).
+    const drifted: AlertWithContext = {
+      instance: { ...FIRING_INSTANCE, value: null, last_value: 42 } as AlertInstance,
+      rule: CPU_RULE,
+      host: HOST_A,
+    };
+    mountPage({ 'GET /api/v1/alerts': () => ({ body: [drifted] }) });
+    const table = await findAlertTable();
+
+    const observedIndex = within(table)
+      .getAllByRole('columnheader')
+      .findIndex((header) => header.textContent === 'Observed value');
+    expect(observedIndex).toBeGreaterThanOrEqual(0);
+    const row = within(table).getByText(CPU_RULE.name).closest('tr');
+    if (row === null) {
+      throw new Error('The alert row did not render inside a table row');
+    }
+    const observedCell = within(row).getAllByRole('cell')[observedIndex];
+    expect(observedCell).toBeDefined();
+    expect(observedCell?.textContent).toBe('—');
+    expect(row).not.toHaveTextContent('42');
+  });
 });
 
 /* ============================================================================

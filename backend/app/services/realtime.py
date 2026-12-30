@@ -90,7 +90,7 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 from pydantic import TypeAdapter, ValidationError
 
-from app.schemas.auth import StreamEnvelope
+from app.schemas.auth import MAX_TOPICS, StreamEnvelope
 from app.schemas.common import ULID, AppError, ErrorCode, new_ulid
 from app.schemas.users import Role
 from app.settings import redact
@@ -124,11 +124,6 @@ logger = logging.getLogger(__name__)
 # of fleet traffic for a browser that stopped reading, and small enough that a
 # thousand stalled connections still cost a bounded amount of memory.
 MAX_QUEUE: Final[int] = 1000
-
-# The cap on the topics one connection may hold (plan 0.4.5, plan 0.7.3). A browser
-# watches the fleet topic, the alert topic and the handful of hosts and deployments it
-# has open, so fifty is generous while keeping one socket's fan-in bounded.
-MAX_TOPICS: Final[int] = 50
 
 TOPIC_FLEET: Final[str] = "fleet"
 TOPIC_ALERTS: Final[str] = "alerts"

@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -708,21 +709,28 @@ async def test_the_inventory_requires_authentication(database: _Database) -> Non
 # ----------------------------------------------------------------------- lifecycle actions
 
 
+def _logged(caplog: pytest.LogCaptureFixture, message: str) -> list[logging.LogRecord]:
+    """Return the router's captured records whose message is exactly ``message``."""
+    return [record for record in caplog.records if record.getMessage() == message]
+
+
 async def test_an_operator_stops_a_container_and_its_audit_row_is_committed(
     database: _Database,
     fake_registry: _FakeRegistry,
     published: list[tuple[str, str, dict[str, Any]]],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """One action answers the new state, commits its row and pushes the result."""
+    """One action answers the new state, commits its row, pushes the result and logs it."""
     app = _build_app(database.session)
 
-    response = await _request(
-        app,
-        "POST",
-        f"/api/v1/hosts/{database.host_id}/containers/{CONTAINER_A}/actions",
-        payload={"action": "stop"},
-        headers=_bearer(database.operator_id, "operator"),
-    )
+    with caplog.at_level(logging.INFO, logger="app.api.routes_containers"):
+        response = await _request(
+            app,
+            "POST",
+            f"/api/v1/hosts/{database.host_id}/containers/{CONTAINER_A}/actions",
+            payload={"action": "stop"},
+            headers=_bearer(database.operator_id, "operator"),
+        )
 
     assert response.status_code == 200
     body = response.json()
@@ -754,6 +762,12 @@ async def test_an_operator_stops_a_container_and_its_audit_row_is_committed(
             },
         )
     ]
+
+    answered = _logged(caplog, "container action answered")
+    assert len(answered) == 1
+    assert getattr(answered[0], "host_id", None) == database.host_id
+    assert getattr(answered[0], "action", None) == "stop"
+    assert getattr(answered[0], "audit_id", None) == body["audit_id"]
 
 
 async def test_a_viewer_is_refused_the_container_action(
@@ -898,7 +912,10 @@ def _ndjson_frames(response: httpx.Response) -> list[dict[str, Any]]:
 
 
 async def test_an_operator_pulls_an_image_and_reads_ndjson_progress_frames(
-    database: _Database, fake_registry: _FakeRegistry, scoped: None
+    database: _Database,
+    fake_registry: _FakeRegistry,
+    scoped: None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Progress frames then one terminal ``done``, and the audit row completed with the digest."""
     fake_registry.stream = _FakeStream(
@@ -908,13 +925,14 @@ async def test_an_operator_pulls_an_image_and_reads_ndjson_progress_frames(
     )
     app = _build_app(database.session)
 
-    response = await _request(
-        app,
-        "POST",
-        f"/api/v1/hosts/{database.host_id}/images/pull",
-        payload={"reference": "nginx:1.27"},
-        headers=_bearer(database.operator_id, "operator"),
-    )
+    with caplog.at_level(logging.INFO, logger="app.api.routes_containers"):
+        response = await _request(
+            app,
+            "POST",
+            f"/api/v1/hosts/{database.host_id}/images/pull",
+            payload={"reference": "nginx:1.27"},
+            headers=_bearer(database.operator_id, "operator"),
+        )
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/x-ndjson")
@@ -937,6 +955,11 @@ async def test_an_operator_pulls_an_image_and_reads_ndjson_progress_frames(
     assert "reference=nginx:1.27" in (row.args_summary or "")
     # The summary caps each rendered value at 64 characters, so the digest is abbreviated.
     assert "digest=sha256:" in (row.args_summary or "")
+
+    records = _logged(caplog, "image pull stream opened")
+    assert len(records) == 1
+    assert getattr(records[0], "host_id", None) == database.host_id
+    assert getattr(records[0], "audit_id", None) == row.id
 
 
 async def test_a_pull_that_fails_mid_stream_ends_with_one_error_frame(
@@ -1100,7 +1123,10 @@ async def _mint_container_ticket(
 
 
 async def test_a_minted_ticket_relays_log_frames_and_ends_with_an_end_frame(
-    database: _Database, fake_registry: _FakeRegistry, scoped: None
+    database: _Database,
+    fake_registry: _FakeRegistry,
+    scoped: None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Each host line becomes one ``log`` frame, then one ``end`` frame and close ``1000``."""
     fake_registry.stream = _FakeStream(
@@ -1110,12 +1136,13 @@ async def test_a_minted_ticket_relays_log_frames_and_ends_with_an_end_frame(
     ticket = await _mint_container_ticket(database, CONTAINER_A)
     app = _build_app(database.session)
 
-    sent = await _drive_socket(
-        app,
-        _logs_path(database.host_id, CONTAINER_A),
-        query=f"tail=50&follow=true&ticket={ticket}",
-        cookie=database.operator_cookie,
-    )
+    with caplog.at_level(logging.INFO, logger="app.api.routes_containers"):
+        sent = await _drive_socket(
+            app,
+            _logs_path(database.host_id, CONTAINER_A),
+            query=f"tail=50&follow=true&ticket={ticket}",
+            cookie=database.operator_cookie,
+        )
 
     assert sent[0]["type"] == "websocket.accept"
     assert _sent_frames(sent) == [
@@ -1142,6 +1169,13 @@ async def test_a_minted_ticket_relays_log_frames_and_ends_with_an_end_frame(
     assert row.user_id == database.operator_id
     assert f"container_id={CONTAINER_A}" in (row.args_summary or "")
     assert "reason=stream_ended" in (row.args_summary or "")
+
+    ended = _logged(caplog, "container log stream ended")
+    assert len(ended) == 1
+    assert getattr(ended[0], "host_id", None) == database.host_id
+    assert getattr(ended[0], "container_id", None) == CONTAINER_A
+    assert getattr(ended[0], "reason", None) == "stream_ended"
+    assert getattr(ended[0], "audit_id", None) == row.id
 
 
 async def test_a_missing_ticket_is_refused_with_4401(
@@ -1414,6 +1448,84 @@ async def test_an_agent_that_goes_away_mid_stream_closes_with_1001(
     assert len(rows) == 1
     assert rows[0].result == "ok"
     assert "reason=agent_offline" in (rows[0].args_summary or "")
+
+
+async def test_a_frame_with_no_line_is_skipped_and_a_relay_failure_logs_its_class(
+    database: _Database,
+    fake_registry: _FakeRegistry,
+    scoped: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A host frame carrying no line is dropped, and an unexpected relay failure is logged."""
+    fake_registry.stream = _FakeStream(
+        _stream_data({"status": "no line in this frame"}, seq=1),
+        RuntimeError("stream handle exploded"),
+    )
+    ticket = await _mint_container_ticket(database, CONTAINER_A)
+    app = _build_app(database.session)
+
+    with caplog.at_level(logging.DEBUG, logger="app.api.routes_containers"):
+        sent = await _drive_socket(
+            app,
+            _logs_path(database.host_id, CONTAINER_A),
+            query=f"ticket={ticket}",
+            cookie=database.operator_cookie,
+        )
+
+    assert _sent_frames(sent) == [], "a frame with no line is never relayed as a line"
+    assert _closed_with(sent)[0] == 1011
+
+    rows = await _audit_rows(database.session)
+    assert len(rows) == 1
+    skipped = _logged(caplog, "container log stream frame carried no line; skipped")
+    assert len(skipped) == 1
+    assert getattr(skipped[0], "audit_id", None) == rows[0].id
+    assert getattr(skipped[0], "container_id", None) == CONTAINER_A
+    failed = _logged(caplog, "container log relay failed")
+    assert len(failed) == 1
+    assert getattr(failed[0], "audit_id", None) == rows[0].id
+    assert getattr(failed[0], "container_id", None) == CONTAINER_A
+    assert getattr(failed[0], "error", None) == "RuntimeError"
+    assert "stream handle exploded" not in caplog.text
+
+
+async def test_an_unexpected_socket_failure_is_logged_with_its_identifiers(
+    database: _Database,
+    fake_registry: _FakeRegistry,
+    scoped: None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure escaping the relay is logged with the host, the container and the class."""
+    fake_registry.stream = _FakeStream()
+    ticket = await _mint_container_ticket(database, CONTAINER_A)
+    app = _build_app(database.session)
+
+    async def _explode(websocket: Any, log_session: actions.ContainerLogSession) -> Any:
+        raise RuntimeError("relay exploded")
+
+    monkeypatch.setattr(routes_containers, "_relay_container_log", _explode)
+
+    with caplog.at_level(logging.WARNING, logger="app.api.routes_containers"):
+        sent = await _drive_socket(
+            app,
+            _logs_path(database.host_id, CONTAINER_A),
+            query=f"ticket={ticket}",
+            cookie=database.operator_cookie,
+        )
+
+    assert _closed_with(sent)[0] == 1011
+
+    rows = await _audit_rows(database.session)
+    assert len(rows) == 1
+    failed = _logged(caplog, "container log socket ended unexpectedly")
+    assert len(failed) == 1
+    assert getattr(failed[0], "host_id", None) == database.host_id
+    assert getattr(failed[0], "container_id", None) == CONTAINER_A
+    assert getattr(failed[0], "audit_id", None) == rows[0].id
+    assert getattr(failed[0], "error", None) == "RuntimeError"
+    assert "relay exploded" not in caplog.text
+    assert "reason=backend_error" in (rows[0].args_summary or "")
 
 
 # ------------------------------------------------------------------------- route contracts

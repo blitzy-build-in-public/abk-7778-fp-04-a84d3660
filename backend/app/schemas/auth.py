@@ -5,13 +5,16 @@ dashboard socket: the login and refresh request and response pair (plan 0.7.3),
 the caller's own identity (``GET /api/v1/auth/me``), the single-use ticket minted
 by ``POST /api/v1/stream/tickets`` (plan 0.4.5), and the two messages that cross
 the dashboard stream socket — the envelope the server sends and the subscription
-the browser sends.
+the browser sends, whose topic list is bounded here at :data:`MAX_TOPICS` so one
+frame cannot name an unbounded list of topics.
 
 It is a schema module: it reaches no store, no service, no router and no security
 helper, so ``app.api``, ``app.services`` and ``app.security`` can all import it
 without closing a cycle. The reverse direction is what the package forbids, which
 is why the ticket surface enum is declared here in its own right rather than
-imported from ``app.security.tickets``.
+imported from ``app.security.tickets``, and why :data:`MAX_TOPICS` — the bound on
+one subscription message's topic list — is declared here and re-exported by
+``app.services.realtime`` as the hub's per-connection cap.
 
 Two strings in this module are bearer credentials for a short life:
 ``TokenResponse.access_token`` (15 minutes, plan 0.3.2) and ``TicketResponse.ticket``
@@ -45,6 +48,7 @@ from app.schemas.common import ULID, UtcDatetime
 from app.schemas.users import EmailAddress, Role
 
 __all__ = [
+    "MAX_TOPICS",
     "LoginRequest",
     "MeResponse",
     "StreamEnvelope",
@@ -54,6 +58,15 @@ __all__ = [
     "TicketResponse",
     "TokenResponse",
 ]
+
+# The cap on the topics one connection may hold (plan 0.4.5, plan 0.7.3). A browser
+# watches the fleet topic, the alert topic and the handful of hosts and deployments it
+# has open, so fifty is generous while keeping one socket's fan-in bounded. Bounding
+# the field with it refuses an oversized subscribe frame at message validation instead
+# of after the hub has walked every entry. ``app.services.realtime`` re-exports this
+# name as the hub's cap; the number is declared in this schema module because a schema
+# may not import the service layer back.
+MAX_TOPICS: Final[int] = 50
 
 # The largest value a PostgreSQL bigint column can hold: the ceiling for a log
 # source id, which is spelled as text inside the ticket parameters.
@@ -356,17 +369,21 @@ class SubscribeMessage(BaseModel):
     means. ``ping`` carries none: the documented message is ``{"action": "ping"}``,
     so a ping naming topics is refused here rather than silently ignored.
 
+    ``topics`` is bounded at :data:`MAX_TOPICS`, the 50-topic cap plan 0.4.5 sets
+    for one connection, so an oversized frame is refused here at message
+    validation rather than after the hub has walked every entry.
+
     The topic semantics stay with ``app.services.realtime`` when the subscription
-    is applied, not here: the 50-topic cap, the rejection of an unknown host id
-    and the dropping of a topic the caller's role may not see depend on the
-    connection's identity and on the hosts the hub currently holds, neither of
-    which a schema can see.
+    is applied, not here: the rejection of an unknown host id, the dropping of a
+    topic the caller's role may not see and the cumulative cap across the messages
+    one connection sends depend on the connection's identity and on the hosts the
+    hub currently holds, neither of which a schema can see.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["subscribe", "unsubscribe", "ping"]
-    topics: list[str] = Field(default_factory=list)
+    topics: list[str] = Field(default_factory=list, max_length=MAX_TOPICS)
 
     @model_validator(mode="after")
     def _ping_carries_no_topics(self) -> Self:

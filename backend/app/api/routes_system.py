@@ -372,10 +372,11 @@ async def _remember_known_hosts(topics: Sequence[str]) -> None:
     unknown = realtime.hub.unknown_host_ids(topics)
     if not unknown:
         return
-    # A message naming more unknown host ids than one connection may ever hold cannot be
-    # applied whatever the table answers — the hub refuses it before the cap could matter,
-    # as it did before this lookup existed — so the lookup is skipped rather than spent on
-    # a query whose result cannot change the outcome.
+    # ``SubscribeMessage`` already bounds a frame at ``realtime.MAX_TOPICS`` topics, so a
+    # message reaching here cannot exceed the cap. The guard stays as a backstop for this
+    # lookup rather than for the hub: were a caller ever to pass more ids, they could not
+    # be applied whatever the table answers, so the query is skipped instead of spent on a
+    # result that cannot change the outcome.
     if len(unknown) > realtime.MAX_TOPICS:
         return
     try:

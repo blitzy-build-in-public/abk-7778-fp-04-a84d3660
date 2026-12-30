@@ -100,8 +100,10 @@ awaiting a line; it then cancels and awaits both tasks and closes the generator 
 ``contextlib.aclosing`` so the service's subscription is released immediately.
 
 Nothing here logs a log line's message or any part of it: a line is the operator's data
-and may hold a credential. The records this module writes carry only the host id, the
-source id, frame counts and error codes, and no error raised here repeats request text.
+and may hold a credential. The records this module writes carry the host id, the source
+id, frame counts, error codes and — for an unexpected failure that would otherwise be
+undiagnosable — the exception class and its message after ``app.settings.redact`` and
+bounded; no error raised here repeats request text.
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -136,6 +138,7 @@ from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
 from app.schemas.logs import LogSearchResponse, LogTailFrame
 from app.security.tickets import Ticket, TicketResource
 from app.services import logs
+from app.settings import redact
 
 __all__ = ["router"]
 
@@ -158,6 +161,10 @@ _SOURCE_REMOVED_REASON: Final[str] = "source removed"
 # Rule statements. Neither interpolates a caller's value: a rejected filter is request text
 # and the API never echoes one (plan 0.14.1, the allowlist rule).
 _RANGE_RULE: Final[str] = "the requested window ends before it starts"
+
+# An unexpected failure's diagnostic is bounded so a verbose or hostile driver message
+# cannot grow the record; the bound matches app.services.actions and app.agent_hub.registry.
+_MAX_ERROR_CHARS: Final[int] = 300
 
 
 # ------------------------------------------------------------------------------- helpers
@@ -298,6 +305,20 @@ async def _source_is_enabled(host_id: str, source_id: int) -> bool:
             )
         )
     return found is not None
+
+
+def _error_detail(error: BaseException) -> str:
+    """Return an exception's class and its redacted message, bounded for a log record.
+
+    An unexpected failure in the relay is otherwise undiagnosable: the handler catches
+    every exception the driver can raise, and a record naming only the host, the source
+    and the internal error code reads the same whether the network dropped or the query
+    was malformed. The class name says which failure it was and the message says what
+    happened, put through ``app.settings.redact`` here because an extra member is not one
+    of the fields the record-scrubbing filter redacts, and cut to ``_MAX_ERROR_CHARS`` so
+    a verbose or hostile driver message cannot grow the record.
+    """
+    return redact(f"{type(error).__name__}: {error}").strip()[:_MAX_ERROR_CHARS]
 
 
 # ------------------------------------------------------------------------ the tail relay
@@ -635,8 +656,10 @@ async def tail_logs(
     frame is sent before closing ``1000``. There is no application-level heartbeat:
     uvicorn sends the protocol-level ping every 20 s, the heartbeat plan 0.7.3 publishes
     for this socket. A client that goes away ends the handler quietly, and an unexpected
-    failure closes ``1011`` after a warning that names the host, the source and the code
-    only.
+    failure closes ``1011`` after a warning carrying the host, the source and the code —
+    and, for an exception this module did not raise itself, the exception class and its
+    redacted, bounded message so the failure can be diagnosed. A log line's own message
+    never reaches a record.
     """
     await websocket.accept()
 
@@ -663,24 +686,27 @@ async def tail_logs(
     except AppError as error:
         close_code = _CLOSE_UNEXPECTED
         logger.warning(
-            "log tail failed: host_id=%s source_id=%s code=%s",
-            host_id,
-            source_id,
-            error.code.value,
+            "log tail failed",
+            extra={"host_id": host_id, "source_id": source_id, "error_code": error.code.value},
         )
-    except Exception:
+    except Exception as error:
         close_code = _CLOSE_UNEXPECTED
         logger.warning(
-            "log tail failed: host_id=%s source_id=%s code=%s",
-            host_id,
-            source_id,
-            ErrorCode.internal_error.value,
+            "log tail failed",
+            extra={
+                "host_id": host_id,
+                "source_id": source_id,
+                "error_code": ErrorCode.internal_error.value,
+                "error": _error_detail(error),
+            },
         )
     logger.debug(
-        "log tail closed: host_id=%s source_id=%s frames=%d code=%d",
-        host_id,
-        source_id,
-        flow.frames_sent,
-        close_code,
+        "log tail closed",
+        extra={
+            "host_id": host_id,
+            "source_id": source_id,
+            "frames": flow.frames_sent,
+            "close_code": close_code,
+        },
     )
     await _close_quietly(websocket, close_code)

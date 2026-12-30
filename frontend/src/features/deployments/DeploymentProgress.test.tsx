@@ -39,6 +39,13 @@
  * with 1000 once open — both when the status poll reports the terminal row and
  * when the panel unmounts mid-handshake.
  *
+ * A deployment the progress socket reports as not found ends the stream at
+ * once. The socket closes an accepted connection with `4404` when the id names
+ * no deployment (`backend/app/api/routes_deployments.py`); the panel treats
+ * that as terminal, names the deployment-not-found state, offers no Reconnect
+ * control, never retries and never falls back to poll-only, while the row's
+ * stored excerpt still renders (AAP 0.4.5, 0.7.5, 0.14.1).
+ *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub from
  * `test/render.tsx` and its own WebSocket registry, renders through
  * `renderWithProviders`, and resets the shared stream and session stores
@@ -106,6 +113,26 @@ const TERMINAL_ROW: Deployment = {
 /** The label the panel shows above output it took from the stored excerpt. */
 const FALLBACK_LABEL = 'output so far (from status polling)';
 
+/** The sentence the panel shows when the progress socket reports the row missing. */
+const DEPLOYMENT_NOT_FOUND_NOTICE = 'This deployment was not found — live output is unavailable.';
+
+/** Close code the progress socket sends when the deployment id names no row. */
+const CLOSE_DEPLOYMENT_NOT_FOUND = 4404;
+
+/** The poll-only notice and its reconnect control, neither of which `4404` may show. */
+const POLL_ONLY_NOTICE = 'Live output unavailable — status is polling every 10 s.';
+const RECONNECT_LABEL = 'Reconnect live output';
+
+/** The stream-lost toast, whose "status still polling" claim is false for a missing row. */
+const STREAM_LOST_TOAST = 'Live output disconnected — status still polling';
+
+/**
+ * How long a case waits past the first retry delay: `RETRY_BASE_MS` is 1 s with
+ * ±20 % jitter, so a panel that retried would have minted a second ticket and
+ * opened a second socket inside this window.
+ */
+const FIRST_RETRY_WINDOW_MS = 1300;
+
 /** One line the server streams over the progress socket (AAP 0.7.3). */
 const STREAMED_LINE = 'deploy: pulled origin/main and restarted demo.service';
 
@@ -134,6 +161,15 @@ const STALE_ROW: Deployment = {
   status: 'succeeded',
   finished_at: '2026-05-04T10:16:00Z',
   output_excerpt: 'deployed abc1234\n',
+};
+
+/**
+ * A row still `running` whose stored excerpt is the only output the panel can
+ * show once its socket settles without having delivered a frame.
+ */
+const RUNNING_EXCERPT_ROW: Deployment = {
+  ...DEPLOYMENT,
+  output_excerpt: 'stored excerpt line\n',
 };
 
 /** One form of the id a caller may hand the panel. */
@@ -439,5 +475,82 @@ describe('DeploymentProgress: a terminal status while the socket is still connec
       socket.emitOpen();
     });
     expect(socket.closeCalls).toEqual([{ code: 1000, reason: '' }]);
+  });
+});
+
+/* ============================================================================
+ * A deployment the progress socket reports as not found
+ * ========================================================================== */
+
+describe('DeploymentProgress: a deployment the progress socket reports as not found', () => {
+  it('ends the stream with its own notice and never retries or polls', async () => {
+    const fetchStub = installStub([DEPLOYMENT]);
+
+    renderWithProviders(<DeploymentProgress deploymentId={DEPLOYMENT_ID} />);
+
+    expect(await screen.findByText(STATUS_LABEL)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(registry.byUrl(STREAM_PATH)).toBeDefined();
+    });
+    const socket = registry.byUrl(STREAM_PATH);
+    if (socket === undefined) {
+      throw new Error('the deployment socket was never opened');
+    }
+    expect(fetchStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
+
+    // The server accepted the socket and then found no deployment for the id
+    // (close 4404): the panel names that state instead of treating the close
+    // as a dropped connection.
+    act(() => {
+      socket.emitOpen();
+      socket.emitClose(CLOSE_DEPLOYMENT_NOT_FOUND);
+    });
+
+    const notice = await screen.findByText(DEPLOYMENT_NOT_FOUND_NOTICE);
+    expect(notice).toHaveAttribute('role', 'status');
+
+    // Not the poll-only fallback: no Reconnect control, and no stream-lost
+    // toast claiming the status is still polling.
+    expect(screen.queryByText(POLL_ONLY_NOTICE)).toBeNull();
+    expect(screen.queryByRole('button', { name: RECONNECT_LABEL })).toBeNull();
+    expect(screen.queryByText(STREAM_LOST_TOAST)).toBeNull();
+
+    // Nothing retries: past the first backoff delay no second ticket has been
+    // minted and no second socket has been opened.
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, FIRST_RETRY_WINDOW_MS);
+      });
+    });
+    expect(fetchStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
+    expect(registry.instances).toHaveLength(1);
+  });
+
+  it('still renders the stored excerpt under the missing notice', async () => {
+    const fetchStub = installStub([RUNNING_EXCERPT_ROW]);
+
+    renderWithProviders(<DeploymentProgress deploymentId={DEPLOYMENT_ID} />);
+
+    expect(await screen.findByText(STATUS_LABEL)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(registry.byUrl(STREAM_PATH)).toBeDefined();
+    });
+    const socket = registry.byUrl(STREAM_PATH);
+    if (socket === undefined) {
+      throw new Error('the deployment socket was never opened');
+    }
+
+    act(() => {
+      socket.emitOpen();
+      socket.emitClose(CLOSE_DEPLOYMENT_NOT_FOUND);
+    });
+
+    // The socket settled in the missing state, so the row's stored excerpt is
+    // the output the operator sees (AAP 0.4.5).
+    expect(await screen.findByText(DEPLOYMENT_NOT_FOUND_NOTICE)).toBeInTheDocument();
+    expect(await screen.findByText(FALLBACK_LABEL)).toBeInTheDocument();
+    expect(screen.getByText('stored excerpt line')).toBeInTheDocument();
+    expect(fetchStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
+    expect(registry.instances).toHaveLength(1);
   });
 });

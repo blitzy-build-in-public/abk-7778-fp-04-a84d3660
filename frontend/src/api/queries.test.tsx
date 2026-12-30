@@ -8,7 +8,7 @@
  * own docstring makes and nothing else checks:
  *
  * 1. Query keys. `hooks/useStream.ts` invalidates literal prefixes on push
- *    (`['hosts']`, `['host', id]`, `['alerts']`, `['deployment', id]`), so a
+ *    (`['hosts']`, `['host', id]`, `['alerts']`, `['deployments']`), so a
  *    key that drifted by one segment leaves a screen silently stale. The exact
  *    arrays and the prefix relationships are asserted, and no key may carry a
  *    secret.
@@ -532,19 +532,6 @@ describe('queryKeys', () => {
     expect(queryKeys.serviceHealth('7', WINDOW)[0]).toBe('services');
   });
 
-  it('keys a single deployment on its own root, distinct from the deployments list', () => {
-    expect(queryKeys.deployment(5)).toEqual(['deployment', 5]);
-    expect(queryKeys.deployment('5')).toEqual(['deployment', '5']);
-
-    // `hooks/useStream.ts` invalidates `['deployment', id]` verbatim for a
-    // `deployment.status` envelope, so the two roots must never overlap: a
-    // prefix match on one must not reach the other.
-    expect(queryKeys.deployment(5)[0]).toBe('deployment');
-    expect(queryKeys.deployments()[0]).toBe('deployments');
-    expect(queryKeys.deployment(5)[0]).not.toBe(queryKeys.deployments()[0]);
-    expect(queryKeys.deployment(5).slice(0, 1)).not.toEqual(queryKeys.deployments().slice(0, 1));
-  });
-
   it('produces the log, report, audit and system keys exactly', () => {
     expect(queryKeys.logs({ q: 'nginx' })).toEqual(['logs', { q: 'nginx' }]);
     expect(queryKeys.uptime(WINDOW)).toEqual(['uptime', WINDOW]);
@@ -583,7 +570,6 @@ describe('queryKeys', () => {
       queryKeys.services({ host_id: HOST_ID, signature: 'nginx' }),
       queryKeys.alerts({ state: 'firing', host_id: HOST_ID, from: FROM, to: TO }),
       queryKeys.deployments({ host_id: HOST_ID, status: 'running' }),
-      queryKeys.deployment(5),
       queryKeys.logs({ host_id: HOST_ID, q: 'nginx', limit: 200, cursor: CURSOR }),
       queryKeys.audit({ host_id: HOST_ID, user_id: 4 }),
       queryKeys.sla({ ...WINDOW, host_ids: [HOST_ID], target: 99.9 }),
@@ -1653,7 +1639,7 @@ describe('mutations', () => {
       target: '/api/v1/deployments',
       body: { host_id: HOST_ID, target_id: 1, request_id: 'req-1' },
       response: { body: { deployment_id: 9, status: 'running' } satisfies DeploymentAccepted },
-      invalidated: [['deployments'], ['deployment', 9]],
+      invalidated: [['deployments']],
     }),
     defineMutation({
       name: 'useStartDeployment with a ref',
@@ -1663,7 +1649,7 @@ describe('mutations', () => {
       target: '/api/v1/deployments',
       body: { host_id: HOST_ID, target_id: 1, request_id: 'req-1', ref: 'main' },
       response: { body: { deployment_id: 9, status: 'running' } satisfies DeploymentAccepted },
-      invalidated: [['deployments'], ['deployment', 9]],
+      invalidated: [['deployments']],
     }),
     defineMutation({
       name: 'useStartDeployment with an empty ref',
@@ -1673,7 +1659,7 @@ describe('mutations', () => {
       target: '/api/v1/deployments',
       body: { host_id: HOST_ID, target_id: 1, request_id: 'req-1' },
       response: { body: { deployment_id: 9, status: 'running' } satisfies DeploymentAccepted },
-      invalidated: [['deployments'], ['deployment', 9]],
+      invalidated: [['deployments']],
     }),
     defineMutation({
       name: 'useRollbackDeployment without a request id',
@@ -1683,7 +1669,7 @@ describe('mutations', () => {
       target: '/api/v1/deployments/12/rollback',
       body: {},
       response: { body: { deployment_id: 13 } satisfies RollbackResponse },
-      invalidated: [['deployments'], ['deployment', 12]],
+      invalidated: [['deployments']],
     }),
     defineMutation({
       name: 'useRollbackDeployment with a request id',
@@ -1693,7 +1679,7 @@ describe('mutations', () => {
       target: '/api/v1/deployments/12/rollback',
       body: { request_id: 'req-2' },
       response: { body: { deployment_id: 13 } satisfies RollbackResponse },
-      invalidated: [['deployments'], ['deployment', 12]],
+      invalidated: [['deployments']],
     }),
     defineMutation({
       name: 'useCreateUser',

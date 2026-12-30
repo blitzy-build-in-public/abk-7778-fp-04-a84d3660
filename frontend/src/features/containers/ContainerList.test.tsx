@@ -1,6 +1,7 @@
 /**
  * Behavioural tests for one host's container inventory (`ContainerList.tsx`) —
- * the failure states the surface distinguishes (AAP 0.7.5, 0.14.1).
+ * the failure states the surface distinguishes (AAP 0.7.5, 0.14.1) and the
+ * operator role gate on the image-pull form (AAP 0.7.3).
  *
  * The control plane separates two causes behind `runtime unavailable`: the host
  * has no agent channel (`agent_offline`) and the Docker daemon behind the agent
@@ -47,6 +48,12 @@ const REFERENCE = 'nginx:1.27';
 
 /** The signed-in operator the row controls gate on. */
 const OPERATOR: AuthUser = { id: 7, email: 'operator@fleetview.local', role: 'operator' };
+
+/** The signed-in viewer: read-only, so the pull form is withheld and the gate says why. */
+const VIEWER: AuthUser = { id: 8, email: 'viewer@fleetview.local', role: 'viewer' };
+
+/** The reason `RoleGate` renders in place of a control the signed-in role may not use. */
+const OPERATOR_REASON = 'Requires the operator role';
 
 /** One running container, as `GET /hosts/{id}/containers` reports it. */
 const CONTAINER: Container = {
@@ -124,10 +131,15 @@ const SESSION_HANDLERS: FetchStubHandlers = {
   'GET /api/v1/auth/me': () => ({ body: OPERATOR }),
 };
 
-/** Installs a fetch stub with the session handlers plus the case's inventory answer. */
-function installStub(inventory: () => StubResponse): FetchStub {
+/**
+ * Installs a fetch stub with the session handlers plus the case's inventory
+ * answer. `user` is the identity `GET /api/v1/auth/me` reports, which is what
+ * the role gates resolve against; it defaults to the operator.
+ */
+function installStub(inventory: () => StubResponse, user: AuthUser = OPERATOR): FetchStub {
   const stub = createFetchStub({
     ...SESSION_HANDLERS,
+    'GET /api/v1/auth/me': () => ({ body: user }),
     [CONTAINERS_HANDLER_KEY]: inventory,
   });
   stub.install();
@@ -174,8 +186,10 @@ describe('ContainerList: the pull card states the cause the panel states', () =>
       expect(await screen.findByText(panel)).toBeInTheDocument();
 
       // The pull card states the same cause: visible hint, control title and
-      // description, with the form's controls inert.
-      const submitButton = screen.getByRole('button', { name: PULL_SUBMIT_LABEL });
+      // description, with the form's controls inert. The form sits behind the
+      // operator gate, so it arrives once the session has resolved, which is a
+      // later answer than the inventory's.
+      const submitButton = await screen.findByRole('button', { name: PULL_SUBMIT_LABEL });
       expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeDisabled();
       expect(submitButton).toBeDisabled();
       expect(screen.getByText(pullReason)).toBeVisible();
@@ -194,8 +208,9 @@ describe('ContainerList: the pull card states the cause the panel states', () =>
     expect(await screen.findByText('fleetview-edge')).toBeInTheDocument();
 
     // No cause was reported, so nothing disables the form: a reference typed in
-    // can be pulled (AAP 0.10.2 row 3).
-    const input = screen.getByLabelText(PULL_INPUT_LABEL);
+    // can be pulled (AAP 0.10.2 row 3). The gate mounts the form only after the
+    // session resolves, so the await is part of reaching it.
+    const input = await screen.findByLabelText(PULL_INPUT_LABEL);
     expect(input).toBeEnabled();
     fireEvent.change(input, { target: { value: REFERENCE } });
     expect(screen.getByRole('button', { name: PULL_SUBMIT_LABEL })).toBeEnabled();
@@ -212,9 +227,41 @@ describe('ContainerList: the pull card states the cause the panel states', () =>
     renderWithProviders(<ContainerList hostId={HOST_ID} />);
 
     expect(await screen.findByText(failure)).toBeInTheDocument();
-    expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeEnabled();
+    // Behind the operator gate, so the form is awaited rather than queried.
+    expect(await screen.findByLabelText(PULL_INPUT_LABEL)).toBeEnabled();
     expect(screen.queryByText(AGENT_OFFLINE_PULL_REASON)).toBeNull();
     expect(screen.queryByText(DAEMON_UNREACHABLE_PULL_REASON)).toBeNull();
+  });
+});
+
+/* ============================================================================
+ * Role gate: the pull form is an operator control
+ * ========================================================================== */
+
+describe('ContainerList: the image-pull form is gated to operator and above', () => {
+  it('gives a viewer the role reason instead of the pull form, and still lists the inventory', async () => {
+    // `GET /hosts/{id}/containers` is viewer+, so the table stays readable; the
+    // pull is operator+ (AAP 0.7.3), so its mount is gated.
+    const stub = installStub(() => ({ body: [CONTAINER] }), VIEWER);
+
+    renderWithProviders(<ContainerList hostId={HOST_ID} />);
+
+    // The inventory renders for a viewer, row and table alike.
+    expect(await screen.findByText('fleetview-edge')).toBeInTheDocument();
+    expect(screen.getByRole('table')).toBeInTheDocument();
+
+    // The gate names the role the pull needs; no control answers a 403. The
+    // row's own action cell is the one other place a viewer reads the same
+    // reason, so the screen carries it once per gated operator surface: the row
+    // actions and the pull form.
+    const reasons = await screen.findAllByText(OPERATOR_REASON);
+    expect(reasons).toHaveLength(2);
+    for (const reason of reasons) {
+      expect(reason).toHaveAttribute('role', 'status');
+    }
+    expect(screen.queryByLabelText(PULL_INPUT_LABEL)).toBeNull();
+    expect(screen.queryByRole('button', { name: PULL_SUBMIT_LABEL })).toBeNull();
+    expect(stub.callsFor('POST', '/api/v1/hosts/:id/images/pull')).toHaveLength(0);
   });
 });
 

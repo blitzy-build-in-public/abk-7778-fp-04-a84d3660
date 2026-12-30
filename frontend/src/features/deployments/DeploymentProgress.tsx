@@ -18,12 +18,13 @@
  * - A socket that cannot be had degrades the panel instead of killing it
  *   (plan 0.4.5). The close code decides: `1000` ends the stream, `1001` and
  *   `1012` (host or backend restart) reconnect once, `4401` and `4403` (a
- *   rejected ticket) stop and say so, and any other close retries with capped
- *   exponential backoff before falling back to poll-only mode, where the row's
- *   `output_excerpt` and the 10 s poll keep the operator informed. A socket
- *   still in its handshake is never aborted: closing a CONNECTING socket fails
- *   the handshake in the browser and throws away the replay the server would
- *   have delivered, so that close waits for the open.
+ *   rejected ticket) and `4404` (the id names no deployment) stop with a
+ *   notice and never retry, and any other close retries with capped
+ *   exponential backoff before falling back to poll-only mode, where the
+ *   row's `output_excerpt` and the 10 s poll keep the operator informed. A
+ *   socket still in its handshake is never aborted: closing a CONNECTING
+ *   socket fails the handshake in the browser and throws away the replay the
+ *   server would have delivered, so that close waits for the open.
  * - Single-use tickets (plan 0.4.5). Every connection — the first and each
  *   reconnect — mints its own ticket for `resource: 'stream'` and presents it
  *   as `?ticket=`; the access token never reaches a socket URL (plan 0.4.7).
@@ -106,6 +107,13 @@ const POLL_ONLY_NOTICE = 'Live output unavailable — status is polling every 10
 const TICKET_REJECTED_NOTICE =
   'Live output is unavailable (the stream ticket was rejected). Status keeps updating every 10 s.';
 
+/**
+ * Notice when the accepted socket names a deployment the server does not hold
+ * (close 4404). No retry or reconnect can conjure the row, so the panel settles
+ * here instead of polling.
+ */
+const DEPLOYMENT_NOT_FOUND_NOTICE = 'This deployment was not found — live output is unavailable.';
+
 /** Label above output that came from the row's stored excerpt, not from a socket. */
 const FALLBACK_LABEL = 'output so far (from status polling)';
 
@@ -147,10 +155,12 @@ const FOLLOW_LABEL = 'Follow output';
  * `connecting` covers the first handshake and the backoff wait between
  * attempts; `live` is an open socket; `poll-only` is the settled fallback after
  * the attempts are exhausted; `rejected` is a ticket the server refused, which
- * no retry can fix (plan 0.4.5); `ended` is a stream that closed for good — the
- * terminal status arrived, or the server closed it with code 1000.
+ * no retry can fix (plan 0.4.5); `missing` is a deployment the progress socket
+ * reported absent — a `4404` close — which no retry or reconnect can fix
+ * either; `ended` is a stream that closed for good — the terminal status
+ * arrived, or the server closed it with code 1000.
  */
-type StreamPhase = 'connecting' | 'live' | 'poll-only' | 'rejected' | 'ended';
+type StreamPhase = 'connecting' | 'live' | 'poll-only' | 'rejected' | 'missing' | 'ended';
 
 /**
  * A toast the panel owns. `Toast` has no provider and no global queue
@@ -787,7 +797,9 @@ function DeploymentOutputStream({
      * The close-code policy (plan 0.4.5): `1000` ends the stream, `1001` and
      * `1012` say the host or the backend restarted and get one fresh-ticket
      * reconnect, `4401` and `4403` are a refused ticket that no retry can fix,
-     * and every other code is a dropped connection that backs off and retries.
+     * `4404` says the id names no deployment and ends the stream in a state of
+     * its own with no retry, and every other code is a dropped connection that
+     * backs off and retries.
      */
     const handleClose = (target: WebSocket, code: number): void => {
       if (cancelled || socket !== target) {
@@ -800,6 +812,14 @@ function DeploymentOutputStream({
       }
       if (code === 4401 || code === 4403) {
         degrade('rejected');
+        return;
+      }
+      if (code === 4404) {
+        // The accepted socket names a deployment the server does not hold: a
+        // retry would mint another ticket for the same absent row and the
+        // poll-only toast would claim a status that is not polling, so the
+        // panel ends the stream here.
+        setPhase('missing');
         return;
       }
       if (code === 1001 || code === 1012) {
@@ -917,7 +937,8 @@ function DeploymentOutputStream({
    * the output, so seeding the buffer from the excerpt would duplicate it.
    */
   const fallback = useMemo(() => excerptLines(row.output_excerpt), [row.output_excerpt]);
-  const socketSettled = phase === 'poll-only' || phase === 'rejected' || phase === 'ended';
+  const socketSettled =
+    phase === 'poll-only' || phase === 'rejected' || phase === 'missing' || phase === 'ended';
   const showFallback = !socketDelivered && socketSettled && fallback.lines.length > 0;
   const displayedLines: readonly string[] = showFallback ? fallback.lines : lines;
   const totalDropped = droppedCount + (showFallback ? fallback.dropped : 0);
@@ -1010,6 +1031,11 @@ function DeploymentOutputStream({
           {phase === 'rejected' ? (
             <p role="status" style={styles.notice}>
               {TICKET_REJECTED_NOTICE}
+            </p>
+          ) : null}
+          {phase === 'missing' ? (
+            <p role="status" style={styles.notice}>
+              {DEPLOYMENT_NOT_FOUND_NOTICE}
             </p>
           ) : null}
           {showFallback ? <p style={styles.notice}>{FALLBACK_LABEL}</p> : null}

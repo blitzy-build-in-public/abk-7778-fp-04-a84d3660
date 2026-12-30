@@ -28,16 +28,20 @@ asserted here is the contract a client sees over ASGI against the real tables:
   back oldest-first with a total tie-break, each with a server-assembled summary and the
   instance id on alert rows only.
 * **Incidents, scoping and bounds.** ``?host_id=`` narrows the timeline, a blank filter is
-  no filter, the window is half-open, a window wider than the 180-day ``deployments``
-  retention is refused (the shortest of its three sources) while the SLA report keeps its
-  400-day window, and the answer is bounded to the newest ``MAX_INCIDENTS`` rows.
+  no filter, the window is half-open, a window wider than the 180-day retention of its
+  failed-deployment source is refused with ``details={"max_days": 180}`` while a window of
+  exactly 180 days is answered, and the answer is bounded to the newest ``MAX_INCIDENTS``
+  rows.
 * **Who may read them.** A viewer token reaches both routes; a request with no bearer token
   is ``401 unauthorized`` from the real ``get_current_user``.
 
 The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset, so
 a unit-only run needs no database. Every test works in its own throwaway schema holding the
-whole ORM metadata, dropped on the way out; no InfluxDB is touched, because both reads are
-PostgreSQL-only by contract (plan 0.4.4).
+whole ORM metadata, dropped on the way out; no InfluxDB is touched: both routes' reads are
+PostgreSQL-only by contract (plan 0.4.4), and the SLA report one test calls directly asks
+its optional reconciliation figure of the process-wide store from
+``app.influx.client.get_influx``, which this module replaces so no test builds a real async
+client whose ``aiohttp`` session would outlive the test's event loop.
 
 The harness follows ``tests/integration/test_routes_services.py``: a small FastAPI
 application carrying the router under ``/api/v1``, the project's ``AppError`` handler
@@ -82,6 +86,7 @@ from app.db.models import (
     User,
 )
 from app.db.session import get_session
+from app.influx import client as influx_client
 from app.schemas.common import AppError, ErrorCode
 from app.security import jwt as jwt_module
 from app.security.jwt import create_access_token
@@ -141,6 +146,37 @@ class _Database:
     engine: AsyncEngine
     viewer_id: int
     rule_id: int
+
+
+class _OfflineInfluxStore:
+    """Stand in for ``app.influx.client.InfluxStore`` with a store that answers nothing.
+
+    ``app.services.sla.report`` asks the process-wide store for each host's availability
+    reconciliation count and pings it first. The real store builds an ``aiohttp`` session
+    on first use, loop-bound and left open once the test's event loop closes, so the
+    module replaces the whole store: a store that reports itself down makes the report's
+    ``reconciled_sample_count`` ``None`` deterministically and touches no network.
+    """
+
+    def __init__(self) -> None:
+        self.pings = 0
+
+    async def ping(self) -> bool:
+        """Report the store down, as an unreachable InfluxDB does."""
+        self.pings += 1
+        return False
+
+    async def query(self, flux: str) -> list[object]:
+        """Refuse to answer: a store that reported itself down is never queried."""
+        raise AssertionError(f"a store that does not answer must not be queried: {flux!r}")
+
+
+@pytest.fixture(autouse=True)
+def influx_store(monkeypatch: pytest.MonkeyPatch) -> _OfflineInfluxStore:
+    """Replace ``app.influx.client.get_influx`` so no test here builds a real store."""
+    fake = _OfflineInfluxStore()
+    monkeypatch.setattr(influx_client, "get_influx", lambda: fake)
+    return fake
 
 
 @pytest.fixture(autouse=True)
@@ -926,51 +962,78 @@ async def test_an_unusable_incident_window_is_refused(
     _assert_error_envelope(response, "invalid_range")
 
 
-async def test_the_timeline_window_is_capped_at_the_deployment_retention(
-    database: _Database,
-) -> None:
-    """The timeline refuses > 180 days — ``deployments``' retention — at both entry points.
+INCIDENT_OVER_CEILING_SPANS = [
+    pytest.param(timedelta(days=181), id="past-the-failed-deployment-retention"),
+    pytest.param(timedelta(days=400), id="at-the-interval-retention"),
+]
 
-    ``deployment_failed`` is one of the timeline's three sources and ``deployments`` is
-    retained 180 days (plan 0.4.4), so a wider window could only be answered with a
-    timeline silently missing its failed deployments. The SLA report is not capped with
-    it: its availability and incident figures come from the 400-day tables.
-    """
+
+@pytest.mark.parametrize("span", INCIDENT_OVER_CEILING_SPANS)
+async def test_a_timeline_window_wider_than_the_failed_deployment_retention_is_refused(
+    database: _Database, span: timedelta
+) -> None:
+    """A 181-400-day window is 422 invalid_range with the 180-day ceiling, never partial rows."""
     app = _build_app(database.session)
 
-    wide = await _get(
+    response = await _get(
         app,
         "/api/v1/incidents",
-        params={"from": _iso(T0 - timedelta(days=181)), "to": _iso(T0)},
+        params={"from": _iso(T0 - span), "to": _iso(T0)},
         headers=_bearer(database),
     )
-    assert wide.status_code == 422
-    assert _assert_error_envelope(wide, "invalid_range")["details"] == {"max_days": 180}
 
-    at_limit = await _get(
+    assert response.status_code == 422
+    error = _assert_error_envelope(response, "invalid_range")
+    assert error["details"] == {"max_days": 180}
+    assert "180-day retention of the incident timeline" in error["message"]
+
+
+async def test_a_timeline_window_of_exactly_the_ceiling_is_accepted(database: _Database) -> None:
+    """A window of exactly 180 days is inside the contract and answered, not refused."""
+    app = _build_app(database.session)
+
+    response = await _get(
         app,
         "/api/v1/incidents",
         params={"from": _iso(T0 - timedelta(days=180)), "to": _iso(T0)},
         headers=_bearer(database),
     )
-    assert at_limit.status_code == 200
-    assert at_limit.json() == []
 
-    with pytest.raises(AppError) as service:
-        await sla.timeline(database.session, start=T0 - timedelta(days=181), stop=T0, now=T0)
-    assert service.value.code is ErrorCode.invalid_range
-    assert service.value.details == {"max_days": 180}
+    assert response.status_code == 200
+    assert response.json() == []
 
-    at_limit_rows = await sla.timeline(
-        database.session, start=T0 - timedelta(days=180), stop=T0, now=T0
-    )
-    assert at_limit_rows == []
 
-    # The report's projection keeps the 400-day window: a 181-day window is a valid report
-    # window and its incidents are the same builder over the longer availability tables.
-    assert (
-        await sla.incidents(database.session, start=T0 - timedelta(days=181), stop=T0, now=T0) == []
-    )
+async def test_the_timeline_ceiling_is_enforced_in_the_service_and_leaves_the_report_uncapped(
+    database: _Database,
+    influx_store: _OfflineInfluxStore,
+) -> None:
+    """``sla.timeline`` and ``sla.incidents`` refuse > 180 days; ``sla.report`` keeps 400 days.
+
+    ``deployment_failed`` is one of the timeline's three sources and ``deployments`` is
+    retained 180 days (plan 0.4.4), so a wider timeline window could only be answered with
+    a timeline silently missing its failed deployments. The SLA report is not capped with
+    it: its availability and incident figures come from the 400-day tables, and only its
+    ``incidents`` array is the timeline of the window's newest 180 days. The reconciliation
+    count it reads beside those figures comes from the faked store, so the report is
+    answered with no InfluxDB reached.
+    """
+    for entry in (sla.timeline, sla.incidents):
+        with pytest.raises(AppError) as service:
+            await entry(database.session, start=T0 - timedelta(days=181), stop=T0, now=T0)
+        assert service.value.code is ErrorCode.invalid_range
+        assert service.value.details == {"max_days": 180}
+
+        assert await entry(database.session, start=T0 - timedelta(days=180), stop=T0, now=T0) == []
+
+    # The report's figures keep the 400-day window while its timeline is the same builder
+    # over the window's newest 180 days.
+    report = await sla.report(database.session, start=T0 - timedelta(days=181), stop=T0, now=T0)
+    assert report.window.from_ == T0 - timedelta(days=181)
+    assert report.window.to == T0
+    assert len(report.per_host) == 2
+    assert report.incidents == []
+    assert influx_store.pings == 1
+    assert all(host.reconciled_sample_count is None for host in report.per_host)
 
 
 async def test_the_timeline_is_bounded_to_its_newest_rows(

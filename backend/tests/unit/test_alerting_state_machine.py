@@ -107,6 +107,13 @@ class _Scalars:
     def first(self) -> Any:
         return self._rows[0] if self._rows else None
 
+    def one(self) -> Any:
+        # ``one()`` is what the override upsert reads back: a statement that must
+        # return exactly the row it wrote.
+        if len(self._rows) != 1:
+            raise AssertionError(f"expected exactly one row, found {len(self._rows)}")
+        return self._rows[0]
+
 
 class _Result:
     """The slice of SQLAlchemy's ``Result`` the service reads off a statement."""
@@ -135,6 +142,22 @@ def _sql(statement: Any) -> str:
         dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
     )
     return " ".join(str(compiled).split())
+
+
+def _alerting_records(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
+    """Return the records this module's logger emitted at ``level``, in order."""
+    return [
+        record
+        for record in caplog.records
+        if record.name == alerting.__name__ and record.levelno == level
+    ]
+
+
+def _only_alerting_record(caplog: pytest.LogCaptureFixture, level: int) -> logging.LogRecord:
+    """Return the single record this module's logger emitted at ``level``."""
+    records = _alerting_records(caplog, level)
+    assert len(records) == 1
+    return records[0]
 
 
 class _Session:
@@ -172,7 +195,9 @@ class _Session:
     def add(self, row: Any) -> None:
         self.added.append(row)
 
-    async def execute(self, statement: Any) -> _Result:
+    async def execute(self, statement: Any, *, execution_options: Any = None) -> _Result:
+        # ``execution_options`` is accepted because the override upsert asks for
+        # ``populate_existing``; the scripted answer is the row the service reads back.
         self.statements.append(statement)
         if not self.answers:
             raise AssertionError(f"the test scripted no answer for: {_sql(statement)}")
@@ -1278,13 +1303,17 @@ def test_write_state_stamps_only_a_row_whose_judgement_changed() -> None:
     )
 
 
-async def test_evaluate_report_skips_a_host_whose_evaluation_is_already_in_flight() -> None:
+async def test_evaluate_report_skips_a_host_whose_evaluation_is_already_in_flight(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     alerting._in_flight.add(HOST_ID)
     session = _Session()
-    transitions = await alerting.evaluate_report(
-        _host(), _report(usage_idle=5.0), session=session, now=NOW
-    )
+    with caplog.at_level(logging.INFO, logger="app.services.alerting"):
+        transitions = await alerting.evaluate_report(
+            _host(), _report(usage_idle=5.0), session=session, now=NOW
+        )
     assert transitions == []
+    assert _only_alerting_record(caplog, logging.INFO).host_id == HOST_ID
     assert session.statements == []
     assert alerting._in_flight == {HOST_ID}
 
@@ -1403,8 +1432,9 @@ async def test_evaluate_report_warns_and_skips_a_process_rule_with_a_blank_targe
     with caplog.at_level(logging.WARNING, logger="app.services.alerting"):
         transitions = await alerting.evaluate_report(_host(), _report(), session=session, now=NOW)
     assert transitions == []
-    assert f"alert rule {RULE_ID} skipped for host {HOST_ID}" in caplog.text
     assert "process.present rule has a blank target" in caplog.text
+    record = _only_alerting_record(caplog, logging.WARNING)
+    assert (record.rule_id, record.host_id) == (RULE_ID, HOST_ID)
     assert session.added == []
 
 
@@ -1486,6 +1516,7 @@ async def test_sweep_skips_a_host_silent_for_more_than_three_report_intervals(
         assert await alerting.sweep(session, now=NOW) == []
     assert "alert sweep skipped host" in caplog.text
     assert "last report is 91 s old" in caplog.text
+    assert _only_alerting_record(caplog, logging.DEBUG).host_id == HOST_ID
     assert session.commits == 0
     assert len(session.statements) == 1
 
@@ -1506,10 +1537,14 @@ async def test_sweep_covers_a_host_silent_for_exactly_three_report_intervals() -
     assert alerting._in_flight == set()
 
 
-async def test_sweep_skips_a_host_whose_evaluation_is_in_flight() -> None:
+async def test_sweep_skips_a_host_whose_evaluation_is_in_flight(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     session = _Session(_rows(_host()), _rows(_rule()))
     alerting._in_flight.add(HOST_ID)
-    assert await alerting.sweep(session, now=NOW) == []
+    with caplog.at_level(logging.INFO, logger="app.services.alerting"):
+        assert await alerting.sweep(session, now=NOW) == []
+    assert _only_alerting_record(caplog, logging.INFO).host_id == HOST_ID
     # The rules are loaded before the claim is tried; no state row is read for a host the
     # tick did not claim, and nothing is committed.
     assert len(session.statements) == 2
@@ -1587,6 +1622,8 @@ async def test_sweep_warns_and_skips_a_process_rule_with_a_blank_target(
     with caplog.at_level(logging.WARNING, logger="app.services.alerting"):
         assert await alerting.sweep(session, now=NOW) == []
     assert "process.present rule has a blank target" in caplog.text
+    record = _only_alerting_record(caplog, logging.WARNING)
+    assert (record.rule_id, record.host_id) == (RULE_ID, HOST_ID)
     assert session.commits == 1
 
 
@@ -2007,24 +2044,191 @@ async def test_update_rule_sets_and_clears_the_channel_configuration() -> None:
     assert fresh.channel_config == {"recipients": ["ops@example.com"]}
 
 
+def _host_down_rule(**overrides: Any) -> AlertRule:
+    """The system-owned ``host.alive`` rule as ``get_or_create_host_down_rule`` creates it."""
+    values: dict[str, Any] = {
+        "name": alerting.HOST_DOWN_RULE_NAME,
+        "metric": alerting.HOST_DOWN_METRIC,
+        "comparison": "absent",
+        "threshold": None,
+        "unit": "",
+        "target": "",
+        "consecutive_breaches": 1,
+        "severity": "critical",
+        "channels": ["email", "slack"],
+        "channel_config": {"recipients": list(alerting.HOST_DOWN_RECIPIENTS)},
+        "repeat_interval_seconds": 3600,
+        "enabled": True,
+    }
+    values.update(overrides)
+    return _rule(**values)
+
+
+async def test_update_rule_on_the_system_owned_rule_edits_the_channels_and_recipients() -> None:
+    rule = _host_down_rule()
+    session = _Session(objects=[rule])
+    updated = await alerting.update_rule(
+        session, RULE_ID, AlertRuleUpdate(channels=["email"], channel_config=RECIPIENTS)
+    )
+    assert updated.channels == ["email"]
+    assert updated.channel_config == RECIPIENTS
+    assert rule.channels == ["email"]
+    assert rule.channel_config == {"recipients": ["ops@example.com"]}
+    assert (rule.name, rule.metric, rule.target, rule.enabled) == (
+        alerting.HOST_DOWN_RULE_NAME,
+        alerting.HOST_DOWN_METRIC,
+        "",
+        True,
+    )
+    assert session.statements == []
+    assert session.flushes == 1
+
+
+async def test_update_rule_on_the_system_owned_rule_keeps_the_stored_channel_config() -> None:
+    rule = _host_down_rule()
+    session = _Session(objects=[rule])
+    updated = await alerting.update_rule(session, RULE_ID, AlertRuleUpdate(channels=["slack"]))
+    assert updated.channels == ["slack"]
+    assert updated.channel_config == ChannelConfig(recipients=["ops@fleetview.local"])
+    assert rule.channel_config == {"recipients": ["ops@fleetview.local"]}
+    assert session.flushes == 1
+
+
+async def test_update_rule_on_the_system_owned_rule_clears_a_slack_only_channel_config() -> None:
+    rule = _host_down_rule(channels=["slack"])
+    session = _Session(objects=[rule])
+    cleared = await alerting.update_rule(session, RULE_ID, AlertRuleUpdate(channel_config=None))
+    assert cleared.channel_config is None
+    assert rule.channel_config is None
+    assert rule.channels == ["slack"]
+    assert session.flushes == 1
+
+
+async def test_update_rule_on_the_system_owned_rule_with_an_empty_patch_writes_nothing() -> None:
+    rule = _host_down_rule(channels=["slack"], channel_config=None)
+    session = _Session(objects=[rule])
+    updated = await alerting.update_rule(session, RULE_ID, AlertRuleUpdate())
+    assert updated.channels == ["slack"]
+    assert updated.channel_config is None
+    assert (rule.channels, rule.channel_config, rule.enabled) == (["slack"], None, True)
+    assert session.added == []
+    assert session.flushes == 1
+
+
+async def test_update_rule_on_the_system_owned_rule_refuses_email_without_recipients() -> None:
+    slack_only = _host_down_rule(channels=["slack"], channel_config=None)
+    session = _Session(objects=[slack_only])
+    with pytest.raises(AppError) as excinfo:
+        await alerting.update_rule(session, RULE_ID, AlertRuleUpdate(channels=["email"]))
+    assert excinfo.value.code == ErrorCode.validation_error
+    assert excinfo.value.status_code == 422
+    assert set(excinfo.value.details["fields"]) == {"body"}
+    assert "channel_config.recipients" in excinfo.value.details["fields"]["body"]
+    assert slack_only.channels == ["slack"]
+    assert session.flushes == 0
+
+    # Clearing the recipients of a rule that still uses email is the same refusal: the
+    # merged pair is what is judged, never the patch alone.
+    stored = _host_down_rule()
+    session = _Session(objects=[stored])
+    with pytest.raises(AppError) as excinfo:
+        await alerting.update_rule(session, RULE_ID, AlertRuleUpdate(channel_config=None))
+    assert excinfo.value.code == ErrorCode.validation_error
+    assert excinfo.value.status_code == 422
+    assert "channel_config.recipients" in excinfo.value.details["fields"]["body"]
+    assert stored.channel_config == {"recipients": ["ops@fleetview.local"]}
+    assert session.flushes == 0
+
+
+@pytest.mark.parametrize(
+    ("patch", "fields"),
+    [
+        (AlertRuleUpdate(name="Outage"), {"name"}),
+        (AlertRuleUpdate(metric="cpu.usage_total"), {"metric"}),
+        (AlertRuleUpdate(comparison="gt"), {"comparison"}),
+        (AlertRuleUpdate(threshold=50.0), {"threshold"}),
+        (AlertRuleUpdate(unit="%"), {"unit"}),
+        (AlertRuleUpdate(target="nginx.service"), {"target"}),
+        (AlertRuleUpdate(consecutive_breaches=3), {"consecutive_breaches"}),
+        (AlertRuleUpdate(severity="warning"), {"severity"}),
+        (AlertRuleUpdate(repeat_interval_seconds=60), {"repeat_interval_seconds"}),
+        (AlertRuleUpdate(enabled=False), {"enabled"}),
+        (
+            AlertRuleUpdate(channels=["slack"], enabled=False, threshold=50.0),
+            {"enabled", "threshold"},
+        ),
+    ],
+    ids=[
+        "name",
+        "metric",
+        "comparison",
+        "threshold",
+        "unit",
+        "target",
+        "consecutive_breaches",
+        "severity",
+        "repeat_interval_seconds",
+        "enabled",
+        "several-at-once",
+    ],
+)
+async def test_update_rule_on_the_system_owned_rule_refuses_every_immutable_member(
+    patch: AlertRuleUpdate, fields: set[str]
+) -> None:
+    rule = _host_down_rule()
+    session = _Session(objects=[rule])
+    with pytest.raises(AppError) as excinfo:
+        await alerting.update_rule(session, RULE_ID, patch)
+    assert excinfo.value.code == ErrorCode.validation_error
+    assert excinfo.value.status_code == 422
+    assert list(excinfo.value.details["fields"]) == sorted(fields)
+    assert set(excinfo.value.details["fields"].values()) == {
+        "only channels and channel_config may be edited on the system-owned host-down rule"
+    }
+    assert (rule.name, rule.metric, rule.comparison, rule.enabled) == (
+        alerting.HOST_DOWN_RULE_NAME,
+        alerting.HOST_DOWN_METRIC,
+        "absent",
+        True,
+    )
+    assert rule.channels == ["email", "slack"]
+    assert session.flushes == 0
+
+
+async def test_put_override_on_the_system_owned_rule_is_a_404() -> None:
+    session = _Session(objects=[_host_down_rule(), _host()])
+    with pytest.raises(AppError) as excinfo:
+        await alerting.put_override(session, RULE_ID, HOST_ID, AlertRuleOverridePut(enabled=False))
+    assert (excinfo.value.code, excinfo.value.status_code) == (ErrorCode.not_found, 404)
+    assert excinfo.value.details == {"rule_id": RULE_ID}
+    assert session.statements == []
+    assert session.flushes == 0
+
+
 async def test_put_override_creates_a_row_that_inherits_what_it_was_not_given() -> None:
-    session = _Session(objects=[_rule(), _host()])
+    session = _Session(_rows(_override(threshold=80.0)), objects=[_rule(), _host()])
     override = await alerting.put_override(
         session, RULE_ID, HOST_ID, AlertRuleOverridePut(threshold=80.0)
     )
     assert override.threshold == 80.0
     assert (override.consecutive_breaches, override.target, override.enabled) == (None, None, None)
     assert (override.rule_id, override.host_id) == (RULE_ID, HOST_ID)
-    assert [type(row) for row in session.added] == [AlertRuleOverride]
+    assert session.added == []
     assert session.flushes == 1
     assert session.commits == 0
+    # One statement claims the composite primary key itself: the losing half of two
+    # concurrent puts is resolved by the database instead of a check-then-act.
+    assert len(session.sqls) == 1
+    sql = session.sqls[0]
+    assert "INSERT INTO alert_rule_overrides (rule_id, host_id, threshold) VALUES" in sql
+    assert f"({RULE_ID}, '{HOST_ID}', 80.0)" in sql
+    assert "ON CONFLICT (rule_id, host_id) DO UPDATE SET threshold = excluded.threshold" in sql
+    assert "RETURNING alert_rule_overrides.rule_id" in sql
 
 
 async def test_put_override_replaces_only_the_members_the_request_names_and_clears_nulls() -> None:
-    existing = _override(
-        threshold=80.0, consecutive_breaches=5, target="nginx.service", enabled=True
-    )
-    session = _Session(objects=[_rule(), _host(), existing])
+    stored = _override(threshold=80.0, consecutive_breaches=2, target=None, enabled=True)
+    session = _Session(_rows(stored), objects=[_rule(), _host()])
     override = await alerting.put_override(
         session, RULE_ID, HOST_ID, AlertRuleOverridePut(consecutive_breaches=2, target=None)
     )
@@ -2036,6 +2240,34 @@ async def test_put_override_replaces_only_the_members_the_request_names_and_clea
     ) == (80.0, 2, None, True)
     assert session.added == []
     assert session.flushes == 1
+    # Only the members the body supplied appear in the update list, and no others: an
+    # omitted member keeps the column it already holds and an explicit null writes NULL.
+    assert (
+        "ON CONFLICT (rule_id, host_id) DO UPDATE SET "
+        "consecutive_breaches = excluded.consecutive_breaches, target = excluded.target "
+        "RETURNING"
+    ) in session.sqls[0]
+
+
+async def test_put_override_with_an_empty_body_still_claims_the_row() -> None:
+    session = _Session(_rows(_override()), objects=[_rule(), _host()])
+    override = await alerting.put_override(session, RULE_ID, HOST_ID, AlertRuleOverridePut())
+    assert (override.rule_id, override.host_id) == (RULE_ID, HOST_ID)
+    assert (override.threshold, override.consecutive_breaches, override.target) == (
+        None,
+        None,
+        None,
+    )
+    assert override.enabled is None
+    assert session.added == []
+    assert session.flushes == 1
+    assert session.commits == 0
+    # The body assigns nothing, so the update writes the key back to itself: the row
+    # is created when it was absent and left standing when it was already there.
+    sql = session.sqls[0]
+    assert "INSERT INTO alert_rule_overrides (rule_id, host_id) VALUES" in sql
+    assert f"({RULE_ID}, '{HOST_ID}')" in sql
+    assert "ON CONFLICT (rule_id, host_id) DO UPDATE SET rule_id = excluded.rule_id" in sql
 
 
 async def test_put_override_refuses_an_unknown_rule_or_an_unknown_host() -> None:
@@ -2137,6 +2369,7 @@ async def test_list_alerts_returns_each_instance_with_its_rule_host_and_stored_s
     assert by_id[11].host.id == HOST_ID
     assert by_id[11].host.open_alerts == 2
     assert by_id[11].host.labels == {}
-    assert "alert instance 14 skipped" in caplog.text
-    assert "alert instance 15 skipped" in caplog.text
+    skipped = _alerting_records(caplog, logging.DEBUG)
+    assert [record.instance_id for record in skipped] == [14, 15]
+    assert all("skipped" in record.getMessage() for record in skipped)
     assert len(session.statements) == 4

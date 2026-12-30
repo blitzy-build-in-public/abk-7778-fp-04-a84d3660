@@ -52,9 +52,9 @@ bucket's 730-day retention caps every metric query.
 The shortest of the windows behind the incident timeline is the 180-day `deployments` one,
 so `GET /api/v1/incidents` refuses a window wider than 180 days (`422 invalid_range`,
 `details: {"max_days": 180}`) rather than answer with a timeline silently missing its
-failed deployments; `GET /api/v1/reports/sla` keeps its 400-day window and reads the same
-merge, so its `deployment_failed` entries reach back only 180 days while its availability
-and incident figures cover the full 400-day window.
+failed deployments; `GET /api/v1/reports/sla` keeps its 400-day window for its availability
+and incident figures, and its `incidents` array — the same merge — covers the newest 180
+days of the window, the span every timeline source is retained for.
 
 These tables never expire, and the retention worker declares each with no window so the
 never-expiring half of the contract is stated rather than implied: `users`, `sessions`,

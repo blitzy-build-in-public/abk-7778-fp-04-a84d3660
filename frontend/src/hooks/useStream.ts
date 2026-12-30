@@ -555,7 +555,6 @@ function dispatch(envelope: StreamEnvelope): void {
       return;
     case 'deployment.status':
       invalidate(DEPLOYMENTS_PREFIX);
-      invalidate(queryKeys.deployment(envelope.data.deployment_id));
       return;
     case 'action.result':
       invalidate(queryKeys.host(envelope.data.host_id));
@@ -643,13 +642,10 @@ function invalidateTopic(topic: string): void {
   if (topic.startsWith(DEPLOY_TOPIC_PREFIX)) {
     const deploymentRef = topic.slice(DEPLOY_TOPIC_PREFIX.length);
     if (deploymentRef !== '') {
+      // The deployments list is the only deployment query key (plan 0.7.3
+      // defines no single-deployment read), so a `deploy:<id>` topic
+      // invalidates that prefix and nothing else.
       invalidate(DEPLOYMENTS_PREFIX);
-      // A topic carries the id as text, while the deployment query key holds the
-      // numeric id the wire sends (`deployment_id`): a numeric suffix is turned
-      // back into a number so the detail query actually matches.
-      invalidate(
-        queryKeys.deployment(/^\d+$/.test(deploymentRef) ? Number(deploymentRef) : deploymentRef),
-      );
     }
   }
 }

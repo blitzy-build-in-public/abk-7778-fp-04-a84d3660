@@ -24,26 +24,33 @@ the report truthful, and each one is the reason a line below exists.
   raises ``invalid_range`` (422) rather than answering from a table whose retention worker
   has already dropped the older rows: a shortened history reads as complete availability,
   which is the one thing an SLA screen must never show (plan 0.4.4: ``alert_instances``,
-  ``alert_events`` and ``host_status_events`` are retained 400 days). The end is then
+  ``alert_events`` and ``host_status_events`` are retained 400 days). The incident
+  timeline has a tighter ceiling of its own — :data:`INCIDENT_WINDOW_MAX`, 180 days, the
+  retention of its failed-deployment source (plan 0.4.4: ``deployments`` are retained 180
+  days) — and a wider timeline window is refused rather than answered with a timeline that
+  silently omits every ``deployment_failed`` row. The end is then
   clamped to the current instant, because a window reaching into the future holds no
   measured time: without the clamp a request ending tomorrow would charge every host a day
   of downtime it has not had. A window lying wholly in the future is left with no width
-  and refused as ``invalid_range`` like any other empty one. The timeline alone caps its
-  window more tightly, at :data:`INCIDENT_WINDOW_MAX`: one of its three sources is
-  ``deployments``, retained 180 days, so a wider window could only be answered with a
-  timeline silently missing its ``deployment_failed`` rows (see :func:`timeline`). The
-  report keeps the 400-day window for its availability and incident figures, which come
-  from the 400-day tables.
+  and refused as ``invalid_range`` like any other empty one.
 * **A host is judged only over the time it existed.** ``total_seconds`` is the window
   clipped to ``hosts.registered_at``, so a host enrolled yesterday is not charged for a
   month it was not in the fleet, and an ``up`` interval that started before enrolment
   cannot add time the host did not have. A host whose registered time is at or past the
   window end has no width at all and reads ``100.0`` percent — an empty window holds no
   unavailable time to report.
-* **Incidents come from the alert instances that overlap the window, and MTTA/MTTR are
-  ``None`` when nothing was measured.** ``incident_count`` counts every ``alert_instances``
-  row overlapping the window whatever its state, because a silenced instance still counts
-  its downtime (plan 0.4.8: maintenance windows are not exclusions). The mean time to
+* **Incidents come from the alert instances that have fired and overlap the window, and
+  MTTA/MTTR are ``None`` when nothing was measured.** ``incident_count`` counts every
+  ``alert_instances`` row overlapping the window that has fired: the alerting service has
+  written its firing ``alert_events`` row (``alert_firing``, or the bare ``firing``
+  spelling earlier rows carry — :data:`_FIRING_EVENT_TYPES`) and the instance is not
+  ``pending``. A ``pending`` instance has only breached under the rule's
+  ``consecutive_breaches`` — it has no firing row and sends nothing — and a pending
+  instance the next healthy evaluation closes resolves without ever having fired, its only
+  event being ``alert_resolved``; neither counts as an incident nor adds incident
+  downtime, so a single-sample spike reports nothing in the SLA figures (plan 0.10.2 #4).
+  An instance that fired stays counted when it is acknowledged, silenced or resolved
+  (plan 0.4.8: maintenance windows are not exclusions; plan 0.10.2 #9). The mean time to
   acknowledge and to resolve are taken over the acknowledgement and resolution instants
   that fall inside the window, clamped at zero so a clock oddity cannot produce a negative
   duration, and each is ``None`` rather than ``0.0`` when that set is empty, so the
@@ -51,12 +58,11 @@ the report truthful, and each one is the reason a line below exists.
   two means are pooled over every incident of the selected hosts, never a mean of the
   per-host means: a host with one incident and a host with ten must not count the same.
   ``incident_downtime_seconds`` is the downtime the plan derives from those same
-  ``alert_instances`` rows (plan 0.4.6): the sum, over the instances overlapping the
-  window, of the seconds each covers inside it — ``started_at`` to ``resolved_at`` or the
-  window end, clipped at both ends. It is published beside the interval-derived
-  ``downtime_seconds`` and never replaces it: the contractual figure stays interval-derived
-  (plan 0.4.4), so a host down with no alert instance still shows its downtime minutes and
-  zero incidents.
+  ``alert_instances`` rows (plan 0.4.6): the sum, over the counted instances, of the
+  seconds each covers inside it — ``started_at`` to ``resolved_at`` or the window end,
+  clipped at both ends. It is published beside the interval-derived ``downtime_seconds``
+  and never replaces it: the contractual figure stays interval-derived (plan 0.4.4), so a
+  host down with no alert instance still shows its downtime minutes and zero incidents.
 * **The fleet availability is time-weighted.** ``available_seconds``, ``total_seconds``,
   ``downtime_seconds`` and ``incident_downtime_seconds`` are sums of the per-host rows and
   the percentage is the ratio of the first two, so a hundred healthy hosts do not outvote
@@ -73,11 +79,16 @@ the report truthful, and each one is the reason a line below exists.
   bounded in SQL to the newest :data:`MAX_INCIDENTS` rows of the window before they are
   merged in ascending time order with a deterministic tiebreak, and the merge keeps the
   newest :data:`MAX_INCIDENTS` of all three, so the same window always answers the same
-  order and a 400-day window reads thousands of rows rather than the whole retained
-  history. The same projection answers ``GET /api/v1/incidents`` and
-  ``SlaReportResponse.incidents``, so the timeline endpoint and the report cannot
-  disagree. A summary is one sentence assembled here from the rule name, the verb and
-  the host: no alert value, payload or credential is read or rendered (plan 0.4.7).
+  order and a window at the :data:`INCIDENT_WINDOW_MAX` ceiling reads thousands of rows
+  rather than the whole retained history. No timeline window is ever wider than that
+  ceiling — the retention of its shortest-lived source — so a timeline answer is never
+  partial; a report window wider than it carries the timeline of its newest
+  :data:`INCIDENT_WINDOW_MAX` span, the part every source is complete for, while its
+  availability and incident counts stay over the full window. The same projection answers
+  ``GET /api/v1/incidents`` and ``SlaReportResponse.incidents``, so the timeline endpoint
+  and the report cannot disagree. A summary is one sentence assembled here from the rule
+  name, the verb and the host: no alert value, payload or credential is read or rendered
+  (plan 0.4.7).
 
 Selection and refusal
 ---------------------
@@ -114,6 +125,7 @@ from app.db.models import (
     AlertEvent,
     AlertInstance,
     AlertRule,
+    AlertState,
     Deployment,
     DeploymentKind,
     DeploymentStatus,
@@ -155,13 +167,13 @@ logger = logging.getLogger(__name__)
 # response into the browser.
 MAX_INCIDENTS: Final[int] = 1_000
 
-# The retention of ``deployments`` (plan 0.4.4), the shortest of the three sources the
-# incident timeline merges. A timeline window wider than this could only be answered with
-# a timeline silently missing its ``deployment_failed`` rows, which reads as a complete
-# one, so :func:`timeline` refuses it. The SLA report keeps
-# :data:`app.services.uptime.MAX_WINDOW` for its availability and incident figures, which
-# come from the 400-day tables; the ``incidents`` array it carries is the same projection
-# and reaches back over ``deployments`` only as far as this window.
+# The widest incident timeline window that can be answered completely: 180 days. The
+# timeline's three sources do not share one retention — failed deployments are retained 180
+# days (plan 0.4.4) while ``alert_instances``, ``alert_events`` and ``host_status_events``
+# are retained 400 days — so a wider timeline window would silently omit every
+# ``deployment_failed`` row and read as a complete history. The SLA report's availability
+# and incident counts keep reading the 400-day tables (:data:`app.services.uptime.MAX_WINDOW`)
+# and are unaffected; only its timeline is bounded to this ceiling.
 INCIDENT_WINDOW_MAX: Final[timedelta] = timedelta(days=180)
 
 # The two columns the availability reconciliation reads out of a record (plan 0.7.2): the
@@ -214,6 +226,12 @@ _ALERT_EVENT_VERBS: Final[dict[str, str]] = {
     "alert_silenced": "silenced",
     "alert_pending": "pending",
 }
+
+# The ``alert_events.event_type`` spellings that record an instance firing: the
+# ``alert_firing`` token ``app.services.alerting`` writes (its ``EVENT_FIRING``) and the
+# bare ``firing`` spelling earlier rows and the test fixtures carry — :func:`_alert_event_kind`
+# renders both as the ``alert_firing`` timeline kind.
+_FIRING_EVENT_TYPES: Final[tuple[str, ...]] = ("firing", "alert_firing")
 
 
 def _fail(
@@ -323,6 +341,29 @@ def _check_window(start: datetime, stop: datetime) -> tuple[datetime, datetime]:
     return begin, end
 
 
+def _check_timeline_window(begin: datetime, end: datetime) -> None:
+    """Refuse a timeline window wider than the shortest of its sources' retentions.
+
+    The timeline merges host status boundaries, alert transitions and failed deployments,
+    and those tables are not retained for the same time: ``deployments`` rows are retained
+    180 days (plan 0.4.4) while the interval and alert tables are retained 400 days. A
+    window wider than :data:`INCIDENT_WINDOW_MAX` would therefore answer a timeline that
+    silently omits every ``deployment_failed`` row, which is the "a shortened history reads
+    as complete" failure the report's own 400-day refusal exists to prevent. Both instants
+    are expected in UTC already; an empty or inverted window is not this check's concern
+    and is refused by :func:`_check_window`. The message and ``details`` shape are the ones
+    ``app.api.routes_uptime._refuse_wide_window`` emits, so the route and the service
+    answer the same refusal for the same request.
+    """
+    if end - begin > INCIDENT_WINDOW_MAX:
+        _fail(
+            ErrorCode.invalid_range,
+            "the requested window is wider than the 180-day retention of the incident timeline",
+            details={"max_days": INCIDENT_WINDOW_MAX.days},
+            status_code=_INVALID_RANGE_STATUS,
+        )
+
+
 def _resolve_window(
     start: datetime,
     stop: datetime,
@@ -410,11 +451,12 @@ class _HostRef:
 class _HostIncidents:
     """One host's incident arithmetic inside the window.
 
-    ``count`` counts every instance overlapping the window whatever its state. The two
-    duration lists hold the samples whose acknowledgement or resolution instant fell
-    inside the window, so a mean over either is over measured incidents only.
-    ``downtime_seconds`` is the alert-instance-derived downtime: the sum of the seconds
-    each overlapping instance covers inside the window (plan 0.4.6).
+    ``count`` counts every instance that fired and overlaps the window — the rows
+    :func:`_incidents_by_host` admits. The two duration lists hold the samples whose
+    acknowledgement or resolution instant fell inside the window, so a mean over either is
+    over measured incidents only. ``downtime_seconds`` is the alert-instance-derived
+    downtime: the sum of the seconds each counted instance covers inside the window (plan
+    0.4.6).
     """
 
     count: int = 0
@@ -520,16 +562,23 @@ async def _incidents_by_host(
 
     The instances read are those overlapping the half-open window — started before the end
     and either unresolved or resolved after the start — so an incident that began before
-    the window and is still open counts in it. Every overlapping instance counts towards
-    ``incident_count`` whatever its state, because a silenced instance still counts its
-    downtime (plan 0.4.8).
+    the window and is still open counts in it. Only instances that have fired count
+    towards ``incident_count``: the row is not ``pending`` and the alerting service has
+    written its firing ``alert_events`` row (:data:`_FIRING_EVENT_TYPES`). A ``pending``
+    instance is opened on the first breaching evaluation under the rule's
+    ``consecutive_breaches`` with no ``alert_events`` row and sends nothing, and one the
+    next healthy evaluation closes resolves without ever having fired — its only event is
+    ``alert_resolved`` — so neither counts: counting either would report an incident and
+    its downtime for a single-sample spike that never fired (plan 0.10.2 #4). An instance
+    that fired still counts its downtime when it is acknowledged, silenced or resolved
+    (plan 0.10.2 #9).
 
-    ``downtime_seconds`` accumulates, for every overlapping instance, the part of it that
-    lies inside the window — ``max(started_at, begin)`` to ``min(resolved_at or end,
-    end)`` — which is the alert-instance-derived downtime the plan's SLA report derives
-    from ``alert_instances`` (plan 0.4.6). It is published beside the interval-derived
-    downtime and never replaces it (plan 0.4.4), and it costs no extra query: the two
-    bounds are columns this statement already selects.
+    ``downtime_seconds`` accumulates, for every counted instance, the part of it that lies
+    inside the window — ``max(started_at, begin)`` to ``min(resolved_at or end, end)`` —
+    which is the alert-instance-derived downtime the plan's SLA report derives from
+    ``alert_instances`` (plan 0.4.6). It is published beside the interval-derived downtime
+    and never replaces it (plan 0.4.4), and it costs no extra query: the two bounds are
+    columns this statement already selects.
 
     The two duration samples are taken only from instances whose acknowledgement or
     resolution instant lies inside ``[begin, end)``: an incident acknowledged before the
@@ -538,6 +587,7 @@ async def _incidents_by_host(
     cannot produce a negative mean.
     """
     keys = [host.host_id for host in hosts]
+    fired = select(AlertEvent.instance_id).where(AlertEvent.event_type.in_(_FIRING_EVENT_TYPES))
     statement = select(
         AlertInstance.host_id,
         AlertInstance.started_at,
@@ -545,6 +595,8 @@ async def _incidents_by_host(
         AlertInstance.resolved_at,
     ).where(
         AlertInstance.host_id.in_(keys),
+        AlertInstance.state != AlertState.pending.value,
+        AlertInstance.id.in_(fired),
         AlertInstance.started_at < end,
         or_(AlertInstance.resolved_at.is_(None), AlertInstance.resolved_at > begin),
     )
@@ -757,12 +809,18 @@ async def _collect_incidents(
     Each source is bounded in SQL to the newest :data:`MAX_INCIDENTS` rows of the window
     before the three are merged — the alert events and the failed deployments by a
     descending ``ORDER BY`` with ``LIMIT``, the boundaries by ``limit=`` on
-    :func:`app.services.uptime.status_transitions` — so a 400-day window, the widest one
-    :func:`_resolve_window` admits, reads at most three thousand rows instead of the whole
-    retained history. The merged newest :data:`MAX_INCIDENTS` is unchanged: a source's
-    dropped rows are older than the rows it kept, so they would be cut from the merged
-    list anyway.
+    :func:`app.services.uptime.status_transitions` — so a window at the
+    :data:`INCIDENT_WINDOW_MAX` ceiling, the widest this builder admits, reads at most
+    three thousand rows instead of the whole retained history. The merged newest
+    :data:`MAX_INCIDENTS` is unchanged: a source's dropped rows are older than the rows it
+    kept, so they would be cut from the merged list anyway.
+
+    The ceiling is enforced here, as this shared builder's own contract, so no caller can
+    obtain a partial timeline: a window wider than :data:`INCIDENT_WINDOW_MAX` is
+    ``invalid_range`` (422) before a single query is issued, because the failed-deployment
+    source is retained 180 days while the interval and alert tables are retained 400.
     """
+    _check_timeline_window(begin, end)
     names = {host.host_id: host.name for host in hosts}
     keys = list(names)
     rows: list[IncidentRead] = []
@@ -813,7 +871,8 @@ async def _collect_incidents(
             AlertEvent.created_at < end,
         )
         # Newest first in SQL so the LIMIT keeps the rows the merged timeline keeps: a
-        # 400-day window over a busy fleet holds far more events than one response carries.
+        # window at the INCIDENT_WINDOW_MAX ceiling over a busy fleet holds far more events
+        # than one response carries.
         .order_by(AlertEvent.created_at.desc(), AlertEvent.id.desc())
         .limit(MAX_INCIDENTS)
     )
@@ -949,7 +1008,10 @@ async def report(
     its downtime minutes and zero incidents. ``meets_target`` is set here against this
     request's ``target`` rather than left to the schema's default, and the fleet row
     rolls the hosts up by time and pools their response times. ``incidents`` is the same
-    chronological timeline :func:`incidents` returns for the same window and selection.
+    chronological timeline :func:`incidents` returns for the same window and selection when
+    the window is at most :data:`INCIDENT_WINDOW_MAX` (180 days) wide; a wider report's
+    timeline covers only the newest 180 days of the window, the span every timeline source
+    is retained for, while ``per_host`` and ``fleet`` cover the whole window.
     ``window`` echoes the two instants the report was computed over, so a relative
     request is answered with concrete timestamps the client can display and re-request.
     """
@@ -970,7 +1032,12 @@ async def report(
     reconciled = await _reconciled_sample_counts(
         [host.host_id for host in hosts], begin=begin, end=end
     )
-    timeline = await _collect_incidents(session, begin=begin, end=end, hosts=hosts)
+    # The timeline's failed-deployment source is retained 180 days (plan 0.4.4), so a wider
+    # report's timeline covers the newest 180 days of its window — the span every source is
+    # complete for — while the per-host availability and incident figures above cover the
+    # whole window.
+    timeline_begin = max(begin, end - INCIDENT_WINDOW_MAX)
+    timeline = await _collect_incidents(session, begin=timeline_begin, end=end, hosts=hosts)
 
     per_host: list[SlaHostReport] = []
     acknowledge_pool: list[float] = []
@@ -1036,25 +1103,16 @@ async def timeline(
     and a selection that matches no host answers ``[]`` rather than a refusal, which is
     what the incident endpoint documents for an id nothing matches.
 
-    The window is resolved exactly as :func:`report` resolves it — refused when empty,
-    inverted or wider than the interval retention, and cut at ``now`` — with one tighter
-    ceiling: a window wider than :data:`INCIDENT_WINDOW_MAX` (the 180-day ``deployments``
-    retention) is ``invalid_range`` at 422 with ``details={"max_days": 180}``. Failed
-    deployments are one of the three sources merged here, so a wider window could only be
-    answered with a timeline silently missing every ``deployment_failed`` row, which reads
-    as a complete one. The report is not capped with it: its availability and incident
-    figures come from the 400-day tables, and only its ``incidents`` array reaches back
-    over ``deployments`` as far as that table's retention.
+    The window is judged on the request as it arrived: a window wider than
+    :data:`INCIDENT_WINDOW_MAX` (180 days) is refused ``invalid_range`` at 422 with
+    ``details={"max_days": 180}`` before any query is issued, because the timeline's
+    failed-deployment source is retained only that long (plan 0.4.4) and a wider answer
+    would silently omit every ``deployment_failed`` row. The window is then resolved
+    exactly as :func:`report` resolves it — refused when empty or inverted, and cut at
+    ``now`` — so the timeline a report carries is the timeline this returns for the same
+    window, and a window of at most 180 days answers identically on both surfaces.
     """
-    requested = _as_utc(stop) - _as_utc(start)
-    if requested > INCIDENT_WINDOW_MAX:
-        _fail(
-            ErrorCode.invalid_range,
-            "the requested window is wider than the 180-day retention of the deployments "
-            "the incident timeline carries",
-            details={"max_days": INCIDENT_WINDOW_MAX.days},
-            status_code=_INVALID_RANGE_STATUS,
-        )
+    _check_timeline_window(_as_utc(start), _as_utc(stop))
     begin, end = _resolve_window(start, stop, now)
     statement = select(Host.id, Host.name, Host.registered_at).order_by(
         Host.name.asc(), Host.id.asc()
@@ -1086,9 +1144,14 @@ async def incidents(
     sorted ascending by ``at`` with a deterministic tiebreak. The window, ``host_ids``
     and the host-selection refusals are the report's own — ``invalid_range``,
     ``invalid_host_id`` and ``not_found`` as :func:`report` documents — so the two
-    endpoints cannot disagree about what a bad request means. An empty selection and a
-    window with no event both answer ``[]``.
+    endpoints cannot disagree about what a bad request means, with the timeline's own
+    ceiling on top of the report's: a window wider than :data:`INCIDENT_WINDOW_MAX` (180
+    days, the retention of the failed-deployment source) is ``invalid_range`` at 422 with
+    ``details={"max_days": 180}`` before any query, because a wider answer would silently
+    omit every ``deployment_failed`` row. An empty selection and a window with no event
+    both answer ``[]``.
     """
+    _check_timeline_window(_as_utc(start), _as_utc(stop))
     begin, end = _resolve_window(start, stop, now)
     hosts = await _selected_hosts(session, _validated_host_ids(host_ids))
     if not hosts:

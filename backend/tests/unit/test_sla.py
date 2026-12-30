@@ -8,11 +8,13 @@ defect rather than a flake (plan 0.14.2).
 
 What the suite pins:
 
-* **Refusals.** An empty, inverted or wider-than-400-days window is ``invalid_range`` 422
-  (with ``details={"max_days": 400}`` on the width refusal); a target of 0, a negative, an
-  over-100, a NaN or an infinite value is ``validation_error`` 422; a malformed host id is
-  ``invalid_host_id`` 422 without echoing the rejected text; a well-formed id that names no
-  host is ``not_found`` 404 listing the unknown ids sorted.
+* **Refusals.** An empty, inverted or wider-than-400-days report window is ``invalid_range``
+  422 (with ``details={"max_days": 400}`` on the width refusal), and a timeline window wider
+  than the 180-day ceiling of its failed-deployment source is refused the same way with
+  ``details={"max_days": 180}``; a target of 0, a negative, an over-100, a NaN or an
+  infinite value is ``validation_error`` 422; a malformed host id is ``invalid_host_id`` 422
+  without echoing the rejected text; a well-formed id that names no host is ``not_found``
+  404 listing the unknown ids sorted.
 * **Per-host arithmetic.** An ``up`` interval is clipped to the window and to the host's
   ``registered_at``, an interval still open counts to the window end, an interval wholly
   outside the window contributes nothing, downtime is the window minus availability and a
@@ -20,12 +22,15 @@ What the suite pins:
 * **The target.** ``meets_target`` is set against the requested target rather than the
   schema's 99.9 % default, and the fleet's ``hosts_below_target`` counts the rows that
   missed it.
-* **Incident metrics.** Instances overlapping the window are counted whatever their state,
-  MTTA/MTTR are means over the acknowledgement and resolution instants inside the window
-  (clamped at zero, rounded to whole seconds) and each is ``None`` — never ``0.0`` — when
-  nothing was measured.
+* **Incident metrics.** Every instance overlapping the window that has fired is counted —
+  its state is not ``pending`` and the alerting service has written its firing
+  ``alert_events`` row — while a pending instance, and a pending one the next healthy
+  evaluation resolved without ever firing, adds no incident and no incident downtime
+  (plan 0.10.2 #4); MTTA/MTTR are means over the acknowledgement and resolution instants
+  inside the window (clamped at zero, rounded to whole seconds) and each is ``None`` —
+  never ``0.0`` — when nothing was measured.
 * **The incident-derived downtime.** ``incident_downtime_seconds`` is the seconds each
-  overlapping alert instance covers inside the window — clipped at both ends and counted to
+  counted alert instance covers inside the window — clipped at both ends and counted to
   the window end while unresolved — summed per host and rolled up across the fleet, while
   the contractual ``downtime_seconds`` stays interval-derived so a host down with no alert
   instance still reports its downtime minutes and zero incidents.
@@ -60,6 +65,7 @@ from typing import Any
 import pytest
 from sqlalchemy.dialects import postgresql
 
+from app.api import routes_uptime
 from app.influx import client as influx_client
 from app.schemas.common import AppError, ErrorCode
 from app.schemas.reports import DEFAULT_SLA_TARGET, IncidentRead
@@ -290,6 +296,52 @@ async def test_window_of_exactly_the_retention_is_accepted(store: _FakeStore) ->
     assert result.per_host == []
     assert result.window.from_ == STOP - timedelta(days=400)
     assert result.window.to == STOP
+
+
+def test_incident_window_ceiling_is_the_failed_deployment_retention() -> None:
+    """The timeline's ceiling is 180 days — the retention of its failed-deployment source.
+
+    ``deployments`` rows are retained 180 days while ``alert_instances``, ``alert_events``
+    and ``host_status_events`` are retained 400 days (plan 0.4.4), so the route and the
+    service share one ceiling at the shortest source's retention.
+    """
+    assert timedelta(days=180) == sla.INCIDENT_WINDOW_MAX
+    assert routes_uptime._INCIDENT_WINDOW_MAX == sla.INCIDENT_WINDOW_MAX
+
+
+@pytest.mark.parametrize("entry", ["timeline", "incidents"], ids=["timeline", "incidents"])
+async def test_timeline_entry_points_accept_a_window_at_the_incident_ceiling(
+    store: _FakeStore, entry: str
+) -> None:
+    """A window of exactly ``INCIDENT_WINDOW_MAX`` (180 days) is answered, not refused."""
+    result = await getattr(sla, entry)(
+        _FakeSession(_window_data()), start=STOP - timedelta(days=180), stop=STOP
+    )
+
+    assert result == []
+
+
+@pytest.mark.parametrize("entry", ["timeline", "incidents"], ids=["timeline", "incidents"])
+@pytest.mark.parametrize(
+    "span",
+    [timedelta(days=180, seconds=1), timedelta(days=401)],
+    ids=["one-second-over-the-ceiling", "beyond-the-report-retention"],
+)
+async def test_timeline_entry_points_refuse_a_window_wider_than_the_incident_ceiling(
+    store: _FakeStore, entry: str, span: timedelta
+) -> None:
+    """A timeline window over 180 days is refused before any query, whatever the entry point."""
+    session = _FakeSession(_window_data())
+
+    with pytest.raises(AppError) as raised:
+        await getattr(sla, entry)(session, start=STOP - span, stop=STOP)
+
+    error = _error(raised)
+    assert error.code is ErrorCode.invalid_range
+    assert error.status_code == 422
+    assert "180-day retention of the incident timeline" in error.message
+    assert error.details == {"max_days": 180}
+    assert session.statements == []
 
 
 async def test_a_stop_past_the_current_instant_is_clamped_to_it(store: _FakeStore) -> None:
@@ -547,6 +599,53 @@ async def test_incident_metrics_count_overlaps_and_measure_only_in_window_instan
     assert row.incident_count == 5
     assert row.mtta_seconds == pytest.approx((900.0 + 1200.0 + 0.0) / 3.0)
     assert row.mttr_seconds == pytest.approx((1800.0 + 2400.0) / 2.0)
+
+
+async def test_the_alert_instance_statement_requires_a_fired_instance_in_sql(
+    store: _FakeStore,
+) -> None:
+    """Only a fired instance counts, and both filters are predicates in the SQL.
+
+    A ``pending`` row is opened on breach 1 under the rule's ``consecutive_breaches`` with
+    no ``alert_events`` row and sends nothing, and one the next healthy evaluation closes
+    resolves with only an ``alert_resolved`` event, so neither has fired: counting either
+    would report an incident and its downtime for a single-sample spike (plan 0.10.2 #4).
+    Both the state and the firing-event subquery — ``alert_firing`` and the bare ``firing``
+    spelling the earlier rows carry — are SQL predicates; the statement still selects the
+    four columns the report reads.
+    """
+
+    class _StatementSession(_FakeSession):
+        """A fake session that keeps each statement object beside its SQL text."""
+
+        def __init__(self, data: _Data) -> None:
+            super().__init__(data)
+            self.issued: list[Any] = []
+
+        async def execute(self, statement: Any) -> _FakeResult:
+            self.issued.append(statement)
+            return await super().execute(statement)
+
+    session = _StatementSession(_window_data())
+    await sla.report(session, start=START, stop=STOP)
+
+    statement = next(stmt for stmt in session.issued if "FROM alert_instances" in str(stmt))
+    compiled = statement.compile(
+        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+    )
+    sql = " ".join(str(compiled).split())
+
+    assert re.search(r"alert_instances\.state != 'pending'", sql)
+    assert (
+        "alert_instances.id IN (SELECT alert_events.instance_id FROM alert_events "
+        "WHERE alert_events.event_type IN ('firing', 'alert_firing'))"
+    ) in sql
+    assert list(statement.selected_columns.keys()) == [
+        "host_id",
+        "started_at",
+        "acknowledged_at",
+        "resolved_at",
+    ]
 
 
 async def test_incident_downtime_sums_each_instance_overlap_inside_the_window(
@@ -1149,7 +1248,7 @@ async def test_incidents_refuses_the_same_bad_requests_as_the_report(store: _Fak
     with pytest.raises(AppError) as wide:
         await sla.incidents(_FakeSession(data), start=STOP - timedelta(days=401), stop=STOP)
     assert _error(wide).code is ErrorCode.invalid_range
-    assert _error(wide).details == {"max_days": 400}
+    assert _error(wide).details == {"max_days": 180}
 
     with pytest.raises(AppError) as malformed:
         await sla.incidents(_FakeSession(data), start=START, stop=STOP, host_ids=["nope"])
@@ -1174,6 +1273,76 @@ async def test_report_serialises_the_window_under_from_and_to(store: _FakeStore)
     assert datetime.fromisoformat(body["window"]["to"]) == STOP
     assert body["target"] == 99.5
     assert math.isclose(body["fleet"]["availability_percent"], 100.0)
+
+
+async def test_a_report_wider_than_the_incident_ceiling_keeps_its_figures_and_shortens_its_timeline(
+    store: _FakeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 400-day report keeps full-window figures and windows its timeline to the newest 180 days.
+
+    ``host_status_events``, ``alert_instances`` and ``alert_events`` are retained 400 days, so
+    the per-host availability and incident counts still cover the whole window; the timeline's
+    failed-deployment source is retained 180 days (plan 0.4.4), so the timeline's three reads
+    are bounded to ``[end - 180 days, end)``.
+    """
+    start = STOP - timedelta(days=400)
+    timeline_begin = STOP - sla.INCIDENT_WINDOW_MAX
+    data = _Data(
+        hosts=[(HOST_A, "web-1", start - timedelta(days=30))],
+        # An up interval over the window's first 220 days: windowed to the newest 180 days it
+        # would contribute nothing and the host would read a 180-day total instead.
+        intervals=[(HOST_A, "up", start, start + timedelta(days=220))],
+        # An open instance from ten days in: counted, its downtime measured over all 390 days.
+        instances=[(HOST_A, start + timedelta(days=10), None, None)],
+    )
+    seen: list[dict[str, Any]] = []
+
+    async def _spy(session: Any, begin: datetime, end: datetime, **kwargs: Any) -> list[Any]:
+        seen.append({"begin": begin, "end": end, **kwargs})
+        return []
+
+    monkeypatch.setattr(sla, "status_transitions", _spy)
+
+    class _StatementSession(_FakeSession):
+        """A fake session that keeps each statement object beside its SQL text."""
+
+        def __init__(self, data: _Data) -> None:
+            super().__init__(data)
+            self.issued: list[Any] = []
+
+        async def execute(self, statement: Any) -> _FakeResult:
+            self.issued.append(statement)
+            return await super().execute(statement)
+
+    session = _StatementSession(data)
+    result = await sla.report(session, start=start, stop=STOP)
+
+    row = result.per_host[0]
+    assert row.total_seconds == pytest.approx(400 * 86_400.0)
+    assert row.available_seconds == pytest.approx(220 * 86_400.0)
+    assert row.downtime_seconds == pytest.approx(180 * 86_400.0)
+    assert row.incident_count == 1
+    assert row.incident_downtime_seconds == pytest.approx(390 * 86_400.0)
+
+    assert seen == [
+        {
+            "begin": timeline_begin,
+            "end": STOP,
+            "host_ids": [HOST_A],
+            "limit": sla.MAX_INCIDENTS,
+        }
+    ]
+
+    def _datetime_params(fragment: str) -> list[datetime]:
+        # The report issues the incident-count statement before the timeline, and its
+        # firing-event subquery reads ``alert_events`` too, so the timeline's own read is
+        # the last statement carrying the fragment.
+        statement = [stmt for stmt in session.issued if fragment in str(stmt)][-1]
+        compiled = statement.compile(dialect=postgresql.dialect())
+        return sorted(value for value in compiled.params.values() if isinstance(value, datetime))
+
+    assert _datetime_params("FROM alert_events") == [timeline_begin, STOP]
+    assert _datetime_params("FROM deployments") == [timeline_begin, STOP]
 
 
 # -------------------------------------------------------------------------- pure helpers

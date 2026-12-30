@@ -216,9 +216,12 @@ class SlaReportResponse(BaseModel):
     """The body of ``GET /api/v1/reports/sla`` behind the Uptime and SLA screen.
 
     ``per_host`` holds one row per selected host and ``fleet`` their roll-up.
-    ``incidents`` is the chronological timeline for the same window, the rows
-    ``GET /api/v1/incidents`` returns, so the screen can draw the report and the
-    timeline from one response.
+    ``incidents`` is the chronological timeline ``GET /api/v1/incidents`` returns
+    for the same window when that window is at most 180 days wide; for a wider
+    report window the timeline covers only the newest 180 days — the retention of
+    its failed-deployment source (plan 0.4.4) — while ``per_host`` and ``fleet``
+    cover the whole window, so the screen can draw the report and the timeline
+    from one response.
 
     ``window`` is the required closed :class:`SlaWindow` carrying the two
     resolved timestamps ``from`` and ``to`` exactly as the server resolved them,

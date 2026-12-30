@@ -434,16 +434,22 @@ recipients only — never a host, credential or webhook URL. `repeat_interval_se
 The system-owned `Host down` rule (`metric: "host.alive"`, `comparison: "absent"`,
 `threshold: null`, `target: ""`, `consecutive_breaches: 1`, `severity: "critical"`,
 `channels: ["email", "slack"]`, `channel_config: {"recipients": ["ops@fleetview.local"]}`,
-`repeat_interval_seconds: 3600`, `enabled: true`) backs the synthetic `host_down` alert
-the control plane opens when a host has been silent for three report intervals or its
-control channel drops with its reports already that old, and resolves when an accepted
-report or a control-channel connect brings the host back to `up`. No report observes
-`host.alive`, so it is never evaluated against a report and a per-host override never
-applies to it; the rule is hidden from `GET /api/v1/alert-rules` (which answers the four
-operator rules) and cannot be created, edited or deleted through the API — a `PATCH` or an
-override addressed to its id answers `404 not_found`, and `POST /api/v1/alert-rules` with
-the reserved name `Host down` answers `409 conflict`; it is readable as the `rule` of each
-host-down alert in `GET /api/v1/alerts`. Its instances are silenced and resolved through
+`repeat_interval_seconds: 3600`, `enabled: true` — the values it is created with) backs the
+synthetic `host_down` alert the control plane opens when a host has been silent for three
+report intervals or its control channel drops with its reports already that old, and
+resolves when an accepted report or a control-channel connect brings the host back to
+`up`. No report observes `host.alive`, so it is never evaluated against a report and a
+per-host override never applies to it; the rule is hidden from `GET /api/v1/alert-rules`
+(which answers the four operator rules) and cannot be created or deleted through the API —
+`POST /api/v1/alert-rules` with the reserved name `Host down` answers `409 conflict` and an
+override addressed to its id answers `404 not_found`; it is readable as the `rule` of each
+host-down alert in `GET /api/v1/alerts`. An administrator retargets the host-silence
+notification through `PATCH /api/v1/alert-rules/{id}`: the patch may carry `channels` and
+`channel_config` only — the stored row is authoritative from then on, and `email` still
+needs recipients because the merged rule is validated — while any other member (`name`,
+`metric`, `comparison`, `threshold`, `unit`, `target`, `consecutive_breaches`, `severity`,
+`repeat_interval_seconds`, `enabled`) answers `422 validation_error` with the field named
+in `details.fields` and stores nothing. Its instances are silenced and resolved through
 the ordinary `POST /api/v1/alerts/{id}/silence` and `POST /api/v1/alerts/{id}/resolve`
 actions.
 
@@ -609,10 +615,16 @@ mtta_seconds, mttr_seconds, reconciled_sample_count, meets_target}`: availabilit
 interval-derived from `host_status_events`; `total_seconds` is the window clipped to the
 host's `registered_at`; `downtime_seconds` is the rest of the window (the contractual
 figure, §0.4.4) and `incident_downtime_seconds` is the alert-instance-derived downtime
-published beside it (§0.4.6) — the seconds each `alert_instances` row overlapping the
-window covers inside it; `incident_count` is the number of those instances, the synthetic
-`host_down` instance the liveness sweep opens for a `down` interval included, so one
-silence is one incident and carries its incident downtime; `mtta_seconds` and
+published beside it (§0.4.6) — the seconds each counted `alert_instances` row overlapping
+the window covers inside it; `incident_count` is the number of those counted instances,
+the synthetic `host_down` instance the liveness sweep opens for a `down` interval
+included, so one silence is one incident and carries its incident downtime. Only an
+instance that has fired is counted: its firing `alert_events` row exists (`alert_firing`,
+or the bare `firing` earlier rows carry) and its state is not `pending`, so an instance
+the evaluator is still breaching toward a rule's `consecutive_breaches` — or one the next
+healthy evaluation resolved without ever firing — is neither an incident nor incident
+downtime (§0.10.2 #4). An instance that fired stays counted once acknowledged, silenced
+or resolved (§0.4.8, §0.10.2 #9); `mtta_seconds` and
 `mttr_seconds` are `null` when nothing was acknowledged or resolved in the window (never
 `0`); `reconciled_sample_count` is the optional InfluxDB `count()` of `cpu` points at 1 h
 resolution, `null` when the store is unavailable, shown beside the contractual figure and
@@ -626,9 +638,11 @@ The report's window is capped at 400 days: a wider one is `422 invalid_range` wi
 `details: {"max_days": 400}`, and an empty or inverted one is the same code — the
 availability and incident figures are read from `host_status_events` and the alert tables,
 which are retained that long (plan 0.4.4). Its `incidents` array is the same merge the
-timeline endpoint publishes — one projection in `app.services.sla` answers both — so the
-`deployment_failed` entries in it reach back only as far as the 180-day `deployments`
-retention, while `per_host` and `fleet` availability, `incident_count` and
+timeline endpoint publishes — one projection in `app.services.sla` answers both — and it
+is bounded by that timeline's own ceiling: for a report window at most 180 days wide the
+array is exactly what `GET /api/v1/incidents` answers for the same window, and a wider
+report carries the timeline of its newest 180 days only — the span every timeline source
+is retained for — while `per_host` and `fleet` availability, `incident_count` and
 `incident_downtime_seconds` cover the whole 400-day window.
 
 An incident row (`GET /api/v1/incidents` and `SlaReportResponse.incidents`) is
@@ -720,7 +734,7 @@ mirror).
 | 23 | `HostSummary.token_last_four` | `string \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.last_four` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). The last four characters of the host's agent token, which the Settings screen shows as "host tokens (last four, created, revoked)" (§0.7.5). Never the argon2id digest and never the plaintext token; `null` when the host has no `host_tokens` row or the response's projection does not read the table |
 | 24 | `HostSummary.token_created_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.created_at` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). When the host's current token was created — rotation rewrites the row and its creation time (§0.4.2) — so the Settings screen can show the token's "created" value (§0.7.5); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
 | 25 | `HostSummary.token_revoked_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.revoked_at` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). The instant the host's token was revoked, `null` while it is live — creation and rotation both leave it `null` (§0.4.2) — so the Settings screen can show the token's "revoked" value (§0.7.5); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
-| 26 | `SlaHostReport.incident_downtime_seconds` and `SlaFleetReport.incident_downtime_seconds` | number, default `0.0` | `app.schemas.reports.SlaHostReport`, `app.schemas.reports.SlaFleetReport` · backend-only: no dashboard type carries it | Additive to the plan's SLA report shape. §0.4.6 derives the report's downtime "from `alert_instances` overlapping the window", while the contractual `downtime_seconds` stays interval-derived (§0.4.4: contractual uptime is computed from `host_status_events`, and a host down with a silenced or absent alert still counts its downtime). This carries the alert-instance-derived figure beside it: per host, the seconds each overlapping instance covers inside the window (`started_at` to `resolved_at` or the window end, clipped at both ends); on the fleet row, the sum of the per-host figures. Backend-only — the dashboard type is not changed and the screen keeps rendering `downtime_seconds` |
+| 26 | `SlaHostReport.incident_downtime_seconds` and `SlaFleetReport.incident_downtime_seconds` | number, default `0.0` | `app.schemas.reports.SlaHostReport`, `app.schemas.reports.SlaFleetReport` · backend-only: no dashboard type carries it | Additive to the plan's SLA report shape. §0.4.6 derives the report's downtime "from `alert_instances` overlapping the window", while the contractual `downtime_seconds` stays interval-derived (§0.4.4: contractual uptime is computed from `host_status_events`, and a host down with a silenced or absent alert still counts its downtime). This carries the alert-instance-derived figure beside it: per host, the seconds each counted, overlapping instance covers inside the window (`started_at` to `resolved_at` or the window end, clipped at both ends); on the fleet row, the sum of the per-host figures. Backend-only — the dashboard type is not changed and the screen keeps rendering `downtime_seconds` |
 
 ### Notes on individual members
 

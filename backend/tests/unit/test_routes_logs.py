@@ -61,6 +61,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from starlette.websockets import WebSocketState
 
+import app.api.deps as deps_module
 import app.settings as settings_module
 from app.api import routes_logs
 from app.api.deps import log_tail_params
@@ -69,7 +70,7 @@ from app.schemas.common import AppError, ErrorCode
 from app.schemas.logs import LogEntryRead, LogSearchResponse, LogTailFrame
 from app.security import jwt as jwt_module
 from app.security.jwt import create_access_token
-from app.security.ratelimit import reset_limiter
+from app.security.ratelimit import Limiter, reset_limiter
 from app.security.tickets import Ticket, TicketResource
 from app.services import logs
 
@@ -698,11 +699,25 @@ async def test_a_page_renders_the_rows_and_the_cursor_the_service_returned(
 # --- The rate limit --------------------------------------------------------------
 
 
+def _frozen_clock() -> float:
+    """Return one constant instant, so no refill can happen while a test runs."""
+    return 1_000.0
+
+
 async def test_the_sixty_first_search_in_a_minute_is_rate_limited(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Sixty searches pass and the sixty-first is refused inside one window.
+
+    The bucket refills continuously at one token a second, so counting sixty-one
+    in-process requests would otherwise depend on how long the host takes to serve them:
+    a slow run enough to spend a second would refill a token and admit the last request.
+    The dependency's limiter is replaced with one on a pinned clock, the seam
+    ``tests/unit/test_ratelimit.py`` drives, so only the count decides the answer.
+    """
     recorder = SearchRecorder()
     monkeypatch.setattr(logs, "search", recorder)
+    monkeypatch.setattr(deps_module, "limiter", Limiter(clock=_frozen_clock))
     app = _build_app(FakeSession())
     headers = _bearer()
     transport = httpx.ASGITransport(app=app)

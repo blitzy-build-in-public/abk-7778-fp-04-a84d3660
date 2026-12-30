@@ -245,7 +245,6 @@ describe('stream push invalidation', () => {
   it('accepts a deployment.status envelope that carries no to_sha', async () => {
     const { queryClient, socket, lastEventAt } = await mountStream({ stub, registry });
     queryClient.setQueryData(queryKeys.deployments(), {});
-    queryClient.setQueryData(queryKeys.deployment(DEPLOYMENT_ID), {});
     queryClient.setQueryData(queryKeys.host(HOST_ID), {});
 
     // An envelope that omits `to_sha` still parses. The current producer
@@ -264,7 +263,6 @@ describe('stream push invalidation', () => {
 
     expect(lastEventAt()).toBe(NOW);
     expect(isInvalidated(queryClient, queryKeys.deployments())).toBe(true);
-    expect(isInvalidated(queryClient, queryKeys.deployment(DEPLOYMENT_ID))).toBe(true);
     // `host_id` is on the payload, but a deployment push covers deployments only.
     expect(isInvalidated(queryClient, queryKeys.host(HOST_ID))).toBe(false);
   });
@@ -435,7 +433,6 @@ describe('stream lag reporting', () => {
     queryClient.setQueryData(queryKeys.host(HOST_ID), {});
     queryClient.setQueryData(queryKeys.alerts(), {});
     queryClient.setQueryData(queryKeys.deployments(), {});
-    queryClient.setQueryData(queryKeys.deployment(DEPLOYMENT_ID), {});
     expect(lagged()).toEqual({ count: 0, dropped: 0, lastAt: null });
 
     deliver(socket, laggedEnvelope(7, ['fleet']));
@@ -451,7 +448,6 @@ describe('stream lag reporting', () => {
     expect(isInvalidated(queryClient, queryKeys.host(HOST_ID))).toBe(false);
     expect(isInvalidated(queryClient, queryKeys.alerts())).toBe(false);
     expect(isInvalidated(queryClient, queryKeys.deployments())).toBe(false);
-    expect(isInvalidated(queryClient, queryKeys.deployment(DEPLOYMENT_ID))).toBe(false);
 
     deliver(socket, laggedEnvelope(5, ['alerts']));
 
@@ -461,7 +457,6 @@ describe('stream lag reporting', () => {
     expect(lagged()).not.toBe(first);
     expect(isInvalidated(queryClient, queryKeys.alerts())).toBe(true);
     expect(isInvalidated(queryClient, queryKeys.host(HOST_ID))).toBe(false);
-    expect(isInvalidated(queryClient, queryKeys.deployment(DEPLOYMENT_ID))).toBe(false);
   });
 
   it('resets the lag record between cases and clears a stale error with it', async () => {

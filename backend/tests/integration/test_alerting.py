@@ -1720,6 +1720,41 @@ async def test_override_upsert_writes_only_the_supplied_members(db: _Db) -> None
     assert by_host[db.host_id].enabled is False
 
 
+async def test_concurrent_override_puts_do_not_collide_on_the_composite_key(db: _Db) -> None:
+    """Two PUTs for one ``(rule, host)`` at once: both succeed and one row holds both values.
+
+    ``alert_rule_overrides`` is keyed on ``(rule_id, host_id)``, so a write that reads the
+    row and then inserts loses the race: the loser's insert violates the primary key with
+    SQLSTATE 23505, which nothing above maps and which would answer that request 500. The
+    upsert claims the key with ``ON CONFLICT DO UPDATE`` instead. Each call here writes a
+    different member, so the stored row carries both whichever call reached the table first.
+    """
+    rule = await _add_rule(db)
+    # Both requests are in flight with their own session and connection before either
+    # writes, so their inserts overlap the way two operators saving one override do.
+    barrier = asyncio.Barrier(2)
+
+    async def _put(payload: AlertRuleOverridePut) -> Any:
+        async with db.factory() as session:
+            await barrier.wait()
+            override = await alerting.put_override(session, rule.id, db.host_id, payload)
+            await session.commit()
+            return override
+
+    results = await asyncio.gather(
+        _put(AlertRuleOverridePut(threshold=80.0)),
+        _put(AlertRuleOverridePut(consecutive_breaches=3)),
+    )
+
+    assert [(row.rule_id, row.host_id) for row in results] == [(rule.id, db.host_id)] * 2
+    rows = await _rows(db, AlertRuleOverride)
+    assert len(rows) == 1
+    stored = rows[0]
+    assert (stored.rule_id, stored.host_id) == (rule.id, db.host_id)
+    assert (stored.threshold, stored.consecutive_breaches) == (80.0, 3)
+    assert (stored.target, stored.enabled) == (None, None)
+
+
 # ----------------------------------------------------------------------- alert reads
 
 
@@ -2104,18 +2139,23 @@ async def test_the_system_owned_rule_refuses_operator_writes_and_is_never_evalua
         await session.commit()
     _drain_jobs()
 
-    # The rule is not an operator rule: an edit or an override addressed to its id answers
-    # the 404 an unknown id does, and no rule may be created under its reserved name.
-    # Without the guard a PATCH could move the rule's metric off host.alive and host_up —
-    # which finds the open instance by its rule's metric — would never resolve this one.
+    # The rule is not an operator rule: an override addressed to its id answers the 404 an
+    # unknown id does, and no rule may be created under its reserved name. A PATCH is held
+    # to the two members an administrator retargets — the channels and the recipients — and
+    # refuses every other one, because host_down and host_up find the rule by its metric.
     async with db.factory() as session:
         with pytest.raises(AppError) as refused:
             await alerting.update_rule(
                 session, opened.rule_id, AlertRuleUpdate(enabled=False, threshold=50.0)
             )
-        assert refused.value.code == ErrorCode.not_found
-        assert refused.value.status_code == 404
-        assert refused.value.details == {"rule_id": opened.rule_id}
+        assert refused.value.code == ErrorCode.validation_error
+        assert refused.value.status_code == 422
+        assert refused.value.details == {
+            "fields": {
+                "enabled": alerting._HOST_DOWN_IMMUTABLE_MESSAGE,
+                "threshold": alerting._HOST_DOWN_IMMUTABLE_MESSAGE,
+            }
+        }
         with pytest.raises(AppError) as refused:
             await alerting.put_override(
                 session, opened.rule_id, db.host_id, AlertRuleOverridePut(enabled=False)
@@ -2147,6 +2187,61 @@ async def test_the_system_owned_rule_refuses_operator_writes_and_is_never_evalua
         await session.rollback()
     assert await _count(db, AlertRuleOverride) == 0
     assert await _count(db, AlertRule) == 1
+    stored = (await _rows(db, AlertRule))[0]
+    assert (stored.enabled, stored.threshold, list(stored.channels)) == (
+        True,
+        None,
+        ["email", "slack"],
+    )
+
+    # An administrator retargets the host-silence notification through the same update_rule
+    # the rules screen uses: the channels and the recipients change, everything else stays,
+    # and the stored row outranks the literal the row was created with.
+    async with db.factory() as session:
+        retargeted = await alerting.update_rule(
+            session,
+            opened.rule_id,
+            AlertRuleUpdate(channels=["email"], channel_config={"recipients": [RECIPIENT]}),
+        )
+        await session.commit()
+    assert retargeted.channels == ["email"]
+    assert retargeted.channel_config is not None
+    assert retargeted.channel_config.recipients == [RECIPIENT]
+    async with db.factory() as session:
+        reused = await alerting.get_or_create_host_down_rule(session)
+        assert (reused.id, reused.name, reused.metric) == (
+            opened.rule_id,
+            alerting.HOST_DOWN_RULE_NAME,
+            alerting.HOST_DOWN_METRIC,
+        )
+        assert (list(reused.channels), reused.channel_config) == (
+            ["email"],
+            {"recipients": [RECIPIENT]},
+        )
+        assert (reused.comparison, reused.threshold, reused.target, reused.enabled) == (
+            "absent",
+            None,
+            "",
+            True,
+        )
+
+    # Clearing the recipients of a rule that still delivers by email is refused 422 before
+    # anything is written, and the stored row keeps what the administrator set.
+    async with db.factory() as session:
+        with pytest.raises(AppError) as refused:
+            await alerting.update_rule(
+                session, opened.rule_id, AlertRuleUpdate(channel_config=None)
+            )
+        assert refused.value.code == ErrorCode.validation_error
+        assert refused.value.status_code == 422
+        assert set(refused.value.details["fields"]) == {"body"}
+        assert "channel_config.recipients" in refused.value.details["fields"]["body"]
+        await session.rollback()
+    stored = (await _rows(db, AlertRule))[0]
+    assert (list(stored.channels), stored.channel_config) == (
+        ["email"],
+        {"recipients": [RECIPIENT]},
+    )
 
     # The metric evaluator skips the system-owned rule before any override is read: a
     # healthy report neither resolves the outage alert nor counts a breach for it.
@@ -2159,6 +2254,108 @@ async def test_the_system_owned_rule_refuses_operator_writes_and_is_never_evalua
     assert (instance.state, instance.resolved_at) == (FIRING, None)
     assert await _count(db, AlertRuleState) == 0
     assert await _count(db, AlertEvent) == 1
+
+    # The resolution is delivered to the recipient the administrator set: delivery reads the
+    # stored rule, never the literal the row was created with.
+    async with db.factory() as session:
+        host = await session.get(Host, db.host_id)
+        assert host is not None
+        closed = await alerting.host_up(session, host, now=NOW + timedelta(seconds=60))
+        await session.commit()
+    assert closed is not None
+    deliveries = await _rows(db, NotificationDelivery)
+    assert _channels(deliveries) == [
+        ("email", "queued"),
+        ("email", "queued"),
+        ("slack", "queued"),
+    ]
+    assert sorted(str(row.recipient) for row in deliveries if row.channel == "email") == [
+        RECIPIENT,
+        "ops@fleetview.local",
+    ]
+    _drain_jobs()
+
+
+@pytest.mark.parametrize(
+    ("patch", "fields"),
+    [
+        (AlertRuleUpdate(name="Outage"), {"name"}),
+        (AlertRuleUpdate(metric="cpu.usage_total"), {"metric"}),
+        (AlertRuleUpdate(comparison="gt"), {"comparison"}),
+        (AlertRuleUpdate(threshold=50.0), {"threshold"}),
+        (AlertRuleUpdate(unit="%"), {"unit"}),
+        (AlertRuleUpdate(target="nginx.service"), {"target"}),
+        (AlertRuleUpdate(consecutive_breaches=3), {"consecutive_breaches"}),
+        (AlertRuleUpdate(severity="warning"), {"severity"}),
+        (AlertRuleUpdate(repeat_interval_seconds=60), {"repeat_interval_seconds"}),
+        (AlertRuleUpdate(enabled=False), {"enabled"}),
+    ],
+    ids=[
+        "name",
+        "metric",
+        "comparison",
+        "threshold",
+        "unit",
+        "target",
+        "consecutive-breaches",
+        "severity",
+        "repeat-interval-seconds",
+        "enabled",
+    ],
+)
+async def test_a_patch_on_the_system_owned_rule_that_names_another_member_stores_nothing(
+    db: _Db, patch: AlertRuleUpdate, fields: set[str]
+) -> None:
+    """The system-owned rule's metric, target and enablement are not editable through PATCH.
+
+    An administrator retargets only the host-silence notification's channels and recipients;
+    a patch naming any other member answers 422 with that field in ``details["fields"]`` and
+    leaves the stored rule exactly as the liveness sweep created it.
+    """
+    async with db.factory() as session:
+        rule = await alerting.get_or_create_host_down_rule(session)
+        await session.commit()
+        rule_id = int(rule.id)
+
+    async with db.factory() as session:
+        with pytest.raises(AppError) as refused:
+            await alerting.update_rule(session, rule_id, patch)
+        assert refused.value.code == ErrorCode.validation_error
+        assert refused.value.status_code == 422
+        assert refused.value.details == {
+            "fields": {name: alerting._HOST_DOWN_IMMUTABLE_MESSAGE for name in fields}
+        }
+        await session.rollback()
+
+    stored = (await _rows(db, AlertRule))[0]
+    assert stored.id == rule_id
+    assert (
+        stored.name,
+        stored.metric,
+        stored.comparison,
+        stored.threshold,
+        stored.unit,
+        stored.target,
+        stored.consecutive_breaches,
+        stored.severity,
+        list(stored.channels),
+        stored.channel_config,
+        stored.repeat_interval_seconds,
+        stored.enabled,
+    ) == (
+        alerting.HOST_DOWN_RULE_NAME,
+        alerting.HOST_DOWN_METRIC,
+        "absent",
+        None,
+        "",
+        "",
+        1,
+        "critical",
+        ["email", "slack"],
+        {"recipients": ["ops@fleetview.local"]},
+        3600,
+        True,
+    )
 
 
 async def test_host_up_resolves_a_pending_host_down_instance_without_a_resolved_notice(

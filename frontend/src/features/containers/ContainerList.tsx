@@ -32,10 +32,16 @@
  *   lifecycle mutation itself (plan 0.6.2).
  * - The container log drawer, opened by a row's Logs action and keyed by the
  *   selected container, over `WS /api/v1/hosts/{id}/containers/{cid}/logs`.
- * - The pull-image form for this host, inert while the runtime is unavailable
- *   so a pull is never offered against a host that cannot answer. Its note is
- *   the same cause the panel states, from the same error code, so the card
- *   cannot name a cause that contradicts the sentence above it.
+ * - The pull-image form for this host, mounted only for operator and above
+ *   because `POST /api/v1/hosts/{id}/images/pull` requires that role (plan
+ *   0.7.3): `RoleGate required="operator"` wraps the mount, so a viewer reads
+ *   the gate's "Requires the operator role" reason instead of a control that
+ *   could only answer 403, the same way every sibling operator mutation is
+ *   gated (plan 0.3.2, 0.7.5). For an operator the form is inert while the
+ *   runtime is unavailable so a pull is never offered against a host that
+ *   cannot answer. Its note is the same cause the panel states, from the same
+ *   error code, so the card cannot name a cause that contradicts the sentence
+ *   above it.
  *
  * Colour is reserved for status (plan 0.7.5): a state badge wears the tone of
  * the container's state, and an unknown daemon state is neutral while still
@@ -59,6 +65,7 @@ import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
 import { colors, fonts, fontSizes, lineHeight, radii, space } from '../../theme';
+import { RoleGate } from '../auth/RoleGate';
 import { ContainerActions } from './ContainerActions';
 import { ContainerLogDrawer } from './ContainerLogDrawer';
 import { ImagePullForm } from './ImagePullForm';
@@ -759,7 +766,11 @@ export function ContainerList({
         {body}
       </Card>
 
-      <ImagePullForm hostId={hostId} disabledReason={pullReason} onPulled={handlePulled} />
+      {/* The pull is an operator action (plan 0.7.3): a viewer reads why the
+          control is unavailable instead of a form the server would refuse. */}
+      <RoleGate required="operator">
+        <ImagePullForm hostId={hostId} disabledReason={pullReason} onPulled={handlePulled} />
+      </RoleGate>
 
       <ContainerLogDrawer
         hostId={hostId}

@@ -49,8 +49,10 @@ exists because a simpler rule would page wrongly:
   ingest path resolves it on the next accepted report. No report observes
   ``host.alive``, so neither :func:`evaluate_report` nor :func:`sweep` judges it
   and no per-host override can switch a host's outage alert off; the row stays as
-  the instance's ``rule`` on ``GET /alerts`` while :func:`list_rules` hides it
-  because it is not operator-configurable.
+  the instance's ``rule`` on ``GET /alerts`` while :func:`list_rules` hides it.
+  An administrator retargets its notifications through :func:`update_rule`, which
+  for this rule edits only ``channels`` and ``channel_config`` — the channels and
+  recipients delivery reads — and keeps its metric, target and enablement immutable.
 
 Who commits
 -----------
@@ -81,6 +83,7 @@ from typing import Final
 
 from pydantic import ValidationError
 from sqlalchemy import func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload, selectinload
 
@@ -104,6 +107,7 @@ from app.schemas.alerts import (
     AlertRuleUpdate,
     AlertRuleWithOverrides,
     AlertWithContext,
+    ChannelConfig,
 )
 from app.schemas.common import AppError, ErrorCode
 from app.schemas.hosts import HostRead
@@ -179,16 +183,18 @@ SWEEP_SILENT_INTERVALS: Final[int] = 3
 # The liveness sweep opens an instance of it when a host reaches three silent report
 # intervals and the ingest path resolves it on the next accepted report. Its name is the
 # operator-visible label a notification carries, its metric is the liveness metric no
-# report observes, and its recipients are the seed job's alert recipient because the rule
-# is created here rather than through an operator request.
+# report observes, and the recipient list below is only the default the row is created
+# with: the stored ``alert_rules.channel_config.recipients`` is what delivery reads
+# (plan 0.4.6), and an administrator retargets it through :func:`update_rule`.
 HOST_DOWN_RULE_NAME: Final[str] = "Host down"
 HOST_DOWN_METRIC: Final[str] = Metric.host_alive.value
 HOST_DOWN_RECIPIENTS: Final[tuple[str, ...]] = ("ops@fleetview.local",)
 
-# The channels the host_down rule delivers on and its repeat window: the seed job's
+# The channels the host_down rule is created with and its repeat window: the seed job's
 # defaults for every rule (both channels, one hour suppressed), so a host that stays
 # silent pages once when it fires and repeats at most hourly, and a resolved alert
-# announces its resolution because the state changed.
+# announces its resolution because the state changed. Like the recipients above, these
+# are creation defaults only; once the row exists its stored columns are authoritative.
 _HOST_DOWN_CHANNELS: Final[tuple[str, ...]] = ("email", "slack")
 _HOST_DOWN_REPEAT_SECONDS: Final[int] = 3600
 
@@ -238,6 +244,13 @@ _LOCATION_PREFIXES: Final[frozenset[str]] = frozenset({"body", "query", "path", 
 _DUPLICATE_NAME_MESSAGE: Final[str] = "an alert rule with this name already exists"
 # The name the system-owned host-down rule holds; no request may create a rule under it.
 _RESERVED_NAME_MESSAGE: Final[str] = "this alert rule name is reserved"
+# The only members a patch may set on the system-owned host-down rule: an administrator
+# retargets the host-silence notification's channels and recipients, while the rule's
+# metric, comparison, target and enablement stay what the liveness sweep depends on.
+_HOST_DOWN_EDITABLE_FIELDS: Final[frozenset[str]] = frozenset({"channels", "channel_config"})
+_HOST_DOWN_IMMUTABLE_MESSAGE: Final[str] = (
+    "only channels and channel_config may be edited on the system-owned host-down rule"
+)
 _RULE_NOT_FOUND_MESSAGE: Final[str] = "alert rule not found"
 _HOST_NOT_FOUND_MESSAGE: Final[str] = "host not found"
 _ALERT_NOT_FOUND_MESSAGE: Final[str] = "alert instance not found"
@@ -248,9 +261,7 @@ _NOTE_TOO_LONG_MESSAGE: Final[str] = f"note must be at most {NOTE_MAX_LENGTH} ch
 _REASON_TOO_LONG_MESSAGE: Final[str] = (
     f"reason must be at most {SILENCE_REASON_MAX_LENGTH} characters"
 )
-_BLANK_TARGET_MESSAGE: Final[str] = (
-    "alert rule %d skipped for host %s: process.present rule has a blank target"
-)
+_BLANK_TARGET_MESSAGE: Final[str] = "alert rule skipped: process.present rule has a blank target"
 
 # Host ids whose evaluation is in flight in this process. AAP 0.4.6: an
 # evaluation that arrives while the previous one for the same host is still
@@ -734,9 +745,13 @@ async def get_or_create_host_down_rule(session: AsyncSession) -> AlertRule:
     metric :data:`HOST_DOWN_METRIC`, because the API refuses that metric by design:
     :class:`app.schemas.alerts.AlertRuleCreate` names only the four operator metrics. It
     is system-owned — :func:`host_down` and :func:`host_up` are the only paths that open
-    and close its instances, :func:`list_rules` hides it so no operator can edit or
-    delete it, and it still travels as the ``rule`` of every host-down alert in
-    :func:`list_alerts` and ``GET /alerts``.
+    and close its instances, :func:`list_rules` hides it from the rules screen so no
+    operator can delete it, and it still travels as the ``rule`` of every host-down alert
+    in :func:`list_alerts` and ``GET /alerts``. An administrator retargets its
+    notifications through :func:`update_rule`, which for this rule edits only its
+    ``channels`` and ``channel_config``. An existing row is returned untouched:
+    :data:`HOST_DOWN_RECIPIENTS` and ``_HOST_DOWN_CHANNELS`` are the values a new row
+    starts with, and once created the stored row is authoritative.
 
     Two callers can reach a fresh database at once — the liveness sweep and the seed run
     — and ``alert_rules.name`` is unique, so a create raced by the other caller surfaces
@@ -1249,8 +1264,8 @@ async def evaluate_report(
     host_id = str(host.id)
     if host_id in _in_flight:
         logger.info(
-            "alert evaluation for host %s skipped: the previous evaluation is still running",
-            host_id,
+            "alert evaluation skipped: the previous evaluation is still running",
+            extra={"host_id": host_id},
         )
         return []
     _in_flight.add(host_id)
@@ -1285,7 +1300,7 @@ async def _evaluate(
             # instance it left behind stays exactly as it is.
             continue
         if str(rule.metric) == Metric.process_present.value and not effective.target.strip():
-            logger.warning(_BLANK_TARGET_MESSAGE, rule_id, host_id)
+            logger.warning(_BLANK_TARGET_MESSAGE, extra={"rule_id": rule_id, "host_id": host_id})
             continue
         observations = _observe(effective, report)
         if observations is None:
@@ -1390,9 +1405,9 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
         silence = moment - _as_utc(last_report_at)
         if silence > timedelta(seconds=SWEEP_SILENT_INTERVALS * interval):
             logger.debug(
-                "alert sweep skipped host %s: last report is %d s old",
-                host.id,
+                "alert sweep skipped host: last report is %d s old",
                 int(silence.total_seconds()),
+                extra={"host_id": str(host.id)},
             )
             continue
         due.append(host)
@@ -1407,8 +1422,8 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
             host_id = str(host.id)
             if host_id in _in_flight:
                 logger.info(
-                    "alert sweep skipped host %s: an evaluation for it is still running",
-                    host_id,
+                    "alert sweep skipped host: an evaluation for it is still running",
+                    extra={"host_id": host_id},
                 )
                 continue
             _in_flight.add(host_id)
@@ -1442,7 +1457,10 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> list[T
                         str(rule.metric) == Metric.process_present.value
                         and not effective.target.strip()
                     ):
-                        logger.warning(_BLANK_TARGET_MESSAGE, rule_id, host_id)
+                        logger.warning(
+                            _BLANK_TARGET_MESSAGE,
+                            extra={"rule_id": rule_id, "host_id": host_id},
+                        )
                         continue
                     rule_instances = host_instances.get(rule_id, {})
                     for target in sorted(host_states[rule_id]):
@@ -1771,10 +1789,10 @@ async def list_rules(session: AsyncSession) -> list[AlertRuleWithOverrides]:
     — because the rules screen reads every rule and its overrides in one load.
     Overrides are ordered by ``host_id`` so the response is stable.
 
-    The synthetic host-down rule is omitted: it is system-owned and not
-    operator-configurable, so the rules screen can neither edit nor delete it. It
-    still travels as the ``rule`` of each host-down alert in :func:`list_alerts`
-    and ``GET /alerts``.
+    The synthetic host-down rule is omitted: it is system-owned, so the rules screen
+    neither lists nor deletes it. An administrator still retargets its channels and
+    recipients through :func:`update_rule` on the rule's id, and it travels as the
+    ``rule`` of each host-down alert in :func:`list_alerts` and ``GET /alerts``.
     """
     rules = (
         (
@@ -1813,11 +1831,11 @@ async def _load_rule(session: AsyncSession, rule_id: int) -> AlertRule:
 async def _load_operator_rule(session: AsyncSession, rule_id: int) -> AlertRule:
     """Return the operator rule ``rule_id``, or raise the 404 the API publishes.
 
-    The system-owned host-down rule is not an operator rule: :func:`list_rules` omits
-    it and no request may edit it or override it, so a write addressed to its id answers
-    the same 404 an unknown id does. Without this a ``PATCH`` could move the rule's
-    metric off ``host.alive``, and :func:`host_up` — which finds the open instance by its
-    rule's metric — would never resolve the outage of a host that is down.
+    The system-owned host-down rule is not an operator rule: :func:`list_rules` omits it
+    and its instances ignore overrides, so a write addressed to its id — :func:`put_override`
+    is the one caller — answers the same 404 an unknown id does. :func:`update_rule` loads
+    the rule without this guard and serves the one edit the system rule allows, its
+    channels and recipients, refusing every other member.
     """
     rule = await _load_rule(session, rule_id)
     if str(rule.metric) == HOST_DOWN_METRIC:
@@ -1916,20 +1934,85 @@ def _validate_merged_rule(merged: dict[str, object]) -> None:
         ) from error
 
 
+async def _update_host_down_rule(
+    session: AsyncSession, rule: AlertRule, payload: AlertRuleUpdate
+) -> AlertRuleRead:
+    """Apply the one edit the system-owned host-down rule allows: its channels and recipients.
+
+    ``channels`` and ``channel_config`` are the members :func:`_notify` hands the
+    dispatcher, so they are what an administrator retargets through
+    ``PATCH /alert-rules/{id}`` (plan 0.7.3) when the host-silence notification should
+    reach somebody else. Every other member — the rule's name, metric, comparison,
+    threshold, unit, target, breach count, severity, repeat interval and enablement — is
+    refused with a 422 naming each refused field before anything is written: :func:`host_down`
+    and :func:`host_up` find the rule by its metric, no report observes ``host.alive``, and
+    no per-host override may switch a host's outage alert off (plan 0.4.6).
+
+    The pair the patch leaves behind is judged by the checks
+    :class:`app.schemas.alerts.AlertRuleUpdate` applies to a supplied channel set, so
+    ``email`` with no recipients is a 422 with the field named and stores nothing
+    (plan 0.7.2). Flushes and **does not commit**: the route owns the transaction.
+    """
+    supplied = payload.model_dump(exclude_unset=True)
+    refused = {
+        field: _HOST_DOWN_IMMUTABLE_MESSAGE
+        for field in sorted(supplied)
+        if field not in _HOST_DOWN_EDITABLE_FIELDS
+    }
+    if refused:
+        raise AppError(
+            ErrorCode.validation_error,
+            _VALIDATION_ERROR_MESSAGE,
+            422,
+            {"fields": refused},
+        )
+    channels: list[str] = list(rule.channels or [])
+    if payload.channels is not None:
+        channels = [str(channel) for channel in payload.channels]
+    try:
+        if "channel_config" in supplied:
+            config = payload.channel_config
+        elif rule.channel_config is not None:
+            config = ChannelConfig.model_validate(rule.channel_config)
+        else:
+            config = None
+        AlertRuleUpdate.model_validate({"channels": channels, "channel_config": config})
+    except ValidationError as error:
+        raise AppError(
+            ErrorCode.validation_error,
+            _VALIDATION_ERROR_MESSAGE,
+            422,
+            {"fields": _field_messages(error)},
+        ) from error
+    if "channels" in supplied:
+        rule.channels = channels
+    if "channel_config" in supplied:
+        rule.channel_config = (
+            None if payload.channel_config is None else payload.channel_config.model_dump()
+        )
+    await session.flush()
+    return AlertRuleRead.model_validate(rule)
+
+
 async def update_rule(
     session: AsyncSession, rule_id: int, payload: AlertRuleUpdate
 ) -> AlertRuleRead:
     """Apply a partial edit to a rule and return the stored result.
 
-    An unknown id is a 404, and so is the id of the system-owned host-down rule, which no
-    request may edit. Only the members the request supplied are written —
-    an explicit ``null`` clears ``threshold`` or ``channel_config``, whose columns
-    are nullable, and an omitted member leaves its column alone. The merged rule
-    is validated before anything is written, so a rejected patch stores nothing,
-    and a name another rule holds is a 409. Flushes and **does not commit**: the
-    route owns the transaction.
+    An unknown id is a 404. The system-owned host-down rule is edited through this same
+    path, but only its ``channels`` and ``channel_config`` may change: a patch naming any
+    other member is refused 422 with every refused field named in ``details["fields"]``,
+    because :func:`host_down` and :func:`host_up` find the rule by its metric and no
+    override may switch a host's outage alert off. Only the members the request supplied
+    are written — an explicit ``null`` clears ``threshold`` or ``channel_config``, whose
+    columns are nullable, and an omitted member leaves its column alone. The merged rule
+    is validated before anything is written, so a rejected patch stores nothing, and a
+    name another rule holds is a 409. Flushes and **does not commit**: the route owns the
+    transaction.
     """
-    rule = await _load_operator_rule(session, rule_id)
+    rule = await _load_rule(session, rule_id)
+    if str(rule.metric) == HOST_DOWN_METRIC:
+        return await _update_host_down_rule(session, rule, payload)
     supplied = payload.model_dump(exclude_unset=True)
     merged: dict[str, object] = {
         "name": rule.name,
@@ -1973,7 +2056,19 @@ async def put_override(
     stands and an explicit ``null`` clears a member back to "inherit the rule".
     A new row leaves every member it was not given NULL, which inherits.
     ``threshold`` is bounded only by the schema here: the metric's own bound
-    belongs to the caller that knows the rule's metric. Flushes and **does not
+    belongs to the caller that knows the rule's metric.
+
+    The write is a single ``INSERT ... ON CONFLICT (rule_id, host_id) DO UPDATE``
+    statement, so the composite primary key is claimed by the database instead of
+    being re-implemented as a read followed by a write. A check-then-act loses that
+    race — two concurrent ``PUT`` requests for one host both find no row, both
+    insert, and the second insert fails with SQLSTATE 23505, which nothing above
+    maps and which would surface as a 500. An empty body is a valid request: the
+    statement still returns the row, creating the all-inherit row when none exists
+    and leaving an existing row's columns untouched, which an
+    ``ON CONFLICT DO UPDATE`` naming a column with its own value expresses.
+    The output columns are refreshed into the identity map, so a repeated request
+    on one session answers the row the database now holds. Flushes and **does not
     commit**: the route owns the transaction.
     """
     await _load_operator_rule(session, rule_id)
@@ -1985,12 +2080,22 @@ async def put_override(
             404,
             {"host_id": host_id},
         )
-    override = await session.get(AlertRuleOverride, {"rule_id": rule_id, "host_id": host_id})
-    if override is None:
-        override = AlertRuleOverride(rule_id=rule_id, host_id=host_id)
-        session.add(override)
-    for field, value in payload.model_dump(exclude_unset=True).items():
-        setattr(override, field, value)
+    supplied = payload.model_dump(exclude_unset=True)
+    statement = pg_insert(AlertRuleOverride).values(rule_id=rule_id, host_id=host_id, **supplied)
+    assigned = {name: statement.excluded[name] for name in supplied}
+    if not assigned:
+        # ``ON CONFLICT DO UPDATE`` needs at least one assignment, and an empty body
+        # supplies none. Writing the rule's own key back to itself is the no-op that
+        # still returns the existing row, while a new row takes the NULLs the insert
+        # gave it and inherits every member from the rule.
+        assigned = {"rule_id": statement.excluded["rule_id"]}
+    upsert = statement.on_conflict_do_update(
+        index_elements=["rule_id", "host_id"], set_=assigned
+    ).returning(AlertRuleOverride)
+    # ``populate_existing`` refreshes a row this session already holds in its identity
+    # map, so a repeated request on one session answers what the database now stores.
+    result = await session.execute(upsert, execution_options={"populate_existing": True})
+    override = result.scalars().one()
     await session.flush()
     return AlertRuleOverrideRead.model_validate(override)
 
@@ -2111,8 +2216,8 @@ async def list_alerts(
             # A host or rule deleted between the statements cascaded the
             # instance away underneath this read; it is no longer an alert.
             logger.debug(
-                "alert instance %s skipped: its host or rule was removed during the read",
-                instance.id,
+                "alert instance skipped: its host or rule was removed during the read",
+                extra={"instance_id": int(instance.id)},
             )
             continue
         read = AlertInstanceRead.model_validate(instance)

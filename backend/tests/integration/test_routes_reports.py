@@ -596,6 +596,118 @@ async def test_report_returns_the_seeded_numbers_timeline_and_window(
     assert all("123.5" not in row["summary"] for row in incidents)
 
 
+async def test_a_pending_instance_is_not_counted_as_an_incident(seeded: _Seeded) -> None:
+    """Only fired instances count: a pending or never-fired resolved row adds nothing.
+
+    A ``pending`` instance is opened on breach 1 under the rule's ``consecutive_breaches``
+    with no ``alert_events`` row, and one the next healthy evaluation closes resolves with
+    only an ``alert_resolved`` event and never having fired; neither counts as an incident
+    nor adds incident downtime, so a single-sample spike reports nothing (plan 0.10.2 #4).
+    A firing instance counts through its firing ``alert_events`` row.
+    """
+    pending_rule = AlertRule(
+        name="Memory above 95%",
+        metric="mem.used_percent",
+        comparison="gt",
+        threshold=95.0,
+        unit="%",
+        severity="critical",
+        channels=[],
+    )
+    firing_rule = AlertRule(
+        name="Root disk above 85%",
+        metric="disk.used_percent",
+        comparison="gt",
+        threshold=85.0,
+        unit="%",
+        severity="critical",
+        target="/",
+        channels=[],
+    )
+    never_fired_rule = AlertRule(
+        name="Var disk above 85% (never fired)",
+        metric="disk.used_percent",
+        comparison="gt",
+        threshold=85.0,
+        unit="%",
+        severity="warning",
+        target="/never-fired",
+        channels=[],
+    )
+    seeded.session.add_all([pending_rule, firing_rule, never_fired_rule])
+    await seeded.session.flush()
+    # Pending on breach 1: started early enough to cover 55 minutes of the window if it
+    # were counted, and it must count for nothing.
+    pending_instance = AlertInstance(
+        host_id=seeded.web1_id,
+        rule_id=pending_rule.id,
+        target="",
+        state="pending",
+        severity="critical",
+        started_at=START + timedelta(minutes=5),
+    )
+    # Firing and still open at the window end: covers its last 30 minutes, and its firing
+    # event below is what admits it to the count.
+    firing_instance = AlertInstance(
+        host_id=seeded.web1_id,
+        rule_id=firing_rule.id,
+        target="/",
+        state="firing",
+        severity="critical",
+        started_at=START + timedelta(minutes=30),
+    )
+    # A single-sample spike closed by the next healthy evaluation: resolved without ever
+    # having fired, so its only event is the resolution. Counting it would add 30 minutes
+    # of incident downtime it never had.
+    never_fired_instance = AlertInstance(
+        host_id=seeded.web1_id,
+        rule_id=never_fired_rule.id,
+        target="/never-fired",
+        state="resolved",
+        severity="warning",
+        started_at=START + timedelta(minutes=5),
+        resolved_at=START + timedelta(minutes=35),
+    )
+    seeded.session.add_all([pending_instance, firing_instance, never_fired_instance])
+    await seeded.session.flush()
+    seeded.session.add_all(
+        [
+            AlertEvent(
+                instance_id=firing_instance.id,
+                event_type="firing",
+                created_at=START + timedelta(minutes=30),
+            ),
+            AlertEvent(
+                instance_id=never_fired_instance.id,
+                event_type="resolved",
+                created_at=START + timedelta(minutes=35),
+            ),
+        ]
+    )
+    await seeded.session.commit()
+
+    app = _build_app(seeded.session)
+
+    response = await _get(
+        app,
+        "/api/v1/reports/sla",
+        params=_params(),
+        headers=_bearer(seeded),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    web1, web2 = body["per_host"]
+    assert web2["incident_count"] == 1
+    # The seeded two incidents plus the firing one; the pending row and the never-fired
+    # resolved row count for nothing, and the firing row adds its 30 in-window minutes
+    # (1800 s) of incident downtime.
+    assert web1["incident_count"] == 3
+    assert web1["incident_downtime_seconds"] == pytest.approx(5700.0)
+    assert body["fleet"]["incident_count"] == 4
+    assert body["fleet"]["incident_downtime_seconds"] == pytest.approx(8100.0)
+
+
 async def test_relative_look_back_is_echoed_as_concrete_timestamps(seeded: _Seeded) -> None:
     app = _build_app(seeded.session)
 

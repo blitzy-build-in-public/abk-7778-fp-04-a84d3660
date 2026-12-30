@@ -243,14 +243,14 @@ export interface ServiceCheckResponse {
  *    The container list has one key per `all` flag, so `hostContainersRoot(id)`
  *    is the prefix that covers both and is what the container mutations
  *    invalidate.
- * 2. `['deployment', id]` is a distinct root, not `['deployments', id]`,
- *    because `useStream.ts` invalidates that literal for a `deployment.status`
- *    envelope while `['deployments']` covers the list. Both are produced
- *    exactly as written.
+ * 2. `['deployments']` is the root the deployment list is keyed under, and it
+ *    is what a `deployment.status` envelope invalidates: the progress panel
+ *    reads the unfiltered list through `useDeployments`, and plan 0.7.3
+ *    defines no single-deployment read to key on an id of its own.
  *
- * The prefixes `['hosts']`, `['host', id]`, `['alerts']`, `['services']`,
- * `['deployments']` and `['deployment', id]` are the literals the stream hook
- * invalidates by; no key here may start with anything else for those surfaces.
+ * The prefixes `['hosts']`, `['host', id]`, `['alerts']`, `['services']` and
+ * `['deployments']` are the literals the stream hook invalidates by; no key
+ * here may start with anything else for those surfaces.
  */
 export const queryKeys = {
   hosts: (filters?: HostFilters) => ['hosts', filters ?? null] as const,
@@ -273,9 +273,6 @@ export const queryKeys = {
   alerts: (filters?: AlertFilters) => ['alerts', filters ?? null] as const,
   topology: (includeExternal: boolean) => ['topology', includeExternal] as const,
   deployments: (filters?: DeploymentFilters) => ['deployments', filters ?? null] as const,
-  // Distinct root from `['deployments']`: the stream hook invalidates
-  // `['deployment', id]` verbatim for one deployment's status.
-  deployment: (deploymentId: number | string) => ['deployment', deploymentId] as const,
   logs: (params: LogSearchParams) => ['logs', params] as const,
   uptime: (params: TimeWindow & { host_id?: string }) => ['uptime', params] as const,
   sla: (params: TimeWindow & { host_ids?: string[]; target: number }) => ['sla', params] as const,
@@ -313,7 +310,11 @@ const USERS_ROOT = ['users'] as const;
 
 /** Fleet rows: push is primary, this is the fallback poll (plan 0.4.5). */
 const FLEET_FALLBACK_POLL_MS = 15_000;
-/** Host detail: push with the same 15 s fallback (plan 0.4.5). */
+/**
+ * Host detail: a 15 s poll, refreshed early when an `action.result` envelope
+ * on `host:<id>` invalidates `['host', id]`. Plan 0.4.5 pushes no host row, so
+ * the poll is the refresh.
+ */
 const HOST_DETAIL_POLL_MS = 15_000;
 /** Charts: one report interval, so data is at most 30 s old (plan 0.4.5). */
 const CHART_POLL_MS = 30_000;
@@ -433,11 +434,13 @@ export function useHosts(
  * hook call — observe the same `['host', id]` cache entry and cannot drift
  * apart (plan 0.7.1).
  *
- * The 15 s interval is the host-detail fallback poll of plan 0.4.5, and the
- * fan-out reads the same cache key `useHost` polls: one key has one cadence,
- * where a second observer at a chart interval would double-poll the entry. 15 s
- * is tighter than the one-report-interval staleness bound of N5 either way, so
- * the consumer charts stay within it while the stream is down.
+ * The 15 s interval is the host-detail poll of plan 0.4.5: the read is polled,
+ * and refreshed early when an `action.result` envelope on `host:<id>`
+ * invalidates this same `['host', id]` entry. The fan-out reads the same cache
+ * key `useHost` polls: one key has one cadence, where a second observer at a
+ * chart interval would double-poll the entry. 15 s is tighter than the
+ * one-report-interval staleness bound of N5 either way, so the consumer charts
+ * stay within it.
  */
 export function hostDetailQueryOptions(hostId: string) {
   return {
@@ -450,9 +453,10 @@ export function hostDetailQueryOptions(hostId: string) {
 
 /**
  * One host's detail summary (`GET /api/v1/hosts/{id}`): the host row, its
- * counts and its newest sample per metric family. 15 s poll with a pushed
- * refresh, per the fleet row of plan 0.4.5; the read itself is
- * `hostDetailQueryOptions`, which the fleet overview's consumer fan-out shares.
+ * counts and its newest sample per metric family. A 15 s poll, refreshed early
+ * when an `action.result` envelope on `host:<id>` invalidates `['host', id]`
+ * (plan 0.4.5 pushes no host row); the read itself is `hostDetailQueryOptions`,
+ * which the fleet overview's consumer fan-out shares.
  */
 export function useHost(
   hostId: string,
@@ -1214,8 +1218,7 @@ export function useStartDeployment(): UseMutationResult<
       }
       return request<DeploymentAccepted>('/deployments', { method: 'POST', body });
     },
-    onSuccess: (accepted) =>
-      invalidate(queryClient, [DEPLOYMENTS_ROOT, queryKeys.deployment(accepted.deployment_id)]),
+    onSuccess: () => invalidate(queryClient, [DEPLOYMENTS_ROOT]),
   });
 }
 
@@ -1249,8 +1252,7 @@ export function useRollbackDeployment(): UseMutationResult<
         body,
       });
     },
-    onSuccess: (_data, { deploymentId }) =>
-      invalidate(queryClient, [DEPLOYMENTS_ROOT, queryKeys.deployment(deploymentId)]),
+    onSuccess: () => invalidate(queryClient, [DEPLOYMENTS_ROOT]),
   });
 }
 

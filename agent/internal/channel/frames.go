@@ -221,9 +221,14 @@ func Encode(f Frame) ([]byte, error) {
 // sends does not fail the newer parser either. The six known fields keep their
 // declared types — a non-string id, a non-integer seq or an error that is not
 // the code string still fails — and bytes after the first JSON value remain an
-// error so a malformed read is never mistaken for a valid frame. A decode
-// failure is returned to the caller, which answers it with a stream.error frame
-// carrying CodeMalformedFrame; nothing is dropped silently.
+// error so a malformed read is never mistaken for a valid frame.
+//
+// A decode failure is returned to the caller with no frame to dispatch and no
+// trustworthy id, stream id or type to correlate a reply with, so it is never
+// answered on the wire: the channel's read loop refuses the message, logs the
+// refusal at WARN with its byte length and never its body, and keeps the
+// connection open, because one malformed frame from a newer control plane must
+// not drop every open stream. Nothing is dropped silently.
 func Decode(raw []byte) (Frame, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 

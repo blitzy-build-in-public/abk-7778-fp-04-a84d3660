@@ -661,11 +661,9 @@ class _ProcessLogging:
     the one it replaced and keeps that replaced factory as its delegate. Neither is undone
     by the lifespan's shutdown, and both outlive the test that entered it.
 
-    What the leak costs is concrete: a later test that installs its own record factory on
-    top of the one still in place and then calls ``install_log_redaction`` again builds a
-    ring of two factories that call each other, and the next record built anywhere in the
-    process raises ``RecursionError``. The fixture below therefore snapshots this state
-    before the lifespan and puts it back afterwards.
+    The fixture below therefore snapshots this state before the lifespan and puts it back
+    afterwards, so a later test that inspects or extends the record-factory chain starts
+    from the state the process began in, whatever a previous test's lifespan installed.
     """
 
     record_factory: Any
@@ -1773,12 +1771,11 @@ async def _reset_process_singletons() -> None:
     tokens.auth_failures.reset_all()
     # The log-record factory is process state as well: the application lifespan installs
     # ``app.settings.install_log_redaction``, which replaces ``logging.setLogRecordFactory``
-    # with a factory chained to the previous one and never uninstalls it. A test that then
-    # captures the installed factory as the "previous" one and layers another on top builds a
-    # cycle that recurses on every record the rest of the run logs, and that recursion escapes
-    # the test it started in. Putting the interpreter's own factory back means a test that
-    # inspects or extends the chain starts from the state the process began in, whatever a
-    # previous test's lifespan installed.
+    # with a factory chained to the previous one and never uninstalls it, so the redacting
+    # factory and its filters would otherwise still stand for whichever test runs next.
+    # Putting the interpreter's own factory back means a test that inspects or extends the
+    # chain starts from the state the process began in, whatever a previous test's lifespan
+    # installed.
     logging.setLogRecordFactory(logging.LogRecord)
     # The application engine is built from the settings cache and bound to the loop that
     # built it, so it never outlives the test that opened it. A failure here is not fatal:

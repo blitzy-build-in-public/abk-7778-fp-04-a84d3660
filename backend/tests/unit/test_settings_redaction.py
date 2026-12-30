@@ -70,13 +70,9 @@ def _restore_logging_state() -> Iterator[None]:
     leaks into the rest of the suite.
 
     The redacting factory's delegate is snapshotted with them because the two
-    are one piece of state: ``install_log_redaction`` sets both, and a test that
-    installs a factory of its own wrapping the factory that was already there
-    leaves the delegate pointing at a wrapper of ``_redacting_record_factory``.
-    Restoring the factory alone would leave that wrapper installed as the
-    delegate, and the next record the process logs would recurse through the
-    two until the stack ran out — which is a failure in whatever test logs
-    next, not in the test that built the cycle.
+    record one piece of state: ``install_log_redaction`` installs the factory it
+    built and records the delegate it was built around, so putting back the
+    factory this module found before the test puts back both.
     """
     factory = logging.getLogRecordFactory()
     delegate = settings_module._record_factory_delegate
@@ -534,11 +530,9 @@ def test_structured_extra_sets_and_a_self_referential_mapping_are_scrubbed() -> 
 def test_redacting_factory_keeps_the_previous_factory_and_scrubs_arguments() -> None:
     """Redaction chains to the factory it replaces, and the record still comes out scrubbed.
 
-    The case starts from the plain factory: in a process where redaction is already
-    installed — any earlier test that entered the application lifespan installs it — the
-    factory that stood there is ``_redacting_record_factory`` itself, and a wrapper around
-    it would turn the delegate chain into a cycle as soon as redaction chained to the
-    wrapper. ``_restore_logging_state`` puts the factory and its delegate back afterwards.
+    The case starts from the plain factory so the delegate the redacting factory is built
+    around is the interpreter's own factory and the tag list holds only this record.
+    ``_restore_logging_state`` puts the factory and its delegate back afterwards.
     """
     logging.setLogRecordFactory(logging.LogRecord)
     original_factory = logging.getLogRecordFactory()
@@ -560,6 +554,46 @@ def test_redacting_factory_keeps_the_previous_factory_and_scrubs_arguments() -> 
     app_logger.warning("Authorization: Basic %s", _BASIC_CREDENTIAL)
 
     assert tagged == ["app.services.ingest"]
+    assert _BASIC_CREDENTIAL not in buffer.getvalue()
+    assert "Authorization: ***" in buffer.getvalue()
+
+
+def test_reinstall_after_a_wrapper_wraps_redaction_does_not_recurse() -> None:
+    """Reinstalling over a wrapper of the redacting factory must not build a cycle.
+
+    The redacting factory chains to the factory it replaced. When another caller has
+    wrapped the installed redacting factory and ``install_log_redaction`` then runs again,
+    the factory being replaced is the wrapper — which itself calls the redacting factory
+    installed before it. Each redacting factory holds the delegate it was built with in
+    its own closure, so the chain stays acyclic: the next record is scrubbed, the wrapper
+    runs once, and a further install is a no-op. A delegate re-read from shared state
+    would point the redacting factory at the wrapper instead and every record would
+    recurse until ``RecursionError``.
+    """
+    logging.setLogRecordFactory(logging.LogRecord)
+    install_log_redaction()
+    redacting = logging.getLogRecordFactory()
+    wrapper_calls: list[str] = []
+
+    def wrapper(*args: object, **kwargs: object) -> logging.LogRecord:
+        wrapper_calls.append(str(args[0]))
+        return redacting(*args, **kwargs)
+
+    logging.setLogRecordFactory(wrapper)
+    install_log_redaction()
+    factory_after_wrapped_install = logging.getLogRecordFactory()
+    install_log_redaction()
+
+    assert logging.getLogRecordFactory() is factory_after_wrapped_install
+
+    app_logger = logging.getLogger("app.services.ingest")
+    app_logger.handlers = []
+    app_logger.propagate = False
+    buffer = io.StringIO()
+    app_logger.addHandler(logging.StreamHandler(buffer))
+    app_logger.warning("Authorization: Basic %s", _BASIC_CREDENTIAL)
+
+    assert wrapper_calls == ["app.services.ingest"]
     assert _BASIC_CREDENTIAL not in buffer.getvalue()
     assert "Authorization: ***" in buffer.getvalue()
 

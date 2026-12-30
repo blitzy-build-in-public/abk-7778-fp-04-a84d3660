@@ -149,12 +149,11 @@ def _restore_logging_state() -> Iterator[None]:
     ``app.main.configure_logging`` — which adds a handler to the root logger and may raise
     its level — and ``app.settings.install_log_redaction``, which replaces the log-record
     factory and attaches a filter to every logger and handler named in
-    ``_REDACTED_LOGGER_NAMES``. All of that outlives the test that caused it: a module that
-    later wraps "the previous factory" would wrap this one's redacting factory and recurse,
-    and the failure would land in whatever test logs next. Each test therefore snapshots the
-    factory, its delegate and the handlers, filters, level and propagation of every logger
-    the installer touches, and restores them afterwards — the same arrangement
-    ``tests/unit/test_settings_redaction.py`` uses for the same reason.
+    ``_REDACTED_LOGGER_NAMES``. All of that outlives the test that caused it: the factory
+    and the filters stay installed for whichever module runs next. Each test therefore
+    snapshots the factory, its delegate and the handlers, filters, level and propagation
+    of every logger the installer touches, and restores them afterwards — the same
+    arrangement ``tests/unit/test_settings_redaction.py`` uses for the same reason.
     ``tests/conftest.py``'s ``reset_singletons`` also puts the interpreter's own record
     factory back around every test; what this fixture adds is the rest of what the lifespan
     changed — the root handler it installed, the root level it raised and the filters on the

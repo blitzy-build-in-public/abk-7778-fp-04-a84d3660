@@ -763,16 +763,32 @@ class RedactionFilter(logging.Filter):
 _REDACTION_FILTER = RedactionFilter()
 
 # The redacting factory chains to whichever factory it replaced, so a record
-# keeps any shape an earlier installer gave it. install_log_redaction assigns
-# the delegate before it installs the factory, so every call into the factory
-# finds its delegate in place; the lock serialises concurrent installs.
+# keeps any shape an earlier installer gave it. Each install builds its own
+# factory around the one it found, and that factory holds the delegate in its
+# closure instead of reading a shared variable: a factory created now can only
+# call a factory that already existed, so the chain always ends at the
+# interpreter's own factory. A shared delegate would instead let a call made
+# after another caller wrapped the installed redacting factory point the
+# delegate at that wrapper, which calls the redacting factory again — a ring
+# that raises RecursionError on the next record. The lock serialises concurrent
+# installs.
 _record_factory_lock = threading.Lock()
+_installed_record_factory: Callable[..., logging.LogRecord] | None = None
+# The factory the installed redacting factory delegates to, recorded for
+# introspection: the test suite snapshots and restores it beside the installed
+# factory because the two describe one piece of installed state.
 _record_factory_delegate: Callable[..., logging.LogRecord] = logging.LogRecord
 
 
-def _redacting_record_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
-    """Create the record the previous factory would, scrubbed as it is built."""
-    return _scrub_record(_record_factory_delegate(*args, **kwargs))
+def _build_redacting_record_factory(
+    delegate: Callable[..., logging.LogRecord],
+) -> Callable[..., logging.LogRecord]:
+    """Return a factory that creates the record ``delegate`` would, scrubbed as it is built."""
+
+    def _redacting_record_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+        return _scrub_record(delegate(*args, **kwargs))
+
+    return _redacting_record_factory
 
 
 def _attach_redaction(target: logging.Logger | logging.Handler) -> None:
@@ -797,14 +813,20 @@ def install_log_redaction() -> None:
 
     Call it from the application lifespan and from the CLI, never at import time,
     so importing the configuration cannot reconfigure logging as a side effect.
-    Idempotent: a second call neither wraps the factory twice nor stacks a
-    filter.
+    Idempotent: while the factory this call installed is still the installed one,
+    a second call neither wraps it again nor stacks a filter. When another caller
+    replaced or wrapped the factory in between, one redacting factory is built
+    around the replacement; because each factory calls the delegate it was built
+    with, the chain ends at the interpreter's factory and a wrapper around an
+    earlier redacting factory cannot make the chain call itself.
     """
-    global _record_factory_delegate
+    global _installed_record_factory, _record_factory_delegate
     with _record_factory_lock:
-        if logging.getLogRecordFactory() is not _redacting_record_factory:
-            _record_factory_delegate = logging.getLogRecordFactory()
-            logging.setLogRecordFactory(_redacting_record_factory)
+        installed = logging.getLogRecordFactory()
+        if installed is not _installed_record_factory:
+            _record_factory_delegate = installed
+            _installed_record_factory = _build_redacting_record_factory(installed)
+            logging.setLogRecordFactory(_installed_record_factory)
     for name in _REDACTED_LOGGER_NAMES:
         logger = logging.getLogger(name)
         _attach_redaction(logger)

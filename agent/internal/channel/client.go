@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/fleetview/fleetview/agent/internal/reporter"
 )
 
 // This file is the agent's side of the single control socket (plan 0.4.2, 0.4.5,
@@ -33,12 +35,16 @@ import (
 //
 // Reconnection belongs to this file too. A control socket dies whenever the
 // backend restarts, a proxy reaps an idle connection or the network blinks; the
-// agent's job is to come back, with jittered-free exponential backoff between
-// MinBackoff and MaxBackoff, unless the control plane refused its credentials —
-// a 1008 close, or an upgrade answered 401/403 — which is terminal because a
-// revoked token reconnects into a storm and never succeeds. Everything the agent
-// reports keeps flowing over HTTPS while the channel is down (see the package
-// comment); a channel outage removes operator actions and nothing else.
+// agent's job is to come back, with the agent's shared retry policy
+// (reporter.Backoff: doubling delays between MinBackoff and MaxBackoff, spread
+// by jitter so a fleet that lost the same backend does not return in lockstep),
+// unless the control plane refused its credentials — a 1008 close, or an
+// upgrade answered 401/403 — which is terminal because a revoked token
+// reconnects into a storm and never succeeds. A 1011 close is the control
+// plane's protocol complaint: that is a bug rather than weather, so it is
+// retried once and then left alone. Everything the agent reports keeps flowing
+// over HTTPS while the channel is down (see the package comment); a channel
+// outage removes operator actions and nothing else.
 //
 // Nothing in this file logs a frame payload or a header: a `pty.input` payload is
 // an operator's keystrokes and the upgrade headers carry the host token.
@@ -70,12 +76,14 @@ const MaxFrameBytes = 262144
 // plan 0.7.3's, read from the server side of the same contract:
 // backend/app/agent_hub/protocol.py sets SERVER_PING_INTERVAL = 20 and
 // PONG_TIMEOUT = 10, and a dead connection is detected on the agent side inside
-// one ping interval plus one pong timeout of the failure.
+// one ping interval plus one pong timeout of the failure. The backoff bounds are
+// reporter's: one second before the first retry, sixty seconds as the hard
+// ceiling every reconnect delay is clamped to (plan 0.4.2).
 const (
 	DefaultPingInterval = 20 * time.Second
 	DefaultPongTimeout  = 10 * time.Second
 	DefaultMinBackoff   = 1 * time.Second
-	DefaultMaxBackoff   = 30 * time.Second
+	DefaultMaxBackoff   = 60 * time.Second
 	DefaultWriteTimeout = 10 * time.Second
 
 	// handshakeTimeout bounds the upgrade: a control plane that never answers the
@@ -111,6 +119,14 @@ var (
 	// errPongTimeout is the session failure when the control plane's pong did not
 	// arrive within PongTimeout of the agent's ping.
 	errPongTimeout = errors.New("channel: no pong within the pong timeout")
+
+	// ErrProtocolFault means the control plane closed the channel with 1011: it
+	// decided the frames it received were invalid (plan 0.7.3's protocol-error
+	// code). It is a bug on one side of the socket rather than a network blip,
+	// so Connect retries it once and then stops — a caller that reads this from
+	// Connect knows the channel will not come back on its own. Everything the
+	// agent reports keeps flowing over HTTPS meanwhile.
+	ErrProtocolFault = errors.New("channel: the control plane reported a protocol error")
 )
 
 // FrameHandler handles one inbound frame. ctx is the session's context: it is
@@ -167,8 +183,17 @@ type ClientOptions struct {
 	// Zero or negative takes DefaultPongTimeout.
 	PongTimeout time.Duration
 
-	// MinBackoff and MaxBackoff bound the delay between reconnect attempts.
-	// Zero or negative take DefaultMinBackoff and DefaultMaxBackoff.
+	// Backoff, when non-nil, is the retry policy the reconnect loop draws its
+	// delays from. It is the agent's shared policy type (internal/reporter), so
+	// the report loop, the log tailer and this channel spread their retries the
+	// same way. The client owns its attempt state for the duration of a Connect,
+	// so a caller passes a policy it is not also driving elsewhere. nil builds
+	// one from MinBackoff and MaxBackoff.
+	Backoff *reporter.Backoff
+
+	// MinBackoff and MaxBackoff bound the delay between reconnect attempts when
+	// Backoff is nil. Zero or negative take DefaultMinBackoff and
+	// DefaultMaxBackoff.
 	MinBackoff time.Duration
 	MaxBackoff time.Duration
 
@@ -409,15 +434,20 @@ func (c *Client) isClosed() bool {
 }
 
 // Connect runs the control channel for as long as ctx lives: it dials, speaks
-// hello, serves frames until the socket ends, and then reconnects after an
-// exponential backoff bounded by MinBackoff and MaxBackoff.
+// hello, serves frames until the socket ends, and then reconnects after a delay
+// drawn from the agent's shared retry policy (reporter.Backoff, bounded by
+// MinBackoff and MaxBackoff).
 //
-// It returns nil when Close was called, ctx.Err() when the context ended, and
-// ErrAuthFailed — wrapped — when the control plane refused this host's
-// credentials, which is the one failure it does not retry. Any other failure is
-// retried forever, because every one of them (a backend restart, a proxy timeout,
-// a DNS blip) is transient from the agent's point of view. Only one Connect may
-// run at a time.
+// It returns nil when Close was called, ctx.Err() — wrapped — when the context
+// ended, ErrAuthFailed — wrapped — when the control plane refused this host's
+// credentials, and ErrProtocolFault when the control plane closed the
+// channel with 1011 twice in a row. A 1008 refusal is terminal because a
+// revoked token reconnects into a storm that can never succeed; a protocol
+// fault is retried once because it means a bug rather than weather, and a bug
+// that survives a fresh socket will survive the next one too. Every other
+// failure (a backend restart, a proxy timeout, a DNS blip) is retried for as
+// long as ctx lives, because it is transient from the agent's point of view.
+// Only one Connect may run at a time.
 func (c *Client) Connect(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -439,10 +469,15 @@ func (c *Client) Connect(ctx context.Context) error {
 		c.mu.Unlock()
 	}()
 
-	backoff := c.opts.MinBackoff
+	backoff := c.reconnectBackoff()
+	// protocolFaults counts consecutive sessions the control plane ended with a
+	// protocol error. One is retried on a fresh socket; two in a row is a bug
+	// that a reconnect cannot fix, so the loop stops instead of dialling on.
+	protocolFaults := 0
+
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return connectStopped(err)
 		}
 		if c.isClosed() {
 			return nil
@@ -450,7 +485,7 @@ func (c *Client) Connect(ctx context.Context) error {
 
 		sess, err := c.dial(ctx)
 		if err == nil {
-			backoff = c.opts.MinBackoff
+			backoff.Reset()
 			c.setActive(sess)
 			c.logger().Info("agent channel connected",
 				slog.String("url", c.url),
@@ -473,29 +508,65 @@ func (c *Client) Connect(ctx context.Context) error {
 			return nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+			return connectStopped(ctxErr)
 		}
+
+		if errors.Is(err, ErrProtocolFault) {
+			protocolFaults++
+			if protocolFaults > 1 {
+				c.logger().Error("agent channel stopped after a repeated protocol error",
+					slog.String("error", errString(err)),
+					slog.String("host_id", c.opts.HostID),
+				)
+				return err
+			}
+			c.logger().Error("agent channel protocol error; reconnecting once",
+				slog.String("error", errString(err)),
+				slog.String("host_id", c.opts.HostID),
+			)
+		} else {
+			protocolFaults = 0
+		}
+
 		c.noteDisconnect(err)
+		delay := backoff.Next()
 		c.logger().Warn("agent channel reconnecting",
 			slog.String("error", errString(err)),
-			slog.Duration("in", backoff),
+			slog.Duration("in", delay),
+			slog.Int("attempt", backoff.Attempts()),
 		)
 
-		timer := time.NewTimer(backoff)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return connectStopped(ctx.Err())
 		case <-c.closedCh:
 			timer.Stop()
 			return nil
 		case <-timer.C:
 		}
-		backoff *= 2
-		if backoff > c.opts.MaxBackoff {
-			backoff = c.opts.MaxBackoff
-		}
 	}
+}
+
+// reconnectBackoff returns the retry policy the reconnect loop draws its delays
+// from: the one the caller supplied, or one built from the configured bounds on
+// the agent's shared policy type, which contributes the doubling factor and the
+// ±20% jitter that keeps a fleet from returning in lockstep.
+func (c *Client) reconnectBackoff() *reporter.Backoff {
+	if c.opts.Backoff != nil {
+		return c.opts.Backoff
+	}
+	b := reporter.NewBackoff()
+	b.Min = c.opts.MinBackoff
+	b.Max = c.opts.MaxBackoff
+	return b
+}
+
+// connectStopped wraps a context cause so a caller can still classify it with
+// errors.Is while the error says which operation ended.
+func connectStopped(cause error) error {
+	return fmt.Errorf("channel: connect stopped: %w", cause)
 }
 
 // noteDisconnect logs a connection's end at the level its cause deserves: a
@@ -594,8 +665,9 @@ func (c *Client) dial(ctx context.Context) (*session, error) {
 	ws.SetReadLimit(MaxFrameBytes)
 
 	sess := &session{
-		client: c,
-		ws:     ws,
+		client:  c,
+		ws:      ws,
+		inbound: make(chan struct{}, 1),
 	}
 	payload, err := json.Marshal(struct {
 		AgentVersion string `json:"agent_version"`
@@ -620,6 +692,13 @@ func (c *Client) runSession(ctx context.Context, s *session) error {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s.setContext(sessionCtx)
+
+	// The reader blocks in ReadMessage, which has no way to watch a context, so
+	// cancelling ctx has to close the socket for the session to end at all.
+	// Without this, a caller that cancels instead of calling Close leaves
+	// Connect parked on a socket that will never speak again.
+	stopWatcher := context.AfterFunc(ctx, func() { s.close(nil) })
+	defer stopWatcher()
 
 	pingDone := make(chan struct{})
 	go func() {
@@ -655,12 +734,16 @@ type session struct {
 	writeMu   sync.Mutex
 	closeOnce sync.Once
 
-	mu           sync.Mutex
-	ctx          context.Context
-	closed       bool
-	failure      error
-	awaitingPong bool
-	pongDeadline time.Time
+	mu      sync.Mutex
+	ctx     context.Context
+	closed  bool
+	failure error
+
+	// inbound carries one signal per inbound frame from the reader to the ping
+	// loop, which is how any frame the peer sends answers the ping outstanding.
+	// It is buffered one deep, so a signal that arrives while the ping loop is
+	// busy is kept and a second one is dropped rather than blocking the reader.
+	inbound chan struct{}
 }
 
 // setContext records the session's lifetime context. Handlers receive it, so
@@ -767,14 +850,35 @@ func (s *session) send(f Frame) error {
 // pingLoop sends a ping frame every PingInterval and fails the session when the
 // pong answering a ping has not arrived within PongTimeout. It ends when the
 // session's context is done or its socket is closed.
+//
+// The pong deadline is a timer of its own rather than a check at the next tick.
+// PongTimeout (10s) sits inside PingInterval (20s) in the liveness contract
+// (plan 0.7.3), so a tick-quantised check would only notice a silent peer two
+// intervals later, at 40s, instead of at the 30s the bound names.
 func (s *session) pingLoop() {
 	ctx := s.sessionContext()
 	ticker := time.NewTicker(s.client.opts.PingInterval)
 	defer ticker.Stop()
 
+	deadline := time.NewTimer(s.client.opts.PongTimeout)
+	deadline.Stop()
+	defer deadline.Stop()
+	// due is the channel the select watches for the outstanding ping's deadline,
+	// and nil while no ping is waiting for an answer: a nil channel never fires.
+	var due <-chan time.Time
+
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-s.inbound:
+			// Any inbound frame answers the ping that is outstanding. The ping
+			// itself is only sent on a tick, so this branch ends the iteration.
+			deadline.Stop()
+			due = nil
+			continue
+		case <-due:
+			s.fail(fmt.Errorf("%w after %s", errPongTimeout, s.client.opts.PongTimeout))
 			return
 		case <-ticker.C:
 		}
@@ -782,26 +886,23 @@ func (s *session) pingLoop() {
 			return
 		}
 
-		now := s.client.now()
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			return
+		// Drop a signal that predates this ping, so a frame that arrived before
+		// it was sent cannot pass for its answer.
+		for drained := false; !drained; {
+			select {
+			case <-s.inbound:
+			default:
+				drained = true
+			}
 		}
-		if s.awaitingPong && !now.Before(s.pongDeadline) {
-			s.mu.Unlock()
-			s.fail(fmt.Errorf("%w after %s", errPongTimeout, s.client.opts.PongTimeout))
-			return
-		}
-		s.awaitingPong = true
-		s.pongDeadline = now.Add(s.client.opts.PongTimeout)
-		s.mu.Unlock()
 
 		if err := s.send(Frame{ID: NewID(), Type: TypePing}); err != nil {
 			// send has already ended the session on a write failure; a send that
 			// found the session closed means the reader is closing it too.
 			return
 		}
+		deadline.Reset(s.client.opts.PongTimeout)
+		due = deadline.C
 	}
 }
 
@@ -809,10 +910,14 @@ func (s *session) pingLoop() {
 // question the ping asked. Any inbound frame counts, the same rule the control
 // plane applies to the agent's frames (backend/app/agent_hub/registry.py
 // read_loop), so a lost pong beside a flowing stream never fails the session.
+//
+// It never blocks the reader: the signal channel is one deep and a signal
+// already pending says exactly what this one would.
 func (s *session) noteInbound() {
-	s.mu.Lock()
-	s.awaitingPong = false
-	s.mu.Unlock()
+	select {
+	case s.inbound <- struct{}{}:
+	default:
+	}
 }
 
 // readLoop reads and delivers frames until the socket ends. A frame that fails
@@ -856,7 +961,8 @@ func (s *session) readLoop(ctx context.Context) error {
 // the agent closed itself carries the failure that caused the close, or nil when
 // the close was the intended end of the session (Close, or the context). A peer
 // close maps 1008 onto ErrAuthFailed, which is the code the control plane uses
-// for a refused credential (plan 0.7.3); every other close code is a disconnect
+// for a refused credential, and 1011 onto ErrProtocolFault, which is how it
+// reports a framing fault (plan 0.7.3); every other close code is a disconnect
 // the reconnect loop answers.
 func (s *session) classifyRead(err error) error {
 	if failure := s.failureErr(); failure != nil {
@@ -867,9 +973,13 @@ func (s *session) classifyRead(err error) error {
 	}
 	var closeErr *websocket.CloseError
 	if errors.As(err, &closeErr) {
-		if closeErr.Code == websocket.ClosePolicyViolation {
+		switch closeErr.Code {
+		case websocket.ClosePolicyViolation:
 			return fmt.Errorf("%w: the control plane closed the channel with 1008 (%s)",
 				ErrAuthFailed, closeErr.Text)
+		case websocket.CloseInternalServerErr:
+			return fmt.Errorf("%w: the control plane closed the channel with 1011 (%s)",
+				ErrProtocolFault, closeErr.Text)
 		}
 		return fmt.Errorf("channel closed by peer: code %d %q", closeErr.Code, closeErr.Text)
 	}

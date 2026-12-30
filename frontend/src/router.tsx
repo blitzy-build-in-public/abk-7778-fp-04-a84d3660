@@ -1,6 +1,7 @@
 /**
- * router.tsx — the dashboard's route table and role guards (plan 0.7.1, 0.8.1,
- * 0.11.1).
+ * router.tsx — the dashboard's route table and role guards: the screens plan
+ * 0.7.5 describes, mounted at the addresses plan 0.7.3's API surface and the
+ * repository layout name (plan 0.7.1, 0.7.3, 0.7.5, 0.8.1, 0.11.1).
  *
  * One component owns the whole URL surface, so the two things that decide what
  * an address may render — the session guard and the role gate — are visible in
@@ -12,11 +13,16 @@
  *   visitor to `/login?next=<the address asked for>`) and inside `AppShell`,
  *   whose `alertBanner` slot carries the fleet firing banner for the whole
  *   session. `/settings` is the one admin-only screen, gated here as defence in
- *   depth on top of the gate the page repeats.
+ *   depth on top of the gate the page repeats; a role below admin reads which
+ *   role it needs rather than facing an empty shell.
  * - `/hosts/:id` is a layout route whose six child segments are exactly
  *   `HostDetailPage.TAB_SEGMENTS`. The page derives the selected tab from the
  *   third path segment, so a segment that differs from that list would leave
  *   the tab list with nothing selected — the two sides read one list.
+ * - Every screen and every host section is a real path, never hash state: the
+ *   dashboard routes on browser history, and the backend answers any path it
+ *   does not own with `index.html`, so a hard refresh or a pasted link on
+ *   `/hosts/<id>/containers` reopens that tab instead of a server 404.
  * - Any address the table does not name renders a not-found state inside the
  *   shell rather than a blank document, so a mistyped deep link says what
  *   happened and offers the way back (plan 0.14.1).
@@ -96,6 +102,12 @@ const NOT_FOUND_LINK_STYLE: CSSProperties = {
  * The signed-in frame: the shell's sidebar, header and host scope selector
  * around the matched child route.
  *
+ * `AppShell` is the layout element of the route table rather than a wrapper in
+ * `App.tsx`: it renders `NavLink`s and reads the current location to decide the
+ * active item and the host scope, which only resolves under a router — and
+ * `App.tsx` sits above the router, owning the query cache, the history router
+ * and the error boundary.
+ *
  * The firing-alert banner is handed to `AppShell`'s `alertBanner` slot here
  * rather than imported inside the shell, so the shell's own dependency surface
  * stays at the primitives it renders.
@@ -148,8 +160,12 @@ export function AppRoutes(): ReactElement {
           <Route index element={<FleetOverviewPage />} />
 
           {/* The host detail layout, with the six sections its tab list names.
-              The index child is the default section, so `/hosts/:id` shows the
-              same Metrics view the Metrics tab does. */}
+              Each section is a child route rather than component state so it
+              keeps an address of its own: a shared link, a hard refresh and
+              Back/Forward all reopen that section, and the tab list derives
+              its selection from the path. The index child is the default
+              section, so `/hosts/:id` shows the same Metrics view the Metrics
+              tab does. */}
           <Route path="hosts/:id" element={<HostDetailPage />}>
             <Route index element={<MetricsTab />} />
             <Route path="metrics" element={<MetricsTab />} />
@@ -175,7 +191,11 @@ export function AppRoutes(): ReactElement {
           />
 
           {/* Any address the table does not name resolves inside the shell, so
-              the operator keeps the navigation and reads why the page is empty. */}
+              the operator keeps the navigation and reads why the page is
+              empty. The backend serves `index.html` for every path it does not
+              own, so this is the SPA's own not-found screen: an in-app state,
+              never a redirect, which is what keeps a mistyped address from
+              bouncing between two rules. */}
           <Route path="*" element={<NotFoundScreen />} />
         </Route>
       </Route>

@@ -1,30 +1,100 @@
 package channel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/fleetview/fleetview/agent/internal/config"
+	"github.com/fleetview/fleetview/agent/internal/docker"
 	"github.com/fleetview/fleetview/agent/internal/probe"
 	"github.com/fleetview/fleetview/agent/internal/tailer"
 )
 
-// The router tests drive a real Client over a real WebSocket: a test server
-// takes the agent's frames from the socket, and the test writes the control
-// plane's frames back. That exercises the whole path a frame takes — decode,
-// dispatch, the operation, the answer's encoding — rather than calling handler
-// functions directly.
+// The router's only observable output is the frame stream on the connection it
+// is bound to: answers leave through Client.Send, which writes to the open
+// WebSocket, and RouterOptions carries no sender seam. These tests therefore
+// drive a real Client over a loopback httptest server with the test holding the
+// control plane's end of the socket, so every case runs decode, dispatch, the
+// operation and the answer's encoding rather than a handler called directly.
+// Nothing leaves the host: loopback only, no Docker daemon, and a PTY only in
+// the cases that are about one, always closed in t.Cleanup.
+//
+// TestRouter carries the eleven cases this file exists to prove, one subtest
+// each so a reviewer can point at one assertion per requirement:
+//
+//	 1 dispatch by frame type and by payload op
+//	 2 id echo on every answer
+//	 3 full stream lifecycle
+//	 4 per-stream cancellation and isolation
+//	 5 concurrent-stream ceiling
+//	 6 unknown op answered, not dropped
+//	 7 malformed payload
+//	 8 config.sync validated through the applier
+//	 9 probe.run positional results
+//	10 pty.open limits and stream control
+//	11 Close cancels every stream and sends nothing
+//
+// The top-level tests beside TestRouter cover what the eleven do not: a nil
+// dependency's stable code, an unknown log source, a stream operation sent as a
+// one-shot request, a deploy with no usable target, probe.run's named-check
+// selection, and the deep paths that need a real shell or a deployer.
+//
+// Three parts of the folder brief are spelled differently by the committed
+// contract, which a plan-derived brief cannot override, and these tests pin
+// what the contract actually does:
+//
+//   - The router has no Sender, Handle or CloseAll: Attach registers its
+//     handlers on the Client, answers go out through Client.Send, and Close is
+//     the close-everything entry point. There is no seam a recording Sender
+//     could implement.
+//   - The agent emits no stream.ack (the control plane's protocol declares
+//     stream.ack as a control-plane-to-agent type), so a stream's frames are
+//     its stream.data frames followed by exactly one terminal frame.
+//   - A stream frame carries the stream's own id and a fresh frame id rather
+//     than the request's id: the control plane correlates stream frames by
+//     stream_id and seq (SeqTracker), and a response frame is the one that
+//     echoes the request's id.
+const quietWindow = 200 * time.Millisecond
+
+// logSourceYAML is the configuration a logs.read case needs: one source inside
+// a root the file itself grants, which is also the only authority a config.sync
+// push can draw on later.
+const logSourceYAML = `log_sources:
+  - id: "1"
+    path: /var/log/fleetview/app.log
+    allowed_roots:
+      - /var/log/fleetview
+`
+
+// serviceChecksYAML is two configured health checks, in a fixed order, so a
+// probe.run answer can be checked against the order they were configured in.
+const serviceChecksYAML = `service_checks:
+  - id: "1"
+    name: nginx
+    kind: tcp
+    target: 127.0.0.1
+    port: 8080
+  - id: "2"
+    name: redis
+    kind: tcp
+    target: 127.0.0.1
+    port: 6379
+`
 
 // routerHarness is one connected router with the control plane's end of the
 // socket in the test.
@@ -39,8 +109,8 @@ type routerHarness struct {
 }
 
 // harnessConfig is the smallest configuration that loads: a backend URL, a host
-// id and a state directory the test owns. A test that needs log sources or
-// service checks appends them through extra.
+// id and a state directory the test owns. A test that needs log sources,
+// service checks or a terminal shell appends them through extra.
 func harnessConfig(t *testing.T, stateDir, extra string) *config.Config {
 	t.Helper()
 	body := "backend_url: http://127.0.0.1:8000\n" +
@@ -142,7 +212,7 @@ func newHarness(t *testing.T, opts RouterOptions, extraYAML string) *routerHarne
 	}
 	// The hello frame is the session's first message; read past it so tests
 	// only see the answers to the frames they sent.
-	if hello, ok := h.next(claimHello); !ok {
+	if hello, ok := h.next(waitFor); !ok {
 		t.Fatal("no hello frame arrived")
 	} else if hello.Type != TypeHello {
 		t.Fatalf("first agent frame = %q, want hello", hello.Type)
@@ -158,9 +228,6 @@ func newHarness(t *testing.T, opts RouterOptions, extraYAML string) *routerHarne
 	return h
 }
 
-// claimHello is the timeout the harness waits for the hello frame.
-const claimHello = waitFor
-
 // send writes one frame to the agent.
 func (h *routerHarness) send(f Frame) {
 	h.t.Helper()
@@ -173,7 +240,7 @@ func (h *routerHarness) send(f Frame) {
 	}
 }
 
-// next reads the agent's next frame within the harness timeout.
+// next reads the agent's next frame within the timeout.
 func (h *routerHarness) next(timeout time.Duration) (Frame, bool) {
 	h.t.Helper()
 	select {
@@ -192,6 +259,17 @@ func (h *routerHarness) expect() Frame {
 		h.t.Fatal("no frame arrived from the agent")
 	}
 	return f
+}
+
+// expectNoFrame fails the test when any frame arrives within the window. It is
+// what proves "exactly one reply" and "nothing after the terminal frame": the
+// alternative to a bounded wait would be a hung test.
+func (h *routerHarness) expectNoFrame(window time.Duration) {
+	h.t.Helper()
+	if f, ok := h.next(window); ok {
+		h.t.Errorf("an unexpected frame arrived: type=%s id=%q stream=%q seq=%d error=%+v",
+			f.Type, f.ID, f.StreamID, f.Seq, f.Error)
+	}
 }
 
 // nextForStream reads until a frame for streamID arrives.
@@ -232,233 +310,172 @@ func errorCode(t *testing.T, f Frame) string {
 	return f.Error.Code
 }
 
-func TestRouterAnswersAnUnknownOperationWithUnsupported(t *testing.T) {
-	h := newHarness(t, RouterOptions{}, "")
-	h.send(Frame{ID: "r1", Type: TypeRequest, Payload: json.RawMessage(`{"op":"docker.eat"}`)})
-	resp := h.nextForRequest("r1")
-	if resp.Type != TypeResponse {
-		t.Errorf("answer type = %q, want response", resp.Type)
-	}
-	if got := errorCode(t, resp); got != CodeUnsupported {
-		t.Errorf("code = %q, want %q", got, CodeUnsupported)
+// newBackfillHarness connects a router whose logs.read handler reads through
+// reader, so the test decides exactly when the stream produces its lines.
+func newBackfillHarness(t *testing.T, reader BackfillReader, opts RouterOptions) *routerHarness {
+	t.Helper()
+	cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), logSourceYAML)
+	opts.Config = cfg
+	opts.Backfill = NewLogBackfill(cfg.LogSources, reader, quietLogger())
+	return newHarness(t, opts, "")
+}
+
+// openBlockingStream opens a logs.read stream and waits until the reader is
+// inside its read, which is the state every stream-bookkeeping case starts
+// from.
+func openBlockingStream(t *testing.T, h *routerHarness, streamID string, started <-chan struct{}) {
+	t.Helper()
+	h.send(Frame{
+		Type:     TypeStreamOpen,
+		StreamID: streamID,
+		Payload:  json.RawMessage(`{"op":"logs.read","source_id":"1"}`),
+	})
+	select {
+	case <-started:
+	case <-time.After(waitFor):
+		t.Fatalf("stream %s never started its read", streamID)
 	}
 }
 
-func TestRouterRefusesAMalformedRequestPayload(t *testing.T) {
-	cases := []struct {
-		name    string
-		payload string
-	}{
-		{name: "not an object", payload: `[1,2,3]`},
-		{name: "no op", payload: `{"container_id":"abc"}`},
-		{name: "empty payload", payload: ``},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t, RouterOptions{}, "")
-			h.send(Frame{ID: "bad-1", Type: TypeRequest, Payload: json.RawMessage(tc.payload)})
-			resp := h.nextForRequest("bad-1")
-			if got := errorCode(t, resp); got != CodeInvalidPayload {
-				t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
+// ---------------------------------------------------------------------------
+// Fakes
+// ---------------------------------------------------------------------------
+
+// logBuffer collects the router's log output so a test can assert on a record
+// rather than on stderr. slog calls Write from whichever goroutine is logging,
+// so the buffer carries its own mutex.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// Write appends one log record to the buffer.
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// String returns everything logged so far.
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureLogger returns a logger that writes every record at Debug and above
+// into a buffer the test can read back.
+func captureLogger() (*slog.Logger, *logBuffer) {
+	buf := &logBuffer{}
+	return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})), buf
+}
+
+// waitForLine waits until one logged line carries every needle and returns it.
+func (b *logBuffer) waitForLine(t *testing.T, needles ...string) string {
+	t.Helper()
+	deadline := time.Now().Add(waitFor)
+	for {
+		out := b.String()
+		for _, line := range strings.Split(out, "\n") {
+			if line == "" {
+				continue
 			}
-		})
-	}
-}
-
-func TestRouterAnswersDockerOpsWithRuntimeUnavailableWhenNoDocker(t *testing.T) {
-	h := newHarness(t, RouterOptions{}, "")
-
-	h.send(Frame{ID: "d1", Type: TypeRequest, Payload: json.RawMessage(`{"op":"docker.list","all":true}`)})
-	if got := errorCode(t, h.nextForRequest("d1")); got != CodeRuntimeUnavailable {
-		t.Errorf("docker.list code = %q, want %q", got, CodeRuntimeUnavailable)
-	}
-
-	h.send(Frame{ID: "d2", Type: TypeRequest, Payload: json.RawMessage(`{"op":"docker.start","container_id":"abcdef123456"}`)})
-	if got := errorCode(t, h.nextForRequest("d2")); got != CodeRuntimeUnavailable {
-		t.Errorf("docker.start code = %q, want %q", got, CodeRuntimeUnavailable)
-	}
-
-	// A lifecycle request without a container id is refused before the runtime
-	// is consulted.
-	h.send(Frame{ID: "d3", Type: TypeRequest, Payload: json.RawMessage(`{"op":"docker.stop"}`)})
-	if got := errorCode(t, h.nextForRequest("d3")); got != CodeInvalidPayload {
-		t.Errorf("docker.stop without container_id code = %q, want %q", got, CodeInvalidPayload)
-	}
-
-	// A streaming op sent as a one-shot request is refused for what it is.
-	h.send(Frame{ID: "d4", Type: TypeRequest, Payload: json.RawMessage(`{"op":"docker.logs"}`)})
-	if got := errorCode(t, h.nextForRequest("d4")); got != CodeUnsupported {
-		t.Errorf("docker.logs as request code = %q, want %q", got, CodeUnsupported)
-	}
-}
-
-func TestRouterRunsConfiguredProbes(t *testing.T) {
-	var mu sync.Mutex
-	var ran []string
-	probeFn := func(_ context.Context, checks []probe.Check) []probe.Result {
-		mu.Lock()
-		defer mu.Unlock()
-		out := make([]probe.Result, 0, len(checks))
-		for _, c := range checks {
-			ran = append(ran, c.ID)
-			out = append(out, probe.Result{Name: c.Name, Status: probe.StatusOK, LatencyMS: 2})
+			matched := true
+			for _, needle := range needles {
+				if !strings.Contains(line, needle) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return line
+			}
 		}
-		return out
-	}
-
-	extra := `service_checks:
-  - id: "1"
-    name: nginx
-    kind: tcp
-    target: 127.0.0.1
-    port: 8080
-  - id: "2"
-    name: redis
-    kind: tcp
-    target: 127.0.0.1
-    port: 6379
-`
-	h := newHarness(t, RouterOptions{Probe: probeFn}, extra)
-
-	h.send(Frame{ID: "p1", Type: TypeRequest, Payload: json.RawMessage(`{"op":"probe.run"}`)})
-	resp := h.nextForRequest("p1")
-	if resp.Error != nil {
-		t.Fatalf("probe.run failed: %+v", resp.Error)
-	}
-	var all struct {
-		Results []probe.Result `json:"results"`
-	}
-	if err := json.Unmarshal(resp.Payload, &all); err != nil {
-		t.Fatalf("decode probe.run answer %s: %v", resp.Payload, err)
-	}
-	if len(all.Results) != 2 || all.Results[0].Name != "nginx" || all.Results[1].Name != "redis" {
-		t.Errorf("results = %+v, want one per configured check in order", all.Results)
-	}
-
-	h.send(Frame{ID: "p2", Type: TypeRequest, Payload: json.RawMessage(`{"op":"probe.run","check_ids":["2"]}`)})
-	resp = h.nextForRequest("p2")
-	if resp.Error != nil {
-		t.Fatalf("probe.run with check_ids failed: %+v", resp.Error)
-	}
-	var one struct {
-		Results []probe.Result `json:"results"`
-	}
-	if err := json.Unmarshal(resp.Payload, &one); err != nil {
-		t.Fatalf("decode probe.run answer: %v", err)
-	}
-	if len(one.Results) != 1 || one.Results[0].Name != "redis" {
-		t.Errorf("results = %+v, want only the named check", one.Results)
-	}
-
-	h.send(Frame{ID: "p3", Type: TypeRequest, Payload: json.RawMessage(`{"op":"probe.run","check_ids":["nope"]}`)})
-	if got := errorCode(t, h.nextForRequest("p3")); got != CodeInvalidPayload {
-		t.Errorf("unknown check id code = %q, want %q", got, CodeInvalidPayload)
+		if time.Now().After(deadline) {
+			t.Fatalf("no logged line carries all of %q; the log held:\n%s", needles, out)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
-func TestRouterAppliesAConfigSyncPush(t *testing.T) {
-	var (
-		mu       sync.Mutex
-		adopted  *config.Config
-		adoptCnt int
-	)
-	onConfig := func(next *config.Config) {
-		mu.Lock()
-		adopted = next
-		adoptCnt++
-		mu.Unlock()
-	}
-	extra := `log_sources:
-  - id: "1"
-    path: /var/log/fleetview/app.log
-    allowed_roots:
-      - /var/log/fleetview
-`
-	h := newHarness(t, RouterOptions{OnConfig: onConfig}, extra)
-
-	push := `{"log_sources":[{"id":"2","path":"/var/log/fleetview/access.log","allowed_roots":["/var/log/fleetview"]}],"deployment_targets":[],"service_checks":[]}`
-	h.send(Frame{ID: "cs-1", Type: TypeConfigSync, Payload: json.RawMessage(push)})
-	resp := h.nextForRequest("cs-1")
-	if resp.Error != nil {
-		t.Fatalf("config.sync refused: %+v", resp.Error)
-	}
-
-	cfg := h.router.Config()
-	if len(cfg.LogSources) != 1 || cfg.LogSources[0].ID != "2" {
-		t.Errorf("log sources after the push = %+v, want the pushed source", cfg.LogSources)
-	}
-	mu.Lock()
-	gotAdopted, calls := adopted, adoptCnt
-	mu.Unlock()
-	if calls != 1 || gotAdopted == nil || len(gotAdopted.LogSources) != 1 {
-		t.Errorf("OnConfig called %d times with %+v, want once with the pushed config", calls, gotAdopted)
-	}
-	// The accepted push is persisted so a restart resumes from it.
-	effective, err := config.LoadEffective(cfg.StateDir)
-	if err != nil {
-		t.Fatalf("the effective configuration was not persisted: %v", err)
-	}
-	if len(effective.LogSources) != 1 || effective.LogSources[0].ID != "2" {
-		t.Errorf("persisted log sources = %+v, want the pushed source", effective.LogSources)
-	}
+// fakeProber stands in for probe.Run: it records every batch of checks it was
+// handed and answers positionally from its canned results, which is how a test
+// proves one batch ran and the configured order survived the round trip.
+type fakeProber struct {
+	mu      sync.Mutex
+	batches [][]probe.Check
+	results []probe.Result
 }
 
-func TestRouterRefusesAConfigSyncThatWidensTrust(t *testing.T) {
-	var (
-		mu       sync.Mutex
-		adoptCnt int
-	)
-	onConfig := func(*config.Config) {
-		mu.Lock()
-		adoptCnt++
-		mu.Unlock()
-	}
-	extra := `log_sources:
-  - id: "1"
-    path: /var/log/fleetview/app.log
-    allowed_roots:
-      - /var/log/fleetview
-`
-	h := newHarness(t, RouterOptions{OnConfig: onConfig}, extra)
+// run is the RouterOptions.Probe seam.
+func (p *fakeProber) run(_ context.Context, checks []probe.Check) []probe.Result {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	batch := make([]probe.Check, len(checks))
+	copy(batch, checks)
+	p.batches = append(p.batches, batch)
 
-	// A push naming a path outside the local anchors is refused whole; a push
-	// granting itself a wider root is refused too.
-	for _, push := range []string{
-		`{"log_sources":[{"id":"9","path":"/etc/shadow","allowed_roots":["/var/log/fleetview"]}],"deployment_targets":[],"service_checks":[]}`,
-		`{"log_sources":[{"id":"9","path":"/etc/shadow","allowed_roots":["/etc"]}],"deployment_targets":[],"service_checks":[]}`,
-		`{"log_sources":[{"id":"9","path":"/var/log/fleetview/app.log","allowed_roots":["/var/log/fleetview"],"unexpected":1}],"deployment_targets":[],"service_checks":[]}`,
-	} {
-		h.send(Frame{ID: "cs-bad", Type: TypeConfigSync, Payload: json.RawMessage(push)})
-		resp := h.nextForRequest("cs-bad")
-		if resp.Error == nil {
-			t.Fatalf("config.sync %s was accepted", push)
+	out := make([]probe.Result, len(checks))
+	for i := range checks {
+		if i < len(p.results) {
+			out[i] = p.results[i]
+			continue
 		}
-		if got := resp.Error.Code; got != CodeInvalidPayload {
-			t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
-		}
-		if len(h.router.Config().LogSources) != 1 || h.router.Config().LogSources[0].ID != "1" {
-			t.Errorf("a refused push changed the configuration: %+v", h.router.Config().LogSources)
-		}
+		out[i] = probe.Result{Name: checks[i].Name, Status: probe.StatusOK}
 	}
-	mu.Lock()
-	calls := adoptCnt
-	mu.Unlock()
-	if calls != 0 {
-		t.Errorf("OnConfig ran %d times for refused pushes, want 0", calls)
-	}
-	if _, err := os.Stat(config.EffectivePath(h.cfg.StateDir)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("a refused push wrote the effective file: %v", err)
-	}
+	return out
 }
 
-// fakeBackfillReader stands in for the tailer's read path.
+// calls returns the batches the prober was handed, in call order.
+func (p *fakeProber) calls() [][]probe.Check {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([][]probe.Check, len(p.batches))
+	copy(out, p.batches)
+	return out
+}
+
+// fakeApplier is the router's OnConfig seam: it records the configuration an
+// accepted config.sync push installed. Validation runs inside
+// config.Config.ApplySync before the router reaches the seam, so a refused push
+// never arrives here.
+type fakeApplier struct {
+	mu      sync.Mutex
+	applied []*config.Config
+}
+
+// adopt is the RouterOptions.OnConfig seam.
+func (a *fakeApplier) adopt(cfg *config.Config) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.applied = append(a.applied, cfg)
+}
+
+// configs returns the adopted configurations, in adoption order.
+func (a *fakeApplier) configs() []*config.Config {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]*config.Config, len(a.applied))
+	copy(out, a.applied)
+	return out
+}
+
+// fakeBackfillReader stands in for the tailer's read path. It never touches the
+// filesystem: a test scripts the lines it returns, gates it so a stream stays
+// open while the test asserts on the stream table, and observes the context
+// cancellation a closing stream causes.
 type fakeBackfillReader struct {
 	lines   []tailer.Line
 	block   bool
-	started chan struct{}
 	err     error
+	started chan struct{}
+	gate    chan struct{}
+	// cancelled is closed when a read returned because its context was done.
+	cancelled  chan struct{}
+	cancelOnce sync.Once
 }
 
+// ReadSince implements BackfillReader.
 func (r *fakeBackfillReader) ReadSince(
 	ctx context.Context,
 	_ config.LogSource,
@@ -472,8 +489,17 @@ func (r *fakeBackfillReader) ReadSince(
 		default:
 		}
 	}
+	if r.gate != nil {
+		select {
+		case <-r.gate:
+		case <-ctx.Done():
+			r.noteCancelled()
+			return nil, ctx.Err()
+		}
+	}
 	if r.block {
 		<-ctx.Done()
+		r.noteCancelled()
 		return nil, ctx.Err()
 	}
 	if r.err != nil {
@@ -482,72 +508,871 @@ func (r *fakeBackfillReader) ReadSince(
 	return r.lines, nil
 }
 
-func TestRouterServesALogsReadStream(t *testing.T) {
-	extra := `log_sources:
-  - id: "1"
-    path: /var/log/fleetview/app.log
-    allowed_roots:
-      - /var/log/fleetview
-`
-	cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), extra)
-	reader := &fakeBackfillReader{lines: []tailer.Line{
-		{Seq: 1, TS: time.Now().UTC(), Level: "info", Message: "first"},
-		{Seq: 2, TS: time.Now().UTC(), Level: "error", Message: "second"},
-		{Seq: 3, TS: time.Now().UTC(), Level: "warn", Message: "third"},
-	}}
-	backfill := NewLogBackfill(cfg.LogSources, reader, quietLogger())
-	h := newHarness(t, RouterOptions{Config: cfg, Backfill: backfill}, "")
+// noteCancelled records that a read ended on its context rather than on data.
+func (r *fakeBackfillReader) noteCancelled() {
+	if r.cancelled == nil {
+		return
+	}
+	r.cancelOnce.Do(func() { close(r.cancelled) })
+}
 
-	h.send(Frame{
-		Type:     TypeStreamOpen,
-		StreamID: "st-1",
-		Payload:  json.RawMessage(`{"op":"logs.read","source_id":"1","max_lines":10}`),
-	})
+// stubDockerClient is an operator's seven-method daemon seam with only List
+// implemented: the embedded interface supplies the rest, so a method this test
+// does not script panics on the nil interface rather than reaching a daemon.
+type stubDockerClient struct {
+	dockerClient
+	containers []docker.Container
+	lists      atomic.Int32
+}
 
-	var messages []string
-	for i := 0; i < 3; i++ {
-		f := h.nextForStream("st-1")
-		if f.Type != TypeStreamData {
-			t.Fatalf("frame %d = %s %+v, want stream.data", i, f.Type, f.Error)
-		}
-		if f.Seq != uint64(i+1) {
-			t.Errorf("frame %d seq = %d, want %d", i, f.Seq, i+1)
-		}
-		var line tailer.Line
-		if err := json.Unmarshal(f.Payload, &line); err != nil {
-			t.Fatalf("decode line %s: %v", f.Payload, err)
-		}
-		messages = append(messages, line.Message)
-	}
-	if strings.Join(messages, ",") != "first,second,third" {
-		t.Errorf("messages = %v, want the reader's lines in order", messages)
-	}
+// List returns the containers the test seeded.
+func (s *stubDockerClient) List(context.Context) ([]docker.Container, error) {
+	s.lists.Add(1)
+	return s.containers, nil
+}
 
-	end := h.nextForStream("st-1")
-	if end.Type != TypeStreamEnd {
-		t.Fatalf("terminal frame = %s %+v, want stream.end", end.Type, end.Error)
-	}
-	var count struct {
-		Count int `json:"count"`
-	}
-	if err := json.Unmarshal(end.Payload, &count); err != nil {
-		t.Fatalf("decode stream.end payload %s: %v", end.Payload, err)
-	}
-	if count.Count != 3 {
-		t.Errorf("count = %d, want 3", count.Count)
+// newStubDockerOperator returns an operator over a stub client. The socket path
+// names a tcp target, which DockerOperator.Available reports as available
+// without stating a file, so no socket has to exist on the host.
+func newStubDockerOperator(client *stubDockerClient) *DockerOperator {
+	return &DockerOperator{
+		client:     client,
+		log:        quietLogger(),
+		socketPath: "tcp://127.0.0.1:2375",
 	}
 }
 
+// ---------------------------------------------------------------------------
+// The eleven cases
+// ---------------------------------------------------------------------------
+
+// TestRouter proves the eleven behaviours this file exists for, one subtest
+// each, so a plan requirement maps to exactly one place to look.
+func TestRouter(t *testing.T) {
+	t.Run("1 dispatch by frame type and by payload op", func(t *testing.T) {
+		// With no Docker runtime on this host, both spellings of docker.list
+		// must reach the docker handler — the only branch that answers
+		// runtime_unavailable — rather than the unknown-op branch, and each
+		// must produce exactly one reply.
+		h := newHarness(t, RouterOptions{}, "")
+		for _, tc := range []struct {
+			name  string
+			frame Frame
+		}{
+			{
+				name:  "payload op",
+				frame: Frame{ID: "list-op", Type: TypeRequest, Payload: json.RawMessage(`{"op":"docker.list","all":true}`)},
+			},
+			{
+				name:  "frame type",
+				frame: Frame{ID: "list-type", Type: OpDockerList, Payload: json.RawMessage(`{"all":true}`)},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h.send(tc.frame)
+				resp := h.nextForRequest(tc.frame.ID)
+				if resp.Type != TypeResponse {
+					t.Errorf("answer type = %q, want response", resp.Type)
+				}
+				if got := errorCode(t, resp); got != CodeRuntimeUnavailable {
+					t.Errorf("code = %q, want %q", got, CodeRuntimeUnavailable)
+				}
+				h.expectNoFrame(quietWindow)
+			})
+		}
+
+		// With an operator in place both spellings must reach that same
+		// operator and answer with the container it listed.
+		client := &stubDockerClient{containers: []docker.Container{{
+			ID:     strings.Repeat("a", 64),
+			Name:   "web",
+			Image:  "nginx:1.29",
+			State:  "running",
+			Status: "Up 2 hours",
+		}}}
+		h2 := newHarness(t, RouterOptions{Docker: newStubDockerOperator(client)}, "")
+		for _, tc := range []struct {
+			name  string
+			frame Frame
+		}{
+			{
+				name:  "payload op",
+				frame: Frame{ID: "op-1", Type: TypeRequest, Payload: json.RawMessage(`{"op":"docker.list","all":true}`)},
+			},
+			{
+				name:  "frame type",
+				frame: Frame{ID: "op-2", Type: OpDockerList, Payload: json.RawMessage(`{"all":true}`)},
+			},
+		} {
+			t.Run("operator "+tc.name, func(t *testing.T) {
+				h2.send(tc.frame)
+				resp := h2.nextForRequest(tc.frame.ID)
+				if resp.Error != nil {
+					t.Fatalf("docker.list failed: %+v", resp.Error)
+				}
+				var body struct {
+					Containers []struct {
+						ID    string `json:"id"`
+						Name  string `json:"name"`
+						Image string `json:"image"`
+						State string `json:"state"`
+					} `json:"containers"`
+				}
+				if err := json.Unmarshal(resp.Payload, &body); err != nil {
+					t.Fatalf("decode answer %s: %v", resp.Payload, err)
+				}
+				if len(body.Containers) != 1 || body.Containers[0].Name != "web" || body.Containers[0].State != "running" {
+					t.Errorf("containers = %+v, want the stub's container", body.Containers)
+				}
+				h2.expectNoFrame(quietWindow)
+			})
+		}
+		if got := client.lists.Load(); got != 2 {
+			t.Errorf("the docker client was listed %d times, want 2", got)
+		}
+	})
+
+	t.Run("2 id echo on every answer", func(t *testing.T) {
+		prober := &fakeProber{}
+		cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), serviceChecksYAML)
+		h := newHarness(t, RouterOptions{Config: cfg, Probe: prober.run}, "")
+
+		// A successful response echoes the request's id and carries no stream
+		// id, because the request named none.
+		h.send(Frame{ID: "req-ok", Type: TypeRequest, Payload: json.RawMessage(`{"op":"probe.run"}`)})
+		resp := h.nextForRequest("req-ok")
+		if resp.ID != "req-ok" || resp.StreamID != "" {
+			t.Errorf("response id/stream = %q/%q, want req-ok and no stream id", resp.ID, resp.StreamID)
+		}
+		if resp.Error != nil {
+			t.Fatalf("probe.run failed: %+v", resp.Error)
+		}
+
+		// A failed response echoes the same way.
+		h.send(Frame{ID: "req-bad", Type: TypeRequest, Payload: json.RawMessage(`{"op":"docker.eat"}`)})
+		resp = h.nextForRequest("req-bad")
+		if resp.Type != TypeResponse || resp.StreamID != "" {
+			t.Errorf("answer = %s stream=%q, want response with no stream id", resp.Type, resp.StreamID)
+		}
+
+		// A stream-control frame that cannot be applied is answered with a
+		// response echoing both the request id and the stream id it named, so
+		// the failure can be correlated without ending the stream.
+		h.send(Frame{
+			ID:       "ctl-1",
+			Type:     TypeRequest,
+			StreamID: "ghost",
+			Payload:  json.RawMessage(`{"op":"pty.input","data":"x"}`),
+		})
+		resp = h.nextForRequest("ctl-1")
+		if resp.Type != TypeResponse {
+			t.Errorf("answer type = %q, want response (a control frame must not end a stream)", resp.Type)
+		}
+		if resp.StreamID != "ghost" {
+			t.Errorf("answer stream id = %q, want ghost", resp.StreamID)
+		}
+		if got := errorCode(t, resp); got != CodeInvalidPayload {
+			t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
+		}
+		h.expectNoFrame(quietWindow)
+
+		// A stream's frames carry the stream's id and an id of their own, never
+		// the id of the frame that opened the stream: the control plane
+		// correlates them by stream_id and seq.
+		reader := &fakeBackfillReader{lines: []tailer.Line{
+			{Seq: 1, TS: time.Now().UTC(), Level: "info", Message: "one"},
+			{Seq: 2, TS: time.Now().UTC(), Level: "info", Message: "two"},
+		}}
+		hb := newBackfillHarness(t, reader, RouterOptions{})
+		hb.send(Frame{
+			ID:       "open-1",
+			Type:     TypeStreamOpen,
+			StreamID: "st-echo",
+			Payload:  json.RawMessage(`{"op":"logs.read","source_id":"1"}`),
+		})
+		seen := map[string]bool{"open-1": true}
+		for i := 1; i <= 2; i++ {
+			f := hb.nextForStream("st-echo")
+			if f.Type != TypeStreamData {
+				t.Fatalf("frame %d = %s %+v, want stream.data", i, f.Type, f.Error)
+			}
+			if f.Seq != uint64(i) {
+				t.Errorf("frame %d seq = %d, want %d", i, f.Seq, i)
+			}
+			if f.StreamID != "st-echo" {
+				t.Errorf("frame %d stream id = %q, want st-echo", i, f.StreamID)
+			}
+			if f.ID == "" || f.ID == "open-1" || seen[f.ID] {
+				t.Errorf("frame %d id = %q, want a fresh id of its own", i, f.ID)
+			}
+			seen[f.ID] = true
+		}
+		end := hb.nextForStream("st-echo")
+		if end.Type != TypeStreamEnd {
+			t.Fatalf("terminal frame = %s %+v, want stream.end", end.Type, end.Error)
+		}
+		if end.StreamID != "st-echo" || end.ID == "" || seen[end.ID] {
+			t.Errorf("stream.end stream id/id = %q/%q, want st-echo and a fresh id", end.StreamID, end.ID)
+		}
+	})
+
+	t.Run("3 full stream lifecycle", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		gate := make(chan struct{})
+		reader := &fakeBackfillReader{
+			lines: []tailer.Line{
+				{Seq: 1, TS: time.Now().UTC(), Level: "info", Message: "first"},
+				{Seq: 2, TS: time.Now().UTC(), Level: "error", Message: "second"},
+				{Seq: 3, TS: time.Now().UTC(), Level: "warn", Message: "third"},
+			},
+			gate:    gate,
+			started: started,
+		}
+		h := newBackfillHarness(t, reader, RouterOptions{})
+		h.send(Frame{
+			Type:     TypeStreamOpen,
+			StreamID: "st-life",
+			Payload:  json.RawMessage(`{"op":"logs.read","source_id":"1","max_lines":10}`),
+		})
+		select {
+		case <-started:
+		case <-time.After(waitFor):
+			t.Fatal("the stream never started its read")
+		}
+		if got := h.router.ActiveStreams(); got != 1 {
+			t.Errorf("ActiveStreams while the stream is open = %d, want 1", got)
+		}
+		close(gate)
+
+		var (
+			seqs  []uint64
+			lines []string
+			end   Frame
+		)
+		for end.Type == "" {
+			f := h.expect()
+			if f.StreamID != "st-life" {
+				t.Fatalf("a frame for stream %q arrived while only st-life was open", f.StreamID)
+			}
+			switch f.Type {
+			case TypeStreamData:
+				var line tailer.Line
+				if err := json.Unmarshal(f.Payload, &line); err != nil {
+					t.Fatalf("decode line %s: %v", f.Payload, err)
+				}
+				seqs = append(seqs, f.Seq)
+				lines = append(lines, line.Message)
+			case TypeStreamEnd:
+				end = f
+			default:
+				t.Fatalf("unexpected %s frame in a stream: %+v", f.Type, f.Error)
+			}
+		}
+		if len(seqs) != 3 {
+			t.Fatalf("stream.data frames = %d, want 3", len(seqs))
+		}
+		for i, seq := range seqs {
+			if seq != uint64(i+1) {
+				t.Errorf("stream.data seq[%d] = %d, want %d (a gap is how the control plane reads a dropped frame)", i, seq, i+1)
+			}
+		}
+		if got := strings.Join(lines, ","); got != "first,second,third" {
+			t.Errorf("lines = %q, want the reader's lines in order", got)
+		}
+		var ending struct {
+			Count int `json:"count"`
+		}
+		if err := json.Unmarshal(end.Payload, &ending); err != nil {
+			t.Fatalf("decode stream.end payload %s: %v", end.Payload, err)
+		}
+		if ending.Count != 3 {
+			t.Errorf("stream.end count = %d, want 3", ending.Count)
+		}
+		// Nothing follows the terminal frame, and the stream left the table
+		// before that frame was sent.
+		h.expectNoFrame(quietWindow)
+		if got := h.router.ActiveStreams(); got != 0 {
+			t.Errorf("ActiveStreams after the terminal frame = %d, want 0", got)
+		}
+	})
+
+	t.Run("4 per-stream cancellation and isolation", func(t *testing.T) {
+		t.Run("a lost socket cancels the stream and its read", func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			reader := &fakeBackfillReader{block: true, started: started, cancelled: make(chan struct{})}
+			h := newBackfillHarness(t, reader, RouterOptions{})
+			openBlockingStream(t, h, "st-drop", started)
+			st, open := h.router.stream("st-drop")
+			if !open {
+				t.Fatal("the stream is not registered")
+			}
+
+			// Dropping the socket cancels every stream the connection carried:
+			// the control plane has already failed them on its side, so a
+			// stream kept alive would be work nobody is listening to.
+			_ = h.ws.Close()
+			select {
+			case <-st.ctx.Done():
+			case <-time.After(waitFor):
+				t.Fatal("the stream's context was not cancelled when the connection dropped")
+			}
+			select {
+			case <-reader.cancelled:
+			case <-time.After(waitFor):
+				t.Fatal("the blocked read never observed the cancellation")
+			}
+			waitUntil(t, "the stream table to empty", func() bool { return h.router.ActiveStreams() == 0 })
+		})
+
+		t.Run("stream.close cancels only the stream it names", func(t *testing.T) {
+			started := make(chan struct{}, 2)
+			reader := &fakeBackfillReader{block: true, started: started}
+			h := newBackfillHarness(t, reader, RouterOptions{})
+			openBlockingStream(t, h, "a", started)
+			openBlockingStream(t, h, "b", started)
+			if got := h.router.ActiveStreams(); got != 2 {
+				t.Fatalf("ActiveStreams = %d, want 2", got)
+			}
+			a, okA := h.router.stream("a")
+			b, okB := h.router.stream("b")
+			if !okA || !okB {
+				t.Fatalf("streams registered: a=%v b=%v, want both", okA, okB)
+			}
+
+			h.send(Frame{
+				ID:       "close-a",
+				Type:     TypeRequest,
+				StreamID: "a",
+				Payload:  json.RawMessage(`{"op":"stream.close"}`),
+			})
+			select {
+			case <-a.ctx.Done():
+			case <-time.After(waitFor):
+				t.Fatal("stream a was not cancelled by stream.close")
+			}
+			waitUntil(t, "stream a to leave the table", func() bool {
+				_, open := h.router.stream("a")
+				return !open
+			})
+
+			// The other stream is untouched: its context is live, it is still
+			// registered, and the slot it holds is the only one left.
+			select {
+			case <-b.ctx.Done():
+				t.Fatal("closing stream a also cancelled stream b")
+			case <-time.After(quietWindow):
+			}
+			if got := h.router.ActiveStreams(); got != 1 {
+				t.Errorf("ActiveStreams after closing one of two = %d, want 1", got)
+			}
+			// Closing a stream sends nothing for it: the control plane asked,
+			// and a terminal frame would answer a stream it already considers
+			// closed.
+			h.expectNoFrame(quietWindow)
+		})
+	})
+
+	t.Run("5 concurrent-stream ceiling", func(t *testing.T) {
+		started := make(chan struct{}, 4)
+		reader := &fakeBackfillReader{block: true, started: started}
+		h := newBackfillHarness(t, reader, RouterOptions{MaxStreams: 2})
+		openBlockingStream(t, h, "s1", started)
+		openBlockingStream(t, h, "s2", started)
+		if got := h.router.ActiveStreams(); got != 2 {
+			t.Fatalf("ActiveStreams at the ceiling = %d, want 2", got)
+		}
+
+		// A third stream is refused with busy and is not registered, so a peer
+		// that opens streams without closing them cannot grow the agent's
+		// goroutine count.
+		h.send(Frame{
+			Type:     TypeStreamOpen,
+			StreamID: "s3",
+			Payload:  json.RawMessage(`{"op":"logs.read","source_id":"1"}`),
+		})
+		f := h.nextForStream("s3")
+		if f.Type != TypeStreamError {
+			t.Fatalf("third stream answer = %s, want stream.error", f.Type)
+		}
+		if got := errorCode(t, f); got != CodeBusy {
+			t.Errorf("code = %q, want %q", got, CodeBusy)
+		}
+		if _, open := h.router.stream("s3"); open {
+			t.Error("the refused stream was registered")
+		}
+		if got := h.router.ActiveStreams(); got != 2 {
+			t.Errorf("ActiveStreams after a refused stream = %d, want 2", got)
+		}
+
+		// A second stream.open naming an id already held is refused too: a
+		// duplicate would interleave two frame sequences on one number line.
+		h.send(Frame{
+			Type:     TypeStreamOpen,
+			StreamID: "s1",
+			Payload:  json.RawMessage(`{"op":"logs.read","source_id":"1"}`),
+		})
+		dup := h.nextForStream("s1")
+		if dup.Type != TypeStreamError || errorCode(t, dup) != CodeBusy {
+			t.Errorf("duplicate stream.open answer = %s %+v, want stream.error busy", dup.Type, dup.Error)
+		}
+
+		// Closing one frees its slot and lets the next stream register.
+		h.send(Frame{
+			ID:       "close-s1",
+			Type:     TypeRequest,
+			StreamID: "s1",
+			Payload:  json.RawMessage(`{"op":"stream.close"}`),
+		})
+		waitUntil(t, "a stream slot to free up", func() bool { return h.router.ActiveStreams() == 1 })
+		openBlockingStream(t, h, "s4", started)
+		waitUntil(t, "the replacement stream to register", func() bool { return h.router.ActiveStreams() == 2 })
+		if _, open := h.router.stream("s4"); !open {
+			t.Error("the stream opened after a slot was freed is not registered")
+		}
+	})
+
+	t.Run("6 unknown operation is answered and logged", func(t *testing.T) {
+		logger, logs := captureLogger()
+		h := newHarness(t, RouterOptions{Logger: logger}, "")
+
+		// An op outside the closed vocabulary is answered unsupported and never
+		// dropped: the control plane would otherwise wait out its own timeout.
+		h.send(Frame{
+			ID:      "unknown-1",
+			Type:    TypeRequest,
+			Payload: json.RawMessage(`{"op":"docker.exec"}`),
+		})
+		resp := h.nextForRequest("unknown-1")
+		if resp.Type != TypeResponse {
+			t.Errorf("answer type = %q, want response", resp.Type)
+		}
+		if got := errorCode(t, resp); got != CodeUnsupported {
+			t.Errorf("code = %q, want %q", got, CodeUnsupported)
+		}
+		h.expectNoFrame(quietWindow)
+		logs.waitForLine(t, "level=WARN", "docker.exec", "unknown-1")
+
+		// A payload that names no operation at all is a malformed payload
+		// rather than an unknown operation: there is no op to log an
+		// unsupported refusal against.
+		h.send(Frame{
+			ID:      "unknown-2",
+			Type:    TypeRequest,
+			Payload: json.RawMessage(`{"op":""}`),
+		})
+		resp = h.nextForRequest("unknown-2")
+		if got := errorCode(t, resp); got != CodeInvalidPayload {
+			t.Errorf("blank op code = %q, want %q", got, CodeInvalidPayload)
+		}
+		h.expectNoFrame(quietWindow)
+
+		// The same unknown op opening a stream fails that stream with the same
+		// stable code and releases the slot it took.
+		h.send(Frame{
+			Type:     TypeStreamOpen,
+			StreamID: "st-unknown",
+			Payload:  json.RawMessage(`{"op":"docker.exec"}`),
+		})
+		f := h.nextForStream("st-unknown")
+		if f.Type != TypeStreamError {
+			t.Fatalf("unknown streaming op answer = %s, want stream.error", f.Type)
+		}
+		if got := errorCode(t, f); got != CodeUnsupported {
+			t.Errorf("code = %q, want %q", got, CodeUnsupported)
+		}
+		logs.waitForLine(t, "level=WARN", "stream_id=st-unknown", "code="+CodeUnsupported)
+		waitUntil(t, "the refused stream to leave the table", func() bool { return h.router.ActiveStreams() == 0 })
+	})
+
+	t.Run("7 malformed payload is refused without touching a dependency", func(t *testing.T) {
+		prober := &fakeProber{}
+		cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), serviceChecksYAML)
+		h := newHarness(t, RouterOptions{Config: cfg, Probe: prober.run}, "")
+
+		for i, tc := range []struct {
+			name    string
+			payload string
+		}{
+			{name: "missing container id", payload: `{"op":"docker.start"}`},
+			{name: "container id of the wrong type", payload: `{"op":"docker.start","container_id":123}`},
+			{name: "payload is a string", payload: `"docker.start"`},
+			{name: "payload is a number", payload: `7`},
+			{name: "no op", payload: `{"container_id":"abc"}`},
+			{name: "not an object", payload: `[1,2,3]`},
+			{name: "probe check_ids not a list", payload: `{"op":"probe.run","check_ids":"all"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				id := fmt.Sprintf("bad-%d", i)
+				h.send(Frame{ID: id, Type: TypeRequest, Payload: json.RawMessage(tc.payload)})
+				resp := h.nextForRequest(id)
+				if resp.Type != TypeResponse {
+					t.Errorf("answer type = %q, want response", resp.Type)
+				}
+				if got := errorCode(t, resp); got != CodeInvalidPayload {
+					t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
+				}
+				if len(resp.Payload) != 0 {
+					t.Errorf("a refused payload was answered with a body: %s", resp.Payload)
+				}
+				// No dependency was reached: a docker op that got as far as the
+				// (absent) runtime would have answered runtime_unavailable, and
+				// the prober would have recorded a batch.
+				h.expectNoFrame(quietWindow)
+			})
+		}
+		if calls := len(prober.calls()); calls != 0 {
+			t.Errorf("probe.run ran %d times for malformed payloads, want 0", calls)
+		}
+		// The connection survives a malformed frame: the frame costs its own
+		// answer and nothing else.
+		h.send(Frame{ID: "after-bad", Type: TypeRequest, Payload: json.RawMessage(`{"op":"probe.run"}`)})
+		if resp := h.nextForRequest("after-bad"); resp.Error != nil {
+			t.Fatalf("the connection did not survive the malformed frames: %+v", resp.Error)
+		}
+	})
+
+	t.Run("8 config.sync validated through the applier", func(t *testing.T) {
+		applier := &fakeApplier{}
+		logger, logs := captureLogger()
+		cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), logSourceYAML)
+		h := newHarness(t, RouterOptions{Config: cfg, Logger: logger, OnConfig: applier.adopt}, "")
+
+		// A push naming a path outside the roots this host granted is refused
+		// whole; the refusal names the offending field and never echoes the
+		// rest of the payload.
+		const marker = "MARKER-NEVER-ECHOED"
+		push := `{"log_sources":[{"id":"9","path":"/etc/shadow","allowed_roots":["/var/log/fleetview"]}],` +
+			`"deployment_targets":[],` +
+			`"service_checks":[{"id":"1","name":"` + marker + `","kind":"tcp","target":"127.0.0.1","port":80}]}`
+		h.send(Frame{ID: "cs-bad", Type: TypeConfigSync, Payload: json.RawMessage(push)})
+		resp := h.nextForRequest("cs-bad")
+		if resp.Type != TypeResponse {
+			t.Fatalf("answer type = %q, want response", resp.Type)
+		}
+		if got := errorCode(t, resp); got != CodeInvalidPayload {
+			t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
+		}
+		if len(resp.Payload) != 0 {
+			t.Errorf("a refused push was answered with a body: %s", resp.Payload)
+		}
+		line := logs.waitForLine(t, "level=WARN", "log_sources[0].path")
+		if strings.Contains(line, marker) {
+			t.Errorf("the refusal echoed a payload it refused: %s", line)
+		}
+		h.expectNoFrame(quietWindow)
+
+		// A push that grants itself a wider root, and one carrying a field this
+		// build does not know, are refused the same way: the host's own file is
+		// the only authority a push draws on, and an unknown key is refused
+		// rather than dropped.
+		for _, bad := range []string{
+			`{"log_sources":[{"id":"9","path":"/etc/shadow","allowed_roots":["/etc"]}],"deployment_targets":[],"service_checks":[]}`,
+			`{"log_sources":[{"id":"9","path":"/var/log/fleetview/app.log","allowed_roots":["/var/log/fleetview"],"unexpected":1}],"deployment_targets":[],"service_checks":[]}`,
+		} {
+			h.send(Frame{ID: "cs-bad-2", Type: TypeConfigSync, Payload: json.RawMessage(bad)})
+			refused := h.nextForRequest("cs-bad-2")
+			if got := errorCode(t, refused); got != CodeInvalidPayload {
+				t.Errorf("push %s code = %q, want %q", bad, got, CodeInvalidPayload)
+			}
+		}
+		if got := h.router.Config(); len(got.LogSources) != 1 || got.LogSources[0].ID != "1" {
+			t.Errorf("a refused push changed the configuration: %+v", got.LogSources)
+		}
+		if n := len(applier.configs()); n != 0 {
+			t.Errorf("OnConfig ran %d times for refused pushes, want 0", n)
+		}
+		if _, err := os.Stat(config.EffectivePath(cfg.StateDir)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a refused push wrote the effective file: %v", err)
+		}
+
+		// An accepted push installs the configuration, hands it to the applier
+		// and persists it so a restart resumes from it.
+		h.send(Frame{
+			ID:      "cs-ok",
+			Type:    TypeConfigSync,
+			Payload: json.RawMessage(`{"log_sources":[{"id":"2","path":"/var/log/fleetview/access.log","allowed_roots":["/var/log/fleetview"]}],"deployment_targets":[],"service_checks":[]}`),
+		})
+		resp = h.nextForRequest("cs-ok")
+		if resp.Error != nil {
+			t.Fatalf("config.sync refused: %+v", resp.Error)
+		}
+		var applied struct {
+			Applied bool `json:"applied"`
+		}
+		if err := json.Unmarshal(resp.Payload, &applied); err != nil {
+			t.Fatalf("decode config.sync answer %s: %v", resp.Payload, err)
+		}
+		if !applied.Applied {
+			t.Errorf("config.sync answer = %s, want applied true", resp.Payload)
+		}
+		if got := h.router.Config(); len(got.LogSources) != 1 || got.LogSources[0].ID != "2" {
+			t.Errorf("log sources after the push = %+v, want the pushed source", got.LogSources)
+		}
+		adopted := applier.configs()
+		if len(adopted) != 1 || len(adopted[0].LogSources) != 1 || adopted[0].LogSources[0].ID != "2" {
+			t.Errorf("OnConfig received %d configurations, want once with the pushed one", len(adopted))
+		}
+		effective, err := config.LoadEffective(cfg.StateDir)
+		if err != nil {
+			t.Fatalf("the effective configuration was not persisted: %v", err)
+		}
+		if len(effective.LogSources) != 1 || effective.LogSources[0].ID != "2" {
+			t.Errorf("persisted log sources = %+v, want the pushed source", effective.LogSources)
+		}
+		h.expectNoFrame(quietWindow)
+	})
+
+	t.Run("9 probe.run answers positionally", func(t *testing.T) {
+		prober := &fakeProber{results: []probe.Result{
+			{Name: "nginx", Status: probe.StatusOK, LatencyMS: 4},
+			{Name: "redis", Status: probe.StatusDown, LatencyMS: 900, Detail: "connection_refused"},
+		}}
+		cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), serviceChecksYAML)
+		h := newHarness(t, RouterOptions{Config: cfg, Probe: prober.run}, "")
+
+		h.send(Frame{ID: "probe-1", Type: TypeRequest, Payload: json.RawMessage(`{"op":"probe.run"}`)})
+		resp := h.nextForRequest("probe-1")
+		if resp.Error != nil {
+			t.Fatalf("probe.run failed: %+v", resp.Error)
+		}
+		// One response carries both results: the answer is one frame, not one
+		// per check.
+		h.expectNoFrame(quietWindow)
+		var body struct {
+			Results []probe.Result `json:"results"`
+		}
+		if err := json.Unmarshal(resp.Payload, &body); err != nil {
+			t.Fatalf("decode probe.run answer %s: %v", resp.Payload, err)
+		}
+		if len(body.Results) != 2 {
+			t.Fatalf("results = %d, want one per configured check", len(body.Results))
+		}
+		if body.Results[0].Name != "nginx" || body.Results[1].Name != "redis" {
+			t.Errorf("results = %+v, want the checks in the order they were configured", body.Results)
+		}
+		if body.Results[1].Status != probe.StatusDown || body.Results[1].Detail != "connection_refused" {
+			t.Errorf("second result = %+v, want the prober's second result unchanged", body.Results[1])
+		}
+		// The prober ran once, over both configured checks, in configuration
+		// order, so results[i] belongs to checks[i].
+		batches := prober.calls()
+		if len(batches) != 1 {
+			t.Fatalf("the prober ran %d times, want once", len(batches))
+		}
+		if len(batches[0]) != 2 {
+			t.Fatalf("the prober was handed %d checks, want 2", len(batches[0]))
+		}
+		if batches[0][0].ID != "1" || batches[0][1].ID != "2" {
+			t.Errorf("prober received %q then %q, want the configured order", batches[0][0].ID, batches[0][1].ID)
+		}
+	})
+
+	t.Run("10 pty.open limits and stream control", func(t *testing.T) {
+		shell := "/bin/sh"
+		if _, err := os.Stat(shell); err != nil {
+			t.Skipf("%s is not present on this host", shell)
+		}
+		extra := "pty:\n  shell: " + shell + "\n  idle_timeout: 60s\n  max_sessions: 1\n"
+		cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), extra)
+		mgr := NewPTYManager(PTYOptions{Limits: cfg.PTY.Limits(), Log: quietLogger()})
+		h := newHarness(t, RouterOptions{Config: cfg, PTY: mgr}, "")
+
+		// A size the kernel would have to allocate or xterm.js could not draw is
+		// refused before a shell is spawned, and no session slot is left taken.
+		for _, tc := range []struct {
+			name    string
+			payload string
+		}{
+			{name: "cols zero", payload: `{"op":"pty.open","session_id":"s1","cols":0,"rows":24}`},
+			{name: "cols above the ceiling", payload: `{"op":"pty.open","session_id":"s1","cols":1001,"rows":24}`},
+			{name: "rows zero", payload: `{"op":"pty.open","session_id":"s1","cols":80,"rows":0}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h.send(Frame{Type: TypeStreamOpen, StreamID: "pty-bad", Payload: json.RawMessage(tc.payload)})
+				f := h.nextForStream("pty-bad")
+				if f.Type != TypeStreamError {
+					t.Fatalf("frame = %s %+v, want stream.error", f.Type, f.Error)
+				}
+				if got := errorCode(t, f); got != CodeInvalidPayload {
+					t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
+				}
+				if got := mgr.Sessions(); got != 0 {
+					t.Errorf("%d sessions were left open", got)
+				}
+			})
+		}
+
+		// A real shell so the operator's input can be seen reaching the
+		// session's Write: the shell runs what the frame spelled and prints the
+		// answer. It is closed before the test returns.
+		h.send(Frame{
+			Type:     TypeStreamOpen,
+			StreamID: "term-ctl",
+			Payload:  json.RawMessage(`{"op":"pty.open","session_id":"sess-ctl","cols":80,"rows":24}`),
+		})
+		waitUntil(t, "the shell to open", func() bool { return mgr.Sessions() == 1 })
+		h.send(Frame{
+			ID:       "in-1",
+			Type:     TypeRequest,
+			StreamID: "term-ctl",
+			Payload:  json.RawMessage(`{"op":"pty.input","data":"echo fv-$((6*7))\n"}`),
+		})
+
+		var output strings.Builder
+		deadline := time.After(waitFor)
+		for !strings.Contains(output.String(), "fv-42") {
+			select {
+			case f := <-h.inbound:
+				if f.Type == TypeStreamData && f.StreamID == "term-ctl" {
+					var chunk struct {
+						Data string `json:"data"`
+					}
+					if err := json.Unmarshal(f.Payload, &chunk); err != nil {
+						t.Fatalf("decode pty chunk: %v", err)
+					}
+					output.WriteString(chunk.Data)
+				}
+			case <-deadline:
+				t.Fatalf("the shell printed no answer; output so far: %q", output.String())
+			}
+		}
+
+		// stream.close closes the session: the shell is told, the slot is
+		// released, and the stream ends with the session's own reason.
+		h.send(Frame{
+			ID:       "close-term",
+			Type:     TypeRequest,
+			StreamID: "term-ctl",
+			Payload:  json.RawMessage(`{"op":"stream.close"}`),
+		})
+		var end Frame
+		closing := time.After(waitFor)
+		for end.Type == "" {
+			select {
+			case f := <-h.inbound:
+				if f.StreamID == "term-ctl" && (f.Type == TypeStreamEnd || f.Type == TypeStreamError) {
+					end = f
+				}
+			case <-closing:
+				t.Fatalf("no terminal frame arrived; last = %+v", end)
+			}
+		}
+		if end.Type != TypeStreamEnd {
+			t.Fatalf("terminal frame = %s %+v, want stream.end", end.Type, end.Error)
+		}
+		var ending struct {
+			ExitCode int    `json:"exit_code"`
+			Reason   string `json:"reason"`
+		}
+		if err := json.Unmarshal(end.Payload, &ending); err != nil {
+			t.Fatalf("decode stream.end payload %s: %v", end.Payload, err)
+		}
+		if ending.Reason != ReasonPeerClose {
+			t.Errorf("reason = %q, want %q", ending.Reason, ReasonPeerClose)
+		}
+		waitUntil(t, "the session to close", func() bool { return mgr.Sessions() == 0 })
+	})
+
+	t.Run("11 Close cancels every stream and sends nothing", func(t *testing.T) {
+		started := make(chan struct{}, 2)
+		reader := &fakeBackfillReader{block: true, started: started, cancelled: make(chan struct{})}
+		h := newBackfillHarness(t, reader, RouterOptions{})
+		openBlockingStream(t, h, "c1", started)
+		openBlockingStream(t, h, "c2", started)
+		if got := h.router.ActiveStreams(); got != 2 {
+			t.Fatalf("ActiveStreams = %d, want 2", got)
+		}
+		open := make([]*streamState, 0, 2)
+		for _, id := range []string{"c1", "c2"} {
+			st, ok := h.router.stream(id)
+			if !ok {
+				t.Fatalf("stream %s is not registered", id)
+			}
+			open = append(open, st)
+		}
+
+		// Close is the shutdown path: it cancels every stream the connection
+		// carried and sends nothing, because the connection is going away.
+		h.router.Close()
+
+		if got := h.router.ActiveStreams(); got != 0 {
+			t.Errorf("ActiveStreams after Close = %d, want 0", got)
+		}
+		for _, st := range open {
+			select {
+			case <-st.ctx.Done():
+			case <-time.After(waitFor):
+				t.Fatalf("stream %s was not cancelled by Close", st.id)
+			}
+		}
+		select {
+		case <-reader.cancelled:
+		case <-time.After(waitFor):
+			t.Fatal("the blocked read never observed the cancellation")
+		}
+		h.expectNoFrame(quietWindow)
+
+		// A stream opened after Close is refused rather than started, so a
+		// shutting-down agent does not take on new work.
+		h.send(Frame{
+			Type:     TypeStreamOpen,
+			StreamID: "c3",
+			Payload:  json.RawMessage(`{"op":"logs.read","source_id":"1"}`),
+		})
+		f := h.nextForStream("c3")
+		if f.Type != TypeStreamError {
+			t.Fatalf("stream opened after Close = %s, want stream.error", f.Type)
+		}
+		if got := errorCode(t, f); got != CodeBusy {
+			t.Errorf("code = %q, want %q", got, CodeBusy)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Error paths beside the eleven cases
+// ---------------------------------------------------------------------------
+
+// A streaming operation that arrives as a one-shot request is refused for what
+// it is: the control plane carries its stream id and its frames on a
+// stream.open, so a request frame has nowhere to put either.
+func TestRouterRefusesAStreamOperationSentAsARequest(t *testing.T) {
+	h := newHarness(t, RouterOptions{}, "")
+	for _, op := range []string{OpDeployRun, OpDockerLogs} {
+		id := "stream-op-" + op
+		h.send(Frame{ID: id, Type: TypeRequest, Payload: json.RawMessage(`{"op":"` + op + `"}`)})
+		resp := h.nextForRequest(id)
+		if got := errorCode(t, resp); got != CodeUnsupported {
+			t.Errorf("%s as a request code = %q, want %q", op, got, CodeUnsupported)
+		}
+	}
+	h.expectNoFrame(quietWindow)
+}
+
+// A host with no terminal manager answers pty.open with pty_unavailable rather
+// than dropping the frame, so the dashboard shows why a shell cannot be opened.
+func TestRouterPTYOpenWithoutAManagerIsPtyUnavailable(t *testing.T) {
+	h := newHarness(t, RouterOptions{}, "")
+	h.send(Frame{
+		Type:     TypeStreamOpen,
+		StreamID: "pty-1",
+		Payload:  json.RawMessage(`{"op":"pty.open","session_id":"s1","cols":80,"rows":24}`),
+	})
+	f := h.nextForStream("pty-1")
+	if f.Type != TypeStreamError {
+		t.Fatalf("frame = %s, want stream.error", f.Type)
+	}
+	if got := errorCode(t, f); got != CodePtyUnavailable {
+		t.Errorf("code = %q, want %q", got, CodePtyUnavailable)
+	}
+	waitUntil(t, "the refused stream to leave the table", func() bool { return h.router.ActiveStreams() == 0 })
+}
+
+// A logs.read naming a source the host was never configured with fails the
+// stream with unknown_source, and the reader is never asked to open anything.
 func TestRouterFailsALogsReadOnAnUnknownSource(t *testing.T) {
-	extra := `log_sources:
-  - id: "1"
-    path: /var/log/fleetview/app.log
-    allowed_roots:
-      - /var/log/fleetview
-`
-	cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), extra)
-	backfill := NewLogBackfill(cfg.LogSources, &fakeBackfillReader{}, quietLogger())
-	h := newHarness(t, RouterOptions{Config: cfg, Backfill: backfill}, "")
+	reader := &fakeBackfillReader{}
+	h := newBackfillHarness(t, reader, RouterOptions{})
 
 	h.send(Frame{
 		Type:     TypeStreamOpen,
@@ -563,69 +1388,40 @@ func TestRouterFailsALogsReadOnAnUnknownSource(t *testing.T) {
 	}
 }
 
-func TestRouterFailsAStreamForAnUnknownOperation(t *testing.T) {
-	h := newHarness(t, RouterOptions{}, "")
-	h.send(Frame{
-		Type:     TypeStreamOpen,
-		StreamID: "st-bad",
-		Payload:  json.RawMessage(`{"op":"docker.eat"}`),
-	})
-	f := h.nextForStream("st-bad")
-	if f.Type != TypeStreamError {
-		t.Fatalf("frame = %s, want stream.error", f.Type)
+// check_ids narrows a probe.run to the named checks, and an id naming nothing
+// configured is refused rather than answered with an empty batch.
+func TestRouterProbeRunSelectsNamedChecks(t *testing.T) {
+	prober := &fakeProber{}
+	cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), serviceChecksYAML)
+	h := newHarness(t, RouterOptions{Config: cfg, Probe: prober.run}, "")
+
+	h.send(Frame{ID: "p2", Type: TypeRequest, Payload: json.RawMessage(`{"op":"probe.run","check_ids":["2"]}`)})
+	resp := h.nextForRequest("p2")
+	if resp.Error != nil {
+		t.Fatalf("probe.run with check_ids failed: %+v", resp.Error)
 	}
-	if got := errorCode(t, f); got != CodeUnsupported {
-		t.Errorf("code = %q, want %q", got, CodeUnsupported)
+	var one struct {
+		Results []probe.Result `json:"results"`
+	}
+	if err := json.Unmarshal(resp.Payload, &one); err != nil {
+		t.Fatalf("decode probe.run answer: %v", err)
+	}
+	if len(one.Results) != 1 || one.Results[0].Name != "redis" {
+		t.Errorf("results = %+v, want only the named check", one.Results)
+	}
+	batches := prober.calls()
+	if len(batches) != 1 || len(batches[0]) != 1 || batches[0][0].ID != "2" {
+		t.Errorf("the prober was handed %+v, want only check 2", batches)
+	}
+
+	h.send(Frame{ID: "p3", Type: TypeRequest, Payload: json.RawMessage(`{"op":"probe.run","check_ids":["nope"]}`)})
+	if got := errorCode(t, h.nextForRequest("p3")); got != CodeInvalidPayload {
+		t.Errorf("unknown check id code = %q, want %q", got, CodeInvalidPayload)
 	}
 }
 
-func TestRouterRefusesAStreamOpSentAsARequest(t *testing.T) {
-	h := newHarness(t, RouterOptions{}, "")
-	h.send(Frame{ID: "sx", Type: TypeRequest, Payload: json.RawMessage(`{"op":"deploy.run"}`)})
-	resp := h.nextForRequest("sx")
-	if got := errorCode(t, resp); got != CodeUnsupported {
-		t.Errorf("code = %q, want %q", got, CodeUnsupported)
-	}
-}
-
-func TestRouterPTYOpenWithoutAManagerIsPtyUnavailable(t *testing.T) {
-	h := newHarness(t, RouterOptions{}, "")
-	h.send(Frame{
-		Type:     TypeStreamOpen,
-		StreamID: "pty-1",
-		Payload:  json.RawMessage(`{"op":"pty.open","session_id":"s1","cols":80,"rows":24}`),
-	})
-	f := h.nextForStream("pty-1")
-	if f.Type != TypeStreamError {
-		t.Fatalf("frame = %s, want stream.error", f.Type)
-	}
-	if got := errorCode(t, f); got != CodePtyUnavailable {
-		t.Errorf("code = %q, want %q", got, CodePtyUnavailable)
-	}
-}
-
-func TestRouterPTYOpenRefusesAnImpossibleSize(t *testing.T) {
-	cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), "")
-	mgr := NewPTYManager(PTYOptions{Limits: cfg.PTY.Limits(), Log: quietLogger()})
-	h := newHarness(t, RouterOptions{Config: cfg, PTY: mgr}, "")
-
-	h.send(Frame{
-		Type:     TypeStreamOpen,
-		StreamID: "pty-2",
-		Payload:  json.RawMessage(`{"op":"pty.open","session_id":"s1","cols":0,"rows":24}`),
-	})
-	f := h.nextForStream("pty-2")
-	if f.Type != TypeStreamError {
-		t.Fatalf("frame = %s, want stream.error", f.Type)
-	}
-	if got := errorCode(t, f); got != CodeInvalidPayload {
-		t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
-	}
-	if mgr.Sessions() != 0 {
-		t.Errorf("%d sessions were left open", mgr.Sessions())
-	}
-}
-
+// A deploy with no configured target fails its stream with deploy_failed, and a
+// deploy naming no target id is a malformed payload: neither reaches a command.
 func TestRouterDeployWithoutAConfiguredTargetFails(t *testing.T) {
 	h := newHarness(t, RouterOptions{Deployer: NewDeployer(nil, quietLogger(), nil)}, "")
 	h.send(Frame{
@@ -642,6 +1438,9 @@ func TestRouterDeployWithoutAConfiguredTargetFails(t *testing.T) {
 	}
 }
 
+// A rollback with no target id is refused before any target lookup, so the
+// control plane learns the request was malformed rather than that the host has
+// no such target.
 func TestRouterDeployRequiresATargetID(t *testing.T) {
 	h := newHarness(t, RouterOptions{Deployer: NewDeployer(nil, quietLogger(), nil)}, "")
 	h.send(Frame{
@@ -658,112 +1457,13 @@ func TestRouterDeployRequiresATargetID(t *testing.T) {
 	}
 }
 
-// blockingBackfill sets up a harness whose only stream blocks in its reader
-// until the stream's context ends, which is what a test of the router's stream
-// bookkeeping needs.
-func blockingBackfill(t *testing.T) (*routerHarness, chan struct{}) {
-	t.Helper()
-	extra := `log_sources:
-  - id: "1"
-    path: /var/log/fleetview/app.log
-    allowed_roots:
-      - /var/log/fleetview
-`
-	cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), extra)
-	started := make(chan struct{}, 1)
-	reader := &fakeBackfillReader{block: true, started: started}
-	backfill := NewLogBackfill(cfg.LogSources, reader, quietLogger())
-	return newHarness(t, RouterOptions{Config: cfg, Backfill: backfill}, ""), started
-}
+// ---------------------------------------------------------------------------
+// Deep paths: a real shell and a real deployer
+// ---------------------------------------------------------------------------
 
-func TestRouterStreamCloseCancelsAStream(t *testing.T) {
-	h, started := blockingBackfill(t)
-	h.send(Frame{
-		Type:     TypeStreamOpen,
-		StreamID: "st-block",
-		Payload:  json.RawMessage(`{"op":"logs.read","source_id":"1"}`),
-	})
-	select {
-	case <-started:
-	case <-time.After(waitFor):
-		t.Fatal("the stream never started its read")
-	}
-
-	// A second stream.open over the same id is refused as busy.
-	h.send(Frame{
-		Type:     TypeStreamOpen,
-		StreamID: "st-block",
-		Payload:  json.RawMessage(`{"op":"logs.read","source_id":"1"}`),
-	})
-	dup := h.nextForStream("st-block")
-	if dup.Type != TypeStreamError || errorCode(t, dup) != CodeBusy {
-		t.Errorf("duplicate stream.open answer = %s %+v, want stream.error busy", dup.Type, dup.Error)
-	}
-
-	// stream.close ends the stream without a terminal frame.
-	h.send(Frame{
-		ID:       "close-1",
-		Type:     TypeRequest,
-		StreamID: "st-block",
-		Payload:  json.RawMessage(`{"op":"stream.close"}`),
-	})
-	waitUntil(t, "the stream table to empty", func() bool {
-		_, open := h.router.stream("st-block")
-		return !open
-	})
-	// The id is free again and nothing was sent for the closed stream.
-	if f, ok := h.next(200 * time.Millisecond); ok {
-		t.Errorf("closing a stream sent a frame: %s %+v", f.Type, f.Error)
-	}
-}
-
-func TestRouterCancelsStreamsWhenTheConnectionDrops(t *testing.T) {
-	h, started := blockingBackfill(t)
-	h.send(Frame{
-		Type:     TypeStreamOpen,
-		StreamID: "st-drop",
-		Payload:  json.RawMessage(`{"op":"logs.read","source_id":"1"}`),
-	})
-	select {
-	case <-started:
-	case <-time.After(waitFor):
-		t.Fatal("the stream never started its read")
-	}
-	st, ok := h.router.stream("st-drop")
-	if !ok {
-		t.Fatal("the stream is not registered")
-	}
-
-	// Dropping the socket cancels every stream the connection carried.
-	_ = h.ws.Close()
-	select {
-	case <-st.ctx.Done():
-	case <-time.After(waitFor):
-		t.Fatal("the stream's context was not cancelled when the connection dropped")
-	}
-	waitUntil(t, "the stream table to empty", func() bool {
-		_, open := h.router.stream("st-drop")
-		return !open
-	})
-}
-
-func TestRouterRefusesAStreamControlForAnUnknownStream(t *testing.T) {
-	h := newHarness(t, RouterOptions{}, "")
-	h.send(Frame{
-		ID:       "ctl-1",
-		Type:     TypeRequest,
-		StreamID: "ghost",
-		Payload:  json.RawMessage(`{"op":"pty.input","data":"ls\n"}`),
-	})
-	resp := h.nextForRequest("ctl-1")
-	if resp.Type != TypeResponse {
-		t.Errorf("answer type = %q, want response (a control frame must not end a stream)", resp.Type)
-	}
-	if got := errorCode(t, resp); got != CodeInvalidPayload {
-		t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
-	}
-}
-
+// TestRouterRunsATerminalSessionEndToEnd drives a real login shell over the
+// router: keystrokes reach the PTY, a resize reaches the shell's own idea of
+// its window, and pty.close ends the stream with the session's reason.
 func TestRouterRunsATerminalSessionEndToEnd(t *testing.T) {
 	shell := "/bin/sh"
 	if _, err := os.Stat(shell); err != nil {

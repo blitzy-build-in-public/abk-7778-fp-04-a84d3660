@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/fleetview/fleetview/agent/internal/reporter"
 )
 
 // The tests in this file run a real WebSocket server through httptest: the
@@ -944,4 +946,158 @@ func TestConcurrentSendsAreSerialised(t *testing.T) {
 
 	_ = client.Close()
 	<-connectDone
+}
+
+// TestContextCancellationEndsTheSession checks that cancelling the context of a
+// running Connect ends the live socket and returns context.Canceled: the reader
+// blocks in ReadMessage, which cannot watch a context, so a supervisor that
+// cancels instead of calling Close must not leave Connect parked on a socket
+// that will never speak again.
+func TestContextCancellationEndsTheSession(t *testing.T) {
+	closed := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := testUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.Close() }()
+		drainUntilClosed(ws)
+		closed <- struct{}{}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientOptions{
+		BackendURL:   srv.URL,
+		HostID:       "host-1",
+		Token:        "token-abc",
+		Logger:       quietLogger(),
+		PingInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	cancel, connectDone := startConnect(client)
+	waitUntil(t, "the connection", client.Connected)
+
+	cancel()
+	select {
+	case err := <-connectDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Connect after a cancelled context = %v, want context.Canceled", err)
+		}
+	case <-time.After(waitFor):
+		t.Fatal("Connect did not return after its context was cancelled")
+	}
+	select {
+	case <-closed:
+	case <-time.After(waitFor):
+		t.Fatal("the socket stayed open after the context was cancelled")
+	}
+	if client.Connected() {
+		t.Error("Connected reports a live session after the context was cancelled")
+	}
+}
+
+// TestProtocolErrorCloseIsRetriedOnceAndStops checks the 1011 rule: the control
+// plane reporting a protocol error means a bug rather than weather, so the
+// client reconnects once on a fresh socket and then stops with ErrProtocolFault
+// instead of dialling on into a storm that cannot succeed.
+func TestProtocolErrorCloseIsRetriedOnceAndStops(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		ws, err := testUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.Close() }()
+		_ = ws.SetReadDeadline(time.Now().Add(waitFor))
+		if _, _, err := ws.ReadMessage(); err != nil { // hello
+			return
+		}
+		_ = ws.WriteMessage(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "protocol error"),
+		)
+		_ = ws.Close()
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientOptions{
+		BackendURL:   srv.URL,
+		HostID:       "host-1",
+		Token:        "token-abc",
+		Logger:       quietLogger(),
+		MinBackoff:   2 * time.Millisecond,
+		MaxBackoff:   5 * time.Millisecond,
+		PingInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	_, connectDone := startConnect(client)
+	select {
+	case err := <-connectDone:
+		if !errors.Is(err, ErrProtocolFault) {
+			t.Fatalf("Connect = %v, want an error wrapping ErrProtocolFault", err)
+		}
+	case <-time.After(waitFor):
+		t.Fatal("Connect did not stop after a repeated 1011 close")
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("the client dialled %d times after repeated protocol errors, want 2", got)
+	}
+}
+
+// TestInjectedBackoffDrivesTheReconnectDelay checks that a supplied
+// reporter.Backoff is the retry policy the reconnect loop draws from: its
+// bounds win over MinBackoff and MaxBackoff, which here would hold every retry
+// back for an hour.
+func TestInjectedBackoffDrivesTheReconnectDelay(t *testing.T) {
+	dials := make(chan struct{}, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case dials <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	// A neutral jitter source keeps each step at its nominal value.
+	policy := reporter.NewBackoffWithSource(nil, func() float64 { return 0.5 })
+	policy.Min = 5 * time.Millisecond
+	policy.Max = 20 * time.Millisecond
+
+	client, err := NewClient(ClientOptions{
+		BackendURL: srv.URL,
+		HostID:     "host-1",
+		Token:      "token-abc",
+		Logger:     quietLogger(),
+		Backoff:    policy,
+		MinBackoff: time.Hour,
+		MaxBackoff: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	cancel, connectDone := startConnect(client)
+	defer cancel()
+	for i := 0; i < 3; i++ {
+		select {
+		case <-dials:
+		case <-time.After(waitFor):
+			t.Fatalf("only %d dial attempts arrived: the injected policy was not used", i)
+		}
+	}
+
+	_ = client.Close()
+	select {
+	case <-connectDone:
+	case <-time.After(waitFor):
+		t.Fatal("Connect did not return after Close")
+	}
 }

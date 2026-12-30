@@ -56,7 +56,7 @@
  * primitive and a raw `<input>` is forbidden (the same pattern
  * `components/charts/TimeRangePicker.tsx` uses).
  */
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
 
 import type { ApiRequestError } from '../../api/client';
@@ -83,9 +83,15 @@ import { TopologyGraph } from './TopologyGraph';
  * Wording, sentinels and fixed values — no design values live here (plan 0.6.5)
  * ========================================================================== */
 
-/** Accessible name of the page region. */
-const REGION_LABEL = 'Topology';
-/** Heading of the panel that holds the toolbar, the graph and the node list. */
+/**
+ * The page's single level-1 heading, in every state the screen has (plan 0.7.5
+ * Topology row, plan 0.6.5 accessible semantics). It is rendered as the `Card`
+ * heading of the panel that holds the toolbar, the graph and the node list, so
+ * the panel's heading and the page's heading are one element rather than an h1
+ * above a second "Topology" h2 — and the region takes its name from it, so the
+ * landmark and the heading announce the same words. Every other heading on the
+ * screen is a panel heading beneath it.
+ */
 const TITLE = 'Topology';
 
 /**
@@ -199,6 +205,22 @@ const styles = {
     minWidth: 0,
     color: colors.text,
     fontFamily: fonts.body,
+  },
+  /**
+   * The page heading. The `Card` title style is a panel heading's (body size),
+   * so the caller-supplied h1 carries the page title's own size from the token
+   * scale — the `fontSizes.xl` + `lineHeight.tight` pair every other screen's
+   * h1 uses (plan 0.6.3, plan 0.6.5) — and resets the browser's default heading
+   * margin so the panel header row keeps its own spacing.
+   */
+  title: {
+    margin: 0,
+    color: colors.text,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.xl,
+    lineHeight: lineHeight.tight,
+    minWidth: 0,
+    overflowWrap: 'break-word',
   },
   actions: {
     display: 'flex',
@@ -720,6 +742,11 @@ const NODE_COLUMNS: TableColumn<TopologyNode>[] = [
  * state: every server value is read from the query cache on render.
  */
 export function TopologyPage(): ReactElement {
+  // Names the page region from the heading it renders, so the landmark is
+  // announced by the same words a sighted reader sees instead of by a second
+  // copy of the title (plan 0.6.5 accessible semantics).
+  const titleId = useId();
+
   // One read, on the hook's 30-second cadence (plan 0.4.5). The full snapshot
   // (`include_external=true`) is requested whatever the switch says and the
   // switch is applied below by `kind`: the hook's cache key carries the flag, so
@@ -766,20 +793,35 @@ export function TopologyPage(): ReactElement {
     void topology.refetch();
   };
 
+  // The page's single level-1 heading, rendered in every state the screen has.
+  // `Card` renders a caller-supplied heading element untouched at its own level
+  // and then emits no `aria-labelledby` of its own (plan 0.6.2), so the panel
+  // and the region below carry one heading and one name between them: the
+  // region is named from this h1 through `titleId` (plan 0.6.5).
+  const pageHeading = (
+    <h1 id={titleId} style={styles.title}>
+      {TITLE}
+    </h1>
+  );
+
   // No snapshot yet: either the first read is in flight or it failed, and
   // those are two different states (plan 0.7.5, plan 0.14.1). The failure is
   // read from `shownError` so the poll that follows a failed read keeps it on
   // screen instead of swapping to the loading message for the length of the
   // request; the snapshot-defined branch below keeps reading `error`, where
-  // the cached snapshot keeps query-core from clearing it.
+  // the cached snapshot keeps query-core from clearing it. The state message
+  // sits under the page heading like it does under the panel's, so this state
+  // reaches a screen reader through the same h1 as the map does.
   if (snapshot === undefined) {
     return (
-      <section aria-label={REGION_LABEL} style={styles.root}>
-        {shownError === null ? (
-          <StateMessage kind="loading" message={MESSAGE_LOADING} />
-        ) : (
-          <StateMessage kind="error" message={describeError(shownError)} onRetry={retry} />
-        )}
+      <section aria-labelledby={titleId} style={styles.root}>
+        <Card title={pageHeading}>
+          {shownError === null ? (
+            <StateMessage kind="loading" message={MESSAGE_LOADING} />
+          ) : (
+            <StateMessage kind="error" message={describeError(shownError)} onRetry={retry} />
+          )}
+        </Card>
       </section>
     );
   }
@@ -871,9 +913,9 @@ export function TopologyPage(): ReactElement {
     ) : null;
 
   return (
-    <section aria-label={REGION_LABEL} style={styles.root}>
+    <section aria-labelledby={titleId} style={styles.root}>
       <Card
-        title={TITLE}
+        title={pageHeading}
         actions={snapshot.nodes.length === 0 ? undefined : actions}
         footer={
           <>

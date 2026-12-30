@@ -21,11 +21,17 @@
  *   issuing no request; the control states why it is disabled while the report
  *   failed, is still loading, or carries no host in scope.
  *
- * Two rules the cases pin beyond the actions themselves:
+ * Three rules the cases pin beyond the actions themselves:
  *
  * - The reports are per-query (AAP 0.4.5): the page passes `slideWindow: false`
  *   to `useMetricRange`, so the 30-second report interval never re-anchors the
  *   window and never re-issues `/uptime`, `/reports/sla` or `/incidents`.
+ * - The summary's Downtime figure and the SLA table's fleet roll-up state one
+ *   number for one window: the judged window's unavailable time (its total
+ *   minus its up seconds), the rule the report's `downtime_seconds` uses. A
+ *   window whose judged host-time holds time no interval covers therefore
+ *   reads the same in both, rather than `0s` in the summary beside an
+ *   availability below 100 %.
  * - The target is printed with one decimal everywhere it appears: the context
  *   line, the summary's note and the SLA table's header note (`Target 99.9%`).
  *
@@ -1032,6 +1038,80 @@ describe('UptimePage — an empty window', () => {
     expect(await within(timeline).findByText(EMPTY_TIMELINE)).toBeInTheDocument();
     expect(within(timeline).queryByRole('list')).toBeNull();
     expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+  });
+});
+
+describe('UptimePage — the summary downtime and the SLA table agree', () => {
+  it('reports the uncovered time of the judged window as downtime, not 0s', async () => {
+    // A host enrolled 695 s before "now": its share of the hour runs from
+    // 10:03:55, its first up interval starts 7 s later at 10:04:02, so 688 s
+    // are covered by an interval and the remaining 7 s by none. `/uptime`
+    // therefore answers `down_seconds: 0` beside an availability of 688 / 695
+    // while the SLA report carries that 7 s as the window's downtime.
+    const uncoveredRow: SlaHostReport = {
+      ...WEB_ROW,
+      available_seconds: 688,
+      total_seconds: 695,
+      downtime_seconds: 7,
+      availability_percent: (688 / 695) * 100,
+      meets_target: false,
+    };
+    installStub({
+      'GET /api/v1/uptime': () => ({
+        body: {
+          intervals: [
+            {
+              id: 1,
+              host_id: WEB_HOST.id,
+              status: 'up',
+              started_at: '2026-05-04T10:04:02.000Z',
+              ended_at: NOW_ISO,
+              reason: null,
+            },
+          ],
+          totals: {
+            total_seconds: 695,
+            up_seconds: 688,
+            down_seconds: 0,
+            availability_percent: (688 / 695) * 100,
+          },
+        } satisfies UptimeResponse,
+      }),
+      'GET /api/v1/reports/sla': (call) => ({
+        body: {
+          ...slaReportFor(call),
+          per_host: [uncoveredRow],
+          fleet: fleetRollup([uncoveredRow]),
+        },
+      }),
+    });
+    renderWithProviders(<UptimePage />);
+
+    // The summary reads its downtime as the window's unavailable time (695 s
+    // minus 688 s), never as the recorded-down figure, which would read `0s`
+    // beside an availability below 100 %.
+    const summary = summaryPanel();
+    await within(summary).findByText('98.99%');
+    const summaryDowntime = within(summary).getByText('7s');
+    expect(within(summary).queryByText('0s')).toBeNull();
+
+    // The SLA table's fleet roll-up carries that same 7 s for the same window.
+    const table = await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+    const fleetRow = within(table)
+      .getAllByRole('row')
+      .find((row) => within(row).queryByText('Fleet — time-weighted') !== null);
+    if (fleetRow === undefined) {
+      throw new Error('expected the SLA table to render its fleet roll-up row');
+    }
+    // The downtime column is located from the rendered headers, so the case
+    // compares the two figures rather than restating a column index.
+    const downtimeColumn = within(table)
+      .getAllByRole('columnheader')
+      .findIndex((header) => header.textContent?.startsWith('Downtime') === true);
+    expect(downtimeColumn).toBeGreaterThan(-1);
+    const fleetDowntime = within(fleetRow).getAllByRole('cell')[downtimeColumn];
+    expect(fleetDowntime?.textContent).toBe('7s');
+    expect(summaryDowntime.textContent).toBe(fleetDowntime?.textContent);
   });
 });
 

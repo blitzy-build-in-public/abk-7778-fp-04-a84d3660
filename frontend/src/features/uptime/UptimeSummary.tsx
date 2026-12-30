@@ -10,11 +10,22 @@
  * of a percentage or a duration can drift between the summary and the table
  * beneath it.
  *
- * Three facts the panel states rather than leaving an operator to guess:
+ * Four facts the panel states rather than leaving an operator to guess:
  *
  * - The figures come from the availability intervals in `host_status_events`,
  *   never from sample counts (plan 0.4.4, 0.7.2): an ingest gap is not an
  *   outage, while a stalled agent's silence is.
+ * - The Downtime figure is the judged window's unavailable time — its total
+ *   seconds minus the seconds availability intervals cover as up — which is
+ *   the rule the SLA report's `downtime_seconds` uses, so the summary and the
+ *   table beneath it state one number for one window. It is deliberately not
+ *   `totals.down_seconds`: that field sums recorded `down` intervals only,
+ *   while host-time inside the judged window that no interval covers (the span
+ *   before a newly enrolled host's first report, say) is in neither
+ *   `up_seconds` nor `down_seconds` and still counts in the denominator the
+ *   availability percentage divides by. Pairing that field with the percentage
+ *   would read `0s` of downtime beside a figure below 100 % and leave the
+ *   whole of it to the SLA table's row.
  * - The contractual per-host figures with the target comparison live in the
  *   SLA report table below, so an operator knows which number is the contract
  *   (plan 0.7.5).
@@ -193,7 +204,10 @@ export interface UptimeSummaryProps {
   /**
    * Interval-derived totals from `GET /api/v1/uptime` (`UptimeResponse.totals`).
    * Absent until the first response arrives, which is the loading state while
-   * `loading` is set and the empty state once it is not.
+   * `loading` is set and the empty state once it is not. The panel's Downtime
+   * figure is derived from these totals as the judged window's width minus its
+   * up seconds — the rule the SLA report's `downtime_seconds` uses — and never
+   * read from `down_seconds`, which counts recorded down intervals only.
    */
   totals?: UptimeTotals;
   /**
@@ -330,6 +344,32 @@ const NOTE_STYLE: CSSProperties = {
  * Figures and the panel
  * ========================================================================== */
 
+/**
+ * Unavailable seconds of the judged window: the host-time `totals` measures
+ * against minus the seconds availability intervals cover as up.
+ *
+ * This is the rule the SLA report's `downtime_seconds` uses
+ * (`total_seconds - available_seconds`), so the summary figure and the SLA
+ * table's row state one number for one window. `totals.down_seconds` is not
+ * it: that field sums recorded `down` intervals only, and the host-time inside
+ * the judged window that no interval covers — the span before a newly enrolled
+ * host's first report, say — is in neither `up_seconds` nor `down_seconds`
+ * while still counting in `total_seconds`, which is the denominator the
+ * availability percentage beside this figure divides by.
+ *
+ * `undefined` when either operand is not finite, so the figure renders `—`
+ * rather than `NaN` or a negative duration.
+ */
+function unavailableSeconds(totals: UptimeTotals): number | undefined {
+  if (!Number.isFinite(totals.total_seconds) || !Number.isFinite(totals.up_seconds)) {
+    return undefined;
+  }
+  // `up_seconds` can only exceed `total_seconds` if the two figures did not
+  // describe one window; clamping keeps the figure a real duration rather than
+  // a negative one the formatter would turn into `—`.
+  return Math.max(0, totals.total_seconds - totals.up_seconds);
+}
+
 /** Props of the private {@link Figure} element: one term and its value. */
 interface FigureProps {
   /** The `<dt>` label naming the figure. */
@@ -361,8 +401,10 @@ function Figure({ label, value, detail, valueColor = colors.text }: FigureProps)
 
 /**
  * Availability summary: three figures over the selected window, the context
- * they were computed for, and the two rules an operator must not have to
- * guess — intervals are the source, and silencing suppresses delivery only.
+ * they were computed for, and the rules an operator must not have to guess —
+ * intervals are the source, downtime is the window's unavailable time (its
+ * total minus its up seconds, the rule the SLA report's `downtime_seconds`
+ * uses), and silencing suppresses delivery only.
  *
  * Four states, in order of precedence: a failed request, a first load with no
  * totals yet, a window with no totals at all, and the figures. A healthy
@@ -409,9 +451,12 @@ export function UptimeSummary(props: UptimeSummaryProps): ReactElement {
   } else {
     const percentFinite = Number.isFinite(totals.availability_percent);
     const meetsTarget = percentFinite && totals.availability_percent >= target;
+    // The same figure the SLA table's downtime column carries, derived from the
+    // totals the availability percentage beside it is computed from.
+    const downtimeSeconds = unavailableSeconds(totals);
     const downtimeMinutesDetail =
-      Number.isFinite(totals.down_seconds) && totals.down_seconds >= SECONDS_PER_MINUTE
-        ? `≈ ${Math.round(totals.down_seconds / SECONDS_PER_MINUTE)} min`
+      downtimeSeconds !== undefined && downtimeSeconds >= SECONDS_PER_MINUTE
+        ? `≈ ${Math.round(downtimeSeconds / SECONDS_PER_MINUTE)} min`
         : undefined;
 
     content = (
@@ -433,7 +478,7 @@ export function UptimeSummary(props: UptimeSummaryProps): ReactElement {
           />
           <Figure
             label="Downtime"
-            value={formatDurationSeconds(totals.down_seconds)}
+            value={formatDurationSeconds(downtimeSeconds)}
             detail={downtimeMinutesDetail}
           />
           <Figure label="Incidents" value={formatCount(incidentCount)} />

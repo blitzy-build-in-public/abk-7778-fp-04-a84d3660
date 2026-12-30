@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -170,10 +171,13 @@ type Deployer struct {
 	results     map[string]DeployResult
 	resultOrder []string
 
-	// exec runs one argv with its output streamed to emit. It is the process
-	// boundary, kept as a field so a test can replace the service-restart
-	// command while the git commands run against a real repository.
-	exec func(ctx context.Context, dir string, extraEnv []string, argv []string, emit emitter) error
+	// exec runs one argv, relays its output to emit and hands back what it
+	// printed. It is the only process boundary in this file: the commands a run
+	// streams — git fetch, git reset and the service restart — and the git
+	// look-ups whose output this file parses — rev-parse and ls-remote — all go
+	// through it, so a test can intercept a whole deployment without the git
+	// binary and without a repository on disk.
+	exec func(ctx context.Context, dir string, extraEnv []string, argv []string, emit emitter) (stdout, stderr string, err error)
 }
 
 // NewDeployer returns a deployer over the configured targets. systemdAvailable
@@ -380,7 +384,7 @@ func (d *Deployer) systemdAvailable() bool {
 
 // execFn returns the process boundary, defaulting to the real one so a
 // zero-value Deployer still runs.
-func (d *Deployer) execFn() func(context.Context, string, []string, []string, emitter) error {
+func (d *Deployer) execFn() func(context.Context, string, []string, []string, emitter) (string, string, error) {
 	if d.exec == nil {
 		return execCommand
 	}
@@ -598,7 +602,7 @@ func (d *Deployer) resolveRef(
 	if emit != nil {
 		_ = emit("stdout", "+ git ls-remote --heads --tags "+remote)
 	}
-	out, err := listRemoteRefs(ctx, target.RepoPath, target.Remote)
+	out, err := d.listRemoteRefs(ctx, target.RepoPath, target.Remote)
 	if err != nil {
 		return remoteRef{}, fmt.Errorf("git ls-remote %s failed: %v", remote, err)
 	}
@@ -616,18 +620,16 @@ func (d *Deployer) resolveRef(
 // listRemoteRefs runs `git ls-remote --heads --tags <remote>` in dir and returns
 // its standard output: one `<sha>\t<refname>` line per advertised ref. It runs
 // with GIT_TERMINAL_PROMPT=0, like `git fetch`, so a remote that wants
-// credentials fails instead of waiting on a prompt.
-func listRemoteRefs(ctx context.Context, dir, remote string) (string, error) {
+// credentials fails instead of waiting on a prompt, and through the process
+// boundary like every other command, with nothing to stream: the advertisement
+// on its standard output is what this run reads.
+func (d *Deployer) listRemoteRefs(ctx context.Context, dir, remote string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, "git", "ls-remote", "--heads", "--tags", remote)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	stdout, stderr, err := d.execFn()(runCtx, dir, []string{"GIT_TERMINAL_PROMPT=0"},
+		[]string{"git", "ls-remote", "--heads", "--tags", remote}, nil)
+	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -637,13 +639,13 @@ func listRemoteRefs(ctx context.Context, dir, remote string) (string, error) {
 		// git's own fatal message can repeat the remote URL it failed to reach,
 		// so the detail is scrubbed before it is returned: the caller turns this
 		// error into the deployment's recorded failure text.
-		detail := redactRemoteIn(strings.TrimSpace(stderr.String()), remote)
+		detail := redactRemoteIn(strings.TrimSpace(stderr), remote)
 		if detail == "" {
 			detail = err.Error()
 		}
 		return "", errors.New(detail)
 	}
-	return stdout.String(), nil
+	return stdout, nil
 }
 
 // parseRefAdvertisement reads the lines `git ls-remote` prints into the refs
@@ -795,7 +797,10 @@ func (d *Deployer) runStreaming(
 			return nil
 		}
 	}
-	err := d.execFn()(runCtx, dir, extraEnv, argv, wrapped)
+	// The streams are relayed as they arrive; the copies the boundary hands back
+	// are for the look-ups that parse a command's output, so a streamed command
+	// discards them.
+	_, _, err := d.execFn()(runCtx, dir, extraEnv, argv, wrapped)
 	if err != nil && ctx.Err() == nil && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("%s timed out after %s", argv[0], timeout)
 	}
@@ -803,25 +808,23 @@ func (d *Deployer) runStreaming(
 }
 
 // resolveCommit runs `git rev-parse --verify --end-of-options <rev>` in dir and
-// returns the 40-character lower-case commit sha it names.
+// returns the 40-character lower-case commit sha it names. It runs through the
+// process boundary like every other command, with nothing to stream: the sha on
+// its standard output is what this run reads.
 func (d *Deployer) resolveCommit(ctx context.Context, dir, rev string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, "git", "rev-parse", "--verify", "--end-of-options", rev)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
+	stdout, stderr, err := d.execFn()(runCtx, dir, []string{"GIT_TERMINAL_PROMPT=0"},
+		[]string{"git", "rev-parse", "--verify", "--end-of-options", rev}, nil)
+	if err != nil {
+		detail := strings.TrimSpace(stderr)
 		if detail == "" {
 			detail = err.Error()
 		}
 		return "", errors.New(detail)
 	}
-	sha := strings.TrimSpace(stdout.String())
+	sha := strings.TrimSpace(stdout)
 	if !isFullSHA(sha) {
 		return "", fmt.Errorf("git rev-parse %s answered %q, which is not a commit sha", rev, sha)
 	}
@@ -959,7 +962,11 @@ func isFullSHA(s string) bool {
 }
 
 // execCommand is the production process boundary: one argv, run without a shell,
-// with both output streams relayed line by line and the run bounded by ctx.
+// with both output streams relayed line by line and the run bounded by ctx. It
+// hands back what each stream printed as well, because the git look-ups a run
+// parses — rev-parse's sha and ls-remote's advertisement — read a command's
+// whole output, and the relay is not where that output survives: it truncates
+// every line at the frame cap and drops the rest.
 //
 // Both writers share one mutex, because os/exec copies stdout and stderr from
 // two goroutines at once; without it two lines could be relayed out of order or
@@ -970,9 +977,9 @@ func execCommand(
 	extraEnv []string,
 	argv []string,
 	emit emitter,
-) error {
+) (string, string, error) {
 	if len(argv) == 0 {
-		return errors.New("command argv is empty")
+		return "", "", errors.New("command argv is empty")
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
@@ -980,8 +987,12 @@ func execCommand(
 
 	var mu sync.Mutex
 	lw := &lineWriter{mu: &mu, emit: emit, max: maxStreamLineChars}
-	cmd.Stdout = lw.withStream("stdout")
-	cmd.Stderr = lw.withStream("stderr")
+	// Each stream is collected in full beside its relay: one copier goroutine
+	// owns each buffer, so the buffers need none of the relay's locking, and
+	// both are complete once Run has returned.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = io.MultiWriter(&stdout, lw.withStream("stdout"))
+	cmd.Stderr = io.MultiWriter(&stderr, lw.withStream("stderr"))
 
 	err := cmd.Run()
 	// Both writers are flushed before their buffered partial lines are reported:
@@ -990,16 +1001,16 @@ func execCommand(
 	_ = lw.flushAll()
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+		return stdout.String(), stderr.String(), ctxErr
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return fmt.Errorf("exit status %d", exitErr.ExitCode())
+			return stdout.String(), stderr.String(), fmt.Errorf("exit status %d", exitErr.ExitCode())
 		}
-		return err
+		return stdout.String(), stderr.String(), err
 	}
-	return nil
+	return stdout.String(), stderr.String(), nil
 }
 
 // lineWriter relays a command's output one line at a time. Each file descriptor

@@ -1,10 +1,12 @@
 package channel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +25,9 @@ import (
 // bare remote laid out exactly like the simulated host's fixture: the checkout
 // sits on commit 1 while the remote's main branch is at commit 2. Only the
 // service-restart command is intercepted, because it is the one command the
-// host running these tests does not have.
+// host running these tests does not have. One test instead answers every command
+// a run issues from a scripted table, with no git binary and no repository at
+// all, to prove the process boundary covers the whole run.
 
 // gitEnv is the identity git needs to create commits in a throwaway repository.
 var gitEnv = []string{
@@ -152,8 +156,10 @@ func newRecorder() *recorder {
 // service-restart command is recorded instead of run. Every call is recorded in
 // order with its argv, working directory and the extra environment it was
 // handed, so a test can assert the exact vector and that no request text — and
-// no credential — was in any of them.
-func (r *recorder) exec(ctx context.Context, dir string, extraEnv []string, argv []string, emit emitter) error {
+// no credential — was in any of them. Like the production boundary it relays
+// each line and hands back what the command printed, which is what the two git
+// look-ups a run parses read.
+func (r *recorder) exec(ctx context.Context, dir string, extraEnv []string, argv []string, emit emitter) (string, string, error) {
 	r.calls.Add(1)
 	r.mu.Lock()
 	argvCopy := append([]string(nil), argv...)
@@ -186,43 +192,46 @@ func (r *recorder) exec(ctx context.Context, dir string, extraEnv []string, argv
 		select {
 		case <-r.release:
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", "", ctx.Err()
 		}
 	}
 	if failOn != "" && len(argv) > 0 && argv[0] == failOn {
-		_ = line("stderr", argv[0]+": failed to restart the service")
-		return errors.New("exit status 1")
+		detail := argv[0] + ": failed to restart the service"
+		_ = line("stderr", detail)
+		return "", detail, errors.New("exit status 1")
 	}
-	_ = line("stdout", argv[0]+" ran")
-	return nil
+	ran := argv[0] + " ran"
+	_ = line("stdout", ran)
+	return ran, "", nil
 }
 
-// realGit runs one git command with both streams relayed, exactly as the
-// production boundary does.
-func realGit(ctx context.Context, dir string, argv []string, emit emitter) error {
+// realGit runs one git command with both streams relayed and returned, exactly
+// as the production boundary does.
+func realGit(ctx context.Context, dir string, argv []string, emit emitter) (string, string, error) {
 	if len(argv) == 0 || argv[0] != "git" {
-		return errors.New("not a git command")
+		return "", "", errors.New("not a git command")
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), gitEnv...)
 	var mu sync.Mutex
 	lw := &lineWriter{mu: &mu, emit: emit, max: maxStreamLineChars}
-	cmd.Stdout = lw.withStream("stdout")
-	cmd.Stderr = lw.withStream("stderr")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = io.MultiWriter(&stdout, lw.withStream("stdout"))
+	cmd.Stderr = io.MultiWriter(&stderr, lw.withStream("stderr"))
 	err := cmd.Run()
 	_ = lw.flushAll()
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return stdout.String(), stderr.String(), ctx.Err()
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return fmt.Errorf("exit status %d", exitErr.ExitCode())
+			return stdout.String(), stderr.String(), fmt.Errorf("exit status %d", exitErr.ExitCode())
 		}
-		return err
+		return stdout.String(), stderr.String(), err
 	}
-	return nil
+	return stdout.String(), stderr.String(), nil
 }
 
 // argvFor returns the recorded commands whose argv[0] is name.
@@ -349,13 +358,18 @@ func TestRunDeploysTheBranchHeadAndRestartsTheComposeService(t *testing.T) {
 		t.Fatalf("docker was run %d times, want 1 (commands: %v)", len(restarts), rec.argv)
 	}
 	// Every command the process boundary saw is the exact vector the
-	// configuration implies (plan 0.4.3): git is handed the resolved commit sha,
-	// never the configured branch name, and the restart vector is built from the
-	// target's own fields.
+	// configuration implies (plan 0.4.3): the two git look-ups whose output the
+	// run parses, the fetch of the resolved sha, the reset, and the restart
+	// built from the target's own fields. git is handed the resolved commit sha
+	// and never the configured branch name.
 	argvs, dirs, envs := rec.recorded()
 	wantArgv := [][]string{
+		{"git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"},
+		{"git", "ls-remote", "--heads", "--tags", "origin"},
 		{"git", "fetch", "--prune", "origin", fx.second},
+		{"git", "rev-parse", "--verify", "--end-of-options", "FETCH_HEAD^{commit}"},
 		{"git", "reset", "--hard", fx.second},
+		{"git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"},
 		{"docker", "compose", "-f", target.ComposeFile, "up", "-d", "--no-deps", "demo"},
 	}
 	if len(argvs) != len(wantArgv) {
@@ -370,17 +384,14 @@ func TestRunDeploysTheBranchHeadAndRestartsTheComposeService(t *testing.T) {
 	if last := argvs[len(argvs)-1]; len(last) == 0 || last[0] != "docker" {
 		t.Errorf("last command = %v, want the service restart", last)
 	}
-	// Only the fetch carries an extra environment variable, and it is git's
-	// no-prompt switch: no token, credential or request value reaches a command.
-	for i, env := range envs {
-		if i == 0 {
-			if !slices.Equal(env, []string{"GIT_TERMINAL_PROMPT=0"}) {
-				t.Errorf("fetch env = %v, want [GIT_TERMINAL_PROMPT=0]", env)
-			}
-			continue
-		}
-		if len(env) != 0 {
-			t.Errorf("command %d env = %v, want no extra environment", i, env)
+	// Each git command that reaches the repository carries git's no-prompt
+	// switch and nothing else; the reset and the restart carry no extra
+	// environment. No token, credential or request value reaches a command.
+	noPrompt := []string{"GIT_TERMINAL_PROMPT=0"}
+	wantEnv := [][]string{noPrompt, noPrompt, noPrompt, noPrompt, nil, noPrompt, nil}
+	for i, want := range wantEnv {
+		if !slices.Equal(envs[i], want) {
+			t.Errorf("command %d env = %v, want %v", i, envs[i], want)
 		}
 	}
 	// Every command ran in the configured checkout.
@@ -833,7 +844,7 @@ func TestRunRedactsRemoteCredentialsFromRelayedOutput(t *testing.T) {
 	redacted := "file://***@" + fx.remote
 
 	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
-	d.exec = func(ctx context.Context, dir string, extraEnv []string, argv []string, emit emitter) error {
+	d.exec = func(ctx context.Context, dir string, extraEnv []string, argv []string, emit emitter) (string, string, error) {
 		// git repeats the URL it talked to in its own messages; this stands in
 		// for such a line, carrying the configured remote verbatim.
 		if emit != nil {
@@ -1243,8 +1254,12 @@ func TestDeployRunIgnoresTargetFieldsInTheRequestPayload(t *testing.T) {
 
 	argvs, _, _ := rec.recorded()
 	wantArgv := [][]string{
+		{"git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"},
+		{"git", "ls-remote", "--heads", "--tags", "origin"},
 		{"git", "fetch", "--prune", "origin", fx.second},
+		{"git", "rev-parse", "--verify", "--end-of-options", "FETCH_HEAD^{commit}"},
 		{"git", "reset", "--hard", fx.second},
+		{"git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"},
 		{"docker", "compose", "-f", target.ComposeFile, "up", "-d", "--no-deps", "demo"},
 	}
 	if len(argvs) != len(wantArgv) {
@@ -1418,11 +1433,34 @@ func TestDeployRunLandsACommitTheCheckoutHasNotFetchedYet(t *testing.T) {
 		t.Errorf("checkout HEAD = %s, want %s", got, third)
 	}
 	argvs, _, _ := rec.recorded()
-	if len(argvs) == 0 || !slices.Equal(argvs[0], []string{"git", "fetch", "--prune", "origin"}) {
-		t.Errorf("first recorded command = %v, want the plain fetch that brought the commit in", argvs)
+	// The plain fetch is what brings the commit in: the look-up just before it
+	// finds the commit missing from the object store, so the fetch is recorded
+	// after that first resolution attempt and before every command that names
+	// the sha or resets the checkout.
+	plainFetch := -1
+	for i, argv := range argvs {
+		if slices.Equal(argv, []string{"git", "fetch", "--prune", "origin"}) {
+			plainFetch = i
+			break
+		}
 	}
-	for _, argv := range argvs {
-		if joined := strings.Join(argv, " "); strings.Contains(joined, "main") {
+	if plainFetch < 0 {
+		t.Fatalf("no plain fetch was recorded: %v", argvs)
+	}
+	if plainFetch == 0 || !slices.Equal(argvs[plainFetch-1],
+		[]string{"git", "rev-parse", "--verify", "--end-of-options", third + "^{commit}"}) {
+		t.Errorf("commands before the plain fetch = %v, want the look-up that found the commit missing",
+			argvs[:plainFetch])
+	}
+	for i, argv := range argvs {
+		joined := strings.Join(argv, " ")
+		fetchesOrResetsTheCommit := strings.HasPrefix(joined, "git reset") ||
+			(strings.HasPrefix(joined, "git fetch") && slices.Contains(argv, third))
+		if fetchesOrResetsTheCommit && i < plainFetch {
+			t.Errorf("command %d (%v) acts on the commit before the plain fetch at %d: %v",
+				i, argv, plainFetch, argvs)
+		}
+		if strings.Contains(joined, "main") {
 			t.Errorf("argv %v carries the configured branch name; only a resolved sha may reach git", argv)
 		}
 	}
@@ -1481,6 +1519,259 @@ func TestDeployRunLandsACommitReachableOnlyByItsSHA(t *testing.T) {
 	}
 }
 
+// seamReply is what a scripted process boundary answers one command with: what
+// the command printed on each stream and how it ended.
+type seamReply struct {
+	stdout string
+	stderr string
+	err    error
+}
+
+// seamCall is one command a scripted process boundary was handed.
+type seamCall struct {
+	argv []string
+	dir  string
+	env  []string
+}
+
+// scriptedSeam is a process boundary answered entirely from a table keyed on the
+// command's argv, so a whole deploy run can be driven with no git binary and no
+// repository on disk. Each key holds the answers its command gives in the order
+// it is asked, which is how one argv — `git rev-parse HEAD^{commit}`, read
+// before and after the reset — answers differently at the two points of a run. A
+// command the table does not cover fails the test: a run must not reach for
+// anything the script did not script.
+type scriptedSeam struct {
+	t       *testing.T
+	replies map[string][]seamReply
+	calls   []seamCall
+}
+
+// exec answers one command from the script, recording it in order with its
+// working directory and the extra environment it was handed.
+func (s *scriptedSeam) exec(
+	ctx context.Context,
+	dir string,
+	extraEnv []string,
+	argv []string,
+	emit emitter,
+) (string, string, error) {
+	s.calls = append(s.calls, seamCall{
+		argv: append([]string(nil), argv...),
+		dir:  dir,
+		env:  append([]string(nil), extraEnv...),
+	})
+	key := strings.Join(argv, " ")
+	queue := s.replies[key]
+	if len(queue) == 0 {
+		s.t.Errorf("the run issued %q, which the script does not answer", key)
+		return "", "", fmt.Errorf("unscripted command %q", key)
+	}
+	reply := queue[0]
+	s.replies[key] = queue[1:]
+	if emit != nil {
+		if reply.stdout != "" {
+			_ = emit("stdout", strings.TrimRight(reply.stdout, "\n"))
+		}
+		if reply.stderr != "" {
+			_ = emit("stderr", strings.TrimRight(reply.stderr, "\n"))
+		}
+	}
+	return reply.stdout, reply.stderr, reply.err
+}
+
+// argvs returns every command the boundary was handed, in the order it saw them.
+func (s *scriptedSeam) argvs() [][]string {
+	out := make([][]string, 0, len(s.calls))
+	for _, call := range s.calls {
+		out = append(out, call.argv)
+	}
+	return out
+}
+
+// assertDrained fails when the run left a scripted answer unused, which means it
+// never issued a command the script expected it to.
+func (s *scriptedSeam) assertDrained(t *testing.T) {
+	t.Helper()
+	for key, queue := range s.replies {
+		if len(queue) != 0 {
+			t.Errorf("%d scripted answers for %q went unused", len(queue), key)
+		}
+	}
+}
+
+// TestDeployRunIsDrivenEntirelyThroughTheExecSeam proves the process boundary
+// covers a whole run: with a boundary that answers from a table, a branch-head
+// deploy resolves its commits, fetches, resets and restarts with no git binary,
+// no remote and no repository on disk. The two git look-ups whose output the run
+// parses — rev-parse and ls-remote — reach the boundary like the streaming
+// commands do, which is what lets a test double intercept an entire deployment.
+func TestDeployRunIsDrivenEntirelyThroughTheExecSeam(t *testing.T) {
+	const (
+		first  = "1111111111111111111111111111111111111111"
+		second = "2222222222222222222222222222222222222222"
+		tagObj = "3333333333333333333333333333333333333333"
+	)
+	checkout := filepath.Join(t.TempDir(), "no-such-checkout")
+	target := config.DeploymentTarget{
+		ID: "1", RepoPath: checkout, Remote: "origin", Branch: "main",
+		ServiceKind: "compose", ServiceName: "demo",
+		ComposeFile: filepath.Join(checkout, "docker-compose.yml"),
+	}
+	headKey := "git rev-parse --verify --end-of-options HEAD^{commit}"
+	lsRemoteKey := "git ls-remote --heads --tags origin"
+	seam := &scriptedSeam{t: t, replies: map[string][]seamReply{
+		// The configured branch's head is asked for twice: before the run the
+		// checkout is on the first commit, after the reset it is on the second.
+		headKey: {{stdout: first + "\n"}, {stdout: second + "\n"}},
+		// The remote advertises main at the second commit, plus an annotated
+		// tag, whose peeled line the advertisement reader folds in.
+		lsRemoteKey: {{stdout: second + "\trefs/heads/main\n" +
+			tagObj + "\trefs/tags/v1.0.0\n" + first + "\trefs/tags/v1.0.0^{}\n"}},
+		// The commands that print nothing and succeed answer with the empty
+		// reply.
+		"git fetch --prune origin " + second:                                {{}},
+		"git rev-parse --verify --end-of-options FETCH_HEAD^{commit}":       {{stdout: second + "\n"}},
+		"git reset --hard " + second:                                        {{}},
+		"docker compose -f " + target.ComposeFile + " up -d --no-deps demo": {{}},
+	}}
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = seam.exec
+
+	lines := &sink{}
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", RequestID: "seam-only",
+	}, lines.emit)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Status != "succeeded" || result.Error != "" {
+		t.Fatalf("result = %+v, want succeeded", result)
+	}
+	if result.FromSHA != first || result.ToSHA != second {
+		t.Errorf("shas = %s -> %s, want %s -> %s", result.FromSHA, result.ToSHA, first, second)
+	}
+
+	wantArgv := [][]string{
+		{"git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"},
+		{"git", "ls-remote", "--heads", "--tags", "origin"},
+		{"git", "fetch", "--prune", "origin", second},
+		{"git", "rev-parse", "--verify", "--end-of-options", "FETCH_HEAD^{commit}"},
+		{"git", "reset", "--hard", second},
+		{"git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"},
+		{"docker", "compose", "-f", target.ComposeFile, "up", "-d", "--no-deps", "demo"},
+	}
+	got := seam.argvs()
+	if len(got) != len(wantArgv) {
+		t.Fatalf("the seam was asked for %d commands, want %d: %v", len(got), len(wantArgv), got)
+	}
+	for i := range wantArgv {
+		if !slices.Equal(got[i], wantArgv[i]) {
+			t.Errorf("command %d argv = %v, want %v", i, got[i], wantArgv[i])
+		}
+	}
+	seam.assertDrained(t)
+
+	// The run still reports what it did: the echoes reach the operator even
+	// though every command was answered from the script.
+	text := lines.joined()
+	for _, want := range []string{
+		"+ git ls-remote --heads --tags origin",
+		"+ git fetch --prune origin " + second,
+		"+ git reset --hard " + second,
+		"+ docker compose",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("relayed output does not contain %q:\n%s", want, text)
+		}
+	}
+
+	// Every command ran in the configured repo_path, and every git command that
+	// reaches the repository carried git's no-prompt switch.
+	g := []string{"GIT_TERMINAL_PROMPT=0"}
+	wantEnv := [][]string{g, g, g, g, nil, g, nil}
+	for i, call := range seam.calls {
+		if call.dir != target.RepoPath {
+			t.Errorf("command %d ran in %q, want the configured repo_path %q", i, call.dir, target.RepoPath)
+		}
+		if !slices.Equal(call.env, wantEnv[i]) {
+			t.Errorf("command %d env = %v, want %v", i, call.env, wantEnv[i])
+		}
+	}
+
+	// Nothing was written: the checkout the run was pointed at still does not
+	// exist, so no command the boundary was handed ran against a filesystem.
+	if _, err := os.Stat(checkout); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("os.Stat(%s) = %v, want a checkout no command created", checkout, err)
+	}
+}
+
+// TestDeployRunSurfacesAFailedLookUpFromTheSeam checks that a look-up's captured
+// error stream travels through the boundary into the deployment's failure text:
+// an ls-remote that fails with git's fatal message, remote URL and all, produces
+// a failed result whose error carries that detail with the URL's credential
+// redacted, and nothing is fetched, reset or restarted.
+func TestDeployRunSurfacesAFailedLookUpFromTheSeam(t *testing.T) {
+	const (
+		first    = "1111111111111111111111111111111111111111"
+		secret   = "look-up-secret-token"
+		redacted = "https://***@example.invalid/repo.git"
+	)
+	checkout := filepath.Join(t.TempDir(), "no-such-checkout")
+	target := config.DeploymentTarget{
+		ID: "1", RepoPath: checkout, Remote: "https://alice:" + secret + "@example.invalid/repo.git",
+		Branch: "main", ServiceKind: "compose", ServiceName: "demo",
+		ComposeFile: filepath.Join(checkout, "docker-compose.yml"),
+	}
+	seam := &scriptedSeam{t: t, replies: map[string][]seamReply{
+		"git rev-parse --verify --end-of-options HEAD^{commit}": {{stdout: first + "\n"}},
+		"git ls-remote --heads --tags " + target.Remote: {{
+			stderr: "fatal: unable to access '" + target.Remote + "/': Could not resolve host: example.invalid\n",
+			err:    errors.New("exit status 128"),
+		}},
+	}}
+	d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+	d.exec = seam.exec
+
+	lines := &sink{}
+	result, err := d.Run(context.Background(), target, DeployRequest{
+		TargetID: "1", RequestID: "seam-lookup-fails",
+	}, lines.emit)
+	if err != nil {
+		t.Fatalf("Run returned a protocol error for an unreachable remote: %v", err)
+	}
+	if result.Status != "failed" {
+		t.Fatalf("result = %+v, want failed", result)
+	}
+	if result.FromSHA != first {
+		t.Errorf("from_sha = %q, want %q", result.FromSHA, first)
+	}
+	if result.ToSHA != "" {
+		t.Errorf("to_sha = %q, want empty for a run that landed nothing", result.ToSHA)
+	}
+	// The detail git printed on its error stream is what the failure names.
+	for _, want := range []string{"ls-remote", redacted, "Could not resolve host"} {
+		if !strings.Contains(result.Error, want) {
+			t.Errorf("error = %q, want it to contain %q", result.Error, want)
+		}
+	}
+	for _, leak := range []string{secret, "alice:"} {
+		if strings.Contains(result.Error, leak) {
+			t.Errorf("error text leaks %q: %q", leak, result.Error)
+		}
+		if strings.Contains(lines.joined(), leak) {
+			t.Errorf("relayed output leaks %q:\n%s", leak, lines.joined())
+		}
+	}
+	// The run stopped at the failed look-up: nothing was fetched, reset or
+	// restarted.
+	if got := seam.argvs(); len(got) != 2 {
+		t.Errorf("the seam was asked for %d commands, want the HEAD look-up and the failed ls-remote: %v",
+			len(got), got)
+	}
+	seam.assertDrained(t)
+}
+
 // TestDeployValidateTargetForRunRefusesATargetThatCannotBeRun checks the
 // per-run guard over the configured fields: a target that arrived through a
 // pushed configuration is re-validated before any command runs, and every field
@@ -1518,8 +1809,10 @@ func TestDeployValidateTargetForRunRefusesATargetThatCannotBeRun(t *testing.T) {
 }
 
 // TestDeployRunRefusesARepoTargetThatCannotBeUsed checks the run-level result
-// for a target the host cannot use: a relative repository path and a checkout
-// that does not exist both end as a failed result with no command run.
+// for a target the host cannot use: a relative repository path ends as a failed
+// result with no command run, and a checkout that does not exist ends the same
+// way with the HEAD look-up as the only command, because reading HEAD is how the
+// run finds the checkout unusable.
 func TestDeployRunRefusesARepoTargetThatCannotBeUsed(t *testing.T) {
 	fx := newFixture(t)
 	rec := newRecorder()
@@ -1544,6 +1837,7 @@ func TestDeployRunRefusesARepoTargetThatCannotBeUsed(t *testing.T) {
 
 	missing := fx.composeTarget()
 	missing.RepoPath = filepath.Join(t.TempDir(), "no-such-checkout")
+	recBefore := rec.calls.Load()
 	result, err = d.Run(context.Background(), missing, DeployRequest{
 		TargetID: "1", RequestID: "missing-path",
 	}, (&sink{}).emit)
@@ -1556,7 +1850,14 @@ func TestDeployRunRefusesARepoTargetThatCannotBeUsed(t *testing.T) {
 	if !strings.Contains(result.Error, "no readable HEAD") {
 		t.Errorf("error = %q, want it to name the unreadable checkout", result.Error)
 	}
-	assertZeroCalls(t, rec)
+	// The HEAD look-up is how the run discovers the checkout is unusable, so it
+	// is the one command the boundary sees; nothing is fetched, reset or
+	// restarted against a path that is not there.
+	argvs := rec.allArgv()[recBefore:]
+	if len(argvs) != 1 ||
+		!slices.Equal(argvs[0], []string{"git", "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"}) {
+		t.Errorf("commands run against the missing checkout = %v, want only the HEAD look-up", argvs)
+	}
 }
 
 // TestDeployErrorRendersItsCodeAndUnwrapsItsCause checks the error type the
@@ -1917,8 +2218,8 @@ func deployHelperArgv() []string {
 // TestDeployExecCommandRunsWithoutAShell checks the production process
 // boundary: the argv is executed directly, the extra environment reaches the
 // child on top of the inherited environment (PATH among it), both streams are
-// relayed under their own names, and a non-zero exit is reported as an exit
-// status.
+// relayed under their own names and handed back in full, and a non-zero exit is
+// reported as an exit status.
 func TestDeployExecCommandRunsWithoutAShell(t *testing.T) {
 	var lines []string
 	var streams []string
@@ -1932,7 +2233,8 @@ func TestDeployExecCommandRunsWithoutAShell(t *testing.T) {
 	}
 
 	env := []string{deployHelperFlag + "=1", deployHelperNote + "=given-by-the-caller"}
-	if err := execCommand(context.Background(), t.TempDir(), env, deployHelperArgv(), emit); err == nil {
+	stdout, stderr, err := execCommand(context.Background(), t.TempDir(), env, deployHelperArgv(), emit)
+	if err == nil {
 		t.Fatal("execCommand succeeded on a failing command")
 	} else if !strings.Contains(err.Error(), "exit status 3") {
 		t.Errorf("error = %v, want an exit status 3", err)
@@ -1949,6 +2251,14 @@ func TestDeployExecCommandRunsWithoutAShell(t *testing.T) {
 	}
 	if !seen["stdout"] || !seen["stderr"] {
 		t.Errorf("streams = %v, want both stdout and stderr named", streams)
+	}
+	// The capture the look-ups read: what the child printed on each stream
+	// reaches the caller whole, beside the truncated relay.
+	if !strings.Contains(stdout, "note=given-by-the-caller") {
+		t.Errorf("returned stdout = %q, want the child's note line", stdout)
+	}
+	if !strings.Contains(stderr, "err") {
+		t.Errorf("returned stderr = %q, want what the child wrote there", stderr)
 	}
 }
 
@@ -1973,7 +2283,7 @@ func TestDeployExecCommandBoundsEveryRelayedLine(t *testing.T) {
 		deployHelperLines + "=" + strconv.Itoa(lineCount),
 		deployHelperExit + "=0",
 	}
-	if err := execCommand(context.Background(), t.TempDir(), env, deployHelperArgv(), emit); err != nil {
+	if _, _, err := execCommand(context.Background(), t.TempDir(), env, deployHelperArgv(), emit); err != nil {
 		t.Fatalf("execCommand: %v", err)
 	}
 

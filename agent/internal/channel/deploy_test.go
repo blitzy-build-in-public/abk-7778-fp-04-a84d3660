@@ -1772,6 +1772,193 @@ func TestDeployRunSurfacesAFailedLookUpFromTheSeam(t *testing.T) {
 	seam.assertDrained(t)
 }
 
+// TestDeployErrorsWrapTheirCauseAndKeepTheirMessage proves the six failures of
+// the fetch-and-resolve path are wrap sites (plan 0.14.1): the cause each one
+// reports stays reachable through errors.Is and errors.Unwrap, and the rendered
+// message is byte-identical to the one the %v spelling produced, so no relayed
+// line and no recorded failure text changes for an operator. Every case answers
+// the process boundary from a scripted table, with no git binary and no
+// repository on disk.
+func TestDeployErrorsWrapTheirCauseAndKeepTheirMessage(t *testing.T) {
+	const (
+		// commit is a 40-hex revision the local object store does not have, and
+		// main is the commit the remote advertises its branch at.
+		commit = "1111111111111111111111111111111111111111"
+		main   = "2222222222222222222222222222222222222222"
+		// malformed is a line `git ls-remote` never prints: its first field is
+		// not a commit sha, so the advertisement reader refuses it.
+		malformed = "not-a-sha\trefs/heads/main"
+	)
+	// sentinel is the cause a failing command hands back across the process
+	// boundary: an exit status carries no identity of its own, so a caller could
+	// only ever have matched it through the wrap.
+	sentinel := errors.New("exit status 128")
+	revParse := func(rev string) string {
+		return "git rev-parse --verify --end-of-options " + rev
+	}
+	lsRemote := "git ls-remote --heads --tags origin"
+	advertisesMain := seamReply{stdout: main + "\trefs/heads/main\n"}
+	lostObject := seamReply{stderr: "fatal: bad object\n", err: sentinel}
+
+	checkout := filepath.Join(t.TempDir(), "no-such-checkout")
+	// A target with an absolute repo_path, a remote that needs no redaction and
+	// a service kind the run accepts: each case fails inside the fetch and
+	// resolve path, not in validation.
+	target := config.DeploymentTarget{
+		ID: "1", RepoPath: checkout, Remote: "origin", Branch: "main",
+		ServiceKind: "compose", ServiceName: "demo",
+		ComposeFile: filepath.Join(checkout, "docker-compose.yml"),
+	}
+
+	cases := []struct {
+		name string
+		// replies is the script this case's boundary answers from; every entry
+		// is consumed once, which assertDrained checks.
+		replies map[string][]seamReply
+		// resolve issues the commands this case exercises and returns the error
+		// under test.
+		resolve func(d *Deployer) error
+		// wantCause is the cause to reach with errors.Is, for the cases whose
+		// cause the test holds an identity for.
+		wantCause error
+		// wantCauseMsg is the exact text of the cause errors.Unwrap returns.
+		wantCauseMsg string
+		// wantMessage is the exact text of the returned error.
+		wantMessage string
+	}{
+		{
+			// deploy.go:512 — a sha revision the local look-up cannot answer and
+			// a plain fetch that fails.
+			name: "git-fetch-of-the-remote-fails",
+			replies: map[string][]seamReply{
+				revParse(commit + "^{commit}"): {lostObject},
+				"git fetch --prune origin": {
+					{stderr: "fatal: unable to access 'origin': refused\n", err: sentinel},
+				},
+			},
+			resolve: func(d *Deployer) error {
+				_, err := d.fetchAndResolve(context.Background(), target, commit, nil)
+				return err
+			},
+			wantCause:    sentinel,
+			wantCauseMsg: sentinel.Error(),
+			wantMessage:  "git fetch origin failed: " + sentinel.Error(),
+		},
+		{
+			// deploy.go:520 — the plain fetch succeeded, the commit is still not
+			// reachable from any advertised ref, and asking for the commit
+			// itself fails.
+			name: "commit-is-not-on-the-remote",
+			replies: map[string][]seamReply{
+				revParse(commit + "^{commit}"): {lostObject, lostObject},
+				"git fetch --prune origin":     {{}},
+				"git fetch --prune origin " + commit: {
+					{stderr: "fatal: remote error: upload-pack: not our ref\n", err: sentinel},
+				},
+			},
+			resolve: func(d *Deployer) error {
+				_, err := d.fetchAndResolve(context.Background(), target, commit, nil)
+				return err
+			},
+			wantCause:    sentinel,
+			wantCauseMsg: sentinel.Error(),
+			wantMessage:  "commit " + commit + " is not on the remote: " + sentinel.Error(),
+		},
+		{
+			// deploy.go:579 — the remote advertised the branch, and fetching the
+			// advertised sha by value fails.
+			name: "git-fetch-of-the-advertised-sha-fails",
+			replies: map[string][]seamReply{
+				lsRemote:                           {advertisesMain},
+				"git fetch --prune origin " + main: {{stderr: "fatal: early EOF\n", err: sentinel}},
+			},
+			resolve: func(d *Deployer) error {
+				_, err := d.fetchRef(context.Background(), target, "main", nil)
+				return err
+			},
+			wantCause:    sentinel,
+			wantCauseMsg: sentinel.Error(),
+			wantMessage:  "git fetch origin " + main + " failed: " + sentinel.Error(),
+		},
+		{
+			// deploy.go:583 — the fetch landed, and FETCH_HEAD names no commit.
+			// The look-up rebuilds its cause from git's own message, so the
+			// failure text is git's and not the exit status.
+			name: "the-fetched-ref-does-not-name-a-commit",
+			replies: map[string][]seamReply{
+				lsRemote:                           {advertisesMain},
+				"git fetch --prune origin " + main: {{}},
+				revParse("FETCH_HEAD^{commit}"):    {lostObject},
+			},
+			resolve: func(d *Deployer) error {
+				_, err := d.fetchRef(context.Background(), target, "main", nil)
+				return err
+			},
+			wantCauseMsg: "fatal: bad object",
+			wantMessage:  "the fetched ref main does not name a commit: fatal: bad object",
+		},
+		{
+			// deploy.go:607 — the ref advertisement could not be listed.
+			name: "git-ls-remote-fails",
+			replies: map[string][]seamReply{
+				lsRemote: {{stderr: "fatal: unable to access\n", err: sentinel}},
+			},
+			resolve: func(d *Deployer) error {
+				_, err := d.resolveRef(context.Background(), target, "main", nil)
+				return err
+			},
+			wantCauseMsg: "fatal: unable to access",
+			wantMessage:  "git ls-remote origin failed: fatal: unable to access",
+		},
+		{
+			// deploy.go:611 — the advertisement came back and could not be read.
+			name: "the-ref-advertisement-cannot-be-read",
+			replies: map[string][]seamReply{
+				lsRemote: {{stdout: malformed + "\n"}},
+			},
+			resolve: func(d *Deployer) error {
+				_, err := d.resolveRef(context.Background(), target, "main", nil)
+				return err
+			},
+			wantCauseMsg: fmt.Sprintf("unexpected ls-remote line %q", malformed),
+			wantMessage: "the ref advertisement from origin could not be read: " +
+				fmt.Sprintf("unexpected ls-remote line %q", malformed),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seam := &scriptedSeam{t: t, replies: tc.replies}
+			d := NewDeployer([]config.DeploymentTarget{target}, quietLogger(), func() bool { return false })
+			d.exec = seam.exec
+
+			err := tc.resolve(d)
+			if err == nil {
+				t.Fatal("the resolver returned no error")
+			}
+			// The cause is reachable through the returned error: errors.Unwrap
+			// always yields it, and errors.Is matches it wherever the test holds
+			// the identity of the error that crossed the boundary.
+			cause := errors.Unwrap(err)
+			if cause == nil {
+				t.Fatalf("errors.Unwrap(%q) = nil, want the wrapped cause", err.Error())
+			}
+			if tc.wantCause != nil && !errors.Is(err, tc.wantCause) {
+				t.Errorf("errors.Is(err, %v) = false, want true: err = %q", tc.wantCause, err.Error())
+			}
+			if got := cause.Error(); got != tc.wantCauseMsg {
+				t.Errorf("the wrapped cause = %q, want %q", got, tc.wantCauseMsg)
+			}
+			// Wrapping the cause changed no text: the failure an operator reads
+			// is the one the %v spelling produced.
+			if got := err.Error(); got != tc.wantMessage {
+				t.Errorf("error = %q, want %q", got, tc.wantMessage)
+			}
+			seam.assertDrained(t)
+		})
+	}
+}
+
 // TestDeployValidateTargetForRunRefusesATargetThatCannotBeRun checks the
 // per-run guard over the configured fields: a target that arrived through a
 // pushed configuration is re-validated before any command runs, and every field

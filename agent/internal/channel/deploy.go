@@ -509,7 +509,7 @@ func (d *Deployer) fetchAndResolve(
 			return sha, nil
 		}
 		if err := d.fetch(ctx, target, nil, emit); err != nil {
-			return "", fmt.Errorf("git fetch %s failed: %v", redactRemote(target.Remote), err)
+			return "", fmt.Errorf("git fetch %s failed: %w", redactRemote(target.Remote), err)
 		}
 		if sha, err := d.resolveCommit(ctx, target.RepoPath, revision+"^{commit}"); err == nil && sha == revision {
 			return sha, nil
@@ -517,7 +517,7 @@ func (d *Deployer) fetchAndResolve(
 		// Not reachable from any branch or tag: ask for the commit itself, which
 		// a server that allows it will serve.
 		if err := d.fetch(ctx, target, []string{revision}, emit); err != nil {
-			return "", fmt.Errorf("commit %s is not on the remote: %v", revision, err)
+			return "", fmt.Errorf("commit %s is not on the remote: %w", revision, err)
 		}
 		sha, err := d.resolveCommit(ctx, target.RepoPath, "FETCH_HEAD^{commit}")
 		if err != nil || sha != revision {
@@ -576,11 +576,11 @@ func (d *Deployer) fetchRef(
 	// remote advertised the ref itself, so its tip is proven servable, and for
 	// an annotated tag that tip carries the commit the `^{}` line named.
 	if err := d.fetch(ctx, target, []string{advertised.sha}, emit); err != nil {
-		return "", fmt.Errorf("git fetch %s %s failed: %v", redactRemote(target.Remote), advertised.sha, err)
+		return "", fmt.Errorf("git fetch %s %s failed: %w", redactRemote(target.Remote), advertised.sha, err)
 	}
 	sha, err := d.resolveCommit(ctx, target.RepoPath, "FETCH_HEAD^{commit}")
 	if err != nil {
-		return "", fmt.Errorf("the fetched ref %s does not name a commit: %v", ref, err)
+		return "", fmt.Errorf("the fetched ref %s does not name a commit: %w", ref, err)
 	}
 	if want := advertised.commit(); sha != want {
 		return "", fmt.Errorf("the remote resolved %s to %s, but the fetch landed on %s", ref, want, sha)
@@ -604,11 +604,11 @@ func (d *Deployer) resolveRef(
 	}
 	out, err := d.listRemoteRefs(ctx, target.RepoPath, target.Remote)
 	if err != nil {
-		return remoteRef{}, fmt.Errorf("git ls-remote %s failed: %v", remote, err)
+		return remoteRef{}, fmt.Errorf("git ls-remote %s failed: %w", remote, err)
 	}
 	refs, err := parseRefAdvertisement(out)
 	if err != nil {
-		return remoteRef{}, fmt.Errorf("the ref advertisement from %s could not be read: %v", remote, err)
+		return remoteRef{}, fmt.Errorf("the ref advertisement from %s could not be read: %w", remote, err)
 	}
 	advertised, ok := matchRemoteRef(refs, ref)
 	if !ok {

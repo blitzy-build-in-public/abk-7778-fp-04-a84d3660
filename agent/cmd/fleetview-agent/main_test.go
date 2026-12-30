@@ -20,7 +20,7 @@ import (
 
 func TestVersionFlagPrintsTheVersionAndExitsZero(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"--version"}, &stdout, &stderr)
+	code := run(context.Background(), []string{"--version"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, stderr.String())
 	}
@@ -36,7 +36,7 @@ func TestUnknownFlagAndStrayArgumentExitTwo(t *testing.T) {
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
-		if code := run(args, &stdout, &stderr); code != 2 {
+		if code := run(context.Background(), args, &stdout, &stderr); code != 2 {
 			t.Errorf("run(%v) = %d, want 2", args, code)
 		}
 	}
@@ -44,13 +44,13 @@ func TestUnknownFlagAndStrayArgumentExitTwo(t *testing.T) {
 
 func TestUnknownLogLevelIsRejected(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"--log-level", "loud", "--version"}, &stdout, &stderr); code != 0 {
+	if code := run(context.Background(), []string{"--log-level", "loud", "--version"}, &stdout, &stderr); code != 0 {
 		// --version wins: it is answered before the level is parsed.
 		t.Fatalf("run(--version) = %d, want 0", code)
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"--log-level", "loud"}, &stdout, &stderr); code != 2 {
+	if code := run(context.Background(), []string{"--log-level", "loud"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("run(--log-level loud) = %d, want 2", code)
 	}
 	if !strings.Contains(stderr.String(), "debug, info, warn or error") {
@@ -61,7 +61,7 @@ func TestUnknownLogLevelIsRejected(t *testing.T) {
 func TestMissingConfigurationExitsNonZero(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	path := filepath.Join(t.TempDir(), "absent.yaml")
-	if code := run([]string{"--config", path}, &stdout, &stderr); code != 1 {
+	if code := run(context.Background(), []string{"--config", path}, &stdout, &stderr); code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
 	}
 	if !strings.Contains(stderr.String(), "the agent configuration could not be loaded") {
@@ -133,7 +133,7 @@ func TestUnitExecStartMatchesTheConfigFlagContract(t *testing.T) {
 		}
 	}
 	var stdout, stderr bytes.Buffer
-	if code := run(args, &stdout, &stderr); code != 1 {
+	if code := run(context.Background(), args, &stdout, &stderr); code != 1 {
 		t.Fatalf("run(%v) = %d, want 1: the unit's flags must parse and the missing configuration must fail the load, not the parse (exit 2); stderr: %s",
 			args, code, stderr.String())
 	}
@@ -178,7 +178,7 @@ func TestInvalidConfigurationIsRefused(t *testing.T) {
 		t.Fatalf("write config: %v", err)
 	}
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"--config", path}, &stdout, &stderr); code != 1 {
+	if code := run(context.Background(), []string{"--config", path}, &stdout, &stderr); code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
 	}
 	if !strings.Contains(stderr.String(), "unknown_key") {
@@ -197,7 +197,7 @@ func TestMissingTokenFileExitsNonZero(t *testing.T) {
 		t.Fatalf("write config: %v", err)
 	}
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"--config", path}, &stdout, &stderr); code != 1 {
+	if code := run(context.Background(), []string{"--config", path}, &stdout, &stderr); code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
 	}
 	if !strings.Contains(stderr.String(), "the agent token could not be read") {
@@ -228,6 +228,119 @@ func TestReadTokenTrimsWhitespaceAndRefusesAnEmptyFile(t *testing.T) {
 	}
 	if _, err := readToken(filepath.Join(dir, "absent.token")); err == nil {
 		t.Error("a missing token file was accepted")
+	}
+}
+
+// TestReadTokenRefusesALooseMode pins the token file's mode as part of its
+// contract: the token is the host's whole identity to the control plane, so a
+// file another user can read is refused rather than used, and the refusal names
+// the path and the mode while never echoing the bytes.
+func TestReadTokenRefusesALooseMode(t *testing.T) {
+	dir := t.TempDir()
+	const secret = "agent-token-must-not-leak"
+
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{name: "group readable", mode: 0o640},
+		{name: "world readable", mode: 0o644},
+		{name: "group writable", mode: 0o620},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "-")+".token")
+			if err := os.WriteFile(path, []byte(secret+"\n"), 0o600); err != nil {
+				t.Fatalf("write token: %v", err)
+			}
+			// Chmod explicitly: WriteFile's mode is masked by the process umask,
+			// so a restrictive umask would otherwise leave the file refused for
+			// a reason the case did not choose.
+			if err := os.Chmod(path, tc.mode); err != nil {
+				t.Fatalf("chmod token: %v", err)
+			}
+			_, err := readToken(path)
+			if err == nil {
+				t.Fatalf("readToken accepted a token file at mode %04o", tc.mode)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("the refusal echoed the token: %v", err)
+			}
+			if !strings.Contains(err.Error(), "0600") {
+				t.Errorf("error = %q, want the required mode named", err.Error())
+			}
+		})
+	}
+
+	// A directory at the token's path is not a token: it must not be read or
+	// block the startup that reads it.
+	if _, err := readToken(dir); err == nil {
+		t.Error("readToken accepted a directory as the token file")
+	}
+}
+
+// TestLooseTokenModeStopsStartupBeforeAnyConnection pins the placement of the
+// check: run returns 1 naming the token file before a collector, a reporter or
+// a channel exists, so a credential that cannot be trusted never opens a
+// connection to the control plane.
+func TestLooseTokenModeStopsStartupBeforeAnyConnection(t *testing.T) {
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "agent.token")
+	if err := os.WriteFile(tokenPath, []byte("agent-token-must-not-leak\n"), 0o644); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	if err := os.Chmod(tokenPath, 0o644); err != nil {
+		t.Fatalf("chmod token: %v", err)
+	}
+	path := filepath.Join(dir, "agent.yaml")
+	body := "backend_url: http://127.0.0.1:1\n" +
+		"host_id: 01ARZ3NDEKTSV4RRFFQ69G5FAV\n" +
+		"state_dir: " + filepath.Join(dir, "state") + "\n" +
+		"token_file: " + tokenPath + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"--config", path}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stderr: %s)", code, stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, "the agent token could not be read") {
+		t.Errorf("stderr = %q, want the token failure logged", out)
+	}
+	if !strings.Contains(out, tokenPath) {
+		t.Errorf("stderr = %q, want the token path %q named", out, tokenPath)
+	}
+	if strings.Contains(out, "agent-token-must-not-leak") {
+		t.Fatalf("the token reached the log: %s", out)
+	}
+	if !strings.Contains(out, "0644") {
+		t.Errorf("stderr = %q, want the offending mode named", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state")); err == nil {
+		t.Error("a state directory was created: a component was built despite the refused token")
+	}
+}
+
+// TestRunningLoopsNamesWhatHeldTheProcessOpen pins the names the drain timeout
+// line carries, so a shutdown that outlived its deadline says which loop was
+// still executing rather than only that something was.
+func TestRunningLoopsNamesWhatHeldTheProcessOpen(t *testing.T) {
+	a := &agent{}
+	if got := a.runningLoops(); len(got) != 0 {
+		t.Errorf("runningLoops() = %v, want none while no loop runs", got)
+	}
+	a.reportLoopRunning.Store(true)
+	if got := a.runningLoops(); len(got) != 1 || got[0] != "report" {
+		t.Errorf("runningLoops() = %v, want [report]", got)
+	}
+	a.channelLoopRunning.Store(true)
+	if got := a.runningLoops(); len(got) != 2 || got[0] != "report" || got[1] != "control_channel" {
+		t.Errorf("runningLoops() = %v, want [report control_channel]", got)
+	}
+	a.reportLoopRunning.Store(false)
+	if got := a.runningLoops(); len(got) != 1 || got[0] != "control_channel" {
+		t.Errorf("runningLoops() = %v, want [control_channel]", got)
 	}
 }
 

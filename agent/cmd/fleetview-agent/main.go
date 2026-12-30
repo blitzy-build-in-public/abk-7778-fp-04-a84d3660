@@ -33,6 +33,12 @@
 // On SIGTERM the process stops starting new work, lets an in-flight report
 // finish inside a ten-second drain, closes the control channel and the tailer
 // and exits.
+//
+// The process installs no runtime memory limit of its own. The 50 MB
+// resident-set target is met by GOMEMLIMIT=48MiB, which
+// deploy/agent/fleetview-agent.service and agent/Dockerfile set in the
+// environment for the Go runtime to read natively; a debug.SetMemoryLimit call
+// here would fight it.
 package main
 
 import (
@@ -43,7 +49,6 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
-	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -90,12 +95,29 @@ const (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	// The signal context is installed here rather than inside the loop
+	// supervisor so a SIGTERM that arrives during startup — a slow
+	// configuration load, the collector's first systemctl probe — is still a
+	// clean shutdown, instead of the runtime's default termination, which
+	// systemd reports as a signal death rather than the exit 0 a stop asks for.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
 
-// run is the whole program, with its streams passed in so a test can drive it
-// without spawning the binary.
-func run(args []string, stdout, stderr io.Writer) int {
+// run is the whole program, with its lifetime context and its streams passed
+// in, so a test can drive it without spawning the binary or sending a signal.
+//
+// The exit-code contract, which deploy/agent/fleetview-agent.service's
+// Restart=always policy reads:
+//
+//	0  a clean shutdown after SIGTERM or SIGINT, or -version
+//	1  a startup failure (configuration, token, a collaborator that could not
+//	   be built), a credential the control plane refused, or a shutdown that
+//	   outlived its drain deadline
+//	2  a flag that could not be parsed or that names no accepted value
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("fleetview-agent", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", defaultConfigPath, "path to the agent configuration file")
@@ -172,7 +194,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		logger.Error("the agent could not be started", slog.String("error", err.Error()))
 		return 1
 	}
-	return a.run()
+	return a.runWithContext(ctx)
 }
 
 // parseLogLevel maps the flag's spelling onto a slog level.
@@ -233,12 +255,33 @@ func loadConfig(path string, logger *slog.Logger) (*config.Config, error) {
 // readToken reads the host's agent token from its file. The file holds the token
 // and nothing else; surrounding whitespace from an editor is trimmed, and an
 // empty file is an error rather than an empty credential sent to the backend.
+//
+// The file's mode is part of the contract rather than a hygiene preference: the
+// token is the host's whole identity to the control plane, so a group- or
+// world-readable token file is refused instead of used (AAP §0.4.2, §0.4.3:
+// /etc/fleetview/agent.token at mode 0600). The error names the path and the
+// mode and never the bytes, and the check runs before any component is built,
+// so a token that cannot be trusted never opens a connection.
 func readToken(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("open the token file: %w", err)
 	}
 	defer f.Close()
+
+	// Stat the open descriptor rather than the path, so the mode checked is the
+	// mode of the file actually read. A FIFO or a device at the token's path
+	// would block or never end the read below, so it is refused outright.
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("inspect the token file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("the token file is not a regular file (mode %s)", info.Mode())
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return "", fmt.Errorf("the token file has mode %04o and is readable beyond its owner; write it at mode 0600", perm)
+	}
 
 	data, err := io.ReadAll(io.LimitReader(f, tokenReadLimit+1))
 	if err != nil {
@@ -263,8 +306,7 @@ func readToken(path string) (string, error) {
 type agent struct {
 	logger *slog.Logger
 
-	interval   time.Duration
-	httpClient *http.Client
+	interval time.Duration
 
 	reporter *reporter.Reporter
 	channel  *channel.Client
@@ -279,12 +321,20 @@ type agent struct {
 	// than failing the report.
 	lister collector.ContainerLister
 
-	// mu guards the collector and the followed log sources, which a config.sync
-	// push replaces while the report loop is reading them.
-	mu        sync.Mutex
-	collector *collector.Collector
-	baseCfg   *config.Config
-	follows   map[string]followHandle
+	// reportLoopRunning and channelLoopRunning say which supervised loop is
+	// still executing, so a drain that outlives its deadline can name what held
+	// the process open instead of only reporting that something did.
+	reportLoopRunning  atomic.Bool
+	channelLoopRunning atomic.Bool
+
+	// mu guards the collector, the followed log sources and the lifetime
+	// context, which a config.sync push replaces while the report loop and the
+	// signal handler are reading them.
+	mu          sync.Mutex
+	collector   *collector.Collector
+	baseCfg     *config.Config
+	follows     map[string]followHandle
+	lifetimeCtx context.Context
 }
 
 // followHandle is one running tailer.Follow loop and the source it follows.
@@ -340,7 +390,6 @@ func newAgent(cfg *config.Config, token string, synth *synthetic.Source, logger 
 	a := &agent{
 		logger:        logger,
 		interval:      cfg.ReportInterval.Duration(),
-		httpClient:    &http.Client{Timeout: 10 * time.Second},
 		reporter:      rep,
 		tailer:        tl,
 		synth:         synth,
@@ -403,20 +452,19 @@ func newAgent(cfg *config.Config, token string, synth *synthetic.Source, logger 
 	return a, nil
 }
 
-// run starts the log follows, the control channel and the report loop, and
-// blocks until SIGTERM or SIGINT (or until the control plane refuses the host
-// token outright), then drains.
-func (a *agent) run() int {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
-	return a.runWithContext(ctx)
-}
-
-// runWithContext is run with the lifetime context supplied, so a test drives
-// the whole process without a signal.
+// runWithContext starts the log follows, the control channel and the report
+// loop, and blocks until ctx ends — a signal in the real process, or the
+// control plane refusing this host's credentials outright — then drains.
 func (a *agent) runWithContext(ctx context.Context) int {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// The follows a config.sync push starts are parented here, so the process's
+	// own cancellation stops a pushed source exactly as it stops one the local
+	// configuration named.
+	a.mu.Lock()
+	a.lifetimeCtx = runCtx
+	a.mu.Unlock()
 
 	var wg sync.WaitGroup
 
@@ -426,12 +474,21 @@ func (a *agent) runWithContext(ctx context.Context) int {
 
 	// The control channel reconnects on its own for as long as ctx lives. An
 	// authentication refusal is the one failure it reports as terminal: the
-	// token is wrong or revoked, so the agent stops rather than reconnecting in
-	// a storm (AAP §0.7.3's 1008 rule).
+	// token is wrong or revoked, so it does not reconnect in a storm
+	// (AAP §0.7.3's 1008 rule).
+	//
+	// A refusal ends the process rather than the socket alone, which is what
+	// docs/agent.md documents. Every request the agent makes — the report POST
+	// as much as the channel upgrade — presents the same token, so a refused
+	// token leaves nothing that would keep working, and exiting lets systemd
+	// start the agent again with the token an operator has just rotated into
+	// token_file.
 	var authFailed atomic.Bool
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		a.channelLoopRunning.Store(true)
+		defer a.channelLoopRunning.Store(false)
 		err := a.channel.Connect(runCtx)
 		switch {
 		case err == nil, errors.Is(err, context.Canceled):
@@ -456,30 +513,53 @@ func (a *agent) runWithContext(ctx context.Context) int {
 	<-runCtx.Done()
 	a.logger.Info("shutting down")
 
-	// Close the control socket so the connection ends promptly, then wait for
-	// the loops to finish inside the drain budget.
+	// Close the control socket so the connection ends promptly, stop the log
+	// follows so none is still reading while the tailer flushes its positions,
+	// and then wait for the supervised loops to finish inside the drain budget.
 	_ = a.channel.Close()
 	a.router.Close()
+	a.stopFollows()
 
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
 		close(done)
 	}()
+	drained := false
 	select {
 	case <-done:
+		drained = true
 	case <-time.After(shutdownDrain):
-		a.logger.Warn("shutdown drain timed out; exiting with work still in flight",
-			slog.Duration("after", shutdownDrain),
-		)
 	}
 
+	// Positions are flushed once nothing is following any more.
 	a.tailer.Close()
 	_ = a.reporter.Close()
+
+	if !drained {
+		a.logger.Error("the shutdown drain outlived its deadline; exiting with loops still running",
+			slog.Duration("after", shutdownDrain),
+			slog.String("loops", strings.Join(a.runningLoops(), ",")),
+		)
+		return 1
+	}
 	if authFailed.Load() {
 		return 1
 	}
 	return 0
+}
+
+// runningLoops names the supervised loops that had not returned when the drain
+// deadline passed, so the failure says which loop held the process open.
+func (a *agent) runningLoops() []string {
+	loops := make([]string, 0, 2)
+	if a.reportLoopRunning.Load() {
+		loops = append(loops, "report")
+	}
+	if a.channelLoopRunning.Load() {
+		loops = append(loops, "control_channel")
+	}
+	return loops
 }
 
 // adopt installs a configuration a config.sync push brought in: it rebuilds the
@@ -500,7 +580,32 @@ func (a *agent) adopt(next *config.Config) {
 		a.baseCfg = next
 		a.mu.Unlock()
 	}
-	a.reconcileFollows(context.Background(), next.LogSources)
+	a.reconcileFollows(a.lifetime(), next.LogSources)
+}
+
+// lifetime is the context the process runs under. A config.sync push arrives
+// long after startup, so the follows it starts are parented here rather than to
+// a background context: a follow the operator pushed must stop at shutdown as
+// surely as one agent.yaml named.
+func (a *agent) lifetime() context.Context {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.lifetimeCtx == nil {
+		return context.Background()
+	}
+	return a.lifetimeCtx
+}
+
+// stopFollows cancels every running log follow and forgets it. It runs once
+// during the drain, before the tailer flushes its positions, so no follow is
+// still appending to the positions store that is being written.
+func (a *agent) stopFollows() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for id, handle := range a.follows {
+		handle.cancel()
+		delete(a.follows, id)
+	}
 }
 
 // reconcileFollows makes the running set of log follows match sources: a source
@@ -574,10 +679,18 @@ func sameSource(a, b config.LogSource) bool {
 // reportLoop collects a snapshot and ships it every report_interval, with ±1s
 // of jitter on each cycle (AAP §0.4.2), until ctx ends.
 //
+// The interval is read once, here: a config.sync payload carries the log
+// sources, the deployment targets and the service checks and nothing else, so
+// report_interval is fixed by the local configuration for this process's
+// lifetime and a restart is what changes it.
+//
 // The schedule is anchored on the cycle's deadline rather than on when the work
 // finished: a slow collection must not stretch the cadence, and a cycle that
 // overran its interval reports immediately rather than waiting again.
 func (a *agent) reportLoop(ctx context.Context) {
+	a.reportLoopRunning.Store(true)
+	defer a.reportLoopRunning.Store(false)
+
 	interval := a.interval
 	if interval <= 0 {
 		interval = 30 * time.Second
@@ -588,6 +701,8 @@ func (a *agent) reportLoop(ctx context.Context) {
 		slog.Duration("jitter", reportJitterFor(interval)),
 	)
 
+	// The first cycle's deadline is now, so the report goes out as soon as the
+	// agent starts: a restarted host is not invisible for a whole interval.
 	deadline := time.Now()
 	for {
 		if wait := time.Until(deadline); wait > 0 {

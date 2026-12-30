@@ -13,14 +13,24 @@ the eight loops ``GET /api/v1/system/health`` publishes (``liveness``, ``evaluat
 ``topology``, ``log_partitions``, ``retention``, ``influx_tasks``, ``agent_channels``,
 ``housekeeping``) — the last two being the agent-channel sweep and the housekeeping tick.
 
-Plan 0.7.4's notification dispatcher is published beside them as the ninth job,
-``notifications``, from the report ``app.services.notifications.health()`` returns. It is
-not in :func:`default_jobs`: it is a continuous queue consumer rather than a tick loop,
+Plan 0.7.4's notification dispatcher is published beside them as the ``notifications``
+job, from the report ``app.services.notifications.health()`` returns. It is not in
+:func:`default_jobs`: it is a continuous queue consumer rather than a tick loop,
 ``app.services.notifications.start()`` owns its per-channel tasks, and the lifespan starts
-it only when PostgreSQL answered at startup (plan 0.7.4, plan 0.4.6). :func:`status`
-composes the two, so ``GET /healthz`` and ``GET /api/v1/system/health`` report the
-dispatcher's state — an enabled channel with no running worker, an open circuit breaker, a
-failed delivery — beside every periodic loop's last outcome.
+it only when PostgreSQL answered at startup (plan 0.7.4, plan 0.4.6).
+
+The two ingest stages, ``ingest_evaluation`` and ``ingest_discovery``, are published
+beside the loops for the same reason — neither is a tick loop: evaluation and discovery
+run inside each accepted report's own savepoint, which swallows a failure so the report
+still lands (plan 0.4.6). Without an entry in ``workers.jobs`` such a defect would leave
+breach counts and the discovered-service inventory frozen while ``GET /healthz`` and
+``GET /api/v1/system/health`` stayed green (plan 0.14.2). :func:`_ingest_stage_statuses`
+maps :func:`app.services.ingest.failure_report` onto ``WorkerStatus`` entries the way
+:func:`_notification_dispatcher_status` maps the dispatcher's report, and :func:`status`
+composes the loops, the two ingest stages and the dispatcher — so both health endpoints
+report the dispatcher's state (an enabled channel with no running worker, an open circuit
+breaker, a failed delivery) and each ingest stage's redacted last error beside every
+periodic loop's last outcome.
 
 * ``liveness`` every :data:`app.workers.liveness.INTERVAL_SECONDS` (15 s), calling
   ``await app.workers.liveness.run()``: the host liveness sweep that marks a host
@@ -109,7 +119,7 @@ from app.agent_hub import registry as hub_registry
 from app.influx import client as influx_client
 from app.schemas.system import WorkerStatus
 from app.security import tickets
-from app.services import actions, notifications
+from app.services import actions, ingest, notifications
 from app.settings import redact
 from app.workers import (
     evaluation,
@@ -567,15 +577,51 @@ def _notification_dispatcher_status() -> WorkerStatus:
     )
 
 
+def _ingest_stage_statuses() -> list[WorkerStatus]:
+    """Return the two ingest stages' failure state as ``WorkerStatus`` records.
+
+    Evaluation and discovery are per-report hooks rather than tick loops, so they are not
+    in :func:`default_jobs`; a savepoint failure is swallowed so the report still lands,
+    and :func:`app.services.ingest.failure_report` holds each stage's last failure and
+    last successful report. Mapping it onto ``WorkerStatus`` here puts a failing stage's
+    job name in ``WorkersHealth.detail`` and its redacted text in that job's
+    ``last_error`` in both health endpoints — the one thing that turns a systematic
+    defect visible to an operator (plan 0.14.2). The text is bounded again here, so a
+    health answer cannot outgrow :data:`MAX_ERROR_CHARS` whatever a stage reports.
+
+    A probe that raises is recorded as both stages' ``last_error`` rather than
+    propagated: a health endpoint that raises is worse than one reporting ingest degraded.
+    """
+    try:
+        reports = ingest.failure_report()
+    except Exception as error:
+        return [
+            WorkerStatus(job=job, last_run_at=None, last_error=_failure_text(error))
+            for job in (ingest.JOB_INGEST_EVALUATION, ingest.JOB_INGEST_DISCOVERY)
+        ]
+    return [
+        WorkerStatus(
+            job=report.job,
+            last_run_at=report.last_run_at,
+            last_error=None if report.last_error is None else _bounded(report.last_error),
+        )
+        for report in reports
+    ]
+
+
 def status() -> list[WorkerStatus]:
     """Return every background job the health endpoints publish, as ``WorkerStatus`` records.
 
-    The scheduler's registered loops come first, in registration order, and the
-    continuous notification dispatcher follows them: one composition point, so
-    ``GET /healthz`` and ``GET /api/v1/system/health`` cannot disagree about what the
+    The scheduler's registered loops come first, in registration order, then the two
+    ingest stages and the continuous notification dispatcher last: one composition point,
+    so ``GET /healthz`` and ``GET /api/v1/system/health`` cannot disagree about what the
     backend is running (plan 0.7.4, plan 0.14.2).
     """
-    return [*scheduler.status(), _notification_dispatcher_status()]
+    return [
+        *scheduler.status(),
+        *_ingest_stage_statuses(),
+        _notification_dispatcher_status(),
+    ]
 
 
 def reset_scheduler() -> None:

@@ -25,7 +25,7 @@ from app.schemas.system import WorkerStatus
 from app.security import tickets as tickets_module
 from app.security.tickets import TicketResource
 from app.services import actions as actions_module
-from app.services import notifications
+from app.services import ingest, notifications
 from app.services.notifications import NotificationHealth
 from app.workers import evaluation, liveness, log_partitions, retention, topology_worker
 from app.workers import scheduler as scheduler_module
@@ -419,6 +419,7 @@ def test_reset_scheduler_replaces_the_process_scheduler_with_fresh_jobs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(notifications, "health", lambda: _dispatcher_report())
+    ingest.reset_ingest_state()
     scheduler_module.reset_scheduler()
     first = scheduler_module.scheduler
     first_jobs = scheduler_module.scheduler.jobs()
@@ -435,6 +436,8 @@ def test_reset_scheduler_replaces_the_process_scheduler_with_fresh_jobs(
         JOB_INFLUX_TASKS,
         JOB_AGENT_CHANNELS,
         JOB_HOUSEKEEPING,
+        ingest.JOB_INGEST_EVALUATION,
+        ingest.JOB_INGEST_DISCOVERY,
         JOB_NOTIFICATIONS,
     ]
     for stale, fresh in zip(first_jobs, scheduler_module.scheduler.jobs(), strict=True):
@@ -451,19 +454,39 @@ def test_the_notifications_dispatcher_is_not_one_of_the_scheduled_loops() -> Non
     assert JOB_NOTIFICATIONS not in [job.name for job in default_jobs()]
 
 
+def test_the_ingest_stages_are_not_scheduled_loops() -> None:
+    """Evaluation and discovery run inside each report, so no tick loop registers them.
+
+    They are per-report hooks rather than loops with a cadence of their own, so
+    :func:`default_jobs` never lists them and :func:`status` composes their failure state
+    from ``app.services.ingest.failure_report`` instead.
+    """
+    names = [job.name for job in default_jobs()]
+
+    assert ingest.JOB_INGEST_EVALUATION not in names
+    assert ingest.JOB_INGEST_DISCOVERY not in names
+
+
 def test_status_appends_a_healthy_notifications_job_without_an_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A healthy report leaves the job's ``last_run_at`` and ``last_error`` unset."""
     monkeypatch.setattr(notifications, "health", lambda: _dispatcher_report())
+    ingest.reset_ingest_state()
     scheduler_module.reset_scheduler()
 
     statuses = scheduler_module.status()
 
     assert [status.job for status in statuses] == [job.name for job in default_jobs()] + [
-        JOB_NOTIFICATIONS
+        ingest.JOB_INGEST_EVALUATION,
+        ingest.JOB_INGEST_DISCOVERY,
+        JOB_NOTIFICATIONS,
     ]
-    assert statuses[-1] == WorkerStatus(job=JOB_NOTIFICATIONS, last_run_at=None, last_error=None)
+    assert statuses[-3:] == [
+        WorkerStatus(job=ingest.JOB_INGEST_EVALUATION, last_run_at=None, last_error=None),
+        WorkerStatus(job=ingest.JOB_INGEST_DISCOVERY, last_run_at=None, last_error=None),
+        WorkerStatus(job=JOB_NOTIFICATIONS, last_run_at=None, last_error=None),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -509,11 +532,12 @@ def test_a_raising_notifications_probe_becomes_the_jobs_error_and_status_still_r
         raise RuntimeError("dispatcher state unavailable")
 
     monkeypatch.setattr(notifications, "health", broken)
+    ingest.reset_ingest_state()
     scheduler_module.reset_scheduler()
 
     statuses = scheduler_module.status()
 
-    assert len(statuses) == len(default_jobs()) + 1
+    assert len(statuses) == len(default_jobs()) + 3
     assert statuses[-1] == WorkerStatus(
         job=JOB_NOTIFICATIONS,
         last_run_at=None,

@@ -24,6 +24,12 @@ Role enforcement is unchanged by the wrapper: a viewer token is refused ``403`` 
 create routes and a request with no ``Authorization`` header is ``401``, and neither
 refusal writes a row. A duplicate log source name is ``409 conflict`` with one row left.
 
+A PostgreSQL outage is the authentication dependency's answer to give: the ``users`` row
+read behind every dashboard route is the first store access, so a connectivity failure
+there answers ``503 storage_unavailable`` in the uniform envelope rather than escaping as
+an unhandled ``500 internal_error`` (plan 0.3.3, 0.14.1), and any other error from the
+same read still propagates.
+
 The host routes also keep the realtime hub's known-host cache in step with the rows they
 touch, because a browser subscribes to ``host:<id>`` and the hub will not accept an id it
 has not been told exists. Listing, reading and creating a host mark it there and deleting
@@ -55,6 +61,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -1218,3 +1225,62 @@ async def test_deleting_a_host_forgets_it_from_the_realtime_hub(database: _Datab
 
     assert deleted.status_code == 204
     assert realtime.hub.unknown_host_ids([topic]) == [database.host_id]
+
+
+# ------------------------------------------------------------------- store outage
+#
+# While PostgreSQL is unreachable the ``users`` row ``app.api.deps.get_current_user`` reads
+# on every authenticated dashboard route cannot be loaded. The driver's connectivity
+# failure is classified through ``app.db.session.database_unavailable`` and the request
+# answers ``503 storage_unavailable`` in the uniform envelope, never ``500 internal_error``
+# (plan 0.3.3, 0.14.1); any other error from the same read still propagates unchanged.
+
+
+class _OutageSession:
+    """A session double whose primary-key read fails the way an unreachable store does.
+
+    The real session is delegated to for everything else, so only the ``users`` row
+    ``get_current_user`` reads is made to fail.
+    """
+
+    def __init__(self, session: AsyncSession, error: Exception) -> None:
+        self._session = session
+        self._error = error
+        self.gets = 0
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate everything else — ``execute``, ``rollback`` — untouched."""
+        return getattr(self._session, name)
+
+    async def get(self, *args: Any, **kwargs: Any) -> Any:
+        """Raise the configured failure instead of loading the row."""
+        self.gets += 1
+        raise self._error
+
+
+async def test_a_dashboard_route_answers_storage_unavailable_while_postgres_is_unreachable(
+    database: _Database,
+) -> None:
+    """``GET /hosts`` during an outage answers the 503 envelope, not 500 internal_error."""
+    session = _OutageSession(database.session, ConnectionRefusedError(111, "Connection refused"))
+    app = _build_app(session)
+
+    response = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+
+    assert session.gets == 1, "the credential check is the one store read that runs"
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.storage_unavailable.value
+    assert error["details"] == {}
+    assert "Connection refused" not in error["message"]
+
+
+async def test_a_defect_on_the_dashboard_credential_read_is_not_reported_as_an_outage(
+    database: _Database,
+) -> None:
+    """A programming defect from the same read is not turned into a 503."""
+    session = _OutageSession(database.session, RuntimeError("boom"))
+    app = _build_app(session)
+
+    with pytest.raises(RuntimeError):
+        await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))

@@ -11,6 +11,8 @@ belong to ``backend/tests/integration/test_alerting.py``.
 
 from __future__ import annotations
 
+import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -30,6 +32,7 @@ from app.db.models import (
     Host,
     Metric,
 )
+from app.main import JsonLogFormatter
 from app.schemas.agent import (
     AgentReport,
     CpuMetrics,
@@ -59,6 +62,7 @@ from app.services.alerting import (
     reset_alerting,
 )
 from app.workers import evaluation
+from app.workers.scheduler import JOB_EVALUATION, Job, Scheduler
 
 HOST_ID = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
 NOW = datetime(2026, 5, 4, 10, 15, 0, tzinfo=UTC)
@@ -658,6 +662,152 @@ async def test_run_opens_one_session_commits_it_and_propagates_failure(
     assert probe.sessions == 2
     assert probe.committed == 1
     assert len(errors) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tick_logs_nothing_here_and_frees_the_next_tick(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed tick raises without a record of its own, and the guard is cleared."""
+    evaluation.reset_evaluation_state()
+    opened = 0
+    moments: list[datetime | None] = []
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[SimpleNamespace]:
+        nonlocal opened
+        opened += 1
+        yield SimpleNamespace()
+
+    async def _failing(session: object, *, now: datetime | None = None) -> list[Transition]:
+        raise RuntimeError("sweep failed")
+
+    async def _succeeding(session: object, *, now: datetime | None = None) -> list[Transition]:
+        moments.append(now)
+        return []
+
+    monkeypatch.setattr(evaluation, "session_scope", _scope)
+    monkeypatch.setattr(alerting, "sweep", _failing)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="app.workers.evaluation"):
+            with pytest.raises(RuntimeError, match="sweep failed"):
+                await evaluation.run(now=NOW)
+            assert evaluation.last_result() is None
+
+            # The guard was cleared in ``finally``: the next tick opens its session.
+            monkeypatch.setattr(alerting, "sweep", _succeeding)
+            later = NOW + timedelta(seconds=15)
+            await evaluation.run(now=later)
+
+        assert moments == [later]
+        assert opened == 2
+        assert evaluation.last_result() == later
+        noisy = [
+            record
+            for record in caplog.records
+            if record.name == "app.workers.evaluation" and record.levelno >= logging.WARNING
+        ]
+        assert noisy == []
+    finally:
+        evaluation.reset_evaluation_state()
+
+
+@pytest.mark.asyncio
+async def test_the_scheduler_logs_a_failed_evaluation_tick_once_with_the_job_name(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The scheduler's job-named ERROR is the one record a failed tick produces."""
+    evaluation.reset_evaluation_state()
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace()
+
+    async def _failing(session: object, *, now: datetime | None = None) -> list[Transition]:
+        raise RuntimeError("sweep failed")
+
+    monkeypatch.setattr(evaluation, "session_scope", _scope)
+    monkeypatch.setattr(alerting, "sweep", _failing)
+    job = Job(
+        name=JOB_EVALUATION, interval_seconds=evaluation.INTERVAL_SECONDS, tick=evaluation.run
+    )
+    scheduler = Scheduler([job])
+    try:
+        # One tick by hand: deterministic, with no loop and no sleep.
+        with caplog.at_level(logging.DEBUG, logger="app.workers.evaluation"):
+            await scheduler._run_tick(job)
+    finally:
+        evaluation.reset_evaluation_state()
+
+    assert job.last_error == "RuntimeError: sweep failed"
+    assert job.last_run_at is None
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert errors[0].name == "app.workers.scheduler"
+    assert errors[0].getMessage() == (
+        f"Background job {JOB_EVALUATION} failed: RuntimeError: sweep failed"
+    )
+    assert [
+        record
+        for record in caplog.records
+        if record.name == "app.workers.evaluation" and record.levelno >= logging.WARNING
+    ] == []
+
+
+@pytest.mark.asyncio
+async def test_tick_debug_records_carry_the_outcome_as_structured_fields(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The tick outcome travels as ``extra`` fields, not interpolated into the prose."""
+    evaluation.reset_evaluation_state()
+    taken = [
+        Transition(1, HOST_ID, 2, "", None, FIRING, EVENT_FIRING, 95.0),
+        Transition(2, HOST_ID, 2, "/data", PENDING, RESOLVED, EVENT_RESOLVED, 10.0),
+        Transition(3, HOST_ID, 3, "", PENDING, FIRING, EVENT_FIRING, 99.0),
+    ]
+    nested: list[int] = []
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[SimpleNamespace]:
+        # A tick that arrives while this one is in flight is skipped, not queued.
+        await evaluation.run(now=NOW + timedelta(seconds=5))
+        nested.append(1)
+        yield SimpleNamespace()
+
+    async def _sweep(session: object, *, now: datetime | None = None) -> list[Transition]:
+        return taken
+
+    monkeypatch.setattr(evaluation, "session_scope", _scope)
+    monkeypatch.setattr(alerting, "sweep", _sweep)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="app.workers.evaluation"):
+            await evaluation.run(now=NOW)
+    finally:
+        evaluation.reset_evaluation_state()
+
+    assert nested == [1]
+    records = [record for record in caplog.records if record.name == "app.workers.evaluation"]
+    skipped = [record for record in records if getattr(record, "outcome", None) == "skipped"]
+    completed = [record for record in records if getattr(record, "outcome", None) == "completed"]
+
+    assert len(skipped) == 1
+    assert skipped[0].levelno == logging.DEBUG
+    assert skipped[0].getMessage() == "evaluation tick skipped: previous tick still running"
+
+    assert len(completed) == 1
+    finished = completed[0]
+    assert finished.levelno == logging.DEBUG
+    assert finished.getMessage() == "alert evaluation tick finished"
+    assert finished.transitions == 3  # type: ignore[attr-defined]
+    latency_ms = finished.latency_ms  # type: ignore[attr-defined]
+    assert isinstance(latency_ms, float)
+    assert latency_ms >= 0.0
+
+    payload = json.loads(JsonLogFormatter().format(finished))
+    assert payload["message"] == "alert evaluation tick finished"
+    assert payload["outcome"] == "completed"
+    assert payload["transitions"] == 3
+    assert payload["latency_ms"] == latency_ms
 
 
 # --------------------------------------------------------------------- edge paths

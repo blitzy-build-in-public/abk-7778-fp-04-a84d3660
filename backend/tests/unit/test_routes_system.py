@@ -79,8 +79,8 @@ from app.security import jwt as jwt_module
 from app.security.jwt import REFRESH_COOKIE_NAME, create_access_token, format_refresh_cookie
 from app.security.passwords import hash_password
 from app.security.tickets import TicketResource, params_digest, reset_tickets, tickets
+from app.services import ingest, realtime
 from app.services import notifications as notifications_module
-from app.services import realtime
 from app.services.notifications import NotificationHealth
 from app.workers import scheduler
 from app.workers.scheduler import JOB_NOTIFICATIONS, Job, Scheduler
@@ -262,8 +262,8 @@ class _Probes:
         """Replace every probe the route reads, so no test touches a store or the disk.
 
         The process scheduler is replaced rather than ``scheduler.status`` itself, so
-        the route still runs the module-level composition that appends the
-        ``notifications`` job from the dispatcher's report.
+        the route still runs the module-level composition that appends the two ingest
+        stages and the ``notifications`` job from the dispatcher's report.
         """
 
         async def _check_database() -> bool:
@@ -274,6 +274,8 @@ class _Probes:
         monkeypatch.setattr(hub_registry, "stats", lambda: {"connected": self.connected})
         monkeypatch.setattr(scheduler, "scheduler", _scheduler_reporting(self.jobs))
         monkeypatch.setattr(notifications_module, "health", lambda: self.notifications)
+        # Healthy ingest stages, so the composed jobs list is the same whatever ran before.
+        ingest.reset_ingest_state()
         # The bundle search is replaced wholesale rather than the first candidate alone,
         # so the report is deterministic whether or not the checkout holds a
         # ``frontend/dist`` build.
@@ -453,6 +455,8 @@ async def test_health_reports_every_component_for_a_viewer(
         "topology",
         "agent_channels",
         "influx_tasks",
+        ingest.JOB_INGEST_EVALUATION,
+        ingest.JOB_INGEST_DISCOVERY,
         JOB_NOTIFICATIONS,
     ]
     assert body["workers"]["jobs"][-1] == {
@@ -504,7 +508,13 @@ async def test_health_names_the_failing_workers_and_reports_ok_false(
     workers = response.json()["workers"]
     assert workers["ok"] is False
     assert workers["detail"] == "failing jobs: retention"
-    assert [job["job"] for job in workers["jobs"]] == ["topology", "retention", JOB_NOTIFICATIONS]
+    assert [job["job"] for job in workers["jobs"]] == [
+        "topology",
+        "retention",
+        ingest.JOB_INGEST_EVALUATION,
+        ingest.JOB_INGEST_DISCOVERY,
+        JOB_NOTIFICATIONS,
+    ]
     assert workers["jobs"][1]["last_error"] == "delete failed"
 
 
@@ -535,6 +545,45 @@ async def test_health_names_a_failing_notifications_dispatcher_in_the_workers_co
     assert job["job"] == JOB_NOTIFICATIONS
     assert job["last_error"] == detail
     assert datetime.fromisoformat(job["last_run_at"].replace("Z", "+00:00")) == failed_at
+
+
+async def test_health_names_a_failing_ingest_stage_in_the_workers_component(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A savepoint failure swallowed by ingest turns ``workers.ok`` false and names the stage."""
+    failed_at = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
+    probes = _Probes()
+    probes.install(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        ingest,
+        "failure_report",
+        lambda *, now=None: (
+            ingest.StageFailure(
+                job=ingest.JOB_INGEST_EVALUATION,
+                last_run_at=failed_at,
+                last_error="RuntimeError: rule engine exploded",
+            ),
+            ingest.StageFailure(job=ingest.JOB_INGEST_DISCOVERY, last_run_at=None, last_error=None),
+        ),
+    )
+    app = _build_app(FakeSession())
+
+    response = await _request(app, "GET", "/api/v1/system/health", headers=_bearer("viewer"))
+
+    assert response.status_code == 200
+    workers = response.json()["workers"]
+    assert workers["ok"] is False
+    assert workers["detail"] == f"failing jobs: {ingest.JOB_INGEST_EVALUATION}"
+    jobs = {job["job"]: job for job in workers["jobs"]}
+    assert jobs[ingest.JOB_INGEST_EVALUATION]["last_error"] == "RuntimeError: rule engine exploded"
+    assert (
+        datetime.fromisoformat(
+            jobs[ingest.JOB_INGEST_EVALUATION]["last_run_at"].replace("Z", "+00:00")
+        )
+        == failed_at
+    )
+    assert jobs[ingest.JOB_INGEST_DISCOVERY]["last_error"] is None
+    assert workers["jobs"][-1]["job"] == JOB_NOTIFICATIONS
 
 
 @pytest.mark.parametrize(

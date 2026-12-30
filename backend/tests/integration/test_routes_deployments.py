@@ -23,7 +23,9 @@ Three contracts shape the cases below:
   the deployment the first call created and opens one stream; a rollback accepts an
   omitted body, ``{}`` or an explicit key, and the derived key collapses two bodyless
   clicks on one deployment into one rollback. An unknown host, an unknown target, a target
-  of another host and an unknown deployment are each ``404 not_found``.
+  of another host and an unknown deployment are each ``404 not_found``, while a deployment
+  id outside the signed 64-bit range ``deployments.id`` holds is ``422 validation_error``
+  from FastAPI's path validation before the handler runs.
 
 The harness follows ``tests/integration/test_routes_hosts.py``: a small FastAPI
 application carrying the router under ``/api/v1``, the project's ``AppError`` handler
@@ -56,6 +58,7 @@ import httpx
 import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIWebSocketRoute
 from sqlalchemy import select
@@ -100,6 +103,10 @@ COMMIT_TWO = "2" * 40
 # Assembled at run time so no credential-shaped literal sits in this file; this is a test
 # signing key, never a deployed secret.
 SECRET = "integration-deployments" + "-secret" * 8
+
+# The field name a validation error with no string location element is reported under,
+# matching ``app.main``'s handler.
+_ROOT_FIELD = "body"
 
 
 def _database_url() -> str:
@@ -362,11 +369,44 @@ async def _app_error_response(_request: Request, error: AppError) -> JSONRespons
     )
 
 
+async def _validation_error_response(
+    _request: Request, error: RequestValidationError
+) -> JSONResponse:
+    """Render a rejected path, query or body value the way ``app.main`` does.
+
+    Copied in shape from ``app.main.handle_validation_error``: only pydantic's message
+    survives, keyed by the last string element of its location, so a test can assert both
+    the status and the field name the dashboard reads from ``details["fields"]``.
+    """
+    fields: dict[str, str] = {}
+    for entry in error.errors():
+        parts = [part for part in entry.get("loc", ()) if isinstance(part, (str, int))]
+        if (
+            parts
+            and isinstance(parts[0], str)
+            and parts[0] in {"body", "query", "path", "header", "cookie"}
+        ):
+            parts = parts[1:]
+        name = next((part for part in reversed(parts) if isinstance(part, str)), _ROOT_FIELD)
+        fields.setdefault(name, str(entry.get("msg", "invalid value")))
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": {
+                "code": "validation_error",
+                "message": "the request failed validation",
+                "details": {"fields": fields},
+            }
+        },
+    )
+
+
 def _build_app(session: AsyncSession) -> FastAPI:
-    """Build a FastAPI app carrying the router, the error handler and the session override."""
+    """Build a FastAPI app carrying the router, the error handlers and the session override."""
     app = FastAPI()
     app.include_router(routes_deployments.router, prefix="/api/v1")
     app.add_exception_handler(AppError, _app_error_response)
+    app.add_exception_handler(RequestValidationError, _validation_error_response)
     app.dependency_overrides[get_session] = lambda: session
     return app
 
@@ -1153,20 +1193,55 @@ async def test_a_rollback_accepts_an_omitted_body_an_empty_object_and_an_explici
     assert EXPLICIT_REQUEST_ID in run_keys
 
 
-async def test_rollback_of_an_unknown_deployment_is_not_found(database: _Database) -> None:
-    """A deployment id that names no row is ``404 not_found`` with the id in the details."""
+@pytest.mark.parametrize("deployment_id", [0, 1 << 63])
+async def test_a_rollback_id_outside_the_signed_64_bit_range_is_refused_422(
+    database: _Database, deployment_id: int
+) -> None:
+    """A path id the ``deployments.id`` bigint cannot hold is ``422 validation_error``.
+
+    The bound belongs to the path parameter, so FastAPI refuses the id before the handler
+    runs: the driver never sees a bind it would reject and the request answers ``422``
+    rather than ``500``. Neither value names a row and none is echoed back.
+    """
     app = _build_app(database.session)
 
     response = await _request(
         app,
         "POST",
-        "/api/v1/deployments/999999/rollback",
+        f"/api/v1/deployments/{deployment_id}/rollback",
+        headers=_operator(database),
+    )
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "validation_error"
+    assert error["message"] == "the request failed validation"
+    assert set(error["details"]["fields"]) == {"id"}
+    assert str(deployment_id) not in response.text
+    assert await _stored_deployments(database) == []
+
+
+@pytest.mark.parametrize("deployment_id", [999999, (1 << 63) - 1])
+async def test_rollback_of_an_unknown_deployment_is_not_found(
+    database: _Database, deployment_id: int
+) -> None:
+    """A deployment id that names no row is ``404 not_found`` with the id in the details.
+
+    The signed 64-bit maximum is inclusive: it is in range for ``deployments.id``, so the
+    handler runs and answers ``404`` rather than FastAPI refusing it ``422``.
+    """
+    app = _build_app(database.session)
+
+    response = await _request(
+        app,
+        "POST",
+        f"/api/v1/deployments/{deployment_id}/rollback",
         headers=_operator(database),
     )
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
-    assert response.json()["error"]["details"] == {"deployment_id": 999999}
+    assert response.json()["error"]["details"] == {"deployment_id": deployment_id}
 
 
 async def test_rollback_without_a_previous_revision_is_a_conflict(database: _Database) -> None:

@@ -48,7 +48,7 @@ from app.main import (
 )
 from app.schemas.common import AppError, ErrorCode
 from app.security.ratelimit import reset_limiter
-from app.services import notifications, uptime
+from app.services import ingest, notifications, uptime
 from app.services.notifications import NotificationHealth
 from app.settings import Settings
 from app.workers import scheduler as scheduler_module
@@ -261,6 +261,19 @@ def _healthy_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
     dispatcher replaces ``notifications.health`` with its own report.
     """
     monkeypatch.setattr(notifications, "health", lambda: _dispatcher_report())
+
+
+@pytest.fixture(autouse=True)
+def _healthy_ingest_stages() -> Iterator[None]:
+    """Start and end every test with no ingest stage failure, so ``/healthz`` lists them healthy.
+
+    ``app.workers.scheduler.status()`` composes both ingest stages from the module state
+    ``app.services.ingest.failure_report`` reads, and the ``/healthz`` tests below assert
+    the exact jobs list an answer carries.
+    """
+    ingest.reset_ingest_state()
+    yield
+    ingest.reset_ingest_state()
 
 
 @pytest.fixture
@@ -526,7 +539,9 @@ async def test_healthz_answers_503_when_postgres_is_unreachable(
     assert body["agent_channels"]["ok"] is True
     assert body["workers"]["ok"] is True
     assert body["workers"]["jobs"] == [
-        {"job": JOB_NOTIFICATIONS, "last_run_at": None, "last_error": None}
+        {"job": ingest.JOB_INGEST_EVALUATION, "last_run_at": None, "last_error": None},
+        {"job": ingest.JOB_INGEST_DISCOVERY, "last_run_at": None, "last_error": None},
+        {"job": JOB_NOTIFICATIONS, "last_run_at": None, "last_error": None},
     ]
     assert body["static_bundle"]["ok"] is False
 
@@ -640,8 +655,8 @@ async def test_healthz_surfaces_a_degraded_notifications_dispatcher(
     workers = response.json()["workers"]
     assert workers["ok"] is False
     assert workers["detail"] == f"failing jobs: {JOB_NOTIFICATIONS}"
-    assert len(workers["jobs"]) == 1
-    job = workers["jobs"][0]
+    assert len(workers["jobs"]) == 3
+    job = workers["jobs"][-1]
     assert job["job"] == JOB_NOTIFICATIONS
     assert job["last_error"] == detail
     assert datetime.fromisoformat(job["last_run_at"].replace("Z", "+00:00")) == failed_at

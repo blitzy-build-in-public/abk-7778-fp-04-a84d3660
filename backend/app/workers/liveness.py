@@ -82,7 +82,11 @@ so the second pass repairs nothing and costs one query. The point of the second 
 is that this worker then needs no lifespan at all: a tick that ran before, or without,
 the lifespan's pass would otherwise classify hosts against a half-repaired interval
 set, and a test driving :func:`run` directly would depend on startup ordering it never
-asked for.
+asked for. The flag is set only once a tick that reconciled has committed, never before
+the repair: a transient failure on the first tick — the database still coming up at
+startup, say — raises once for the scheduler to record, and the next tick repairs
+again instead of leaving orphaned open intervals disagreeing with ``hosts.status`` for
+the life of the process.
 
 Why the down instant is backdated
 ---------------------------------
@@ -120,12 +124,17 @@ savepoint is taken only on the two paths that write, so a tick where nothing has
 silent costs no extra round trip. Inside the savepoint the host row is re-read under
 ``FOR UPDATE`` and the write is skipped when a report or another transition landed since
 the candidate SELECT, so a stale candidate can never open a down interval for a host that
-has just reported. A failure outside the per-host work — the candidate SELECT itself — is
-deliberately not swallowed, so the scheduler records it against the ``liveness`` job for
-``GET /api/v1/system/health`` and retries on the next tick (plan 0.7.4). This worker
-writes no progress file and no ``job_runs`` row: the durable record of what it decided is
-the interval ``uptime.mark_down`` writes and, on the down path, the synthetic alert
-instance ``alerting.host_down`` opens beside it (plan 0.7.4).
+has just reported. The host whose transition raised is recorded in
+``SweepReport.failed``, and :func:`run` raises :class:`LivenessError` once the transaction
+has committed, so the scheduler records the job's ``last_error`` for
+``GET /api/v1/system/health`` while every other host's transition from the same tick
+stays committed (plan 0.7.4, 0.14.2). A failure outside the per-host work — the
+candidate SELECT itself — is deliberately not swallowed either, so the scheduler records
+it against the ``liveness`` job for ``GET /api/v1/system/health`` and retries on the next
+tick (plan 0.7.4). This worker writes no progress file and no ``job_runs`` row: the
+durable record of what it decided is the interval ``uptime.mark_down`` writes and, on
+the down path, the synthetic alert instance ``alerting.host_down`` opens beside it
+(plan 0.7.4).
 """
 
 from __future__ import annotations
@@ -149,6 +158,7 @@ __all__ = [
     "DOWN_AFTER_INTERVALS",
     "INTERVAL_SECONDS",
     "MAX_CANDIDATES",
+    "LivenessError",
     "SweepReport",
     "reconcile",
     "run",
@@ -208,7 +218,9 @@ _CANDIDATE_SELECT = (
 # Whether this process has already reconciled the availability intervals it inherited
 # from the previous run. One reconcile per process is enough: repair is idempotent and
 # the transitions of every later tick keep the rows consistent (see the module
-# docstring, "Reconciliation on the first tick").
+# docstring, "Reconciliation on the first tick"). The flag is set only once a tick that
+# reconciled has committed, so a transient first-tick failure is retried on the next
+# tick rather than disabling reconciliation for the life of the process.
 _reconciled: bool = False
 
 
@@ -218,11 +230,14 @@ class SweepReport:
 
     Empty tuples mean the tick wrote nothing: a repeat at the same instant and a tick
     where no host has gone silent both report an empty result (plan 0.7.4: the sweep
-    acts only on a state change).
+    acts only on a state change). ``failed`` holds the host ids whose transition raised:
+    each such host keeps its previous status and an open interval untouched, and is
+    retried on the next tick.
     """
 
     degraded: tuple[str, ...] = ()
     down: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
 
 
 def _as_utc(moment: datetime) -> datetime:
@@ -283,9 +298,9 @@ async def _locked_host_state(
 def _log_skipped(host_id: str) -> None:
     """Log that the locked re-read found the host changed since the candidate read."""
     logger.info(
-        "liveness transition skipped: host_id=%s a report or another transition landed "
+        "liveness transition skipped: a report or another transition landed "
         "since the candidate read",
-        host_id,
+        extra={"host_id": host_id},
     )
 
 
@@ -305,7 +320,10 @@ async def reconcile(session: AsyncSession) -> None:
     """
     repairs = await uptime.reconcile_open_intervals(session)
     if repairs:
-        logger.info("liveness reconcile: repaired=%d interval(s)", repairs)
+        logger.info(
+            "liveness reconcile repaired open availability intervals",
+            extra={"repaired": repairs},
+        )
 
 
 async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepReport:
@@ -332,9 +350,11 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepR
     candidate SELECT moved ``last_report_at`` or the status, so the transition is
     skipped and logged instead of overwriting a decision taken on stale columns. A host
     whose write raises is rolled back alone, logged with the host id and the redacted
-    error, and left out of the returned report, while the rest of the fleet is still
-    classified. The candidate SELECT itself is not guarded — a failed read raises so
-    the scheduler records the job's ``last_error`` and retries on the next tick.
+    error, and recorded in ``SweepReport.failed``, while the rest of the fleet is still
+    classified; that host keeps its previous status and an open interval untouched and
+    is retried on the next tick. The candidate SELECT itself is not guarded — a failed
+    read raises so the scheduler records the job's ``last_error`` and retries on the
+    next tick.
     """
     moment = _reference_now(now)
     result = await session.execute(_CANDIDATE_SELECT)
@@ -342,7 +362,7 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepR
 
     degraded: list[str] = []
     down: list[str] = []
-    failures = 0
+    failed: list[str] = []
     for host in candidates:
         last_report = host.last_report_at
         if last_report is None:
@@ -395,11 +415,13 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepR
                 if taken:
                     down.append(host_id)
                     logger.info(
-                        "liveness transition: host_id=%s status=down age_seconds=%.3f "
-                        "interval_seconds=%s",
-                        host_id,
-                        age.total_seconds(),
-                        interval_seconds,
+                        "liveness transition: host marked down after silence",
+                        extra={
+                            "host_id": host_id,
+                            "status": HostStatus.down.value,
+                            "age_seconds": age.total_seconds(),
+                            "interval_seconds": interval_seconds,
+                        },
                     )
                 else:
                     _log_skipped(host_id)
@@ -423,35 +445,56 @@ async def sweep(session: AsyncSession, *, now: datetime | None = None) -> SweepR
                     _announce_degraded(host_id, since)
                     degraded.append(host_id)
                     logger.info(
-                        "liveness transition: host_id=%s status=degraded age_seconds=%.3f "
-                        "interval_seconds=%s",
-                        host_id,
-                        age.total_seconds(),
-                        interval_seconds,
+                        "liveness transition: host marked degraded after silence",
+                        extra={
+                            "host_id": host_id,
+                            "status": HostStatus.degraded.value,
+                            "age_seconds": age.total_seconds(),
+                            "interval_seconds": interval_seconds,
+                        },
                     )
                 else:
                     _log_skipped(host_id)
         except Exception as error:
-            failures += 1
+            failed.append(host_id)
             logger.warning(
-                "liveness transition failed: host_id=%s status=%s error=%s: %s",
-                host_id,
-                status_before,
-                type(error).__name__,
-                redact(str(error)),
+                "liveness transition failed: the host keeps its previous status "
+                "and is retried on the next tick",
+                extra={
+                    "host_id": host_id,
+                    "status": status_before,
+                    "error_type": type(error).__name__,
+                    "error": redact(str(error)),
+                },
             )
 
-    if not degraded and not down and not failures:
-        logger.debug("liveness sweep: no state change across %d reporting host(s)", len(candidates))
-    elif failures:
-        logger.warning(
-            "liveness sweep: degraded=%d down=%d failed=%d of %d reporting host(s)",
-            len(degraded),
-            len(down),
-            failures,
-            len(candidates),
+    if not degraded and not down and not failed:
+        logger.debug(
+            "liveness sweep: no state change",
+            extra={"reporting_hosts": len(candidates)},
         )
-    return SweepReport(degraded=tuple(degraded), down=tuple(down))
+    elif failed:
+        logger.warning(
+            "liveness sweep: some hosts could not be classified",
+            extra={
+                "degraded": len(degraded),
+                "down": len(down),
+                "failed": len(failed),
+                "reporting_hosts": len(candidates),
+            },
+        )
+    return SweepReport(degraded=tuple(degraded), down=tuple(down), failed=tuple(failed))
+
+
+class LivenessError(RuntimeError):
+    """At least one host's liveness transition failed during a tick.
+
+    :func:`sweep` never raises for one host: the savepoint isolates it and the rest of
+    the fleet is classified. :func:`run` raises this once the session has committed, so
+    the scheduler records the job's ``last_error`` and an operator sees the failure in
+    ``GET /api/v1/system/health`` instead of a job that reports itself healthy while a
+    silent host stays up.
+    """
 
 
 async def run(*, now: datetime | None = None) -> SweepReport:
@@ -460,28 +503,40 @@ async def run(*, now: datetime | None = None) -> SweepReport:
     Callable with no arguments, which is how ``app.workers.scheduler`` runs it. The
     tick opens exactly one session through :func:`app.db.session.session_scope` —
     the block a worker opens for itself, never the request dependency — reconciles the
-    inherited intervals on the first tick of the process, and hands the session to
-    :func:`sweep`. ``now`` is the clock a test injects; the scheduler passes nothing
-    and the wall clock answers. Exceptions propagate to the scheduler, which records
-    them against the ``liveness`` job and retries on the next tick.
+    inherited intervals until a tick that reconciled has committed, and hands the
+    session to :func:`sweep`. ``now`` is the clock a test injects; the scheduler passes
+    nothing and the wall clock answers. Exceptions propagate to the scheduler, which
+    records them against the ``liveness`` job and retries on the next tick.
 
     A tick that changed something logs one summary line naming the two counts, so an
     operator reading the log sees the tick's outcome without one line per host; a tick
-    that changed nothing logs nothing beyond :func:`sweep`'s own DEBUG line.
+    that changed nothing logs nothing beyond :func:`sweep`'s own DEBUG line. When
+    :func:`sweep` reports a host whose transition failed, this raises
+    :class:`LivenessError` — but only after the session block has exited and
+    committed, so the rest of the fleet's transitions from the same tick stay
+    committed while the scheduler records the failure and the next tick retries that
+    host.
     """
     global _reconciled
     moment = _reference_now(now)
+    reconciled_now = False
     async with session_scope() as session:
         if not _reconciled:
-            # Claimed before the call: a reconcile that raises must not be retried on
-            # every later tick of a process whose intervals are already unreachable.
-            _reconciled = True
             await reconcile(session)
+            reconciled_now = True
         report = await sweep(session, now=moment)
+    # Set only once the session has committed: a reconcile inside a tick whose
+    # transaction then rolled back has repaired nothing yet, so the next tick retries it.
+    if reconciled_now:
+        _reconciled = True
     if report.degraded or report.down:
         logger.info(
-            "liveness sweep: degraded=%d down=%d",
-            len(report.degraded),
-            len(report.down),
+            "liveness sweep changed host state",
+            extra={"degraded": len(report.degraded), "down": len(report.down)},
+        )
+    if report.failed:
+        raise LivenessError(
+            f"liveness sweep failed for {len(report.failed)} host(s); "
+            "the rest of the fleet was classified"
         )
     return report

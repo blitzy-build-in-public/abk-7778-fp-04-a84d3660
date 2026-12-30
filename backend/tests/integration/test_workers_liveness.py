@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -683,7 +684,7 @@ async def test_a_failed_transition_rolls_back_alone_and_the_next_host_still_tran
     report = await liveness.sweep(session, now=NOW)
     await session.commit()
 
-    assert report == SweepReport(degraded=(degraded_host.id,), down=())
+    assert report == SweepReport(degraded=(degraded_host.id,), down=(), failed=(failing.id,))
     assert await _host_status(session, degraded_host.id) == HostStatus.degraded.value
     assert await _host_status(session, failing.id) == HostStatus.up.value
     failing_events = await _events(session, failing.id)
@@ -713,10 +714,10 @@ async def test_a_failure_that_still_raised_from_the_tick_is_reported_and_retried
     original_mark_down = uptime.mark_down
     monkeypatch.setattr(uptime, "mark_down", _explode)
 
-    # One host's failure is contained, so the tick returns an empty report rather than
-    # raising; the host is still silent, so the next tick tries it again and succeeds
-    # once the failure is gone.
-    assert await liveness.sweep(session, now=NOW) == SweepReport()
+    # One host's failure is contained: the sweep itself raises nothing and records the
+    # host in ``SweepReport.failed``, so the host is still silent and the next tick tries
+    # it again and succeeds once the failure is gone.
+    assert await liveness.sweep(session, now=NOW) == SweepReport(failed=(host.id,))
     await session.commit()
     assert await _host_status(session, host.id) == HostStatus.up.value
     assert await _count(session, AlertInstance) == 0
@@ -726,6 +727,59 @@ async def test_a_failure_that_still_raised_from_the_tick_is_reported_and_retried
     await session.commit()
     assert await _host_status(session, host.id) == HostStatus.down.value
     assert await _count(session, AlertInstance) == 1
+
+
+async def test_run_raises_liveness_error_only_after_the_ticks_work_is_committed(
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = database.session
+    failing = await _host(session, "sim-host-a", last_report_at=NOW - timedelta(seconds=200))
+    await _open_up_interval(session, failing, NOW - timedelta(seconds=200))
+    degraded_host = await _host(session, "sim-host-b", last_report_at=NOW - timedelta(seconds=50))
+    await session.commit()
+
+    async def _explode(
+        inner: AsyncSession,
+        host_row: Host,
+        reason: str,
+        at: datetime | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        raise RuntimeError("the interval table is read-only")
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[AsyncSession]:
+        # The commit-on-exit session_scope of app.db.session, over this test's private
+        # schema so liveness.run() sees the rows the test inserted.
+        async with database.factory() as worker_session:
+            try:
+                yield worker_session
+                await worker_session.commit()
+            except BaseException:
+                await worker_session.rollback()
+                raise
+
+    monkeypatch.setattr(uptime, "mark_down", _explode)
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "_reconciled", False)
+
+    with pytest.raises(liveness.LivenessError) as exc_info:
+        await liveness.run(now=NOW)
+
+    assert str(exc_info.value) == (
+        "liveness sweep failed for 1 host(s); the rest of the fleet was classified"
+    )
+    # The raise happens after the tick's transaction committed, so the degraded host's
+    # classification from the same tick is durable while the host whose transition
+    # failed keeps its previous status, its open interval and a retry on the next tick.
+    assert liveness._reconciled is True
+    assert await _host_status(session, degraded_host.id) == HostStatus.degraded.value
+    assert await _host_status(session, failing.id) == HostStatus.up.value
+    assert [(event.status, event.ended_at) for event in await _events(session, failing.id)] == [
+        ("up", None)
+    ]
 
 
 # ---------------------------------------------------------------------- reconciliation

@@ -442,6 +442,55 @@ async def test_an_open_alert_instance_and_an_open_availability_interval_survive(
     assert closed_interval not in set((await session.scalars(sa.select(HostStatusEvent.id))).all())
 
 
+async def test_an_interval_that_started_before_the_cutoff_and_closed_inside_it_survives(
+    database: _Database,
+) -> None:
+    """The 400-day window keys on ``ended_at``, so a recently closed long-lived interval stays.
+
+    Plan 0.4.6 derives available time from the intervals overlapping the report's window, and
+    ``uptime.mark_up`` keeps one ``up`` interval open across a whole uptime stretch: a host up
+    for more than 400 days holds an interval whose ``started_at`` precedes the cutoff until a
+    downtime closes it. Keying the prune on ``started_at`` deleted that span the hour after it
+    closed and the SLA report then read the retained window as downtime.
+    """
+    session = database.session
+    host_id = database.host_id
+    long_lived = await _insert(
+        session,
+        HostStatusEvent,
+        host_id=host_id,
+        status="up",
+        started_at=NOW - timedelta(days=500),
+        ended_at=NOW - _INSIDE_400,
+    )
+    expired = await _insert(
+        session,
+        HostStatusEvent,
+        host_id=host_id,
+        status="down",
+        started_at=NOW - timedelta(days=500),
+        ended_at=NOW - _PAST_400,
+    )
+    open_interval = await _insert(
+        session,
+        HostStatusEvent,
+        host_id=host_id,
+        status="up",
+        started_at=NOW - timedelta(days=500),
+        ended_at=None,
+    )
+    await session.commit()
+
+    results = {result.table: result for result in await enforce(session, now=NOW)}
+
+    assert results["host_status_events"].deleted == 1
+    assert set((await session.scalars(sa.select(HostStatusEvent.id))).all()) == {
+        long_lived,
+        open_interval,
+    }
+    assert expired not in set((await session.scalars(sa.select(HostStatusEvent.id))).all())
+
+
 async def test_retention_keeps_every_rollback_target_rollback_target_reads(
     database: _Database,
 ) -> None:
@@ -963,3 +1012,95 @@ async def test_an_expired_log_partition_is_dropped_whole_and_sources_survive(
     assert await _partitions(session) == ["log_entries_20260504"]
     assert await _count(session, LogSource) == 1
     assert await _count(session, LogEntry) == 1
+
+
+# ------------------------------------------------- a refused job_runs write during a tick
+
+
+async def test_a_refused_job_runs_row_fails_its_table_and_leaves_the_rest_pruned(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bookkeeping failure is contained: it fails its own table and stops nothing else.
+
+    The trigger refuses the ``retention:alert_events`` progress row, so the write fails
+    after that table's ``DELETE`` has run. The guarded bookkeeping rolls the session back
+    — undoing the delete with the refused row, so the stale rows survive for the next
+    hourly tick to retry — reports the table ``failed`` with the bookkeeping failure's
+    text, and the loop goes on to prune the tables after it.
+    """
+    session = database.session
+    host_id = database.host_id
+    instance_id = await _insert(
+        session,
+        AlertInstance,
+        host_id=host_id,
+        rule_id=database.rule_id,
+        severity="warning",
+        state="resolved",
+        started_at=NOW - _PAST_400,
+        resolved_at=NOW - _INSIDE_400,
+    )
+    await session.execute(
+        sa.insert(AlertEvent),
+        [
+            {
+                "instance_id": instance_id,
+                "event_type": "firing",
+                "created_at": NOW - _PAST_400,
+            }
+        ],
+    )
+    # ``host_actions`` is the sixth window after ``alert_events``, so its prune shows the
+    # loop kept going after the refused bookkeeping write.
+    await session.execute(
+        sa.insert(HostAction),
+        [
+            {
+                "host_id": host_id,
+                "user_id": database.user_id,
+                "action": "docker.restart",
+                "args_digest": "c" * 64,
+                "args_summary": "container=web",
+                "result": "ok",
+                "started_at": NOW - _PAST_180,
+            }
+        ],
+    )
+    await session.execute(
+        sa.text(
+            "CREATE FUNCTION refuse_retention_progress_row() RETURNS trigger AS $$ "
+            "BEGIN RAISE EXCEPTION 'refusing the retention progress row for %', NEW.job; "
+            "END $$ LANGUAGE plpgsql"
+        )
+    )
+    await session.execute(
+        sa.text(
+            "CREATE TRIGGER refuse_retention_alert_events_row BEFORE INSERT ON job_runs "
+            "FOR EACH ROW WHEN (NEW.job = 'retention:alert_events') "
+            "EXECUTE FUNCTION refuse_retention_progress_row()"
+        )
+    )
+    await session.commit()
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[AsyncSession]:
+        yield session
+
+    monkeypatch.setattr(retention, "session_scope", _scope)
+    with pytest.raises(retention.RetentionError) as caught:
+        await run(now=NOW)
+
+    message = str(caught.value)
+    assert message.startswith("retention failed for alert_events: ")
+    assert "refusing the retention progress row for retention:alert_events" in message
+    # The prune that was rolled back left the stale row in place for the next tick.
+    assert await _count(session, AlertEvent) == 1
+    assert await _count(session, HostAction) == 0
+    recorded = await session.scalar(
+        sa.select(JobRun.result).where(
+            JobRun.job == "retention:host_actions",
+            JobRun.run_key == f"retention:host_actions:{NOW:%Y-%m-%dT%H}",
+        )
+    )
+    assert recorded is not None
+    assert recorded.startswith("removed=1 ")

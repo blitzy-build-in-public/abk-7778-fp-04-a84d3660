@@ -51,14 +51,42 @@ The two savepoints, and the evaluator seam
 Evaluation and discovery each run inside their own savepoint. A defect in either costs
 that report's evaluation or discovery and never the accepted report itself (plan 0.4.6);
 the exception is caught outside the ``async with session.begin_nested()`` block so it
-leaves the block — which is what rolls the savepoint back — before it is logged through
-``app.settings.redact`` and swallowed. The evaluator is
+leaves the block — which is what rolls the savepoint back — before it is recorded and
+swallowed. The evaluator is
 :func:`app.services.alerting.evaluate_report`, resolved through
 :func:`importlib.import_module` on each call rather than imported here: ``ingest`` has to
 import and run before that module lands, and resolving it outside the savepoint's
 ``except`` keeps a missing module a loud ``ModuleNotFoundError`` rather than a per-report
-warning that would hide the defect. :func:`set_evaluator` installs a test's own callable,
-and :func:`reset_ingest_state` clears both the window and the hook.
+record that would hide the defect. :func:`set_evaluator` installs a test's own callable,
+and :func:`reset_ingest_state` clears the window, the hook and both stage records.
+
+A failed savepoint is recorded once a burst and stays visible
+-------------------------------------------------------------
+Swallowing the failure keeps the report accepted, but a systematic defect would otherwise
+freeze breach counts and the discovered-service inventory while ingest still answers
+``202`` and ``GET /api/v1/system/health`` stays green (plan 0.14.2). Each stage therefore
+records its failure three ways, all carrying the same redacted, bounded text
+(:func:`_stage_error_text`):
+
+* one ``ERROR`` record naming the job and carrying ``host_id`` and ``sequence`` as
+  structured fields beside the message (plan 0.14.1);
+* one ``job_runs`` row per burst — ``job`` is :data:`JOB_INGEST_EVALUATION` or
+  :data:`JOB_INGEST_DISCOVERY`, matching the job name the health report publishes, and
+  ``run_key`` is ``<host_id>:<UTC minute>`` — inserted in its own savepoint and its own
+  ``try`` so a bookkeeping write that cannot land logs one redacted warning and never
+  fails the accepted report;
+* a :class:`StageFailure` in :func:`failure_report`, which
+  :func:`app.workers.scheduler.status` maps onto a ``WorkerStatus`` so a failing stage
+  turns the ``workers`` component of both health endpoints ``ok=false``.
+
+A burst is a :data:`STAGE_FAILURE_INTERVAL_SECONDS` window anchored at that stage's last
+recorded failure: the first failure in the window logs and writes, and every further
+failure inside it does neither — one line and one row per stage per minute instead of one
+per report at fleet cadence. The stage reports itself failing until
+:data:`STAGE_FAILURE_VISIBILITY_SECONDS` have passed since its last failure of any kind; a
+successful report moves ``last_run_at`` but does not clear a fresh failure, so one failing
+host cannot be masked by its neighbours' successful reports, and the failure decays on its
+own.
 """
 
 from __future__ import annotations
@@ -66,12 +94,14 @@ from __future__ import annotations
 import importlib
 import logging
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol, cast
 
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Host, HostStatus
+from app.db.models import Host, HostStatus, JobRun
 from app.influx.client import build_points, get_influx
 from app.schemas.agent import AgentReport, ReportAck
 from app.schemas.common import AppError, ErrorCode
@@ -81,9 +111,16 @@ from app.settings import redact
 
 __all__ = [
     "ADMIN_OWNED_STATUSES",
+    "JOB_INGEST_DISCOVERY",
+    "JOB_INGEST_EVALUATION",
+    "MAX_STAGE_ERROR_CHARS",
     "MAX_TRACKED_HOSTS",
     "RECENT_SEQUENCES_PER_HOST",
+    "STAGE_FAILURE_INTERVAL_SECONDS",
+    "STAGE_FAILURE_VISIBILITY_SECONDS",
     "Evaluator",
+    "StageFailure",
+    "failure_report",
     "ingest_report",
     "reset_ingest_state",
     "set_evaluator",
@@ -126,6 +163,36 @@ ADMIN_OWNED_STATUSES: Final[frozenset[str]] = frozenset(
     {HostStatus.auth_failed.value, HostStatus.disabled.value}
 )
 
+# The two ingest stage names: the ``job`` value of the stage's ``job_runs`` row and the
+# ``jobs[].job`` entry the health report publishes, so an operator correlates the durable
+# failure record with the health report by the same name (plan 0.7.4, 0.14.2).
+JOB_INGEST_EVALUATION: Final[str] = "ingest_evaluation"
+JOB_INGEST_DISCOVERY: Final[str] = "ingest_discovery"
+
+# How long one recorded failure silences the next failures of the same stage. A systematic
+# defect fails on every report, and the 200-host fleet (plan 0.3.3) sends hundreds of
+# reports a minute: without a window that is hundreds of ERROR records and hundreds of
+# ``job_runs`` rows a minute, which is what an operator cannot read. Sixty seconds bounds
+# the line and the row to one per stage per minute while still showing a new defect within
+# a minute of it starting.
+STAGE_FAILURE_INTERVAL_SECONDS: Final[float] = 60.0
+
+# How long a stage keeps reporting itself failing after its last failure of any kind. Three
+# minutes spans several report intervals and several health polls, so an operator — and the
+# dashboard — has time to see the failure, while a one-off failure decays on its own
+# instead of holding the workers component red until someone intervenes. A successful
+# report does not clear it: one host's ingest defect must not be hidden by the rest of the
+# fleet succeeding.
+STAGE_FAILURE_VISIBILITY_SECONDS: Final[float] = 180.0
+
+# How long the redacted failure text may be wherever a stage publishes it — the log
+# record, ``job_runs.result`` and the health body. The same 300 characters the scheduler
+# bounds every job's ``last_error`` to (``app.workers.scheduler.MAX_ERROR_CHARS``), so one
+# stage's text cannot make a health answer larger than any loop's.
+MAX_STAGE_ERROR_CHARS: Final[int] = 300
+
+_ELLIPSIS: Final[str] = "\u2026"
+
 # The process-local dedupe window: host id -> the sequences claimed for evaluation, in
 # insertion order so the oldest sequence of a host — and the oldest host — is evicted
 # first.
@@ -134,6 +201,101 @@ _recent_sequences: OrderedDict[str, OrderedDict[int, None]] = OrderedDict()
 # A test's evaluator, standing in for app.services.alerting.evaluate_report. ``None``
 # means resolve the production one.
 _evaluator: Evaluator | None = None
+
+
+@dataclass(frozen=True)
+class StageFailure:
+    """One ingest stage's failure state, as the health report publishes it.
+
+    ``job`` is :data:`JOB_INGEST_EVALUATION` or :data:`JOB_INGEST_DISCOVERY`;
+    ``last_run_at`` is the last report that stage completed successfully and stays
+    ``None`` until one does; ``last_error`` is the redacted, bounded failure text while
+    the stage is failing and ``None`` once the visibility window has passed with no
+    further failure.
+    """
+
+    job: str
+    last_run_at: datetime | None
+    last_error: str | None
+
+
+class _StageState:
+    """The process-local failure record one ingest stage keeps.
+
+    Three timestamps answer the three questions the record exists for: ``last_failure_at``
+    anchors the visibility window :meth:`report` decides on, ``last_recorded_at`` anchors
+    the burst window :meth:`failed` decides on, and ``last_success_at`` is the
+    ``last_run_at`` the health report publishes. Nothing here is durable: the durable copy
+    of a burst is its ``job_runs`` row, and a restart starts every stage healthy until it
+    fails again.
+    """
+
+    def __init__(self, job: str) -> None:
+        self.job = job
+        self.last_failure_at: datetime | None = None
+        self.last_recorded_at: datetime | None = None
+        self.last_success_at: datetime | None = None
+        self.last_error: str | None = None
+
+    def failed(self, moment: datetime, text: str) -> bool:
+        """Record a failure at ``moment``; return whether it opens a new burst.
+
+        ``text`` replaces the kept error whichever failure produced it — the latest
+        failure is the one an operator acts on — but only a failure
+        :data:`STAGE_FAILURE_INTERVAL_SECONDS` after the last recorded one opens a new
+        burst, so the caller logs and writes for that failure alone.
+        """
+        self.last_failure_at = moment
+        self.last_error = text
+        if self.last_recorded_at is not None:
+            elapsed = (moment - self.last_recorded_at).total_seconds()
+            if elapsed < STAGE_FAILURE_INTERVAL_SECONDS:
+                return False
+        self.last_recorded_at = moment
+        return True
+
+    def succeeded(self, moment: datetime) -> None:
+        """Record a successful run at ``moment``, moving ``last_run_at`` only.
+
+        A success never clears a failure: a stage whose savepoint is broken fails on the
+        one report that breaks it while every other host succeeds, so clearing on success
+        would hide exactly the defect this record exists to show. The failure decays when
+        :data:`STAGE_FAILURE_VISIBILITY_SECONDS` pass instead.
+        """
+        self.last_success_at = moment
+
+    def report(self, moment: datetime) -> StageFailure:
+        """Return this stage's health record as of ``moment``.
+
+        ``last_error`` is published while ``moment`` is still inside
+        :data:`STAGE_FAILURE_VISIBILITY_SECONDS` of the last failure and ``None`` after it,
+        so the workers component returns to ``ok`` on its own once the stage has stopped
+        failing.
+        """
+        failing = (
+            self.last_failure_at is not None
+            and (moment - self.last_failure_at).total_seconds() < STAGE_FAILURE_VISIBILITY_SECONDS
+        )
+        return StageFailure(
+            job=self.job,
+            last_run_at=self.last_success_at,
+            last_error=self.last_error if failing else None,
+        )
+
+    def reset(self) -> None:
+        """Forget every outcome, so the stage reports healthy and never ran."""
+        self.last_failure_at = None
+        self.last_recorded_at = None
+        self.last_success_at = None
+        self.last_error = None
+
+
+# The two stage records, in the order the health report publishes them: evaluation first,
+# then discovery — the order ingest runs them in.
+_STAGE_STATES: dict[str, _StageState] = {
+    JOB_INGEST_EVALUATION: _StageState(JOB_INGEST_EVALUATION),
+    JOB_INGEST_DISCOVERY: _StageState(JOB_INGEST_DISCOVERY),
+}
 
 
 class Evaluator(Protocol):
@@ -170,14 +332,30 @@ def set_evaluator(evaluator: Evaluator | None) -> None:
 
 
 def reset_ingest_state() -> None:
-    """Clear the dedupe window and any installed evaluator, for tests.
+    """Clear the dedupe window, any installed evaluator and both stage records, for tests.
 
-    Not a production operation: a restart clears both, and a report the window no longer
-    holds is treated as new rather than lost.
+    Not a production operation: a restart clears them all, and a report the window no
+    longer holds is treated as new rather than lost.
     """
     global _evaluator
     _recent_sequences.clear()
     _evaluator = None
+    for state in _STAGE_STATES.values():
+        state.reset()
+
+
+def failure_report(*, now: datetime | None = None) -> tuple[StageFailure, ...]:
+    """Return both ingest stages' failure records, evaluation first then discovery.
+
+    :func:`app.workers.scheduler.status` maps these onto ``WorkerStatus`` entries, so a
+    swallowed savepoint failure turns the ``workers`` component of ``GET /healthz`` and
+    ``GET /api/v1/system/health`` false with the stage's job name and redacted text
+    (plan 0.14.2). ``now`` is normalised the way a report's receipt time is — a naive
+    value is read as UTC and ``None`` means now — so a caller cannot place the visibility
+    window hours away from the moment it meant.
+    """
+    moment = _receipt_moment(now)
+    return tuple(state.report(moment) for state in _STAGE_STATES.values())
 
 
 async def ingest_report(
@@ -274,21 +452,29 @@ async def ingest_report(
     )
     # The agent's own buffer lost these reports (plan 0.4.2). An observation rather than
     # an operator action, so it is logged and writes no ``host_actions`` row — plan 0.4.3
-    # audits actions, and a log line is where a dropped sample belongs.
+    # audits actions, and a log line is where a dropped sample belongs. The host and the
+    # sequence ride as structured fields (plan 0.14.1): the collector filters on
+    # ``host_id`` and ``sequence`` without parsing the message.
     if report.spool_dropped > 0:
         logger.warning(
-            "agent spool dropped %d report(s): host_id=%s sequence=%s",
+            "agent spool dropped %d report(s)",
             report.spool_dropped,
-            host_id,
-            report.sequence,
+            extra={"host_id": host_id, "sequence": report.sequence},
         )
-    logger.info(
-        "agent report ingested: host_id=%s sequence=%s duplicate=%s points=%d spool_dropped=%d",
-        host_id,
-        report.sequence,
-        duplicate,
-        len(points),
-        report.spool_dropped,
+    # One outcome record per accepted report, at DEBUG: the 200-host fleet (plan 0.3.3)
+    # sends hundreds of reports a minute, and at INFO those records would bury the
+    # WARN/ERROR records an operator reads a log for. The identifiers and the outcome ride
+    # as structured fields (plan 0.14.1), so a collector filters on them without parsing
+    # the message.
+    logger.debug(
+        "agent report ingested",
+        extra={
+            "host_id": host_id,
+            "sequence": report.sequence,
+            "duplicate": duplicate,
+            "points": len(points),
+            "spool_dropped": report.spool_dropped,
+        },
     )
     return ReportAck(accepted=True, duplicate=duplicate)
 
@@ -378,6 +564,86 @@ def _resolve_evaluator() -> Evaluator:
     return cast(Evaluator, module.evaluate_report)
 
 
+def _stage_error_text(error: BaseException) -> str:
+    """Return ``error`` as one redacted, bounded line for the log, ``job_runs`` and health.
+
+    The exception class is kept because it is what an operator acts on, the message goes
+    through :func:`app.settings.redact` because a driver error can name a DSN carrying the
+    database password and an HTTP client error can name a webhook URL, and the whole line
+    is cut to :data:`MAX_STAGE_ERROR_CHARS` with a trailing ellipsis because it reaches a
+    health response body — the same rule :func:`app.workers.scheduler._failure_text`
+    applies to every loop's ``last_error``.
+    """
+    detail = redact(str(error)).strip()
+    text = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
+    if len(text) <= MAX_STAGE_ERROR_CHARS:
+        return text
+    return text[: MAX_STAGE_ERROR_CHARS - 1] + _ELLIPSIS
+
+
+async def _record_stage_failure(
+    session: AsyncSession,
+    *,
+    job: str,
+    summary: str,
+    host_id: str,
+    sequence: int,
+    error: BaseException,
+    now: datetime,
+) -> None:
+    """Record one ingest stage's failure for the log, ``job_runs`` and the health report.
+
+    One shared path for evaluation and discovery, so both stages record a failure the same
+    way (plan 0.14.1, 0.14.2). A failure inside the stage's burst window — less than
+    :data:`STAGE_FAILURE_INTERVAL_SECONDS` since the last recorded one — logs nothing and
+    writes no row: the burst already logged its ``ERROR`` record and wrote its
+    ``job_runs`` row, and repeating them hundreds of times a minute is what buries the
+    records an operator reads. A failure that opens a burst logs one ``ERROR`` record
+    naming the job with ``host_id`` and ``sequence`` as structured fields, then inserts
+    one ``job_runs`` row whose unique ``(job, run_key)`` pair makes a repeated insert a
+    no-op.
+
+    The insert runs in its own savepoint and its own ``try``: a bookkeeping write that
+    cannot land must never fail the accepted report, and when it fails one redacted
+    warning says so with the job and host as structured fields. The text is redacted and
+    bounded by :func:`_stage_error_text` before it reaches any of the three.
+    """
+    text = _stage_error_text(error)
+    if not _STAGE_STATES[job].failed(now, text):
+        return
+    logger.error(
+        "%s: %s",
+        summary,
+        text,
+        extra={"job": job, "host_id": host_id, "sequence": sequence},
+    )
+    # A ULID host id is 26 characters and the minute stamp 17, so the key is at most 44
+    # characters — well inside ``job_runs.run_key``'s 128. One key per host per UTC minute
+    # is the durable half of the burst bound: two failures of one host inside one minute
+    # name the same row, and the unique key makes the second insert a no-op.
+    run_key = f"{host_id}:{now.strftime('%Y-%m-%dT%H:%MZ')}"
+    try:
+        async with session.begin_nested():
+            await session.execute(
+                pg_insert(JobRun)
+                .values(
+                    job=job,
+                    run_key=run_key,
+                    started_at=now,
+                    finished_at=now,
+                    result=f"failed: {text}",
+                )
+                .on_conflict_do_nothing(index_elements=["job", "run_key"])
+            )
+    except Exception as write_error:
+        logger.warning(
+            "ingest stage %s failure record could not be written: %s",
+            job,
+            _stage_error_text(write_error),
+            extra={"job": job, "host_id": host_id},
+        )
+
+
 async def _run_evaluation(
     evaluator: Evaluator,
     host: Host,
@@ -390,9 +656,11 @@ async def _run_evaluation(
 
     The exception is caught outside the ``async with`` block because the savepoint rolls
     back only when the error leaves it: catching inside would keep whatever half-written
-    alert rows the evaluator had made. The failure is logged with its text redacted and
-    swallowed, so a defect here costs that report's evaluation and never the report
-    itself — the samples still land and the agent still gets its ack (plan 0.4.6).
+    alert rows the evaluator had made. The failure is recorded through
+    :func:`_record_stage_failure` — one ``ERROR`` record and one ``job_runs`` row per
+    burst, and the stage reported failing in health — so a defect here costs that report's
+    evaluation and never the report itself, and stays visible while it lasts (plan 0.4.6,
+    0.14.2). A savepoint that commits moves the stage's ``last_run_at``.
     """
     host_id = host.id
     sequence = report.sequence
@@ -400,12 +668,17 @@ async def _run_evaluation(
         async with session.begin_nested():
             await evaluator(host, report, session=session, now=now)
     except Exception as error:
-        logger.warning(
-            "alert evaluation failed: host_id=%s sequence=%s error=%s",
-            host_id,
-            sequence,
-            redact(f"{type(error).__name__}: {error}").strip(),
+        await _record_stage_failure(
+            session,
+            job=JOB_INGEST_EVALUATION,
+            summary="alert evaluation failed",
+            host_id=host_id,
+            sequence=sequence,
+            error=error,
+            now=now,
         )
+    else:
+        _STAGE_STATES[JOB_INGEST_EVALUATION].succeeded(now)
 
 
 async def _run_discovery(
@@ -419,9 +692,10 @@ async def _run_discovery(
 
     :func:`app.services.discovery.apply_inventory` lets a database error propagate so a
     half-written transition cannot disagree with the service row; rolling back to this
-    savepoint is what makes that safe for ingest, and the failure is logged redacted and
-    swallowed so discovery costs that report's services and never the accepted report
-    (plan 0.4.6, and the contract stated in the discovery module's docstring).
+    savepoint is what makes that safe for ingest. The failure is recorded through
+    :func:`_record_stage_failure` — the path evaluation takes too — so discovery costs
+    that report's services and never the accepted report, and a systematic defect is
+    visible in ``job_runs`` and in health (plan 0.4.6, 0.14.2).
     """
     host_id = host.id
     sequence = report.sequence
@@ -431,12 +705,17 @@ async def _run_discovery(
                 session, host, report.inventory, report.services, now=now
             )
     except Exception as error:
-        logger.warning(
-            "service discovery failed: host_id=%s sequence=%s error=%s",
-            host_id,
-            sequence,
-            redact(f"{type(error).__name__}: {error}").strip(),
+        await _record_stage_failure(
+            session,
+            job=JOB_INGEST_DISCOVERY,
+            summary="service discovery failed",
+            host_id=host_id,
+            sequence=sequence,
+            error=error,
+            now=now,
         )
+    else:
+        _STAGE_STATES[JOB_INGEST_DISCOVERY].succeeded(now)
 
 
 def _apply_host_updates(host: Host, report: AgentReport, moment: datetime) -> None:

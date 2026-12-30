@@ -45,8 +45,11 @@ the handshake, so a ticket a viewer was allowed to mint is refused ``4403`` befo
 socket is accepted. The ticket is deliberately **not** bound to the deployment id:
 ``app.schemas.auth.TicketRequest`` allows no parameters for the ``stream`` resource, so
 no valid ticket can carry a deployment digest and a params-bound consume would refuse
-every real ticket. The deployment id is resolved against the database after the accept
-instead, and an id that names no row closes the accepted socket with ``4404``.
+every real ticket. The id is bounded to the signed 64-bit range ``deployments.id`` holds,
+so a value outside it fails FastAPI's path validation before the handler runs and the
+socket is closed ``1008`` before the accept — uvicorn answers that handshake ``403``, as it
+already does for a non-numeric id. An in-range id is resolved against the database after
+the accept instead, and one that names no row closes the accepted socket with ``4404``.
 
 The socket relays ``app.services.deployments.stream`` unchanged: frames in the
 ``DeploymentStreamFrame`` shapes plan 0.7.3 fixes (``output`` with ``line`` and
@@ -91,13 +94,16 @@ service's own page bound applies.
 
 Errors
 ------
-Every failure is an :class:`app.schemas.common.AppError` and none is a
+Every failure a handler raises is an :class:`app.schemas.common.AppError` and none is a
 :class:`fastapi.HTTPException`: ``not_found`` at ``404`` for a host, a target or a
 deployment id that names no row, ``validation_error`` at ``422`` for a ``status`` filter
 outside the vocabulary, ``invalid_range`` at ``422`` for an unparseable or inverted
 window, and whatever ``app.services.deployments`` raises — ``conflict`` at ``409`` for a
 rollback with no previous revision, ``agent_offline`` at ``503`` for a host whose agent
-has no control channel — passes through unchanged. ``POST /api/v1/deployments`` and
+has no control channel — passes through unchanged. FastAPI's own path validation is the
+one refusal no handler sees: a deployment id outside the signed 64-bit range the column
+holds answers ``422 validation_error`` over HTTP, and closes the progress socket ``1008``
+before the accept. ``POST /api/v1/deployments`` and
 ``POST /api/v1/deployments/{id}/rollback`` carry the plan's 30-host-actions-per-minute
 limit per user and answer ``429`` before any row is read. Roles are enforced only by the
 dependencies of ``app.api.deps``; no handler inspects a role.
@@ -113,7 +119,7 @@ from contextlib import aclosing
 from datetime import UTC, datetime
 from typing import Annotated, Any, Final, cast
 
-from fastapi import APIRouter, Depends, Query, WebSocket
+from fastapi import APIRouter, Depends, Path, Query, WebSocket
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.websockets import WebSocketDisconnect
@@ -156,6 +162,10 @@ router = APIRouter(tags=["deployments"])
 # CHECK constraint mirrors, so a status filter nothing can match is refused before the query.
 _ALLOWED_STATUSES: Final[frozenset[str]] = frozenset(member.value for member in DeploymentStatus)
 
+# The largest id ``deployments.id`` can hold: the column is a signed 64-bit bigint, and a
+# larger number cannot be bound for a comparison without a driver error.
+_MAX_DEPLOYMENT_ID: Final[int] = (1 << 63) - 1
+
 # Browser socket close codes. ``1000`` is the normal close after the terminal status frame,
 # ``1011`` an unexpected failure the client cannot act on, and ``4404`` an accepted socket
 # whose deployment id names no row — outside the WebSocket range, like the ``4401``/``4403``
@@ -179,8 +189,8 @@ _ERROR_DESCRIPTIONS: Final[dict[int, str]] = {
     404: "The id names no row: the host, the deployment target or the deployment does not exist.",
     409: "The deployment has no recorded previous revision to roll back to.",
     422: (
-        "A query parameter or the request body failed validation. The uniform error "
-        "envelope carries the detail in `details`."
+        "A path parameter, a query parameter or the request body failed validation. The "
+        "uniform error envelope carries the detail in `details`."
     ),
     429: (
         f"The limit of {HOST_ACTION_LIMIT[0]} host actions per "
@@ -553,7 +563,7 @@ async def create_deployment(
     responses=_error_responses(404, 409, 422, 429, 503),
 )
 async def rollback_deployment(
-    id: int,
+    id: Annotated[int, Path(ge=1, le=_MAX_DEPLOYMENT_ID)],
     session: SessionDep,
     user: OperatorDep,
     body: RollbackRequest | None = None,
@@ -571,7 +581,10 @@ async def rollback_deployment(
     The rollback is a new ``deployments`` row with ``kind='rollback'``; the deployment it
     reverses is never rewritten, and the id answered is the new row's (plan 0.7.2). A
     deployment that has no recorded previous revision is the service's ``409 conflict``,
-    and an offline agent its ``503 agent_offline``.
+    and an offline agent its ``503 agent_offline``. The path id is bounded to the signed
+    64-bit range ``deployments.id`` holds, so a larger number is refused ``422`` by
+    FastAPI before this handler runs, while an in-range id that names no row is the
+    ``404 not_found`` above.
 
     The rate limit is the dependency and not a check in this body: thirty host actions a
     minute per user (plan 0.7.3), refused ``429`` with ``Retry-After`` before any row is
@@ -596,7 +609,7 @@ async def rollback_deployment(
 @router.websocket("/deployments/{id}/stream")
 async def stream_deployment(
     websocket: WebSocket,
-    id: int,
+    id: Annotated[int, Path(ge=1, le=_MAX_DEPLOYMENT_ID)],
     _ticket: Annotated[
         Ticket,
         Depends(ticket_dependency(TicketResource.stream, required_role="operator")),
@@ -612,9 +625,12 @@ async def stream_deployment(
     No ``params_builder`` is passed to :func:`app.api.deps.ticket_dependency`, deliberately:
     ``app.schemas.auth.TicketRequest`` allows no parameters for the ``stream`` resource and
     ``POST /api/v1/stream/tickets`` refuses them, so no valid ticket can carry a
-    deployment digest and a params-bound consume would refuse every real ticket. The id is
-    resolved after the accept instead, and one that names no deployment closes the accepted
-    socket with ``4404``.
+    deployment digest and a params-bound consume would refuse every real ticket. The path
+    id is bounded to the signed 64-bit range ``deployments.id`` holds, so a value outside
+    it — like a non-numeric one — fails FastAPI's path validation and closes the socket
+    ``1008`` before the accept, never reaching this handler. An in-range id is resolved
+    after the accept instead, and one that names no deployment closes the accepted socket
+    with ``4404``.
 
     Frames come from ``app.services.deployments.stream`` over the session opened around
     this relay, and that session carries only the deployment lookup and the service's
@@ -654,5 +670,12 @@ async def stream_deployment(
             _CLOSE_DEPLOYMENT_NOT_FOUND if error.code is ErrorCode.not_found else _CLOSE_UNEXPECTED
         )
         if close_code == _CLOSE_UNEXPECTED:
-            logger.warning("deployment stream %s could not continue: %s", id, error.code.value)
+            # The id and the code ride as structured fields beside the readable message, so
+            # a collector filters on them without parsing prose (plan 0.14.1).
+            logger.warning(
+                "deployment stream %s could not continue: %s",
+                id,
+                error.code.value,
+                extra={"deployment_id": id, "error_code": str(error.code)},
+            )
     await _close_quietly(websocket, close_code)

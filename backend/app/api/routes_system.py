@@ -36,19 +36,20 @@ The decisions a reader would otherwise reasonably take the other way:
   module to mount it, so importing ``app.main`` back would close a cycle at import time.
   Both endpoints build the same five components from the same probes — the database check,
   the InfluxDB ping plus bootstrap state, the agent registry's connection count, the job
-  outcomes :func:`app.workers.scheduler.status` reports for the eight scheduled loops and
-  the ``notifications`` dispatcher job, and the dashboard bundle directory — resolved
+  outcomes :func:`app.workers.scheduler.status` reports for the eight scheduled loops, the
+  two ingest stages (``ingest_evaluation`` and ``ingest_discovery``) and the
+  ``notifications`` dispatcher job, and the dashboard bundle directory — resolved
   through :func:`app.static_bundle.find_bundle_root` over the same two candidates the SPA
   catch-all searches, so both endpoints report the bundle the SPA is actually served
   from. The readiness
   rule is ``/healthz``'s alone: it needs no sign-in and answers ``503`` when PostgreSQL is
-  unreachable because it gates the container. This endpoint never answers ``503``; when it
+  unreachable because it gates the container. Its handler never answers ``503``; when it
   is reached and its own database probe finds the store unreachable it answers ``200`` with
   ``database.ok = False``, so the dashboard renders that component's state instead of an
   error page. A PostgreSQL outage that stops the caller's user row from being read never
   reaches the handler — the authentication dependency
-  (:func:`app.api.deps.get_current_user`) fails first and the request answers ``500`` with
-  the uniform error envelope's ``internal_error``.
+  (:func:`app.api.deps.get_current_user`) fails first and the request answers ``503`` with
+  the uniform error envelope's ``storage_unavailable``.
 * **The stream socket sends no application-level ping frame.** The 25-second heartbeat of
   plan 0.7.3 is the ASGI server's protocol-level ping, which uvicorn sends without this
   handler doing anything; ``SERVER_PING_INTERVAL_SECONDS`` bounds only the writer's idle
@@ -227,22 +228,23 @@ async def system_health(_user: ViewerDep) -> HealthReport:
     This is the report ``GET /healthz`` builds, for a signed-in caller: the same five
     components from the same probes, assembled without importing ``app.main``. The
     readiness rule belongs to ``/healthz`` alone — it needs no sign-in and answers ``503``
-    when PostgreSQL is unreachable, which is what fails the container's healthcheck. This
-    endpoint never answers ``503``: when it is reached and its own database probe reports
+    when PostgreSQL is unreachable, which is what fails the container's healthcheck. The
+    handler itself never answers ``503``: when it is reached and its own database probe reports
     the store unreachable it answers ``200`` with ``database.ok = False``, so the dashboard
     renders that component's state instead of an error page. A PostgreSQL outage that stops
     the caller's user row from being read never reaches this handler, because the
-    authentication dependency fails first and the request answers ``500`` with the uniform
-    error envelope's ``internal_error``.
+    authentication dependency fails first and the request answers ``503`` with the uniform
+    error envelope's ``storage_unavailable``.
 
     The two store probes are independent and each bounded at two seconds, so they run
     together: one stalled store costs the answer two seconds rather than four. The worker
     component is ``ok`` only when no job's ``last_error`` is set, and its ``detail`` names
-    the failing jobs (plan 0.7.4); its ``jobs`` list holds the eight scheduled loops plus
-    the ``notifications`` dispatcher job, composed by
-    :func:`app.workers.scheduler.status` from the dispatcher's own health report. No detail
-    or job text carries a DSN, a URL or a token: the fixed strings above and the redacted
-    job errors are the whole vocabulary.
+    the failing jobs (plan 0.7.4); its ``jobs`` list holds the eight scheduled loops, the
+    two ingest stages (``ingest_evaluation`` and ``ingest_discovery``) and the
+    ``notifications`` dispatcher job, composed by :func:`app.workers.scheduler.status` from
+    the dispatcher's own health report and the ingest stages' failure report. No detail or
+    job text carries a DSN, a URL or a token: the fixed strings above and the redacted job
+    errors are the whole vocabulary.
     """
     database_ok, influx_ok = await asyncio.gather(db_session.check_database(), _influx_reachable())
     channels = hub_registry.stats()

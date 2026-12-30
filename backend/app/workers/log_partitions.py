@@ -42,11 +42,13 @@ Where the names and the work come from
 No partition is created or dropped here. :func:`app.services.logs.ensure_partition`
 runs the migration's ``ensure_log_partition(date)`` helper and
 :func:`app.services.logs.drop_expired` validates every partition name before issuing a
-whole-day ``DROP TABLE``. This module drives them and records the outcome; it formats a
-day name only for its own report and log lines, from :func:`partition_name`, which
-mirrors the ``log_partition_name(date)`` SQL function rather than inventing a second
-convention. Identifiers in the statements issued here are module constants; every value
-is a bound parameter — the database counterpart of the no-shell-text rule (plan 0.4.3).
+whole-day ``DROP TABLE``. This module drives them and records the outcome; the day
+partition names it reports, logs and compares against the catalog come from migration
+``0002``'s ``log_partition_name(date)`` SQL function through
+:func:`app.services.logs.partition_name`. The module holds no second derivation of the
+convention, so the catalog comparison cannot drift from the naming the database itself
+uses. Identifiers in the statements issued here are module constants; every value is a
+bound parameter — the database counterpart of the no-shell-text rule (plan 0.4.3).
 
 What is stored and what is not
 ------------------------------
@@ -79,7 +81,6 @@ __all__ = [
     "JOB_NAME",
     "MaintenanceResult",
     "maintain",
-    "partition_name",
     "partition_run_key",
     "run",
 ]
@@ -117,19 +118,6 @@ _MAX_RESULT_CHARS: Final[int] = 512
 #: A claim older than this is treated as abandoned — its tick never wrote a result — so
 #: the work is retried rather than skipped.
 _IN_FLIGHT_WINDOW: Final[timedelta] = timedelta(seconds=INTERVAL_SECONDS)
-
-
-def partition_name(day: date) -> str:
-    """Return the name PostgreSQL gives the day partition covering ``day``.
-
-    The spelling mirrors ``log_partition_name(date)``, the SQL function migration
-    ``0002`` installs and the only other place the convention is derived: creation goes
-    through ``ensure_log_partition`` and a search path lookup does not need the name, so
-    this exists for the tick's own log lines and the names it reports in
-    :class:`MaintenanceResult`. Both halves must agree, which is why the comment naming
-    the function lives here.
-    """
-    return f"log_entries_{day:%Y%m%d}"
 
 
 def partition_run_key(day: date) -> str:
@@ -193,7 +181,7 @@ def _clock(now: datetime | None) -> datetime:
 
 
 def _failure_text(error: BaseException) -> str:
-    """Return ``error`` as one redacted line for the log record and ``job_runs.result``.
+    """Return ``error`` as one redacted line for ``job_runs.result`` and the raised error.
 
     The exception class is kept because it is what an operator acts on, and the message
     goes through :func:`app.settings.redact` because a driver error can name the DSN,
@@ -289,8 +277,9 @@ async def _finish(
 
     ``started_at`` is written as well as ``finished_at`` so a row reused by a retry
     after a failure describes the attempt that produced the result rather than the one
-    that failed. The names come from :func:`partition_name` and the log store's
-    validated catalog, so nothing here is input and no value is interpolated into SQL.
+    that failed. The names come from :func:`app.services.logs.partition_name` and the log
+    store's validated catalog, so nothing here is input and no value is interpolated into
+    SQL.
     """
     result = f"created={','.join(created) or _NONE};dropped={','.join(dropped) or _NONE}"
     await session.execute(
@@ -345,9 +334,8 @@ async def _record_failure(
         await session.commit()
     except Exception as error:
         logger.error(
-            "Log partition maintenance %s could not record its failure in job_runs: %s",
-            run_key,
-            redact(str(error)),
+            "Log partition maintenance could not record its failure in job_runs",
+            extra={"run_key": run_key, "error": redact(str(error))},
         )
 
 
@@ -370,32 +358,41 @@ async def _skip(
     waiting for the next UTC day would refuse every log batch for the rest of this one.
     """
     present = frozenset(await logs.partition_names(session))
-    missing = [day for day in (today, tomorrow) if partition_name(day) not in present]
+    names = {day: await logs.partition_name(session, day) for day in (today, tomorrow)}
+    missing = [day for day in (today, tomorrow) if names[day] not in present]
     if not missing:
-        logger.debug("Log partition maintenance %s already recorded; nothing to do", run_key)
+        logger.debug(
+            "Log partition maintenance already recorded; nothing to do",
+            extra={"run_key": run_key},
+        )
         return MaintenanceResult(created=(), dropped=(), skipped=True, ran_at=ran_at)
 
     logger.error(
-        "Log partition maintenance %s is recorded for UTC day %s but partition(s) %s are "
-        "missing: every log batch for such a day is refused; repairing them now",
-        run_key,
-        today.isoformat(),
-        ", ".join(partition_name(day) for day in missing),
+        "Log partition maintenance is recorded for the UTC day but a partition is missing: "
+        "every log batch for such a day is refused; repairing them now",
+        extra={
+            "run_key": run_key,
+            "day": today.isoformat(),
+            "partitions": [names[day] for day in missing],
+        },
     )
     repaired: list[str] = []
     failures: list[str] = []
     for day in missing:
-        name = partition_name(day)
+        name = names[day]
         try:
             async with session.begin_nested():
                 await logs.ensure_partition(session, day)
         except Exception as error:
             text = _failure_text(error)
             logger.error(
-                "Log partition %s for UTC day %s could not be repaired: %s",
-                name,
-                day.isoformat(),
-                text,
+                "Log partition for the UTC day could not be repaired",
+                extra={
+                    "run_key": run_key,
+                    "day": day.isoformat(),
+                    "partition": name,
+                    "error": text,
+                },
             )
             failures.append(f"{name} ({day.isoformat()}): {text}")
             continue
@@ -404,9 +401,8 @@ async def _skip(
     await session.commit()
     if repaired:
         logger.info(
-            "Log partition maintenance %s repaired missing partition(s) %s",
-            run_key,
-            ", ".join(repaired),
+            "Log partition maintenance repaired the missing partitions",
+            extra={"run_key": run_key, "partitions": repaired},
         )
     if failures:
         raise RuntimeError("could not repair missing log partition(s): " + "; ".join(failures))
@@ -435,9 +431,10 @@ async def maintain(
     day partition it finds missing beside the recorded row. A claim whose result is
     still NULL and whose start is inside the cadence is a tick still in flight, so the
     tick returns ``skipped`` without reading the catalog; a failed marker or a claim
-    older than the cadence repeats the work. A failure at either step is logged at
-    ``error`` with the day and the step, recorded as a redacted failure marker and
-    re-raised so the scheduler reports the job's ``last_error``.
+    older than the cadence repeats the work. A failure at either step is recorded as a
+    redacted failure marker in ``job_runs`` and re-raised with the run key, the step, the
+    day and the redacted reason in its message, so the scheduler's single ERROR record and
+    the job's ``last_error`` name it (plan 0.7.4).
     """
     started = _clock(now)
     today = started.date()
@@ -457,9 +454,8 @@ async def maintain(
                 else _NONE
             )
             logger.info(
-                "Log partition maintenance %s is still in flight (claimed %s); skipping",
-                run_key,
-                claimed_at,
+                "Log partition maintenance is still in flight; skipping",
+                extra={"run_key": run_key, "claimed_at": claimed_at},
             )
             return MaintenanceResult(created=(), dropped=(), skipped=True, ran_at=started)
         # The day's run failed or its claim was left unfinished past the cadence: retry
@@ -475,30 +471,32 @@ async def maintain(
         else:
             reason = "claim with no result and no start time"
         logger.info(
-            "Log partition maintenance %s did not complete on an earlier tick (%s); retrying",
-            run_key,
-            reason,
+            "Log partition maintenance did not complete on an earlier tick; retrying",
+            extra={"run_key": run_key, "reason": reason},
         )
 
     created: list[str] = []
     dropped: tuple[str, ...] = ()
     step = "create"
-    # The day the failing step was working on, so the ERROR record and the row name it.
+    # The day the failing step was working on, so the raised error and the row name it.
     day = today
     try:
         catalog_before = frozenset(await logs.partition_names(session))
-        today_name = partition_name(today)
+        today_name = await logs.partition_name(session, today)
         if today_name not in catalog_before:
             logger.error(
-                "Log partition %s for UTC day %s is missing: log batches for that day are "
-                "refused until it exists; recreating it now",
-                today_name,
-                today.isoformat(),
+                "Log partition for the UTC day is missing: log batches for that day are "
+                "refused until it is recreated",
+                extra={
+                    "run_key": run_key,
+                    "day": today.isoformat(),
+                    "partition": today_name,
+                },
             )
         # Tomorrow first: the midnight boundary is what the tick exists to protect.
         for day in (tomorrow, today):
             await logs.ensure_partition(session, day)
-            created.append(partition_name(day))
+            created.append(await logs.partition_name(session, day))
 
         step = "drop"
         day = today
@@ -510,17 +508,15 @@ async def maintain(
         dropped = tuple(sorted(catalog_before - catalog_after))
     except Exception as error:
         text = _failure_text(error)
-        logger.error(
-            "Log partition maintenance %s failed at step %s for UTC day %s: %s",
-            run_key,
-            step,
-            day.isoformat(),
-            text,
-        )
         await _record_failure(
             session, run_key=run_key, moment=started, step=step, day=day, text=text
         )
-        raise
+        # The failure is logged once, by the scheduler: it records this message as the
+        # job's ``last_error`` and logs it at error under the job's name (plan 0.7.4).
+        raise RuntimeError(
+            f"log partition maintenance {run_key} failed at step {step} "
+            f"for UTC day {day.isoformat()}: {text}"
+        ) from error
 
     await _finish(
         session,
@@ -531,10 +527,12 @@ async def maintain(
         dropped=dropped,
     )
     logger.info(
-        "Log partition maintenance %s: ensured %s, dropped %d expired partitions",
-        run_key,
-        ", ".join(created) or _NONE,
-        len(dropped),
+        "Log partition maintenance tick complete",
+        extra={
+            "run_key": run_key,
+            "created_partitions": created,
+            "dropped": len(dropped),
+        },
     )
     return MaintenanceResult(created=tuple(created), dropped=dropped, skipped=False, ran_at=started)
 

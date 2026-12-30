@@ -40,7 +40,7 @@ bucket's 730-day retention caps every metric query.
 |---|---|---|
 | `alert_instances` | 400 days | Resolved rows (`state = 'resolved'`); an open instance is live state and survives at any age |
 | `alert_events` | 400 days | The whole table — the contractual record the SLA reports read |
-| `host_status_events` | 400 days | Closed intervals (`ended_at IS NOT NULL`); an open interval is the host's current state |
+| `host_status_events` | 400 days | Closed intervals (`ended_at IS NOT NULL`), measured from `ended_at`: an interval is kept until 400 days after it closed, because the SLA report reads the intervals overlapping its window and a long-lived interval that closed inside the window must survive; an open interval is the host's current state |
 | `notification_deliveries` | 30 days | Rows stamped with `sent_at`; a row with a NULL `sent_at` ages out with its instance at 400 days |
 | `notification_state` | 30 days | Rows stamped with `last_sent_at`; a dedup row older than the window can no longer suppress anything, and a NULL row ages out with its instance |
 | `services_health_events` | 30 days | The whole table |
@@ -287,11 +287,13 @@ unreachable store, host or daemon reads differently on the dashboard.
 **Symptoms.** `GET /healthz` — the one endpoint that needs no sign-in — answers `503` with
 `database: {"ok": false, "detail": "database unreachable"}`, which is what fails the
 backend container's healthcheck. Every authenticated request, `GET /api/v1/system/health`
-included, answers the uniform error envelope (`500` with code `internal_error`), because
-the user, session and token lookups live in PostgreSQL too — except the two agent ingest
-routes (`POST /api/v1/agent/reports`, `POST /api/v1/agent/logs`), which answer `503` with
-code `storage_unavailable` so the agent keeps its report or batch and retries; the
-dashboard shows those failures.
+included, answers the uniform error envelope with `503` and code `storage_unavailable`,
+because the user row the authentication dependency reads lives in PostgreSQL too; the two
+agent ingest routes (`POST /api/v1/agent/reports`, `POST /api/v1/agent/logs`) answer the
+same `503` so the agent keeps its report or batch and retries, and the dashboard shows
+those failures. The two unauthenticated auth routes (`POST /api/v1/auth/login`,
+`POST /api/v1/auth/refresh`) carry no authentication dependency to classify their lookups
+and answer `500` with code `internal_error`.
 
 **What the control plane does meanwhile.** A backend that starts with PostgreSQL
 unreachable stays up so the readiness probe can say why: it skips the notification workers
@@ -480,16 +482,20 @@ loop sleeps until its next tick and retries, and the next successful tick clears
 `last_error` and moves `last_run_at`. One job cannot delay or cancel another. Each of the
 eight scheduled loops runs its first tick immediately at startup.
 
-The `notifications` row is the one continuous job rather than a tick: it is the
+The `notifications` row is one of the jobs with no tick of its own: it is the
 notification dispatcher, whose per-channel workers `app.services.notifications.start()`
 owns and which the backend starts at startup only when PostgreSQL answered. Its
 `last_error` is the dispatcher's detail sentence naming every problem found, and its
 `last_run_at` is the most recent failure time — `null` until the dispatcher has failed —
-because a queue consumer has no tick to stamp.
+because a queue consumer has no tick to stamp. The other two are the ingest stages
+`ingest_evaluation` and `ingest_discovery`, which run inside each accepted report's own
+savepoint; their `last_run_at` is the last report the stage completed and their
+`last_error` is the redacted text of the last savepoint failure, published for three
+minutes after it and `null` once it has passed.
 
 | Job | Cadence or trigger | What a failure means and what to do |
 |---|---|---|
-| `liveness` | 15 s | Host status transitions are not being swept. The cause is almost always PostgreSQL; fix the store. |
+| `liveness` | 15 s | A host's status transition failed; its own savepoint rolled back, so the rest of the fleet was still classified and that host keeps its previous status. The next 15 s tick retries it. The cause is almost always PostgreSQL; fix the store named in `last_error`. |
 | `evaluation` | 15 s | The alert sweep over stored rule state is not running; on-ingest evaluation still runs. Fix the cause named in `last_error`. |
 | `topology` | 30 s | The snapshot could not be rebuilt. The previous snapshot is kept and `GET /api/v1/topology` reports `stale: true`; nothing is lost. Fix the cause named in `last_error`. |
 | `log_partitions` | 1 h | See `### Logs stop landing or search is missing today's lines`. |
@@ -497,6 +503,8 @@ because a queue consumer has no tick to stamp.
 | `influx_tasks` | 10 min | Bucket or rollup-task bootstrap failed; storage is reported degraded (`influx.detail: "storage_unavailable"`) rather than the job failing. Fix InfluxDB. |
 | `agent_channels` | 10 s | Dead control channels are not being reaped. Fix the cause named in `last_error`. |
 | `housekeeping` | 1 min | Expired stream tickets are not purged and idle terminal sessions are not closed. Fix the cause named in `last_error`. |
+| `ingest_evaluation` | Inside each accepted report (no tick) | Alert evaluation is failing inside its savepoint: breach counts do not advance and alerts on the reports in hand do not fire, while ingest still answers `202`. The burst is in `job_runs` (`job='ingest_evaluation'`) and the log carries one `ERROR` record per minute naming the job. Fix the cause named in `last_error`; the entry clears three minutes after the last failure. |
+| `ingest_discovery` | Inside each accepted report (no tick) | Service discovery is failing inside its savepoint: the discovered-service inventory and health history stop updating for the reports whose discovery failed, while ingest still answers `202`. The burst is in `job_runs` (`job='ingest_discovery'`) and the log carries one `ERROR` record per minute naming the job. Fix the cause named in `last_error`; the entry clears three minutes after the last failure. |
 | `notifications` | Queue consumer, continuous | The notification dispatcher is degraded: an enabled channel has no running worker (the dispatcher was never started or its task ended), a channel's circuit breaker is open after five consecutive failures, or a delivery failed. `last_error` names which. Read the failed rows in `notification_deliveries`, fix the cause — usually the SMTP relay or the Slack webhook — and restart the backend if a channel's worker is not running. |
 
 A job that fails because PostgreSQL is unreachable clears its `last_error` on the first
@@ -772,6 +780,7 @@ linear chain:
 | `0007` | `0007_agent_version_width.py` | widens `hosts.agent_version` to `varchar(64)`, the width the agent report contract publishes |
 | `0008` | `0008_retention_and_alert_indexes.py` | the seven indexes the retention deletes and `list_alerts` read by: `ix_alert_instances_started`, `ix_alert_instances_host_started`, the partial `ix_alert_instances_resolved_at`, `ix_notification_deliveries_sent_at`, `ix_notification_state_last_sent_at`, `ix_services_health_events_created_at` and `ix_job_runs_started_at` |
 | `0009` | `0009_host_alive_metric.py` | widens `ck_alert_rules_metric_allowed` to admit the system-owned `host.alive` metric the synthetic `host_down` alert rule is stored under |
+| `0010` | `0010_host_status_events_ended_at.py` | the partial `ix_host_status_events_ended_at` on `host_status_events (ended_at) WHERE ended_at IS NOT NULL`, which the 400-day retention delete of `host_status_events` now reads by |
 
 A change to either table is a new Alembic migration — editing a model without a
 matching revision (or a revision without the matching model) is caught by

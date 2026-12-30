@@ -16,8 +16,11 @@ alert_instances           400 days               resolved rows only: an open ins
                                                  live state the partial unique index and
                                                  the incident timeline depend on
 alert_events              400 days               the contractual record SLA reports read
-host_status_events        400 days               closed intervals only: an open interval
-                                                 would break SLA arithmetic
+host_status_events        400 days               closed intervals, keyed on ended_at: a
+                                                 long-lived interval that closed recently
+                                                 survives, because the SLA report reads the
+                                                 intervals overlapping the window; an open
+                                                 interval is the host's current state
 notification_deliveries   30 days                a NULL ``sent_at`` is only a row a crash
                                                  left ``queued``; it ages out with its
                                                  instance at 400 days instead
@@ -80,6 +83,7 @@ are themselves aged out by this worker after 30 days. Nothing here writes a prog
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from collections.abc import Sequence
@@ -249,13 +253,15 @@ RETENTION_WINDOWS: Final[tuple[RetentionWindow, ...]] = (
         timestamp_column="created_at",
         days=400,
     ),
-    # Sole input to contractual uptime. A closed interval is history; an open one
-    # (ended_at IS NULL) is the host's current state and must survive or the SLA
-    # arithmetic loses the present interval.
+    # Sole input to contractual uptime. The window keys on the interval's end: a closed
+    # interval is kept until its ended_at is 400 days old, because the SLA report reads
+    # every interval overlapping its window, so a long-lived interval that closed inside
+    # the window must survive. An open interval (ended_at IS NULL) is the host's current
+    # state and must survive or the SLA arithmetic loses the present interval.
     RetentionWindow(
         table="host_status_events",
         model=HostStatusEvent,
-        timestamp_column="started_at",
+        timestamp_column="ended_at",
         days=400,
         predicate="ended_at IS NOT NULL",
     ),
@@ -380,18 +386,31 @@ def _as_utc(moment: datetime) -> datetime:
     return moment.astimezone(UTC)
 
 
+def _bound(text: str) -> str:
+    """Return ``text`` cut to :data:`MAX_ERROR_CHARS`, with an ellipsis when it was cut.
+
+    Every failure text this module produces ends in ``job_runs.result``, the scheduler's
+    ``last_error`` and therefore ``GET /api/v1/system/health``, which renders it: the cut
+    keeps a driver message naming a whole statement from growing the health response
+    without bound. A combined text — a delete failure followed by a bookkeeping failure —
+    passes through the same rule, so a longer message can never widen the bound.
+    """
+    if len(text) <= MAX_ERROR_CHARS:
+        return text
+    return text[: MAX_ERROR_CHARS - 1] + _ELLIPSIS
+
+
 def _failure_text(error: BaseException) -> str:
     """Return ``error`` as one redacted line for the log and ``job_runs.result``.
 
     The exception class is kept because it is what an operator acts on, and the message
     goes through :func:`app.settings.redact` because a driver error can name the DSN,
-    which carries the database password (plan 0.4.7).
+    which carries the database password (plan 0.4.7). The result is bounded by
+    :func:`_bound`.
     """
     message = redact(str(error)).strip()
     text = f"{type(error).__name__}: {message}" if message else type(error).__name__
-    if len(text) <= MAX_ERROR_CHARS:
-        return text
-    return text[: MAX_ERROR_CHARS - 1] + _ELLIPSIS
+    return _bound(text)
 
 
 def _rollback_target_condition(table: sa.Table) -> sa.ColumnElement[bool]:
@@ -538,14 +557,14 @@ async def _record_run(
 async def _enforce_window(
     session: AsyncSession, window: RetentionWindow, moment: datetime
 ) -> RetentionResult:
-    """Enforce one table's window inside its own savepoint and record the outcome.
+    """Enforce one table's window inside its own savepoint and return what it did.
 
     The savepoint is what isolates the tables from each other: a constraint error, a
     missing partition or a permission failure rolls back only this table's deletes, is
-    recorded as ``failed`` with a redacted message and logged at ``error``, and the
-    caller's loop continues with the next table (plan 0.7.4). The ``job_runs`` row is
-    written after the savepoint has closed, so a failure is still recorded rather than
-    rolled back with the deletes it describes.
+    reported as ``failed`` with a redacted message, and the caller's loop goes on to the
+    next table (plan 0.7.4). This step does no bookkeeping and logs nothing: the
+    ``job_runs`` row, the commit and the outcome record belong to
+    :func:`_commit_and_record`, which contains a bookkeeping failure the same way.
     """
     started = time.monotonic()
     deleted = 0
@@ -566,36 +585,74 @@ async def _enforce_window(
         status = "failed"
         deleted = 0
         error_text = _failure_text(error)
-        logger.error(
-            "Retention failed for table %s after %d ms: %s",
-            window.table,
-            int((time.monotonic() - started) * 1000),
-            error_text,
-        )
-    duration_ms = int((time.monotonic() - started) * 1000)
-    await _record_run(
-        session,
-        window,
-        moment,
-        status=status,
-        removed=deleted,
-        duration_ms=duration_ms,
-        error=error_text,
-    )
-    if status == "ok":
-        logger.info(
-            "Retention pruned table %s: removed=%d duration_ms=%d",
-            window.table,
-            deleted,
-            duration_ms,
-        )
     return RetentionResult(
         table=window.table,
         deleted=deleted,
         status=status,
         error=error_text,
-        duration_ms=duration_ms,
+        duration_ms=int((time.monotonic() - started) * 1000),
     )
+
+
+async def _commit_and_record(
+    session: AsyncSession, window: RetentionWindow, moment: datetime, result: RetentionResult
+) -> RetentionResult:
+    """Record ``result`` in ``job_runs``, commit the table's work and emit its outcome.
+
+    The guarded second half of one table's slice of the tick. A failure writing the
+    ``job_runs`` row or committing it is not the table's delete failing, but it must not
+    escape either: the contract is that one table never stops the rest of the run (plan
+    0.7.4), so the exception is contained, the session is rolled back and the table is
+    reported ``failed`` with ``deleted=0``.
+
+    The rollback is load-bearing, and it is why the count becomes zero: the deletes were
+    released into the session's transaction rather than committed, so a refused
+    ``job_runs`` write or a refused commit leaves that table's rows in place. Zero is
+    what the table now holds and the next hourly tick retries the prune. When the delete
+    step had already failed, its redacted text is kept ahead of the bookkeeping
+    failure's so both causes survive in the one bounded line (plan 0.4.7).
+
+    Nothing here raises for the table and nothing here logs a failure: :func:`run` names
+    every failing table with its error text in the :class:`RetentionError` it raises,
+    and the scheduler's job-named ``error`` record is the single record of the failed
+    tick (plan 0.7.4). The ``info`` record of a pruned table is written only after the
+    commit has returned, so a line saying a table was pruned never describes a prune
+    that was rolled back; it carries ``table``, ``removed`` and ``duration_ms`` as
+    structured fields (plan 0.14.1).
+    """
+    try:
+        await _record_run(
+            session,
+            window,
+            moment,
+            status=result.status,
+            removed=result.deleted,
+            duration_ms=result.duration_ms,
+            error=result.error,
+        )
+        await session.commit()
+    except Exception as error:
+        with contextlib.suppress(Exception):
+            await session.rollback()
+        bookkeeping = f"job_runs: {_failure_text(error)}"
+        combined = f"{result.error}; {bookkeeping}" if result.error else bookkeeping
+        return RetentionResult(
+            table=result.table,
+            deleted=0,
+            status="failed",
+            error=_bound(combined),
+            duration_ms=result.duration_ms,
+        )
+    if result.status == "ok":
+        logger.info(
+            "Retention pruned table",
+            extra={
+                "table": result.table,
+                "removed": result.deleted,
+                "duration_ms": result.duration_ms,
+            },
+        )
+    return result
 
 
 async def enforce(
@@ -608,15 +665,18 @@ async def enforce(
 
     The testable core of the tick. ``now`` defaults to the current UTC time and is the
     moment every cutoff is measured from, so a test can drive the windows with a fixed
-    clock. Each table's work runs in its own savepoint and is committed before the next
-    table starts: no transaction is held open across the tables, and a failure late in the
-    run cannot roll back a table already pruned.
+    clock. Each table's work runs in its own savepoint through :func:`_enforce_window`
+    and is recorded and committed through :func:`_commit_and_record` before the next
+    table starts: no transaction is held open across the tables, and a failure late in
+    the run cannot roll back a table already pruned. Both halves contain their own
+    failures — a refused delete and a refused ``job_runs`` write or commit alike — so a
+    failure of either kind leaves that table ``failed`` and the loop goes on.
 
     A window with ``days=None`` and no delegate never expires, so nothing is executed
     for it and it is reported as ``skipped``: the result list still covers the whole
     table map of plan 0.4.4, and a caller can tell "nothing to delete" from "not looked
     at". A failing table is reported as ``failed`` and never raises out of this function
-    — that is what keeps one failing delete from stopping the rest.
+    — that is what keeps one failing table from stopping the rest.
     """
     moment = _as_utc(now) if now is not None else datetime.now(UTC)
     results: list[RetentionResult] = []
@@ -632,8 +692,8 @@ async def enforce(
                 )
             )
             continue
-        results.append(await _enforce_window(session, window, moment))
-        await session.commit()
+        result = await _enforce_window(session, window, moment)
+        results.append(await _commit_and_record(session, window, moment, result))
     return results
 
 
@@ -650,16 +710,29 @@ async def run(now: datetime | None = None) -> None:
     :class:`RetentionError` reaches the scheduler, which records it as the ``retention``
     job's ``last_error`` so ``GET /api/v1/system/health`` shows the failure and the next
     hourly tick retries.
+
+    The ``RetentionError`` names every failing table with its redacted failure text, and
+    this function logs nothing on that path: the scheduler's own job-named ``error``
+    record (plan 0.7.4) is the single record of the failed tick, so an operator does not
+    read the same failure twice. A clean tick emits one ``info`` record carrying the
+    table count, the rows removed and the elapsed milliseconds as structured fields.
     """
+    started = time.monotonic()
     async with session_scope() as session:
         results = await enforce(session, now=now)
-    failed = [result.table for result in results if result.status == "failed"]
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    failed = [result for result in results if result.status == "failed"]
     if failed:
         raise RetentionError(
-            "retention failed for " + ", ".join(failed) + "; the other tables were pruned"
+            "retention failed for "
+            + ", ".join(f"{result.table}: {result.error or 'unknown error'}" for result in failed)
+            + "; the other tables were pruned"
         )
     logger.info(
-        "Retention run finished: tables=%d removed=%d",
-        len(results),
-        sum(result.deleted for result in results),
+        "Retention run finished",
+        extra={
+            "tables": len(results),
+            "removed": sum(result.deleted for result in results),
+            "duration_ms": elapsed_ms,
+        },
     )

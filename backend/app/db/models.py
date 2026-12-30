@@ -894,6 +894,14 @@ class HostStatusEvent(Base):
         # behind GET /uptime and the incident timeline — filter on started_at with no host_id
         # predicate and order by started_at, id, so the two indexes above cannot serve them.
         sa.Index("ix_host_status_events_started", "started_at", "id"),
+        # The 400-day retention batch delete (plan 0.4.4) filters ended_at < cutoff AND
+        # ended_at IS NOT NULL, which none of the three indexes above leads with; the
+        # predicate keeps the open intervals the delete never touches out of the index.
+        sa.Index(
+            "ix_host_status_events_ended_at",
+            "ended_at",
+            postgresql_where=sa.text("ended_at IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)

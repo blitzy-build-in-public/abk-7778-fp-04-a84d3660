@@ -26,7 +26,13 @@ of them touches PostgreSQL, a network or a sleep:
 * a repeat tick at the same instant and a tick whose hosts are all fresh are no-ops
   with no flush and no publish, and each transition logs one INFO line;
 * ``run`` opens exactly one session through ``session_scope``, passes the injected
-  clock through normalised to UTC, and lets a failing sweep propagate.
+  clock through normalised to UTC, and lets a failing sweep propagate;
+* a tick whose per-host transition failed carries the host id in
+  ``SweepReport.failed``, logs one WARNING with ``host_id``, ``status``,
+  ``error_type`` and the redacted ``error`` and one summary WARNING, and ``run``
+  raises ``LivenessError`` only after the session has committed;
+* the reconcile flag is set only once a tick that reconciled has committed, so a
+  transient first-tick failure is retried on the next tick.
 """
 
 from __future__ import annotations
@@ -338,10 +344,15 @@ def test_run_and_sweep_have_the_signature_the_scheduler_and_tests_use() -> None:
 
 def test_sweep_report_is_a_frozen_dataclass_of_the_changed_host_ids() -> None:
     assert dataclasses.is_dataclass(SweepReport)
-    assert [field.name for field in dataclasses.fields(SweepReport)] == ["degraded", "down"]
+    assert [field.name for field in dataclasses.fields(SweepReport)] == [
+        "degraded",
+        "down",
+        "failed",
+    ]
     empty = SweepReport()
     assert empty.degraded == ()
     assert empty.down == ()
+    assert empty.failed == ()
     with pytest.raises(dataclasses.FrozenInstanceError):
         empty.degraded = (HOST_A,)
 
@@ -546,7 +557,7 @@ async def test_a_tick_where_nothing_is_silent_writes_nothing(
     records = [record for record in caplog.records if record.name == "app.workers.liveness"]
     assert [record.levelno for record in records] == [logging.DEBUG]
     assert "no state change" in records[0].getMessage()
-    assert "2 reporting host" in records[0].getMessage()
+    assert records[0].reporting_hosts == 2
 
 
 async def test_each_transition_logs_one_info_line_naming_the_host_state_age_and_interval(
@@ -573,10 +584,15 @@ async def test_each_transition_logs_one_info_line_naming_the_host_state_age_and_
     records = [record for record in caplog.records if record.name == "app.workers.liveness"]
     assert [record.levelno for record in records] == [logging.INFO, logging.INFO]
     assert [record.getMessage() for record in records] == [
-        f"liveness transition: host_id={HOST_B} status=down "
-        "age_seconds=200.000 interval_seconds=60.0",
-        f"liveness transition: host_id={HOST_A} status=degraded "
-        "age_seconds=50.000 interval_seconds=30.0",
+        "liveness transition: host marked down after silence",
+        "liveness transition: host marked degraded after silence",
+    ]
+    assert [
+        (record.host_id, record.status, record.age_seconds, record.interval_seconds)
+        for record in records
+    ] == [
+        (HOST_B, "down", 200.0, 60.0),
+        (HOST_A, "degraded", 50.0, 30.0),
     ]
 
 
@@ -718,12 +734,10 @@ async def test_a_report_landing_after_the_candidate_read_makes_the_tick_a_no_op(
     assert session.flushes == 0
     assert session.savepoints == 1
     assert subscriber.drain() == []
-    messages = [
-        record.getMessage() for record in caplog.records if record.name == "app.workers.liveness"
-    ]
-    assert len(messages) == 1
-    assert f"host_id={HOST_A}" in messages[0]
-    assert "since the candidate read" in messages[0]
+    records = [record for record in caplog.records if record.name == "app.workers.liveness"]
+    assert len(records) == 1
+    assert "since the candidate read" in records[0].getMessage()
+    assert records[0].host_id == HOST_A
 
 
 @pytest.mark.parametrize(
@@ -893,11 +907,12 @@ async def test_run_reconciles_the_inherited_intervals_once_and_only_on_the_first
     assert reconciles == [session]
 
 
-async def test_a_failing_reconcile_is_not_retried_on_every_later_tick(
+async def test_a_failing_reconcile_is_retried_on_the_next_tick_and_then_not_again(
     monkeypatch: pytest.MonkeyPatch,
     reconciles: list[object],
 ) -> None:
     attempts: list[object] = []
+    failing = True
 
     @asynccontextmanager
     async def _scope() -> AsyncIterator[object]:
@@ -905,7 +920,8 @@ async def test_a_failing_reconcile_is_not_retried_on_every_later_tick(
 
     async def _reconcile(inner: object) -> None:
         attempts.append(inner)
-        raise RuntimeError("the host_status_events table is unreachable")
+        if failing:
+            raise RuntimeError("the host_status_events table is unreachable")
 
     async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
         return SweepReport()
@@ -916,10 +932,50 @@ async def test_a_failing_reconcile_is_not_retried_on_every_later_tick(
 
     with pytest.raises(RuntimeError, match="host_status_events table is unreachable"):
         await liveness.run(now=NOW)
-    # The flag was claimed before the call, so the next tick sweeps instead of failing
-    # on the same repair for the life of the process.
+    # The flag is set only once a tick that reconciled has committed, so a transient
+    # first-tick failure is retried on the next tick instead of disabling repair for
+    # the life of the process.
+    assert liveness._reconciled is False
+    failing = False
     assert await liveness.run(now=NOW + timedelta(seconds=15)) == SweepReport()
-    assert len(attempts) == 1
+    assert len(attempts) == 2
+    assert liveness._reconciled is True
+    assert await liveness.run(now=NOW + timedelta(seconds=30)) == SweepReport()
+    assert len(attempts) == 2
+
+
+async def test_a_tick_that_reconciled_then_rolled_back_reconciles_again(
+    monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
+) -> None:
+    attempts: list[object] = []
+    sweeping_fails = True
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[object]:
+        yield object()
+
+    async def _reconcile(inner: object) -> None:
+        attempts.append(inner)
+
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        if sweeping_fails:
+            raise RuntimeError("the hosts table is unreachable")
+        return SweepReport()
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "reconcile", _reconcile)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    with pytest.raises(RuntimeError, match="the hosts table is unreachable"):
+        await liveness.run(now=NOW)
+    # The repair succeeded but the tick's transaction rolled back, so nothing it
+    # repaired has committed: the next tick reconciles again before it sweeps.
+    assert liveness._reconciled is False
+    sweeping_fails = False
+    assert await liveness.run(now=NOW + timedelta(seconds=15)) == SweepReport()
+    assert len(attempts) == 2
+    assert liveness._reconciled is True
 
 
 async def test_a_tick_that_changed_something_logs_one_summary_line(
@@ -940,12 +996,14 @@ async def test_a_tick_that_changed_something_logs_one_summary_line(
     caplog.set_level(logging.INFO, logger="app.workers.liveness")
     await liveness.run(now=NOW)
 
-    messages = [
-        record.getMessage()
+    records = [
+        record
         for record in caplog.records
         if record.name == "app.workers.liveness" and record.levelno == logging.INFO
     ]
-    assert messages == ["liveness sweep: degraded=1 down=2"]
+    assert len(records) == 1
+    assert records[0].getMessage() == "liveness sweep changed host state"
+    assert (records[0].degraded, records[0].down) == (1, 2)
 
 
 async def test_a_tick_that_changed_nothing_logs_no_summary_line(
@@ -987,6 +1045,101 @@ async def test_a_failing_sweep_propagates_out_of_run(
         await liveness.run(now=NOW)
 
 
+async def test_run_raises_liveness_error_after_the_session_context_has_exited(
+    monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
+) -> None:
+    assert "LivenessError" in liveness.__all__
+    assert issubclass(liveness.LivenessError, RuntimeError)
+    entered: list[str] = []
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[object]:
+        entered.append("enter")
+        try:
+            yield object()
+        finally:
+            entered.append("exit")
+
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        return SweepReport(failed=(HOST_A, HOST_B))
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    with pytest.raises(liveness.LivenessError) as exc_info:
+        await liveness.run(now=NOW)
+
+    assert str(exc_info.value) == (
+        "liveness sweep failed for 2 host(s); the rest of the fleet was classified"
+    )
+    # The session block exited — and so its transaction committed — before the raise,
+    # which is what keeps the rest of the fleet's transitions from the tick.
+    assert entered == ["enter", "exit"]
+
+
+async def test_run_returns_the_report_unchanged_when_no_host_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    expected = SweepReport(degraded=(HOST_A,), down=(HOST_B,))
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[object]:
+        yield object()
+
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        return expected
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    caplog.set_level(logging.INFO, logger="app.workers.liveness")
+    report = await liveness.run(now=NOW)
+
+    assert report is expected
+    assert report.failed == ()
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.workers.liveness" and record.levelno == logging.INFO
+    ]
+    assert len(records) == 1
+    assert (records[0].degraded, records[0].down) == (1, 1)
+
+
+async def test_run_logs_the_summary_then_raises_when_a_tick_changed_and_failed_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+    reconciles: list[object],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[object]:
+        yield object()
+
+    async def _sweep(inner: object, *, now: datetime | None = None) -> SweepReport:
+        return SweepReport(degraded=(HOST_A,), down=(), failed=(HOST_B,))
+
+    monkeypatch.setattr(liveness, "session_scope", _scope)
+    monkeypatch.setattr(liveness, "sweep", _sweep)
+
+    caplog.set_level(logging.INFO, logger="app.workers.liveness")
+    with pytest.raises(liveness.LivenessError) as exc_info:
+        await liveness.run(now=NOW)
+
+    assert str(exc_info.value) == (
+        "liveness sweep failed for 1 host(s); the rest of the fleet was classified"
+    )
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.workers.liveness" and record.levelno == logging.INFO
+    ]
+    assert len(records) == 1
+    assert (records[0].degraded, records[0].down) == (1, 0)
+
+
 # ------------------------------------------------------------------- failure isolation
 
 
@@ -1022,20 +1175,35 @@ async def test_a_host_whose_transition_raises_does_not_stop_the_rest_of_the_swee
     caplog.set_level(logging.DEBUG, logger="app.workers.liveness")
     report = await liveness.sweep(session, now=NOW)
 
-    assert report == SweepReport(degraded=(HOST_B,), down=())
+    assert report == SweepReport(degraded=(HOST_B,), down=(), failed=(HOST_A,))
     assert degraded_host.status == HostStatus.degraded.value
     assert failing.status == HostStatus.up.value
     # One savepoint per attempted transition: the failed down path and the degraded one.
     assert session.savepoints == 2
-    messages = [
-        record.getMessage() for record in caplog.records if record.name == "app.workers.liveness"
-    ]
-    assert any("liveness transition failed: host_id=" in text for text in messages)
-    assert any("failed=1 of 2 reporting host(s)" in text for text in messages)
+    records = [record for record in caplog.records if record.name == "app.workers.liveness"]
+    warnings = [record for record in records if record.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    failure_record, summary_record = warnings
+    assert failure_record.getMessage() == (
+        "liveness transition failed: the host keeps its previous status "
+        "and is retried on the next tick"
+    )
+    assert failure_record.host_id == HOST_A
+    assert failure_record.status == HostStatus.up.value
+    assert failure_record.error_type == "RuntimeError"
+    assert "postgresql://fleetview:***@db.invalid:5432/fleetview" in failure_record.error
+    assert summary_record.getMessage() == "liveness sweep: some hosts could not be classified"
+    assert (
+        summary_record.degraded,
+        summary_record.down,
+        summary_record.failed,
+        summary_record.reporting_hosts,
+    ) == (1, 0, 1, 2)
     # The driver message is redacted on its way to the log, so a DSN credential cannot
     # reach a log line through a failed transition.
-    assert not any("REDACTED_DSN_PASSWORD" in text for text in messages)
-    assert any("postgresql://fleetview:***@db.invalid:5432/fleetview" in text for text in messages)
+    for record in records:
+        assert "REDACTED_DSN_PASSWORD" not in record.getMessage()
+        assert "REDACTED_DSN_PASSWORD" not in getattr(record, "error", "")
 
 
 async def test_a_failed_savepoint_leaves_no_state_change_announced() -> None:
@@ -1054,7 +1222,7 @@ async def test_a_failed_savepoint_leaves_no_state_change_announced() -> None:
 
     report = await liveness.sweep(session, now=NOW)
 
-    assert report == SweepReport()
+    assert report == SweepReport(failed=(HOST_A,))
     assert session.savepoints == 1
     # Nothing was published for a status write that rolled back, the hub was never told
     # the host exists, and the status the savepoint restored is the one still on the row.

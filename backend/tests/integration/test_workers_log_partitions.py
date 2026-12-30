@@ -270,9 +270,9 @@ async def _fresh_job_runs(engine: AsyncEngine) -> list[JobRun]:
         return list(rows)
 
 
-def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:
-    """Return the ERROR records the tick logged, as formatted messages."""
-    return [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+def _errors(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Return the ERROR records the tick logged, so their fields can be asserted."""
+    return [record for record in caplog.records if record.levelno == logging.ERROR]
 
 
 # --- One tick ----------------------------------------------------------------------
@@ -357,9 +357,10 @@ async def test_a_missing_todays_partition_is_logged_at_error_and_created(
     assert await _partitions(store.session) == [TODAY_NAME, TOMORROW_NAME]
     errors = _errors(caplog)
     assert len(errors) == 1
-    assert TODAY_NAME in errors[0]
-    assert "2026-05-04" in errors[0]
-    assert "refused" in errors[0]
+    assert errors[0].run_key == "partition:2026-05-04"
+    assert errors[0].day == "2026-05-04"
+    assert errors[0].partition == TODAY_NAME
+    assert "refused" in errors[0].getMessage()
 
 
 async def test_run_returns_nothing_and_commits_through_the_session_scope(
@@ -434,8 +435,9 @@ async def test_a_partition_dropped_after_the_days_claim_is_repaired_by_the_next_
     assert rows[0].result == f"created={TOMORROW_NAME},{TODAY_NAME};dropped=-"
     errors = _errors(caplog)
     assert len(errors) == 1
-    assert TOMORROW_NAME in errors[0]
-    assert "partition:2026-05-04" in errors[0]
+    assert errors[0].run_key == "partition:2026-05-04"
+    assert errors[0].day == "2026-05-04"
+    assert errors[0].partitions == [TOMORROW_NAME]
 
 
 async def test_a_job_run_claim_in_flight_is_skipped_and_left_untouched(
@@ -600,7 +602,7 @@ async def test_a_failed_tick_commits_a_redacted_marker_and_leaves_partitions_int
 
     with (
         caplog.at_level(logging.ERROR, logger="app.workers.log_partitions"),
-        pytest.raises(RuntimeError, match="could not connect"),
+        pytest.raises(RuntimeError, match="could not connect") as excinfo,
     ):
         await run(now=NOW)
 
@@ -615,6 +617,11 @@ async def test_a_failed_tick_commits_a_redacted_marker_and_leaves_partitions_int
     assert result.startswith("failed step=create day=2026-05-05: RuntimeError: ")
     assert "not-a-real-db-password" not in result
     assert "***" in result
-    errors = _errors(caplog)
-    assert any("step create" in message and "2026-05-05" in message for message in errors)
-    assert all("not-a-real-db-password" not in message for message in errors)
+    # The tick logs no ERROR of its own: the scheduler logs the failed job once by name.
+    assert _errors(caplog) == []
+    message = str(excinfo.value)
+    assert "partition:2026-05-04" in message
+    assert "step create" in message
+    assert "2026-05-05" in message
+    assert "not-a-real-db-password" not in message
+    assert "***" in message

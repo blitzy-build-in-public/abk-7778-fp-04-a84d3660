@@ -292,7 +292,7 @@ A backend restart loses the stream subscriptions (clients reconnect with close c
 | Deployments and rollback targets | PostgreSQL | Transactional record of what ran where, with commit shas |
 | `host_actions` audit | PostgreSQL | Durable and queryable by user and host |
 | Log lines | PostgreSQL, partitioned by day | Full-text search with `tsvector` and GIN; retention is a partition drop |
-| Worker progress (`job_runs`) | PostgreSQL | Only where partial state would otherwise duplicate work, and the deployment idempotency key |
+| Worker progress (`job_runs`) | PostgreSQL | Only where partial state would otherwise duplicate work, the deployment idempotency key, and the bounded failure record of each ingest stage (one row per stage per minute) |
 | Topology snapshot | Process memory, not stored | Derived from the inventories the hosts' reports carry; rebuilt every 30 s |
 | Container state | Not stored | Always read live from the agent; a snapshot would be stale by the time it rendered |
 

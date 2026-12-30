@@ -23,7 +23,7 @@ import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -45,6 +45,7 @@ from app.db.models import (
     Host,
     HostAction,
     HostStatusEvent,
+    JobRun,
     Service,
     ServiceHealthEvent,
 )
@@ -431,6 +432,17 @@ async def _count_rows(factory: async_sessionmaker[AsyncSession], model: Any, **f
         return int(await session.scalar(statement) or 0)
 
 
+async def _job_runs(
+    factory: async_sessionmaker[AsyncSession], job: str
+) -> list[tuple[str, datetime | None, datetime | None, str | None]]:
+    """Return ``(run_key, started_at, finished_at, result)`` for each row of ``job`` in job_runs."""
+    async with factory() as session:
+        rows = (
+            await session.execute(sa.select(JobRun).where(JobRun.job == job).order_by(JobRun.id))
+        ).scalars()
+        return [(row.run_key, row.started_at, row.finished_at, row.result) for row in rows]
+
+
 def _summaries(published: list[tuple[str, str, dict[str, Any]]]) -> list[dict[str, Any]]:
     """Return the ``host.metric_summary`` payloads among the drained envelopes."""
     return [data for _, kind, data in published if kind == "host.metric_summary"]
@@ -581,19 +593,31 @@ async def test_a_report_carrying_spool_dropped_is_accepted_and_logged(
     store: _FakeStore,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The agent's spool drop count is accepted and surfaced in the outcome line, never lost."""
+    """The agent's spool drop count is accepted and surfaced in the outcome record, never lost.
+
+    The outcome record is DEBUG with structured fields: an accepted report writes no INFO
+    record, because at fleet cadence those would bury the WARN/ERROR records an operator
+    reads a log for.
+    """
     report = _report(database.host.id, sequence=5, spool_dropped=3)
 
-    with caplog.at_level(logging.INFO, logger="app.services.ingest"):
+    with caplog.at_level(logging.DEBUG, logger="app.services.ingest"):
         ack = await ingest.ingest_report(
             report, database.host, session=database.session, received_at=NOW
         )
 
     assert ack == ReportAck(accepted=True, duplicate=False)
-    assert "sequence=5" in caplog.text
-    assert "duplicate=False" in caplog.text
-    assert f"points={DEFAULT_POINT_COUNT}" in caplog.text
-    assert "spool_dropped=3" in caplog.text
+    records = [record for record in caplog.records if record.name == "app.services.ingest"]
+    assert [record for record in records if record.levelno == logging.INFO] == []
+    outcomes = [record for record in records if record.levelno == logging.DEBUG]
+    assert len(outcomes) == 1
+    outcome = outcomes[0]
+    assert outcome.getMessage() == "agent report ingested"
+    assert outcome.host_id == database.host.id
+    assert outcome.sequence == 5
+    assert outcome.duplicate is False
+    assert outcome.points == DEFAULT_POINT_COUNT
+    assert outcome.spool_dropped == 3
 
 
 async def test_a_spool_drop_logs_one_warning_and_is_never_audited_as_an_action(
@@ -623,8 +647,11 @@ async def test_a_spool_drop_logs_one_warning_and_is_never_audited_as_an_action(
         if record.name == "app.services.ingest" and record.levelno == logging.WARNING
     ]
     assert len(warnings) == 1
-    assert "spool dropped 5 report(s)" in warnings[0].getMessage()
-    assert database.host.id in warnings[0].getMessage()
+    assert warnings[0].getMessage() == "agent spool dropped 5 report(s)"
+    # The identifiers are structured fields on the record, never prose for a collector to parse.
+    assert warnings[0].host_id == database.host.id
+    assert warnings[0].sequence == 16
+    assert database.host.id not in warnings[0].getMessage()
     assert await _count_rows(database.factory, HostAction) == 0
 
 
@@ -926,7 +953,13 @@ async def test_a_failing_evaluator_rolls_back_its_writes_and_the_report_is_still
     store: _FakeStore,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The evaluator's savepoint rolls its rows back, and the report lands and acks anyway."""
+    """The evaluator's savepoint rolls its rows back, and the report lands and acks anyway.
+
+    The swallowed failure is no longer silent: one ERROR record names the job and carries
+    ``host_id`` and ``sequence`` as structured fields, one ``job_runs`` row records the
+    burst, and the evaluation stage reports itself failing in
+    :func:`app.services.ingest.failure_report`.
+    """
     secret = "s3cr3t.tok3n"
 
     async def failing(session: AsyncSession, host: Host, report: AgentReport) -> None:
@@ -935,7 +968,7 @@ async def test_a_failing_evaluator_rolls_back_its_writes_and_the_report_is_still
 
     evaluator.on_call(failing)
 
-    with caplog.at_level(logging.WARNING, logger="app.services.ingest"):
+    with caplog.at_level(logging.ERROR, logger="app.services.ingest"):
         ack = await ingest.ingest_report(
             _report(database.host.id, sequence=3),
             database.host,
@@ -949,10 +982,35 @@ async def test_a_failing_evaluator_rolls_back_its_writes_and_the_report_is_still
     state = await _host_state(database.factory, database.host.id)
     assert state.status == "up"
     assert state.last_report_at == NOW
-    assert "alert evaluation failed" in caplog.text
-    assert "sequence=3" in caplog.text
-    assert secret not in caplog.text
-    assert "***" in caplog.text
+    errors = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.ingest" and record.levelno == logging.ERROR
+    ]
+    assert len(errors) == 1
+    assert "alert evaluation failed" in errors[0].getMessage()
+    assert errors[0].job == ingest.JOB_INGEST_EVALUATION
+    assert errors[0].host_id == database.host.id
+    assert errors[0].sequence == 3
+    assert secret not in errors[0].getMessage()
+    assert "***" in errors[0].getMessage()
+    rows = await _job_runs(database.factory, ingest.JOB_INGEST_EVALUATION)
+    assert len(rows) == 1
+    run_key, started_at, finished_at, result = rows[0]
+    assert run_key == f"{database.host.id}:{NOW.strftime('%Y-%m-%dT%H:%MZ')}"
+    assert started_at == NOW
+    assert finished_at == NOW
+    assert result is not None
+    assert result.startswith("failed: RuntimeError: rule engine exploded")
+    assert secret not in result
+    assert "***" in result
+    stages = {stage.job: stage for stage in ingest.failure_report(now=NOW)}
+    assert stages[ingest.JOB_INGEST_EVALUATION].last_error is not None
+    assert stages[ingest.JOB_INGEST_EVALUATION].last_run_at is None
+    assert secret not in stages[ingest.JOB_INGEST_EVALUATION].last_error
+    assert "***" in stages[ingest.JOB_INGEST_EVALUATION].last_error
+    assert stages[ingest.JOB_INGEST_DISCOVERY].last_error is None
+    assert stages[ingest.JOB_INGEST_DISCOVERY].last_run_at == NOW
 
 
 async def test_a_failing_discovery_leaves_the_report_accepted(
@@ -971,7 +1029,7 @@ async def test_a_failing_discovery_leaves_the_report_accepted(
 
     monkeypatch.setattr(ingest.discovery, "apply_inventory", failing)
 
-    with caplog.at_level(logging.WARNING, logger="app.services.ingest"):
+    with caplog.at_level(logging.ERROR, logger="app.services.ingest"):
         ack = await ingest.ingest_report(
             _report(database.host.id, sequence=8),
             database.host,
@@ -986,8 +1044,88 @@ async def test_a_failing_discovery_leaves_the_report_accepted(
     state = await _host_state(database.factory, database.host.id)
     assert state.status == "up"
     assert state.last_report_at == NOW
-    assert "service discovery failed" in caplog.text
-    assert "sequence=8" in caplog.text
+    errors = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.ingest" and record.levelno == logging.ERROR
+    ]
+    assert len(errors) == 1
+    assert "service discovery failed" in errors[0].getMessage()
+    assert errors[0].job == ingest.JOB_INGEST_DISCOVERY
+    assert errors[0].host_id == database.host.id
+    assert errors[0].sequence == 8
+    rows = await _job_runs(database.factory, ingest.JOB_INGEST_DISCOVERY)
+    assert len(rows) == 1
+    run_key, started_at, finished_at, result = rows[0]
+    assert run_key == f"{database.host.id}:{NOW.strftime('%Y-%m-%dT%H:%MZ')}"
+    assert started_at == NOW
+    assert finished_at == NOW
+    assert result == "failed: SQLAlchemyError: discovery exploded"
+    stages = {stage.job: stage for stage in ingest.failure_report(now=NOW)}
+    assert stages[ingest.JOB_INGEST_DISCOVERY].last_error is not None
+    assert stages[ingest.JOB_INGEST_DISCOVERY].last_run_at is None
+    assert stages[ingest.JOB_INGEST_EVALUATION].last_error is None
+    assert stages[ingest.JOB_INGEST_EVALUATION].last_run_at == NOW
+
+
+async def test_failures_inside_one_burst_record_one_error_and_one_row_and_a_minute_later_a_new_one(
+    database: _Database,
+    evaluator: _Evaluator,
+    store: _FakeStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A burst is one ERROR record and one ``job_runs`` row; the next minute opens another.
+
+    Three failing reports: the first opens the burst at ``NOW``, the second 30 s later is
+    inside the 60 s window and records nothing, and the third at ``NOW + 60 s`` opens a new
+    burst with its own row. The redacted text in ``job_runs.result`` never carries the
+    credential the evaluator's error names, and the discovery stage's successes do not
+    clear the evaluation stage's fresh failure.
+    """
+    secret = "s3cr3t.tok3n"
+    inside_window = NOW + timedelta(seconds=30)
+    next_burst = NOW + timedelta(seconds=60)
+
+    async def failing(session: AsyncSession, host: Host, report: AgentReport) -> None:
+        raise RuntimeError(f"rule engine exploded with Authorization: Bearer {secret}")
+
+    evaluator.on_call(failing)
+
+    with caplog.at_level(logging.ERROR, logger="app.services.ingest"):
+        for sequence, moment in ((101, NOW), (102, inside_window), (103, next_burst)):
+            ack = await ingest.ingest_report(
+                _report(database.host.id, sequence=sequence),
+                database.host,
+                session=database.session,
+                received_at=moment,
+            )
+            assert ack == ReportAck(accepted=True, duplicate=False)
+
+    errors = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.ingest" and record.levelno == logging.ERROR
+    ]
+    assert len(errors) == 2
+    assert [record.sequence for record in errors] == [101, 103]
+    assert all("alert evaluation failed" in record.getMessage() for record in errors)
+    assert all(secret not in record.getMessage() for record in errors)
+    rows = await _job_runs(database.factory, ingest.JOB_INGEST_EVALUATION)
+    assert [run_key for run_key, _, _, _ in rows] == [
+        f"{database.host.id}:{NOW.strftime('%Y-%m-%dT%H:%MZ')}",
+        f"{database.host.id}:{next_burst.strftime('%Y-%m-%dT%H:%MZ')}",
+    ]
+    for _, _, finished_at, result in rows:
+        assert finished_at in {NOW, next_burst}
+        assert result is not None
+        assert result.startswith("failed: RuntimeError: rule engine exploded")
+        assert secret not in result
+        assert "***" in result
+    assert await _count_rows(database.factory, JobRun) == 2
+    stages = {stage.job: stage for stage in ingest.failure_report(now=next_burst)}
+    assert stages[ingest.JOB_INGEST_EVALUATION].last_error is not None
+    assert stages[ingest.JOB_INGEST_DISCOVERY].last_error is None
+    assert stages[ingest.JOB_INGEST_DISCOVERY].last_run_at == next_burst
 
 
 async def test_a_missing_alerting_module_is_loud_and_writes_nothing(

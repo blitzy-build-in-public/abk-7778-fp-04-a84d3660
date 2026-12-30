@@ -24,6 +24,13 @@ Authentication is real rather than stubbed: an operator user, a live ``sessions`
 The run is held open by a never-finishing task in ``app.services.deployments._tasks``, so
 the subscriber blocks on its queue exactly as it would during a real deploy.
 
+Three further cases cover the route's id and failure contract on the same harness: an id
+outside the signed 64-bit range of ``deployments.id`` is refused by FastAPI's parameter
+validation before the accept (close ``1008``) and never reaches the driver, an in-range id
+that names no row closes the accepted socket ``4404``, and an ``AppError`` out of the
+relay closes ``1011`` after a warning that carries ``deployment_id`` and ``error_code``
+as structured fields.
+
 The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset, so
 a unit-only run needs no database.
 """
@@ -32,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -58,7 +66,8 @@ from app.api.deps import REFRESH_COOKIE_NAME
 from app.db.models import Base, Deployment, DeploymentTarget, Host, User
 from app.db.models import Session as SessionRow
 from app.db.session import get_session
-from app.schemas.common import AppError
+from app.main import JsonLogFormatter
+from app.schemas.common import AppError, ErrorCode
 from app.security.jwt import format_refresh_cookie
 from app.security.passwords import hash_password
 from app.security.tickets import TicketResource, reset_tickets, tickets
@@ -299,9 +308,10 @@ def app(database: _Database, monkeypatch: pytest.MonkeyPatch) -> Iterator[FastAP
 # --------------------------------------------------------------------------- harness
 
 
-def _scope(database: _Database, *, ticket: str) -> dict[str, Any]:
+def _scope(database: _Database, *, ticket: str, deployment_id: int | None = None) -> dict[str, Any]:
     """Return the ASGI websocket scope one authenticated progress-socket handshake uses."""
-    path = f"/api/v1/deployments/{database.deployment_id}/stream"
+    target = database.deployment_id if deployment_id is None else deployment_id
+    path = f"/api/v1/deployments/{target}/stream"
     headers = [
         (b"host", b"testserver"),
         (b"connection", b"upgrade"),
@@ -466,3 +476,113 @@ async def test_the_progress_socket_pins_no_pooled_connection_while_it_waits(
     finally:
         await _close_socket(socket)
         await _release_runner(database.deployment_id, runner)
+
+
+# ---------------------------------------------------------------------------- the id bound
+
+
+@pytest.mark.parametrize("deployment_id", [0, 1 << 63])
+async def test_an_id_outside_the_signed_64_bit_range_is_refused_before_the_accept(
+    app: FastAPI, database: _Database, deployment_id: int
+) -> None:
+    """A deployment id the bigint column cannot hold closes ``1008`` with no accept.
+
+    FastAPI's websocket parameter validation rejects the id before the handler runs, so
+    the framework answers ``websocket.close`` ``1008`` without accepting the socket —
+    uvicorn turns that into an HTTP 403 handshake rejection — and the driver never binds
+    a value outside the signed 64-bit range ``deployments.id`` holds.
+    """
+    ticket = await tickets.mint(database.operator_id, TicketResource.stream, role="operator")
+    socket = _open_socket(app, _scope(database, ticket=ticket.value, deployment_id=deployment_id))
+    await asyncio.wait_for(socket.task, timeout=WAIT_SECONDS)
+
+    assert [message["type"] for message in socket.sent] == ["websocket.close"]
+    assert socket.sent[0]["code"] == 1008
+    assert socket.sent[0]["reason"]
+    assert database.engine.pool.checkedout() == 0
+
+
+@pytest.mark.parametrize("deployment_id", [999999, (1 << 63) - 1])
+async def test_an_in_range_id_naming_no_deployment_closes_4404(
+    app: FastAPI, database: _Database, deployment_id: int
+) -> None:
+    """An in-range id that names no row is accepted and then closed ``4404``.
+
+    The signed 64-bit maximum is inclusive, so the handshake is accepted and the
+    documented close code for a missing deployment reaches the browser.
+    """
+    ticket = await tickets.mint(database.operator_id, TicketResource.stream, role="operator")
+    socket = _open_socket(app, _scope(database, ticket=ticket.value, deployment_id=deployment_id))
+    await asyncio.wait_for(socket.task, timeout=WAIT_SECONDS)
+
+    assert [message["type"] for message in socket.sent] == [
+        "websocket.accept",
+        "websocket.close",
+    ]
+    assert socket.sent[1] == {"type": "websocket.close", "code": 4404, "reason": ""}
+    assert database.engine.pool.checkedout() == 0
+
+
+# ------------------------------------------------------------------ the failure contract
+
+
+async def test_an_unexpected_stream_failure_closes_1011_and_logs_structured_fields(
+    app: FastAPI,
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An ``AppError`` out of the relay closes ``1011`` after a structured warning.
+
+    The warning keeps its readable message and carries the deployment id and the error
+    code as ``extra`` members, which ``app.main.JsonLogFormatter`` emits under their own
+    keys beside ``ts``, ``level``, ``logger`` and ``message`` so a collector filters on
+    them without parsing prose (plan 0.14.1). The failure carries no secret: an integer id
+    and an :class:`app.schemas.common.ErrorCode` token.
+    """
+
+    async def _broken_stream(session: AsyncSession, deployment_id: int) -> AsyncIterator[Any]:
+        raise AppError(
+            code=ErrorCode.agent_error,
+            message="the agent refused the deployment stream",
+            status_code=502,
+        )
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(deployments, "stream", _broken_stream)
+    ticket = await tickets.mint(database.operator_id, TicketResource.stream, role="operator")
+    socket = _open_socket(app, _scope(database, ticket=ticket.value))
+    with caplog.at_level(logging.WARNING, logger="app.api.routes_deployments"):
+        await asyncio.wait_for(socket.task, timeout=WAIT_SECONDS)
+
+    assert [message["type"] for message in socket.sent] == [
+        "websocket.accept",
+        "websocket.close",
+    ]
+    assert socket.sent[1] == {"type": "websocket.close", "code": 1011, "reason": ""}
+
+    records = [record for record in caplog.records if record.name == "app.api.routes_deployments"]
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelname == "WARNING"
+    assert record.deployment_id == database.deployment_id
+    assert record.error_code == "agent_error"
+    assert record.getMessage() == (
+        f"deployment stream {database.deployment_id} could not continue: agent_error"
+    )
+
+    payload = json.loads(JsonLogFormatter().format(record))
+    assert payload["level"] == "WARNING"
+    assert payload["logger"] == "app.api.routes_deployments"
+    assert payload["deployment_id"] == database.deployment_id
+    assert payload["error_code"] == "agent_error"
+    assert set(payload) == {
+        "ts",
+        "level",
+        "logger",
+        "message",
+        "deployment_id",
+        "error_code",
+    }
+    assert "the agent refused the deployment stream" not in json.dumps(payload)
+    assert database.engine.pool.checkedout() == 0

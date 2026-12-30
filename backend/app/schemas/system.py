@@ -44,8 +44,10 @@ class WorkerStatus(BaseModel):
 
     ``job`` is the job's name — the scheduler's eight loops ``liveness``, ``evaluation``,
     ``topology``, ``log_partitions``, ``retention``, ``influx_tasks``, ``agent_channels``
-    and ``housekeeping``, or ``notifications`` for the continuous notification dispatcher
-    that :func:`app.workers.scheduler.status` publishes beside them (plan 0.7.4). The
+    and ``housekeeping``, the two ingest stages ``ingest_evaluation`` and
+    ``ingest_discovery`` that run inside each accepted report rather than on a tick, or
+    ``notifications`` for the continuous notification dispatcher that
+    :func:`app.workers.scheduler.status` publishes beside them (plan 0.7.4, 0.14.2). The
     dashboard contract names the field ``job`` (``frontend/src/api/types.ts``), so that is
     what the wire carries; ``name`` is accepted as an input alias so code that speaks of a
     job's name validates against the same model.
@@ -75,9 +77,10 @@ class WorkersHealth(HealthComponent):
     0.7.4 requires every background job's failure to be visible in the same response.
     This subclass is both: ``ok`` is ``False`` whenever any job's ``last_error`` is set,
     ``detail`` says in a sentence what is wrong, and ``jobs`` names the job that failed.
-    ``jobs`` carries the eight scheduled loops and the ``notifications`` dispatcher job,
-    so a dispatcher that is not running, an open circuit breaker or a failed delivery
-    marks this component ``ok=False`` with ``failing jobs: notifications`` in ``detail``.
+    ``jobs`` carries the eight scheduled loops, the two ingest stages and the
+    ``notifications`` dispatcher job, so a dispatcher that is not running, an open circuit
+    breaker, a failed delivery or an ingest stage failing inside its savepoint marks this
+    component ``ok=False`` with the failing jobs named in ``detail``.
     Unknown keys are forbidden through :class:`HealthComponent`'s closed configuration.
     """
 
@@ -101,9 +104,9 @@ class HealthReport(BaseModel):
       task is missing.
     - ``agent_channels``: the control-channel registry; ``detail`` may carry a count
       such as ``"3 connected"``.
-    - ``workers``: the background loops and the ``notifications`` dispatcher,
-      ``ok=False`` when any job's ``last_error`` is set, with the per-job detail in
-      ``jobs``.
+    - ``workers``: the background loops, the two ingest stages and the ``notifications``
+      dispatcher, ``ok=False`` when any job's ``last_error`` is set, with the per-job
+      detail in ``jobs``.
     - ``static_bundle``: whether the built dashboard was found — in the runtime image at
       ``/app/static``, or in the checkout's ``frontend/dist`` for a backend run natively
       from the repository.

@@ -11,9 +11,11 @@ PostgreSQL in ``tests/integration/test_workers_retention.py``.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -103,7 +105,17 @@ def test_the_two_conditional_windows_name_their_predicates() -> None:
     assert _window("alert_instances").predicate == "state = 'resolved'"
     assert _window("host_status_events").predicate == "ended_at IS NOT NULL"
     assert _window("alert_instances").timestamp_column == "resolved_at"
-    assert _window("host_status_events").timestamp_column == "started_at"
+    assert _window("host_status_events").timestamp_column == "ended_at"
+
+
+def test_the_host_status_events_window_prunes_on_the_interval_end() -> None:
+    """The window keys on ``ended_at``: a long-lived interval that closed inside it survives."""
+    sql, params = _compiled("host_status_events")
+
+    assert "host_status_events.ended_at <" in sql
+    assert "host_status_events.started_at" not in sql
+    assert "ended_at IS NOT NULL" in sql
+    assert params == {"ended_at_1": NOW, "param_1": BATCH_SIZE}
 
 
 def test_deployments_is_the_one_window_that_keeps_the_rollback_target() -> None:
@@ -371,3 +383,244 @@ async def test_run_returns_quietly_when_every_table_succeeded(
     )
 
     assert await run(now=NOW) is None
+
+
+# ------------------------------------------------- the tick's log records and bookkeeping
+
+
+class _FakeSession:
+    """A session double that answers every statement without a database.
+
+    ``execute`` reports the same ``rowcount`` for every statement, so a prune statement
+    deletes that many rows and the loop of :func:`_delete_in_batches` stops after one
+    batch. ``fail_delete`` makes the prune's ``DELETE`` raise, ``fail_commit`` makes the
+    commit raise, and every call is counted so a test can assert on the rollback.
+    """
+
+    def __init__(
+        self,
+        *,
+        rowcount: int = 0,
+        fail_delete: BaseException | None = None,
+        fail_commit: BaseException | None = None,
+    ) -> None:
+        self.rowcount = rowcount
+        self.fail_delete = fail_delete
+        self.fail_commit = fail_commit
+        self.commits = 0
+        self.rollbacks = 0
+
+    @asynccontextmanager
+    async def begin_nested(self) -> AsyncIterator[None]:
+        yield None
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if self.fail_delete is not None and statement.is_delete:
+            raise self.fail_delete
+        return SimpleNamespace(rowcount=self.rowcount)
+
+    async def commit(self) -> None:
+        self.commits += 1
+        if self.fail_commit is not None:
+            raise self.fail_commit
+
+    async def rollback(self) -> None:
+        self.rollbacks += 1
+
+
+def _scope_over(session: _FakeSession) -> Any:
+    """Return a ``session_scope`` stand-in that yields ``session``."""
+
+    @asynccontextmanager
+    async def scope(*args: Any, **kwargs: Any) -> AsyncIterator[_FakeSession]:
+        yield session
+
+    return scope
+
+
+async def test_the_prune_and_run_records_carry_their_numbers_as_structured_fields(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both ``info`` records keep a static message and carry their values as extra fields.
+
+    ``JsonLogFormatter`` emits every non-standard ``LogRecord`` attribute under its own
+    JSON key (plan 0.14.1), so an operator can filter and sum on ``table``, ``removed``
+    and ``duration_ms`` instead of parsing prose.
+    """
+    session = _FakeSession(rowcount=3)
+    _stub_enforce(
+        monkeypatch,
+        [
+            RetentionResult("alert_events", 5, "ok", None, 7),
+            RetentionResult("hosts", 0, "skipped", None, 0),
+        ],
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.workers.retention"):
+        await enforce(session, now=NOW, windows=(_window("alert_events"), _window("host_actions")))
+        await run(now=NOW)
+
+    pruned = [
+        record for record in caplog.records if record.getMessage() == "Retention pruned table"
+    ]
+    assert [record.__dict__["table"] for record in pruned] == ["alert_events", "host_actions"]
+    assert [record.__dict__["removed"] for record in pruned] == [3, 3]
+    for record in pruned:
+        assert isinstance(record.__dict__["duration_ms"], int)
+        assert record.__dict__["duration_ms"] >= 0
+        # The values are fields, never interpolated back into the message.
+        assert record.__dict__["table"] not in record.getMessage()
+        assert record.args == ()
+
+    (finished,) = [
+        record for record in caplog.records if record.getMessage() == "Retention run finished"
+    ]
+    assert finished.__dict__["tables"] == 2
+    assert finished.__dict__["removed"] == 5
+    assert isinstance(finished.__dict__["duration_ms"], int)
+    assert finished.__dict__["duration_ms"] >= 0
+    assert finished.args == ()
+
+
+async def test_a_failing_table_reaches_the_scheduler_as_the_only_error_record(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The retention logger writes no ``error`` record; the scheduler's job-named one is it.
+
+    Plan 0.7.4 makes the scheduler's record the single record of a failed tick, and
+    :class:`RetentionError` carries each failing table with its redacted failure text so
+    the scheduler's ``last_error`` and its log line say which table failed and why.
+    """
+    session = _FakeSession(fail_delete=RuntimeError("relation does not exist"))
+
+    async def _no_expired_partitions(session: Any, *, now: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(retention, "session_scope", _scope_over(session))
+    monkeypatch.setattr(retention.logs, "drop_expired", _no_expired_partitions)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="app.workers.retention"),
+        pytest.raises(RetentionError) as caught,
+    ):
+        await run(now=NOW)
+
+    message = str(caught.value)
+    assert "alert_events: RuntimeError: relation does not exist" in message
+    assert "host_actions: RuntimeError: relation does not exist" in message
+    assert [record.levelname for record in caplog.records if record.levelno >= logging.ERROR] == []
+
+
+async def test_a_refused_job_runs_write_is_contained_and_the_remaining_tables_still_run(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bookkeeping failure fails its own table only and is rolled back, not raised."""
+    session = _FakeSession(rowcount=3)
+    real_record_run = retention._record_run
+
+    async def failing_record_run(
+        session: Any,
+        window: RetentionWindow,
+        moment: datetime,
+        *,
+        status: str,
+        removed: int,
+        duration_ms: int,
+        error: str | None,
+    ) -> None:
+        if window.table == "alert_events":
+            raise RuntimeError("job_runs refused")
+        await real_record_run(
+            session,
+            window,
+            moment,
+            status=status,
+            removed=removed,
+            duration_ms=duration_ms,
+            error=error,
+        )
+
+    monkeypatch.setattr(retention, "_record_run", failing_record_run)
+
+    with caplog.at_level(logging.INFO, logger="app.workers.retention"):
+        results = await enforce(
+            session, now=NOW, windows=(_window("alert_events"), _window("host_actions"))
+        )
+
+    assert [result.table for result in results] == ["alert_events", "host_actions"]
+    failed, kept = results
+    assert (failed.status, failed.deleted) == ("failed", 0)
+    assert failed.error == "job_runs: RuntimeError: job_runs refused"
+    # The loop went on: the second table pruned and committed its own work.
+    assert (kept.status, kept.deleted) == ("ok", 3)
+    assert (session.commits, session.rollbacks) == (1, 1)
+    # No record claims the rolled-back prune happened; the emitted one is the second table's.
+    assert [
+        record.__dict__["table"]
+        for record in caplog.records
+        if record.getMessage() == "Retention pruned table"
+    ] == ["host_actions"]
+
+
+@pytest.mark.parametrize(
+    ("failing_step", "failure"),
+    [
+        pytest.param("record_run", "RuntimeError: bookkeeping refused", id="job-runs-write"),
+        pytest.param("commit", "RuntimeError: commit refused", id="commit"),
+    ],
+)
+@pytest.mark.parametrize(
+    "prior_error",
+    [
+        pytest.param(None, id="no-delete-failure"),
+        pytest.param("IntegrityError: delete refused", id="after-a-delete-failure"),
+    ],
+)
+async def test_a_bookkeeping_failure_keeps_a_delete_failure_ahead_of_its_own(
+    monkeypatch: pytest.MonkeyPatch, failing_step: str, failure: str, prior_error: str | None
+) -> None:
+    """Either half of the bookkeeping failing fails the table and keeps both causes' text."""
+    session = _FakeSession(
+        fail_commit=RuntimeError("commit refused") if failing_step == "commit" else None
+    )
+
+    async def failing_record_run(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("bookkeeping refused")
+
+    if failing_step == "record_run":
+        monkeypatch.setattr(retention, "_record_run", failing_record_run)
+
+    delete_step = RetentionResult(
+        table="alert_events",
+        deleted=4,
+        status="failed" if prior_error else "ok",
+        error=prior_error,
+        duration_ms=9,
+    )
+    result = await retention._commit_and_record(session, _window("alert_events"), NOW, delete_step)
+
+    expected = f"{prior_error}; job_runs: {failure}" if prior_error else f"job_runs: {failure}"
+    assert (result.table, result.status, result.deleted) == ("alert_events", "failed", 0)
+    assert result.error == expected
+    assert result.duration_ms == 9
+    assert session.rollbacks == 1
+
+
+async def test_a_combined_bookkeeping_failure_is_cut_to_the_health_response_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two bounded texts can still exceed the bound together, so the join is bounded too."""
+
+    async def failing_record_run(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("y" * 60)
+
+    monkeypatch.setattr(retention, "_record_run", failing_record_run)
+    session = _FakeSession()
+    delete_step = RetentionResult("alert_events", 0, "failed", "x" * 290, 3)
+
+    result = await retention._commit_and_record(session, _window("alert_events"), NOW, delete_step)
+
+    assert result.error is not None
+    assert len(result.error) == retention.MAX_ERROR_CHARS
+    assert result.error.endswith("\u2026")
+    assert result.error.startswith("x" * 10)

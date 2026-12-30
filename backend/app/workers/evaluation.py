@@ -30,15 +30,17 @@ running tick has already advanced, so :func:`run` drops an overlapping tick and
 returns at once instead of awaiting the one in flight. The per-host half of the same
 rule lives in :mod:`app.services.alerting` and is deliberately not repeated here.
 
-Why a failed tick propagates
-----------------------------
-Nothing is swallowed: the failure is logged through :func:`app.settings.redact` and
-re-raised, so :mod:`app.workers.scheduler` records it against the ``evaluation``
-job's ``last_error`` for ``GET /api/v1/system/health`` — the only place an operator
-learns that alerts stopped being re-evaluated. Swallowing it would show a healthy
-job beside a sweep doing nothing (plan 0.7.4, 0.14.1). The next tick retries in full
-and no open instance is ever reset by a failure or a restart: the state is read back
-from the database on every tick, never rebuilt from memory.
+Why a failed tick propagates unlogged here
+------------------------------------------
+Nothing is swallowed, and nothing is logged twice: the failure propagates out of
+:func:`run` without a record of its own, so :mod:`app.workers.scheduler` records it
+once against the ``evaluation`` job's ``last_error`` and logs the job-named error
+the operator reads in ``GET /api/v1/system/health`` — the only place they learn that
+alerts stopped being re-evaluated. Swallowing it would show a healthy job beside a
+sweep doing nothing, and a second record here would duplicate the scheduler's
+(plan 0.7.4, 0.14.1). The next tick retries in full and no open instance is ever
+reset by a failure or a restart: the state is read back from the database on every
+tick, never rebuilt from memory.
 """
 
 from __future__ import annotations
@@ -52,7 +54,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import session_scope
 from app.services import alerting
-from app.settings import redact
 
 # The names the scheduler registers and the run's own tests drive. The tick's guard
 # and its completion stamp (``reset_evaluation_state``, ``last_result``) stay module
@@ -136,17 +137,25 @@ async def run(now: datetime | None = None) -> None:
     A tick that does run opens exactly one session through
     :func:`app.db.session.session_scope` — the block a worker opens for itself, never
     the request dependency — and hands it to :func:`sweep_once`. The guard is cleared
-    in ``finally``, so a sweep that raises still leaves the next tick free to run.
+    in ``finally``, so a sweep that raises still leaves the next tick free to run. A
+    completed tick logs at debug with its ``outcome``, ``transitions`` and
+    ``latency_ms`` as structured fields, and a skipped tick logs its ``outcome`` the
+    same way, so a collector filters on those keys rather than parsing prose
+    (plan 0.14.1).
 
-    The failure is neither swallowed nor retried here: the scheduler records it
-    against the ``evaluation`` job for ``GET /api/v1/system/health`` and retries on
-    the next tick, and the open instances this tick did not reach stay exactly as
-    they were. ``now`` is the clock a test injects; the scheduler passes nothing and
-    the tick reads the wall clock.
+    The failure is neither swallowed, logged nor retried here: it propagates to the
+    scheduler, which records it once against the ``evaluation`` job for
+    ``GET /api/v1/system/health`` and logs it with the job's name, and the next tick
+    retries, while the open instances this tick did not reach stay exactly as they
+    were. ``now`` is the clock a test injects; the scheduler passes nothing and the
+    tick reads the wall clock.
     """
     global _tick_in_progress, _last_completed_at
     if _tick_in_progress:
-        logger.debug("evaluation tick skipped: previous tick still running")
+        logger.debug(
+            "evaluation tick skipped: previous tick still running",
+            extra={"outcome": "skipped"},
+        )
         return
     _tick_in_progress = True
     moment = datetime.now(tz=UTC) if now is None else now
@@ -154,16 +163,14 @@ async def run(now: datetime | None = None) -> None:
     try:
         async with session_scope() as session:
             transitions = await sweep_once(session, now=moment)
-    except Exception as error:  # logged here with the tick's own context, then re-raised
-        logger.warning(
-            "alert evaluation tick failed: %s: %s", type(error).__name__, redact(str(error))
-        )
-        raise
     finally:
         _tick_in_progress = False
     _last_completed_at = moment
     logger.debug(
-        "alert evaluation tick finished: %d transition(s) in %.1f ms",
-        transitions,
-        (time.perf_counter() - started) * 1000.0,
+        "alert evaluation tick finished",
+        extra={
+            "outcome": "completed",
+            "transitions": transitions,
+            "latency_ms": round((time.perf_counter() - started) * 1000.0, 1),
+        },
     )

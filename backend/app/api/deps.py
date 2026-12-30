@@ -35,6 +35,17 @@ security contracts are stated once here:
   their 60-second life, so the only place a value is touched is the call into
   :meth:`app.security.tickets.TicketStore.consume`, and the refusals repeat nothing but
   the store's own fixed wording.
+* **0.3.3, 0.14.1 — a store outage during authentication is a stated answer, not a
+  defect.** Both HTTP credential gates read a row from PostgreSQL, so while the store is
+  unreachable each classifies the failure through
+  :func:`app.db.session.database_unavailable` and answers ``503 storage_unavailable`` in
+  the uniform envelope: :func:`get_current_user` for every authenticated dashboard route
+  and :func:`get_agent_host` for the agent ingest routes. Without it the driver's own
+  exception would reach the unhandled-error handler as ``500 internal_error``, reporting
+  an outage as a defect and giving the dashboard no distinct state to render. Credential
+  verification still comes first: the token is verified before the store is read, so a
+  missing, malformed, expired or forged credential is the same ``401`` whatever state
+  the store is in, and an :class:`~app.schemas.common.AppError` is never reclassified.
 
 Four implementation decisions are recorded here because a reader would otherwise
 reasonably expect the opposite:
@@ -229,6 +240,31 @@ def _forbidden(message: str) -> AppError:
     return AppError(code=ErrorCode.forbidden, message=message, status_code=403)
 
 
+def _store_outage(error: Exception, *, operation: str) -> AppError | None:
+    """Return the ``503 storage_unavailable`` refusal when ``error`` is a store outage.
+
+    The single place the two HTTP credential gates classify a PostgreSQL connectivity
+    failure, so both treat an unreachable store the same way
+    :func:`app.api.routes_agent._database_outage` does: the classification and the fixed
+    sentence are :func:`app.db.session.database_unavailable`'s, and every other error —
+    an :class:`~app.schemas.common.AppError` a gate already chose, or an ordinary defect —
+    returns ``None`` so the caller re-raises it unchanged.
+
+    ``operation`` names the gate in the one WARNING line. Only the operation and the
+    exception class are recorded: a driver's message can carry the target, and the DSN
+    holds the password (plan 0.14.1, 0.14.2).
+    """
+    unavailable = database_unavailable(error)
+    if unavailable is None:
+        return None
+    logger.warning(
+        "%s could not reach PostgreSQL (%s); answering storage_unavailable",
+        operation,
+        type(error).__name__,
+    )
+    return unavailable
+
+
 # The request-scoped session, re-exported so a router imports one symbol per concern.
 # ``app.db.session.get_session`` owns the engine, the pool and the transaction policy:
 # it never commits and rolls back on any exception, so a service commits at its own
@@ -282,6 +318,16 @@ async def get_current_user(request: Request, session: SessionDep) -> User:
     a caller probe which ids exist), while a token for a deactivated account is
     ``forbidden``, because the identity is real and the account is not allowed to act.
 
+    An unreachable PostgreSQL answers ``503 storage_unavailable`` rather than escaping as
+    an unhandled error. This row read is the first store access on every authenticated
+    dashboard route, so during an outage the credential check would otherwise answer ``500
+    internal_error`` — a status that reports the outage as a defect and gives the
+    dashboard no distinct state to render (plan 0.3.3, 0.14.1). The classification is
+    :func:`app.db.session.database_unavailable` through :func:`_store_outage`, which
+    echoes nothing the driver said; the token is still verified first, so a missing,
+    malformed, expired or forged credential is the same ``401`` whatever state the store
+    is in.
+
     The returned row is authoritative for the role: :func:`require_role` reads
     ``user.role`` from the database rather than from the token's ``role`` claim, so a
     demoted user loses the higher-privilege routes at their next request instead of
@@ -294,7 +340,13 @@ async def get_current_user(request: Request, session: SessionDep) -> User:
 
     claims: TokenClaims = decode_token(token)
 
-    user = await session.get(User, claims.user_id)
+    try:
+        user = await session.get(User, claims.user_id)
+    except Exception as error:
+        unavailable = _store_outage(error, operation="dashboard authentication")
+        if unavailable is None:
+            raise
+        raise unavailable from error
     if user is None:
         raise _unauthorized("access token is not valid")
     if not user.is_active:
@@ -474,12 +526,13 @@ async def get_agent_host(request: Request, session: SessionDep) -> Host:
     an unhandled error. This lookup is the first store access on both agent ingest routes,
     so during an outage the credential check would otherwise answer ``500 internal_error``
     — a status that sends the agent neither back to its spool nor to a stated cause (plan
-    0.3.3, 0.14.1). The classification is :func:`app.db.session.database_unavailable`,
-    and only this HTTP entry point wraps it: :func:`agent_host_from_websocket` does not,
-    because :func:`app.api.routes_agent.agent_channel` turns every ``AppError`` from this
-    verifier into the ``1008`` close, which the agent treats as a terminal authentication
-    failure and never reconnects from; a store outage must leave the channel reconnecting
-    with its own backoff.
+    0.3.3, 0.14.1). The classification is :func:`app.db.session.database_unavailable`
+    through :func:`_store_outage`, and of the two agent entry points only this HTTP one
+    wraps it: :func:`agent_host_from_websocket` does not, because
+    :func:`app.api.routes_agent.agent_channel` turns every ``AppError`` from this verifier
+    into the ``1008`` close, which the agent treats as a terminal authentication failure
+    and never reconnects from; a store outage must leave the channel reconnecting with
+    its own backoff.
     """
     try:
         return await _verify_agent_host(
@@ -488,13 +541,9 @@ async def get_agent_host(request: Request, session: SessionDep) -> Host:
             authorization=request.headers.get("authorization"),
         )
     except Exception as error:
-        unavailable = database_unavailable(error)
+        unavailable = _store_outage(error, operation="agent authentication")
         if unavailable is None:
             raise
-        logger.warning(
-            "agent authentication could not reach PostgreSQL (%s); answering storage_unavailable",
-            type(error).__name__,
-        )
         raise unavailable from error
 
 

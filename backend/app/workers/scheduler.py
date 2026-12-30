@@ -400,6 +400,13 @@ class Scheduler:
     One task per job, and inside it the ticks run strictly in sequence: a tick that
     takes longer than its interval delays its own next tick instead of overlapping
     it, so two runs of the same job can never interleave their writes.
+
+    :meth:`run_once` runs one registered job's tick once on a caller's behalf — the
+    path a test takes to exercise a worker deliberately (``tests/conftest.py``'s
+    ``run_job_once``). It is the loop's own tick and its own bookkeeping, so the
+    outcome lands on the :class:`Job` record :meth:`status` reports and the health
+    endpoints publish (plan 0.7.4, plan 0.14.2); where the loop contains a failure,
+    :meth:`run_once` re-raises it to the caller that asked for that tick.
     """
 
     def __init__(self, jobs: Iterable[Job] = ()) -> None:
@@ -493,6 +500,27 @@ class Scheduler:
             for job in self._jobs
         ]
 
+    async def run_once(self, name: str) -> object:
+        """Run the registered job ``name`` exactly once and return its tick's value.
+
+        The tick is the registered job's own, and so is the bookkeeping: the outcome
+        lands on that :class:`Job` record, which is the record :meth:`status` — and
+        therefore ``GET /healthz`` and ``GET /api/v1/system/health`` — publishes, so a
+        caller that drives a tick on purpose sees what it did in the health report
+        rather than only in its own variable. A failing tick is recorded and logged
+        there exactly as in the loop, and then re-raised: the caller asked for this one
+        tick and learns why it failed, while the loop's own path contains the same
+        failure so it can keep running (plan 0.7.4, plan 0.14.2).
+
+        :class:`ValueError` when no job of that name is registered, naming the ones
+        that are.
+        """
+        for job in self._jobs:
+            if job.name == name:
+                return await self._tick_once(job)
+        known = ", ".join(sorted(job.name for job in self._jobs))
+        raise ValueError(f"no scheduler job named {name!r}; known: {known}")
+
     async def _run_loop(self, job: Job) -> None:
         """Run one job's ticks until this task is cancelled.
 
@@ -508,6 +536,26 @@ class Scheduler:
             elapsed = time.monotonic() - started
             await asyncio.sleep(max(0.0, job.interval_seconds - elapsed))
 
+    async def _tick_once(self, job: Job) -> object:
+        """Tick ``job`` once, recording its outcome on its record, and return the value.
+
+        The one copy of the bookkeeping :meth:`_run_tick` and :meth:`run_once` share:
+        a success stamps ``last_run_at`` and clears ``last_error``, a failure stores the
+        redacted bounded text in ``last_error`` and logs it once with the job's name,
+        and the two differ only in what they do with the exception afterwards — the
+        loop contains it, :meth:`run_once` hands it to the caller. Only ``Exception``
+        is caught, so cancellation still ends a loop.
+        """
+        try:
+            value = await job.tick()
+        except Exception as error:
+            job.last_error = _failure_text(error)
+            logger.error("Background job %s failed: %s", job.name, job.last_error)
+            raise
+        job.last_run_at = datetime.now(UTC)
+        job.last_error = None
+        return value
+
     async def _run_tick(self, job: Job) -> None:
         """Run one tick of ``job``, recording its outcome and containing its failure.
 
@@ -517,13 +565,11 @@ class Scheduler:
         ``last_error`` and is logged with the job's name.
         """
         try:
-            await job.tick()
-        except Exception as error:
-            job.last_error = _failure_text(error)
-            logger.error("Background job %s failed: %s", job.name, job.last_error)
+            await self._tick_once(job)
+        except Exception:
+            # Already recorded and logged by ``_tick_once``: the loop sleeps and the
+            # next tick retries rather than the job ending here.
             return
-        job.last_run_at = datetime.now(UTC)
-        job.last_error = None
 
 
 #: The process-wide scheduler the lifespan starts and stops. One process holds one

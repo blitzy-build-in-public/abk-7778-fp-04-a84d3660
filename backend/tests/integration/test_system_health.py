@@ -48,13 +48,14 @@ disagree:
    the two ingest stages and the notification dispatcher. The six are asserted as a subset
    and the set is asserted to be exactly the documented one, so an invented name still
    fails.
-3. *What stamps ``last_run_at``.* ``run_job_once`` runs a fresh ``default_jobs()`` tick
-   and discards the job, so it records nothing the report reads, and the scheduler stamps
-   a successful tick with ``datetime.now(UTC)`` rather than an injected clock — there is
-   no ``now`` fixture in ``tests/conftest.py``. The worker cases therefore drive the
-   scheduler the router reports and bracket the stamp between the two instants the test
-   reads around the tick, which is a real value from a real tick without making the
-   assertion depend on how long anything took.
+3. *What stamps ``last_run_at``.* The scheduler stamps a successful tick with
+   ``datetime.now(UTC)`` rather than an injected clock — there is no ``now`` fixture in
+   ``tests/conftest.py``. The worker cases therefore drive the scheduler the router
+   reports and bracket the stamp between the two instants the test reads around the tick,
+   which is a real value from a real tick without making the assertion depend on how long
+   anything took. They substitute that scheduler's job registry rather than call
+   ``run_job_once``, which ticks the jobs ``default_jobs()`` registers: the failing loop
+   they need beside the healthy one is a tick of this module's own choosing.
 
 No user rules govern this folder (plan 0.12 records that none were provided). Every
 credential-shaped constant below is unmistakably a test value: it carries the ``test-`` or

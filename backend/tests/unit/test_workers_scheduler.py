@@ -396,6 +396,86 @@ async def test_a_failing_job_never_stops_its_loop_or_its_sibling() -> None:
         await scheduler.stop()
 
 
+# --- run_once() --------------------------------------------------------------------
+
+
+async def test_run_once_stamps_last_run_at_clears_a_previous_error_and_returns_the_value() -> None:
+    outcome = object()
+    ticks = 0
+
+    async def tick() -> object:
+        nonlocal ticks
+        ticks += 1
+        return outcome
+
+    job = Job(name="ok", interval_seconds=30.0, tick=tick)
+    job.last_error = "RuntimeError: the previous tick failed"
+    scheduler = Scheduler([job])
+
+    before = datetime.now(UTC)
+    value = await scheduler.run_once("ok")
+    after = datetime.now(UTC)
+
+    assert value is outcome
+    assert ticks == 1
+    assert job.last_run_at is not None
+    assert before <= job.last_run_at <= after
+    assert job.last_error is None
+    assert scheduler.running is False
+    assert scheduler.status() == [
+        WorkerStatus(job="ok", last_run_at=job.last_run_at, last_error=None)
+    ]
+
+
+async def test_run_once_records_a_redacted_error_logs_once_and_reraises(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The tick's failure is the loop's record and log, and the caller still sees why."""
+    previous_run = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
+
+    async def tick() -> None:
+        raise RuntimeError(f"could not reach {_failing_dsn()}")
+
+    job = Job(name="broken", interval_seconds=30.0, tick=tick)
+    job.last_run_at = previous_run
+    scheduler = Scheduler([job])
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="app.workers.scheduler"),
+        pytest.raises(RuntimeError, match="could not reach"),
+    ):
+        await scheduler.run_once("broken")
+
+    assert job.last_error is not None
+    assert job.last_error.startswith("RuntimeError: ")
+    assert _DSN_PASSWORD not in job.last_error
+    assert "***" in job.last_error
+    assert len(job.last_error) <= MAX_ERROR_CHARS
+    assert job.last_run_at == previous_run
+    assert scheduler.status() == [
+        WorkerStatus(job="broken", last_run_at=previous_run, last_error=job.last_error)
+    ]
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert [record.getMessage() for record in errors] == [
+        f"Background job broken failed: {job.last_error}"
+    ]
+    assert errors[0].name == "app.workers.scheduler"
+
+
+async def test_run_once_refuses_a_name_no_registered_job_carries() -> None:
+    scheduler = Scheduler(
+        [
+            Job(name="beta", interval_seconds=30.0, tick=_noop),
+            Job(name="alpha", interval_seconds=10.0, tick=_noop),
+        ]
+    )
+
+    with pytest.raises(ValueError) as raised:
+        await scheduler.run_once("missing")
+
+    assert str(raised.value) == "no scheduler job named 'missing'; known: alpha, beta"
+
+
 # --- status() ----------------------------------------------------------------------
 
 

@@ -12,11 +12,12 @@ snapshot is rebuilt by the real worker tick ``run_job_once("topology")`` or on d
 first read after a reset (plan 0.7.4).
 
 The snapshot is memory-only — plan 0.4.4 keeps no topology table — so its cache is module
-state in ``app.services.topology``. ``tests/conftest.py`` resets the process singletons it
-knows about, and neither that module nor ``app.workers.topology_worker`` is one of them; the
-autouse fixture below clears both around every test, which is what keeps this module
-order-independent. Even so, a test asserts the nodes and links it built rather than the
-total size of a cache it shares with every other test in the session.
+state in ``app.services.topology``, and the refresh time and failure flag are module state
+in ``app.workers.topology_worker``. ``tests/conftest.py`` clears both around every test
+through its autouse ``reset_singletons`` fixture; the autouse fixture below clears them
+again so this module's cases stay self-contained when it runs on its own, and that is what
+keeps the module order-independent. Even so, a test asserts the nodes and links it built
+rather than the total size of a cache it shares with every other test in the session.
 
 Failure visibility is the other half (plan 0.7.5): a rebuild whose read of the ``hosts``
 table fails keeps the previous snapshot and answers ``stale: true`` with the nodes it already
@@ -92,14 +93,15 @@ def _clean_topology_state() -> Iterator[None]:
     """Clear the topology cache and the process-global state the lifespan changes.
 
     The snapshot and the inventories ``record_inventory`` keeps in
-    ``app.services.topology``, and the last refresh time in
-    ``app.workers.topology_worker``, are module state the conftest singleton reset does not
-    know about: without clearing them around every test, a test would see the graph its
-    predecessor built. The ``client`` fixture enters the application lifespan, which calls
-    ``configure_logging`` and ``install_log_redaction``; the log-record factory, the root
-    handler and the root level are put back for the same reason, because a later test
-    that snapshots the "previous" factory would snapshot the redacting one, wrap it and
-    recurse. Cleared before as well as after, so a failing test cannot leak into the next.
+    ``app.services.topology``, and the last refresh time in ``app.workers.topology_worker``,
+    are module state the conftest ``reset_singletons`` fixture clears around every test
+    too; clearing them here as well keeps this module's cases self-contained when it runs
+    on its own, so a test never sees the graph its predecessor built. The ``client``
+    fixture enters the application lifespan, which calls ``configure_logging`` and
+    ``install_log_redaction``; the log-record factory, the root handler and the root level
+    are put back for the same reason, because a later test that snapshots the "previous"
+    factory would snapshot the redacting one, wrap it and recurse. Cleared before as well
+    as after, so a failing test cannot leak into the next.
     """
     topology.reset_topology()
     topology_worker.reset_topology_worker()

@@ -212,10 +212,11 @@ from app.schemas.common import AppError, ErrorCode, new_ulid
 from app.security import jwt as jwt_security
 from app.security import passwords, ratelimit, tickets, tokens
 from app.security.allowlist import validate_host_name
-from app.services import ingest, realtime
+from app.services import ingest, realtime, topology
 from app.services import notifications as notifications_service
 from app.settings import Settings, get_settings, redact, reset_settings_cache
 from app.workers import scheduler as scheduler_module
+from app.workers import topology_worker
 
 __all__ = [
     "BASE_ENV",
@@ -1750,8 +1751,12 @@ async def _reset_process_singletons() -> None:
 
     A leaked singleton is the classic source of an order-dependent failure: the rate
     limiter's buckets, the ticket table, the alert hub's subscribers, the agent registry's
-    connections, the InfluxDB store and the scheduler are all module state that outlives a
-    test, so each one is reset rather than left to the next test's luck.
+    connections, the topology snapshot and the inventories behind it, the topology
+    worker's refresh time and failure flag, the InfluxDB store and the scheduler are all
+    module state that outlives a test, so each one is reset rather than left to the next
+    test's luck. The configuration cache, the ingest dedupe window and its published stage
+    failures, the agent-token failure counter, the log-record factory and the database
+    engine are cleared here for the same reason.
     """
     # The configuration cache first: everything below may resolve settings.
     reset_settings_cache()
@@ -1767,6 +1772,14 @@ async def _reset_process_singletons() -> None:
     tickets.reset_tickets()
     ratelimit.reset_limiter()
     scheduler_module.reset_scheduler()
+    # The topology graph and the clock that keeps it fresh are process state too. The
+    # snapshot, its inventories and metadata and the worker's refresh time, failure flag
+    # and injected clock all live in module globals, so a graph one test built would
+    # otherwise be the graph the next test reads from ``GET /api/v1/topology``, and a
+    # failure record left on the worker would leave the next test's snapshot reported
+    # stale before its first refresh.
+    topology.reset_topology()
+    topology_worker.reset_topology_worker()
     # The five-failure agent-token revocation counter is process state too.
     tokens.auth_failures.reset_all()
     # The log-record factory is process state as well: the application lifespan installs
@@ -2650,18 +2663,28 @@ def run_job_once() -> Callable[..., Any]:
     """Return an async function that runs one named scheduler job's tick exactly once.
 
     The scheduler itself never ticks during a test — ``no_background_loops`` sees to that —
-    so a worker is exercised deliberately: ``await run_job_once("liveness")`` looks the job
-    up in :func:`app.workers.scheduler.default_jobs` by name and awaits its tick. The tick
-    opens its own session through ``app.db.session.session_scope()``, which
-    ``app_instance`` has already pointed at the test session, so the rows it writes are the
-    ones the assertion reads.
+    so a worker is exercised deliberately: ``await run_job_once("liveness")`` runs the
+    process-wide scheduler's registered job of that name through
+    :meth:`app.workers.scheduler.Scheduler.run_once`, so what the tick did lands on the
+    ``Job`` record :func:`app.workers.scheduler.status` — and therefore
+    ``GET /api/v1/system/health`` and ``GET /healthz`` — publish, rather than on a record
+    thrown away. The tick opens its own session through
+    ``app.db.session.session_scope()``, which ``app_instance`` has already pointed at the
+    test session, so the rows it writes are the ones the assertion reads.
+
+    The tick itself is taken from :func:`app.workers.scheduler.default_jobs` on every call,
+    because the registered job bound its tick when ``reset_scheduler()`` built it: a test
+    that rebinds a worker's module-level ``run`` (``test_uptime_sla.py`` injects a clock
+    that way) would otherwise tick the function the module held before the patch. A name no
+    job carries raises the ``ValueError`` ``run_once`` raises, naming the registered jobs.
     """
 
     async def _run_job_once(name: str) -> Any:
-        jobs = {job.name: job for job in scheduler_module.default_jobs()}
-        job = jobs.get(name)
-        if job is None:
-            raise ValueError(f"no scheduler job named {name!r}; known: {', '.join(sorted(jobs))}")
-        return await job.tick()
+        scheduler = scheduler_module.scheduler
+        ticks = {job.name: job.tick for job in scheduler_module.default_jobs()}
+        registered = next((job for job in scheduler.jobs() if job.name == name), None)
+        if registered is not None and name in ticks:
+            registered.tick = ticks[name]
+        return await scheduler.run_once(name)
 
     return _run_job_once

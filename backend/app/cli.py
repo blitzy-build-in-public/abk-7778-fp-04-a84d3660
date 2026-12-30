@@ -3,7 +3,7 @@
 ``python -m app.cli <command>`` is how the control plane is started and provisioned:
 
 * ``serve`` runs ``app.main:app`` under uvicorn with the WebSocket keepalive the
-  agent channel contract fixes (plan 0.7.3).
+  agent channel contract fixes (plan 0.7.3) and the log level the operator asks for.
 * ``seed`` creates the reference data the composed stack cannot boot without
   (plan 0.4.4, 0.10.1): the bootstrap administrator from
   ``FLEETVIEW_BOOTSTRAP_ADMIN_*``, the three simulated hosts with their agent
@@ -13,7 +13,8 @@
   simulated hosts read their identity from. The compose seed job runs it on every
   ``make up``, so it is idempotent: a row that already exists is left untouched.
 * ``create-user`` creates one local dashboard account.
-* ``rotate-token`` replaces one host's agent token and prints the plaintext once.
+* ``rotate-token`` replaces one host's agent token, prints the plaintext once and,
+  given ``--seed-dir``, rewrites that host's token file in the seed volume.
 
 Three invariants hold for every command:
 
@@ -123,6 +124,12 @@ SIMULATED_HOST_NAMES: Final[tuple[str, ...]] = ("sim-host-a", "sim-host-b", "sim
 # The agent's default report cadence, the hosts table's server default (plan 0.4.2).
 _HOST_REPORT_INTERVAL_SECONDS: Final[int] = 30
 
+# The seed is one transaction and another writer can win a natural key between this run's
+# read and its insert, so a pass is attempted twice before the collision is reported.
+_SEED_ATTEMPTS: Final[int] = 2
+# PostgreSQL's unique_violation SQLSTATE: the only integrity error such a collision leaves.
+_UNIQUE_VIOLATION: Final[str] = "23505"
+
 # The serve defaults, overridable on the command line. The bind address is the IPv4
 # unspecified address: every port the container publishes (plan 0.10.1 maps 8000) is
 # forwarded to the container interface, so a server bound only to loopback inside the
@@ -130,6 +137,18 @@ _HOST_REPORT_INTERVAL_SECONDS: Final[int] = 30
 # is, so the deliberate container default is not read as an accidental exposure.
 _DEFAULT_SERVE_HOST: Final[str] = str(ipaddress.IPv4Address(0))
 _DEFAULT_SERVE_PORT: Final[int] = 8000
+
+# The levels ``serve --log-level`` accepts and the standard-library level each selects.
+# ``app.main.install_configured_logging`` only ever *raises* the root level to its own INFO
+# floor, so a level chosen here before the server starts — ``debug`` in particular — is what
+# the whole process logs at. uvicorn takes the name as it stands for its own loggers.
+_SERVE_LOG_LEVELS: Final[dict[str, int]] = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+}
+_DEFAULT_SERVE_LOG_LEVEL: Final[str] = "info"
 
 # The defaults every seeded alert rule shares (plan 0.4.6): two consecutive breaches
 # (about 60 s of sustained breach at the 30 s cadence), severity critical, both channels
@@ -341,7 +360,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="run the ASGI application under uvicorn",
         description=(
             "Run app.main:app under uvicorn with the WebSocket keepalive the agent channel "
-            "contract fixes (plan 0.7.3)."
+            "contract fixes (plan 0.7.3). Migrations are not run here: the image entrypoint "
+            "runs `alembic upgrade head` before the server starts, and that is the only "
+            "migration path."
         ),
     )
     serve.add_argument("--host", default=_DEFAULT_SERVE_HOST, help="interface to bind")
@@ -350,6 +371,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=_port_number,
         default=_DEFAULT_SERVE_PORT,
         help="TCP port to listen on",
+    )
+    serve.add_argument(
+        "--log-level",
+        choices=tuple(_SERVE_LOG_LEVELS),
+        default=_DEFAULT_SERVE_LOG_LEVEL,
+        help="level the server and the application's own records log at",
     )
     serve.set_defaults(handler=_serve_command)
 
@@ -394,6 +421,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     rotate.add_argument("host", metavar="HOST", help="the host's name or its ULID id")
+    rotate.add_argument(
+        "--seed-dir",
+        default=None,
+        help=(
+            "also write the new token to <host>.token in this directory, the seed volume a "
+            "simulated host reads its credential from"
+        ),
+    )
     rotate.set_defaults(handler=_rotate_token_command)
 
     return parser
@@ -488,13 +523,18 @@ def _serve_command(args: argparse.Namespace) -> int:
 
     The WebSocket keepalive numbers come from :mod:`app.agent_hub.protocol`, which
     states them as the single source of the server's ping and pong timeout (plan 0.7.3),
-    so uvicorn and the registry cannot drift apart.
+    so uvicorn and the registry cannot drift apart. The log level is set on the root
+    logger here, before the application starts: the lifespan's own configuration only
+    raises the root level to its INFO floor, so ``--log-level debug`` survives it.
     """
     _load_settings()
+    log_level = str(args.log_level)
+    logging.getLogger().setLevel(_SERVE_LOG_LEVELS[log_level])
     uvicorn.run(
         ASGI_APP,
         host=str(args.host),
         port=int(args.port),
+        log_level=log_level,
         ws_ping_interval=SERVER_PING_INTERVAL,
         ws_ping_timeout=PONG_TIMEOUT,
     )
@@ -953,18 +993,27 @@ def _report_seed_summary(summary: _SeedSummary) -> None:
     )
 
 
-async def _seed(settings: Settings, seed_dir: Path) -> int:
-    """Create the reference data the composed stack needs and report what it did.
+def _is_unique_violation(error: IntegrityError) -> bool:
+    """Return ``True`` when ``error`` is PostgreSQL's unique violation (SQLSTATE 23505).
 
-    Everything is written inside one :func:`app.db.session.session_scope` block, so the
-    run commits as a unit or not at all; the seed-volume files are written only after
-    that commit, so the volume never advertises a token the database did not store. A
-    second run creates no row, keeps every existing host id and token digest, and leaves
-    the files it already verified untouched.
+    Only that code means "another writer created this row first". A check constraint the
+    seed's own values break is a defect in this file, so the caller re-raises it rather
+    than retrying and reporting it as a collision.
     """
-    await asyncio.to_thread(_prepare_seed_dir, seed_dir)
-    summary = _SeedSummary()
-    writes: list[_SeedFile] = []
+    return getattr(error.orig, "pgcode", None) == _UNIQUE_VIOLATION
+
+
+async def _seed_once(
+    settings: Settings,
+    seed_dir: Path,
+    summary: _SeedSummary,
+    writes: list[_SeedFile],
+) -> None:
+    """Make one pass over the reference data in a single transaction.
+
+    The summary and the seed-volume file list are filled in as the pass goes; nothing is
+    written to the volume here, so a pass that fails leaves neither a row nor a file behind.
+    """
     async with db_session.session_scope() as session:
         await _seed_administrator(session, settings, summary)
         for name in SIMULATED_HOST_NAMES:
@@ -973,6 +1022,43 @@ async def _seed(settings: Settings, seed_dir: Path) -> int:
             await _seed_deployment_target(session, host, summary)
             await _seed_log_sources(session, host, summary)
         await _seed_alert_rules(session, summary)
+
+
+async def _seed(settings: Settings, seed_dir: Path) -> int:
+    """Create the reference data the composed stack needs and report what it did.
+
+    Everything is written inside one :func:`app.db.session.session_scope` block, so the
+    run commits as a unit or not at all; the seed-volume files are written only after
+    that commit, so the volume never advertises a token the database did not store. A
+    second run creates no row, keeps every existing host id and token digest, and leaves
+    the files it already verified untouched.
+
+    Two seed runs started at once — or the liveness sweep creating the system-owned
+    host-down rule while this one does — both read a row as absent and then insert it, and
+    the second insert fails on the unique constraint. Such a run left nothing of its own
+    behind (the whole pass is one transaction), so it is repeated once from a clean
+    transaction, where every row the other writer committed is found by its natural key
+    and kept rather than inserted again.
+    """
+    await asyncio.to_thread(_prepare_seed_dir, seed_dir)
+    summary = _SeedSummary()
+    writes: list[_SeedFile] = []
+    for attempt in range(1, _SEED_ATTEMPTS + 1):
+        try:
+            await _seed_once(settings, seed_dir, summary, writes)
+            break
+        except IntegrityError as error:
+            if not _is_unique_violation(error):
+                raise
+            if attempt == _SEED_ATTEMPTS:
+                raise _CliError(
+                    "another writer kept creating the same rows; run seed again"
+                ) from None
+            logger.warning(
+                "seed collided with a concurrent writer on a unique key; retrying the pass"
+            )
+            summary = _SeedSummary()
+            writes = []
     for pending in writes:
         try:
             await asyncio.to_thread(_write_seed_file, pending.path, pending.content, pending.mode)
@@ -1058,7 +1144,7 @@ def _create_user_command(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------------ rotate-token
 
 
-async def _rotate_token(settings: Settings, identifier: str) -> int:
+async def _rotate_token(settings: Settings, identifier: str, seed_dir: Path | None) -> int:
     """Replace one host's token digest and print the new plaintext exactly once.
 
     The row rewrite matches ``POST /hosts/{id}/token`` in :mod:`app.api.routes_hosts`:
@@ -1075,6 +1161,11 @@ async def _rotate_token(settings: Settings, identifier: str) -> int:
     ``disabled: false`` re-enables a host. The plaintext token is the only thing printed
     to stdout, so a script can capture it; the human-facing status goes to stderr
     (plan 0.4.2).
+
+    With ``seed_dir`` the new plaintext also replaces the host's token file in the seed
+    volume, mode ``0600``, which is where a simulated host reads its credential from
+    (plan 0.10.1). The token is printed before the file is written, so a rotation whose
+    file write fails still hands the operator the one credential the database now holds.
     """
     now = _now()
     async with db_session.session_scope() as session:
@@ -1114,6 +1205,19 @@ async def _rotate_token(settings: Settings, identifier: str) -> int:
     # captures nothing else.
     print(minted.token)
     print(f"rotated the agent token for host {host_name}", file=sys.stderr)
+    if seed_dir is not None:
+        token_path = seed_dir / f"{host_name}{_AGENT_CREDENTIAL_SUFFIX}"
+        try:
+            await asyncio.to_thread(
+                _write_seed_file, token_path, f"{minted.token}\n", _AGENT_CREDENTIAL_MODE
+            )
+        except OSError as error:
+            reason = error.strerror or str(error)
+            raise _CliError(
+                f"the token was rotated but the seed file {token_path} could not be written: "
+                f"{reason}"
+            ) from None
+        print(f"wrote the agent token file {token_path}", file=sys.stderr)
     return 0
 
 
@@ -1122,8 +1226,14 @@ def _rotate_token_command(args: argparse.Namespace) -> int:
     identifier = str(args.host).strip()
     if not identifier:
         raise _CliError("HOST must name a host by name or ULID id")
+    seed_dir = Path(str(args.seed_dir)) if args.seed_dir is not None else None
+    # The seed volume is a directory the operator already mounted or created; a path this
+    # command would have to create is far more likely a typo than an intended destination,
+    # and nothing has been rotated yet, so it is refused before the database is touched.
+    if seed_dir is not None and not seed_dir.is_dir():
+        raise _CliError(f"seed directory {seed_dir} is not a directory")
     settings = _load_settings()
-    return _run_in_loop(_rotate_token(settings, identifier))
+    return _run_in_loop(_rotate_token(settings, identifier, seed_dir))
 
 
 if __name__ == "__main__":

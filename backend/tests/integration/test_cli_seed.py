@@ -56,7 +56,7 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 import app.cli as cli
@@ -454,6 +454,23 @@ def _files(database: _Database) -> dict[str, str]:
     }
 
 
+class _UniqueViolation(Exception):
+    """A driver error carrying PostgreSQL's unique_violation SQLSTATE (23505)."""
+
+    pgcode = "23505"
+
+
+class _CheckViolation(Exception):
+    """A driver error carrying PostgreSQL's check_violation SQLSTATE (23514)."""
+
+    pgcode = "23514"
+
+
+def _integrity_error(orig: Exception) -> sa.exc.IntegrityError:
+    """Build the integrity error SQLAlchemy raises for one failing statement."""
+    return sa.exc.IntegrityError("INSERT INTO users", {}, orig)
+
+
 # ---------------------------------------------------------------------------------- seed
 
 
@@ -641,6 +658,83 @@ def test_seed_repairs_an_unusable_agent_credential(
             assert next(row for row in after.tokens if row[0] == before_row[0]) == before_row
     if damage == "token-revoked":
         assert f"host {host_name} was auth_failed: returned to pending" in output
+
+
+def test_seed_repeats_its_pass_after_a_unique_violation(
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A collision with another writer on a natural key is a retry, not a failure.
+
+    Two seed runs at once — or the liveness sweep creating the system-owned host-down rule
+    while the seed does — both read a row as absent and then insert it, so the second
+    insert fails on the unique constraint. The whole pass is one transaction, so nothing of
+    this run reached the database and the pass is repeated, keeping what the other writer
+    committed.
+    """
+    original = cli._seed_administrator
+    attempts: list[int] = []
+
+    async def _collide_once(session: AsyncSession, settings: object, summary: object) -> None:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise _integrity_error(_UniqueViolation())
+        await original(session, settings, summary)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "_seed_administrator", _collide_once)
+    with caplog.at_level(logging.WARNING, logger="app.cli"):
+        assert _seed(database) == 0
+    assert len(attempts) == 2
+    assert "collided with a concurrent writer" in caplog.text
+    output = capsys.readouterr().out
+    # The summary describes the pass that committed, not the one that was rolled back.
+    assert "administrators created=1 kept=0" in output
+    assert "hosts created=3 kept=0" in output
+    assert "log sources created=6 kept=0" in output
+    snapshot = _read(database)
+    assert len(snapshot.users) == 1
+    assert [row[1] for row in snapshot.hosts] == list(cli.SIMULATED_HOST_NAMES)
+    assert len(snapshot.tokens) == 3
+    assert len(snapshot.log_sources) == 6
+
+
+def test_seed_reports_a_collision_that_does_not_clear(
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A collision on both attempts exits non-zero and leaves nothing behind."""
+
+    async def _always_collide(session: AsyncSession, settings: object, summary: object) -> None:
+        raise _integrity_error(_UniqueViolation())
+
+    monkeypatch.setattr(cli, "_seed_administrator", _always_collide)
+    assert _seed(database) == 1
+    captured = capsys.readouterr()
+    assert "run seed again" in captured.err
+    assert "Traceback" not in captured.err
+    snapshot = _read(database)
+    assert snapshot.users == ()
+    assert snapshot.hosts == ()
+    assert snapshot.rules == ()
+
+
+def test_seed_lets_a_non_unique_integrity_error_propagate(
+    database: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A check the seed's own values break is a defect, never reported as a collision."""
+
+    async def _violate_check(session: AsyncSession, settings: object, summary: object) -> None:
+        raise _integrity_error(_CheckViolation())
+
+    monkeypatch.setattr(cli, "_seed_administrator", _violate_check)
+    with pytest.raises(sa.exc.IntegrityError):
+        _seed(database)
+    snapshot = _read(database)
+    assert snapshot.users == ()
+    assert snapshot.hosts == ()
 
 
 def test_seed_skips_the_administrator_when_the_bootstrap_pair_is_unset(
@@ -841,6 +935,56 @@ def test_rotate_token_replaces_the_digest_and_prints_only_the_new_token(
     assert after.hosts == before.hosts
     assert after.users == before.users
     assert after.rules == before.rules
+
+
+def test_rotate_token_rewrites_the_seed_volume_token_file(
+    database: _Database, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--seed-dir`` writes the new plaintext where a simulated host reads it.
+
+    A simulated host takes its credential from the seed volume, so a rotation that left the
+    file alone would hand the host a token the database no longer accepts. The file is
+    written mode 0600, as the seed writes it, and the printed token is the one it holds.
+    """
+    assert _seed(database) == 0
+    capsys.readouterr()
+    before = _read(database)
+    host_id, host_name, _, _ = before.hosts[0]
+    volume = tmp_path / "volume"
+    volume.mkdir()
+
+    assert cli.main(["rotate-token", host_name, "--seed-dir", str(volume)]) == 0
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines()
+    assert len(lines) == 1
+    new_token = lines[0]
+    token_path = volume / f"{host_name}.token"
+    assert token_path.read_text(encoding="utf-8") == f"{new_token}\n"
+    assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+    assert str(token_path) in captured.err
+    assert new_token not in captured.err
+    row = next(row for row in _read(database).tokens if row[0] == host_id)
+    assert verify_agent_token(new_token, row[1], pepper=_PEPPER)
+    # Only the token file is written: the host id the volume already holds is unchanged.
+    assert [path.name for path in sorted(volume.iterdir())] == [token_path.name]
+
+
+def test_rotate_token_refuses_a_missing_seed_directory(
+    database: _Database, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A seed directory that does not exist is refused before anything is rotated."""
+    assert _seed(database) == 0
+    capsys.readouterr()
+    before = _read(database)
+    _, host_name, _, _ = before.hosts[0]
+    missing = tmp_path / "absent"
+
+    assert cli.main(["rotate-token", host_name, "--seed-dir", str(missing)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(missing) in captured.err
+    assert not missing.exists()
+    assert _read(database) == before
 
 
 def test_rotate_token_accepts_a_host_id_and_upserts_a_missing_token_row(

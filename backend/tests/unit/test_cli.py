@@ -6,8 +6,9 @@ store is asserted here:
 
 * **The surface.** The four subcommands exist by their exact names, ``seed`` defaults its
   seed volume to ``/seed`` with ``--seed-dir`` overridable, ``serve`` defaults to the
-  unspecified IPv4 address on port 8000 and forwards ``--host``/``--port``, and
-  ``create-user``/``rotate-token`` refuse a malformed command line through argparse.
+  unspecified IPv4 address on port 8000 at level ``info`` and forwards
+  ``--host``/``--port``/``--log-level``, and ``create-user``/``rotate-token`` refuse a
+  malformed command line through argparse.
 * **Import and help purity.** Reloading the module and running ``main(["--help"])`` read
   no setting and build no engine: an autouse fixture makes any settings or redaction call
   raise, so a unit test cannot reach the environment or a store.
@@ -80,6 +81,15 @@ def _forbid_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(cli, "get_settings", _explode)
     monkeypatch.setattr(cli, "install_log_redaction", _explode)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_root_log_level() -> Iterator[None]:
+    """Put the root logger's level back: ``serve`` sets it for the whole process."""
+    root = logging.getLogger()
+    previous = root.level
+    yield
+    root.setLevel(previous)
 
 
 def _serve_calls(monkeypatch: pytest.MonkeyPatch, log: list[tuple[str, dict[str, object]]]) -> None:
@@ -173,6 +183,7 @@ def test_serve_forwards_host_and_port_and_the_protocol_keepalive(
             {
                 "host": "127.0.0.1",
                 "port": 9001,
+                "log_level": "info",
                 "ws_ping_interval": SERVER_PING_INTERVAL,
                 "ws_ping_timeout": PONG_TIMEOUT,
             },
@@ -183,6 +194,29 @@ def test_serve_forwards_host_and_port_and_the_protocol_keepalive(
     assert PONG_TIMEOUT == 10.0
     # serve never installs a root log handler: app.main's lifespan owns it.
     assert logging.getLogger().handlers == handlers_before
+
+
+def test_serve_forwards_the_log_level_and_lowers_the_root_level(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``--log-level debug`` reaches uvicorn and the root logger before the app starts.
+
+    ``app.main`` only ever raises the root level to its own INFO floor, so a level chosen
+    here is what the whole process logs at.
+    """
+    calls: list[tuple[str, dict[str, object]]] = []
+    _serve_calls(monkeypatch, calls)
+    assert cli.main(["serve", "--port", "8001", "--log-level", "debug"]) == 0
+    assert calls[0][1]["log_level"] == "debug"
+    assert calls[0][1]["port"] == 8001
+    assert logging.getLogger().level == logging.DEBUG
+
+
+@pytest.mark.parametrize("value", ["verbose", "trace", "INFO"])
+def test_serve_refuses_an_unknown_log_level(value: str) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.build_parser().parse_args(["serve", "--log-level", value])
+    assert excinfo.value.code == 2
 
 
 def test_serve_reports_a_malformed_environment_without_a_traceback(

@@ -1,4 +1,9 @@
-# Fleetview host agent configuration.
+# Fleetview host agent configuration — the documented example.
+#
+# This is the file a managed host installs at /etc/fleetview/agent.yaml, and it
+# ships in the release tarball beside the binary, fleetview-agent.service and
+# install.sh. It names every key with its default and its constraint, so it is
+# the reference an operator reads; docs/agent.md is the operational guide.
 #
 # The agent reads this file once at startup (`fleetview-agent --config
 # /etc/fleetview/agent.yaml`), validates it, and treats the result as immutable
@@ -6,6 +11,10 @@
 # agent version declares, so a typo or a stale key stops the agent with a clear
 # error instead of leaving a setting silently unapplied. Every path must be
 # absolute.
+#
+# No secret belongs in this file. The host's agent token is a separate file,
+# named by token_file and written at mode 0600 by the host administrator; its
+# value appears in no key and in no comment here.
 #
 # Values below are working local values, and each comment gives the default the
 # agent applies when its key is absent. A key that is written must state a
@@ -22,51 +31,88 @@
 # synthetic block are only writable by editing this file: they are managed from
 # the dashboard after installation through a config.sync push, which replaces
 # log_sources, deployment_targets and service_checks wholesale and persists them
-# to <state_dir>/config.effective.json.
+# to <state_dir>/config.effective.json, where the agent adopts them on its next
+# cycle without a restart.
+#
+# The file is read-only to the agent: nothing the agent runs rewrites it, and a
+# config.sync push touches none of backend_url, host_id, token_file,
+# report_interval, state_dir, spool_max_bytes, pty, docker or synthetic. Those
+# are host administrator configuration, changed here and picked up on restart.
 
-# The control plane this agent reports to. Absolute http:// or https:// URL with
-# a host and no credentials in it. Required; no default.
+# The control plane this agent reports to: an absolute http:// or https:// URL
+# with a host and no credentials in it. Every report, every log batch and the
+# WSS control channel go to this host, and the agent listens on no port of its
+# own, so a managed server needs no inbound rule for it. Use https:// in
+# production; the composed local stack terminates TLS outside the agent, which
+# accepts an https URL unchanged. This is the placeholder an operator edits, and
+# the value `install.sh --backend-url` writes. Required; no default.
 backend_url: https://fleetview.example.com
 
 # This host's ULID, issued once by the control plane when the host record is
-# created. Required; no default.
+# created (the seed job writes the simulated hosts' values). Identity is the
+# ULID, never an IP address: the agent sends it as X-Fleetview-Host-Id on every
+# ingest request and on the control channel handshake. Required; no default.
 host_id: 01ARZ3NDEKTSV4RRFFQ69G5FAV
 
 # File holding this host's agent token, written and kept at mode 0600 by the
 # host administrator from the one-time value the dashboard shows; neither
-# install.sh nor the agent ever creates, prints or logs it.
+# install.sh nor the agent ever creates, prints or logs it. The agent refuses to
+# start when the file is missing, empty, not a regular file or readable beyond
+# its owner, which is the constraint that keeps the token at mode 0600.
 # Default: /etc/fleetview/agent.token
 token_file: /etc/fleetview/agent.token
 
-# How often one report is sent, as a Go duration string ("30s", "1m"), with
-# ±1s of jitter. Range 5s to 300s. Default: 30s.
+# How often one report is sent, as a Go duration string ("30s", "1m"), with up
+# to a second of jitter so a fleet does not arrive in bursts. Range 5s to 300s;
+# a bare integer is refused because it would be read as nanoseconds. The agent
+# states the interval it actually used in every payload, which is what lets the
+# dashboard show measured drift instead of assuming the configured number. A
+# config.sync push cannot change it: a new cadence is an edit here and a restart
+# of the unit. Default: 30s.
 report_interval: 30s
 
-# Directory for the report spool, the log tailer positions and the effective
-# configuration persisted after a config.sync push. Must be writable by the
-# fleetview user. Default: /var/lib/fleetview
+# Directory the agent keeps its state in: spool/spool.ndjson and
+# spool/spool_dropped for undelivered reports, `sequence` for the last reporting
+# sequence number stamped, positions.json for the log tailer's read offsets, and
+# config.effective.json for the configuration a config.sync push persisted. It is
+# created for the fleetview user by install.sh, and an install.sh --upgrade
+# leaves its contents alone, because it can hold reports that have not reached
+# the control plane yet. Must be writable by the fleetview user.
+# Default: /var/lib/fleetview
 state_dir: /var/lib/fleetview
 
 # Ceiling on the on-disk NDJSON report spool in bytes. When the spool reaches it
-# the oldest report is dropped and the dropped count is reported on the next
-# accepted report. Range 1048576 (1 MiB) to 1073741824 (1 GiB).
-# Default: 67108864 (64 MiB)
+# the oldest report is dropped first, and the dropped count is carried in
+# spool_dropped on the next accepted report so the gap is visible rather than
+# silent. The cap exists because the agent runs on every production server: it
+# is a footprint bound (plan N2), not a per-host tuning knob, and a control plane
+# that is away for hours will fill whatever ceiling is set — so raising it is a
+# decision about disk on every host in the fleet rather than a tweak. Range
+# 1048576 (1 MiB) to 1073741824 (1 GiB). Default: 67108864 (64 MiB)
 spool_max_bytes: 67108864
 
-# Log files the agent may follow, and the roots it may read them from.
+# Log files the agent may follow, and the roots it may read them from. Only
+# these paths are ever opened: the agent re-checks a source against its own roots
+# when it opens the file and again on a backfill read, resolving symlinks first,
+# so a compromised control plane cannot turn the agent into a reader for a path
+# this file never granted (plan 0.4.3).
 #   id:            the numeric log_sources.id the control plane issued for the
 #                  source, in decimal, written as a string ("1", "42"). The
 #                  agent tags every shipped line with it, which is how the
-#                  control plane attributes lines to the source. Unique in this
-#                  file.
+#                  control plane attributes lines to the source and how the
+#                  dashboard's source selector names it. Unique in this file.
 #   path:          absolute path of the file to follow. It must sit inside one
 #                  of this source's allowed_roots, and must not contain a ".."
-#                  element.
+#                  element. A rotated file is followed by device and inode, so a
+#                  rename-and-create rotation keeps the lines written to the file
+#                  just rotated away instead of losing them.
 #   allowed_roots: absolute directories this source may read from. They are the
 #                  host's grant: a config.sync push may narrow what the host
 #                  reads inside them but can never widen or add a root, so a
 #                  host that lists no log source grants nothing and refuses every
 #                  pushed source.
+# At most 128 sources: each one costs a reader goroutine and an open file, and
+# the agent's goroutine count is bounded by design.
 # Default: none (no log source, and therefore no granted root).
 log_sources:
   - id: "1"
@@ -76,7 +122,11 @@ log_sources:
 
 # Checkouts the dashboard may deploy and roll back, and how each one restarts
 # what it serves. These fields are the only source of the argv the deploy runner
-# builds, so a request can never supply them.
+# builds, so a request can never supply them: git runs as argv (`fetch`,
+# `rev-parse`, `reset --hard <resolved sha>`) inside repo_path, and the restart
+# is `systemctl restart <service_name>` or `docker compose -f <compose_file> up
+# -d --no-deps <service_name>`. No shell is involved anywhere, and no request
+# field ever becomes command text (plan 0.4.3).
 #   id:           identifier used by the API and in deployment records. Unique in
 #                 this file.
 #   repo_path:    absolute path of the git checkout on this host.
@@ -84,7 +134,11 @@ log_sources:
 #   branch:       branch to deploy.
 #   service_kind: "systemd" (restarts a unit with systemctl restart) or
 #                 "compose" (restarts a compose service with docker compose up -d
-#                 --no-deps).
+#                 --no-deps). Each kind requires its companion fields. A host may
+#                 legitimately use either; a host with no booted systemd refuses
+#                 a "systemd" target with systemd_unavailable before any git work
+#                 is done, which is why the simulated hosts take the "compose"
+#                 path.
 #   service_name: the systemd unit or the compose service to restart.
 #   compose_file: absolute path of the compose file; required for and only
 #                 validated on a "compose" target.
@@ -97,9 +151,20 @@ deployment_targets:
     service_kind: systemd
     service_name: web-app.service
     # compose_file: /srv/app/docker-compose.yml   # required when service_kind is compose
+  # The compose form of the same target, which is what deploy/simhost/agent.yaml
+  # carries for the simulated hosts:
+  # - id: demo
+  #   repo_path: /srv/app
+  #   remote: origin
+  #   branch: main
+  #   service_kind: compose
+  #   service_name: demo
+  #   compose_file: /srv/app/docker-compose.yml
 
 # Health checks the host administrator adds on top of automatic service
-# discovery.
+# discovery (plan F5). Results ride the report's services[].checks[] into
+# services_health_events, and the port a check dials is how the agent attaches it
+# to the service it discovered.
 #   id:               identifier; name is used when id is empty. The pair must be
 #                     unique across the list.
 #   name:             label shown in the dashboard.
@@ -110,7 +175,9 @@ deployment_targets:
 #   path:             request path for an "http" check, for example /healthz.
 #   interval_seconds: how often the check runs, 0-3600; 0 (the default) means on
 #                     every report cycle.
-# Default: none (no administrator-defined check).
+# At most 128 checks: every one costs a probe on each cycle, so an unbounded list
+# would fan out simultaneous dials on the host. Default: none (no
+# administrator-defined check).
 service_checks:
   - id: nginx-tcp
     name: nginx tcp
@@ -121,43 +188,59 @@ service_checks:
     # path: /healthz   # for kind: http
 
 # Interactive terminal sessions opened from the dashboard. Each session is a
-# login shell running as the fleetview user, with no keystroke logging.
+# login shell running as the fleetview user, spawned with no -c argument, so
+# input only reaches the PTY's stdin exactly as an SSH session would. No
+# keystroke is ever logged: the audit row records the session — who, which host,
+# how long — and not its content.
 #   shell:        absolute path of the shell a session spawns.
 #                 Default: /bin/sh
 #   idle_timeout: Go duration after which an idle session is closed. Must be
 #                 greater than zero; writing 0s is refused.
 #                 Default: 15m
-#   max_sessions: concurrent sessions this host allows, at least 1; the plan's
-#                 default of two is the session cap the channel enforces.
+#   max_sessions: concurrent sessions this host allows, at least 1; the default
+#                 of two is the cap the channel enforces, and a third session on
+#                 the same host is refused. Every session is a real shell process
+#                 on a production server, which is why the cap exists at all.
 #                 Writing 0 is refused. Default: 2
 pty:
   shell: /bin/bash
   idle_timeout: 15m
   max_sessions: 2
 
-# The Docker daemon and the restrictions the agent enforces on it. Every key is
-# validated at startup.
-#   socket_path:            absolute path of the daemon socket.
-#                           Default: /var/run/docker.sock
+# The Docker daemon and the restrictions the agent enforces on it. The daemon
+# socket is root-equivalent on the host, which is why the agent compiles a fixed
+# set of seven daemon calls into the binary — list and inspect containers, read
+# container logs, start, stop and restart a container, pull an image — and has no
+# code path to exec, create, attach, copy or remove. That set is code, never a
+# key here: widening the host's Docker reach is a change to the agent, not a
+# file edit. Every key below is validated at startup.
+#   socket_path:            absolute path of the daemon socket. The fleetview
+#                           user reaches it through membership of the docker
+#                           group. Default: /var/run/docker.sock
 #   registry_allowlist:     registries an image may be pulled from. Each entry
 #                           is a bare registry host with no scheme, no path and
 #                           no port: the image-reference pattern admits ':' only
-#                           as the tag separator, so no reference can ever name
-#                           a registry carrying a port, and a port-bearing entry
-#                           is refused at startup naming
+#                           as the tag separator, so a reference can never name
+#                           a registry carrying a port — such a pull is refused
+#                           as an invalid reference — and a port-bearing entry
+#                           here is refused at start-up, naming
 #                           docker.registry_allowlist[<index>]. Default:
 #                           ["docker.io"] — widen it per host only for a registry
 #                           this host is meant to pull from.
 #   image_allowlist:        Go regular expressions narrowing what may be pulled
 #                           from an allowed registry, for example "^nginx:" to
 #                           admit only nginx images. Empty (the default) allows
-#                           any reference that passes the reference pattern. An
-#                           invalid expression stops the agent at startup, naming
+#                           any reference that passes the reference pattern; an
+#                           empty list is not "pull nothing". An invalid
+#                           expression stops the agent at startup, naming
 #                           docker.image_allowlist[<index>].
 #   container_label_filter: comma-separated key=value pairs ("k=v,k2=v2") that
 #                           narrow the container inventory to containers carrying
 #                           those labels; a malformed pair is a startup error.
-#                           Empty (the default) means the whole daemon.
+#                           Empty (the default) means the whole daemon. The
+#                           simulated hosts set fleetview.host=<name>, which is
+#                           how three agents on one shared daemon see only their
+#                           own containers.
 docker:
   socket_path: /var/run/docker.sock
   registry_allowlist:
@@ -166,13 +249,18 @@ docker:
   container_label_filter: ""
 
 # synthetic replaces the four metric families with a deterministic playback from
-# a scenario file. It belongs to acceptance runs only — a real host with this
-# block present reports the scenario's numbers instead of its own — so it is
-# commented out here and must stay absent on an operator's host.
-#   scenario: absolute path of the scenario file; required when the block is
-#             present.
+# a scenario file. It belongs to acceptance runs only: a real host with this
+# block present reports the scenario's numbers instead of its own, while the rest
+# of its inventory still comes from the host. It is therefore commented out here
+# — an absent block is the production value — and must stay absent on an
+# operator's host. Adding it enables the playback, so a block with an empty
+# scenario is refused at startup.
+#   scenario: path of the scenario file — a fixtures/scenarios/*.yaml holding one
+#             of steady, cpu-spike, disk-fill, mem-pressure or process-crash;
+#             required when the block is present.
 #   seed:     integer fixing the playback. Default: 0, which means the scenario
-#             file's own seed.
+#             file's own seed. The scenario file's own keys belong to
+#             fixtures/scenarios and are not agent configuration.
 # synthetic:
 #   scenario: /opt/fleetview/fixtures/scenarios/steady.yaml
 #   seed: 1

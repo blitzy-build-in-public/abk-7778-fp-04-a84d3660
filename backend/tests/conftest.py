@@ -1622,6 +1622,15 @@ async def _reset_process_singletons() -> None:
     scheduler_module.reset_scheduler()
     # The five-failure agent-token revocation counter is process state too.
     tokens.auth_failures.reset_all()
+    # The log-record factory is process state as well: the application lifespan installs
+    # ``app.settings.install_log_redaction``, which replaces ``logging.setLogRecordFactory``
+    # with a factory chained to the previous one and never uninstalls it. A test that then
+    # captures the installed factory as the "previous" one and layers another on top builds a
+    # cycle that recurses on every record the rest of the run logs, and that recursion escapes
+    # the test it started in. Putting the interpreter's own factory back means a test that
+    # inspects or extends the chain starts from the state the process began in, whatever a
+    # previous test's lifespan installed.
+    logging.setLogRecordFactory(logging.LogRecord)
     # The application engine is built from the settings cache and bound to the loop that
     # built it, so it never outlives the test that opened it. A failure here is not fatal:
     # the next use rebuilds the pool, and this is a hygiene step rather than a check.

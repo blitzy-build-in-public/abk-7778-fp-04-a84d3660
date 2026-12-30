@@ -21,6 +21,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from app import settings as settings_module
 from app.settings import RedactionFilter, Settings, install_log_redaction, redact
 
 # Credential-shaped values are assembled at run time so no literal secret sits
@@ -67,8 +68,18 @@ def _restore_logging_state() -> Iterator[None]:
     to the root logger, the named loggers and their handlers. Every test here
     snapshots those objects and restores them, so no handler, filter or factory
     leaks into the rest of the suite.
+
+    The redacting factory's delegate is snapshotted with them because the two
+    are one piece of state: ``install_log_redaction`` sets both, and a test that
+    installs a factory of its own wrapping the factory that was already there
+    leaves the delegate pointing at a wrapper of ``_redacting_record_factory``.
+    Restoring the factory alone would leave that wrapper installed as the
+    delegate, and the next record the process logs would recurse through the
+    two until the stack ran out — which is a failure in whatever test logs
+    next, not in the test that built the cycle.
     """
     factory = logging.getLogRecordFactory()
+    delegate = settings_module._record_factory_delegate
     loggers = {name: logging.getLogger(name) for name in _TOUCHED_LOGGER_NAMES}
     snapshot = {
         name: (list(logger.handlers), list(logger.filters), logger.level, logger.propagate)
@@ -81,6 +92,7 @@ def _restore_logging_state() -> Iterator[None]:
     ]
     yield
     logging.setLogRecordFactory(factory)
+    settings_module._record_factory_delegate = delegate
     for handler, filters in handler_filters:
         handler.filters = filters
     for name, (handlers, filters, level, propagate) in snapshot.items():
@@ -520,6 +532,15 @@ def test_structured_extra_sets_and_a_self_referential_mapping_are_scrubbed() -> 
 
 
 def test_redacting_factory_keeps_the_previous_factory_and_scrubs_arguments() -> None:
+    """Redaction chains to the factory it replaces, and the record still comes out scrubbed.
+
+    The case starts from the plain factory: in a process where redaction is already
+    installed — any earlier test that entered the application lifespan installs it — the
+    factory that stood there is ``_redacting_record_factory`` itself, and a wrapper around
+    it would turn the delegate chain into a cycle as soon as redaction chained to the
+    wrapper. ``_restore_logging_state`` puts the factory and its delegate back afterwards.
+    """
+    logging.setLogRecordFactory(logging.LogRecord)
     original_factory = logging.getLogRecordFactory()
     tagged: list[str] = []
 

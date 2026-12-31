@@ -25,13 +25,12 @@ the row-level result of the same statements is proved against a real PostgreSQL 
 ``tests/integration/test_workers_retention.py`` and
 ``tests/integration/test_workers_log_partitions.py``.
 
-**Where the brief and the delivered module differ**, and what is asserted instead:
+**Four properties of the module that the tests pin:**
 
 * ``RETENTION_WINDOWS`` lists the never-expiring tables with ``days=None`` rather than
-  leaving them out, so the module states the whole answer. The tests assert that every
-  configuration table carries no window at all - ``days is None`` and no delegate - and
-  that ``enforce`` reports each one ``skipped`` without issuing a statement, which is the
-  property the brief is after: nothing in configuration expires.
+  leaving them out, so the module states the whole answer: every configuration table
+  carries no window at all - ``days is None`` and no delegate - and ``enforce`` reports
+  each one ``skipped`` without issuing a statement, so nothing in configuration expires.
 * ``log_partitions`` keeps no Python ``partition_name``: the name is the database's
   ``log_partition_name(date)`` read through ``app.services.logs.partition_name``, and the
   module holds no second spelling of the convention. The tests assert the exact days the

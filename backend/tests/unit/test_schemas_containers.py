@@ -142,11 +142,10 @@ def test_container_read_validates_ports_into_the_declared_port_shape() -> None:
 
 
 def test_container_read_does_not_accept_the_go_field_names_for_a_port() -> None:
-    """The agent's ``docker.Port`` marshals under these four keys and no other.
+    """The agent's ``docker.Port`` marshals under exactly these four keys and no other.
 
-    The backend used to forward the daemon's object verbatim, so a Go field name
-    reaching the wire was stored as-is and the dashboard's port list rendered
-    empty; the declared shape refuses it instead.
+    The declared shape accepts those keys only, so a Go field name reaching the wire is
+    refused rather than stored as-is.
     """
     with pytest.raises(ValidationError) as excinfo:
         ContainerRead.model_validate(

@@ -993,7 +993,7 @@ async def test_a_head_request_to_an_unknown_api_path_answers_the_not_found_envel
     assert _error_body(get)["code"] == "not_found"
     assert "<title>Fleetview</title>" not in get.text
 
-    # The catch-all itself now accepts HEAD too, so a method it refuses names both.
+    # The catch-all accepts HEAD, so a refused method names both.
     post = await _request(app, "POST", "/api/v1/does-not-exist")
     assert post.status_code == 405
     assert set(map(str.strip, post.headers["allow"].split(","))) == {"GET", "HEAD"}

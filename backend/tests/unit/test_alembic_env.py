@@ -151,7 +151,7 @@ def test_database_url_from_env_refuses_naming_the_variable_and_never_the_value(
     ],
 )
 def test_settings_applies_the_same_dsn_rule_message(value: str) -> None:
-    """``Settings`` keeps the exact refusal text now that the rule is a shared helper."""
+    """``Settings`` refuses the DSN with the shared rule's exact message."""
     with pytest.raises(ValidationError) as raised:
         _settings(database_url=value)
 

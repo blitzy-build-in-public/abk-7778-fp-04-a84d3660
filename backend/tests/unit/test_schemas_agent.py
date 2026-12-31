@@ -1465,9 +1465,8 @@ def test_service_signal_bounds_follow_the_services_columns(field: str, width: in
     """Discovery writes both verbatim, so each is capped at its column's width.
 
     ``services.signature`` is ``VARCHAR(64)`` and ``services.unit`` is ``VARCHAR(255)``
-    (plan 0.7.2). A longer value used to pass validation and fail the upsert with a
-    ``DataError`` inside ingest's discovery savepoint, on every later report from the
-    same host.
+    (plan 0.7.2), so a longer value is refused here and the upsert cannot fail with a
+    ``DataError`` inside ingest's discovery savepoint.
     """
     longest = "s" * width
     payload = {"signature": "nginx", "unit": "nginx.service", field: longest}
@@ -1629,8 +1628,7 @@ def test_agent_log_batch_refuses_a_source_id_outside_the_bigint_range(
     """An id no ``log_sources`` row can hold is refused before the BIGINT bind.
 
     ``log_entries.source_id`` is a ``BIGINT`` and the store binds this value into it,
-    so an out-of-range id used to fail that bind and answer ``500 internal_error``
-    instead of this ``422`` validation envelope.
+    so a value outside the BIGINT range is refused 422 here, before that bind.
     """
     with pytest.raises(ValidationError) as excinfo:
         AgentLogBatch.model_validate({"host_id": ULID, "source_id": source_id})

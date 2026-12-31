@@ -4,11 +4,33 @@ This document is the operator runbook for a running Fleetview control plane. It 
 how long each store keeps what it holds and what is lost when a store is wiped
 (`## Retention windows`), what must be backed up and how a restore is performed
 (`## Backups and restore`), what to do for each failure an operator can meet
-(`## Failure playbooks`), the scale the deployment is sized for and the limits that bound
-it (`## Scale limits`), the capabilities deliberately left out of the product
+(`## Failure playbooks`), the procedures an operator runs day to day
+(`## Routine procedures`), where the secrets live and how they stay out of exposure
+(`## Secrets and exposure`), the scale the deployment is sized for and the limits that
+bound it (`## Scale limits`), the capabilities deliberately left out of the product
 (`## Out-of-scope limitations`), and the operational decisions and documented deviations
 of the control-plane PostgreSQL schema that Fleetview applies through its Alembic
 migrations (`## Database schema decisions`).
+
+It deliberately does not describe automated backups, TLS termination or horizontal
+scaling, because the product delivers none of them. Each is named where a reader would
+otherwise expect it, and each appears in `## Out-of-scope limitations`.
+
+## Related documents
+
+- [docs/architecture.md](architecture.md) — the component topology, the trust boundary, the
+  store split and why each concept lives in the store it does, the time-series model, the
+  resolution rule that decides which bucket a chart read touches, and the background
+  workers.
+- [docs/api.md](api.md) — every endpoint, the error envelope, the WebSocket ticket flow
+  with its heartbeat and close codes, the rate limits and the incident-window ceilings.
+- [docs/agent.md](agent.md) — installing, configuring, upgrading and removing the agent,
+  its token file, its spool under `state_dir`, the host privileges it requires and its own
+  troubleshooting.
+- [docs/acceptance.md](acceptance.md) — how to bring the composed stack up and reproduce
+  every acceptance check, with the evidence each one leaves.
+- [README.md](../README.md) — what the product is, the quick start and the map from each
+  requested feature to what delivers it.
 
 ## Retention windows
 
@@ -31,8 +53,9 @@ a change to the operational contract, not a tuning knob.
 Each bucket enforces its own retention. The backend creates a missing bucket with these
 values at startup and patches an existing bucket whose retention or shard group differs,
 so a fresh database converges without manual steps. The two rollup tasks (`raw_to_5m`
-every 5 minutes, `5m_to_1h` every hour) fill the downsampled buckets, and the hourly
-bucket's 730-day retention caps every metric query.
+every 5 minutes, `5m_to_1h` every hour) fill the downsampled buckets. No worker deletes
+metric points: a sample leaves the store when the bucket's own retention passes, and a
+task that finds a missing bucket or task is re-ensured from the same definitions.
 
 ### PostgreSQL tables
 
@@ -49,12 +72,13 @@ bucket's 730-day retention caps every metric query.
 | `deployments` | 180 days | Every row except the latest successful deployment of each host and target, which is kept at any age because it is the rollback target |
 | `log_entries` | 14 days by default (`FLEETVIEW_LOG_RETENTION_DAYS`, 1–3650) | Whole day partitions: a partition is dropped once its day precedes `today − window`, so rows are never deleted individually and the boundary day is kept |
 
-The shortest of the windows behind the incident timeline is the 180-day `deployments` one,
-so `GET /api/v1/incidents` refuses a window wider than 180 days (`422 invalid_range`,
-`details: {"max_days": 180}`) rather than answer with a timeline silently missing its
-failed deployments; `GET /api/v1/reports/sla` keeps its 400-day window for its availability
-and incident figures, and its `incidents` array — the same merge — covers the newest 180
-days of the window, the span every timeline source is retained for.
+The shortest of the windows behind the incident timeline is the `deployments` one in the
+table above — failed deployments are a timeline source — so `GET /api/v1/incidents`
+refuses a window wider than that rather than answer with a timeline silently missing them,
+and `GET /api/v1/reports/sla` keeps its wider window for availability and incident figures
+while its `incidents` array — the same merge — covers only the newest span every timeline
+source is retained for. The ceilings and the refusal's `max_days` detail are in
+[docs/api.md](api.md).
 
 These tables never expire, and the retention worker declares each with no window so the
 never-expiring half of the contract is stated rather than implied: `users`, `sessions`,
@@ -65,6 +89,14 @@ whether or not the row is still present, so the worker leaves session rows to th
 The discovered-service inventory (`services`) is there for the same reason: a row is
 current inventory rather than history, no code path deletes it by age, and it leaves the
 database only with the host it belongs to (`ON DELETE CASCADE`).
+
+**What the windows bound at read time.** The windows are also the ceilings on every read.
+A chart read cannot reach past the bucket it reads, so the longest chart range is the
+oldest bucket's window in the table above; a log query cannot reach past the configured
+log-retention window, because the partition holding that day has been dropped; and the
+report and timeline endpoints refuse a window wider than the tables they read retain.
+Which bucket a chart read touches for a given range is the resolution rule in
+[docs/architecture.md](architecture.md) (`### Read path: charts and the resolution rule`).
 
 ### How retention is enforced
 
@@ -94,15 +126,28 @@ database only with the host it belongs to (`ON DELETE CASCADE`).
 
 ### What is lost when a store is wiped
 
+Why each concept lives in the store it does is the store-split argument in
+[docs/architecture.md](architecture.md) (`## The store split`); this subsection states only
+what is lost.
+
 Wiping **InfluxDB** loses metric history and the rollups: charts and the availability
 reconciliation are lost for the retention windows, while alert history, incidents, audit
-and configuration survive and alerting keeps working. Wiping **PostgreSQL** loses identity,
-configuration, alert state and history, service health history, availability intervals,
-deployments, audit and every stored log line; metrics survive but become unattributable to
-names because their only host reference is `host_id`. PostgreSQL is therefore the store
-that must be backed up, and recovery is a restore of PostgreSQL plus a re-issuance of agent
-tokens; `## Backups and restore` gives the procedure and says exactly when a token must be
-re-issued.
+and configuration survive and alerting keeps working because a report is evaluated before
+it is written. The buckets and the two rollup tasks are recreated at the next backend
+start by `ensure_buckets()` and `ensure_tasks()`, so the store converges without manual
+steps and metric history resumes from the next report.
+
+Wiping **PostgreSQL** loses identity, configuration, alert state and history, service
+health history, availability intervals, deployments, audit and every stored log line;
+metrics survive but become unattributable to names because their only host reference is
+`host_id`. PostgreSQL is therefore the store that must be backed up, and recovery is a
+restore of PostgreSQL plus a re-issuance of agent tokens; `## Backups and restore` gives
+the procedure and says exactly when a token must be re-issued.
+
+Wiping **both** leaves the state of a fresh checkout. The composed stack's deterministic
+fixtures regenerate metric history in minutes, which is why the local environment can be
+rebuilt from nothing — [docs/acceptance.md](acceptance.md) states what the fixtures write
+and how a rebuild is verified.
 
 ## Backups and restore
 
@@ -408,11 +453,11 @@ closed; `agent_channels` in `GET /api/v1/system/health` shows fewer connections 
 
 **How the channel behaves.** The control plane pings each agent every 20 s, the
 `agent_channels` job closes a connection silent for 30 s, and a dead channel is detected
-within 10 s of that. Close codes: `1001` when the backend shuts down — the agent
-reconnects with backoff — `1008` on an authentication failure, after which the agent stops
-and logs rather than retrying in a storm, and `1011` on a protocol error. On the agent the
-two channels are independent: ingest (HTTPS) keeps working while the control channel (WSS)
-is down, and the dashboard shows exactly that split.
+within 10 s of that. The close codes and what each one means are in
+[docs/api.md](api.md) (the streaming table): a backend shutdown makes the agent reconnect
+with backoff, while an authentication failure makes it stop and log rather than retry in a
+storm. On the agent the two channels are independent: ingest (HTTPS) keeps working while
+the control channel (WSS) is down, and the dashboard shows exactly that split.
 
 **Action.**
 1. Confirm the token: a host marked `auth_failed` has a revoked token and needs
@@ -615,7 +660,8 @@ The backend keeps no state on disk except through PostgreSQL and InfluxDB, so a 
 planned, a crash or a redeploy — loses and keeps exactly this:
 
 **Lost on restart.**
-- Dashboard stream subscriptions: clients reconnect with close code `1012` and resubscribe.
+- Dashboard stream subscriptions: clients reconnect and resubscribe (the close code is in
+  [docs/api.md](api.md)).
 - Stream tickets (60 s, single-use) and the notification queues: a clean stop marks queued
   deliveries `failed` with `shutdown`, a crash leaves those rows `queued`.
 - Terminal sessions: the agent's PTY reaper closes each one within 30 s.
@@ -631,6 +677,206 @@ behind are reconciled at startup), notification dedup (`notification_state`) and
 rows, deployments, audit rows, configuration, users and sessions, stored log lines, metric
 samples and rollups.
 
+## Routine procedures
+
+Each procedure runs from the repository root and ends with a check that says whether it
+worked. The endpoint examples use `$API` and `$TOKEN` as placeholders for the control
+plane's base URL (`FLEETVIEW_PUBLIC_URL`) and a signed-in user's access token; request and
+response shapes, roles and error codes are in [docs/api.md](api.md). Bringing the composed
+stack up and reproducing the acceptance suite are in
+[docs/acceptance.md](acceptance.md).
+
+### Bring the stack up, down or re-seeded
+
+1. Start from a clean checkout: `cp .env.example .env && make up`. `make up` creates
+   `.env` from the template when it is missing, builds the agent, the SPA and the backend
+   image, starts the eight long-running services and runs the one-shot seed job as part of
+   that chain, so the simulated hosts start with tokens that already exist.
+2. Re-run the seed job alone: `make seed`. It is idempotent, leaves the running services
+   alone, and its exit code is the signal — a non-zero exit fails `make verify`
+   immediately.
+3. Stop the stack: `make down`. The `postgres-data`, `influxdb-data`, `influxdb-config`
+   and `seed-data` volumes stay, so the next `make up` resumes instead of starting from
+   nothing. Dropping the volumes is a wipe — see `### What is lost when a store is wiped`.
+4. Verify the stack end to end: `make verify`. It waits for all eight services to report
+   healthy and for the seed job to have exited zero before it runs the end-to-end suite;
+   `E2E_PATHS` narrows the run to one module.
+
+**Check.** `curl -s $API/healthz` answers `200` with every component `ok`, and
+`curl -s -H "Authorization: Bearer $TOKEN" $API/api/v1/hosts` lists the seeded hosts as
+`up`.
+
+### Confirm the deployment is healthy
+
+1. `GET $API/healthz` — the unauthenticated readiness probe. It reports `database`,
+   `influx`, `agent_channels`, `workers` and `static_bundle` separately and answers `503`
+   only while PostgreSQL is unreachable.
+2. `GET $API/api/v1/system/health` — the signed-in view of the same components, with
+   `workers.jobs` naming every job and its `last_error`.
+3. `GET $API/api/v1/hosts` — each host `up`, with a `last_report_at` no older than a
+   couple of report intervals and an `open_alerts` count you can explain.
+
+**Check.** All three answer `200`, no component reports `ok: false`, and no host is
+`degraded`, `down` or `auth_failed`.
+
+### Rotate an agent token
+
+1. Mint the new token: the host tokens panel on the admin-only Settings screen, or
+   `POST $API/api/v1/hosts/{id}/token` as an `admin`. The plaintext is returned once and is
+   never readable again.
+2. Write it to `/etc/fleetview/agent.token` on the host at mode `0600` and restart the
+   agent. The file, its owner and the restart are in [docs/agent.md](agent.md).
+3. The old token stops working at the next request. A host left presenting it answers
+   `401`, and five consecutive rejections revoke the token again and mark the host
+   `auth_failed`.
+
+**Check.** `GET $API/api/v1/hosts` shows the host back `up`; `### A host is degraded or
+down` covers a host that stays `auth_failed`.
+
+### Add, disable or remove a host
+
+1. `POST $API/api/v1/hosts` (admin) creates the record and returns the agent token once —
+   it is never readable again, so put it on the host immediately.
+2. `PATCH $API/api/v1/hosts/{id}` with `{"disabled": true}` — or the disable action on the
+   Settings screen's host tokens panel — takes the host out of service without deleting
+   its history; `{"disabled": false}` returns it to the status its last availability
+   interval records, or `pending` when it never had one.
+3. `DELETE $API/api/v1/hosts/{id}` (admin) revokes the token, closes any live channel and
+   cascades every host-scoped row — labels, log sources, deployment targets, service
+   checks, overrides, alert state and deployments. **The metric series are not deleted:**
+   they stay in InfluxDB until their bucket's retention passes (`## Retention windows`)
+   and are unreachable from the API, because no host row names them any more.
+
+**Check.** `GET $API/api/v1/hosts` no longer lists a removed host, and its agent logs an
+authentication failure within one report interval.
+
+### Change a threshold or add a per-host override
+
+1. `PATCH $API/api/v1/alert-rules/{id}` (admin) edits a rule — threshold, breach count,
+   target, channels, recipients, repeat interval or `enabled`.
+2. `PUT $API/api/v1/alert-rules/{id}/overrides/{host_id}` (admin) sets that rule's
+   `threshold`, `consecutive_breaches`, `target` or `enabled` for one host. Only the
+   members the body carries are written, and an explicit `null` returns a member to the
+   rule's own value.
+3. Both take effect on the next evaluation of the rule for that host and never
+   retroactively: the 15-second evaluation sweep re-judges the value it already holds
+   against the rule's current definition, so a lowered threshold can promote a pending
+   instance to firing and a raised one can resolve an open one, without counting a fresh
+   breach.
+
+**Check.** `GET $API/api/v1/alert-rules` returns the rule with its overrides, and the next
+evaluation moves the instance as the new value implies.
+
+### Silence an alert rather than exclude a maintenance window
+
+1. `POST $API/api/v1/alerts/{id}/silence` with `{"until": …, "reason": …}` (operator+)
+   suppresses delivery for that instance until `until` passes and records the reason. The
+   instance stays visible and still transitions.
+2. **A silence is not a maintenance window.** Fleetview has no maintenance-window
+   exclusion (`## Out-of-scope limitations`, item 10): the host still counts its downtime
+   in `GET $API/api/v1/reports/sla`, so a planned outage reads the same as an unplanned
+   one. This is the most misread behaviour in the product.
+3. To stop an instance notifying at all, disable its rule or empty the rule's channel
+   list; the instance, its events and the downtime remain in the record either way.
+
+**Check.** `GET $API/api/v1/alerts` shows the instance with `silenced_until` set, and no
+new row appears in `notification_deliveries` while the silence is in force.
+
+### Read the notification channel status without exposing a secret
+
+1. `GET $API/api/v1/settings/channels` (admin) answers `{email: {enabled, from}, slack:
+   {enabled}}` and nothing else: no host, no credential, no webhook URL.
+2. Confirm the SMTP and Slack configuration through the environment (`.env`) or the
+   deployment's secret store; the API cannot return it by design
+   (`## Secrets and exposure`).
+
+**Check.** Each `enabled` flag matches what `.env` configures — a channel whose `enabled`
+is `false` has its required variable unset.
+
+### Change the log retention window
+
+1. Set `FLEETVIEW_LOG_RETENTION_DAYS` in `.env` to the new window, within the bounds in
+   `## Retention windows`, and restart the backend so the value is validated at start-up:
+   `docker compose -f deploy/compose/docker-compose.yml --env-file .env restart backend`.
+2. **Lowering it is irreversible.** The next hourly `log_partitions` tick drops every day
+   partition whose day has fallen outside the new window, and a dropped partition cannot
+   be recreated. Raising the value again resumes retention from the days that still exist.
+
+**Check.** `GET $API/api/v1/system/health` reports `workers.ok: true` with no `last_error`
+on `log_partitions`, and `GET $API/api/v1/logs` returns no line older than the new window.
+
+### Add a log source, service check or deployment target
+
+1. `POST $API/api/v1/hosts/{id}/log-sources` (admin) adds a path;
+   `POST $API/api/v1/hosts/{id}/service-checks` adds a health check;
+   `POST $API/api/v1/hosts/{id}/deployment-targets` adds a deployment target. A log path is
+   validated against the `allowed_root` the request names and refused `422` when it falls
+   outside it.
+2. The stored change is pushed to the agent as one `config.sync` frame carrying the host's
+   whole managed configuration. The push is best-effort: a host with no control channel,
+   or one that refuses the frame, leaves the stored change in place and the agent applies
+   it on its next sync — a refused push is a warning in the backend log naming the host
+   and the error code.
+3. The agent re-checks every path against its own `allowed_roots` on each read, so a
+   source the local configuration does not grant is refused `path_not_allowed` however it
+   arrived. The host-side grant is in [docs/agent.md](agent.md).
+4. `PATCH $API/api/v1/hosts/{id}/log-sources/{sid}` with `{"enabled": false}` stops the
+   agent tailing that source; lines already stored stay until their partition is dropped.
+
+**Check.** `GET $API/api/v1/hosts/{id}/log-sources` (or `-service-checks`, or
+`-deployment-targets`) shows the new row, and lines from a new source appear in
+`GET $API/api/v1/logs` within a couple of report intervals.
+
+## Secrets and exposure
+
+### Where the secrets live
+
+Every secret is read from the process environment and validated once at startup by
+`backend/app/settings.py`, which refuses an unusable value with a message naming the
+variable and never echoing the value. The root `.env.example` enumerates every key with a
+placeholder and a comment:
+
+| Category | Environment keys | Used by |
+|---|---|---|
+| JWT signing key | `FLEETVIEW_JWT_SECRET` | the backend, signing access tokens |
+| Agent-token pepper | `FLEETVIEW_AGENT_TOKEN_PEPPER` | the backend, mixed into every agent token hash |
+| Database URL | `FLEETVIEW_DATABASE_URL` | the backend and the seed job |
+| InfluxDB credentials | `FLEETVIEW_INFLUX_URL`, `FLEETVIEW_INFLUX_TOKEN`, `FLEETVIEW_INFLUX_ORG` | the backend only; no agent receives them |
+| SMTP credentials | `FLEETVIEW_SMTP_HOST`, `_PORT`, `_STARTTLS`, `_USERNAME`, `_PASSWORD`, `_FROM` | the backend |
+| Slack webhook | `FLEETVIEW_SLACK_WEBHOOK_URL` | the backend; the URL is itself the credential |
+| Bootstrap administrator | `FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL`, `FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD` | the seed CLI only, never the server process |
+
+The one secret that lives on a managed host is the agent's own token, in
+`/etc/fleetview/agent.token` at mode `0600`; the control plane holds only its argon2id hash
+and last four characters. Its custody is [docs/agent.md](agent.md).
+
+### Exposure rules
+
+- `.env` is git-ignored and reaches the containers only through `--env-file`, and the
+  compose file passes values as container environment. No secret is in an image, a layer
+  or the repository.
+- No endpoint returns a secret: no response model in `backend/app/schemas/` has a field
+  that can carry one, `GET /api/v1/settings/channels` answers `enabled` flags and the
+  envelope sender alone, and a health `detail` names a reason rather than a DSN, URL or
+  token.
+- The log redaction filter strips authorization headers, bearer tokens, DSN credentials,
+  stream tickets and webhook URLs, so a pasted log line is safe; a configured secret value
+  is replaced wherever it appears in a log record.
+- The operator's own rule: never paste a webhook URL, an agent token or a password into a
+  ticket, a chat message or a screenshot. If an agent token is exposed, rotate it
+  (`### Rotate an agent token`). If the pepper or the JWT signing key is exposed, change it
+  and expect the consequence described in `### What must be backed up` — every agent token
+  re-issued, or every signed-in user signed out.
+- A changed environment is validated by a restart: the backend refuses to start on an
+  unusable value (`### The backend refuses to start`), so the restart is the check.
+
+### TLS
+
+The composed stack serves plain HTTP on a trusted host network, and the agent already
+accepts an `https` backend URL, so a production deployment terminates TLS outside the
+stack. Fleetview manages no certificate and no reverse proxy
+(`## Out-of-scope limitations`, item 16).
+
 ## Scale limits
 
 The sizing target is **200 hosts × 4 metric families × 2 samples per minute** — the
@@ -641,7 +887,9 @@ about 1,800 series overall — 200 `cpu`, 200 `mem`, 800 `disk`, 600 `net` — a
 cadence about 2,880 points per series per day, an order of magnitude below where a
 single-node InfluxDB needs attention. Per-core CPU series, per-container series, PIDs and
 log text are deliberately not tags: each multiplies the same way while adding nothing the
-dashboard queries group by.
+dashboard queries group by. The series model and the cardinality argument behind those
+nine series per host are in [docs/architecture.md](architecture.md) (`### The time-series
+model and its cardinality`).
 
 This is a **stated sizing, not a benchmark**. No load or performance harness ships with
 the product; behaviour above 200 hosts and two samples per minute is unmeasured.
@@ -666,7 +914,11 @@ model, and horizontal scale-out is out of scope (`## Out-of-scope limitations`).
 
 ### Bounded limits
 
-Every value below is a fixed limit, not a tuning knob.
+Every value below is a fixed limit, not a tuning knob. Raising one is a code change with a
+test, not a configuration key — the exceptions are the keys the product publishes for the
+operator: `FLEETVIEW_LOG_RETENTION_DAYS` (`## Retention windows`), the channel endpoints
+and their credentials in the environment (`## Secrets and exposure`), and the alert
+thresholds, breach counts and targets through the rule API.
 
 | Limit | Value | Where it is enforced |
 |---|---|---|
@@ -683,33 +935,23 @@ Every value below is a fixed limit, not a tuning knob.
 | Log tail stream | 500 ms batching window, at most 200 lines per frame | `backend/app/services/logs.py` |
 | Notification delivery | a 100-job queue per channel; 3 attempts; 10 s per attempt; backoff 1 s / 2 s / 4 s; circuit breaker 5 failures for 60 s; Slack posts serialised | `backend/app/services/notifications.py` |
 | List pages | `GET /api/v1/alerts` returns at most 2,000 rows; `GET /api/v1/logs` clamps the page size to 1–500 and pages with `cursor` | `backend/app/services/alerting.py`, `backend/app/services/logs.py` |
-| Retention | the windows in `## Retention windows`; the 730-day hourly bucket caps every metric query | bucket configuration, `backend/app/workers/retention.py` |
+| Retention | the windows in `## Retention windows` | bucket configuration, `backend/app/workers/retention.py` |
 
 ### Rate limits
 
-Every limit is an in-process token bucket keyed on the authenticated principal — a client
-IP for login, a host id for agent ingest, a user id for everything else — and a rejection
-answers `429` with `Retry-After`. The six published limits are:
-
-| Limit | Principal | Budget |
-|---|---|---|
-| Login | Client IP | 5 per minute |
-| Agent reports | Host | 10 per minute |
-| Agent log batches | Host | 60 per minute |
-| Host actions | Authenticated user | 30 per minute |
-| Terminal session creation | Authenticated user | 10 per minute |
-| Log search | Authenticated user | 60 per minute |
-
-Because the counters live in the one process, a restart resets them, and a second replica
-would grant a second budget for each limit.
+The published limits, the principal each is keyed on and the budget each grants are in
+[docs/api.md](api.md) (`### Rate limits`) and are not repeated here. What an operator
+needs from this document is that the counters are in-process token buckets: a backend
+restart resets every budget, and a second replica would grant a second budget for each
+limit (`### One backend process`).
 
 ### Where growth is bounded — and where it is not
 
 - **Log storage** grows with the lines the fleet writes and is bounded by the day-partition
-  window (14 days by default): a fleet writing more than its disk allows needs a shorter
-  `FLEETVIEW_LOG_RETENTION_DAYS` or more disk.
-- **Metric history** is bounded by the bucket retentions (30, 180 and 730 days), which is
-  also the furthest any chart or availability reconciliation can read.
+  window in `## Retention windows`: a fleet writing more than its disk allows needs a
+  shorter `FLEETVIEW_LOG_RETENTION_DAYS` or more disk.
+- **Metric history** is bounded by the bucket retentions in `## Retention windows`, which
+  is also the furthest any chart or availability reconciliation can read.
 - **No quota rejects a host or a rule.** Nothing caps the number of host records, alert
   rules or log sources; capacity is a sizing question, checked against the table above and
   the 200-host target, not an enforced limit.
@@ -780,7 +1022,7 @@ linear chain:
 | `0007` | `0007_agent_version_width.py` | widens `hosts.agent_version` to `varchar(64)`, the width the agent report contract publishes |
 | `0008` | `0008_retention_and_alert_indexes.py` | the seven indexes the retention deletes and `list_alerts` read by: `ix_alert_instances_started`, `ix_alert_instances_host_started`, the partial `ix_alert_instances_resolved_at`, `ix_notification_deliveries_sent_at`, `ix_notification_state_last_sent_at`, `ix_services_health_events_created_at` and `ix_job_runs_started_at` |
 | `0009` | `0009_host_alive_metric.py` | widens `ck_alert_rules_metric_allowed` to admit the system-owned `host.alive` metric the synthetic `host_down` alert rule is stored under |
-| `0010` | `0010_host_status_events_ended_at.py` | the partial `ix_host_status_events_ended_at` on `host_status_events (ended_at) WHERE ended_at IS NOT NULL`, which the 400-day retention delete of `host_status_events` now reads by |
+| `0010` | `0010_host_status_events_ended_at.py` | the partial `ix_host_status_events_ended_at` on `host_status_events (ended_at) WHERE ended_at IS NOT NULL`, which the `host_status_events` retention delete now reads by |
 
 A change to either table is a new Alembic migration — editing a model without a
 matching revision (or a revision without the matching model) is caught by
@@ -799,8 +1041,8 @@ column list does not name: `id BIGINT GENERATED BY DEFAULT AS IDENTITY NOT NULL`
 The table also carries the unique constraint `uq_job_runs_job_run_key` on
 `(job, run_key)`.
 
-**Why it is there.** The surrogate key exists for retention. Rows past the 30-day
-`job_runs` retention window are deleted in bounded batches by the hourly retention
+**Why it is there.** The surrogate key exists for retention. Rows past the `job_runs`
+window in `## Retention windows` are deleted in bounded batches by the hourly retention
 worker (`app/workers/retention.py`) with a statement of the form
 `DELETE FROM job_runs WHERE id IN (SELECT id FROM job_runs ... LIMIT 10000)`. That batch
 form needs a single-column key; the natural key `(job, run_key)` is composite and

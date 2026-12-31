@@ -698,9 +698,15 @@ stack up and reproducing the acceptance suite are in
 3. Stop the stack: `make down`. The `postgres-data`, `influxdb-data`, `influxdb-config`
    and `seed-data` volumes stay, so the next `make up` resumes instead of starting from
    nothing. Dropping the volumes is a wipe — see `### What is lost when a store is wiped`.
-4. Verify the stack end to end: `make verify`. It waits for all eight services to report
-   healthy and for the seed job to have exited zero before it runs the end-to-end suite;
-   `E2E_PATHS` narrows the run to one module.
+4. Verify the stack end to end: `make verify`. It does three things in order. It waits for
+   all eight long-running services to report `running healthy` and for the seed job to have
+   exited zero, failing immediately with the seed job's log when that exit was non-zero.
+   It then probes the published health signals from this host — `GET /healthz` on the
+   backend, `GET /api/v1/info` on Mailpit, `GET /_health` on the Slack stub, and
+   `pg_isready` inside `postgres` — and fails the run when one of them does not answer
+   within `STACK_WAIT` (90 s by default), so a container that is healthy inside the network
+   but unpublished cannot pass. Only then does it run the end-to-end suite; `E2E_PATHS`
+   narrows the run to one module.
 
 **Check.** `curl -s $API/healthz` answers `200` with every component `ok`, and
 `curl -s -H "Authorization: Bearer $TOKEN" $API/api/v1/hosts` lists the seeded hosts as

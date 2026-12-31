@@ -51,9 +51,10 @@ handlers rather than a copy of them, and every access token is minted by the rea
 ``session_scope()`` are the test's session, so a run's own write lands where the assertion
 reads it, and ``fake_registry`` is the agent at the channel boundary, so a scripted stream
 is a list of frames the service actually built. ``app.services.deployments`` keeps its
-in-flight tasks and per-deployment broadcasts in process memory, which the conftest
-singleton reset does not cover, so a module-local autouse fixture clears that state around
-every test and cancels anything a failing test left in flight.
+in-flight tasks and per-deployment broadcasts in process memory. The conftest singleton
+reset cancels and clears that state around every test as well; a module-local autouse
+fixture clears that state itself so these cases do not depend on that fixture, and cancels
+anything a failing test left in flight.
 
 The progress socket is driven in ``tests/integration/test_deployments.py``, which owns its
 contract; what is asserted here is that the socket is registered at the documented path

@@ -113,7 +113,9 @@ Configuration - pass either --config or the render flags, never both:
   --container-label-filter KV
                       docker.container_label_filter as comma-separated key=value
                       pairs, for example fleetview.host=web-1 (default: empty,
-                      the whole Docker daemon).
+                      the whole Docker daemon). A pair the agent would refuse at
+                      startup (no '=', an empty key, or a key containing
+                      whitespace) is refused here instead.
   --shell PATH        pty.shell (default: /bin/sh).
   --idle-timeout D    pty.idle_timeout as a Go duration (default: 15m).
   --max-sessions N    pty.max_sessions (default: 2).
@@ -454,9 +456,9 @@ spool_max_bytes_value() {
 
 # ulid_value FLAG VALUE checks a host id against the form the control plane
 # issues and the hosts table enforces: 26 characters of Crockford base32, which
-# leaves out I, L, O and U. The agent only checks that host_id is non-empty, so
-# a mistyped id would otherwise install cleanly and then fail to authenticate on
-# every request the host makes.
+# leaves out I, L, O and U. The agent's Config.Validate enforces the same form
+# at startup, so the installer refuses a mistyped id first — a usage error,
+# exit 2 — instead of writing a configuration the unit fails on.
 ulid_value() {
 	deny_unsafe "$1" "$2"
 	if ! printf '%s' "$2" | grep -Eq '^[0-9A-HJKMNP-TV-Z]{26}$'; then
@@ -526,6 +528,37 @@ registry_list_value() {
 
 image_list_value() {
 	csv_items "$1" "$2" image_item_value
+}
+
+# label_pair_value checks one docker.container_label_filter entry the way the
+# agent's own parser does: trim the segment, cut it at the first '=', trim the
+# key, and require that key to be non-empty and free of whitespace. The value
+# is left alone, because the agent allows '=' and spaces inside it. A filter
+# the agent would refuse is refused here instead of installing a configuration
+# whose every startup exits 1.
+label_pair_value() {
+	pair=$(printf '%s' "$2" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+	case "$pair" in
+	*=*) ;;
+	*) usage_error "$1 entry '$2' must be a key=value pair" ;;
+	esac
+	key=${pair%%=*}
+	key=$(printf '%s' "$key" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+	[ -n "$key" ] || usage_error "$1 entry '$2' has an empty key"
+	case "$key" in
+	*[[:space:]]*) usage_error "$1 entry '$2' has a key containing whitespace" ;;
+	esac
+}
+
+# label_filter_value rejects an unsafe filter and then checks each
+# comma-separated pair. Word splitting drops a trailing empty field that the
+# agent's split keeps, so a filter ending in ',' is refused here as well.
+label_filter_value() {
+	deny_unsafe "$1" "$2"
+	case "$2" in
+	*,) usage_error "$1 must not contain an empty entry, got '$2'" ;;
+	esac
+	csv_items "$1" "$2" label_pair_value
 }
 
 print_yaml_item() {
@@ -665,7 +698,7 @@ if [ "$upgrade" -eq 0 ] && [ -z "$opt_config" ]; then
 	[ -z "$opt_max_sessions" ] || positive_int_value "--max-sessions" "$opt_max_sessions"
 	[ -z "$opt_registry_allowlist" ] || registry_list_value "--registry-allowlist" "$opt_registry_allowlist"
 	[ -z "$opt_image_allowlist" ] || image_list_value "--image-allowlist" "$opt_image_allowlist"
-	[ -z "$opt_container_label_filter" ] || deny_unsafe "--container-label-filter" "$opt_container_label_filter"
+	[ -z "$opt_container_label_filter" ] || label_filter_value "--container-label-filter" "$opt_container_label_filter"
 fi
 
 ETC_DIR="$DESTDIR/etc/fleetview"
@@ -963,12 +996,17 @@ else
 	done
 	if [ "$unit_active" -eq 0 ]; then
 		if [ -e "$TOKEN_HOST_PATH" ]; then
-			die "fleetview-agent.service did not come up; read its first lines with 'journalctl -u fleetview-agent -n 20' and correct what they name, then 'systemctl restart fleetview-agent'"
+			die "fleetview-agent.service did not come up; read its first lines with 'journalctl -u fleetview-agent -n 20' and correct what they name, then 'systemctl reset-failed fleetview-agent && systemctl start fleetview-agent'"
 		fi
-		# Without a token the agent exits on purpose and systemd retries every
-		# five seconds, which is the documented two-step install: install, then
-		# write the token. It is not a failure of the install itself.
-		say "warning: fleetview-agent.service is not active because $token_path does not exist yet; the unit keeps restarting every five seconds until this host's one-time token is written into it (mode 0600, owned by fleetview)"
+		# Without a token the agent exits 1 on purpose and systemd retries the
+		# unit every five seconds, which is the documented two-step install:
+		# install, then write the token. It is not a failure of the install
+		# itself, but the retries are not endless either: the unit's start limit
+		# (five starts in a minute) is reached about twenty seconds in, so the
+		# unit then stays failed and a token written after that window needs
+		# 'systemctl reset-failed fleetview-agent && systemctl start
+		# fleetview-agent'.
+		say "warning: fleetview-agent.service is not active because $token_path does not exist yet; the agent exits on purpose and systemd retries it every five seconds, but after five starts in a minute (about twenty seconds) the unit reaches its start limit and stays failed, so write this host's one-time token into it (mode 0600, owned by fleetview) and run 'systemctl reset-failed fleetview-agent && systemctl start fleetview-agent' - or write it inside that window and the next scheduled start succeeds on its own"
 	fi
 fi
 

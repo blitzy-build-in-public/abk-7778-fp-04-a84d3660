@@ -214,9 +214,13 @@ def _reset_process_state() -> Iterator[None]:
     """Isolate the process-global state these tests touch, for the tests that follow.
 
     ``reset_limiter`` keeps one test's attempts from exhausting another's bucket. The
-    log-record factory is snapshotted because the lifespan installs the redaction
-    factory process-wide: leaving it installed would make a later test that snapshots
-    the "previous" factory snapshot the redacting one instead, wrap it, and recurse.
+    log-record factory is snapshotted because the lifespan installs the redaction factory
+    process-wide and never uninstalls it or the delegate beside it: the chain is acyclic —
+    each install builds its own closure over the delegate it found — so a later test that
+    wraps the installed factory does not recurse, and without the restore it would start
+    from a redacting factory instead of the interpreter's own. The conftest
+    ``reset_singletons`` fixture puts the interpreter's factory back around every test as
+    well.
     """
     reset_limiter()
     factory = logging.getLogRecordFactory()

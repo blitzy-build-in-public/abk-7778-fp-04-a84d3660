@@ -95,6 +95,14 @@ const (
 	EffectiveConfigFileName = "config.effective.json"
 )
 
+// ulidPattern is the host identity the control plane issues and the hosts table
+// enforces: a 26-character ULID in Crockford base32, which is digits and A-Z
+// without I, L, O and U. deploy/agent/install.sh refuses any other form at
+// install time; Config.Validate enforces the same pattern at startup, so a
+// hand-edited agent.yaml with a mistyped or control-character host_id fails as a
+// named configuration error instead of starting a loop against a permanent 401.
+var ulidPattern = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
+
 // Sentinel errors. Every validation failure in this package wraps
 // ErrInvalidConfig, so callers assert the class of failure with errors.Is.
 var (
@@ -528,6 +536,11 @@ func (c *Config) Validate() error {
 	}
 	if c.HostID == "" {
 		return invalidf("host_id must not be empty")
+	}
+	if !ulidPattern.MatchString(c.HostID) {
+		// The value is quoted with %q so a control character cannot break the
+		// single-line log record the startup failure is printed as.
+		return invalidf("host_id %q must be the 26-character ULID the control plane issued: digits and A-Z without I, L, O and U", c.HostID)
 	}
 	c.trustAnchors()
 	if !filepath.IsAbs(c.TokenFile) {

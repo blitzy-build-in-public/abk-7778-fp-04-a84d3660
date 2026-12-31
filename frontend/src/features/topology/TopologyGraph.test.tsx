@@ -3,12 +3,20 @@
  * planner (AAP 0.6.2, 0.6.5, 0.7.5, 0.14.2).
  *
  * The canvas is `react-force-graph-2d`'s to paint and jsdom has neither a
- * layout engine nor a real 2d context, so what is asserted here is the frame
- * the component owns around it: one `role="img"` wrapper whose accessible label
- * states the snapshot's counts, a height taken from the spacing scale rather
- * than written as a bare length — 560px when the page passes none, and the
- * page's own height when it passes one — and an explicit message instead of an
- * empty force graph when the snapshot has no nodes (AAP 0.7.5).
+ * layout engine nor a real 2d context, so the renderer is replaced by a stub
+ * that records the props the component hands it. What is asserted here is the
+ * frame the component owns around it: one `role="img"` wrapper whose accessible
+ * label states the snapshot's counts, a height taken from the spacing scale
+ * rather than written as a bare length — 560px when the page passes none, and
+ * the page's own height when it passes one — and an explicit message instead of
+ * an empty force graph when the snapshot has no nodes (AAP 0.7.5).
+ *
+ * The recorded props also carry the node-click handler. The real library cannot
+ * deliver a synthetic node click in jsdom, so the cases below invoke the
+ * captured `onNodeClick` directly and assert that the component reports the
+ * snapshot's own node object through `onSelect` once for a node the snapshot
+ * holds, and not at all for an id the snapshot does not hold (AAP 0.10.2 row 8
+ * — "node click opens the host").
  *
  * Label placement is asserted through `planLabelPlacements`, the pure planner
  * the frame's `onRenderFramePre` pass feeds. Labels keep a constant on-screen
@@ -19,13 +27,56 @@
  * supply a deterministic one and assert each shift as arithmetic on the
  * palette's line sizes.
  */
-import { render } from '@testing-library/react';
+import { act, render } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { TopologyLink, TopologyNode, TopologyNodeKind } from '../../api/types';
 import { graphPalette, spacePx } from '../../theme';
 import { TopologyGraph, planLabelPlacements } from './TopologyGraph';
 import type { LabelLayout, LabelPlacement } from './TopologyGraph';
+
+/** One node as the renderer hands it to a click handler: the component's own copy, with coordinates. */
+interface LaidOutNode {
+  id: string;
+  x?: number;
+  y?: number;
+}
+
+/** The props the component hands the renderer, narrowed to the node-click callback these cases drive. */
+interface CapturedGraphProps {
+  onNodeClick?: (node: LaidOutNode) => void;
+}
+
+/**
+ * The props the stub renderer received. Declared with `vi.hoisted` because a
+ * `vi.mock` factory runs before the module's own imports, so the stub cannot
+ * close over a plain module constant.
+ */
+const captured = vi.hoisted((): { props: unknown } => ({ props: null }));
+
+/**
+ * Replaces the canvas renderer: jsdom has no 2d context, and the real library
+ * cannot deliver a synthetic node click. The component keeps a handle on the
+ * renderer to re-apply the current zoom after a selection change, so the stub
+ * forwards a ref whose two methods are the no-op equivalents of the library's.
+ */
+vi.mock('react-force-graph-2d', async () => {
+  const { forwardRef, useImperativeHandle } = await import('react');
+  const Stub = forwardRef<unknown, Record<string, unknown>>(function Stub(props, ref) {
+    useImperativeHandle(ref, () => ({ zoom: () => 1, zoomToFit: () => undefined }), []);
+    captured.props = props;
+    return null;
+  });
+  return { default: Stub };
+});
+
+/** The props the last render handed the stub renderer. */
+function capturedGraphProps(): CapturedGraphProps {
+  if (captured.props === null) {
+    throw new Error('TopologyGraph rendered no react-force-graph-2d node');
+  }
+  return captured.props as CapturedGraphProps;
+}
 
 /**
  * The default wrapper height, derived from the spacing scale exactly as the
@@ -137,6 +188,46 @@ describe('TopologyGraph wrapper', () => {
     expect(container.textContent).toBe('No topology in this snapshot.');
     expect(container.querySelector('[role="status"]')).not.toBeNull();
     expect(container.querySelector('[role="img"]')).toBeNull();
+  });
+});
+
+/* ============================================================================
+ * Node selection
+ * ========================================================================== */
+
+describe('TopologyGraph selection', () => {
+  it('reports the snapshot node the engine copied when a node is clicked', () => {
+    const onSelect = vi.fn<(node: TopologyNode) => void>();
+    render(<TopologyGraph nodes={NODES} links={LINKS} onSelect={onSelect} />);
+    const { onNodeClick } = capturedGraphProps();
+    if (onNodeClick === undefined) {
+      throw new Error('TopologyGraph handed the renderer no node-click handler');
+    }
+
+    // The engine hands its own mutable, laid-out copy of the node. `onSelect`
+    // must receive the snapshot's own object instead, so the page's selection
+    // keys on the same node it holds (AAP 0.10.2 row 8).
+    act(() => {
+      onNodeClick({ id: HOST_NODE.id, x: 1, y: 2 });
+    });
+
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect.mock.calls[0]?.[0]).toBe(HOST_NODE);
+  });
+
+  it('reports nothing for a clicked id the snapshot does not hold', () => {
+    const onSelect = vi.fn<(node: TopologyNode) => void>();
+    render(<TopologyGraph nodes={NODES} links={LINKS} onSelect={onSelect} />);
+    const { onNodeClick } = capturedGraphProps();
+    if (onNodeClick === undefined) {
+      throw new Error('TopologyGraph handed the renderer no node-click handler');
+    }
+
+    act(() => {
+      onNodeClick({ id: 'not-in-the-snapshot', x: 3, y: 4 });
+    });
+
+    expect(onSelect).not.toHaveBeenCalled();
   });
 });
 

@@ -155,9 +155,14 @@ def _reset_process_state() -> Iterator[None]:
     with a previous test's broadcast still attached; the conftest singleton reset clears
     them too, and this module clears its own so its cases do not depend on that fixture.
     And the application lifespan installs ``install_log_redaction``'s log-record factory
-    process-wide: leaving it installed would make a later test that snapshots the
-    "previous" factory snapshot the redacting one instead, wrap it, and recurse — the
-    reason ``tests/unit/test_main_app.py`` restores it around its own lifespan tests.
+    process-wide and never uninstalls it or the delegate beside it: the chain is acyclic —
+    each install builds its own closure over the delegate it found — so a later test that
+    wraps the installed factory does not recurse, but without the restore a later test
+    would start from a redacting factory instead of the interpreter's own. The conftest
+    ``reset_singletons`` fixture puts the interpreter's factory back around every test as
+    well, and this module restores it around each of its own so its cases do not depend
+    on that fixture — the same restore ``tests/unit/test_main_app.py`` makes around its
+    lifespan tests.
 
     Clearing and restoring on both sides of a test is what keeps the suite
     order-independent, so this module can run before or after any other.

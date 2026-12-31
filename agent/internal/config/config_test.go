@@ -202,7 +202,7 @@ func TestLoadAppliesDefaultsFromMinimalFile(t *testing.T) {
 func TestValidateAppliesDefaultsToZeroValue(t *testing.T) {
 	t.Parallel()
 
-	cfg := &Config{BackendURL: "http://localhost:8000", HostID: "h1"}
+	cfg := &Config{BackendURL: "http://localhost:8000", HostID: "01JQ8Z6T9K4M2X5V7B1C3D5E7F"}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
@@ -556,6 +556,34 @@ func TestValidateRejects(t *testing.T) {
 			name:   "host_id empty",
 			mutate: func(c *Config) { c.HostID = "" },
 			want:   []string{"host_id", "must not be empty"},
+		},
+		{
+			name:   "host_id shorter than a ULID",
+			mutate: func(c *Config) { c.HostID = "host-1" },
+			want:   []string{"host_id", `"host-1"`, "26-character ULID"},
+		},
+		{
+			name:   "host_id with a lowercase letter",
+			mutate: func(c *Config) { c.HostID = "01jq8z6t9k4m2x5v7b1c3d5e7f" },
+			want:   []string{"host_id", `"01jq8z6t9k4m2x5v7b1c3d5e7f"`, "26-character ULID"},
+		},
+		{
+			name:   "host_id with a letter outside the Crockford alphabet",
+			mutate: func(c *Config) { c.HostID = "01JQ8Z6T9K4M2X5V7B1C3D5E7I" },
+			want:   []string{"host_id", `"01JQ8Z6T9K4M2X5V7B1C3D5E7I"`, "26-character ULID"},
+		},
+		{
+			name:   "host_id longer than a ULID",
+			mutate: func(c *Config) { c.HostID = "01JQ8Z6T9K4M2X5V7B1C3D5E7FA" },
+			want:   []string{"host_id", `"01JQ8Z6T9K4M2X5V7B1C3D5E7FA"`, "26-character ULID"},
+		},
+		{
+			// The rejection quotes the value, so a control character reaches a
+			// single-line log record escaped instead of breaking the line.
+			name:    "host_id carrying a control character",
+			mutate:  func(c *Config) { c.HostID = "01JQ8Z6T9K4M2X5V7B1C3D5E\nF" },
+			want:    []string{"host_id", "26-character ULID"},
+			notWant: []string{"\n", "\r"},
 		},
 		{
 			name:   "token_file relative",

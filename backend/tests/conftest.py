@@ -1899,8 +1899,11 @@ async def lifespan(
 
     The process-global logging state the startup steps replace is snapshotted on the way in
     and put back on the way out (see :class:`_ProcessLogging`): the rest of the suite runs
-    in the same process, and a redaction factory left installed beneath a later test's own
-    factory recurses until the interpreter refuses the frame.
+    in the same process, and the lifespan never uninstalls the factory it installed or the
+    delegate beside it. The chain is acyclic — each install builds its own closure over
+    the delegate it found, so a later test that wraps the installed factory does not
+    recurse — and the restore is what leaves the process's logging state as found.
+    ``reset_singletons`` puts the interpreter's factory back around every test as well.
     """
     no_background_loops.armed = True
     logging_before = _snapshot_process_logging()

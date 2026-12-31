@@ -19,20 +19,36 @@
  * states the screen has before a snapshot is on it and asserts each starts the
  * heading order at a single h1 whose words name the page's one region.
  *
+ * Selecting a node — through the node list's keyboard activation or a pointer
+ * click on its row — opens the node-detail panel for that node (AAP 0.10.2 row
+ * 8). A host node shows the host summary read from `GET /api/v1/hosts/{id}`,
+ * its listening ports sorted and deduplicated, and the link to its own page; a
+ * host that stopped reporting keeps its last known ports and says so; an
+ * external leaf states that no host detail exists for it and reads no host; the
+ * panel's close control clears the selection; and a failed host read states the
+ * server's sentence with a retry, or that the host was deleted for a `404`.
+ *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub through
  * `test/render.tsx` and renders through `renderWithProviders` inside a fresh
  * query cache, so no cache or handler table outlives it; the auth and stream
  * stores are reset around every case, and the clock is Vitest's fake clock
- * rather than the wall clock.
+ * rather than the wall clock, pinned with `vi.setSystemTime` where a case
+ * asserts a report age.
  */
-import { act, screen, within } from '@testing-library/react';
+import { act, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { TopologyLink, TopologyNode, TopologySnapshot } from '../../api/types';
+import type {
+  HostDetailResponse,
+  HostSummary,
+  TopologyLink,
+  TopologyNode,
+  TopologySnapshot,
+} from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
 import { createFetchStub, renderWithProviders } from '../../test/render';
-import type { FetchStub, StubResponse } from '../../test/render';
+import type { FetchStub, StubHandler, StubResponse } from '../../test/render';
 import { TopologyPage } from './TopologyPage';
 
 /* ============================================================================
@@ -105,6 +121,142 @@ const SNAPSHOT: TopologySnapshot = {
   stale: false,
 };
 
+/** The path pattern the detail panel's host-summary read answers on (AAP 0.7.3). */
+const HOST_DETAIL_PATH = '/api/v1/hosts/:id';
+
+/** The caption of the node-list table the page renders beneath the graph. */
+const NODE_LIST_CAPTION = 'Nodes in this snapshot';
+
+/** The caption of the detail panel's listening-ports table. */
+const LISTENING_PORTS_CAPTION = 'Listening ports';
+
+/** The accessible-name prefix of the detail panel's region. */
+const DETAIL_REGION_PREFIX = 'Node detail: ';
+
+/** The panel's close control and its link to the host's own page. */
+const CLOSE_DETAIL_LABEL = 'Close detail';
+const OPEN_HOST_LINK_LABEL = 'Open host detail';
+
+/** The report sentence a host with no receipt time earns, with no clock in it (AAP 0.14.2). */
+const NO_REPORT_SENTENCE = 'No report received yet (interval 30 s)';
+
+/** The facts the host summary answers with, so the panel asserts concrete values. */
+const AGENT_VERSION = '1.4.2';
+const OPEN_ALERTS = 3;
+
+/** The default report interval every host row answers with (AAP 0.4.2). */
+const REPORT_INTERVAL_SECONDS = 30;
+
+/**
+ * The host row the panel's own read answers with for the selected host. The
+ * receipt time is `null` so the report line is the deterministic "no report
+ * received yet" sentence rather than an age measured against the clock.
+ */
+const PANEL_HOST: HostSummary = {
+  id: HOST_NODE.id,
+  name: HOST_NODE.label,
+  status: 'up',
+  last_report_at: null,
+  report_interval_seconds: REPORT_INTERVAL_SECONDS,
+  clock_offset_ms: 0,
+  agent_version: AGENT_VERSION,
+  token_last_four: null,
+  token_created_at: null,
+  token_revoked_at: null,
+  open_alerts: OPEN_ALERTS,
+  labels: {},
+};
+
+/** `GET /api/v1/hosts/:id` as the healthy host answers it (AAP 0.7.3). */
+const PANEL_HOST_DETAIL: HostDetailResponse = {
+  host: PANEL_HOST,
+  counts: { open_alerts: OPEN_ALERTS, services: 2, deployments: 1, log_sources: 1 },
+  latest_metrics: {
+    collected_at: null,
+    cpu_percent: null,
+    mem_percent: null,
+    disk_percent: null,
+    net_recv_bps: null,
+    net_sent_bps: null,
+  },
+};
+
+/**
+ * A host node whose ports arrive unsorted with a duplicate and a non-positive
+ * entry: the detail panel must list the positive, unique ports in ascending
+ * order (AAP 0.10.2 row 8 — "each host's open ports listed").
+ */
+const SELECTED_HOST_NODE: TopologyNode = {
+  id: HOST_NODE.id,
+  kind: 'host',
+  label: HOST_NODE.label,
+  status: 'up',
+  ports: [8443, 443, 8443, 80, 0],
+  stale: false,
+};
+
+/** The port cells the detail panel must list for {@link SELECTED_HOST_NODE}. */
+const SORTED_PORTS = ['80', '443', '8443'];
+
+/** The snapshot the node-detail cases select from: the host node and the external leaf it reached. */
+const DETAIL_SNAPSHOT: TopologySnapshot = {
+  nodes: [SELECTED_HOST_NODE, EXTERNAL_NODE],
+  links: [LINK],
+  generated_at: SNAPSHOT.generated_at,
+  stale: false,
+};
+
+/** The receipt time the stopped host's last report carries. */
+const STOPPED_LAST_REPORT_AT = '2026-05-04T10:12:00.000Z';
+
+/** The pinned clock: 210 s (seven 30 s intervals) after that report. */
+const STOPPED_NOW = new Date('2026-05-04T10:15:30.000Z');
+
+/** The report age the panel must state at {@link STOPPED_NOW}. */
+const STOPPED_REPORT_SENTENCE = 'Last report 3 m 30 s ago (interval 30 s)';
+
+/** A host node the liveness sweep marked down, still carrying the ports it last reported. */
+const STOPPED_HOST_NODE: TopologyNode = {
+  id: 'host-b',
+  kind: 'host',
+  label: 'sim-host-b',
+  status: 'down',
+  ports: [8080, 443],
+  stale: false,
+};
+
+/** The staleness marker the panel states beside a down host's last known ports (AAP 0.10.2 row 8). */
+const STOPPED_PORTS_NOTE = 'This host is down — these are the last known ports.';
+
+/** `GET /api/v1/hosts/:id` as the stopped host answers it. */
+const STOPPED_HOST_DETAIL: HostDetailResponse = {
+  ...PANEL_HOST_DETAIL,
+  host: {
+    ...PANEL_HOST,
+    id: STOPPED_HOST_NODE.id,
+    name: STOPPED_HOST_NODE.label,
+    status: 'down',
+    last_report_at: STOPPED_LAST_REPORT_AT,
+  },
+};
+
+/** The snapshot the stopped-host case selects from: one down host and no links. */
+const STOPPED_SNAPSHOT: TopologySnapshot = {
+  nodes: [STOPPED_HOST_NODE],
+  links: [],
+  generated_at: SNAPSHOT.generated_at,
+  stale: false,
+};
+
+/** The sentence an external leaf's detail panel states instead of host fields (AAP 0.7.5). */
+const EXTERNAL_SENTENCE = `${EXTERNAL_NODE.label} is an external endpoint, not a managed host, so no host detail exists for it.`;
+
+/** The server's own sentence for the failed host-summary read the error case stages. */
+const HOST_DETAIL_FAILURE = 'The host summary could not be read from the store.';
+
+/** The sentence a `404` host read earns: the host was deleted after the snapshot was built. */
+const HOST_DELETED_SENTENCE = `Host ${HOST_NODE.id} no longer exists — it was deleted after this topology snapshot was built.`;
+
 /* ============================================================================
  * Harness
  * ========================================================================== */
@@ -170,6 +322,84 @@ function mountPage(topology: () => StubResponse | Promise<StubResponse>): FetchS
   renderWithProviders(<TopologyPage />);
   return stub;
 }
+
+/** Installs a fetch stub over the case's topology and host-detail handlers and renders the page. */
+function mountPageWithHostDetail(
+  topology: () => StubResponse | Promise<StubResponse>,
+  hostDetail: StubHandler,
+): FetchStub {
+  const stub = createFetchStub({
+    'GET /api/v1/topology': topology,
+    [`GET ${HOST_DETAIL_PATH}`]: hostDetail,
+  });
+  stub.install();
+  renderWithProviders(<TopologyPage />);
+  return stub;
+}
+
+/**
+ * The node-list table, named by its caption. Queries must scope to it: once a
+ * node is selected the panel adds its own `Listening ports` table, and the
+ * node's label also appears in the panel's heading.
+ */
+function nodeListTable(): HTMLElement {
+  return screen.getByRole('table', { name: NODE_LIST_CAPTION });
+}
+
+/** The node-list row whose Node cell reads `label`. */
+function nodeRow(label: string): HTMLElement {
+  const row = within(nodeListTable()).getByText(label).closest('tr');
+  if (row === null) {
+    throw new Error(`the node list holds no row for ${label}`);
+  }
+  return row;
+}
+
+/** The node-detail panel's region for `label`, named by the panel's aria-label. */
+function detailRegion(label: string): HTMLElement {
+  return screen.getByRole('region', { name: `${DETAIL_REGION_PREFIX}${label}` });
+}
+
+/** Waits for the node list to be on screen with the case's snapshot. */
+async function waitForNodeList(): Promise<void> {
+  await waitUntil(() => {
+    expect(nodeListTable()).toBeInTheDocument();
+  });
+}
+
+/** One way an operator activates a node-list row, and the event that carries it (AAP 0.6.5). */
+interface RowActivation {
+  readonly name: string;
+  readonly activate: (row: HTMLElement) => void;
+}
+
+/**
+ * The three paths the `Table` primitive gives an interactive row: Enter and
+ * Space on the row itself, and a pointer click anywhere in it (AAP 0.6.5). The
+ * page passes the same `selectNode` to the graph's `onSelect` and the list's
+ * `onRowClick`, so any one of them opens the selected node's detail panel (AAP
+ * 0.10.2 row 8 — "node click opens the host").
+ */
+const ROW_ACTIVATIONS: readonly RowActivation[] = [
+  {
+    name: 'Enter on the row',
+    activate: (row) => {
+      fireEvent.keyDown(row, { key: 'Enter' });
+    },
+  },
+  {
+    name: 'Space on the row',
+    activate: (row) => {
+      fireEvent.keyDown(row, { key: ' ' });
+    },
+  },
+  {
+    name: 'a pointer click',
+    activate: (row) => {
+      fireEvent.click(row);
+    },
+  },
+];
 
 beforeEach(() => {
   // The auth and stream stores are module-scoped singletons, so neither may
@@ -353,5 +583,208 @@ describe('TopologyPage: the heading order starts at h1 in every state', () => {
     const regionLevelOne = within(region).getAllByRole('heading', { level: 1 });
     expect(regionLevelOne).toHaveLength(1);
     expect(regionLevelOne[0]).toBe(levelOne[0]);
+  });
+});
+
+/* ============================================================================
+ * Selecting a node opens the node-detail panel
+ * ========================================================================== */
+
+describe('TopologyPage: selecting a node opens the node-detail panel', () => {
+  it.each(ROW_ACTIVATIONS)(
+    'opens a host node with its host summary, sorted ports and host link ($name)',
+    async ({ activate }) => {
+      const stub = mountPageWithHostDetail(
+        () => ({ body: DETAIL_SNAPSHOT }),
+        () => ({ body: PANEL_HOST_DETAIL }),
+      );
+      await waitForNodeList();
+
+      activate(nodeRow(SELECTED_HOST_NODE.label));
+
+      // The panel's region, its heading and the host summary read from the API
+      // all name the node the operator selected (AAP 0.10.2 row 8, 0.7.5).
+      await waitUntil(() => {
+        const region = detailRegion(SELECTED_HOST_NODE.label);
+        expect(
+          within(region).getByRole('heading', { level: 2, name: SELECTED_HOST_NODE.label }),
+        ).toBeInTheDocument();
+        expect(within(region).getByText(NO_REPORT_SENTENCE)).toBeInTheDocument();
+      });
+      const region = detailRegion(SELECTED_HOST_NODE.label);
+
+      // The host summary's own facts: the snapshot's status, the agent version
+      // and the open-alert count the host read answered with.
+      expect(within(region).getByText('up')).toBeInTheDocument();
+      expect(within(region).getByText('Agent version')).toBeInTheDocument();
+      expect(within(region).getByText(AGENT_VERSION)).toBeInTheDocument();
+      const alertsTerm = within(region).getByText('Open alerts');
+      expect(alertsTerm.nextElementSibling?.textContent).toBe(String(OPEN_ALERTS));
+
+      // The listening ports are the node's positive, unique ports in ascending
+      // order, in a table captioned for its screen-reader name.
+      const portsTable = within(region).getByRole('table', { name: LISTENING_PORTS_CAPTION });
+      expect(
+        within(portsTable).getByRole('columnheader', { name: 'Port' }),
+      ).toBeInTheDocument();
+      expect(within(portsTable).getAllByRole('cell').map((cell) => cell.textContent)).toEqual(
+        SORTED_PORTS,
+      );
+
+      // The link targets the host's own page, and the panel issued exactly one
+      // read of the host it describes.
+      expect(within(region).getByRole('link', { name: OPEN_HOST_LINK_LABEL })).toHaveAttribute(
+        'href',
+        `/hosts/${SELECTED_HOST_NODE.id}`,
+      );
+      expect(stub.callsFor('GET', HOST_DETAIL_PATH)).toHaveLength(1);
+      expect(stub.callsFor('GET', HOST_DETAIL_PATH)[0]?.path).toBe(
+        `/api/v1/hosts/${SELECTED_HOST_NODE.id}`,
+      );
+    },
+  );
+
+  it('keeps a down host\'s last known ports and marks them stale in the panel', async () => {
+    // AAP 0.14.2: the report age is derived at read time, so the case pins the
+    // clock the age is measured against.
+    vi.setSystemTime(STOPPED_NOW);
+    mountPageWithHostDetail(
+      () => ({ body: STOPPED_SNAPSHOT }),
+      () => ({ body: STOPPED_HOST_DETAIL }),
+    );
+    await waitForNodeList();
+
+    fireEvent.keyDown(nodeRow(STOPPED_HOST_NODE.label), { key: 'Enter' });
+
+    await waitUntil(() => {
+      const region = detailRegion(STOPPED_HOST_NODE.label);
+      expect(within(region).getByText(STOPPED_REPORT_SENTENCE)).toBeInTheDocument();
+      expect(within(region).getByText('report missing')).toBeInTheDocument();
+    });
+    const region = detailRegion(STOPPED_HOST_NODE.label);
+
+    // The staleness marker sits inside the panel beside the ports that are
+    // still listed: a host that stopped reporting keeps its last known ports
+    // and says so (AAP 0.10.2 row 8, N3).
+    expect(within(region).getByRole('status')).toHaveTextContent(STOPPED_PORTS_NOTE);
+    const portsTable = within(region).getByRole('table', { name: LISTENING_PORTS_CAPTION });
+    expect(within(portsTable).getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
+      '443',
+      '8080',
+    ]);
+  });
+
+  it('says an external leaf has no host detail and reads no host for it', async () => {
+    const hostDetail = vi.fn((): StubResponse => ({ body: PANEL_HOST_DETAIL }));
+    const stub = mountPageWithHostDetail(() => ({ body: SNAPSHOT }), hostDetail);
+    await waitForNodeList();
+
+    fireEvent.keyDown(nodeRow(EXTERNAL_NODE.label), { key: 'Enter' });
+
+    await waitUntil(() => {
+      expect(detailRegion(EXTERNAL_NODE.label)).toBeInTheDocument();
+    });
+    const region = detailRegion(EXTERNAL_NODE.label);
+
+    // The leaf is an address, not a managed host: one sentence, no host fields
+    // and no link to a host page that does not exist (AAP 0.7.5, 0.10.2 row 8).
+    expect(within(region).getByText(EXTERNAL_SENTENCE)).toBeInTheDocument();
+    expect(within(region).queryByRole('link', { name: OPEN_HOST_LINK_LABEL })).toBeNull();
+    expect(within(region).queryByRole('table')).toBeNull();
+    expect(hostDetail).not.toHaveBeenCalled();
+    expect(stub.calls.filter((call) => call.path.startsWith('/api/v1/hosts'))).toHaveLength(0);
+  });
+
+  it('clears the selection when the panel\'s Close detail control is pressed', async () => {
+    mountPageWithHostDetail(
+      () => ({ body: DETAIL_SNAPSHOT }),
+      () => ({ body: PANEL_HOST_DETAIL }),
+    );
+    await waitForNodeList();
+
+    fireEvent.keyDown(nodeRow(SELECTED_HOST_NODE.label), { key: 'Enter' });
+    await waitUntil(() => {
+      expect(detailRegion(SELECTED_HOST_NODE.label)).toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      within(detailRegion(SELECTED_HOST_NODE.label)).getByRole('button', {
+        name: CLOSE_DETAIL_LABEL,
+      }),
+    );
+
+    // The panel is gone: the page's own close handler cleared the selection it
+    // owns, and the node list stays on screen.
+    await waitUntil(() => {
+      expect(
+        screen.queryByRole('region', {
+          name: `${DETAIL_REGION_PREFIX}${SELECTED_HOST_NODE.label}`,
+        }),
+      ).toBeNull();
+    });
+    expect(nodeListTable()).toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * A failed host read is stated in the detail panel
+ * ========================================================================== */
+
+describe('TopologyPage: a failed host-summary read is stated in the detail panel', () => {
+  it('shows the server\'s message with a retry that reads the host again', async () => {
+    let reads = 0;
+    const stub = mountPageWithHostDetail(
+      () => ({ body: DETAIL_SNAPSHOT }),
+      () => {
+        reads += 1;
+        if (reads === 1) {
+          return { status: 500, body: errorEnvelope('store_unavailable', HOST_DETAIL_FAILURE) };
+        }
+        return { body: PANEL_HOST_DETAIL };
+      },
+    );
+    await waitForNodeList();
+
+    fireEvent.keyDown(nodeRow(SELECTED_HOST_NODE.label), { key: 'Enter' });
+
+    await waitUntil(() => {
+      const region = detailRegion(SELECTED_HOST_NODE.label);
+      expect(within(region).getByRole('alert')).toHaveTextContent(HOST_DETAIL_FAILURE);
+    });
+    const region = detailRegion(SELECTED_HOST_NODE.label);
+    // The snapshot's ports stay on screen through the failed host read.
+    expect(
+      within(region).getByRole('table', { name: LISTENING_PORTS_CAPTION }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(within(region).getByRole('button', { name: RETRY_LABEL }));
+
+    await waitUntil(() => {
+      const retried = detailRegion(SELECTED_HOST_NODE.label);
+      expect(within(retried).queryByRole('alert')).toBeNull();
+      expect(within(retried).getByText(AGENT_VERSION)).toBeInTheDocument();
+    });
+    expect(stub.callsFor('GET', HOST_DETAIL_PATH)).toHaveLength(2);
+  });
+
+  it('states a deleted host and offers no retry for a 404', async () => {
+    const stub = mountPageWithHostDetail(
+      () => ({ body: DETAIL_SNAPSHOT }),
+      () => ({ status: 404, body: errorEnvelope('not_found', 'Host not found') }),
+    );
+    await waitForNodeList();
+
+    fireEvent.keyDown(nodeRow(SELECTED_HOST_NODE.label), { key: 'Enter' });
+
+    await waitUntil(() => {
+      const region = detailRegion(SELECTED_HOST_NODE.label);
+      expect(within(region).getByRole('alert')).toHaveTextContent(HOST_DELETED_SENTENCE);
+    });
+    const region = detailRegion(SELECTED_HOST_NODE.label);
+    expect(within(region).queryByRole('button', { name: RETRY_LABEL })).toBeNull();
+    expect(
+      within(region).getByRole('table', { name: LISTENING_PORTS_CAPTION }),
+    ).toBeInTheDocument();
+    expect(stub.callsFor('GET', HOST_DETAIL_PATH)).toHaveLength(1);
   });
 });

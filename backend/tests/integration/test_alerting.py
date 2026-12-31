@@ -33,11 +33,12 @@ reads. The two cases that need a second connection — the concurrent override P
 sweep whose durability is proved without a caller commit — open their sessions from the
 test engine. The host and the operator every case acts on come from the shared
 ``make_host`` and ``make_user`` factories. ``app.services.alerting`` keeps its in-flight
-host claims and ``app.services.notifications`` its channel queues in process memory, which
-the conftest singleton reset does not cover, so a module-local autouse fixture clears that
-state around every test. No private schema and no ``Base.metadata.create_all``: the schema
-under test is the migration's, and a run that exports no database DSN fails the conftest
-fixture layer rather than skipping here.
+host claims and ``app.services.notifications`` its channel queues in process memory. The
+conftest singleton reset clears both around every test as well; a module-local autouse
+fixture clears that state itself so these cases do not depend on that fixture. No private
+schema and no ``Base.metadata.create_all``: the schema under test is the migration's, and a
+run that exports no database DSN fails the conftest fixture layer rather than skipping
+here.
 """
 
 from __future__ import annotations

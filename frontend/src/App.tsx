@@ -33,7 +33,7 @@ import { BrowserRouter } from 'react-router';
 
 import { ApiRequestError } from './api/client';
 import { StateMessage } from './components/ui/StateMessage';
-import { bootstrapAuth, useAuth } from './hooks/useAuth';
+import { bootstrapAuth } from './hooks/useAuth';
 import { useStream } from './hooks/useStream';
 import { AppRoutes } from './router';
 
@@ -191,12 +191,14 @@ function AppContent(): ReactElement {
  * and the routed screens.
  */
 export function App(): ReactElement {
-  // Follow the session so a resolved or ended session renders the right routes,
-  // and ask for it once on mount. `bootstrapAuth()` memoises its in-flight
-  // promise, so this call and the ones `RequireAuth` and `useAuth` make send
-  // exactly one `POST /api/v1/auth/refresh` per page load — including under
-  // StrictMode's double-invoked effect.
-  useAuth();
+  // Ask for the session once on mount. This effect is the only bootstrap
+  // trigger at the app root, and the routed tree follows the session through
+  // `RequireAuth`'s own `useAuth` subscription, so subscribing here would only
+  // re-render the boundary and the provider on every session write — a timed
+  // token refresh included. `bootstrapAuth()` memoises its in-flight promise,
+  // so this call and the ones `RequireAuth` and `useAuth` make send exactly one
+  // `POST /api/v1/auth/refresh` per page load — including under StrictMode's
+  // double-invoked effect.
   useEffect(() => {
     void bootstrapAuth();
   }, []);

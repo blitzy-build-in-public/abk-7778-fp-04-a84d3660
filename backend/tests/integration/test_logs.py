@@ -428,10 +428,12 @@ def _restore_log_record_factory() -> Iterator[None]:
 
     The application lifespan installs ``app.settings.install_log_redaction``'s factory for
     the whole process, and this module enters that lifespan in every test through the
-    ``client`` fixture. Left installed, a later test that snapshots the "previous" factory
-    snapshots the redacting one, wraps it and recurses — so the factory is put back here
-    for the same reason ``tests/unit/test_main_app.py`` restores it. This module leaves the
-    process as it found it whatever runs next.
+    ``client`` fixture. The lifespan never uninstalls that factory or the delegate beside
+    it, and the chain is acyclic — each install builds its own closure over the delegate
+    it found — so a later test that wraps the installed factory does not recurse; the
+    factory is put back here to leave the process as it found it, for the same reason
+    ``tests/unit/test_main_app.py`` restores it. The conftest ``reset_singletons`` fixture
+    puts the interpreter's factory back around every test as well.
     """
     factory = logging.getLogRecordFactory()
     try:

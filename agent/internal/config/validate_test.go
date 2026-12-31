@@ -279,7 +279,7 @@ func TestLoadAppliesDefaultsPerField(t *testing.T) {
 	t.Parallel()
 
 	path := configWriteYAML(t, `backend_url: http://127.0.0.1:8000
-host_id: host-1
+host_id: 01JQ8Z6T9K4M2X5V7B1C3D5E7F
 report_interval: null
 pty:
   idle_timeout: ~

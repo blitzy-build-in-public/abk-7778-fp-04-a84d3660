@@ -45,7 +45,7 @@ func limitsServiceChecks(n int) []ServiceCheck {
 func limitsBaseConfig(root string) *Config {
 	return &Config{
 		BackendURL: "http://127.0.0.1:8000",
-		HostID:     "cap-test-host",
+		HostID:     "01JQ8Z6T9K4M2X5V7B1C3D5E7F",
 		StateDir:   filepath.Join(root, "state"),
 		LogSources: []LogSource{{
 			ID:           "local",

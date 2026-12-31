@@ -371,8 +371,9 @@ describe('stream push invalidation', () => {
     expect(lastEventAt()).toBe(NOW);
     expect(isInvalidated(queryClient, queryKeys.hosts())).toBe(true);
     // `['host', id]` is the key the fleet overview's top-consumer panels read
-    // with no poll interval of their own: this push is what keeps those metrics
-    // within one report interval of the host (N5).
+    // through the shared 15 s host-detail poll: plan 0.4.5 pushes no host row,
+    // so that poll is the refresh and this push brings it forward, keeping
+    // those metrics within one report interval of the host (N5).
     expect(isInvalidated(queryClient, queryKeys.host(HOST_ID))).toBe(true);
     expect(isInvalidated(queryClient, queryKeys.host(OTHER_HOST_ID))).toBe(false);
   });

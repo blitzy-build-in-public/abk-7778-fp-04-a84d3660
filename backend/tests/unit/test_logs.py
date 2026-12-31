@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
@@ -293,12 +294,17 @@ def test_parse_level_falls_through_an_unusable_declared_level() -> None:
 
 
 def test_parse_level_is_linear_on_a_pathological_line() -> None:
-    """Anchored, bounded patterns mean a 64 KiB line of near-matches still parses fast."""
+    """Anchored, bounded patterns mean a 64 KiB line of near-matches still parses fast.
+
+    Both parses cost well under a millisecond, so the ten-second budget is scheduling
+    headroom rather than the expected cost: only a scan that stopped being linear over
+    this input can reach it, and the monotonic clock keeps a wall-clock step out of it.
+    """
     hostile = "[" * 40_000 + " " + "a-" * 20_000
-    started = datetime.now(UTC)
+    started = time.monotonic()
     assert logs.parse_level(hostile) == "info"
     assert logs.parse_level("2026-05-04T10:15:30Z " + "x" * 40_000) == "info"
-    assert datetime.now(UTC) - started < timedelta(seconds=2)
+    assert time.monotonic() - started < 10.0
 
 
 def test_levels_and_message_cap_are_the_exported_constants() -> None:

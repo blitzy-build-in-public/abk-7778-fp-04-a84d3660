@@ -3,7 +3,7 @@
  * screen (plan 0.6.2, 0.7.5, 0.14.2).
  *
  * The shell owns the one piece of chrome every route shares, so the cases below
- * pin the three contracts the shell carries for the whole application:
+ * pin the four contracts the shell carries for the whole application:
  *
  * - The host scope is driven by the URL. The header's picker renders the host
  *   the pathname names, picking another host navigates to that host's route and
@@ -23,6 +23,11 @@
  *   the first render sets only the title — the browser's own focus target on an
  *   initial deep link is left alone — and a query-string-only change moves
  *   nothing.
+ * - The layout wraps rather than squeezing. The shell is a wrapping flex row
+ *   whose content column asks for a basis derived from the spacing scale, so a
+ *   narrow viewport gives the content a full-width line of its own, and the
+ *   sticky viewport-height rail lives inside the sidebar column rather than
+ *   being the column, so the stacked sidebar takes only its own height.
  *
  * Every case runs the real component over the repository's own doubles —
  * `test/render.tsx`'s fetch stub and fake WebSocket (plan 0.5.4 pins no mocking
@@ -42,6 +47,7 @@ import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests, useStream } from '../../hooks/useStream';
 import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, WebSocketFakeRegistry } from '../../test/render';
+import { spacePx, zIndex } from '../../theme';
 import { AppShell } from './AppShell';
 import { Tabs } from './Tabs';
 
@@ -749,5 +755,54 @@ describe('AppShell — route-change focus and document title', () => {
     expect(alertsLink).toHaveFocus();
     expect(mainLandmark()).not.toHaveFocus();
     expect(document.title).toBe('Alerts — Fleetview');
+  });
+});
+
+/* ============================================================================
+ * The layout: a wrapping shell with a sticky rail inside the sidebar
+ * ========================================================================== */
+
+describe('AppShell — the shell layout', () => {
+  it('wraps the content column onto its own line and keeps the sticky rail inside the aside', () => {
+    mountShell('/settings');
+
+    const contentColumn = mainLandmark().parentElement;
+    const shell = contentColumn?.parentElement ?? null;
+    if (contentColumn === null || shell === null) {
+      throw new Error('the shell rendered no content column around its <main> landmark');
+    }
+
+    // jsdom performs no layout, so the wrap is asserted where it is produced: a
+    // wrapping flex row whose content column asks for a basis derived from the
+    // spacing scale. Eight 64px steps (512) plus the sidebar's own width no
+    // longer fits a narrow viewport, which is what moves the content onto a
+    // full-width line of its own instead of squeezing it beside the sidebar.
+    expect(shell.style.display).toBe('flex');
+    expect(shell.style.flexWrap).toBe('wrap');
+    expect(shell.style.alignItems).toBe('stretch');
+    expect(shell.style.alignContent).toBe('flex-start');
+    expect(shell.style.position).toBe('relative');
+    expect(contentColumn.style.flexBasis).toBe(`${String(spacePx[8] * 8)}px`);
+    expect(contentColumn.style.flexGrow).toBe('1');
+    expect(contentColumn.style.flexShrink).toBe('1');
+
+    const aside = screen.getByRole('complementary');
+    // The sticky, viewport-height rail is inside the aside rather than being the
+    // aside itself: the column has to stretch to the shell row's height while it
+    // stands beside the content (the rail's travel range) and to take only its
+    // own height once the content has wrapped below it, so a rail sized to the
+    // viewport would leave the stacked sidebar a viewport tall.
+    expect(aside.children).toHaveLength(1);
+    expect(aside.getAttribute('style') ?? '').not.toContain('100vh');
+    const rail = aside.firstElementChild as HTMLElement;
+    expect(rail.style.position).toBe('sticky');
+    expect(rail.style.top).toBe('0px');
+    expect(rail.style.zIndex).toBe(String(zIndex.sticky));
+    expect(rail.style.maxHeight).toBe('100vh');
+    expect(rail.style.overflowY).toBe('auto');
+    // The rail carries the brand and the one primary navigation landmark, so the
+    // landmark's accessible name and its keyboard path survive the wrapper.
+    expect(within(rail).getByRole('navigation', { name: 'Primary' })).toBeInTheDocument();
+    expect(within(rail).getByText('Fleetview')).toBeInTheDocument();
   });
 });

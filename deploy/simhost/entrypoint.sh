@@ -332,18 +332,23 @@ resolve_identity() {
 
   # The host id and token files hold one line each. The trailing newline `cat`
   # strips is not part of either value, and the character classes reject anything
-  # a placeholder or a truncated file could leave behind: the host id is a ULID
-  # (digits and letters) and the token is opaque base64/URL-safe text. The id
+  # a placeholder or a truncated file could leave behind: the host id is the
+  # 26-character Crockford base32 ULID the control plane issues — digits and
+  # upper-case A-Z with I, L, O and U outside the alphabet — and the token is
+  # opaque base64/URL-safe text. The agent's Config.Validate enforces that same
+  # 26-character form at startup and deploy/agent/install.sh refuses any other
+  # at install time, so a host id the agent would reject is refused here first,
+  # before this host's services and its workload container are started. The id
   # goes into a sed substitution and the container name below, the token into no
   # log line and no command line, so the token is only ever checked, never echoed.
   HOST_ID=$(cat "$host_id_file")
   case "$HOST_ID" in
-  '' | *[!0-9A-Za-z]*)
-    die "the host id in $host_id_file is not a ULID: it must be the one-line host id the seed job wrote"
+  '' | *[!0-9A-HJKMNP-TV-Z]*)
+    die "the host id in $host_id_file is not the 26-character ULID the control plane issued: digits and upper-case A-Z without I, L, O and U"
     ;;
   esac
-  if [ "${#HOST_ID}" -lt 8 ] || [ "${#HOST_ID}" -gt 64 ]; then
-    die "the host id in $host_id_file is ${#HOST_ID} characters long; a ULID of the shape the seed job writes is 8 to 64 characters of digits and letters"
+  if [ "${#HOST_ID}" -ne 26 ]; then
+    die "the host id in $host_id_file is ${#HOST_ID} characters long; the ULID the control plane issued is 26 characters of digits and upper-case A-Z without I, L, O and U"
   fi
 
   # The name of the workload container this host seeds on the outer daemon: the

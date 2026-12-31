@@ -78,10 +78,12 @@ logger = logging.getLogger(__name__)
 
 # The reasons this module records, and the vocabulary a caller is expected to choose
 # from (plan 0.4.3: a reason is a controlled token, never free text from a request).
-# ``report`` opens an ``up`` interval from an accepted report; ``silence``,
-# ``agent_disconnected`` and ``auth_failed`` open a ``down`` interval; ``host_down`` is
-# the synthetic cause the liveness sweep and the reconciler record; ``closed`` stands
-# in for an interval that was closed without one of its own.
+# ``report`` opens an ``up`` interval from an accepted report; ``silence`` and
+# ``agent_disconnected`` open a ``down`` interval; ``host_down`` is the synthetic cause
+# the liveness sweep and the reconciler record; ``closed`` stands in for an interval
+# that was closed without one of its own. ``auth_failed`` is a ``hosts.status`` value
+# the agent authentication path writes without opening an interval, kept in the
+# vocabulary as an accepted token no caller passes here.
 OPEN_REASONS: Final[tuple[str, ...]] = (
     "report",
     "silence",
@@ -443,10 +445,14 @@ async def mark_down(
 ) -> HostStatusEvent | None:
     """Record that ``host`` stopped reporting, opening a ``down`` interval when it was up.
 
-    Called by the liveness sweep when a host is three report intervals silent, by the
-    agent channel registry when its control socket drops, and by the agent
-    authentication path on a revoked token — the three documented ``reason`` values are
-    ``silence``, ``agent_disconnected`` and ``auth_failed`` (plan 0.4.6).
+    Two production paths call this: the liveness sweep when a host is three report
+    intervals silent, passing ``silence``, and the control-channel presence listener
+    (``app.services.presence``) when a silent host's control socket drops, passing
+    ``agent_disconnected`` (plan 0.4.6). ``auth_failed`` is not a reason any caller
+    passes here: it is the ``hosts.status`` value the agent authentication path
+    (``app.api.deps``) writes directly when it revokes a token, opening no interval at
+    all, and it stays in :data:`OPEN_REASONS`, the vocabulary this module expects a
+    caller to choose from and advertises in a refused reason's ``details["allowed"]``.
 
     If the open interval is already a ``down`` one this is a no-op that returns ``None``,
     so a sweep that fires every 15 seconds writes one interval for an outage and not
@@ -865,7 +871,10 @@ async def reconcile_open_intervals(session: AsyncSession, *, now: datetime | Non
     2. **The newest open interval disagrees with ``hosts.status``.** A host recorded
        ``down`` whose newest open interval is ``up`` (or the reverse) is closed at its
        last accepted report — or at ``now`` when it has never reported — and an interval
-       of the matching status opens at that instant.
+       of the matching status opens at that instant. A replacement opens only when the
+       guarded close was the write that ended the old interval: a transition that closed
+       it first has already opened the interval of the new state, and that row is left in
+       place.
 
     Idempotent by construction: after one pass every host has at most one open interval
     and it matches its status, so a second pass finds nothing to repair and returns 0.
@@ -920,7 +929,12 @@ async def reconcile_open_intervals(session: AsyncSession, *, now: datetime | Non
         repaired_at = _as_utc(last_report_at) if last_report_at is not None else reference
         if repaired_at < newest_start:
             repaired_at = newest_start
-        await _close_interval(session, newest, repaired_at, reason=_REASON_CLOSED)
+        if not await _close_interval(session, newest, repaired_at, reason=_REASON_CLOSED):
+            # The guarded UPDATE matched no open row: a transition committed between the
+            # open-row read and here, closed this interval and opened its own for the new
+            # state. Opening a replacement would leave two rows open for one host and
+            # count one moment of uptime twice, so the winner's interval stands.
+            continue
         await _open_interval(
             session,
             host_id,

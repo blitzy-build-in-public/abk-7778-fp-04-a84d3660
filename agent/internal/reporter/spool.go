@@ -103,6 +103,10 @@ var spoolFS = spoolFilesystem{
 // package-level default. The agent's log is JSON on stderr and --log-level governs it
 // (docs/agent.md), and only a record written through that handler reaches the journal in the
 // shape and at the level the operator asked for.
+//
+// The path and error attributes those records carry name files under the spool directory,
+// which sits under the state directory, so they are scrubbed through RedactToken and
+// SafeErrorText before they are written (AAP §0.14.1: agent logs are always safe to paste).
 type Spool struct {
 	mu sync.Mutex
 
@@ -111,6 +115,11 @@ type Spool struct {
 	droppedPath string
 	maxBytes    int64
 	logger      *slog.Logger
+	// token is the agent token, held only to scrub the path and error attributes of the
+	// records this spool writes: every path a record names sits under dir, which the reporter
+	// opens under state_dir, and a state directory's path can carry the credential
+	// (AAP §0.14.1: agent logs are always safe to paste). An empty token scrubs nothing.
+	token string
 
 	size    int64 // bytes the records file occupies on disk
 	count   int   // complete records in the records file
@@ -137,12 +146,21 @@ type Spool struct {
 //
 // Configuration reaches the spool as primitives rather than as a *config.Config so a test can
 // build a spool from t.TempDir() without fabricating a whole agent configuration; the caller
-// holds the configuration and passes StateDir, SpoolMaxBytes and the agent's logger.
+// holds the configuration and passes StateDir, SpoolMaxBytes, the agent's logger and the
+// agent's token.
+//
+// The token is a parameter for the same reason the logger is: every path a spool record names
+// sits under dir, which the reporter opens under state_dir, and state_dir's path can carry
+// the agent token. A path attribute therefore takes RedactToken and an error attribute takes
+// SafeErrorText, so a state directory whose path embeds the credential cannot put it on stderr
+// through a spool record (AAP §0.14.1: agent logs are always safe to paste). An empty token,
+// which a test with no credential passes, scrubs nothing and still bounds error text to
+// maxErrorCauseBytes.
 //
 // Opening repairs what a killed process leaves behind: a record without its trailing '\n' is
 // a torn append and is removed, as is a record longer than maxRecordBytes. At most one report
 // is lost, and the next collection replaces it within one report interval.
-func OpenSpool(dir string, maxBytes int64, logger *slog.Logger) (*Spool, error) {
+func OpenSpool(dir string, maxBytes int64, logger *slog.Logger, token string) (*Spool, error) {
 	if dir == "" {
 		return nil, errors.New("spool open: directory is required")
 	}
@@ -158,6 +176,7 @@ func OpenSpool(dir string, maxBytes int64, logger *slog.Logger) (*Spool, error) 
 		droppedPath: filepath.Join(dir, spoolDroppedFile),
 		maxBytes:    maxBytes,
 		logger:      logger,
+		token:       token,
 	}
 	s.removeStaleTemps()
 	// The pending drop count is read before the records file is repaired: recovery adds the
@@ -212,10 +231,10 @@ func (s *Spool) recoverRecords() error {
 
 	if stats.tornTail || stats.oversized > 0 || stats.blank > 0 {
 		if stats.tornTail {
-			s.log().Warn("spool: discarded a report torn by an interrupted append", "path", s.recordsPath)
+			s.log().Warn("spool: discarded a report torn by an interrupted append", "path", RedactToken(s.token, s.recordsPath))
 		}
 		if stats.blank > 0 {
-			s.log().Warn("spool: discarded empty lines in the records file", "path", s.recordsPath, "lines", stats.blank)
+			s.log().Warn("spool: discarded empty lines in the records file", "path", RedactToken(s.token, s.recordsPath), "lines", stats.blank)
 		}
 		size, count, _, err = s.rewrite(0)
 		if err != nil {
@@ -224,7 +243,7 @@ func (s *Spool) recoverRecords() error {
 	}
 	if stats.oversized > 0 {
 		s.log().Warn("spool: discarded records over the per-record read limit",
-			"path", s.recordsPath, "records", stats.oversized, "limit_bytes", maxRecordBytes)
+			"path", RedactToken(s.token, s.recordsPath), "records", stats.oversized, "limit_bytes", maxRecordBytes)
 		s.dropped += int64(stats.oversized)
 		if err := s.persistDropped(); err != nil {
 			return fmt.Errorf("spool open: %w", err)
@@ -643,7 +662,7 @@ func (s *Spool) loadDropped() error {
 	n, perr := strconv.ParseInt(text, 10, 64)
 	if perr != nil || n < 0 {
 		// The file's content is deliberately not logged: a corrupt counter may hold anything.
-		s.log().Warn("spool: drop counter is unreadable, treating it as zero", "path", s.droppedPath)
+		s.log().Warn("spool: drop counter is unreadable, treating it as zero", "path", RedactToken(s.token, s.droppedPath))
 		return nil
 	}
 	s.dropped = n
@@ -659,10 +678,10 @@ func (s *Spool) removeStaleTemps() {
 		err := spoolFS.remove(path)
 		switch {
 		case err == nil:
-			s.log().Warn("spool: removed a temporary file left by an interrupted rewrite", "path", path)
+			s.log().Warn("spool: removed a temporary file left by an interrupted rewrite", "path", RedactToken(s.token, path))
 		case errors.Is(err, os.ErrNotExist):
 		default:
-			s.log().Warn("spool: could not remove a temporary file", "path", path, "error", err)
+			s.log().Warn("spool: could not remove a temporary file", "path", RedactToken(s.token, path), "error", SafeErrorText(s.token, err))
 		}
 	}
 }

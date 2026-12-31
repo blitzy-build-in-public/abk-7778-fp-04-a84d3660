@@ -16,13 +16,14 @@ import (
 	"testing"
 )
 
-// openSpoolAt opens the spool kept in dir with no logger of its own, so the spool's warnings
-// travel through slog.Default() — which captureLogs redirects for a test that asserts on them.
+// openSpoolAt opens the spool kept in dir with no logger and no token of its own, so the
+// spool's warnings travel through slog.Default() — which captureLogs redirects for a test that
+// asserts on them.
 func openSpoolAt(t *testing.T, dir string, maxBytes int64) *Spool {
 	t.Helper()
-	sp, err := OpenSpool(dir, maxBytes, nil)
+	sp, err := OpenSpool(dir, maxBytes, nil, "")
 	if err != nil {
-		t.Fatalf("OpenSpool(%q, %d, nil): %v", dir, maxBytes, err)
+		t.Fatalf("OpenSpool(%q, %d, nil, \"\"): %v", dir, maxBytes, err)
 	}
 	return sp
 }
@@ -614,7 +615,7 @@ func TestSpoolPartialLineRecovery(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		reopened, err := OpenSpool(dir, 0, nil)
+		reopened, err := OpenSpool(dir, 0, nil, "")
 		if err != nil {
 			t.Fatalf("OpenSpool after a torn append: %v", err)
 		}
@@ -642,7 +643,7 @@ func TestSpoolPartialLineRecovery(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		sp, err := OpenSpool(dir, 0, nil)
+		sp, err := OpenSpool(dir, 0, nil, "")
 		if err != nil {
 			t.Fatalf("OpenSpool on an unterminated line: %v", err)
 		}
@@ -772,7 +773,7 @@ func TestSpoolRecoversInterruptedRewrite(t *testing.T) {
 	}
 
 	buf := captureLogs(t)
-	sp, err := OpenSpool(dir, 0, nil)
+	sp, err := OpenSpool(dir, 0, nil, "")
 	if err != nil {
 		t.Fatalf("OpenSpool after an interrupted rewrite: %v", err)
 	}
@@ -904,7 +905,7 @@ func TestSpoolCorruptDropCounter(t *testing.T) {
 			}
 
 			buf := captureLogs(t)
-			sp, err := OpenSpool(dir, 0, nil)
+			sp, err := OpenSpool(dir, 0, nil, "")
 			if err != nil {
 				t.Fatalf("OpenSpool with a corrupt drop counter (%q): %v", content, err)
 			}
@@ -945,7 +946,7 @@ func TestSpoolRecoveryDiscardsUnreadableRecords(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		sp, err := OpenSpool(dir, 0, nil)
+		sp, err := OpenSpool(dir, 0, nil, "")
 		if err != nil {
 			t.Fatalf("OpenSpool with blank lines: %v", err)
 		}
@@ -973,7 +974,7 @@ func TestSpoolRecoveryDiscardsUnreadableRecords(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		sp, err := OpenSpool(dir, 0, nil)
+		sp, err := OpenSpool(dir, 0, nil, "")
 		if err != nil {
 			t.Fatalf("OpenSpool with an oversized record: %v", err)
 		}
@@ -1012,7 +1013,7 @@ func TestSpoolRecoveryDiscardsUnreadableRecords(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		sp, err := OpenSpool(dir, 0, nil)
+		sp, err := OpenSpool(dir, 0, nil, "")
 		if err != nil {
 			t.Fatalf("OpenSpool with an oversized record and a pending drop count: %v", err)
 		}
@@ -1032,7 +1033,7 @@ func TestSpoolRecoveryDiscardsUnreadableRecords(t *testing.T) {
 // TestSpoolOpenRejectsUnusableState checks that a state directory the spool cannot use is
 // reported rather than turned into a spool that quietly loses reports.
 func TestSpoolOpenRejectsUnusableState(t *testing.T) {
-	if _, err := OpenSpool("", 0, nil); err == nil {
+	if _, err := OpenSpool("", 0, nil, ""); err == nil {
 		t.Error("OpenSpool with an empty directory succeeded, want an error")
 	} else if !strings.Contains(err.Error(), "directory is required") {
 		t.Errorf("OpenSpool(\"\") error = %q, want it to name the missing directory", err)
@@ -1043,7 +1044,7 @@ func TestSpoolOpenRejectsUnusableState(t *testing.T) {
 		if err := os.WriteFile(blocker, nil, spoolFileMode); err != nil {
 			t.Fatalf("write blocking file: %v", err)
 		}
-		if _, err := OpenSpool(filepath.Join(blocker, "state"), 0, nil); err == nil {
+		if _, err := OpenSpool(filepath.Join(blocker, "state"), 0, nil, ""); err == nil {
 			t.Error("OpenSpool below a regular file succeeded, want an error")
 		}
 	})
@@ -1053,7 +1054,7 @@ func TestSpoolOpenRejectsUnusableState(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(dir, spoolRecordsFile), spoolDirMode); err != nil {
 			t.Fatalf("put a directory at the records path: %v", err)
 		}
-		if _, err := OpenSpool(dir, 0, nil); err == nil {
+		if _, err := OpenSpool(dir, 0, nil, ""); err == nil {
 			t.Error("OpenSpool with a directory at the records path succeeded, want an error")
 		}
 	})
@@ -1063,7 +1064,7 @@ func TestSpoolOpenRejectsUnusableState(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(dir, spoolDroppedFile), spoolDirMode); err != nil {
 			t.Fatalf("put a directory at the drop counter path: %v", err)
 		}
-		if _, err := OpenSpool(dir, 0, nil); err == nil {
+		if _, err := OpenSpool(dir, 0, nil, ""); err == nil {
 			t.Error("OpenSpool with a directory at the drop counter path succeeded, want an error")
 		}
 	})
@@ -1686,7 +1687,7 @@ func TestSpoolOpenReportsRecoveryFailures(t *testing.T) {
 			ff.readErr = readErr
 		})
 
-		_, err := OpenSpool(dir, 0, nil)
+		_, err := OpenSpool(dir, 0, nil, "")
 		if !errors.Is(err, readErr) {
 			t.Fatalf("OpenSpool with an unreadable records file = %v, want it to wrap the read error", err)
 		}
@@ -1711,7 +1712,7 @@ func TestSpoolOpenReportsRecoveryFailures(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		_, err := OpenSpool(dir, 0, nil)
+		_, err := OpenSpool(dir, 0, nil, "")
 		if err == nil || !strings.Contains(err.Error(), "spool open: compact records") {
 			t.Fatalf("OpenSpool with a torn tail and an unusable temporary path = %v, want it to name the compaction", err)
 		}
@@ -1732,7 +1733,7 @@ func TestSpoolOpenReportsRecoveryFailures(t *testing.T) {
 			t.Fatalf("put a directory at the temporary drop counter path: %v", err)
 		}
 
-		_, err := OpenSpool(dir, 0, nil)
+		_, err := OpenSpool(dir, 0, nil, "")
 		if err == nil || !strings.Contains(err.Error(), "write drop counter") {
 			t.Fatalf("OpenSpool with an unpersistable drop count = %v, want it to name the drop counter", err)
 		}
@@ -1890,7 +1891,7 @@ func TestSpoolLogsThroughTheLoggerItWasGiven(t *testing.T) {
 	defaults := captureLogs(t)
 
 	recordBytes := onDiskBytes(reportRecord(0))
-	sp, err := OpenSpool(t.TempDir(), 2*recordBytes, logger)
+	sp, err := OpenSpool(t.TempDir(), 2*recordBytes, logger, "")
 	if err != nil {
 		t.Fatalf("OpenSpool: %v", err)
 	}
@@ -1929,7 +1930,7 @@ func TestSpoolWarningsObeyTheInjectedLogLevel(t *testing.T) {
 
 	recordBytes := onDiskBytes(reportRecord(0))
 	dir := t.TempDir()
-	sp, err := OpenSpool(dir, 2*recordBytes, logger)
+	sp, err := OpenSpool(dir, 2*recordBytes, logger, "")
 	if err != nil {
 		t.Fatalf("OpenSpool: %v", err)
 	}
@@ -1958,7 +1959,7 @@ func TestSpoolFallsBackToTheDefaultLoggerWhenNoneIsGiven(t *testing.T) {
 	defaults := captureLogs(t)
 
 	recordBytes := onDiskBytes(reportRecord(0))
-	sp, err := OpenSpool(t.TempDir(), 2*recordBytes, nil)
+	sp, err := OpenSpool(t.TempDir(), 2*recordBytes, nil, "")
 	if err != nil {
 		t.Fatalf("OpenSpool: %v", err)
 	}
@@ -1971,5 +1972,156 @@ func TestSpoolFallsBackToTheDefaultLoggerWhenNoneIsGiven(t *testing.T) {
 
 	if got := defaults.String(); !strings.Contains(got, "dropped the oldest reports to stay within the spool cap") {
 		t.Errorf("the default logger received %q, want the spool's warning about the spool cap", got)
+	}
+}
+
+// TestSpoolWarningsScrubTheToken checks the six warnings a spool can write about a file under
+// its directory. The directory sits under the state directory, whose path can carry the agent
+// token, so every path attribute takes RedactToken and the error attribute that quotes the
+// path takes SafeErrorText: the token, and any 16-character prefix of it, reaches neither the
+// record nor the raw log output (AAP §0.14.1: agent logs are always safe to paste).
+func TestSpoolWarningsScrubTheToken(t *testing.T) {
+	const token = "agent-token-must-not-leak-7f3a9c1e"
+
+	cases := []struct {
+		name string
+		// prepare places in dir whatever the warning needs there.
+		prepare func(t *testing.T, dir string)
+		// wantMsg is the warning the prepared directory owes on open.
+		wantMsg string
+		// errorNamesPath is true when the record's error attribute quotes the
+		// token-bearing path, so it must be scrubbed and bounded as well.
+		errorNamesPath bool
+	}{
+		{
+			name: "torn tail",
+			prepare: func(t *testing.T, dir string) {
+				torn := append(joinRecords(reportRecord(1)), []byte(`{"sequence":0002`)...)
+				if err := os.WriteFile(filepath.Join(dir, spoolRecordsFile), torn, spoolFileMode); err != nil {
+					t.Fatalf("write the torn records file: %v", err)
+				}
+			},
+			wantMsg: "spool: discarded a report torn by an interrupted append",
+		},
+		{
+			name: "blank line",
+			prepare: func(t *testing.T, dir string) {
+				blank := joinRecords(reportRecord(1), nil)
+				if err := os.WriteFile(filepath.Join(dir, spoolRecordsFile), blank, spoolFileMode); err != nil {
+					t.Fatalf("write the records file with a blank line: %v", err)
+				}
+			},
+			wantMsg: "spool: discarded empty lines in the records file",
+		},
+		{
+			name: "oversized record",
+			prepare: func(t *testing.T, dir string) {
+				oversized := bytes.Repeat([]byte("x"), maxRecordBytes+1)
+				if err := os.WriteFile(filepath.Join(dir, spoolRecordsFile), joinRecords(oversized), spoolFileMode); err != nil {
+					t.Fatalf("write the oversized records file: %v", err)
+				}
+			},
+			wantMsg: "spool: discarded records over the per-record read limit",
+		},
+		{
+			name: "unreadable drop counter",
+			prepare: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, spoolDroppedFile), []byte("not-a-number\n"), spoolFileMode); err != nil {
+					t.Fatalf("write the unreadable drop counter: %v", err)
+				}
+			},
+			wantMsg: "spool: drop counter is unreadable, treating it as zero",
+		},
+		{
+			// An empty directory in the temporary file's place is removed by os.Remove, which
+			// succeeds and is reported.
+			name: "removed temporary file",
+			prepare: func(t *testing.T, dir string) {
+				if err := os.Mkdir(filepath.Join(dir, spoolDroppedTemp), spoolDirMode); err != nil {
+					t.Fatalf("put a directory at the temporary drop counter path: %v", err)
+				}
+			},
+			wantMsg: "spool: removed a temporary file left by an interrupted rewrite",
+		},
+		{
+			// A non-empty directory in the temporary file's place makes os.Remove fail with
+			// "directory not empty", whose message quotes the token-bearing path.
+			name: "failed temporary removal",
+			prepare: func(t *testing.T, dir string) {
+				if err := os.MkdirAll(filepath.Join(dir, spoolRecordsTemp, "nested"), spoolDirMode); err != nil {
+					t.Fatalf("put a non-empty directory at the temporary records path: %v", err)
+				}
+			},
+			wantMsg:        "spool: could not remove a temporary file",
+			errorNamesPath: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), token)
+			if err := os.MkdirAll(dir, spoolDirMode); err != nil {
+				t.Fatalf("create the token-bearing spool directory: %v", err)
+			}
+			tc.prepare(t, dir)
+
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			if _, err := OpenSpool(dir, 0, logger, token); err != nil {
+				t.Fatalf("OpenSpool: %v", err)
+			}
+
+			out := buf.String()
+			if strings.Contains(out, token) {
+				t.Fatalf("the agent token reached a spool log record: %s", out)
+			}
+			if strings.Contains(out, token[:16]) {
+				t.Fatalf("a prefix of the agent token reached a spool log record: %s", out)
+			}
+
+			var record map[string]any
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				if line == "" {
+					continue
+				}
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(line), &parsed); err != nil {
+					t.Fatalf("the spool log line is not a JSON record: %v: %s", err, line)
+				}
+				if parsed["msg"] == tc.wantMsg {
+					record = parsed
+				}
+			}
+			if record == nil {
+				t.Fatalf("no %q record was logged: %s", tc.wantMsg, out)
+			}
+
+			path, ok := record["path"].(string)
+			if !ok {
+				t.Fatalf("the %q record carries no path attribute: %v", tc.wantMsg, record)
+			}
+			if !strings.Contains(path, "[redacted]") {
+				t.Errorf("the path attribute was not redacted: %q", path)
+			}
+			if strings.Contains(path, token) {
+				t.Errorf("the path attribute carries the agent token: %q", path)
+			}
+			if tc.errorNamesPath {
+				errValue, ok := record["error"].(string)
+				if !ok {
+					t.Fatalf("the %q record carries no error attribute: %v", tc.wantMsg, record)
+				}
+				if !strings.Contains(errValue, "[redacted]") {
+					t.Errorf("the error attribute was not redacted: %q", errValue)
+				}
+				if strings.Contains(errValue, token) {
+					t.Errorf("the error attribute carries the agent token: %q", errValue)
+				}
+				if len(errValue) > maxErrorCauseBytes+len("...") {
+					t.Errorf("the logged error attribute is %d bytes, want at most %d: %q",
+						len(errValue), maxErrorCauseBytes+len("..."), errValue)
+				}
+			}
+		})
 	}
 }

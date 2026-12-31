@@ -321,7 +321,7 @@ func New(cfg *config.Config, opts Options) (*Reporter, error) {
 		return nil, fmt.Errorf("reporter: state directory %s is not a directory", cfg.StateDir)
 	}
 
-	spool, err := OpenSpool(filepath.Join(cfg.StateDir, spoolDirName), cfg.SpoolMaxBytes, opts.Logger)
+	spool, err := OpenSpool(filepath.Join(cfg.StateDir, spoolDirName), cfg.SpoolMaxBytes, opts.Logger, opts.Token)
 	if err != nil {
 		return nil, fmt.Errorf("reporter: open the spool in %s: %w", cfg.StateDir, err)
 	}

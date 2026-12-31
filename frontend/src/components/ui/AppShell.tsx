@@ -57,6 +57,12 @@
  *   block. Screens keep only subscribing topics, and an operator on any route
  *   can tell whether the numbers in front of them are pushed or fallback-polled
  *   (plan 0.4.5, 0.7.5).
+ * - **The sidebar and the content share one line only while the viewport can
+ *   hold both.** The shell is a wrapping flex row whose content column asks for
+ *   a basis derived from the spacing scale, so a narrow viewport gives the
+ *   content a line of its own at full width instead of squeezing it beside the
+ *   sidebar, and the sticky rail inside the sidebar keeps travelling the whole
+ *   page while the two are side by side (see {@link SHELL_STYLE}).
  *
  * Styling is inline `CSSProperties` built from `theme.ts` tokens only (plan
  * 0.6.5): no colour, length, radius, shadow or font literal is written here, and
@@ -93,6 +99,7 @@ import {
   radii,
   shadows,
   space,
+  spacePx,
   transition,
   zIndex,
 } from '../../theme';
@@ -370,15 +377,35 @@ function streamNoticeMessage(
  * ========================================================================== */
 
 /**
- * The page frame: a two-column grid of the sidebar's natural width and the
- * content column. `minmax(0, 1fr)` is what lets the content column shrink to the
- * viewport so a wide table or chart cannot push the grid past the page edge.
+ * The page frame: the sidebar and the content column as one wrapping flex row.
+ *
+ * Side by side while the viewport can hold both, and wrapped the moment it
+ * cannot: the content column's own basis (`CONTENT_BASIS`) plus the sidebar's
+ * width no longer fit in one line, so the content takes a full-width line below
+ * the sidebar instead of being squeezed into what is left beside it. A fixed
+ * two-track grid held the sidebar's 136px track at every viewport and left the
+ * content column 254px wide at 390px — narrower than a card — so tables scrolled
+ * inside every panel and words broke mid-token. Wrapping derives from the
+ * spacing scale, so no media query and no new breakpoint token is introduced
+ * (plan 0.6.3, 0.6.5).
+ *
+ * `alignItems: 'stretch'` is what keeps the sidebar's sticky rail travelling the
+ * whole page while the two sit side by side: the single line is as tall as the
+ * content column, so the `<aside>` stretches to that height and the rail has
+ * somewhere to stick. Once the content has wrapped below it, the sidebar's line
+ * is only as tall as the sidebar itself, so sticky has no slack to travel and
+ * the stacked sidebar scrolls away with the page instead of covering the
+ * content. `alignContent: 'flex-start'` keeps the lines packed to the top rather
+ * than spreading whatever spare height the shell has between them.
+ *
  * `position: relative` is the containing block of the skip link.
  */
 const SHELL_STYLE: CSSProperties = {
   position: 'relative',
-  display: 'grid',
-  gridTemplateColumns: 'max-content minmax(0, 1fr)',
+  display: 'flex',
+  flexWrap: 'wrap',
+  alignItems: 'stretch',
+  alignContent: 'flex-start',
   minHeight: '100%',
   backgroundColor: colors.bg,
   color: colors.text,
@@ -407,28 +434,52 @@ const SKIP_LINK_BASE_STYLE: CSSProperties = {
 };
 
 /**
- * The sidebar: a sticky rail one viewport tall, painted the shell background.
+ * The sidebar: the shell's own-width column, painted the shell background, which
+ * holds the sticky rail that carries the brand and the primary navigation.
  *
- * `blockSize: '100vh'` is a viewport unit because the spacing scale holds
- * absolute lengths only, and the rail has to fill whatever viewport the operator
- * has. Separation from the content column is the `shadows` token — the design
- * layer exports no border-width token for surfaces (plan 0.6.5).
+ * `minWidth: 'max-content'` keeps the column at the width of its longest link
+ * and `flex: '0 0 auto'` keeps it there — it neither grows into the space the
+ * content column leaves behind nor shrinks below its own labels. The sticky
+ * position, the viewport height and the scroll belong to
+ * {@link SIDEBAR_RAIL_STYLE} instead of to this element: the `<aside>` has to be
+ * free to stretch to the shell row's height while the two columns sit side by
+ * side (that height is the rail's travel range) and to be only as tall as the
+ * rail once the content has wrapped below it. Separation from the content column
+ * is the `shadows` token — the design layer exports no border-width token for
+ * surfaces (plan 0.6.5).
  */
 const SIDEBAR_STYLE: CSSProperties = {
+  flex: '0 0 auto',
+  minWidth: 'max-content',
+  backgroundColor: colors.bg,
+  boxShadow: shadows[1],
+};
+
+/**
+ * The rail inside the sidebar: the brand and the `<nav>`, stuck to the top of
+ * the viewport while the sidebar's column has height to travel.
+ *
+ * `maxHeight: '100vh'` rather than a fixed block size is deliberate both ways: a
+ * rail that filled the viewport would keep the sidebar a viewport tall even on
+ * the wrapped layout, where the sidebar sits above the content and must take
+ * only its own height — the height is a viewport unit because the spacing scale
+ * holds absolute lengths only. `overflowY: 'auto'` keeps every link reachable
+ * when the rail is taller than the viewport, and `zIndex.sticky` is the design
+ * layer's sticky layer, so the rail stays over the content it scrolls past
+ * (plan 0.6.3).
+ */
+const SIDEBAR_RAIL_STYLE: CSSProperties = {
   position: 'sticky',
   top: 0,
-  alignSelf: 'start',
   zIndex: zIndex.sticky,
   display: 'flex',
   flexDirection: 'column',
   gap: space[4],
   paddingBlock: space[4],
   paddingInline: space[3],
-  blockSize: '100vh',
+  maxHeight: '100vh',
   overflowY: 'auto',
   minWidth: 'max-content',
-  backgroundColor: colors.bg,
-  boxShadow: shadows[1],
 };
 
 const BRAND_STYLE: CSSProperties = {
@@ -460,8 +511,29 @@ const NAV_LINK_BASE_STYLE: CSSProperties = {
   transition: `background-color ${transition}, color ${transition}`,
 };
 
-/** The content column: header, banner and `<main>` stacked vertically. */
+/**
+ * The narrowest comfortable content column, from the spacing scale: eight 64px
+ * steps (512). Written as a multiple of the scale rather than a bare length, the
+ * same derivation `TopologyPage` uses for its columns (plan 0.6.3, plan 0.6.5).
+ * With the sidebar's own width beside it the shell row can hold both down to
+ * about 648px; below that the column wraps onto a line of its own and grows to
+ * the full viewport, which is what keeps cards readable at 390px.
+ */
+const CONTENT_BASIS = `${String(spacePx[8] * 8)}px`;
+
+/**
+ * The content column: header, banner and `<main>` stacked vertically.
+ *
+ * The flex basis states the width the column asks for before it wraps, while
+ * `flexGrow` takes whatever is left on the wide layout and `flexShrink` lets the
+ * column fit a viewport narrower than its basis. `minWidth: 0` is what keeps a
+ * wide table or chart inside `<main>`, where it scrolls, rather than widening
+ * the column past the shell.
+ */
 const CONTENT_STYLE: CSSProperties = {
+  flexGrow: 1,
+  flexShrink: 1,
+  flexBasis: CONTENT_BASIS,
   display: 'flex',
   flexDirection: 'column',
   minWidth: 0,
@@ -558,7 +630,7 @@ const STREAM_STOPPED_STYLE: CSSProperties = {
 /**
  * The routed content. `minWidth: 0` and `overflowX: 'auto'` keep a wide table or
  * chart inside this column — it scrolls here instead of widening the shell's
- * grid track.
+ * content line past the viewport.
  */
 const MAIN_STYLE: CSSProperties = {
   flex: '1 1 auto',
@@ -745,13 +817,15 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
       </a>
 
       <aside style={SIDEBAR_STYLE}>
-        <span style={BRAND_STYLE}>{BRAND_LABEL}</span>
-        <nav aria-label={NAV_LABEL} style={NAV_STYLE}>
-          {navItems.map((item) => (
-            <SidebarLink key={item.to} to={item.to} label={item.label} />
-          ))}
-          {nav}
-        </nav>
+        <div style={SIDEBAR_RAIL_STYLE}>
+          <span style={BRAND_STYLE}>{BRAND_LABEL}</span>
+          <nav aria-label={NAV_LABEL} style={NAV_STYLE}>
+            {navItems.map((item) => (
+              <SidebarLink key={item.to} to={item.to} label={item.label} />
+            ))}
+            {nav}
+          </nav>
+        </div>
       </aside>
 
       <div style={CONTENT_STYLE}>

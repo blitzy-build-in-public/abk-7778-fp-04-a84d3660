@@ -447,7 +447,7 @@ class Settings(BaseSettings):
     def _check_public_url(cls, value: str) -> str:
         _require_http_url(value, "FLEETVIEW_PUBLIC_URL")
         # Deep links are built by appending a path, so a trailing slash here
-        # would produce "//alerts/..." in every notification.
+        # would produce "//alerts?alert=..." in every notification.
         return value.rstrip("/")
 
     @field_validator("cors_origins")

@@ -1379,7 +1379,7 @@ def test_build_plain_body_lists_every_fact_and_escapes_markup(configured: Any) -
     assert "Threshold: 90%" in body
     assert "Duration: 3.0 minutes" in body
     assert "First seen: 2026-05-04T10:12:00+00:00" in body
-    assert f"Link: {PUBLIC_URL}/alerts/{INSTANCE_ID}" in body
+    assert f"Link: {PUBLIC_URL}/alerts?alert={INSTANCE_ID}" in body
     assert "resolved" not in body.lower()
 
 
@@ -1443,7 +1443,7 @@ def test_build_html_body_is_an_escaped_table_with_no_remote_assets(configured: A
     assert "<img" not in page
     assert "style=" not in page
     assert "<link" not in page
-    assert f'href="{PUBLIC_URL}/alerts/{INSTANCE_ID}"' in page
+    assert f'href="{PUBLIC_URL}/alerts?alert={INSTANCE_ID}"' in page
     assert "View alert" in page
     assert "This alert has been resolved." not in page
     assert "This alert has been resolved." in build_html_body(_job(event_type="resolved"))
@@ -1490,7 +1490,7 @@ def test_build_slack_payload_is_json_under_the_cap_and_holds_no_secret(
     assert "*Threshold:* 90%" in section["text"]["text"]
     assert "*First seen:* 2026-05-04T10:12:00+00:00" in section["text"]["text"]
     link_block = payload["blocks"][1]
-    assert f"<{PUBLIC_URL}/alerts/{INSTANCE_ID}|" in link_block["elements"][0]["text"]
+    assert f"<{PUBLIC_URL}/alerts?alert={INSTANCE_ID}|" in link_block["elements"][0]["text"]
     assert WEBHOOK_URL not in encoded
     assert _WEBHOOK_PATH not in encoded
     assert SMTP_PASSWORD not in encoded
@@ -1505,7 +1505,7 @@ def test_build_slack_payload_truncates_the_text_and_keeps_the_link_whole(
     assert len(encoded) <= notifications.SLACK_PAYLOAD_LIMIT
     assert len(payload["blocks"][0]["text"]["text"]) <= notifications.SLACK_TEXT_LIMIT
     assert payload["blocks"][1]["elements"][0]["text"].startswith(
-        f"<{PUBLIC_URL}/alerts/{INSTANCE_ID}|"
+        f"<{PUBLIC_URL}/alerts?alert={INSTANCE_ID}|"
     )
 
 
@@ -1521,7 +1521,9 @@ def test_build_slack_payload_caps_a_huge_rule_label(configured: Any) -> None:
     payload = build_slack_payload(job)
 
     assert len(json.dumps(payload)) <= notifications.SLACK_PAYLOAD_LIMIT
-    assert f"<{PUBLIC_URL}/alerts/{INSTANCE_ID}|" in payload["blocks"][1]["elements"][0]["text"]
+    assert (
+        f"<{PUBLIC_URL}/alerts?alert={INSTANCE_ID}|" in payload["blocks"][1]["elements"][0]["text"]
+    )
 
 
 def test_build_slack_payload_escapes_mrkdwn_markup(configured: Any) -> None:
@@ -1533,9 +1535,9 @@ def test_build_slack_payload_escapes_mrkdwn_markup(configured: Any) -> None:
 
 
 def test_alert_link_uses_the_configured_public_url(configured: Any) -> None:
-    assert notifications.alert_link(INSTANCE_ID) == f"{PUBLIC_URL}/alerts/{INSTANCE_ID}"
+    assert notifications.alert_link(INSTANCE_ID) == f"{PUBLIC_URL}/alerts?alert={INSTANCE_ID}"
     configured.public_url = "https://fleetview.example.com/"
-    assert notifications.alert_link(7) == "https://fleetview.example.com/alerts/7"
+    assert notifications.alert_link(7) == "https://fleetview.example.com/alerts?alert=7"
 
 
 # ---------------------------------------------------------------------- adapters
@@ -1852,7 +1854,7 @@ async def test_worker_delivers_email_and_records_sent(wire: Any) -> None:
     assert "Host: web-1" in body
     assert "Observed: 93.2%" in body
     assert "Threshold: 90%" in body
-    assert f"Link: {PUBLIC_URL}/alerts/{INSTANCE_ID}" in body
+    assert f"Link: {PUBLIC_URL}/alerts?alert={INSTANCE_ID}" in body
 
     call = wiring.smtp.kwargs[0]
     assert call["hostname"] == "mailpit"
@@ -1893,9 +1895,8 @@ async def test_worker_delivers_slack_and_records_sent(wire: Any) -> None:
     call = wiring.slack.calls[0]
     assert call["url"] == WEBHOOK_URL
     assert call["json"]["text"] == "[FIRING] web-1 \u2014 CPU above 90%"
-    assert (
-        f"<{PUBLIC_URL}/alerts/{INSTANCE_ID}|" in (call["json"]["blocks"][1]["elements"][0]["text"])
-    )
+    link_text = call["json"]["blocks"][1]["elements"][0]["text"]
+    assert f"<{PUBLIC_URL}/alerts?alert={INSTANCE_ID}|" in link_text
     assert wiring.slack.timeouts == [ATTEMPT_TIMEOUT_SECONDS]
 
     state = wiring.session.states[0]

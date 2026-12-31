@@ -16,16 +16,20 @@
 //
 // Startup order matters and is the one AAP §0.4.2 states:
 //
-//  1. Load /etc/fleetview/agent.yaml (strict: an unknown key is an error), then
-//     reconcile it with the effective configuration a previous config.sync push
-//     persisted. The pushed subset can only narrow what the local file trusts.
+//  1. Load /etc/fleetview/agent.yaml (strict: an unknown key is an error).
 //  2. Read the host token from token_file. It is never logged and never
 //     written into a report.
-//  3. Build the seams that talk to the host — the Docker client, the collector,
+//  3. Reconcile the configuration with the effective configuration a previous
+//     config.sync push persisted. Reconciliation runs after the token because
+//     the records that path can write name a file under state_dir, whose path
+//     can carry the credential, so their path and error attributes take the
+//     token scrub. The pushed subset can only narrow what the local file
+//     trusts.
+//  4. Build the seams that talk to the host — the Docker client, the collector,
 //     the log tailer, the PTY manager, the deploy runner — then the router that
 //     dispatches the control channel's operations onto them, then the socket
 //     client, then the report client.
-//  4. Run. The report loop reports immediately and then every report_interval
+//  5. Run. The report loop reports immediately and then every report_interval
 //     with ±1s of jitter; the channel connects in the background and reconnects
 //     for as long as the process lives unless the control plane refuses the
 //     token outright.

@@ -903,3 +903,137 @@ func TestEffectiveConfigReconciliationScrubsTheTokenFromItsRecords(t *testing.T)
 		})
 	}
 }
+
+// TestStartupEffectiveConfigWarningScrubsTheToken drives run() through the two
+// WARN records the reconciliation of a persisted effective configuration writes:
+// the state directory's path carries the agent token, and the records name the
+// effective file under it, so the path attribute — and the error attribute when
+// its text quotes the path — must reach stderr scrubbed (AAP §0.14.1: agent logs
+// are always safe to paste).
+//
+// A regular file where the spool directory belongs makes the reporter fail right
+// after the warning, so run returns 1 without a network attempt — the same
+// obstruction TestStartupFailureLogsTheErrorBoundedAndRedacted uses.
+func TestStartupEffectiveConfigWarningScrubsTheToken(t *testing.T) {
+	const token = "agent-token-must-not-leak"
+
+	cases := []struct {
+		name string
+		// prepare places at <state_dir>/config.effective.json whatever the case
+		// needs there for reconciliation to warn.
+		prepare func(t *testing.T, stateDir string)
+		// wantMsg is the record the reconciliation owes for that state.
+		wantMsg string
+		// errorNamesPath is true when the error text itself quotes the effective
+		// file's path, so the error attribute must be scrubbed as well as the
+		// path one.
+		errorNamesPath bool
+	}{
+		{
+			// A directory in the effective file's place makes os.ReadFile fail,
+			// and its message quotes the path under the state directory.
+			name: "an unreadable effective configuration",
+			prepare: func(t *testing.T, stateDir string) {
+				if err := os.Mkdir(filepath.Join(stateDir, config.EffectiveConfigFileName), 0o700); err != nil {
+					t.Fatalf("put a directory at the effective configuration path: %v", err)
+				}
+			},
+			wantMsg:        "ignoring an unreadable effective configuration",
+			errorNamesPath: true,
+		},
+		{
+			// A valid payload naming a log source the local file never granted is
+			// refused by ApplyManaged; the refusal names the source, and the
+			// record's path attribute still names the file under state_dir.
+			name: "an effective configuration this agent no longer accepts",
+			prepare: func(t *testing.T, stateDir string) {
+				content := `{"log_sources":[{"id":"9","path":"/var/log/pushed.log",` +
+					`"allowed_roots":["/var/log"]}]}`
+				if err := os.WriteFile(filepath.Join(stateDir, config.EffectiveConfigFileName), []byte(content), 0o600); err != nil {
+					t.Fatalf("write the effective configuration: %v", err)
+				}
+			},
+			wantMsg: "ignoring an effective configuration this agent no longer accepts",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stateDir := filepath.Join(dir, token, "state")
+			if err := os.MkdirAll(stateDir, 0o700); err != nil {
+				t.Fatalf("create the state directory: %v", err)
+			}
+			tc.prepare(t, stateDir)
+			if err := os.WriteFile(filepath.Join(stateDir, "spool"), []byte("not a directory\n"), 0o600); err != nil {
+				t.Fatalf("write the obstructing file: %v", err)
+			}
+
+			tokenPath := filepath.Join(dir, "agent.token")
+			if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
+				t.Fatalf("write token: %v", err)
+			}
+			// WriteFile's mode is masked by the process umask, so set it
+			// explicitly: readToken refuses anything readable beyond its owner.
+			if err := os.Chmod(tokenPath, 0o600); err != nil {
+				t.Fatalf("chmod token: %v", err)
+			}
+
+			path := filepath.Join(dir, "agent.yaml")
+			body := "backend_url: http://127.0.0.1:1\n" +
+				"host_id: 01ARZ3NDEKTSV4RRFFQ69G5FAV\n" +
+				"state_dir: " + stateDir + "\n" +
+				"token_file: " + tokenPath + "\n"
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			if code := run(context.Background(), []string{"--config", path}, &stdout, &stderr); code != 1 {
+				t.Fatalf("exit code = %d, want 1 (stderr: %s)", code, stderr.String())
+			}
+
+			out := stderr.String()
+			if strings.Contains(out, token) {
+				t.Fatalf("the agent token reached the agent's log: %s", out)
+			}
+			if strings.Contains(out, token[:16]) {
+				t.Fatalf("a prefix of the agent token reached the agent's log: %s", out)
+			}
+
+			var record map[string]any
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				if line == "" {
+					continue
+				}
+				parsed := decodeJSONLogRecord(t, line)
+				if parsed["msg"] == tc.wantMsg {
+					record = parsed
+				}
+			}
+			if record == nil {
+				t.Fatalf("no %q record was logged: %s", tc.wantMsg, out)
+			}
+
+			value, ok := record["path"].(string)
+			if !ok {
+				t.Fatalf("the %q record carries no path attribute: %v", tc.wantMsg, record)
+			}
+			if !strings.Contains(value, "[redacted]") {
+				t.Errorf("the path attribute was not redacted: %q", value)
+			}
+			if tc.errorNamesPath {
+				errValue, ok := record["error"].(string)
+				if !ok {
+					t.Fatalf("the %q record carries no error attribute: %v", tc.wantMsg, record)
+				}
+				if !strings.Contains(errValue, "[redacted]") {
+					t.Errorf("the error attribute was not redacted: %q", errValue)
+				}
+				if len(errValue) > maxLoggedErrorBytes {
+					t.Errorf("the logged error attribute is %d bytes, want at most %d: %q", len(errValue), maxLoggedErrorBytes, errValue)
+				}
+			}
+		})
+	}
+}

@@ -509,11 +509,19 @@ def display_label(rule: RuleFacts) -> str:
 def alert_link(instance_id: int) -> str:
     """The dashboard deep link for an alert instance (plan 0.4.6).
 
+    The instance is addressed through the Alerts screen's ``alert`` query
+    parameter, not through an ``/alerts/<id>`` path: the SPA's route table
+    declares ``/alerts`` plus a catch-all not-found route and no parameterised
+    alerts route, so a path segment would land the operator on the not-found
+    screen. ``AlertsPage`` is the reader of ``?alert=<id>`` and the incident
+    timeline links with the same form.
+
     ``FLEETVIEW_PUBLIC_URL`` is validated as an absolute http(s) URL with no
-    trailing slash when the settings load, so appending the path is enough.
+    trailing slash when the settings load, so appending the path and the
+    ``alert`` query is enough.
     """
     base = get_settings().public_url.rstrip("/")
-    return f"{base}/alerts/{instance_id}"
+    return f"{base}/alerts?alert={instance_id}"
 
 
 def build_subject(job: DeliveryJob) -> str:

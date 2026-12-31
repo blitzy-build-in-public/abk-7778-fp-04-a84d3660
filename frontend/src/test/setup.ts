@@ -306,9 +306,10 @@ if (typeof HTMLCanvasElement !== 'undefined') {
   } as unknown as typeof HTMLCanvasElement.prototype.getContext;
 }
 
-// LogViewer (features/logs/LogViewer.tsx) keeps the newest line in view. jsdom
-// has no layout, so Element.prototype.scrollIntoView is missing altogether and
-// calling it throws a TypeError.
+// jsdom has no layout, so Element.prototype.scrollIntoView is missing altogether
+// and any render that calls it throws a TypeError. Install a no-op so a unit
+// that focuses or reveals an element does not crash; components that scroll
+// their own region (LogViewer) write scrollTop instead and never reach here.
 if (typeof Element !== 'undefined' && typeof Element.prototype.scrollIntoView !== 'function') {
   Element.prototype.scrollIntoView = (): void => undefined;
 }

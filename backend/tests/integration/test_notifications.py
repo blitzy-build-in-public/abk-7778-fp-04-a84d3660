@@ -609,7 +609,7 @@ async def test_one_enqueue_produces_one_sent_email_and_one_sent_slack(stack: _St
     assert "Host: web-1" in body
     assert "Observed: 93.2%" in body
     assert "Threshold: 90%" in body
-    assert f"Link: {PUBLIC_URL}/alerts/{stack.instance_id}" in body
+    assert f"Link: {PUBLIC_URL}/alerts?alert={stack.instance_id}" in body
     html = message.get_body(preferencelist=("html",))
     assert html is not None
     assert "<table" in html.get_content()
@@ -622,7 +622,7 @@ async def test_one_enqueue_produces_one_sent_email_and_one_sent_slack(stack: _St
     assert payload["text"] == "[FIRING] web-1 \u2014 CPU above 90%"
     assert "*Host:* web-1" in payload["blocks"][0]["text"]["text"]
     assert (
-        f"<{PUBLIC_URL}/alerts/{stack.instance_id}|"
+        f"<{PUBLIC_URL}/alerts?alert={stack.instance_id}|"
         in (payload["blocks"][1]["elements"][0]["text"])
     )
 

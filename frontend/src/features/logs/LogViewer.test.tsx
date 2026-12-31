@@ -36,9 +36,11 @@
  *
  * Two harness facts the file relies on:
  *
- * - `test/setup.ts` already installs the no-op `Element.prototype.scrollIntoView`
- *   jsdom lacks, because this component scrolls through it. The suite wraps
- *   that stub with `vi.spyOn` rather than replacing it.
+ * - The viewer keeps the newest line in view by writing its own scroll region's
+ *   `scrollTop` and never calls `Element.prototype.scrollIntoView`, which would
+ *   scroll every scrollable ancestor including the document and push the host
+ *   header and tab strip off-screen while a tail streams. The suite still spies
+ *   on `test/setup.ts`'s no-op `scrollIntoView` to prove no path calls it.
  * - `renderWithProviders` renders its providers inline rather than as a
  *   `wrapper`, so a `rerender` with the bare component swaps the provider
  *   element for `LogViewer` and remounts it — resetting the scroll pin the
@@ -171,8 +173,11 @@ function renderedRow(index: number): HTMLElement {
 }
 
 /**
- * The spy wrapping `setup.ts`'s no-op `scrollIntoView`. Reassigned per test by
- * the `beforeEach` below, so no case can observe another case's calls.
+ * The spy wrapping `setup.ts`'s no-op `scrollIntoView`. The viewer must never
+ * call it — `scrollIntoView` scrolls every scrollable ancestor including the
+ * document — so every follow case asserts it stayed uncalled while the region's
+ * own `scrollTop` moved. Reassigned per test by the `beforeEach` below, so no
+ * case can observe another case's calls.
  */
 let scrollSpy: MockInstance<typeof Element.prototype.scrollIntoView>;
 
@@ -831,15 +836,22 @@ describe('LogViewer follow behaviour', () => {
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Not following');
     expect(screen.getByRole('heading', { level: 2 }).textContent).toBe('Log output');
     expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
-    expect(scrollSpy).not.toHaveBeenCalled();
+
+    const scroll = screen.getByTestId('log-viewer-scroll');
+    setScrollMetrics(scroll, {
+      scrollHeight: SCROLL_BASE.scrollHeight,
+      clientHeight: SCROLL_BASE.clientHeight,
+      scrollTop: 0,
+    });
 
     rerender(tree({ lines: [line(0), line(1), line(2)] }));
 
     expect(screen.getByText('payment-gateway timeout sample 2')).toBeInTheDocument();
+    expect(scroll.scrollTop).toBe(0);
     expect(scrollSpy).not.toHaveBeenCalled();
   });
 
-  it('follows appended lines and keeps the end sentinel in view', () => {
+  it('follows appended lines by scrolling its own region to the end', () => {
     const { rerender } = render(tree({ lines: [line(0), line(1), line(2)], follow: true }));
 
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Following');
@@ -848,18 +860,20 @@ describe('LogViewer follow behaviour', () => {
     expect(screen.getByText('payment-gateway timeout sample 1')).toBeInTheDocument();
     expect(screen.getByText('payment-gateway timeout sample 2')).toBeInTheDocument();
 
-    const sentinel = screen.getByTestId('log-viewer-end');
-    expect(scrollSpy).toHaveBeenCalled();
-    expect(scrollSpy.mock.contexts).toContain(sentinel);
-    expect(scrollSpy).toHaveBeenLastCalledWith({ block: 'end' });
+    const scroll = screen.getByTestId('log-viewer-scroll');
+    setScrollMetrics(scroll, {
+      scrollHeight: SCROLL_BASE.scrollHeight,
+      clientHeight: SCROLL_BASE.clientHeight,
+      scrollTop: 0,
+    });
 
-    scrollSpy.mockClear();
     rerender(tree({ lines: [line(0), line(1), line(2), line(3)], follow: true }));
 
     expect(screen.getByText('payment-gateway timeout sample 3')).toBeInTheDocument();
-    expect(scrollSpy).toHaveBeenCalled();
-    expect(scrollSpy.mock.contexts).toContain(sentinel);
-    expect(scrollSpy).toHaveBeenLastCalledWith({ block: 'end' });
+    expect(scroll.scrollTop).toBe(SCROLL_BASE.scrollHeight);
+    // The document is never scrolled through a child: no path calls
+    // `scrollIntoView`, which would scroll every ancestor of the region.
+    expect(scrollSpy).not.toHaveBeenCalled();
   });
 
   it('pauses on scroll-up, keeps rendering while paused, and resumes at the bottom', () => {
@@ -871,39 +885,34 @@ describe('LogViewer follow behaviour', () => {
       scrollTop: SCROLL_END,
     });
 
-    // At the bottom the pin holds and the scroll keeps the end in view.
-    scrollSpy.mockClear();
+    // At the bottom the pin holds and the region scrolls to its own end.
     fireEvent.scroll(scroll);
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Following');
     expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
-    expect(scrollSpy).toHaveBeenCalled();
+    expect(scroll.scrollTop).toBe(SCROLL_BASE.scrollHeight);
 
     // Scrolling up pauses the follow without dropping a line.
-    scrollSpy.mockClear();
     scroll.scrollTop = 0;
     fireEvent.scroll(scroll);
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Paused — scrolled up');
     expect(screen.getByRole('button', { name: 'Jump to latest' })).toBeInTheDocument();
-    expect(scrollSpy).not.toHaveBeenCalled();
 
-    scrollSpy.mockClear();
     rerender(tree({ lines: [line(0), line(1), line(2)], follow: true }));
     expect(screen.getByText('payment-gateway timeout sample 2')).toBeInTheDocument();
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Paused — scrolled up');
-    expect(scrollSpy).not.toHaveBeenCalled();
+    expect(scroll.scrollTop).toBe(0);
 
     // Returning to the bottom re-pins the view.
-    scrollSpy.mockClear();
     scroll.scrollTop = SCROLL_END;
     fireEvent.scroll(scroll);
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Following');
     expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
-    expect(scrollSpy).toHaveBeenCalled();
+    expect(scroll.scrollTop).toBe(SCROLL_BASE.scrollHeight);
 
-    scrollSpy.mockClear();
     rerender(tree({ lines: [line(0), line(1), line(2), line(3)], follow: true }));
     expect(screen.getByText('payment-gateway timeout sample 3')).toBeInTheDocument();
-    expect(scrollSpy).toHaveBeenCalled();
+    expect(scroll.scrollTop).toBe(SCROLL_BASE.scrollHeight);
+    expect(scrollSpy).not.toHaveBeenCalled();
   });
 
   it('re-pins the view when the jump control is activated', () => {
@@ -918,13 +927,12 @@ describe('LogViewer follow behaviour', () => {
     fireEvent.scroll(scroll);
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Paused — scrolled up');
 
-    scrollSpy.mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'Jump to latest' }));
 
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Following');
     expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
-    expect(scrollSpy).toHaveBeenCalled();
-    expect(scrollSpy.mock.contexts).toContain(screen.getByTestId('log-viewer-end'));
+    expect(scroll.scrollTop).toBe(SCROLL_BASE.scrollHeight);
+    expect(scrollSpy).not.toHaveBeenCalled();
   });
 
   it('keeps following inside the auto-scroll threshold and pauses beyond it', () => {
@@ -939,10 +947,13 @@ describe('LogViewer follow behaviour', () => {
     scroll.scrollTop = SCROLL_END - AUTOSCROLL_THRESHOLD_PX;
     fireEvent.scroll(scroll);
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Following');
+    expect(scroll.scrollTop).toBe(SCROLL_BASE.scrollHeight);
 
     scroll.scrollTop = SCROLL_END - AUTOSCROLL_THRESHOLD_PX - 1;
     fireEvent.scroll(scroll);
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Paused — scrolled up');
+    expect(scroll.scrollTop).toBe(SCROLL_END - AUTOSCROLL_THRESHOLD_PX - 1);
+    expect(scrollSpy).not.toHaveBeenCalled();
   });
 
   it('never scrolls on a scroll event while follow is off', () => {
@@ -959,6 +970,7 @@ describe('LogViewer follow behaviour', () => {
     fireEvent.scroll(scroll);
 
     expect(screen.getByTestId('log-viewer-follow').textContent).toBe('Not following');
+    expect(scroll.scrollTop).toBe(SCROLL_END);
     expect(scrollSpy).not.toHaveBeenCalled();
   });
 });

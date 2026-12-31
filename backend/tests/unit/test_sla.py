@@ -1785,6 +1785,37 @@ class _FakeUptimeSession:
         ]
 
 
+class _RacedReconcileSession(_FakeUptimeSession):
+    """A reconciler session over which a competing transition commits after the open-row read.
+
+    The reconciler's open-row ``SELECT`` answers with the row as it stood when the statement
+    ran, and the transition that committed between that read and the reconciler's guarded
+    ``UPDATE`` is applied immediately afterwards: the old interval carries its end and the
+    winner's own open interval is in the table before the reconciler writes anything. Its
+    ``insert`` is the winner's, not the reconciler's, so it is never recorded in ``added``.
+    """
+
+    def __init__(
+        self,
+        *,
+        newest: HostStatusEvent,
+        winner: HostStatusEvent,
+        hosts: Sequence[tuple[str, str, datetime | None, datetime]],
+        committed_at: datetime,
+    ) -> None:
+        super().__init__([newest], hosts)
+        self._newest = newest
+        self._winner = winner
+        self._committed_at = committed_at
+        self._next_id = max(self._next_id, (winner.id or 0) + 1)
+
+    def _every_open(self) -> list[HostStatusEvent]:
+        snapshot = super()._every_open()
+        self._newest.ended_at = self._committed_at
+        self.intervals.append(self._winner)
+        return snapshot
+
+
 async def test_mark_up_on_a_host_already_up_writes_no_interval() -> None:
     """The path every accepted report takes: one ``up`` interval, not one per report."""
     open_row = _interval(1, "up", START, reason="report")
@@ -2001,6 +2032,33 @@ async def test_reconcile_closes_an_orphaned_open_interval_and_leaves_a_consisten
     )
     # Idempotent by construction: a second pass finds nothing left to repair.
     assert await uptime.reconcile_open_intervals(session, now=START + timedelta(minutes=11)) == 0
+
+
+async def test_reconcile_opens_no_replacement_when_another_transition_won_the_close() -> None:
+    """A transition that commits between the two reads owns the new interval: nothing is repaired.
+
+    The reconciler read an open ``up`` interval for a host recorded ``down``; before its
+    guarded ``UPDATE`` ran, a competing transition closed that row and opened its own open
+    ``down`` interval. The guard makes the close match nothing, so the reconciler leaves the
+    host alone rather than inserting a second open row that would count one moment twice.
+    """
+    winner_at = START + timedelta(minutes=4)
+    stale = _interval(1, "up", START, reason="report")
+    winner = _interval(2, "down", winner_at, reason="silence")
+    session = _RacedReconcileSession(
+        newest=stale,
+        winner=winner,
+        hosts=[(HOST_A, HostStatus.down.value, winner_at, ENROLLED)],
+        committed_at=winner_at,
+    )
+
+    repairs = await uptime.reconcile_open_intervals(session, now=START + timedelta(minutes=10))
+
+    assert repairs == 0
+    assert session.added == []
+    assert session.updates == [{"id": 1, "ended_at": winner_at, "reason": "closed"}]
+    assert stale.ended_at == winner_at
+    assert [row for row in session.intervals if row.ended_at is None] == [winner]
 
 
 async def test_reconcile_closes_duplicate_open_intervals_at_the_newest_one_start() -> None:

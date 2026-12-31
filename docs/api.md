@@ -410,7 +410,19 @@ are never logged.
 row is `{id, ts, host_id, source, level, message}`: `id` is the bigint identity column as
 a JSON number, `source` the source **name**, `level` one of `debug`, `info`, `warn`,
 `error`, and `message` capped at 64 KiB. Rows are ordered `ts DESC, id DESC`; `limit`
-bounds the page and `cursor` is the opaque `(ts, id)` of the previous page's last row.
+is clamped to 1–500 rows and `cursor` is the opaque `(ts, id)` of the previous page's last
+row.
+
+A page is bounded in message bytes as well as in rows: it keeps the longest in-order
+prefix of the fetched rows whose messages total at most
+`app.services.logs.MAX_PAGE_MESSAGE_BYTES` (4 MiB, 4,194,304 UTF-8 bytes), because a
+500-row page of near-cap 64 KiB lines would otherwise return about 32 MB of message text
+in one JSON body. The first row is always kept, so a page always makes progress even if
+one message were larger than the ceiling; a trimmed page's `next_cursor` names the last
+row returned, so the walk resumes with no gap and no duplicate; and a page of ordinary
+few-hundred-byte lines never reaches the ceiling and comes back whole. The ceiling bounds
+the message text rather than the serialized body exactly, since JSON escaping can expand
+a pathological line.
 
 A log source (`GET /api/v1/hosts/{id}/log-sources`, `{source}` on the two write
 endpoints) is `{id, name, path, allowed_root, enabled, last_seen_size}`: `allowed_root` is

@@ -11,9 +11,13 @@
  * Three behaviours the component owns:
  *
  * - Follow. While `follow` is set and the view is pinned to the bottom, every
- *   arriving line scrolls the end sentinel into view. Scrolling up pauses that
- *   without suppressing rendering — lines keep arriving while the operator
- *   reads — and `Jump to latest` returns to the bottom.
+ *   arriving line scrolls this region to its end — and only this region: the
+ *   write is a `scrollTop` on the region itself, never a `scrollIntoView` on a
+ *   child, which would also scroll every scrollable ancestor including the
+ *   document and push the host header off-screen while a tail streams.
+ *   Scrolling up pauses the follow without suppressing rendering — lines keep
+ *   arriving while the operator reads — and `Jump to latest` returns to the
+ *   bottom.
  * - Bounded window. At most `MAX_RENDERED_ROWS` line rows are in the DOM at
  *   once; older rows stay in the caller's buffer, which the dropped and
  *   truncated notices describe. The pin list carries no virtualisation
@@ -399,7 +403,7 @@ function lineCountLabel(count: number): string {
  */
 export function LogViewer({ lines, follow = false, onSearch }: LogViewerProps): ReactElement {
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const { lineRows, droppedTotal } = partitionRows(lines);
   const totalLines = lineRows.length;
@@ -408,12 +412,18 @@ export function LogViewer({ lines, follow = false, onSearch }: LogViewerProps): 
   const isEmpty = totalLines === 0 && droppedTotal === 0;
   const query = onSearch?.query ?? '';
 
-  // Scrolls through the end sentinel's `scrollIntoView` rather than a
-  // `scrollTop` write on the container: jsdom has no layout engine, so only
-  // the former is observable in a component test, and it is the same call a
-  // browser resolves to the end of the region either way.
+  // Writes the region's own `scrollTop` instead of calling `scrollIntoView` on
+  // the end sentinel: `scrollIntoView` scrolls every scrollable ancestor up to
+  // the document, so a live tail would push the page header and tab strip
+  // off-screen on every arriving line. The write is an element property, so a
+  // component test observes it directly; the bounded region is the same one
+  // `ContainerLogDrawer` and `DeploymentProgress` keep at its end.
   const scrollToEnd = useCallback((): void => {
-    endRef.current?.scrollIntoView({ block: 'end' });
+    const region = scrollRef.current;
+    if (region === null) {
+      return;
+    }
+    region.scrollTop = region.scrollHeight;
   }, []);
 
   const handleScroll = useCallback(
@@ -433,8 +443,8 @@ export function LogViewer({ lines, follow = false, onSearch }: LogViewerProps): 
     if (!follow || !pinnedToBottom) {
       return;
     }
-    endRef.current?.scrollIntoView({ block: 'end' });
-  }, [totalLines, follow, pinnedToBottom]);
+    scrollToEnd();
+  }, [totalLines, follow, pinnedToBottom, scrollToEnd]);
 
   const handleJumpToLatest = useCallback((): void => {
     setPinnedToBottom(true);
@@ -494,6 +504,7 @@ export function LogViewer({ lines, follow = false, onSearch }: LogViewerProps): 
             aria-label="Log output"
             aria-live="off"
             onScroll={handleScroll}
+            ref={scrollRef}
             style={SCROLL_STYLE}
           >
             {isEmpty ? (
@@ -520,7 +531,7 @@ export function LogViewer({ lines, follow = false, onSearch }: LogViewerProps): 
                 </div>
               ))
             )}
-            <div data-testid="log-viewer-end" aria-hidden="true" ref={endRef} />
+            <div data-testid="log-viewer-end" aria-hidden="true" />
           </div>
         </div>
       </Card>

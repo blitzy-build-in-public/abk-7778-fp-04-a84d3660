@@ -87,18 +87,30 @@ const BODY_STYLE: CSSProperties = {
 };
 
 /**
- * The two channel rows as a description list: channel name in the term
- * column, badge (and the email bounce address) in the detail column. `max-content`
- * keeps the two names aligned on one left edge whatever their length, and
- * `minmax(0, 1fr)` lets the detail column shrink instead of widening the card.
+ * The two channel rows as a description list: one `<div>` per row grouping its
+ * term and detail, stacked so a row wraps instead of overflowing the card.
+ *
+ * A row is a wrapping flex line rather than a fixed two-column grid on purpose.
+ * A `max-content minmax(0, 1fr)` grid inside a narrow card hands the detail
+ * column zero width — the badge then overhangs the card's padding edge —
+ * whereas a wrapping line keeps the badge on the term's line while there is
+ * room for both and drops it onto its own line when there is not.
  */
 const LIST_STYLE: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'max-content minmax(0, 1fr)',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[3],
+  margin: 0,
+  minWidth: 0,
+};
+
+/** One channel's row: the term and its detail, kept together as a `dl` group. */
+const ROW_STYLE: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
   alignItems: 'center',
   columnGap: space[5],
-  rowGap: space[3],
-  margin: 0,
+  rowGap: space[2],
   minWidth: 0,
 };
 
@@ -111,14 +123,21 @@ const TERM_STYLE: CSSProperties = {
   lineHeight: lineHeight.normal,
 };
 
-/** Detail cell: the badge, plus the summary line when the channel has one. */
+/**
+ * Detail cell: the badge, plus the summary line when the channel has one. Its
+ * flex basis and minimum are the badge's own width, so the row wraps this cell
+ * onto a line of its own rather than squeezing it below the badge.
+ */
 const DETAIL_STYLE: CSSProperties = {
   display: 'flex',
   flexWrap: 'wrap',
   alignItems: 'center',
   gap: space[2],
+  flexGrow: 1,
+  flexShrink: 1,
+  flexBasis: 'min-content',
+  minWidth: 'min-content',
   margin: 0,
-  minWidth: 0,
 };
 
 /** Secondary prose: the email summary line and the explanation beneath the rows. */
@@ -193,9 +212,9 @@ interface ChannelRowProps {
 }
 
 /**
- * One row of the description list. A fragment rather than a wrapper element:
- * `<dl>` groups a `<dt>` with its `<dd>` directly, and an intervening `<div>`
- * would need `display: contents` to keep the grid layout.
+ * One row of the description list: a `<div>` grouping the term and its detail,
+ * which HTML allows inside a `<dl>` and which keeps the term and detail paired
+ * on one wrapping flex line.
  *
  * The badge's `label` is its whole visible text and its accessible name, so
  * assistive technology reads the status as words; the term cell beside it
@@ -204,7 +223,7 @@ interface ChannelRowProps {
  */
 function ChannelRow({ name, enabled, title, summary }: ChannelRowProps): ReactElement {
   return (
-    <>
+    <div style={ROW_STYLE}>
       <dt style={TERM_STYLE}>{name}</dt>
       <dd style={DETAIL_STYLE}>
         <StatusBadge
@@ -214,7 +233,7 @@ function ChannelRow({ name, enabled, title, summary }: ChannelRowProps): ReactEl
         />
         {summary === undefined ? null : <span style={MUTED_TEXT_STYLE}>{summary}</span>}
       </dd>
-    </>
+    </div>
   );
 }
 

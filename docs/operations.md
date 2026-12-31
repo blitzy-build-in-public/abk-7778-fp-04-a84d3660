@@ -901,6 +901,14 @@ environment) as the secrets above. `.env.example` carries every one with a comme
 |---|---|---|
 | `FLEETVIEW_CORS_ORIGINS` | blank — no cross-origin browser access | Comma-separated browser origins allowed to call the API, read by `backend/app/settings.py` and applied by the CORS middleware in `backend/app/main.py`. Each entry is canonicalised at startup (`scheme://host[:port]`, no path, query or userinfo) and a malformed entry fails validation with a message naming the variable. Blank is right when the backend serves the SPA itself; a dashboard on another origin, or the Vite dev server, needs its origin listed. The local stack sets `http://localhost:8000,http://localhost:5173`, whose first entry carries `FLEETVIEW_BACKEND_HOST_PORT`. |
 | `VITE_API_BASE_URL` | blank — same origin | Build-time only: the API base URL the dashboard bundle is compiled against. The compose build passes it to `backend/Dockerfile` as a build argument, and `frontend/src/api/client.ts` falls back to the page's own origin when it is blank. Set it when the bundle is served from an origin other than the API's. It is the one value compiled into the browser bundle in clear text, so it must never hold a token, a webhook URL or a store credential. Changing it takes a rebuild of the SPA (`make up`, or `npm run build`), not a backend restart. |
+| `FLEETVIEW_INFLUX_BUCKET_RAW` | `fleetview_raw` | The bucket the backend writes 30 s samples into and reads charts of six hours or less from (30-day retention, 1-day shard group); the local stack's `DOCKER_INFLUXDB_INIT_BUCKET` names the same bucket, which the InfluxDB setup step creates at first boot. The backend creates a missing bucket with the retention and shard group of `## Retention windows` at startup and patches one that differs. |
+| `FLEETVIEW_INFLUX_BUCKET_5M` | `fleetview_5m` | The 5-minute rollup bucket the `raw_to_5m` Flux task writes and charts spanning more than six hours and up to 30 days read (180-day retention, 7-day shard group); the backend creates and repairs it at startup like the other two. |
+| `FLEETVIEW_INFLUX_BUCKET_1H` | `fleetview_1h` | The 1-hour rollup bucket the `5m_to_1h` Flux task writes, read by long-range charts and the SLA availability reconciliation (730-day retention, 7-day shard group); the backend creates and repairs it at startup like the other two. |
+
+Each of the three bucket names is rendered into Flux queries and rollup task bodies, which
+have no bind parameters, so a value outside 1 to 64 characters of letters, digits, `_`, `-`
+and `.` fails validation at startup with a message naming the variable
+(`app.settings.validate_influx_bucket_name`).
 
 #### Published host ports (local stack)
 
@@ -1022,7 +1030,7 @@ thresholds, breach counts and targets through the rule API.
 | Terminal session | 2 concurrent sessions per host; 15-minute idle timeout; hard maximum 8 hours by default, configurable through `FLEETVIEW_PTY_MAX_SESSION_SECONDS` (60–604800 s); orphaned PTY reaped 30 s after pings stop; geometry 20–500 columns × 5–200 rows | `backend/app/services/actions.py` |
 | Log tail stream | 500 ms batching window, at most 200 lines per frame | `backend/app/services/logs.py` |
 | Notification delivery | a 100-job queue per channel; 3 attempts; 10 s per attempt; backoff 1 s / 2 s / 4 s; circuit breaker 5 failures for 60 s; Slack posts serialised | `backend/app/services/notifications.py` |
-| List pages | `GET /api/v1/alerts` returns at most 2,000 rows; `GET /api/v1/logs` clamps the page size to 1–500 and pages with `cursor` | `backend/app/services/alerting.py`, `backend/app/services/logs.py` |
+| List pages | `GET /api/v1/alerts` returns at most 2,000 rows; `GET /api/v1/logs` clamps the page size to 1–500 rows and to at most 4 MiB of message text (`MAX_PAGE_MESSAGE_BYTES`), always keeping the first row so a page makes progress, and pages with `cursor` — so the largest legal log page carries about 4 MiB of message text, plus its JSON framing | `backend/app/services/alerting.py`, `backend/app/services/logs.py` |
 | Retention | the windows in `## Retention windows` | bucket configuration, `backend/app/workers/retention.py` |
 | Topology inventory cache | one trimmed projection per host for at most 1,000 hosts, process-local: the interface addresses, the exposed TCP listening ports, the established connections and the log-source sizes only — the reported processes, units, containers and the rest of the inventory block are dropped at ingest; the address-parse memo holds at most 8,192 entries | `backend/app/services/topology.py` |
 

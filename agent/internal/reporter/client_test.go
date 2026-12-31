@@ -462,6 +462,48 @@ func TestNewReportsAnUnreadableSequenceFile(t *testing.T) {
 	}
 }
 
+// TestNewPlumbsTheTokenIntoTheSpool checks that New hands the agent token to the spool it
+// opens, so a warning about a file under a state directory whose path carries the token
+// reaches the log scrubbed: the spool's path attributes name files under state_dir, and that
+// path can carry the credential.
+func TestNewPlumbsTheTokenIntoTheSpool(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), testToken, "state")
+	spoolDir := filepath.Join(stateDir, spoolDirName)
+	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+		t.Fatalf("create the token-bearing spool directory: %v", err)
+	}
+	// One whole record and a torn tail: opening the spool discards the torn append and warns
+	// about it.
+	torn := append(joinRecords(reportRecord(1)), []byte(`{"sequence":1,"truncated`)...)
+	if err := os.WriteFile(filepath.Join(spoolDir, spoolRecordsFile), torn, 0o600); err != nil {
+		t.Fatalf("write the torn records file: %v", err)
+	}
+
+	var logs syncBuffer
+	cfg := &config.Config{BackendURL: "http://backend:8000", HostID: testHostID, StateDir: stateDir}
+	rep, err := New(cfg, Options{
+		Token:        testToken,
+		AgentVersion: testAgentVersion,
+		Logger:       capturingLogger(&logs),
+		Now:          testNow,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rep.Close() })
+
+	out := logs.String()
+	if !strings.Contains(out, "spool: discarded a report torn by an interrupted append") {
+		t.Fatalf("the spool's torn-append warning was not logged: %s", out)
+	}
+	if strings.Contains(out, testToken) {
+		t.Fatalf("the agent token reached the log through the spool: %s", out)
+	}
+	if !strings.Contains(out, "[redacted]") {
+		t.Errorf("the token in the spool's path attribute was not redacted: %s", out)
+	}
+}
+
 func TestNewAppliesDefaultsAndCreatesItsState(t *testing.T) {
 	// The state directory does not exist yet: New creates it and the spool
 	// inside it, so a host with a fresh state_dir needs no preparation step.

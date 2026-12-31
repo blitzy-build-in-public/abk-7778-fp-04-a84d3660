@@ -5,10 +5,9 @@ per managed host and per external endpoint the fleet opens connections to, and
 one edge per established connection between two nodes. Nothing about it is
 configured and nothing is stored — a node's ports are the listening TCP sockets
 its agent reported, and an edge exists for as long as the connection it was
-derived
-from does, so killing a connection removes the edge on the next 30-second refresh
-(plan 0.4.4 keeps no topology table, plan 0.7.4 rebuilds the snapshot every 30
-seconds).
+derived from does, so killing a connection removes the edge on the next 30-second
+refresh (plan 0.4.4 keeps no topology table, plan 0.7.4 rebuilds the snapshot
+every 30 seconds).
 
 How the graph is derived
 ------------------------

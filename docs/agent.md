@@ -72,10 +72,9 @@ It produces two files under `dist/`:
 | `dist/fleetview-agent` | The static binary for `linux/amd64`, built with `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)"`, so `--version` reports the build it came from |
 | `dist/fleetview-agent_<VERSION>_linux_amd64.tar.gz` | The five files one host needs, flat in the archive: `fleetview-agent`, `fleetview-agent.service`, `agent.yaml.example`, `install.sh` and `uninstall.sh` |
 
-`VERSION` defaults to `1.0.0` and is overridden per build — `make agent VERSION=<tag>`, which is
-how the release tag is passed in CI — so the tarball's name states the version inside it. The
-version is reported in the agent's hello frame and in every report, so the dashboard shows which
-build each host runs.
+`VERSION` defaults to `1.0.0` and is overridden per build — `make agent VERSION=<tag>` — so the
+tarball's name states the version inside it. The version is reported in the agent's hello frame
+and in every report, so the dashboard shows which build each host runs.
 
 ## Installing
 

@@ -54,7 +54,7 @@ SERVICES ?= postgres influxdb backend mailpit slackstub sim-host-a sim-host-b si
 STACK_WAIT ?= 90
 
 # The agent's -X main.version. 1.0.0 is the agent_version the plan's report
-# example carries; CI overrides it with the release tag.
+# example carries; `make agent VERSION=<tag>` overrides it for a release.
 VERSION ?= 1.0.0
 DIST ?= dist
 

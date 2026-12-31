@@ -1,130 +1,172 @@
-# Fleetview CI: the style, test and coverage gates the Agent Action Plan sets, on
-# every push and every pull request (AAP 0.14.2, 0.10.1).
+# Fleetview CI: the style, test and coverage gates the Agent Action Plan sets, on every
+# push and every pull request (plan 0.9.1, 0.10.1, 0.14.2).
 #
-# Four jobs, one per component, so a failure names what regressed. The agent,
-# backend and frontend jobs need no Docker daemon; the e2e job builds the composed
-# stack, so it probes for a daemon first and skips its own stack steps with a
-# notice on a runner that has none, which is why those three jobs are the ones
-# that gate a change where Docker is absent.
+# Four jobs, one per component, so a red run names what regressed. The agent, backend
+# and frontend jobs need no Docker daemon. The e2e job composes the stack, so it probes
+# for a daemon first and skips its own stack steps on a runner that has none — which is
+# why those three jobs are the ones that gate a change where Docker is absent.
 #
-# Every gate below is the same command the Makefile runs (`make lint`, `make
-# test`), written out so the log names the gate that failed rather than the
-# target that wrapped it.
-name: CI
+# Every command is a repository entry point: the Go module in agent/, the two backend
+# manifests and backend/pyproject.toml, the frontend/package.json scripts, and the
+# Makefile targets for the composed stack. None of them restates a tool invocation in a
+# form that could drift from the configuration file that owns it.
+name: ci
 
-# `on` is quoted so a YAML 1.1 parser reads the key GitHub expects rather than
-# the boolean true that an unquoted `on` becomes in PyYAML and the tools built on
-# it.
+# `on` is quoted so a YAML 1.1 parser reads the key GitHub expects rather than the
+# boolean true that an unquoted `on` becomes in PyYAML and the tools built on it.
 "on":
+  # Every push and every pull request, with no path filter: a filter would let a change
+  # to shared code skip the very gate that change needs.
   push:
   pull_request:
 
-# Neither the policy nor any step needs to write to the repository: the workflow
-# reads the checkout and nothing else, and a token scoped to `contents: read`
-# cannot be used to push a commit from a compromised dependency's postinstall.
+# A superseded run is cancelled instead of queueing behind itself, so a follow-up push
+# to the same ref leaves one live run rather than a queue of stale ones.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The workflow reads the checkout and publishes nothing: no scope below grants write, so
+# a token a compromised dependency could read cannot push a commit.
 permissions:
   contents: read
 
+# The toolchain pins, declared once. plan 0.5 pins exactly one version per language, so
+# no job repeats a literal and nothing is built twice over a second toolchain: each setup
+# action reads its version from here. The values are quoted so YAML cannot coerce them.
+env:
+  GO_VERSION: "1.27.5"
+  PYTHON_VERSION: "3.12.16"
+  NODE_VERSION: "22.24.0"
+
 jobs:
-  # --------------------------------------------------------------------- agent
+  # ------------------------------------------------------------------------- agent
   agent:
-    name: agent
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
+    defaults:
+      run:
+        # Every command in this job is a Go module command.
+        working-directory: agent
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Go 1.27.5
+      - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          # agent/go.mod requires go >= 1.27.5; the exact patch version is pinned so
-          # a toolchain change is a reviewed change rather than a silent upgrade.
-          go-version: "1.27.5"
+          go-version: ${{ env.GO_VERSION }}
+          # agent/go.sum is committed and the build resolves against it unchanged, so the
+          # module cache is keyed on it. The path is relative to the repository root: a
+          # job's default working directory applies to its `run` steps, not to a `with:`
+          # value.
           cache: true
           cache-dependency-path: agent/go.sum
 
-      - name: gofmt -l must print nothing
-        working-directory: agent
+      - name: gofmt gate
         run: |
-          # `gofmt -l` prints the unformatted files and nothing at all when the tree
-          # is clean, so naming what needs formatting is what makes the gate fail
-          # loudly instead of passing silently (AAP 0.14.2: formatting is enforced in
-          # CI, not in review).
-          out=$(gofmt -l .)
-          if [ -n "$out" ]; then
-            echo "gofmt needed on:"
-            echo "$out"
+          # plan 0.14.2: `gofmt -l` must print nothing. Naming the offending files first
+          # is what makes the failure legible in the log instead of a bare exit code.
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            echo "gofmt is needed on:"
+            echo "$files"
             exit 1
           fi
 
       - name: go vet ./...
-        working-directory: agent
         run: go vet ./...
 
-      - name: go test ./...
-        working-directory: agent
-        run: |
-          # AAP 0.10.1: the agent job runs the module's whole suite, `go test ./...`,
-          # which is also what `make test` runs. Every package is included, the binary's
-          # own `cmd/fleetview-agent` tests among them: a regression in its flags,
-          # configuration load or exit codes is a defect in the entry point the delivered
-          # systemd unit's ExecStart names, so the coverage exclusion below must not
-          # quietly stop those tests from running.
-          go test ./...
+      - name: go test ./... with a coverage profile
+        run: go test ./... -covermode=count -coverprofile=coverage.out
 
-      - name: Line-coverage floor of 80 percent across internal/
-        working-directory: agent
+      - name: Line coverage floor of 80 percent over internal/
         run: |
-          # AAP 0.14.2 sets the agent floor at 80% line coverage across internal/,
-          # excluding internal/synthetic: the synthetic driver is the deterministic
-          # playback the acceptance stack runs on and the e2e suite exercises it end
-          # to end, so counting it in the measure would weigh the fixture rather than
-          # the agent. The exclusion is on the measure only - `go test ./...` above
-          # still runs the synthetic package's tests - and the profile is therefore
-          # taken over the internal packages the floor is stated for.
-          packages=$(go list ./internal/... | grep -v '/internal/synthetic$')
-          go test $packages -covermode=atomic -coverprofile=coverage.out
-          total=$(go tool cover -func=coverage.out | tail -n 1 | awk '{print $NF}' | tr -d '%')
-          echo "line coverage across agent/internal excluding internal/synthetic: ${total}%"
+          # plan 0.14.2 sets the floor at 80% line coverage across internal/, excluding
+          # internal/synthetic: the synthetic driver is the deterministic playback the
+          # acceptance stack runs on, and the e2e suite exercises it end to end, so
+          # counting it in this measure would weigh the fixture rather than the agent.
+          #
+          # The exclusion is on the measure only — the suite above already ran every
+          # package — and it is done by filtering the profile rather than a comment. The
+          # profile's first line is the `mode:` header, which is copied across on its own:
+          # `go tool cover -func` requires exactly one, and a `grep -v` over the whole
+          # file would append a second copy of it and make the profile unparseable.
+          head -n 1 coverage.out > coverage-internal.out
+          tail -n +2 coverage.out | grep -v '/internal/synthetic/' >> coverage-internal.out
+
+          # The last line `go tool cover -func` prints is the total, and printing it puts
+          # the figure in the log whether the gate passes or fails.
+          total_line=$(go tool cover -func=coverage-internal.out | tail -n 1)
+          echo "$total_line"
+          total=$(echo "$total_line" | awk '{print $NF}' | tr -d '%')
+          echo "line coverage over internal/, excluding internal/synthetic/: ${total}%"
+
+          # Numeric comparison in awk: 79.9 fails and 80.0 passes, which a string compare
+          # would get wrong in both directions.
           if ! awk -v total="$total" 'BEGIN { exit !(total + 0 >= 80) }'; then
-            echo "agent line coverage is ${total}%, below the 80% floor."
-            echo "Cover the missed lines in the package that regressed; do not lower the floor."
+            echo "line coverage is ${total}%, below the 80% floor of plan 0.14.2." >&2
+            echo "Cover the missed lines in the package that regressed; do not lower the floor." >&2
             exit 1
           fi
 
       - name: Verify the systemd unit with systemd-analyze
+        # The one step of this job that runs from the repository root: the job default is
+        # agent/, and plan 0.4.2 names the unit file at deploy/agent/fleetview-agent.service.
+        working-directory: .
         run: |
-          # deploy/agent/fleetview-agent.service states in its own header that it is
-          # validated in CI with this exact command. `systemd-analyze verify` resolves
-          # every path the unit names, so the ExecStart binary has to exist at
-          # /usr/local/bin/fleetview-agent first: `make agent` builds the release
-          # binary into dist/, and it is installed at the path deploy/agent/install.sh
-          # and the unit both name, at the 0755 mode the installer writes.
-          make agent
+          # plan 0.4.2 validates the unit file with `systemd-analyze verify`, which
+          # resolves every path the unit names. Two things a bare runner lacks are
+          # materialised first, or the check would report the runner's gaps rather than
+          # the unit's: the `fleetview` account the unit's User= and Group= name, and an
+          # executable at the ExecStart path /usr/local/bin/fleetview-agent. That
+          # executable is a stub on purpose — this step validates the unit file, not the
+          # binary, and deploy/agent/install.sh --no-systemd is what installs the real
+          # binary on the simulated hosts.
+          getent group fleetview > /dev/null || sudo groupadd --system fleetview
+          getent passwd fleetview > /dev/null \
+            || sudo useradd --system --gid fleetview --home-dir /var/lib/fleetview \
+                 --no-create-home --shell /usr/sbin/nologin fleetview
           sudo install -d -m 0755 /usr/local/bin
-          sudo install -m 0755 dist/fleetview-agent /usr/local/bin/fleetview-agent
-          systemd-analyze verify deploy/agent/fleetview-agent.service
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/fleetview-agent > /dev/null
+          sudo chmod 0755 /usr/local/bin/fleetview-agent
 
-  # ------------------------------------------------------------------- backend
+          # Any diagnostic fails the job: an unknown directive, a malformed value or an
+          # unresolvable path is a genuine unit defect and none of them is tolerated
+          # here. Both an error exit and a warning that exits 0 are caught, because the
+          # output is printed and the step fails either way.
+          #
+          # No environment-gap diagnostic was observed for this unit once the account and
+          # the ExecStart path exist, so the check carries no allowlist. A runner that
+          # later reports a benign environment gap takes that exact string named beside
+          # this step — never a blanket suppression that would also swallow a real defect.
+          if ! output=$(systemd-analyze verify deploy/agent/fleetview-agent.service 2>&1); then
+            printf '%s\n' "$output"
+            echo "systemd-analyze verify rejected the unit." >&2
+            exit 1
+          fi
+          if [ -n "$output" ]; then
+            printf '%s\n' "$output"
+            echo "systemd-analyze verify reported diagnostics for the unit." >&2
+            exit 1
+          fi
+
+  # ----------------------------------------------------------------------- backend
   backend:
-    name: backend
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    env:
-      # The integration tests read FLEETVIEW_DATABASE_URL and skip themselves when it
-      # is unset; the unit suite runs with no FLEETVIEW_* variable set at all. This
-      # is the one variable the suite requires, and it points at the service
-      # container below with the throwaway credentials that container is created
-      # with.
-      FLEETVIEW_DATABASE_URL: postgresql+asyncpg://fleetview:fleetview@127.0.0.1:5432/fleetview
-      # One coverage data file, written by the pytest step and read by the three gate
-      # steps that follow it, so the suite runs once and every gate reads the same run.
-      COVERAGE_FILE: .coverage
+    # Every command runs from backend/, where backend/pyproject.toml is the rootdir: it
+    # carries asyncio_mode, the testpaths, --strict-markers with the e2e and integration
+    # markers, and the coverage configuration --cov=app resolves against. The same tests
+    # run from the repository root would lose all of it.
+    defaults:
+      run:
+        working-directory: backend
     services:
-      # The integration tests create and drop a throwaway schema per test, so they need
-      # a real PostgreSQL 17 rather than a stand-in; the image is the patch version
-      # the plan pins. `POSTGRES_USER` becomes a superuser, which is what lets the
-      # suite create its own schemas.
+      # A real PostgreSQL 17: the integration tests create and drop a throwaway schema per
+      # test and migrate it with `alembic upgrade head`. The image is the patch version
+      # plan 0.5 pins. The credentials are throwaway CI literals belonging to this
+      # throwaway container and never a credential of any environment; the role is a
+      # superuser because the suite creates its own schemas.
       postgres:
         image: postgres:17.12-alpine3.25
         env:
@@ -134,240 +176,310 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U fleetview"
+          --health-cmd "pg_isready -U fleetview -d fleetview"
           --health-interval 5s
           --health-timeout 5s
-          --health-retries 12
+          --health-retries 20
+    env:
+      # Every value here is a throwaway CI literal or a local placeholder: no key is read
+      # from a repository secret, and none is a credential of any environment.
+      #
+      # No InfluxDB container is needed. backend/tests/conftest.py fakes the InfluxDB
+      # boundary and the agent control channel, and builds the schema with
+      # `alembic upgrade head` against the PostgreSQL service above. The database DSN is
+      # the one key the integration cases read, and they skip themselves when it is
+      # unset. The two secrets are the fixed CI literals plan 0.4.7 requires to be at
+      # least 32 characters: a shorter one stops the process at startup.
+      FLEETVIEW_DATABASE_URL: postgresql+asyncpg://fleetview:fleetview@localhost:5432/fleetview
+      FLEETVIEW_JWT_SECRET: ci-only-jwt-signing-key-that-signs-ci-runs-only
+      FLEETVIEW_AGENT_TOKEN_PEPPER: ci-only-agent-token-pepper-that-peppers-ci-runs-only
+      FLEETVIEW_INFLUX_URL: http://localhost:8086
+      FLEETVIEW_INFLUX_TOKEN: ci-only-influx-token-not-a-credential
+      FLEETVIEW_INFLUX_ORG: fleetview
+      FLEETVIEW_INFLUX_BUCKET_RAW: fleetview_raw
+      FLEETVIEW_INFLUX_BUCKET_5M: fleetview_5m
+      FLEETVIEW_INFLUX_BUCKET_1H: fleetview_1h
+      FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL: admin@fleetview.local
+      FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD: ci-only-admin-password
+      FLEETVIEW_LOG_RETENTION_DAYS: "14"
+      FLEETVIEW_PUBLIC_URL: http://localhost:8000
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.12.16
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12.16"
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
+          # Both manifests decide the cache key: the runtime manifest carries the
+          # application's dependencies and the development manifest the test, lint and
+          # type-check tooling. The paths are relative to the repository root.
           cache-dependency-path: |
             backend/requirements.txt
             backend/requirements-dev.txt
 
       - name: Install both pinned manifests
         run: |
-          # Both manifests in one invocation, exactly as the pinned pins were resolved
-          # together: the runtime manifest carries the application's dependencies and
-          # the development manifest the test, lint and type-check tooling, and
-          # installing them together is what keeps a version shared by both from being
-          # decided by whichever install ran last.
+          # Both manifests in one invocation, the way the pins were resolved together: a
+          # version shared by the two must not be decided by whichever install ran last.
           python -m pip install --upgrade pip
-          python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+          python -m pip install -r requirements.txt -r requirements-dev.txt
 
       - name: ruff check
-        working-directory: backend
         run: python -m ruff check .
 
       - name: ruff format --check
-        working-directory: backend
         run: python -m ruff format --check .
 
+      - name: ruff check over tests/e2e
+        # The acceptance suite is Python source outside backend/ and gets the same gate.
+        # It runs in this unconditional job rather than in the e2e job, which skips where
+        # a runner has no Docker daemon: a lint gate must not depend on the daemon. From
+        # the repository root, with --config, is the form whose `tests/**` per-file
+        # ignores still match the suite, and it is the command `make lint` runs.
+        working-directory: .
+        run: python -m ruff check --config backend/pyproject.toml tests/e2e
+
+      - name: ruff format --check over tests/e2e
+        working-directory: .
+        run: python -m ruff format --check --config backend/pyproject.toml tests/e2e
+
       - name: mypy app
-        working-directory: backend
         run: python -m mypy app
 
-      - name: pytest tests/unit and tests/integration under the overall coverage floor
-        working-directory: backend
+      - name: pytest tests/unit and tests/integration
         run: |
-          # `-m "not e2e"` keeps the end-to-end cases out of a job with no composed
-          # stack: the marker is registered in backend/pyproject.toml, so a case that
-          # needs the stack stays out of this job by marker rather than by path.
-          #
-          # backend/pyproject.toml's [tool.coverage] comment records why the gates are
-          # applied per package instead of through a single fail_under: this run sets
-          # the overall floor (AAP 0.14.2: 70% overall) and writes the data file the
-          # three gates below read. `--cov-branch` matches [tool.coverage.run] branch
-          # = true, which is what the branch gate on the three modules needs.
+          # plan 0.10.1: `-m "not e2e"` excludes the end-to-end cases, which need the
+          # composed stack and run in the e2e job; the marker is registered in
+          # backend/pyproject.toml, so the selection is by marker and not by path. This
+          # run writes the `.coverage` data file the three gates below read, which is why
+          # the package gates do not run the suite a second time.
           python -m pytest tests/unit tests/integration -m "not e2e" \
-            --cov=app --cov-branch --cov-report=term-missing:skip-covered \
-            --cov-fail-under=70
+            --cov=app --cov-branch --cov-report=term-missing
 
-      - name: Coverage floor of 85 percent on services, security and influx
-        working-directory: backend
+      - name: Coverage floor of 70 percent overall
+        # backend/pyproject.toml sets the same number in [tool.coverage.report], but this
+        # step keeps the gate visible in the log: a regression has to name the gate that
+        # stopped it.
+        run: python -m coverage report --fail-under=70
+
+      - name: Coverage floor of 85 percent over services, security and influx
         run: |
-          # AAP 0.14.2: >= 85% across services/, security/ and influx/, the three packages
-          # where a defect is either a security problem or a wrong answer the
-          # dashboard shows as fact.
+          # plan 0.14.2: >= 85% over the three packages where a defect is either a
+          # security problem or a wrong answer the dashboard shows as fact.
           python -m coverage report \
             --include='app/services/*,app/security/*,app/influx/*' \
             --fail-under=85
 
-      - name: Branch coverage floor on the named modules
-        working-directory: backend
+      - name: Branch coverage floor of 100 percent over the alerting and security modules
         run: |
-          # AAP 0.14.2 singles out the alert state machine with its breach window,
-          # token verification and allowlist validation: those are the places where a
-          # defect is a paging or a security problem, so nothing there may be left for
-          # a later test to reach. Each module is checked on its own (a combined total
-          # would let one module's spare lines cover another's), and the loop reports
-          # every module's figure before failing.
-          #
-          # All three are held at the 100% branch coverage the plan names, which is what
-          # each module measures now. app/services/alerting.py reaches it the hard way:
-          # the state machine and its breach window are covered through the API, and the
-          # defensive paths no route can drive (the empty-selection guards, an instance
-          # whose state row or rule is gone, a process rule an override leaves without a
-          # target, and the validation-error field fallback) carry their own cases in
-          # tests/unit/test_alerting.py and tests/integration/test_alerting.py. A module
-          # that drops below its floor means an uncovered line was added, so cover it
-          # rather than lowering the number.
-          rc=0
-          for target in \
-            'app/services/alerting.py:alert state machine and breach window:100' \
-            'app/security/tokens.py:token verification:100' \
-            'app/security/allowlist.py:allowlist validation:100'; do
-            path="${target%%:*}"
-            rest="${target#*:}"
-            what="${rest%%:*}"
-            floor="${rest##*:}"
-            echo "::group::${what} (${path}, floor ${floor}%)"
-            if ! python -m coverage report --include="$path" --fail-under="$floor"; then
-              rc=1
-            fi
-            echo "::endgroup::"
-          done
-          exit "$rc"
+          # plan 0.14.2 names four items that nothing may leave to a later test: the alert
+          # state machine and its breach window (both live in app/services/alerting.py),
+          # token verification and allowlist validation — "those four are where a defect
+          # is a security or a paging problem". This is that requirement, and the number
+          # is never lowered: a branch no test can reach is a missing test case.
+          python -m coverage report \
+            --include='app/services/alerting.py,app/security/tokens.py,app/security/allowlist.py' \
+            --fail-under=100
 
-  # ------------------------------------------------------------------ frontend
+  # ---------------------------------------------------------------------- frontend
   frontend:
-    name: frontend
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: frontend
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Node.js 22.24.0
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          # frontend/package.json requires Node 22.22.2 or newer; the patch version is
-          # pinned so the toolchain moving is a reviewed change.
-          node-version: "22.24.0"
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
+          # The committed lockfile decides the install and is the cache key with it; the
+          # path is relative to the repository root.
           cache-dependency-path: frontend/package-lock.json
 
       - name: npm ci
-        working-directory: frontend
+        # `npm ci` and never `npm install`: the install follows the committed lockfile
+        # rather than rewriting it.
         run: npm ci
 
       - name: eslint
-        working-directory: frontend
+        # The script is `eslint . --max-warnings 0`, so zero warnings is enforced here.
         run: npm run lint
 
-      - name: tsc --noEmit
-        working-directory: frontend
+      - name: typecheck
         run: npm run typecheck
 
-      - name: vitest run
-        working-directory: frontend
-        run: npm test
+      - name: vitest run with coverage
         env:
-          # CI=true makes vitest non-interactive and stops any watch mode; a watch
-          # process on a runner would hang until the job timed out.
+          # CI=true keeps vitest non-interactive and out of watch mode, which would hang
+          # until the job timed out. Coverage is collected and reported and is
+          # deliberately never gated: plan 0.14.2 sets no frontend percentage, and a
+          # number over presentational markup proves nothing.
           CI: "true"
+        run: npm run test:coverage
 
       - name: Build the production bundle
-        working-directory: frontend
         env:
           CI: "true"
         run: |
-          # `vite build` is a gate in its own right: it is the only step that runs the
-          # bundler, and the terminal is the one dependency with a known bundler
-          # interaction (AAP 0.2.3, 0.14.1). frontend/vite.config.ts holds
+          # Mandatory, never optional. `vite build` is the only step that runs the
+          # production bundler, and the terminal is the one dependency with a known
+          # bundler interaction (plan 0.2.3, 0.14.1): frontend/vite.config.ts holds
           # build.target at 'es2021' with esbuild.minifySyntax off so the bundler cannot
           # lower the `||=` inside @xterm/xterm 6.0.0 and corrupt its DECRQM/DECRPM
-          # mode-report path; both settings are required, and a change that drops either
-          # breaks the terminal while every other check still passes. This step is what
-          # proves the production bundle builds with them in place.
+          # mode-report path. Both settings are required, a change that drops either
+          # breaks the terminal while every other check still passes, and this step is
+          # what proves the production bundle builds with them in place. Do not make it
+          # conditional.
           npm run build
 
-  # ----------------------------------------------------------------------- e2e
+  # --------------------------------------------------------------------------- e2e
   e2e:
-    name: e2e
+    # A broken tree never consumes a long compose run: the three gating jobs pass first.
+    needs: [agent, backend, frontend]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - name: Probe for a Docker daemon
         id: docker
         run: |
-          # AAP 0.10.1: the e2e job needs a Docker daemon with socket access. A
-          # github-hosted ubuntu runner has one; a runner without one is not a failed
-          # change, so the probe records whether the stack steps can run at all and the
-          # notice says why they were skipped. The agent, backend and frontend jobs
-          # still gate the change in that case, and they are the ones that exclude the
-          # e2e-marked cases.
-          if docker info >/dev/null 2>&1; then
+          # plan 0.10.1: the e2e job needs a Docker daemon with socket access. A runner
+          # without one is not a failed change, so the probe records whether the stack
+          # steps can run at all and the notice says what was not run. A step-level error
+          # suppression is deliberately absent for the same reason: the job skips its
+          # stack steps on such a runner, it never reports a suite as passed that never
+          # ran.
+          if docker info > /dev/null 2>&1; then
             echo "available=true" >> "$GITHUB_OUTPUT"
             docker version --format 'docker server {{.Server.Version}}'
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=e2e skipped::no Docker daemon on this runner, so the composed stack and 'make verify' were not run. The agent, backend and frontend jobs still gate this change."
+            echo '::notice title=e2e skipped::no Docker daemon on this runner, so the composed stack and make verify did not run. The suite is excluded where no daemon exists by the marker expression -m "not e2e"; the agent, backend and frontend jobs still gate this change.'
           fi
 
-      - name: Set up Python 3.12.16
+      - name: Set up Python
         if: steps.docker.outputs.available == 'true'
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12.16"
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
+          # `make verify` runs pytest and pytest-cov from the development manifest, and
+          # the suite imports httpx and websockets from the runtime one, so both manifests
+          # decide the cache key.
           cache-dependency-path: |
             backend/requirements.txt
             backend/requirements-dev.txt
 
-      - name: Install the Python manifests the suite imports from
+      - name: Install the manifests the suite imports
         if: steps.docker.outputs.available == 'true'
         run: |
-          # The suite is a pytest suite that speaks HTTP and WebSocket: httpx and
-          # websockets come from the runtime manifest, pytest and pytest-asyncio from
-          # the development manifest. `make verify` runs pytest with the interpreter on
-          # PATH, which is this one.
+          # The suite speaks HTTP and WebSocket: httpx and websockets come from the
+          # runtime manifest, pytest and pytest-asyncio from the development one.
           python -m pip install --upgrade pip
           python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 
-      - name: Create the stack's .env
+      - name: Build the stack's .env
         if: steps.docker.outputs.available == 'true'
         run: |
-          # deploy/compose/docker-compose.yml takes its published ports and its internal
-          # URLs from this file. .env.example already targets 127.0.0.1 on the six
-          # default ports, which is what a github-hosted runner has free, so the port
-          # block needs no change; only the three placeholder secrets .env.example
-          # ships as local-development values are regenerated, so the stack a run
-          # builds never runs on a value that is written down in the repository. The
-          # bootstrap administrator's address is unchanged, and the password it is
-          # seeded with is the one the suite signs in with, because both read this file.
+          # deploy/compose/docker-compose.yml reads every setting from this file. It
+          # starts as a copy of .env.example, so the key set can never drift from the
+          # template's inventory, and every key that has to be valid for the stack to boot
+          # is then pinned to a throwaway CI value. No value here is a real credential,
+          # and `.env` is git-ignored so none of them can be committed.
+          #
+          # The pairings the stack relies on are what make these overrides safe: the DSN
+          # names the compose service `postgres` with the user, password and database that
+          # service is created with; the InfluxDB token, org and raw bucket match
+          # DOCKER_INFLUXDB_INIT_ADMIN_TOKEN, INIT_ORG and INIT_BUCKET, which are the
+          # values the influxdb image issues itself; SMTP points at the compose `mailpit`
+          # service with no username or password, because that relay authenticates
+          # nothing; the Slack webhook points at the compose `slackstub` service, which
+          # plain http is allowed for because it is a private-network host; and the
+          # bootstrap administrator's address and password are the ones the acceptance
+          # suite signs in with, because both read this same file.
           cp .env.example .env
-          sed -i "s|^FLEETVIEW_JWT_SECRET=.*|FLEETVIEW_JWT_SECRET=$(openssl rand -hex 32)|" .env
-          sed -i "s|^FLEETVIEW_AGENT_TOKEN_PEPPER=.*|FLEETVIEW_AGENT_TOKEN_PEPPER=$(openssl rand -hex 32)|" .env
-          sed -i "s|^FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD=.*|FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD=ci-$(openssl rand -hex 16)|" .env
+
+          set_env() {
+            key="$1"
+            value="$2"
+            if grep -q "^${key}=" .env; then
+              sed -i "s|^${key}=.*|${key}=${value}|" .env
+            else
+              printf '%s=%s\n' "$key" "$value" >> .env
+            fi
+          }
+
+          set_env FLEETVIEW_JWT_SECRET "ci-only-jwt-signing-key-that-signs-ci-runs-only"
+          set_env FLEETVIEW_AGENT_TOKEN_PEPPER "ci-only-agent-token-pepper-that-peppers-ci-runs-only"
+          set_env FLEETVIEW_DATABASE_URL "postgresql+asyncpg://fleetview:fleetview@postgres:5432/fleetview"
+          set_env FLEETVIEW_INFLUX_URL "http://influxdb:8086"
+          set_env FLEETVIEW_INFLUX_TOKEN "ci-only-influx-token-not-a-credential"
+          set_env DOCKER_INFLUXDB_INIT_ADMIN_TOKEN "ci-only-influx-token-not-a-credential"
+          set_env FLEETVIEW_INFLUX_ORG "fleetview"
+          set_env FLEETVIEW_INFLUX_BUCKET_RAW "fleetview_raw"
+          set_env FLEETVIEW_INFLUX_BUCKET_5M "fleetview_5m"
+          set_env FLEETVIEW_INFLUX_BUCKET_1H "fleetview_1h"
+          set_env FLEETVIEW_SMTP_HOST "mailpit"
+          set_env FLEETVIEW_SMTP_PORT "1025"
+          set_env FLEETVIEW_SMTP_STARTTLS "false"
+          set_env FLEETVIEW_SMTP_USERNAME ""
+          set_env FLEETVIEW_SMTP_PASSWORD ""
+          set_env FLEETVIEW_SMTP_FROM "alerts@fleetview.local"
+          set_env FLEETVIEW_SLACK_WEBHOOK_URL "http://slackstub:8099/webhook"
+          set_env FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL "admin@fleetview.local"
+          set_env FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD "ci-only-admin-password"
+          set_env FLEETVIEW_LOG_RETENTION_DAYS "14"
+          set_env FLEETVIEW_PUBLIC_URL "http://localhost:8000"
+          set_env FLEETVIEW_CORS_ORIGINS "http://localhost:8000,http://localhost:5173"
+
+          # Printing the count puts the resulting key set in the log, so drift from
+          # .env.example shows up here rather than as a container that fails to boot.
           grep -c '^FLEETVIEW_' .env
 
       - name: Start the composed stack
+        # The Makefile target is what builds the agent, the SPA and the backend image,
+        # brings up the eight long-running services and runs the idempotent seed job.
         if: steps.docker.outputs.available == 'true'
         run: make up
 
       - name: Assert the stack is healthy and run the acceptance suite
         if: steps.docker.outputs.available == 'true'
         run: |
-          # `make verify` waits up to STACK_WAIT (90 s) for the eight long-running
-          # services to report healthy and the one-shot seed job to exit 0, failing
-          # immediately when the seed job exits non-zero, and only then runs
-          # `pytest tests/e2e -m e2e`. A skipped case in its summary is not a pass: the
-          # suite's preflight skips the whole run with a reason when the stack is not
-          # up, so the step is only green when the suite actually ran.
+          # `make verify` is the repository's own entry point: it blocks until the eight
+          # long-running services report healthy and the one-shot seed job has exited 0,
+          # then runs `pytest tests/e2e -m e2e`. Restating the compose and pytest commands
+          # here would let this job drift from the Makefile that owns them.
           make verify
 
-      - name: Stop the composed stack
-        if: always() && steps.docker.outputs.available == 'true'
+      - name: Dump the stack's logs
+        if: failure() && steps.docker.outputs.available == 'true'
         run: |
-          # Teardown keeps the run from leaving a stack behind on a self-hosted runner.
-          # `make down` drops the containers and the network while keeping the data
-          # volumes, and it is tolerated failing because this step runs even when the
-          # stack never came up.
-          make down || true
+          # A failed run is legible only if the containers' own output is in the log.
+          # deploy/compose/docker-compose.yml is the real stack (the root
+          # docker-compose.yml is a thin include), and its top-level `name: fleetview` is
+          # the project `make up` created, so this addresses the same containers.
+          docker compose -f deploy/compose/docker-compose.yml --env-file .env logs --no-color --tail 200
+
+      - name: Note the skipped suite on a runner with no Docker daemon
+        if: steps.docker.outputs.available != 'true'
+        run: |
+          # The run must not end green while implying the acceptance suite passed. This
+          # writes the degradation into the run summary where a reviewer reads it, and
+          # names the three jobs that did gate the change.
+          {
+            echo '### e2e suite skipped'
+            echo
+            echo 'The e2e suite was skipped because this runner has no Docker daemon, so'
+            echo '`make up` and `make verify` were not run.'
+            echo
+            echo 'The agent, backend and frontend jobs still gate this change; they are the'
+            echo 'three that exclude the end-to-end cases with `-m "not e2e"`. The manual'
+            echo 'path for a reviewer without a daemon is in docs/acceptance.md:'
+            echo '`cp .env.example .env && make up && make verify`.'
+          } >> "$GITHUB_STEP_SUMMARY"

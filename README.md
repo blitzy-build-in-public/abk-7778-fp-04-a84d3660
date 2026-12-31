@@ -275,12 +275,12 @@ stack and why each version is pinned.
 | End to end | `cp .env.example .env && make up && make verify` |
 
 `.github/workflows/ci.yml` runs all of it on every push and pull request: an agent job
-(`gofmt -l`, `go vet ./...`, tests with the 80% line-coverage gate, `make agent` and
-`systemd-analyze verify` of the unit file), a backend job against a PostgreSQL 17 service
-container (both manifests, `ruff check`, `ruff format --check`, `mypy app`, pytest with the
-coverage gates), a frontend job (`npm ci`, lint, typecheck, vitest, `vite build`), and an
-e2e job that composes the stack where a Docker daemon is available and skips its compose
-steps where the runner has none.
+(`gofmt -l`, `go vet ./...`, tests with the 80% line-coverage gate, and `systemd-analyze
+verify` of the unit file against a stub binary at the `ExecStart` path), a backend job against a
+PostgreSQL 17 service container (both manifests, `ruff check`, `ruff format --check`,
+`mypy app`, pytest with the coverage gates), a frontend job (`npm ci`, lint, typecheck, vitest,
+`vite build`), and an e2e job that composes the stack where a Docker daemon is available and
+skips its compose steps where the runner has none.
 
 ## Documentation index
 

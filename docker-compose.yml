@@ -1,8 +1,10 @@
 # Fleetview root compose wrapper (plan 0.8.1, 0.11.1).
 #
-# The stack is defined once, in deploy/compose/docker-compose.yml. This file is
-# the thin wrapper that makes `docker compose up` from the repository root start
-# that same stack as `make up` does:
+# The stack is defined once, in deploy/compose/docker-compose.yml: that file is
+# the single source of truth, and it is the one `make up` invokes as
+# `docker compose -f deploy/compose/docker-compose.yml --env-file .env up -d
+# --build`. This file is the convenience wrapper so that `docker compose up`
+# from the repository root starts that same stack:
 #
 #   cp .env.example .env
 #   docker compose up -d --build
@@ -26,5 +28,10 @@
 # documents and `make up` passes as `--env-file .env`.
 name: fleetview
 
+# `include` is the Compose mechanism this wrapper is built on, and it needs
+# Docker Compose v2.20 or later: an older Compose does not know the key, so run
+# the included file the way `make up` does instead, which needs no wrapper:
+#
+#   docker compose -f deploy/compose/docker-compose.yml --env-file .env up -d --build
 include:
-  - deploy/compose/docker-compose.yml
+  - path: deploy/compose/docker-compose.yml

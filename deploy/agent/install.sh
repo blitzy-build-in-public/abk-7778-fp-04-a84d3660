@@ -18,6 +18,11 @@
 # Everything is prompts-free and idempotent: re-running the same command leaves
 # the same state, and nothing is asked on stdin.
 #
+# Exit status is 0 on success, 1 when a precondition on this host is not met
+# (not root, no systemd to install the unit with, --upgrade without an existing
+# installation, an installed unit that does not come up) and 2 when an option or
+# a value for one is refused.
+#
 # The agent token is never read, written or printed by this script. Write the
 # one-time token the dashboard showed for this host into the token file named by
 # token_file (default /etc/fleetview/agent.token), mode 0600, before starting
@@ -69,6 +74,7 @@ Binary and unit:
   --no-unit           Do not install the systemd unit. Use this on a host without
                       systemd, such as the container image where tini supervises
                       the agent. An already installed unit is left untouched.
+  --no-systemd        Synonym for --no-unit.
   --no-start          Install the unit but do not reload systemd, enable it or
                       start/restart it.
   --upgrade           Replace the binary and unit and restart the unit, leaving
@@ -79,18 +85,21 @@ Binary and unit:
 
 Configuration - pass either --config or the render flags, never both:
   --config PATH       Install PATH verbatim as /etc/fleetview/agent.yaml. The
-                      agent validates it at startup.
+                      agent validates it at startup. --config-file PATH is a
+                      synonym.
   --backend-url URL   backend_url: absolute http:// or https:// URL of the
                       control plane. Required without --config.
-  --host-id ID        host_id: this host's ULID, as issued by the control plane.
+  --host-id ID        host_id: this host's ULID, as issued by the control plane;
+                      26 characters of 0-9 and A-Z without I, L, O and U.
                       Required without --config.
   --token-file PATH   token_file (default: /etc/fleetview/agent.token).
   --state-dir PATH    state_dir (default: /var/lib/fleetview). The directory is
                       created, owned by fleetview, mode 0750.
-  --report-interval D report_interval as a Go duration (default: 30s; the agent
-                      accepts 5s to 300s).
-  --spool-max-bytes N spool_max_bytes (default: 67108864, 64 MiB; the agent
-                      accepts 1 MiB to 1 GiB).
+  --report-interval D report_interval as a Go duration between 5s and 300s
+                      (default: 30s). A value the agent would refuse at startup
+                      is refused here instead.
+  --spool-max-bytes N spool_max_bytes between 1048576 (1 MiB) and 1073741824
+                      (1 GiB) (default: 67108864, 64 MiB).
   --docker-socket P   docker.socket_path (default: /var/run/docker.sock).
   --registry-allowlist CSV
                       docker.registry_allowlist as a comma-separated list of bare
@@ -123,14 +132,30 @@ Environment:
                       Must be absolute and is removed from paths that stay in the
                       configuration file (state_dir is still /var/lib/fleetview).
 
-Exit status is 0 when the agent is installed (and started, unless --no-start,
---no-unit or DESTDIR apply) and non-zero on any failure.
+Exit status:
+  0  the agent is installed (and started, unless --no-start, --no-unit or
+     DESTDIR apply)
+  1  a precondition on this host is not met: not root, no systemd to install
+     the unit with, the unit file missing from the release tarball, --upgrade
+     with nothing installed yet, or a unit that did not come up
+  2  an option or a value for one is refused
 EOF
 }
 
+# die reports a failed precondition on this host: the command itself was well
+# formed but this host cannot carry it out. Exit 1.
 die() {
 	printf '%s: error: %s\n' "$PROG" "$*" >&2
 	exit 1
+}
+
+# usage_error reports an option or a value this installer refuses. Exit 2
+# separates a mistyped command, which the operator fixes in the shell, from a
+# host that cannot be installed on, so an automation wrapper can tell the two
+# apart without parsing the message.
+usage_error() {
+	printf '%s: error: %s\n' "$PROG" "$*" >&2
+	exit 2
 }
 
 say() {
@@ -165,8 +190,8 @@ render_flags_set=0
 # option of this installer takes an empty value, and treating one as "flag not
 # given" would silently keep a default the operator meant to replace.
 need_value() {
-	[ "$2" -ge 2 ] || die "$1 needs a value (see --help)"
-	[ -n "$3" ] || die "$1 needs a non-empty value"
+	[ "$2" -ge 2 ] || usage_error "$1 needs a value (see --help)"
+	[ -n "$3" ] || usage_error "$1 needs a non-empty value"
 }
 
 while [ $# -gt 0 ]; do
@@ -180,7 +205,7 @@ while [ $# -gt 0 ]; do
 		opt_binary=$2
 		shift 2
 		;;
-	--config)
+	--config | --config-file)
 		need_value "$1" $# "${2:-}"
 		opt_config=$2
 		shift 2
@@ -267,7 +292,7 @@ while [ $# -gt 0 ]; do
 		upgrade=1
 		shift
 		;;
-	--no-unit)
+	--no-unit | --no-systemd)
 		no_unit=1
 		shift
 		;;
@@ -276,9 +301,7 @@ while [ $# -gt 0 ]; do
 		shift
 		;;
 	*)
-		printf '%s: error: unknown option %s\n\n' "$PROG" "$1" >&2
-		usage >&2
-		exit 2
+		usage_error "unknown option '$1' (--help lists the options)"
 		;;
 	esac
 done
@@ -296,21 +319,21 @@ done
 # scalar or start a YAML indicator if the quoting around it were ever lost.
 deny_unsafe() {
 	if [ -z "$2" ]; then
-		die "$1 needs a non-empty value"
+		usage_error "$1 needs a non-empty value"
 	fi
 	if [ "$(printf '%s' "$2" | LC_ALL=C tr -d '\000-\037\177')" != "$2" ]; then
-		die "$1 must be a single line: tabs, carriage returns and newlines are refused"
+		usage_error "$1 must be a single line: tabs, carriage returns and newlines are refused"
 	fi
 	case "$2" in
 	' '*)
-		die "$1 must not start with whitespace"
+		usage_error "$1 must not start with whitespace"
 		;;
 	'#'* | '!'* | '&'* | '*'* | '|'* | '>'* | '%'* | '@'* | '`'* | '"'* | "'"* | '?'* | ':'* | ','* | '{'* | '}'* | '-'*)
 		first=$(printf '%s' "$2" | cut -c1)
-		die "$1 must not start with the YAML indicator '$first'"
+		usage_error "$1 must not start with the YAML indicator '$first'"
 		;;
 	*' ')
-		die "$1 must not end with whitespace"
+		usage_error "$1 must not end with whitespace"
 		;;
 	esac
 }
@@ -320,25 +343,88 @@ abs_path_value() {
 	deny_unsafe "$1" "$2"
 	case "$2" in
 	/*) ;;
-	*) die "$1 must be an absolute path, got '$2'" ;;
+	*) usage_error "$1 must be an absolute path, got '$2'" ;;
 	esac
 	case "$2" in
-	*' '*) die "$1 must not contain whitespace, got '$2'" ;;
+	*' '*) usage_error "$1 must not contain whitespace, got '$2'" ;;
 	esac
 }
 
-# duration_value FLAG VALUE checks a Go duration string, and refuses a zero: the
-# agent rejects a written zero (report_interval: 0s, pty.idle_timeout: 0s) and
-# takes its default only when the key is absent.
+# duration_value FLAG VALUE checks a Go duration string, refuses a zero and sets
+# DURATION_US to its length in microseconds so a range check compares a number
+# rather than the text spelling it. The grammar is time.ParseDuration's: a value
+# the agent would refuse to parse, or a written zero (the agent rejects
+# report_interval: 0s and pty.idle_timeout: 0s, and takes its default only when
+# the key is absent), is refused here instead of at the agent's startup.
 duration_value() {
-	deny_unsafe "$1" "$2"
-	if ! printf '%s' "$2" | grep -Eq '^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$'; then
-		die "$1 must be a Go duration such as 30s, 15m or 1h30m, got '$2'"
+	flag=$1
+	text=$2
+	deny_unsafe "$flag" "$text"
+	if ! printf '%s' "$text" | grep -Eq '^([0-9]+(\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))+$'; then
+		usage_error "$flag must be a Go duration such as 30s, 15m or 1h30m, got '$text'"
 	fi
-	case "$2" in
+	case "$text" in
 	*[1-9]*) ;;
-	*) die "$1 must be greater than zero; omit the flag for the default instead of passing 0s" ;;
+	*) usage_error "$flag must be greater than zero; omit the flag for the default instead of passing 0s" ;;
 	esac
+
+	rest=$text
+	total=0
+	while [ -n "$rest" ]; do
+		whole=${rest%%[!0-9]*}
+		rest=${rest#"$whole"}
+		whole=$(printf '%s' "$whole" | sed -e 's/^0*//')
+		[ -n "$whole" ] || whole=0
+		# Ten digits is 9,999,999,999 of any unit: far outside every bound below
+		# and clamped so that one component can never overflow the arithmetic.
+		[ "${#whole}" -le 10 ] || whole=1000000000
+		fraction=0
+		case "$rest" in
+		.*)
+			rest=${rest#.}
+			digits=${rest%%[!0-9]*}
+			rest=${rest#"$digits"}
+			# Microseconds carry six decimal places; a longer fraction is
+			# truncated rather than rounded up, so it can never be pushed past a
+			# bound the duration itself is below.
+			digits=$(printf '%s000000' "$digits" | cut -c1-6)
+			digits=$(printf '%s' "$digits" | sed -e 's/^0*//')
+			[ -n "$digits" ] || digits=0
+			fraction=$digits
+			;;
+		esac
+		case "$rest" in
+		ns*) micros=1; divisor=1000; rest=${rest#ns} ;;
+		us*) micros=1; divisor=1; rest=${rest#us} ;;
+		µs*) micros=1; divisor=1; rest=${rest#µs} ;;
+		μs*) micros=1; divisor=1; rest=${rest#μs} ;;
+		ms*) micros=1000; divisor=1; rest=${rest#ms} ;;
+		s*) micros=1000000; divisor=1; rest=${rest#s} ;;
+		m*) micros=60000000; divisor=1; rest=${rest#m} ;;
+		h*) micros=3600000000; divisor=1; rest=${rest#h} ;;
+		*) usage_error "$flag must be a Go duration such as 30s, 15m or 1h30m, got '$text'" ;;
+		esac
+		total=$((total + whole * micros / divisor + fraction * micros / (1000000 * divisor)))
+		# 10^13 microseconds is 115 days: past every bound checked here, and the
+		# clamp keeps a duration naming a thousand years from overflowing.
+		if [ "$total" -gt 10000000000000 ]; then
+			total=10000000000000
+		fi
+	done
+	DURATION_US=$total
+}
+
+# report_interval_value FLAG VALUE bounds the reporting interval to the range
+# the agent enforces (config.MinReportInterval to config.MaxReportInterval), so
+# an install cannot leave a unit whose first startup exits on a configuration
+# the agent refuses. A faster cadence multiplies the control plane's write rate
+# and shortens the alert windows it evaluates; a slower one is indistinguishable
+# from a silent host inside the 90-second liveness threshold.
+report_interval_value() {
+	duration_value "$1" "$2"
+	if [ "$DURATION_US" -lt 5000000 ] || [ "$DURATION_US" -gt 300000000 ]; then
+		usage_error "$1 must be between 5s and 300s, got '$2'"
+	fi
 }
 
 # positive_int_value FLAG VALUE checks a decimal integer above zero. A leading
@@ -346,9 +432,36 @@ duration_value() {
 positive_int_value() {
 	deny_unsafe "$1" "$2"
 	case "$2" in
-	*[!0-9]*) die "$1 must be a decimal integer, got '$2'" ;;
-	0*) die "$1 must be a decimal integer greater than zero, without leading zeros, got '$2'" ;;
+	*[!0-9]*) usage_error "$1 must be a decimal integer, got '$2'" ;;
+	0*) usage_error "$1 must be a decimal integer greater than zero, without leading zeros, got '$2'" ;;
 	esac
+	# Ten digits keeps the range comparisons at the call sites inside a 64-bit
+	# integer whatever the caller typed; nothing this installer bounds is larger.
+	if [ "${#2}" -gt 10 ]; then
+		usage_error "$1 is out of range, got '$2'"
+	fi
+}
+
+# spool_max_bytes_value FLAG VALUE bounds the spool ceiling to the range the
+# agent enforces (config.MinSpoolMaxBytes to config.MaxSpoolMaxBytes): below
+# 1 MiB a typo disables spooling, above 1 GiB a typo fills the host's disk.
+spool_max_bytes_value() {
+	positive_int_value "$1" "$2"
+	if [ "$2" -lt 1048576 ] || [ "$2" -gt 1073741824 ]; then
+		usage_error "$1 must be between 1048576 (1 MiB) and 1073741824 (1 GiB), got '$2'"
+	fi
+}
+
+# ulid_value FLAG VALUE checks a host id against the form the control plane
+# issues and the hosts table enforces: 26 characters of Crockford base32, which
+# leaves out I, L, O and U. The agent only checks that host_id is non-empty, so
+# a mistyped id would otherwise install cleanly and then fail to authenticate on
+# every request the host makes.
+ulid_value() {
+	deny_unsafe "$1" "$2"
+	if ! printf '%s' "$2" | grep -Eq '^[0-9A-HJKMNP-TV-Z]{26}$'; then
+		usage_error "$1 must be the 26-character ULID the control plane issued, got '$2'"
+	fi
 }
 
 # registry_host_value FLAG VALUE mirrors the agent's own check on
@@ -357,12 +470,12 @@ positive_int_value() {
 registry_host_value() {
 	deny_unsafe "$1" "$2"
 	case "$2" in
-	*://*) die "$1 entry '$2' must be a bare registry host without a scheme" ;;
-	*/*) die "$1 entry '$2' must be a bare registry host without a path" ;;
-	*:*) die "$1 entry '$2' must be a bare registry host without a port: the image-reference pattern admits ':' only as the tag separator" ;;
+	*://*) usage_error "$1 entry '$2' must be a bare registry host without a scheme" ;;
+	*/*) usage_error "$1 entry '$2' must be a bare registry host without a path" ;;
+	*:*) usage_error "$1 entry '$2' must be a bare registry host without a port: the image-reference pattern admits ':' only as the tag separator" ;;
 	esac
 	case "$2" in
-	*' '*) die "$1 entry '$2' must not contain whitespace" ;;
+	*' '*) usage_error "$1 entry '$2' must not contain whitespace" ;;
 	esac
 }
 
@@ -389,7 +502,7 @@ csv_items() {
 		if [ -z "$entry" ]; then
 			IFS=$old_ifs
 			set +f
-			die "$1 must not contain an empty entry, got '$2'"
+			usage_error "$1 must not contain an empty entry, got '$2'"
 		fi
 		"$3" "$1" "$entry"
 	done
@@ -441,7 +554,7 @@ while [ "${DESTDIR%/}" != "$DESTDIR" ]; do
 done
 case "$DESTDIR" in
 '' | /*) ;;
-*) die "DESTDIR must be an absolute path, got '$DESTDIR'" ;;
+*) usage_error "DESTDIR must be an absolute path, got '$DESTDIR'" ;;
 esac
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -458,19 +571,26 @@ fi
 # Configuration validation and the render/verbatim choice.
 if [ "$upgrade" -eq 1 ]; then
 	if [ -n "$opt_config" ] || [ "$render_flags_set" -eq 1 ]; then
-		die "--upgrade keeps the existing configuration: it cannot be combined with --config or the configuration flags. Edit /etc/fleetview/agent.yaml to change it, or run the installer again without --upgrade"
+		usage_error "--upgrade keeps the existing configuration: it cannot be combined with --config or the configuration flags. Edit /etc/fleetview/agent.yaml to change it, or run the installer again without --upgrade"
 	fi
 elif [ -n "$opt_config" ]; then
 	if [ "$render_flags_set" -eq 1 ]; then
-		die "pass either --config PATH or the configuration flags, not both"
+		usage_error "pass either --config PATH or the configuration flags, not both"
 	fi
-	if [ ! -f "$opt_config" ]; then
-		die "--config $opt_config is not a readable regular file"
+	if [ ! -f "$opt_config" ] || [ ! -r "$opt_config" ]; then
+		usage_error "--config $opt_config is not a readable regular file"
 	fi
 else
 	if [ -z "$opt_backend_url" ] || [ -z "$opt_host_id" ]; then
-		die "a fresh install needs either --config PATH or both --backend-url URL and --host-id ID (see --help)"
+		usage_error "a fresh install needs either --config PATH or both --backend-url URL and --host-id ID (see --help)"
 	fi
+fi
+
+# The binary is checked with the other flag values, after the required options
+# are known to be present: a mistyped --binary is then reported as the bad
+# command it is, before any precondition of this host is examined.
+if [ ! -f "$opt_binary" ]; then
+	usage_error "the agent binary $opt_binary is not there: pass --binary PATH"
 fi
 
 # Defaults the rendered file carries explicitly, so it names the paths the
@@ -479,15 +599,19 @@ token_path=${opt_token_file:-/etc/fleetview/agent.token}
 state_path=${opt_state_dir:-/var/lib/fleetview}
 
 # With --config the file is copied verbatim and never decoded here, but the
-# state directory the installer creates has to be the one the file names: read
-# its top-level state_dir line when there is one and it is a plain absolute path,
-# and fall back to the documented default otherwise.
-if [ -z "$opt_state_dir" ] && [ -n "$opt_config" ]; then
-	configured_state_dir=$(
-		grep -m1 '^state_dir:' "$opt_config" |
-			sed -e 's/^state_dir:[[:space:]]*//' -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' \
+# state directory the installer creates and the token file its start-up check
+# looks for have to be the ones the file names: read the top-level state_dir and
+# token_file lines, and fall back to the documented defaults otherwise.
+configured_path() {
+	if [ -n "$opt_config" ]; then
+		grep -m1 "^$1:" "$opt_config" 2>/dev/null |
+			sed -e "s/^$1:[[:space:]]*//" -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' \
 				-e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
-	)
+	fi
+}
+
+if [ -z "$opt_state_dir" ] && [ -n "$opt_config" ]; then
+	configured_state_dir=$(configured_path state_dir)
 	case "$configured_state_dir" in
 	/*)
 		case "$configured_state_dir" in
@@ -497,25 +621,44 @@ if [ -z "$opt_state_dir" ] && [ -n "$opt_config" ]; then
 		;;
 	esac
 fi
+if [ -z "$opt_token_file" ] && [ -n "$opt_config" ]; then
+	configured_token_file=$(configured_path token_file)
+	case "$configured_token_file" in
+	/*)
+		case "$configured_token_file" in
+		*' '*) ;;
+		*) token_path=$configured_token_file ;;
+		esac
+		;;
+	esac
+fi
 
 if [ "$upgrade" -eq 0 ] && [ -z "$opt_config" ]; then
 	deny_unsafe "--backend-url" "$opt_backend_url"
 	case "$opt_backend_url" in
 	http://* | https://*) ;;
-	*) die "--backend-url must be an absolute http:// or https:// URL, got '$opt_backend_url'" ;;
+	*) usage_error "--backend-url must be an absolute http:// or https:// URL, got '$opt_backend_url'" ;;
 	esac
 	case "$opt_backend_url" in
-	*' '*) die "--backend-url must not contain whitespace" ;;
+	*' '*) usage_error "--backend-url must not contain whitespace" ;;
 	esac
-	deny_unsafe "--host-id" "$opt_host_id"
-	case "$opt_host_id" in
-	*' '*) die "--host-id must not contain whitespace" ;;
+	# The agent refuses a URL that carries credentials, because a URL error
+	# would otherwise print them into the journal; refuse one here rather than
+	# install a configuration the agent exits on at startup.
+	url_authority=${opt_backend_url#*://}
+	case "$url_authority" in
+	*/*) url_authority=${url_authority%%/*} ;;
 	esac
+	case "$url_authority" in
+	'') usage_error "--backend-url must include a host, got '$opt_backend_url'" ;;
+	*@*) usage_error "--backend-url must not carry credentials" ;;
+	esac
+	ulid_value "--host-id" "$opt_host_id"
 
 	abs_path_value "--token-file" "$token_path"
 	abs_path_value "--state-dir" "$state_path"
-	[ -z "$opt_report_interval" ] || duration_value "--report-interval" "$opt_report_interval"
-	[ -z "$opt_spool_max_bytes" ] || positive_int_value "--spool-max-bytes" "$opt_spool_max_bytes"
+	[ -z "$opt_report_interval" ] || report_interval_value "--report-interval" "$opt_report_interval"
+	[ -z "$opt_spool_max_bytes" ] || spool_max_bytes_value "--spool-max-bytes" "$opt_spool_max_bytes"
 	[ -z "$opt_docker_socket" ] || abs_path_value "--docker-socket" "$opt_docker_socket"
 	[ -z "$opt_shell" ] || abs_path_value "--shell" "$opt_shell"
 	[ -z "$opt_idle_timeout" ] || duration_value "--idle-timeout" "$opt_idle_timeout"
@@ -523,24 +666,6 @@ if [ "$upgrade" -eq 0 ] && [ -z "$opt_config" ]; then
 	[ -z "$opt_registry_allowlist" ] || registry_list_value "--registry-allowlist" "$opt_registry_allowlist"
 	[ -z "$opt_image_allowlist" ] || image_list_value "--image-allowlist" "$opt_image_allowlist"
 	[ -z "$opt_container_label_filter" ] || deny_unsafe "--container-label-filter" "$opt_container_label_filter"
-fi
-
-# Host preconditions. A staged install touches nothing on this host beyond the
-# staging tree, so it needs neither root nor systemd.
-if [ -z "$DESTDIR" ]; then
-	if [ "$(id -u)" -ne 0 ]; then
-		die "must be run as root to install on this host (set DESTDIR=<dir> to stage into a directory instead)"
-	fi
-	if [ "$no_unit" -eq 0 ] && [ "$no_start" -eq 0 ] && ! command -v systemctl >/dev/null 2>&1; then
-		die "systemctl was not found, so this host has no systemd to install the unit with. Pass --no-unit to install the binary and configuration alone and supervise the agent yourself (the container image runs tini), or --no-start to write the unit without touching systemd"
-	fi
-fi
-
-if [ "$no_unit" -eq 0 ] && [ ! -f "$unit_src" ]; then
-	die "the unit file $unit_src is missing: keep fleetview-agent.service beside install.sh (it is at the root of the release tarball), or pass --no-unit"
-fi
-if [ ! -f "$opt_binary" ]; then
-	die "the agent binary $opt_binary is not there: pass --binary PATH"
 fi
 
 ETC_DIR="$DESTDIR/etc/fleetview"
@@ -553,9 +678,37 @@ UNIT_DIR="$DESTDIR/etc/systemd/system"
 UNIT_PATH="$UNIT_DIR/fleetview-agent.service"
 
 # --upgrade keeps the configuration it finds, so it needs one: refusing here,
-# before anything is created, leaves a host without an installation untouched.
+# before anything is created and before any other precondition of this host is
+# examined, leaves a host without an installation untouched and tells the
+# operator what to do instead of what this host lacks.
 if [ "$upgrade" -eq 1 ] && [ ! -f "$CONFIG_FILE" ]; then
 	die "--upgrade expects an existing $CONFIG_FILE to keep: run the installer without --upgrade first"
+fi
+
+# Host preconditions. A staged install touches nothing on this host beyond the
+# staging tree, so it needs neither root nor systemd.
+if [ -z "$DESTDIR" ]; then
+	if [ "$(id -u)" -ne 0 ]; then
+		die "must be run as root to install on this host (set DESTDIR=<dir> to stage into a directory instead)"
+	fi
+	if [ "$no_unit" -eq 0 ] && [ "$no_start" -eq 0 ]; then
+		if ! command -v systemctl >/dev/null 2>&1; then
+			die "systemctl was not found, so this host has no systemd to install the unit with. Pass --no-unit to install the binary and configuration alone and supervise the agent yourself (the container image runs tini), or --no-start to write the unit without touching systemd"
+		fi
+		# A container can carry the systemctl binary with no booted systemd
+		# behind it: is-system-running answers 'offline' there, and daemon-reload,
+		# enable and start would each fail with their own error instead of naming
+		# the actual problem.
+		case "$(systemctl is-system-running 2>/dev/null || true)" in
+		offline | '')
+			die "systemd is not running on this host (systemctl is-system-running reports 'offline'), so no unit can be enabled or started. Pass --no-unit to install the binary and configuration alone, or --no-start to write the unit without touching systemd"
+			;;
+		esac
+	fi
+fi
+
+if [ "$no_unit" -eq 0 ] && [ ! -f "$unit_src" ]; then
+	die "the unit file $unit_src is missing: keep fleetview-agent.service beside install.sh (it is at the root of the release tarball), or pass --no-unit"
 fi
 
 # Temporary files are removed on every failure path.
@@ -759,7 +912,7 @@ fi
 # ---------------------------------------------------------------------------
 
 if [ "$no_unit" -eq 1 ]; then
-	say "--no-unit: the systemd unit was not installed"
+	say "the systemd unit was not installed (--no-unit)"
 else
 	(
 		umask 022
@@ -792,6 +945,31 @@ else
 		systemctl start fleetview-agent.service
 		say "started fleetview-agent.service"
 	fi
+	# The first start is the only place an unusable configuration, an unreadable
+	# token or a refused control plane shows up, so an automated install must not
+	# report success over a unit that never came up. A Restart=always unit whose
+	# process exited is 'activating', not 'active', and the one-second wait
+	# before the first poll keeps a process that dies on exec from being read as
+	# freshly started.
+	waited=0
+	unit_active=0
+	while [ "$waited" -lt 5 ]; do
+		sleep 1
+		waited=$((waited + 1))
+		if systemctl is-active --quiet fleetview-agent.service; then
+			unit_active=1
+			break
+		fi
+	done
+	if [ "$unit_active" -eq 0 ]; then
+		if [ -e "$TOKEN_HOST_PATH" ]; then
+			die "fleetview-agent.service did not come up; read its first lines with 'journalctl -u fleetview-agent -n 20' and correct what they name, then 'systemctl restart fleetview-agent'"
+		fi
+		# Without a token the agent exits on purpose and systemd retries every
+		# five seconds, which is the documented two-step install: install, then
+		# write the token. It is not a failure of the install itself.
+		say "warning: fleetview-agent.service is not active because $token_path does not exist yet; the unit keeps restarting every five seconds until this host's one-time token is written into it (mode 0600, owned by fleetview)"
+	fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -800,4 +978,15 @@ fi
 
 if [ "$upgrade" -eq 0 ] && [ -z "$opt_config" ] && [ ! -e "$TOKEN_HOST_PATH" ]; then
 	say "note: $token_path does not exist yet. Write this host's one-time agent token into it (mode 0600, owned by fleetview) before the agent can authenticate; install.sh never creates, reads or prints the token"
+fi
+
+if [ -z "$DESTDIR" ]; then
+	if [ "$no_unit" -eq 1 ]; then
+		say "next: supervise the agent yourself, or run it in the foreground with '$BIN_PATH --config $CONFIG_FILE'"
+	else
+		say "next: the host appears up in the dashboard within one report interval of its first report (30s unless report_interval says otherwise); follow the agent with 'journalctl -u fleetview-agent -f'"
+	fi
+	if [ "$upgrade" -eq 0 ]; then
+		say "next: running this installer again with --upgrade replaces the binary and the unit alone, keeping $CONFIG_FILE, the token file and the state directory"
+	fi
 fi

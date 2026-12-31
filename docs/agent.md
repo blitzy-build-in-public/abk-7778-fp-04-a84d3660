@@ -75,7 +75,10 @@ than as an empty credential.
 An install that ends at the last line of `install.sh` (without `--no-start`, `--no-unit` or
 `DESTDIR`) has already reloaded systemd, enabled the unit and started it. On a host whose
 token file is not written yet that unit fails and restarts every five seconds until the token
-is in place; the log line to look for is `the agent token could not be read`.
+is in place; the log line to look for is `the agent token could not be read`. The installer
+watches the unit for five seconds after starting it: while the token file is still absent it
+reports that state as a warning and exits 0, and once the token file exists a unit that did
+not come up is a failure that names `journalctl -u fleetview-agent -n 20`.
 
 ### Installer options
 
@@ -85,13 +88,13 @@ same state. `install.sh --help` prints the same list.
 | Option | Effect |
 | --- | --- |
 | `--binary PATH` | The agent binary to install. Defaults to `./fleetview-agent` when it exists in the current directory, otherwise the `fleetview-agent` beside the script, which is where the release tarball keeps it |
-| `--config PATH` | Install `PATH` verbatim as `/etc/fleetview/agent.yaml`. The agent validates it at startup. Cannot be combined with the configuration flags |
+| `--config PATH` | Install `PATH` verbatim as `/etc/fleetview/agent.yaml`. The agent validates it at startup. Cannot be combined with the configuration flags. `--config-file PATH` is a synonym |
 | `--backend-url URL` | `backend_url`: absolute `http://` or `https://` URL of the control plane. Required without `--config` |
-| `--host-id ID` | `host_id`: the host's ULID. Required without `--config` |
+| `--host-id ID` | `host_id`: the host's ULID, 26 characters of `0-9` and `A-Z` without `I`, `L`, `O` and `U` — the form the `hosts` table enforces. Required without `--config` |
 | `--token-file PATH` | `token_file` (default `/etc/fleetview/agent.token`) |
 | `--state-dir PATH` | `state_dir` (default `/var/lib/fleetview`). The directory is created, owned by `fleetview`, mode 0750 |
-| `--report-interval D` | `report_interval` as a Go duration (default `30s`; the agent accepts 5s to 300s) |
-| `--spool-max-bytes N` | `spool_max_bytes` (default `67108864`, 64 MiB; the agent accepts 1 MiB to 1 GiB) |
+| `--report-interval D` | `report_interval` as a Go duration between `5s` and `300s` (default `30s`). The range the agent enforces is checked here, so a value it would refuse at startup is refused before anything is written |
+| `--spool-max-bytes N` | `spool_max_bytes` between `1048576` (1 MiB) and `1073741824` (1 GiB) (default `67108864`, 64 MiB) |
 | `--docker-socket PATH` | `docker.socket_path` (default `/var/run/docker.sock`) |
 | `--registry-allowlist CSV` | `docker.registry_allowlist` as bare registry hosts (default `docker.io`). No scheme, no path, no port |
 | `--image-allowlist CSV` | `docker.image_allowlist` as regular expressions (default empty: any reference an allowed registry serves). A regex containing a comma has to be added to `agent.yaml` by hand |
@@ -99,10 +102,15 @@ same state. `install.sh --help` prints the same list.
 | `--shell PATH` | `pty.shell` (default `/bin/sh`) |
 | `--idle-timeout D` | `pty.idle_timeout` as a Go duration (default `15m`) |
 | `--max-sessions N` | `pty.max_sessions` (default `2`) |
-| `--no-unit` | Do not install the systemd unit. An already installed unit is left untouched |
+| `--no-unit` | Do not install the systemd unit. An already installed unit is left untouched. `--no-systemd` is a synonym |
 | `--no-start` | Install the unit but do not reload systemd, enable it or start it |
 | `--upgrade` | Replace the binary and unit and restart the unit, keeping configuration, token and state; see `## Upgrading` |
 | `-h`, `--help` | Print the usage block and exit |
+
+Exit status is 0 when the agent is installed, 1 when a precondition of this host is not met
+(not root, no systemd to install the unit with, the unit file missing from the tarball,
+`--upgrade` with nothing installed yet, a unit that did not come up) and 2 when an option or a
+value for one is refused.
 
 `DESTDIR=<dir>` is an environment variable rather than a flag: it stages every written path
 under `<dir>`, creates no user or group, applies no ownership and never calls `systemctl`. It

@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Fleetview simulated managed host — container entrypoint (plan 0.8.2, 0.10.1).
 #
 # One image serves all three simulated hosts, so this script is what turns a
@@ -88,17 +88,23 @@
 #                  <service>` (plan 0.4.3) acts inside this host's own project on
 #                  the shared daemon instead of colliding with another host's.
 #
-# Signals. SIGTERM and SIGINT are trapped and forwarded to the agent and to
-# every service; the script then reaps them and exits 0, so `docker stop` is
-# clean and the agent receives the SIGTERM it drains on. If the agent exits on
-# its own, the script stops the rest and exits with the agent's status, which is
-# what makes the compose restart policy bring the container back. Either way the
-# seeded workload container is stopped and removed from the outer daemon on the
-# way out, by its exact name: `docker compose down` removes only the compose
-# project's own containers, and the seeded one sits outside every project on the
-# shared daemon.
+# Supervision and signals. Every child started here — nginx, redis-server,
+# loggen.sh, the rotation loop, the edge loop and the agent — is watched: the
+# supervisor blocks in `wait -n`, so any one of them exiting ends the container
+# with that child's status, logged as `child <name> exited status=<n>`. A dead
+# service therefore surfaces as a stopped host rather than a host that keeps
+# reporting after losing what it serves; nothing is restarted on purpose,
+# because an acceptance check that kills a service has to watch the host go
+# down. SIGTERM and SIGINT take the graceful path: SIGTERM to the agent first and
+# up to 10 s for the drain it performs on that signal (plan 0.4.2), then SIGTERM
+# to everything else with 5 s, then SIGKILL, then the seeded workload container
+# is removed from the outer daemon by its exact name — `docker compose down`
+# removes only the compose project's own containers, and the seeded one sits
+# outside every project on the shared daemon. That bounded sequence is what the
+# compose service's `stop_grace_period` has to cover; on the common path every
+# child answers within about a second.
 
-set -eu
+set -euo pipefail
 umask 022
 
 SIMHOST_DIR=/opt/fleetview/simhost
@@ -134,18 +140,33 @@ REDIS_PORT=6379
 EDGE_SOURCE_HOST=sim-host-a
 EDGE_TARGET_HOST=sim-host-b
 EDGE_TARGET_PORT=8080
-# How long a listener may take to appear before the container gives up, and how
-# long a stopped child may take to exit before it is killed.
+# How long a listener may take to appear before the container gives up.
 READY_ATTEMPTS=20
-REAP_ATTEMPTS=10
+# Bounded stops, in seconds. The agent gets the drain its own SIGTERM path
+# needs (plan 0.4.2: up to 10 s), and every other child the shorter window its
+# handler needs: loggen.sh finishes the line it is writing within one interval,
+# nginx and redis-server exit on SIGTERM, and the two loops kill the sleep they
+# are in when their trap fires.
+AGENT_DRAIN_SECONDS=10
+CHILD_STOP_SECONDS=5
+# How long the seed volume may take to carry this host's two files. compose
+# orders the seed job before every simulated host, so they are there on the
+# first look; the bound covers a container started by hand against a seed job
+# that is still running.
+TOKEN_WAIT_SECONDS="${SIM_TOKEN_WAIT:-60}"
 
 HOST_NAME=""
 HOST_ID=""
 TOKEN=""
 workload_container=""
 agent_pid=""
-child_pids=""
 shutdown_requested=0
+shutdown_done=0
+# The supervised children in parallel arrays: their names for the log lines and
+# their pids for the signals. The agent is kept out of them because it is
+# stopped first and its exit status is what the container reports.
+child_names=()
+child_pids=()
 
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { printf '%s [%s] entrypoint: %s\n' "$(stamp)" "${HOST_NAME:-unset}" "$*"; }
@@ -165,46 +186,22 @@ resolve_identity() {
   HOST_NAME=$FLEETVIEW_HOST_NAME
 
   # The name reaches a file name under /seed, a Docker label value and a sed
-  # substitution below, so it is restricted to plain host-name characters.
+  # substitution below, so it is held to the host-name shape control plane names
+  # use (plan 0.7.2: 1 to 64 characters of [a-z0-9-]) and nothing else.
   case "$HOST_NAME" in
-  *[!A-Za-z0-9._-]*)
-    die "FLEETVIEW_HOST_NAME '$HOST_NAME' is not a plain host name: letters, digits, '.', '_' and '-' only"
+  '' | *[!a-z0-9-]* | -*)
+    die "FLEETVIEW_HOST_NAME '$HOST_NAME' is not a plain host name: lower-case letters, digits and '-' only, starting with a letter or digit"
     ;;
   esac
+  if [ "${#HOST_NAME}" -gt 64 ]; then
+    die "FLEETVIEW_HOST_NAME '$HOST_NAME' is longer than the 64 characters a host name may take"
+  fi
 
-  host_id_file="$SEED_DIR/$HOST_NAME.host_id"
-  token_source="$SEED_DIR/$HOST_NAME.token"
-  [ -r "$host_id_file" ] ||
-    die "the seed volume has no readable host id at $host_id_file. The seed job writes /seed/<host-name>.host_id and /seed/<host-name>.token, and a simulated host starts only after that job exits successfully."
-  [ -r "$token_source" ] ||
-    die "the seed volume has no readable agent token at $token_source. The seed job writes /seed/<host-name>.host_id and /seed/<host-name>.token, and a simulated host starts only after that job exits successfully."
-
-  # Both files hold one line. The trailing newline `cat` strips is not part of
-  # either value, and the character classes reject anything a placeholder or a
-  # truncated file could leave behind: the host id is a ULID (digits and
-  # letters) and the token is opaque base64/URL-safe text.
-  HOST_ID=$(cat "$host_id_file")
-  case "$HOST_ID" in
-  '' | *[!0-9A-Za-z]*)
-    die "the host id in $host_id_file is not a ULID: it must be the one-line host id the seed job wrote"
+  case "$TOKEN_WAIT_SECONDS" in
+  '' | *[!0-9]*)
+    die "SIM_TOKEN_WAIT must be a whole number of seconds, got '$TOKEN_WAIT_SECONDS'"
     ;;
   esac
-
-  # The name of the workload container this host seeds on the outer daemon: the
-  # host's name plus the first 12 characters of its ULID. The ULID is issued per
-  # seeded stack, so this host's container stays apart from the same-named host
-  # of any other stack sharing the daemon, and a restart of this container finds
-  # the container it seeded before rather than creating a second.
-  workload_container="fleetview-workload-$HOST_NAME-$(printf '%.12s' "$HOST_ID")"
-
-  TOKEN=$(cat "$token_source")
-  case "$TOKEN" in
-  '' | *[!A-Za-z0-9+/=_.-]*)
-    die "the agent token in $token_source is empty or holds characters outside the token alphabet; the value itself is never printed"
-    ;;
-  esac
-  # The value is not needed again: install_token copies the file verbatim.
-  unset TOKEN
 
   # The control plane's row ids for this host. The agent tags every log batch
   # with log_sources.id and matches a deploy request against
@@ -213,7 +210,8 @@ resolve_identity() {
   # be derived from the image. The mapping is the seed's insertion order: hosts
   # in sim-host-a, sim-host-b, sim-host-c order, each host's two log sources
   # (app then access) and one deployment target. A name outside this table has
-  # no ids to render, so it stops here rather than running with another host's.
+  # no ids to render, so it stops here — before waiting on a seed volume that
+  # will never carry it — rather than running with another host's ids.
   case "$HOST_NAME" in
   sim-host-a)
     log_source_app_id=1
@@ -234,6 +232,66 @@ resolve_identity() {
     die "no control-plane row ids are recorded for host '$HOST_NAME'. deploy/simhost/entrypoint.sh maps each seeded host name to its log_sources.id and deployment_targets.id rows; add the host's ids there."
     ;;
   esac
+
+  host_id_file="$SEED_DIR/$HOST_NAME.host_id"
+  token_source="$SEED_DIR/$HOST_NAME.token"
+
+  # Both files are written by the seed job, which compose orders before this
+  # container. The wait is bounded and only ever entered when one of them is
+  # still missing, so a run against a finished seed costs no time and a run
+  # started by hand gets a diagnosable log line instead of an instant exit.
+  waited=0
+  while [ ! -r "$host_id_file" ] || [ ! -r "$token_source" ]; do
+    if [ "$waited" -ge "$TOKEN_WAIT_SECONDS" ]; then
+      break
+    fi
+    if [ "$waited" -eq 0 ]; then
+      log "waiting up to ${TOKEN_WAIT_SECONDS}s for the seed volume at $SEED_DIR to carry $HOST_NAME.host_id and $HOST_NAME.token"
+    fi
+    waited=$((waited + 1))
+    sleep 1
+  done
+
+  [ -r "$host_id_file" ] ||
+    die "the seed volume has no readable host id at $host_id_file after ${TOKEN_WAIT_SECONDS}s. The seed job writes $SEED_DIR/<host-name>.host_id and $SEED_DIR/<host-name>.token, and a simulated host starts only after that job exits successfully."
+  [ -r "$token_source" ] ||
+    die "the seed volume has no readable agent token at $token_source after ${TOKEN_WAIT_SECONDS}s. The seed job writes $SEED_DIR/<host-name>.host_id and $SEED_DIR/<host-name>.token, and a simulated host starts only after that job exits successfully."
+
+  # Both files hold one line. The trailing newline `cat` strips is not part of
+  # either value, and the character classes reject anything a placeholder or a
+  # truncated file could leave behind: the host id is a ULID (digits and
+  # letters) and the token is opaque base64/URL-safe text. The id goes into a
+  # sed substitution and the container name below, the token into no log line
+  # and no command line, so the token is only ever checked, never echoed.
+  HOST_ID=$(cat "$host_id_file")
+  case "$HOST_ID" in
+  '' | *[!0-9A-Za-z]*)
+    die "the host id in $host_id_file is not a ULID: it must be the one-line host id the seed job wrote"
+    ;;
+  esac
+  if [ "${#HOST_ID}" -lt 8 ] || [ "${#HOST_ID}" -gt 64 ]; then
+    die "the host id in $host_id_file is ${#HOST_ID} characters long; a ULID of the shape the seed job writes is 8 to 64 characters of digits and letters"
+  fi
+
+  # The name of the workload container this host seeds on the outer daemon: the
+  # host's name plus the first 12 characters of its ULID. The ULID is issued per
+  # seeded stack, so this host's container stays apart from the same-named host
+  # of any other stack sharing the daemon, and a restart of this container finds
+  # the container it seeded before rather than creating a second.
+  workload_container="fleetview-workload-$HOST_NAME-$(printf '%.12s' "$HOST_ID")"
+
+  TOKEN=$(cat "$token_source")
+  case "$TOKEN" in
+  '' | *[!A-Za-z0-9+/=_.-]*)
+    die "the agent token in $token_source is empty or holds characters outside the token alphabet; the value itself is never printed"
+    ;;
+  esac
+  if [ "${#TOKEN}" -lt 16 ]; then
+    die "the agent token in $token_source is shorter than the 16 characters a seeded token has; the value itself is never printed"
+  fi
+  # The value is not needed again: install_token copies the file verbatim, so
+  # the token never appears in a log line or in any child's argv.
+  unset TOKEN
 }
 
 # ---------------------------------------------------------------------------
@@ -342,13 +400,17 @@ grant_docker_socket_access() {
 # The host's services
 # ---------------------------------------------------------------------------
 
-# start_service launches "$@" in the background and records its pid as one of
-# the children the signal handler forwards to.
+# start_service launches "$@" in the background and records its name and pid as
+# one of the supervised children, so the supervisor can report which one exited
+# and the shutdown path can signal it. The name is kept beside the pid because
+# `wait -n` reports only the pid that ended.
 start_service() {
+  local service_name=$1 service_pid
   "$@" &
-  started_pid=$!
-  child_pids="$child_pids $started_pid"
-  log "started $1 (pid $started_pid)"
+  service_pid=$!
+  child_names+=("$service_name")
+  child_pids+=("$service_pid")
+  log "started $service_name (pid $service_pid)"
 }
 
 # wait_for_listener blocks until a TCP port has a listener, so the agent's first
@@ -364,7 +426,7 @@ wait_for_listener() {
     if [ "$shutdown_requested" -eq 1 ]; then
       return 0
     fi
-    if ss -ltnH "sport = :$waiting_port" 2>/dev/null | grep -q .; then
+    if [ -n "$(ss -ltnH "sport = :$waiting_port" 2>/dev/null || true)" ]; then
       log "$waiting_what is listening on TCP port $waiting_port"
       return 0
     fi
@@ -406,9 +468,17 @@ start_loggen() {
 # sets no schedule of its own: logrotate is run with -f so the cycle happens at a
 # moment the test controls. A non-zero exit is logged and the loop continues, so
 # one unlucky tick can never stop the rotation for the life of the container.
+# The sleep is a child of this subshell rather than a foreground command, so the
+# loop's TERM trap stops it at once instead of leaving an orphan asleep for the
+# rest of the minute.
 logrotate_loop() {
+  local sleeper=""
+  trap 'if [ -n "$sleeper" ]; then kill "$sleeper" 2>/dev/null || true; fi; exit 0' TERM INT
   while :; do
-    sleep 60
+    sleep 60 &
+    sleeper=$!
+    wait "$sleeper" || true
+    sleeper=""
     if [ "$shutdown_requested" -eq 1 ]; then
       return 0
     fi
@@ -418,34 +488,67 @@ logrotate_loop() {
   done
 }
 
+# Where one connection attempt's stderr lands, so the loop can report why the
+# edge went down without blocking in a command substitution while the socket is
+# still open.
+EDGE_ERROR_FILE=/tmp/fleetview-edge-holder.err
+
+# One attempt at the edge: connect, send one keep-alive request, then read until
+# the peer closes the socket. The request goes out once per connection rather
+# than every 30 s, because a reconnect each cycle could line up with the agent's
+# 30-second sample and leave the edge missing at the moment it is read; nginx's
+# keepalive_timeout (an hour, deploy/simhost/nginx.conf) is what keeps the
+# socket established with one request. The text is single-quoted on purpose: its
+# $1 and $2 are the arguments the inner bash is given, not this script's.
+# shellcheck disable=SC2016
+EDGE_HOLDER_SCRIPT='
+  exec 3<>"/dev/tcp/$1/$2" || exit 1
+  printf "GET /health HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n" "$1" >&3 || exit 1
+  while IFS= read -r _line <&3; do :; done
+'
+
 # edge_holder keeps one TCP connection from sim-host-a to sim-host-b:8080 open,
 # which is the inter-host edge fixtures/topology-expected.json expects. One
 # attempt runs at a time and blocks while the connection lives, so the edge
-# carries a single established connection; when nginx closes it (its
-# keepalive_timeout is an hour) or the peer goes away, the next attempt
-# re-opens it. The connection is made by bash's /dev/tcp, which is the only
-# socket client the image carries beyond curl, and curl would drop the
-# connection as soon as it had read a response.
+# carries a single established connection; when nginx closes it or the peer goes
+# away, the next attempt reopens it within about a second. The connection is
+# made by bash's /dev/tcp, the only socket client the image carries that holds
+# the socket open — curl closes it as soon as it has read a response.
+#
+# This exists solely to produce the fixture's one edge: the topology snapshot
+# reads it from the host's own connection table, and no product code is aware of
+# it. The holder runs as a child of this subshell so the TERM trap stops the
+# socket, not just the loop around it.
 edge_holder() {
   log "holding the inter-host edge $EDGE_SOURCE_HOST -> $EDGE_TARGET_HOST:$EDGE_TARGET_PORT"
-  reported_failure=0
+  local holder_pid="" sleeper_pid="" reported_failure=0 status reason
+  trap 'if [ -n "$holder_pid" ]; then kill "$holder_pid" 2>/dev/null || true; fi
+    if [ -n "$sleeper_pid" ]; then kill "$sleeper_pid" 2>/dev/null || true; fi
+    rm -f "$EDGE_ERROR_FILE"
+    exit 0' TERM INT
   while :; do
-    if failure=$(bash -c '
-      exec 3<>"/dev/tcp/$1/$2" || exit 1
-      printf "GET /health HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n" "$1" >&3 || exit 1
-      while IFS= read -r _line <&3; do :; done
-    ' fleetview-edge-holder "$EDGE_TARGET_HOST" "$EDGE_TARGET_PORT" 2>&1); then
-      # The connection was established and has now been closed by the peer:
-      # the next attempt re-opens it immediately.
-      reported_failure=0
-    elif [ "$reported_failure" -eq 0 ]; then
-      log "the held connection to $EDGE_TARGET_HOST:$EDGE_TARGET_PORT is down ($failure); retrying every 5 seconds"
-      reported_failure=1
-    fi
+    bash -c "$EDGE_HOLDER_SCRIPT" fleetview-edge-holder \
+      "$EDGE_TARGET_HOST" "$EDGE_TARGET_PORT" 2>"$EDGE_ERROR_FILE" &
+    holder_pid=$!
+    if wait "$holder_pid"; then status=0; else status=$?; fi
+    holder_pid=""
     if [ "$shutdown_requested" -eq 1 ]; then
       return 0
     fi
-    sleep 5
+    if [ "$status" -eq 0 ]; then
+      # The peer closed a connection that had been established: reopen it.
+      reported_failure=0
+    elif [ "$reported_failure" -eq 0 ]; then
+      # The state change is logged once per transition, not once per retry, so a
+      # peer that stays away does not fill the log.
+      reason=$(tr '\n' ' ' <"$EDGE_ERROR_FILE" 2>/dev/null || true)
+      log "the held connection to $EDGE_TARGET_HOST:$EDGE_TARGET_PORT is down (${reason:-no reason reported}); retrying every second"
+      reported_failure=1
+    fi
+    sleep 1 &
+    sleeper_pid=$!
+    wait "$sleeper_pid" || true
+    sleeper_pid=""
   done
 }
 
@@ -501,26 +604,25 @@ seed_workload_container() {
   return 0
 }
 
-# remove_workload_container stops and removes this host's seeded container by its
-# exact name: `docker compose down` removes only the compose project's own
-# containers, and the seeded one is the host's own to clean up on the shared
-# daemon. The exact name is the only match used, so a container another host or
-# another stack seeded is never touched, and nothing is pruned. Every failure is
-# logged and swallowed: the host is already on its way down.
+# remove_workload_container removes this host's seeded container by its exact
+# name: `docker compose down` removes only the compose project's own containers,
+# and the seeded one is the host's own to clean up on the shared daemon. One
+# `docker rm --force` is a single round trip and so fits the shutdown budget,
+# where a stop followed by a remove could spend two timeouts; the exact name is
+# the only match used, so a container another host or another stack seeded is
+# never touched, and nothing is pruned. Every failure is logged and swallowed:
+# the host is already on its way down.
 remove_workload_container() {
   if [ -z "$workload_container" ] || [ ! -S "$DOCKER_SOCKET" ]; then
     return 0
   fi
+  # An inspect first keeps a host that never seeded a container from logging a
+  # failure on every stop; the daemon answers it locally in milliseconds.
   if ! timeout "$DOCKER_CLEANUP_TIMEOUT" docker container inspect "$workload_container" >/dev/null 2>&1; then
     return 0
   fi
-  if timeout "$DOCKER_CLEANUP_TIMEOUT" docker stop --time 3 "$workload_container" >/dev/null 2>&1 &&
-    timeout "$DOCKER_CLEANUP_TIMEOUT" docker rm "$workload_container" >/dev/null 2>&1; then
-    log "stopped and removed the seeded workload container $workload_container"
-    return 0
-  fi
   if timeout "$DOCKER_CLEANUP_TIMEOUT" docker rm --force "$workload_container" >/dev/null 2>&1; then
-    log "removed the seeded workload container $workload_container with a forced stop"
+    log "removed the seeded workload container $workload_container"
     return 0
   fi
   log "could not remove the seeded workload container $workload_container; it stays on the shared daemon"
@@ -554,28 +656,86 @@ start_agent() {
 # Signals
 # ---------------------------------------------------------------------------
 
+# on_signal only records the request: the supervisor is blocked in `wait -n`,
+# which bash interrupts the moment a trapped signal lands, so the shutdown path
+# runs immediately and does the signalling itself. Stopping the children from
+# inside the trap would re-enter the trap on a second signal and would have to
+# be repeated in every path that leaves main.
 on_signal() {
-  shutdown_requested=1
-  log "received SIG$1: forwarding it to the agent and the services"
-  if [ -n "$agent_pid" ]; then
-    kill -s TERM "$agent_pid" 2>/dev/null || true
+  if [ "$shutdown_requested" -eq 0 ]; then
+    log "received SIG$1: stopping the agent first, then the host's services"
   fi
-  stop_children
+  shutdown_requested=1
 }
 
-stop_children() {
-  for pid in $child_pids; do
-    kill -s TERM "$pid" 2>/dev/null || true
+# name_of_pid maps a supervised pid back to the name it was started under, for
+# the line that reports its exit. `wait -n` reports only the pid.
+name_of_pid() {
+  local target=$1 i
+  for i in "${!child_pids[@]}"; do
+    if [ "${child_pids[$i]}" = "$target" ]; then
+      printf '%s' "${child_names[$i]}"
+      return 0
+    fi
   done
+  printf '%s' "an untracked child"
 }
 
-# reap_children waits a bounded time for the children to exit after SIGTERM and
-# kills whatever is left, so `docker stop` finishes inside its grace period.
-reap_children() {
-  waited=0
-  while [ "$waited" -lt "$REAP_ATTEMPTS" ]; do
+# wait_for_exit waits up to $2 seconds for pid $1 to exit, four times a second so
+# a prompt exit is noticed at once. It fails only when the process is still alive
+# at the deadline. bash reaps its own background children as they exit, so
+# `kill -0` stops succeeding as soon as the child is gone.
+wait_for_exit() {
+  local pid=$1 deadline=$2 waited=0
+  while [ "$waited" -lt $((deadline * 4)) ]; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.25
+    waited=$((waited + 1))
+  done
+  ! kill -0 "$pid" 2>/dev/null
+}
+
+# stop_agent sends SIGTERM to the agent and gives it AGENT_DRAIN_SECONDS: the
+# agent's own SIGTERM path drains for up to 10 s (plan 0.4.2), and the report and
+# log batch it is in the middle of are what that time is for. The status it
+# exits with is logged, not returned: the caller decides what the container
+# itself exits with.
+stop_agent() {
+  local status=0
+  if [ -z "$agent_pid" ]; then
+    return 0
+  fi
+  if kill -0 "$agent_pid" 2>/dev/null; then
+    log "sending SIGTERM to the agent (pid $agent_pid) and waiting up to ${AGENT_DRAIN_SECONDS}s for it to drain"
+    kill -s TERM "$agent_pid" 2>/dev/null || true
+    if ! wait_for_exit "$agent_pid" "$AGENT_DRAIN_SECONDS"; then
+      log "the agent (pid $agent_pid) had not exited ${AGENT_DRAIN_SECONDS}s after SIGTERM; sending SIGKILL"
+      kill -s KILL "$agent_pid" 2>/dev/null || true
+    fi
+  fi
+  if wait "$agent_pid" 2>/dev/null; then status=0; else status=$?; fi
+  log "reaped child agent (pid $agent_pid) status=$status"
+  agent_pid=""
+  return 0
+}
+
+# stop_children sends SIGTERM to every service and loop, waits up to
+# CHILD_STOP_SECONDS for the set, KILLs whatever is left and reaps each one,
+# logging the status it exited with. loggen.sh stops at the end of the line it
+# is writing on its own trap, nginx and redis-server exit on SIGTERM, and the
+# two loops kill the sleep they are in when theirs fires.
+stop_children() {
+  local i pid status alive waited=0
+  for pid in "${child_pids[@]}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -s TERM "$pid" 2>/dev/null || true
+    fi
+  done
+  while [ "$waited" -lt $((CHILD_STOP_SECONDS * 4)) ]; do
     alive=0
-    for pid in $child_pids; do
+    for pid in "${child_pids[@]}"; do
       if kill -0 "$pid" 2>/dev/null; then
         alive=1
       fi
@@ -583,15 +743,93 @@ reap_children() {
     if [ "$alive" -eq 0 ]; then
       break
     fi
+    sleep 0.25
     waited=$((waited + 1))
-    sleep 1
   done
-  for pid in $child_pids; do
+  for i in "${!child_pids[@]}"; do
+    pid=${child_pids[$i]}
     if kill -0 "$pid" 2>/dev/null; then
-      log "child $pid did not exit after SIGTERM; sending SIGKILL"
+      log "child ${child_names[$i]} (pid $pid) ignored SIGTERM; sending SIGKILL"
       kill -s KILL "$pid" 2>/dev/null || true
     fi
-    wait "$pid" 2>/dev/null || true
+    if wait "$pid" 2>/dev/null; then status=0; else status=$?; fi
+    log "reaped child ${child_names[$i]} (pid $pid) status=$status"
+  done
+  child_names=()
+  child_pids=()
+}
+
+# shutdown is the one way out: the agent first with its drain, then the
+# services, then the seeded workload container, and the container exits with the
+# status the caller names. The whole path is bounded by AGENT_DRAIN_SECONDS plus
+# CHILD_STOP_SECONDS plus the cleanup's own timeout, which is the window the
+# compose service's stop_grace_period has to cover; the common path takes a
+# couple of seconds because every child answers promptly.
+shutdown() {
+  local want_status=${1:-0}
+  if [ "$shutdown_done" -eq 1 ]; then
+    return 0
+  fi
+  shutdown_done=1
+  stop_agent
+  stop_children
+  remove_workload_container
+  log "stopped with status $want_status"
+  exit "$want_status"
+}
+
+# on_exit stops whatever was started on any path that leaves main without going
+# through shutdown — a die during start-up, for instance — so a half-started
+# host never outlives the entrypoint. `exit` inside the trap re-enters it, so the
+# guard flag is what makes the second pass a no-op.
+on_exit() {
+  local status=$?
+  if [ "$shutdown_done" -eq 0 ]; then
+    shutdown_done=1
+    log "leaving with status $status before the host was fully started; stopping what was started"
+    stop_agent
+    stop_children
+    remove_workload_container
+  fi
+}
+
+# supervise blocks until a stop signal arrives or any supervised child dies.
+# `wait -n` returns as soon as one child terminates and reports both its pid and
+# its status, and the trap on SIGTERM/SIGINT makes bash interrupt it at once, so
+# no poll is needed to notice a signal.
+#
+# A child that exits on its own ends the container with a non-zero status — this
+# container's stand-in for systemd noticing a dead service. Nothing is restarted
+# on purpose: an acceptance check that kills a service has to see the host go
+# down, not a host that keeps reporting after losing what it serves.
+supervise() {
+  local done_pid status name
+  while :; do
+    if [ "$shutdown_requested" -eq 1 ]; then
+      return 0
+    fi
+    done_pid=""
+    if wait -n -p done_pid; then status=0; else status=$?; fi
+    if [ "$shutdown_requested" -eq 1 ]; then
+      return 0
+    fi
+    if [ -z "$done_pid" ]; then
+      # Nothing to attribute the return to: a `wait` that failed for a reason
+      # other than a child exiting must not spin here forever.
+      log "wait returned status=$status without naming a child; stopping the simulated host"
+      shutdown "$((status == 0 ? 1 : status))"
+    fi
+    if [ "$done_pid" = "$agent_pid" ]; then
+      log "child agent (pid $done_pid) exited status=$status; stopping the simulated host"
+      # Already gone, so the shutdown path has nothing to signal or wait for.
+      agent_pid=""
+      shutdown "$status"
+    fi
+    name=$(name_of_pid "$done_pid")
+    log "child $name (pid $done_pid) exited status=$status; stopping the simulated host"
+    # A service that exits cleanly is still a host that lost the service it
+    # serves, so the container reports a failure rather than a clean stop.
+    shutdown "$((status == 0 ? 1 : status))"
   done
 }
 
@@ -603,9 +841,11 @@ main() {
   resolve_identity
 
   # Trapped before anything starts, so a stop that arrives while the host is
-  # still coming up is forwarded to whatever has been started by then.
+  # still coming up is acted on: the readiness poll checks shutdown_requested and
+  # the EXIT trap stops whatever has been started by then.
   trap 'on_signal TERM' TERM
   trap 'on_signal INT' INT
+  trap on_exit EXIT
 
   prepare_directories
   render_agent_config
@@ -617,18 +857,15 @@ main() {
   start_redis
   wait_for_listener "$NGINX_PORT" nginx
   wait_for_listener "$REDIS_PORT" redis-server
-  # A stop signal that arrived while the host was still coming up ends the
-  # startup here and takes the ordinary shutdown path below.
   if [ "$shutdown_requested" -eq 1 ]; then
-    reap_children
-    remove_workload_container
-    log "stopped"
-    exit 0
+    shutdown 0
   fi
 
   start_service logrotate_loop
   if [ "$HOST_NAME" = "$EDGE_SOURCE_HOST" ]; then
     start_service edge_holder
+  else
+    log "topology peer disabled: only $EDGE_SOURCE_HOST holds the inter-host edge"
   fi
 
   # Seeded before the agent starts, so the agent's first report already carries
@@ -636,35 +873,15 @@ main() {
   seed_workload_container
 
   start_agent
+  # What the rendered configuration points the agent at, read back from the file
+  # the agent reads, so the log line states the scenario actually in play.
+  rendered_backend_url=$(sed -n 's|^[[:space:]]*backend_url:[[:space:]]*||p' "$AGENT_CONFIG" | head -n 1 || true)
+  rendered_scenario=$(sed -n 's|^[[:space:]]*scenario:[[:space:]]*||p' "$AGENT_CONFIG" | head -n 1 || true)
+  log "agent started pid=$agent_pid config=$AGENT_CONFIG backend=${rendered_backend_url:-unset} scenario=${rendered_scenario:-none}"
   log "simulated host $HOST_NAME is up (host id $HOST_ID, agent pid $agent_pid)"
 
-  # The agent is the process that makes this a monitored host, so its exit is
-  # the container's exit. `wait` returns early when a trapped signal arrives;
-  # shutdown_requested tells the two cases apart.
-  agent_status=0
-  while :; do
-    if [ "$shutdown_requested" -eq 1 ]; then
-      break
-    fi
-    if wait "$agent_pid"; then
-      agent_status=0
-    else
-      agent_status=$?
-    fi
-    if [ "$shutdown_requested" -eq 1 ]; then
-      break
-    fi
-    log "the agent exited with status $agent_status; stopping the simulated host's other processes"
-    stop_children
-    reap_children
-    remove_workload_container
-    exit "$agent_status"
-  done
-
-  reap_children
-  remove_workload_container
-  log "stopped"
-  exit 0
+  supervise
+  shutdown 0
 }
 
 main

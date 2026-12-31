@@ -36,13 +36,13 @@ every managed host dials out to it.
 | Component | Responsibility | Process and deployment unit | Build tooling and manifest | Listens on | Called by |
 |---|---|---|---|---|---|
 | `fleetview-agent` | Collects the four metric families and the host inventory, tails the configured log files, runs the health probes and executes every allowlisted host action (PTY, Docker, deploy); spools and retries while the control plane is away | One static binary per managed host under `deploy/agent/fleetview-agent.service`, as the unprivileged `fleetview` user; in the local stack one process per simulated host, supervised by `tini` and `deploy/simhost/entrypoint.sh` | `make agent` → `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build … ./cmd/fleetview-agent`; module `agent/go.mod`; installation `deploy/agent/install.sh`, `deploy/agent/uninstall.sh`, `deploy/agent/agent.yaml.example` | Nothing — outbound only | The operating system (systemd, or `deploy/simhost/entrypoint.sh` on a simulated host); in steady state the backend, over a control channel the agent itself opened |
-| Backend — API, SPA host and workers | Agent ingest, the control-channel registry, threshold evaluation, notification dispatch, the dashboard API and WebSocket hub, the built SPA and the eight periodic jobs | One container `backend`, one uvicorn process `python -m uvicorn app.main:app`; the image entrypoint runs `python -m alembic upgrade head` before it | `backend/Dockerfile` — two stages, `node:22.24.0-alpine3.25` builds the SPA and `python:3.12.16-slim-trixie` runs the app; manifests `backend/requirements.txt`, `frontend/package.json` | `8000`, HTTP and WebSocket | Dashboard browsers and agents |
+| Backend — API, SPA host and workers | Agent ingest, the control-channel registry, threshold evaluation, notification dispatch, the dashboard API and WebSocket hub, the built SPA and the nine periodic jobs | One container `backend`, one uvicorn process `python -m uvicorn app.main:app`; the image entrypoint runs `python -m alembic upgrade head` before it | `backend/Dockerfile` — two stages, `node:22.24.0-alpine3.25` builds the SPA and `python:3.12.16-slim-trixie` runs the app; manifests `backend/requirements.txt`, `frontend/package.json` | `8000`, HTTP and WebSocket | Dashboard browsers and agents |
 | PostgreSQL | Identity, configuration, alert rules and state, alert instances and events, notification records, service discovery and health history, availability intervals, deployments, the audit trail, the day-partitioned log lines and worker progress | Container `postgres`, `postgres:17.12-alpine3.25` | Image only; the schema comes from `backend/alembic/versions/` and the entities from `backend/app/db/models.py` | `5432` | The backend only |
 | InfluxDB | Metric samples and their 5-minute and 1-hour rollups | Container `influxdb`, `influxdb:2.10.3`, long-running | Image only; the organisation, token and buckets come from the container environment, and the two rollup tasks are created by the backend at startup (`backend/app/influx/tasks.py`) | `8086` | The backend only |
 | Simulated managed hosts ×3 (`sim-host-a`, `sim-host-b`, `sim-host-c`) | Run the real agent binary against real services, rotating log files, a real git checkout and a container runtime | Containers built from `deploy/simhost/Dockerfile` on `debian:13.8-slim`, with `tini` as PID 1 and `deploy/simhost/entrypoint.sh` standing in for systemd; the host daemon's socket is mounted so a co-located agent can act on containers | `deploy/simhost/Dockerfile`; the per-host configuration is `deploy/simhost/agent.yaml` rendered at container start | Nothing published to the host — nginx `8080` and redis `6379` on the compose network only | Nothing; their agents dial out to `backend` |
 | Mailpit | SMTP capture plus an HTTP API for asserting email delivery | Container `mailpit`, `axllent/mailpit:v1.35.1` | Image only | `1025` SMTP, `8025` HTTP API and web UI | The backend over SMTP; a reviewer or the acceptance suite over the API |
 | Slack stub | Records every Slack webhook POST and answers the health probe the stack waits on | Container `slackstub`, `python:3.12.16-slim-trixie`, standard library only | `deploy/slackstub/main.py`, mounted read-only — no build step and no packages beyond the base image | `8099` | The backend |
-| Seed job | Creates the bootstrap administrator, the three host records with their agent tokens, the four default alert rules and the system-owned `Host down` rule, one service check, one deployment target and two log sources per host, and writes each host's id and token into the `seed-data` volume | One-shot container, `restart: "no"`; `python -m app.cli seed` in the backend image | The backend image itself; entry point `backend/app/cli.py` | Nothing | Compose, once the backend is healthy |
+| Seed job | Creates the bootstrap administrator, the three host records with their agent tokens, the four default alert rules and the system-owned `Host down` rule, one service check, one deployment target and two log sources per host, and writes each host's id, token and control-plane row ids into the `seed-data` volume | One-shot container, `restart: "no"`; `python -m app.cli seed` in the backend image | The backend image itself; entry point `backend/app/cli.py` | Nothing | Compose, once the backend is healthy |
 
 The backend's routes are discovered rather than listed: `app.main` mounts every
 `backend/app/api/routes_*.py` module that publishes a `router` under `/api/v1`, so a new surface
@@ -100,10 +100,11 @@ calls `scheduler.bootstrap_influx` → `ensure_buckets()` and `ensure_tasks()` b
 application serves a request; the compose health check is `GET /healthz`, which reports
 database and storage reachability separately and answers `503` only while PostgreSQL is
 unreachable. The one-shot `seed` job runs only after the backend is healthy, and writes each
-host's id and one-time token into the `seed-data` volume. The three simulated hosts start only
-after that job exits successfully, so every agent boots with a token that already exists. An
-agent tolerates being started first regardless: it retries with backoff and spools its reports
-meanwhile, so the ordering is an optimisation and never a correctness dependency.
+host's id, one-time token and control-plane row ids into the `seed-data` volume. The three
+simulated hosts start only after that job exits successfully, so every agent boots with a token
+that already exists. An agent tolerates being started first regardless: it retries with backoff
+and spools its reports meanwhile, so the ordering is an optimisation and never a correctness
+dependency.
 
 ## The trust boundary
 
@@ -504,9 +505,12 @@ restart loses the subscriptions, the tickets and the terminal sessions by design
 Every periodic loop runs inside the one backend process and is registered in
 `backend/app/workers/scheduler.py`; there is no broker and no separate worker container. Each job owns
 its own session, its own transaction boundary and its own idempotency rule. A tick that raises
-is logged with its message redacted and recorded in that job's `last_error`, which
-`GET /api/v1/system/health` and `GET /healthz` publish; the loop keeps its cadence and the next
-successful tick clears the error. One failing job never delays or cancels another, and every job
+is logged with its message redacted and recorded in that job's `last_error`, which the
+authenticated `GET /api/v1/system/health` publishes as `workers.jobs[]`; the loop keeps its
+cadence and the next successful tick clears the error. The unauthenticated `GET /healthz`
+publishes the same `workers` `ok` and `detail` — a failing job still turns `workers.ok` false and
+is named in that detail — while omitting the per-job list, whose error text can name the store's
+address or a filesystem path. One failing job never delays or cancels another, and every job
 runs its first tick at startup.
 
 | Job | Cadence | What one tick does | Module |
@@ -519,12 +523,16 @@ runs its first tick at startup.
 | `influx_tasks` | 10 min | Recreates a missing bucket or rollup task; a failure degrades storage in the health report rather than failing the job | `backend/app/workers/scheduler.py` (`bootstrap_influx`) |
 | `agent_channels` | 10 s | Closes agent control channels that have gone silent past the deadline; the registry pings each agent every 20 s and treats 30 s of silence as dead | `backend/app/agent_hub/registry.py` |
 | `housekeeping` | 60 s | Purges expired stream tickets and closes terminal sessions that are idle or past their maximum duration, both fixed in the limits table of [docs/operations.md](operations.md) | `backend/app/security/tickets.py`, `backend/app/services/actions.py` |
+| `uptime_closer` | 60 s | Repairs orphaned open availability intervals against `hosts.status` — closes duplicates and any interval that disagrees with the host's status — in one transaction, so a report lost around a status change cannot leave an interval wrong or doubled | `backend/app/services/uptime.py` (`reconcile_open_intervals`) |
 
 Three pieces of state cross a restart through PostgreSQL rather than through these loops: open
-uptime intervals are reconciled at startup (`app.services.uptime`), open alert instances and
-breach counts are already rows, and pending notification work is bounded by the queue the
-lifespan drains and marks failed. The lifespan starts the notification workers and the InfluxDB
-bootstrap before the scheduler, so no job runs against a half-initialised process.
+uptime intervals are reconciled at startup (`app.services.uptime`) and again by the
+`uptime_closer` job every 60 s, open alert instances and breach counts are already rows, and
+pending notification work is bounded by the queue the lifespan drains and marks failed. The
+lifespan starts the notification workers and the InfluxDB bootstrap before the scheduler, so no
+job runs against a half-initialised process; the notification workers are started whether or not
+PostgreSQL answered at startup, because the dispatcher's queue consumer recovers on its own once
+the store answers, while the startup uptime reconciliation runs only when the store answered.
 
 ## Scale, limits and seams
 
@@ -571,7 +579,7 @@ the reasoning and the operator's answer for each, is the out-of-scope limitation
 | Control-channel presence turned into uptime intervals | `backend/app/services/presence.py` |
 | Flux query builders and the resolution rule | `backend/app/influx/queries.py` |
 | Sample writes, bucket convergence and task bootstrap | `backend/app/influx/client.py`, `backend/app/influx/tasks.py` |
-| The periodic scheduler and its eight jobs | `backend/app/workers/scheduler.py` |
+| The periodic scheduler and its nine jobs | `backend/app/workers/scheduler.py` |
 | Relational entities and schema migrations | `backend/app/db/models.py`, `backend/alembic/versions/` |
 | The agent's collection of metrics and inventory | `agent/internal/collector/` |
 | The agent's control channel: PTY, Docker, log backfill, deploy | `agent/internal/channel/` |

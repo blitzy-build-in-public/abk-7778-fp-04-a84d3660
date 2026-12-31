@@ -14,11 +14,20 @@
  * horizontal scroller, so this screen adds none of its own and the region's
  * focus ring is never clipped by a wrapper above it.
  *
- * The 15-second poll of a failed read that holds no rows is pinned the same
- * way: query-core clears the error and reports `pending` while it fetches a
- * query with no data, so one case holds a poll's answer open and asserts the
+ * A failed read that holds no rows is pinned the same way: it is not polled
+ * while the failure stands, and when the operator's Retry fetches it again
+ * query-core clears the error and reports `pending` while it fetches a query
+ * with no data, so one case holds that retry's answer open and asserts the
  * `runtime unavailable` state, the absent loading table and the inert pull
- * form survive the whole request (AAP 0.4.5, 0.7.5, 0.14.1).
+ * form survive the whole request, and that the first success restores the 15 s
+ * poll (AAP 0.4.5, 0.7.5, 0.14.1).
+ *
+ * Both ways out of that failure are pinned. The operator's Retry re-reads on
+ * demand; and, with no click at all, the first host report after the failure
+ * does too — the panel observes the `last_report_at` of the `['host', id]`
+ * entry the host-detail route already polls, so a host row rewritten with the
+ * same receipt re-arms nothing, a new receipt issues the read again, the panel
+ * clears, the row appears and the 15 s poll is back (AAP 0.4.5, 0.7.5, 0.14.1).
  *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub through
  * `test/render.tsx` and renders through `renderWithProviders`, so no query
@@ -28,7 +37,14 @@
 import { act, fireEvent, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { AuthUser, Container } from '../../api/types';
+import { queryKeys } from '../../api/queries';
+import type {
+  AuthUser,
+  Container,
+  HostDetailResponse,
+  HostStatus,
+  HostSummary,
+} from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { createFetchStub, renderWithProviders } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, StubHandler, StubResponse } from '../../test/render';
@@ -44,6 +60,13 @@ const HOST_ID = '01J9Z0HOST0000000000000001';
 /** The handler key and the path the inventory endpoint answers on (AAP 0.7.3). */
 const CONTAINERS_HANDLER_KEY = 'GET /api/v1/hosts/:id/containers';
 const CONTAINERS_PATH = '/api/v1/hosts/:id/containers';
+
+/**
+ * The host-detail path the host-detail route polls every 15 s. This screen
+ * only observes that read's cache entry, so a case asserts nothing is fetched
+ * here.
+ */
+const HOST_DETAIL_PATH = '/api/v1/hosts/:id';
 
 /** The label of the pull form's one control and of its submit primitive. */
 const PULL_INPUT_LABEL = 'Image reference';
@@ -71,6 +94,51 @@ const CONTAINER: Container = {
   ports: [],
   labels: {},
 };
+
+/**
+ * Two successive receipts on the host row (`hosts.last_report_at`), one report
+ * interval apart (AAP 0.4.2). A new receipt on the `['host', id]` entry the
+ * host-detail route polls is the recovery signal a failed read re-arms on.
+ */
+const REPORT_T0 = '2026-05-04T10:15:00.000Z';
+const REPORT_T1 = '2026-05-04T10:15:30.000Z';
+
+/**
+ * The `['host', id]` entry (`GET /api/v1/hosts/{id}`, AAP 0.7.3) for a case
+ * that writes the host row into the cache, at a chosen `last_report_at` and
+ * lifecycle status.
+ */
+function hostDetailWith(
+  lastReportAt: string | null,
+  status: HostStatus = 'up',
+): HostDetailResponse {
+  const host: HostSummary = {
+    id: HOST_ID,
+    name: 'sim-host-b',
+    status,
+    last_report_at: lastReportAt,
+    report_interval_seconds: 30,
+    clock_offset_ms: 0,
+    agent_version: '1.0.0',
+    token_last_four: null,
+    token_created_at: null,
+    token_revoked_at: null,
+    open_alerts: 0,
+    labels: {},
+  };
+  return {
+    host,
+    counts: { open_alerts: 0, services: 0, deployments: 0, log_sources: 0 },
+    latest_metrics: {
+      collected_at: lastReportAt,
+      cpu_percent: null,
+      mem_percent: null,
+      disk_percent: null,
+      net_recv_bps: null,
+      net_sent_bps: null,
+    },
+  };
+}
 
 /**
  * The caption the inventory table carries, and the accessible name the
@@ -142,7 +210,7 @@ const SESSION_HANDLERS: FetchStubHandlers = {
  * answer. `user` is the identity `GET /api/v1/auth/me` reports, which is what
  * the role gates resolve against; it defaults to the operator. The inventory
  * handler may hold its answer open (`StubHandler` returns a promise), which is
- * how a case observes the screen while a poll is in flight.
+ * how a case observes the screen while a retry is in flight.
  */
 function installStub(inventory: StubHandler, user: AuthUser = OPERATOR): FetchStub {
   const stub = createFetchStub({
@@ -180,8 +248,8 @@ function holdResponse(): HeldResponse {
  * Let the promise chains a case started settle, and run the zero-delay
  * `setTimeout` TanStack Query schedules its notifications with: the fake clock
  * runs a timer scheduled at the current instant only once it moves past it, so
- * the advance is one millisecond rather than none, and a held poll still leaves
- * the 15 s cadence untouched (AAP 0.14.2).
+ * the advance is one millisecond rather than none, and the flush leaves the
+ * 15 s cadence untouched (AAP 0.14.2).
  */
 async function settle(): Promise<void> {
   await act(async () => {
@@ -364,13 +432,13 @@ describe('ContainerList: the table primitive owns the only horizontal scroll reg
 });
 
 /* ============================================================================
- * A failed read keeps its state while the poll is in flight
+ * A failed read is not polled, and keeps its state while Retry is in flight
  * ========================================================================== */
 
-/** The inventory poll cadence `useContainers` carries (AAP 0.4.5). */
+/** The inventory poll cadence `useContainers` carries while the read is live (AAP 0.4.5). */
 const CONTAINER_POLL_MS = 15_000;
 
-describe('ContainerList: a failed read stays on screen while its poll is in flight', () => {
+describe('ContainerList: a failed read stays on screen while its retry is in flight', () => {
   beforeEach(() => {
     // AAP 0.14.2: no wall clock. The 15 s poll starts only when a case advances
     // the fake clock, and the answer a case holds open pins the in-flight state.
@@ -381,7 +449,7 @@ describe('ContainerList: a failed read stays on screen while its poll is in flig
     vi.useRealTimers();
   });
 
-  it('keeps the runtime-unavailable state and the inert pull form until the poll answers', async () => {
+  it('does not poll a failed read, keeps it through Retry, and resumes on success', async () => {
     const held = holdResponse();
     let reads = 0;
     const stub = installStub(() => {
@@ -389,7 +457,7 @@ describe('ContainerList: a failed read stays on screen while its poll is in flig
       if (reads === 1) {
         return { status: 503, body: errorEnvelope('agent_offline', 'The agent is not connected.') };
       }
-      // The 15 s poll: the case decides when the answer arrives.
+      // The operator's Retry: the case decides when the answer arrives.
       return reads === 2 ? held.promise : { body: [CONTAINER] };
     });
 
@@ -406,18 +474,25 @@ describe('ContainerList: a failed read stays on screen while its poll is in flig
     });
     expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(1);
 
-    // Advance one poll interval: the second read is issued and held open.
+    // The failure stands and the panel states it with a Retry: four poll
+    // intervals change nothing, so a failed read is not polled — the paused
+    // poll is this surface's error-state behaviour (AAP 0.7.5), while AAP
+    // 0.4.5's 15 s cadence governs the live read.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(CONTAINER_POLL_MS);
+      await vi.advanceTimersByTimeAsync(4 * CONTAINER_POLL_MS);
     });
+    expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(1);
+
+    // The operator's Retry issues the next read, which the case holds open.
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitUntil(() => {
       expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(2);
     });
 
-    // WHILE that poll is in flight the query holds no data and query-core has
+    // WHILE that retry is in flight the query holds no data and query-core has
     // cleared its error and reported `pending`. The panel must keep the failure
     // instead of swapping to the loading table, and the pull form must stay
-    // inert for the same cause (AAP 0.4.5, 0.7.5, 0.14.1).
+    // inert for the same cause (AAP 0.7.5, 0.14.1).
     expect(screen.getByRole('alert')).toHaveTextContent(AGENT_OFFLINE_PANEL);
     expect(screen.queryByRole('table')).toBeNull();
     expect(screen.queryByRole('region', { name: SCROLL_REGION_NAME })).toBeNull();
@@ -427,7 +502,7 @@ describe('ContainerList: a failed read stays on screen while its poll is in flig
     expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeDisabled();
     expect(screen.getByText(AGENT_OFFLINE_PULL_REASON)).toBeVisible();
 
-    // The held poll answers with the inventory: the failure clears, the row
+    // The retry answers with the inventory: the failure clears, the row
     // appears and the pull form becomes usable again.
     await act(async () => {
       held.release({ body: [CONTAINER] });
@@ -440,5 +515,108 @@ describe('ContainerList: a failed read stays on screen while its poll is in flig
     expect(screen.queryByText(AGENT_OFFLINE_PANEL)).toBeNull();
     expect(screen.queryByText(AGENT_OFFLINE_PULL_REASON)).toBeNull();
     expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeEnabled();
+
+    // The first success restores the 15 s cadence: one more interval reads
+    // again, and the row stays on screen.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CONTAINER_POLL_MS);
+    });
+    await waitUntil(() => {
+      expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(3);
+    });
+    expect(screen.getByText('fleetview-edge')).toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * A failed read re-arms itself from the host row the route already polls
+ * ========================================================================== */
+
+describe('ContainerList: a failed read heals on the first host report', () => {
+  beforeEach(() => {
+    // AAP 0.14.2: no wall clock. Nothing re-arms until the case writes a new
+    // report receipt into the `['host', id]` entry.
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('refetches when the host row shows a new report, with no operator click', async () => {
+    let reads = 0;
+    const stub = installStub(() => {
+      reads += 1;
+      if (reads === 1) {
+        return { status: 503, body: errorEnvelope('agent_offline', 'The agent is not connected.') };
+      }
+      return { body: [CONTAINER] };
+    });
+
+    // The route's `['host', id]` entry carries the last receipt from before the
+    // agent went silent, which is what the host detail header's poll reports.
+    const { queryClient } = renderWithProviders(<ContainerList hostId={HOST_ID} />, {
+      seed: (client) => {
+        client.setQueryData(queryKeys.host(HOST_ID), hostDetailWith(REPORT_T0));
+      },
+    });
+
+    // The first read fails: the panel states the cause and the pull form is
+    // inert for the same cause (AAP 0.7.5). The panel observes the host entry
+    // without fetching it, so the only read on the wire is the inventory's.
+    await waitUntil(() => {
+      expect(screen.getByText(AGENT_OFFLINE_PANEL)).toBeInTheDocument();
+    });
+    await waitUntil(() => {
+      expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeDisabled();
+      expect(screen.getByText(AGENT_OFFLINE_PULL_REASON)).toBeVisible();
+    });
+    expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(1);
+    expect(stub.callsFor('GET', HOST_DETAIL_PATH)).toHaveLength(0);
+
+    // While the agent stays silent no report lands, so `last_report_at` does
+    // not move: four 15 s host polls change nothing and the read stays paused.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4 * CONTAINER_POLL_MS);
+    });
+    expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(1);
+
+    // The host row is rewritten with the SAME receipt and a different lifecycle
+    // status — a liveness transition with no report behind it. Nothing about
+    // the agent changed, so the read is not re-armed.
+    act(() => {
+      queryClient.setQueryData(queryKeys.host(HOST_ID), hostDetailWith(REPORT_T0, 'down'));
+    });
+    await settle();
+    const hostRow = queryClient.getQueryData<HostDetailResponse>(queryKeys.host(HOST_ID));
+    expect(hostRow?.host.status).toBe('down');
+    expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(1);
+
+    // The agent reports again: the host row's new `last_report_at` is the
+    // recovery signal this page already receives, and the containers read comes
+    // back on its own — no click and no second polling timer.
+    act(() => {
+      queryClient.setQueryData(queryKeys.host(HOST_ID), hostDetailWith(REPORT_T1));
+    });
+    await waitUntil(() => {
+      expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(2);
+    });
+    await waitUntil(() => {
+      expect(screen.getByText('fleetview-edge')).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(AGENT_OFFLINE_PANEL)).toBeNull();
+    expect(screen.queryByText(AGENT_OFFLINE_PULL_REASON)).toBeNull();
+    expect(screen.getByLabelText(PULL_INPUT_LABEL)).toBeEnabled();
+
+    // The first success restores the 15 s poll (AAP 0.4.5): one interval later
+    // the live read runs again and the row stays on screen.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CONTAINER_POLL_MS);
+    });
+    await waitUntil(() => {
+      expect(stub.callsFor('GET', CONTAINERS_PATH)).toHaveLength(3);
+    });
+    expect(screen.getByText('fleetview-edge')).toBeInTheDocument();
   });
 });

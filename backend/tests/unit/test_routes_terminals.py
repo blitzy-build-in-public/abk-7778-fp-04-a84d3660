@@ -24,12 +24,15 @@ What the suite pins:
   ``4403``; each refusal accepts the socket and sends exactly one close frame.
 * **The relay.** ``input`` becomes one ``pty.input`` operation, ``resize`` one
   ``pty.resize``, PTY output reaches the browser as ``data`` frames carrying their
-  ``seq`` (a frame without one takes a local counter), ``pause`` holds output until
-  ``resume``, ``close`` closes ``1000`` as ``closed_by_operator``, a ``stream.end``
+  ``seq`` (a frame without one takes a local counter), ``pause`` sends ``pty.pause`` to
+  the host and holds output until ``resume`` sends ``pty.resume`` and releases it,
+  ``close`` closes ``1000`` as ``closed_by_operator``, a ``stream.end``
   payload maps onto ``exit``/``closed`` with the documented code and audit reason, a
   dropped channel is ``host_restarted`` at ``1001``, a stream error is ``agent_error``
   at ``1011``, a malformed text frame or a binary frame is ignored without ending the
-  relay, an idle or expired session is closed over the socket by the watchdog, and
+  relay, a paste larger than one ``pty.input`` chunk is relayed in ordered bounded
+  chunks, an input frame over ``MAX_TERMINAL_INPUT_CHARS`` is rejected while the relay
+  continues, an idle or expired session is closed over the socket by the watchdog, and
   ``close_terminal`` is called once with the reason for every session that ran.
 * **Log hygiene.** No log record, and nothing sent to the browser, carries the ticket
   value, the operator's keystrokes or the PTY's output; a refused handshake is a debug
@@ -55,16 +58,31 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIWebSocketRoute
+from pydantic import ValidationError
 
 import app.settings as settings_module
-from app.agent_hub.protocol import OP_PTY_INPUT, OP_PTY_RESIZE, Frame, FrameType
+from app.agent_hub.protocol import (
+    MAX_FRAME_BYTES,
+    OP_PTY_INPUT,
+    OP_PTY_PAUSE,
+    OP_PTY_RESIZE,
+    OP_PTY_RESUME,
+    Frame,
+    FrameType,
+    stream_control_frame,
+)
 from app.api import deps as deps_module
 from app.api import routes_terminals
 from app.api.deps import REFRESH_COOKIE_NAME, TERMINAL_CREATE_LIMIT
 from app.db.models import Host, User
 from app.db.session import get_session
 from app.schemas.common import AppError, ErrorCode
-from app.schemas.terminals import TerminalSessionResponse
+from app.schemas.terminals import (
+    MAX_TERMINAL_INPUT_CHARS,
+    TERMINAL_INPUT_CHUNK_CHARS,
+    TerminalClientFrame,
+    TerminalSessionResponse,
+)
 from app.security import jwt as jwt_module
 from app.security.jwt import create_access_token, format_refresh_cookie
 from app.security.passwords import hash_password
@@ -574,6 +592,7 @@ def test_openapi_lists_the_session_route_and_the_socket_is_registered() -> None:
 async def test_an_operator_opens_a_session_and_the_route_commits_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    session = _FakeSession(host=Host(id=HOST_ID, name="web-1"))
     captured: list[dict[str, Any]] = []
     opened = TerminalSessionResponse(
         session_id=OTHER_SESSION_ID,
@@ -583,7 +602,7 @@ async def test_an_operator_opens_a_session_and_the_route_commits_it(
     )
 
     async def _open(
-        session: Any, host: Host, *, actor: User, cols: int, rows: int
+        db_session: Any, host: Host, *, actor: User, cols: int, rows: int
     ) -> TerminalSessionResponse:
         captured.append(
             {
@@ -592,12 +611,14 @@ async def test_an_operator_opens_a_session_and_the_route_commits_it(
                 "role": actor.role,
                 "cols": cols,
                 "rows": rows,
+                # The host lookup's read-only transaction is already committed, so no
+                # pooled connection is held across the agent handshake that follows.
+                "commits": session.commits,
             }
         )
         return opened
 
     monkeypatch.setattr(actions, "open_terminal", _open)
-    session = _FakeSession(host=Host(id=HOST_ID, name="web-1"))
     app = _build_app(session)
 
     response = await _post_session(app, HOST_ID, headers=_bearer())
@@ -610,9 +631,19 @@ async def test_an_operator_opens_a_session_and_the_route_commits_it(
     assert body["ticket"] == STUB_TICKET
     assert datetime.fromisoformat(body["expires_at"].replace("Z", "+00:00")) == opened.expires_at
     assert captured == [
-        {"host_id": HOST_ID, "actor_id": USER_ID, "role": "operator", "cols": 80, "rows": 24}
+        {
+            "host_id": HOST_ID,
+            "actor_id": USER_ID,
+            "role": "operator",
+            "cols": 80,
+            "rows": 24,
+            "commits": 1,
+        }
     ]
-    assert session.commits == 1, "the audit row the service opened is committed by the route"
+    assert session.commits == 2, (
+        "the route commits the host lookup's read-only transaction before the service runs, "
+        "then the audit row the service opened"
+    )
 
 
 async def test_a_viewer_is_forbidden_from_opening_a_session(
@@ -1005,10 +1036,47 @@ async def test_pause_holds_output_until_resume(
     peer.feed_json({"type": "resume"})
     await _until(lambda: len(peer.frames) == 1)
     assert peer.frames == [{"type": "data", "seq": 1, "data": OUTPUT_TEXT}]
+    assert stream.controls == [(OP_PTY_PAUSE, {}), (OP_PTY_RESUME, {})]
 
     peer.feed_json({"type": "close"})
     await task
     assert closed_sessions == [(live.session_id, "closed_by_operator")]
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [pytest.param({"type": "pause"}, id="pause"), pytest.param({"type": "resume"}, id="resume")],
+)
+async def test_a_flow_control_frame_on_a_gone_channel_ends_the_session_as_host_restarted(
+    frame: dict[str, Any],
+    fake_registry: _FakeRegistry,
+    completion_session: _FakeSession,
+    closed_sessions: list[tuple[str, str]],
+) -> None:
+    """A ``pty.pause`` or ``pty.resume`` that cannot reach the stream ends the relay.
+
+    Both travel like the input and resize control frames do, so a closed stream or a
+    dropped connection is reported to the browser as ``host_restarted`` at ``1001``.
+    """
+    session = _FakeSession()
+    app = _build_app(session)
+    live = await _start_session(fake_registry, session)
+    stream = fake_registry.stream
+
+    async def _gone(op: str, payload: Mapping[str, Any] | None = None) -> None:
+        raise _offline()
+
+    stream.send_control = _gone  # type: ignore[method-assign]
+
+    task, peer = _open_socket(app, live.session_id, ticket=live.ticket)
+    await _until(lambda: len(peer.sent) >= 1)
+    peer.feed_json(frame)
+    await task
+
+    assert peer.frames == [{"type": "closed", "reason": "host_restarted"}]
+    assert peer.close_message is not None
+    assert peer.close_message["code"] == 1001
+    assert closed_sessions == [(live.session_id, "host_restarted")]
 
 
 async def test_a_closing_browser_tab_ends_the_session_as_client_closed(
@@ -1244,6 +1312,129 @@ async def test_the_watchdog_closes_an_idle_or_expired_session_over_the_socket(
     assert closed_sessions == [(live.session_id, reason)]
 
 
+# A paste larger than one ``pty.input`` chunk, and one whose every character JSON-escapes
+# to six bytes — the worst case the chunk size exists to keep under the channel bound.
+LONG_PASTE = "".join(
+    chr(ord("a") + index % 26) for index in range(TERMINAL_INPUT_CHUNK_CHARS * 2 + 5)
+)
+ESCAPED_PASTE = "\x01" * (TERMINAL_INPUT_CHUNK_CHARS * 2)
+
+
+@pytest.mark.parametrize(
+    ("pasted", "expected_lengths"),
+    [
+        pytest.param(
+            LONG_PASTE,
+            [TERMINAL_INPUT_CHUNK_CHARS, TERMINAL_INPUT_CHUNK_CHARS, 5],
+            id="letters",
+        ),
+        pytest.param(
+            ESCAPED_PASTE,
+            [TERMINAL_INPUT_CHUNK_CHARS, TERMINAL_INPUT_CHUNK_CHARS],
+            id="control-characters",
+        ),
+    ],
+)
+async def test_a_large_paste_is_relayed_as_ordered_pty_input_chunks(
+    pasted: str,
+    expected_lengths: list[int],
+    fake_registry: _FakeRegistry,
+    completion_session: _FakeSession,
+    closed_sessions: list[tuple[str, str]],
+) -> None:
+    """A paste larger than one chunk reaches the PTY whole, one bounded frame at a time.
+
+    A ``pty.input`` frame over the agent channel's 262,144-byte bound would trip the
+    agent's read limit and drop the host's channel, so the relay splits the text at
+    ``TERMINAL_INPUT_CHUNK_CHARS``: the chunks go out in order, concatenate back to
+    exactly what was pasted, and every frame built from one stays inside the bound.
+    """
+    session = _FakeSession()
+    app = _build_app(session)
+    live = await _start_session(fake_registry, session)
+    stream = fake_registry.stream
+
+    task, peer = _open_socket(app, live.session_id, ticket=live.ticket)
+    await _until(lambda: len(peer.sent) >= 1)
+    peer.feed_json({"type": "input", "data": pasted})
+    await _until(lambda: len(stream.controls) >= len(expected_lengths))
+    peer.feed_json({"type": "close"})
+    await task
+
+    assert [op for op, _payload in stream.controls] == [OP_PTY_INPUT] * len(expected_lengths)
+    chunks = [payload["data"] for _op, payload in stream.controls]
+    assert [len(chunk) for chunk in chunks] == expected_lengths
+    assert "".join(chunks) == pasted
+    for chunk in chunks:
+        frame = stream_control_frame(OP_PTY_INPUT, stream.stream_id, {"data": chunk})
+        assert len(frame.encode().encode("utf-8")) < MAX_FRAME_BYTES
+    assert closed_sessions == [(live.session_id, "closed_by_operator")]
+
+
+async def test_an_over_long_input_frame_is_rejected_and_the_relay_continues(
+    caplog: pytest.LogCaptureFixture,
+    fake_registry: _FakeRegistry,
+    completion_session: _FakeSession,
+    closed_sessions: list[tuple[str, str]],
+) -> None:
+    """A paste above ``MAX_TERMINAL_INPUT_CHARS`` is refused by the schema, not relayed.
+
+    The bound is the frame model's, so the over-long frame is dropped like any other
+    malformed one: a debug record carrying the structured fields and never the text, no
+    control operation, and the next input frame still reaches the PTY.
+    """
+    session = _FakeSession()
+    app = _build_app(session)
+    live = await _start_session(fake_registry, session)
+    stream = fake_registry.stream
+    oversized = "z" * (MAX_TERMINAL_INPUT_CHARS + 1)
+
+    with caplog.at_level(logging.DEBUG):
+        task, peer = _open_socket(app, live.session_id, ticket=live.ticket)
+        await _until(lambda: len(peer.sent) >= 1)
+        peer.feed_json({"type": "input", "data": oversized})
+        await _until(lambda: peer.delivered == 1)
+        await _settle()
+        assert not task.done(), "a rejected frame does not end the relay"
+        assert stream.controls == []
+        peer.feed_json({"type": "input", "data": TYPED_TEXT})
+        await _until(lambda: peer.delivered == 2)
+        await _settle()
+        assert stream.controls == [(OP_PTY_INPUT, {"data": TYPED_TEXT})]
+        peer.feed_json({"type": "close"})
+        await task
+
+    assert closed_sessions == [(live.session_id, "closed_by_operator")]
+    rejected = [
+        record for record in caplog.records if record.getMessage() == "terminal frame rejected"
+    ]
+    assert rejected, "the over-long frame is logged as a rejected frame"
+    assert rejected[0].levelno == logging.DEBUG
+    assert getattr(rejected[0], "session_id", None) == live.session_id
+    assert getattr(rejected[0], "frame_type", None) == "string_too_long"
+    assert getattr(rejected[0], "loc", None) == ("data",)
+    assert oversized not in caplog.text
+    assert oversized[:64] not in json.dumps(peer.sent)
+
+
+def test_the_browser_input_bound_is_inclusive_and_a_chunk_fits_the_channel_bound() -> None:
+    """The schema bound is inclusive and one worst-case chunk stays inside 262,144 bytes."""
+    at_bound = TerminalClientFrame.model_validate(
+        {"type": "input", "data": "x" * MAX_TERMINAL_INPUT_CHARS}
+    )
+    assert at_bound.data is not None
+    assert len(at_bound.data) == MAX_TERMINAL_INPUT_CHARS
+    with pytest.raises(ValidationError):
+        TerminalClientFrame.model_validate(
+            {"type": "input", "data": "x" * (MAX_TERMINAL_INPUT_CHARS + 1)}
+        )
+
+    worst_chunk = stream_control_frame(
+        OP_PTY_INPUT, "s" * 26, {"data": "\x01" * TERMINAL_INPUT_CHUNK_CHARS}
+    )
+    assert len(worst_chunk.encode().encode("utf-8")) < MAX_FRAME_BYTES
+
+
 # --------------------------------------------------------------------- log hygiene
 
 
@@ -1367,7 +1558,8 @@ async def test_no_log_record_carries_the_ticket_the_typing_or_the_output(
     assert stream.controls == [(OP_PTY_INPUT, {"data": TYPED_TEXT})]
     assert peer.frames == [{"type": "data", "seq": 1, "data": OUTPUT_TEXT}]
     assert closed_sessions == [(session_id, "closed_by_operator")]
-    assert session.commits == 1
+    # The lookup's read-only transaction and then the audit row the service opened.
+    assert session.commits == 2
     assert len(completion_session.executed) == 1
 
     text = caplog.text

@@ -99,10 +99,17 @@ func TestRouterRefusesAStreamAboveTheMaxStreamsCeiling(t *testing.T) {
       - /var/log/fleetview
 `
 	cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), extra)
+	clock := newPTYTestClock(ptyTestEpoch())
 	started := make(chan struct{}, 1)
 	reader := &fakeBackfillReader{block: true, started: started}
 	backfill := NewLogBackfill(cfg.LogSources, reader, quietLogger())
-	h := newHarness(t, RouterOptions{Config: cfg, Backfill: backfill, MaxStreams: 1}, "")
+	h := newHarness(t, RouterOptions{
+		Config:          cfg,
+		Backfill:        backfill,
+		MaxStreams:      1,
+		Now:             clock.Now,
+		StreamReapAfter: 5 * time.Second,
+	}, "")
 
 	h.send(Frame{
 		Type:     TypeStreamOpen,
@@ -131,18 +138,16 @@ func TestRouterRefusesAStreamAboveTheMaxStreamsCeiling(t *testing.T) {
 		t.Errorf("code = %q, want %q", got, CodeBusy)
 	}
 
-	h.send(Frame{
-		ID:       "cl-1",
-		Type:     TypeRequest,
-		StreamID: "s1",
-		Payload:  json.RawMessage(`{"op":"stream.close"}`),
-	})
+	// The stream leaves the table when its keepalives stop: no keepalive is
+	// sent for s1, so one reap window after it opened the orphan reaper ends
+	// it and the slot is free again.
+	clock.Advance(6 * time.Second)
 	deadline := time.Now().Add(waitFor)
 	for time.Now().Before(deadline) && h.router.ActiveStreams() != 0 {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if got := h.router.ActiveStreams(); got != 0 {
-		t.Errorf("ActiveStreams after close = %d, want 0", got)
+		t.Errorf("ActiveStreams after the orphan reaper ran = %d, want 0", got)
 	}
 }
 

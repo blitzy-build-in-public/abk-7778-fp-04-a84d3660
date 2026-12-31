@@ -12,25 +12,27 @@ plan 0.7.3's endpoint table rather than a row of it: plan 0.4.3 gives the agent
 an on-demand ``probe.run``, plan 0.7.5 gives the host Services screen "run an
 on-demand probe" as an action, and the op already travels as a one-shot
 ``request`` in ``app.agent_hub.protocol.REQUEST_OPS``. What this module holds of
-that action is the result contract its trigger answers with,
-:class:`ServiceProbeResult`; the HTTP route that puts the probe on the host's
-control channel belongs to ``app.api.routes_services`` and lands with the router
-layer. No probe-request model is declared here, because what a probe carries —
-the check definition or the discovered service it addresses — is
-``app.services.discovery``'s to settle when that module exists.
+that action is its request and result contract: :class:`ServiceProbeRequest`
+names the administrator-defined checks to run — an absent or empty list asks for
+every check the host is configured with — and :class:`ServiceProbeResult` is one
+check's answer, carried in the :class:`ServiceProbeResponse` body. The HTTP route
+that puts the probe on the host's control channel,
+``POST /api/v1/hosts/{id}/probe``, belongs to ``app.api.routes_hosts``.
 """
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.schemas.common import UtcDatetime
+from app.schemas.common import ULID, UtcDatetime
 
 __all__ = [
     "ServiceHealthEventRead",
     "ServiceHealthResponse",
+    "ServiceProbeRequest",
+    "ServiceProbeResponse",
     "ServiceProbeResult",
     "ServiceRead",
     "ServiceStatus",
@@ -73,6 +75,12 @@ class ServiceRead(BaseModel):
     # and is not a column of its own: the open socket is the evidence, and a
     # stored copy would outlive the process that held it.
     ports: list[int] = Field(default_factory=list)
+    # ``process`` is the process name the catalogue match resolved to — the
+    # report's process table first, else the owner of its listening socket — and
+    # is not a column of ``services`` for the same reason ``ports`` is not: the
+    # running process is the evidence. ``None`` when the host named neither, as
+    # for a service matched only by a systemd unit or an agent signal.
+    process: str | None = None
 
 
 class ServiceWithStatus(BaseModel):
@@ -165,3 +173,38 @@ class ServiceProbeResult(BaseModel):
     # must never carry a credential or a full URL that embeds one, because it is
     # rendered in the dashboard verbatim.
     detail: str | None = None
+
+
+class ServiceProbeRequest(BaseModel):
+    """Body of ``POST /api/v1/hosts/{id}/probe``: the checks the operator asked to run.
+
+    ``check_ids`` names administrator-defined checks of that host
+    (``service_checks.id`` — the ids ``GET /api/v1/hosts/{id}/service-checks``
+    lists, which are the ids the control plane pushes to the agent as strings).
+    An absent or empty list asks the agent for every check the host is
+    configured with. The list is bounded at 200 — the same ceiling the host's
+    service-check listing carries — so one request cannot ask the host to run an
+    unbounded set, and every id is at least 1 because ``service_checks.id`` is a
+    positive identity column.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    check_ids: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list, max_length=200)
+
+
+class ServiceProbeResponse(BaseModel):
+    """Body of ``POST /api/v1/hosts/{id}/probe``: what the host's checks answered.
+
+    ``results`` is one :class:`ServiceProbeResult` per check the agent ran,
+    positional against the checks it was asked for — the agent answers in the
+    order it received them. The probe writes no ``host_actions`` row (plan 0.4.3:
+    "no per-probe audit row"): the durable record of what a probe found is the
+    service health history the agent's reports and transitions feed, not an
+    audit trail of who pressed the button.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: ULID
+    results: list[ServiceProbeResult] = Field(default_factory=list)

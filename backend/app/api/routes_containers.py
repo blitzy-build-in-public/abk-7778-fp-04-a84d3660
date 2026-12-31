@@ -21,7 +21,8 @@ opens and completes the ``host_actions`` row, it holds the three verified verbs 
 turns an agent frame into the answer a client sees. Nothing here builds a frame, starts
 a process or reaches a host: the control plane has no host credential and opens no
 connection to a managed host (plan 0.4.3), so what this router does is resolve the host
-row, delegate, commit the request's transaction and shape the response.
+row, release the lookup's read-only transaction before the agent is asked (``_get_host``),
+delegate, commit the handler's own writes and shape the response.
 
 Two consequences of that delegation are easy to get wrong and are pinned below:
 
@@ -263,10 +264,24 @@ def _host_not_found(host_id: str) -> AppError:
 
 
 async def _get_host(session: AsyncSession, host_id: str) -> Host:
-    """Return the host row ``host_id`` names, or refuse with ``404 not_found``."""
+    """Return the host row ``host_id`` names, or refuse with ``404 not_found``.
+
+    The lookup's read-only transaction is committed before the handler reaches the host's
+    agent. The pool is ten connections plus twenty overflow slots with a ten-second checkout
+    timeout (``app.db.session``), while the work that follows waits on the agent: a container
+    listing up to ``app.services.actions.LIST_TIMEOUT`` (30 s) and a lifecycle action a
+    listing plus its verb at ``app.services.actions.CONTAINER_REQUEST_TIMEOUT`` (60 s). A
+    transaction left open here would hold a pooled connection idle-in-transaction across that
+    wait, and thirty concurrent slow round-trips would exhaust the pool and fail every other
+    request after its checkout wait.
+
+    The sessionmaker commits with ``expire_on_commit=False``, so the returned row keeps its
+    loaded attributes and the handler's own writes open the next transaction.
+    """
     host = await session.get(Host, host_id)
     if host is None:
         raise _host_not_found(host_id)
+    await session.commit()
     return host
 
 

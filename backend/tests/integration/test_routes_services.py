@@ -7,9 +7,11 @@ of each host's latest detection in process, so nothing but a real report through
 is asserted here is that round trip over a real schema: nginx and redis discovered with
 ports ``[80]`` and ``[6379]`` come back from ``GET /api/v1/services?host_id=...`` with their
 status and ``last_check``; a report without redis turns that row ``down`` with ``ports: []``
-and leaves an ``ok`` then ``down`` health history; an unknown service id is ``404
-not_found``; a window wider than the hourly bucket's retention is ``422 invalid_range``; and
-a request with no bearer token is ``401 unauthorized``.
+and leaves an ``ok`` then ``down`` health history; a history holding more transitions than
+the page answers its oldest ``discovery.HEALTH_HISTORY_DEFAULT_LIMIT`` rows and a ``limit``
+outside ``1..discovery.MAX_LIST_LIMIT`` is ``422 validation_error``; an unknown service id
+is ``404 not_found``; a window wider than the hourly bucket's retention is ``422
+invalid_range``; and a request with no bearer token is ``401 unauthorized``.
 
 The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
 migrations build and it is truncated around every test, the application is
@@ -31,7 +33,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Host, Service
+from app.db.models import Host, Service, ServiceHealthEvent
 from app.schemas.agent import InventoryBlock, ListeningPort, ProcessInfo
 from app.services import discovery
 
@@ -111,6 +113,24 @@ async def _host_row(session: AsyncSession, host_id: str) -> Host:
     return found
 
 
+async def _seed_transitions(session: AsyncSession, service_id: int, count: int) -> None:
+    """Append ``count`` transitions after ``NOW``, one second apart, alternating status."""
+    await session.execute(
+        sa.insert(ServiceHealthEvent),
+        [
+            {
+                "service_id": service_id,
+                "status": "ok" if index % 2 == 0 else "degraded",
+                "latency_ms": index,
+                "detail": f"probe {index}",
+                "created_at": NOW + timedelta(seconds=index + 1),
+            }
+            for index in range(count)
+        ],
+    )
+    await session.commit()
+
+
 # --------------------------------------------------------------------------- list route
 
 
@@ -120,7 +140,7 @@ async def test_list_returns_ports_status_and_last_check_for_discovered_services(
     host: Any,
     viewer_headers: dict[str, str],
 ) -> None:
-    """The reported ports reach the wire, and the filters keep their exact-match rules."""
+    """The reported ports and matched process reach the wire, and the filters stay exact."""
     await _report(db_session, await _host_row(db_session, host.id), _sim_inventory(), now=NOW)
 
     response = await client.get(
@@ -136,11 +156,13 @@ async def test_list_returns_ports_status_and_last_check_for_discovered_services(
     assert nginx["status"] == "ok"
     assert nginx["service"]["status"] == "ok"
     assert nginx["service"]["ports"] == [80]
+    assert nginx["service"]["process"] == "nginx"
     assert nginx["service"]["unit"] is None
     assert nginx["service"]["display_name"] == "nginx"
     assert datetime.fromisoformat(nginx["last_check"]) == NOW
     assert redis["status"] == "ok"
     assert redis["service"]["ports"] == [6379]
+    assert redis["service"]["process"] == "redis-server"
     assert redis["service"]["display_name"] == "Redis"
     assert datetime.fromisoformat(redis["last_check"]) == NOW
 
@@ -219,6 +241,66 @@ async def test_stopping_redis_flips_its_status_and_clears_its_ports(
     assert [event["status"] for event in bounded.json()["events"]] == ["ok"]
 
 
+# ------------------------------------------------------------------- bounded history page
+
+_SEEDED_TRANSITIONS = 600
+
+
+async def test_health_history_answers_one_bounded_page_oldest_first(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    host: Any,
+    viewer_headers: dict[str, str],
+) -> None:
+    """A flapping service's window is answered with one capped page, oldest first.
+
+    The report leaves one transition for nginx at ``NOW``; 600 more follow a second apart,
+    so the window holds 601 rows. No ``limit`` answers the module's 500-row default page,
+    ``?limit=1`` answers the oldest transition alone, and ``?limit=2000`` answers the whole
+    window — the cap is the default page size, never the window.
+    """
+    await _report(db_session, await _host_row(db_session, host.id), _sim_inventory(), now=NOW)
+    nginx_id = await _service_id(db_session, host.id, "nginx")
+    await _seed_transitions(db_session, nginx_id, _SEEDED_TRANSITIONS)
+    window = {
+        "from": _iso(NOW - timedelta(seconds=1)),
+        "to": _iso(NOW + timedelta(seconds=_SEEDED_TRANSITIONS + 60)),
+    }
+
+    default_page = await client.get(
+        f"/api/v1/services/{nginx_id}/health", params=window, headers=viewer_headers
+    )
+
+    assert default_page.status_code == 200
+    events = default_page.json()["events"]
+    assert discovery.HEALTH_HISTORY_DEFAULT_LIMIT == 500
+    assert len(events) == discovery.HEALTH_HISTORY_DEFAULT_LIMIT
+    assert [datetime.fromisoformat(event["created_at"]) for event in events] == [
+        NOW + timedelta(seconds=index) for index in range(discovery.HEALTH_HISTORY_DEFAULT_LIMIT)
+    ]
+
+    single = await client.get(
+        f"/api/v1/services/{nginx_id}/health",
+        params={**window, "limit": 1},
+        headers=viewer_headers,
+    )
+
+    assert single.status_code == 200
+    oldest = single.json()["events"]
+    assert len(oldest) == 1
+    assert oldest[0]["status"] == "ok"
+    assert datetime.fromisoformat(oldest[0]["created_at"]) == NOW
+
+    widest = await client.get(
+        f"/api/v1/services/{nginx_id}/health",
+        params={**window, "limit": discovery.MAX_LIST_LIMIT},
+        headers=viewer_headers,
+    )
+
+    assert widest.status_code == 200
+    assert len(widest.json()["events"]) == _SEEDED_TRANSITIONS + 1
+
+
 # --------------------------------------------------------------------------- error paths
 
 
@@ -229,6 +311,37 @@ async def test_unknown_service_id_is_not_found(
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
+
+    # The existence check runs before the history read, whatever page the caller asks for.
+    bounded = await client.get(
+        "/api/v1/services/999999/health", params={"limit": 1}, headers=viewer_headers
+    )
+    assert bounded.status_code == 404
+    assert bounded.json()["error"]["code"] == "not_found"
+
+
+@pytest.mark.parametrize("limit", [0, discovery.MAX_LIST_LIMIT + 1])
+async def test_a_limit_outside_the_page_bound_is_a_validation_error(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    host: Any,
+    viewer_headers: dict[str, str],
+    limit: int,
+) -> None:
+    """A page size off either end of ``1..MAX_LIST_LIMIT`` is refused, never clamped."""
+    await _report(db_session, await _host_row(db_session, host.id), _sim_inventory(), now=NOW)
+    nginx_id = await _service_id(db_session, host.id, "nginx")
+
+    response = await client.get(
+        f"/api/v1/services/{nginx_id}/health",
+        params={"limit": limit},
+        headers=viewer_headers,
+    )
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "validation_error"
+    assert "limit" in error["details"]["fields"]
 
 
 async def test_window_wider_than_retention_is_invalid_range(

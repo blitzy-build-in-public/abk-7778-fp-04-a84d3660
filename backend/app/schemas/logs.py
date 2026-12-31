@@ -1,11 +1,14 @@
 """Log search, stored-line and live-tail contracts, plus the agent batch aliases.
 
-Three shapes make up the log API surface: :class:`LogEntryRead` is one stored
+Four shapes make up the log API surface: :class:`LogEntryRead` is one stored
 ``log_entries`` row as a search result returns it, :class:`LogSearchResponse`
-is the page ``GET /api/v1/logs`` answers with, and :class:`LogTailFrame` is one
-frame of ``WS /api/v1/logs/tail``. The agent's ``POST /api/v1/agent/logs``
-body is defined in :mod:`app.schemas.agent` and re-exported here under the
-names the service and the router are written against.
+is the page ``GET /api/v1/logs`` answers with, :class:`LogTailFrame` is one
+frame of ``WS /api/v1/logs/tail``, and :class:`LogBackfillResponse` is what the
+operator-initiated backfill ``POST /api/v1/hosts/{id}/log-sources/{sid}/read``
+answers with — the agent's ``logs.read`` stream relayed as lines (plan 0.4.3,
+plan 0.7.5). The agent's ``POST /api/v1/agent/logs`` body is defined in
+:mod:`app.schemas.agent` and re-exported here under the names the service and
+the router are written against.
 
 This module imports :mod:`app.schemas.common` and :mod:`app.schemas.agent`
 only. ``agent.py`` imports nothing but ``common``, so the graph stays acyclic
@@ -28,6 +31,9 @@ from app.schemas.agent import AgentLogBatch, AgentLogLine
 from app.schemas.common import ULID, UtcDatetime
 
 __all__ = [
+    "LogBackfillLine",
+    "LogBackfillRequest",
+    "LogBackfillResponse",
     "LogBatchIn",
     "LogEntryRead",
     "LogLineIn",
@@ -128,6 +134,65 @@ class LogTailFrame(BaseModel):
     dropped: int | None = Field(default=None, ge=0)
     # Why an `end` frame closed the stream, e.g. "source removed".
     reason: str | None = None
+
+
+class LogBackfillRequest(BaseModel):
+    """Body of ``POST /api/v1/hosts/{id}/log-sources/{sid}/read``: one backfill window.
+
+    ``from_offset`` is the byte position in the source's file the window starts
+    at; 0 reads from the beginning. ``limit_lines`` is the operator's page size
+    and ``None`` leaves the agent's own ceiling (2000 lines) to bound the
+    window; a larger value is clamped to that ceiling rather than refused, the
+    same way the agent clamps every bound it receives as a ``logs.read``
+    payload. No path travels here or in the frame: the source id names one
+    configured ``log_sources`` row, and the agent re-checks its path against the
+    host's own ``allowed_roots`` before opening it (plan 0.4.3).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    from_offset: int = Field(default=0, ge=0)
+    limit_lines: int | None = Field(default=None, ge=1)
+
+
+class LogBackfillLine(BaseModel):
+    """One line the agent read during a backfill, as its ``tailer.Line`` carries it.
+
+    ``seq`` is the agent tailer's per-source ordinal — ordering and gap metadata
+    rather than a deduplication key — ``ts`` the instant the line was read,
+    ``level`` the agent's parse of the line (one of ``debug``, ``info``,
+    ``warn``, ``error``, ``critical`` or ``fatal``) and ``message`` the line
+    text, capped at the same 65 536 characters a stored line carries. A backfill
+    is a read (plan 0.4.3): the lines are returned to the caller and never
+    inserted into ``log_entries``, which has no dedupe key and would duplicate
+    what the tailer already shipped.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int
+    ts: UtcDatetime
+    # The agent's own level parse, deliberately not a Literal: `critical` and
+    # `fatal` are spellings the tailer emits and the store folds to `error`.
+    level: str
+    message: str = Field(max_length=_MESSAGE_MAX_CHARS)
+
+
+class LogBackfillResponse(BaseModel):
+    """Response of ``POST /api/v1/hosts/{id}/log-sources/{sid}/read``: the lines read.
+
+    ``count`` equals ``len(lines)``: the frames this side actually received. A
+    frame the stream's bounded queue discarded while the reader fell behind is
+    counted in ``dropped`` instead and never appears in ``lines``, so the two
+    numbers together account for what the host sent.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: int
+    lines: list[LogBackfillLine] = []
+    count: int
+    dropped: int = Field(default=0, ge=0)
 
 
 # The agent's log-batch wire contract is defined in `app.schemas.agent`, which

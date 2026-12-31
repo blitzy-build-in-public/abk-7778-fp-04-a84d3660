@@ -71,6 +71,7 @@ import type {
   DeploymentCreateRequest,
   DeploymentFilters,
   DeploymentTarget,
+  DeploymentTargetCreateRequest,
   HealthReport,
   HostAction,
   HostCreateRequest,
@@ -88,6 +89,7 @@ import type {
   LogSourceUpdateRequest,
   MetricFamily,
   MetricResponse,
+  ProbeResponse,
   RollbackRequest,
   RollbackResponse,
   ServiceCheck,
@@ -224,6 +226,15 @@ export interface ServiceCheckResponse {
   check: ServiceCheck;
 }
 
+/**
+ * Response of `POST /api/v1/hosts/{id}/deployment-targets`: the stored target
+ * under `target`, the `{target}` wrapper plan 0.7.3 publishes for the create.
+ * It is the same `DeploymentTarget` shape `GET .../deployment-targets` lists.
+ */
+export interface DeploymentTargetResponse {
+  target: DeploymentTarget;
+}
+
 /* ============================================================================
  * Query keys
  * ========================================================================== */
@@ -318,7 +329,13 @@ const FLEET_FALLBACK_POLL_MS = 15_000;
 const HOST_DETAIL_POLL_MS = 15_000;
 /** Charts: one report interval, so data is at most 30 s old (plan 0.4.5). */
 const CHART_POLL_MS = 30_000;
-/** Container list: 15 s plus immediate invalidation after an action. */
+/**
+ * Container list: 15 s while the read is live, plus immediate invalidation
+ * after an action (plan 0.4.5). A read that has settled in a visible failure is
+ * polled no further: the surface states the cause and offers Retry, a push
+ * invalidation of `['host', id]` or the operator's Retry/Refresh refetches it,
+ * and the first success restores the 15 s poll.
+ */
 const CONTAINER_POLL_MS = 15_000;
 /** Services: push on `host:<id>` plus a 30 s poll (plan 0.4.5). */
 const SERVICES_POLL_MS = 30_000;
@@ -528,8 +545,12 @@ export function useHostMetrics(
  * Container inventory for one host (`GET /api/v1/hosts/{id}/containers`).
  *
  * `all` defaults to true so stopped containers are listed alongside running
- * ones (plan 0.4.5); the 15 s poll covers drift and every container action
- * invalidates the key immediately.
+ * ones (plan 0.4.5). The read polls every 15 s while it is live — the poll
+ * covers drift — and every container action invalidates the key immediately.
+ * A read that has settled in a visible failure is polled no further, because
+ * the surface states the cause and offers Retry: a push invalidation of
+ * `['host', id]` or the operator's Retry/Refresh refetches it, and the first
+ * success restores the 15 s poll.
  */
 export function useContainers(
   hostId: string,
@@ -543,7 +564,11 @@ export function useContainers(
         signal,
       }),
     enabled: isReadEnabled(hostId, options),
-    refetchInterval: CONTAINER_POLL_MS,
+    // Suspended once the read has settled in error: the surface is already
+    // stating the failure and offering Retry. A fetch in flight reports
+    // `pending`, and query-core recomputes the interval on every state change,
+    // so the failure that lands clears it and the first success restores it.
+    refetchInterval: (query) => (query.state.status === 'error' ? false : CONTAINER_POLL_MS),
   });
 }
 
@@ -1037,6 +1062,33 @@ export function useCreateTerminalSession(): UseMutationResult<
   });
 }
 
+/** Variables of `useRunProbe`: the host whose configured checks are probed. */
+export interface ProbeVariables {
+  hostId: string;
+}
+
+/**
+ * Run an on-demand health probe on a host (`POST /hosts/{id}/probe`).
+ *
+ * The request sends no body, which the endpoint defines as "every check the
+ * host has configured". Results come back keyed by check `name`, not by a
+ * `services.id`, so a caller cannot line one up with a discovered-service row.
+ * A probe writes no `host_actions` row (plan 0.4.3), so no audit id is returned
+ * or shown.
+ *
+ * The discovered-services list and any mounted health-history query both sit
+ * under the `['services']` prefix, so one invalidation refreshes the list and
+ * the history of the service the operator has selected.
+ */
+export function useRunProbe(): UseMutationResult<ProbeResponse, ApiRequestError, ProbeVariables> {
+  const queryClient = useQueryClient();
+  return useMutation<ProbeResponse, ApiRequestError, ProbeVariables>({
+    mutationFn: ({ hostId }) =>
+      request<ProbeResponse>(`/hosts/${seg(hostId)}/probe`, { method: 'POST' }),
+    onSuccess: () => invalidate(queryClient, [SERVICES_ROOT]),
+  });
+}
+
 /** Variables of `useAckAlert` and `useResolveAlert`. */
 export interface AlertNoteVariables {
   alertId: number;
@@ -1370,6 +1422,42 @@ export function useRotateHostToken(): UseMutationResult<
   });
 }
 
+/** Variables of `useDeleteHost`. */
+export interface DeleteHostVariables {
+  hostId: string;
+}
+
+/**
+ * Delete a host (`DELETE /hosts/{id}`), admin only; the deletion half of host
+ * enrolment (plan 0.9.1, 0.7.3).
+ *
+ * The backend cascades the host's host-scoped configuration, revokes its agent
+ * token and drops its live control channel, so its agent's next request is a
+ * `401`. The host's metric series stay in InfluxDB until retention expires and
+ * are unreachable from the API because no host row references them any more
+ * (plan 0.7.2).
+ *
+ * The deleted host's cached subtree (`['host', id]` and every child key under
+ * it) is removed rather than invalidated: a refetch of a row that no longer
+ * exists could only answer `404`. The fleet list is invalidated so every
+ * filtered screen drops the row.
+ */
+export function useDeleteHost(): UseMutationResult<
+  void,
+  ApiRequestError,
+  DeleteHostVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<void, ApiRequestError, DeleteHostVariables>({
+    mutationFn: ({ hostId }) =>
+      request<void>(`/hosts/${seg(hostId)}`, { method: 'DELETE' }),
+    onSuccess: (_data, { hostId }) => {
+      queryClient.removeQueries({ queryKey: queryKeys.host(hostId) });
+      return invalidate(queryClient, [HOSTS_ROOT]);
+    },
+  });
+}
+
 /** Variables of `useCreateLogSource`. */
 export interface CreateLogSourceVariables {
   hostId: string;
@@ -1496,6 +1584,46 @@ export function useDeleteServiceCheck(): UseMutationResult<
       }),
     onSuccess: (_data, { hostId }) =>
       invalidate(queryClient, [queryKeys.hostServiceChecks(hostId), SERVICES_ROOT]),
+  });
+}
+
+/** Variables of `useCreateDeploymentTarget`. */
+export interface CreateDeploymentTargetVariables {
+  hostId: string;
+  body: DeploymentTargetCreateRequest;
+}
+
+/**
+ * Add a deployment target (`POST /hosts/{id}/deployment-targets`), admin only.
+ *
+ * A deployment target is the per-host git checkout and service restart the
+ * deploy and rollback actions run against, edited in the dashboard like log
+ * sources and service checks (plan 0.4.3, 0.7.3). The backend pushes the new
+ * target to the agent as a `config.sync` frame; that push is best effort, so an
+ * offline or refusing agent cannot fail the write that already committed the
+ * row.
+ */
+export function useCreateDeploymentTarget(): UseMutationResult<
+  DeploymentTargetResponse,
+  ApiRequestError,
+  CreateDeploymentTargetVariables
+> {
+  const queryClient = useQueryClient();
+  return useMutation<
+    DeploymentTargetResponse,
+    ApiRequestError,
+    CreateDeploymentTargetVariables
+  >({
+    mutationFn: ({ hostId, body }) =>
+      request<DeploymentTargetResponse>(`/hosts/${seg(hostId)}/deployment-targets`, {
+        method: 'POST',
+        body,
+      }),
+    onSuccess: (_data, { hostId }) =>
+      invalidate(queryClient, [
+        queryKeys.hostDeploymentTargets(hostId),
+        queryKeys.host(hostId),
+      ]),
   });
 }
 

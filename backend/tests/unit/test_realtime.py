@@ -243,7 +243,7 @@ def test_publish_builds_the_envelope_shape_the_stream_carries() -> None:
     assert envelope.topic == realtime.TOPIC_FLEET
     assert envelope.seq == 1
     dumped = envelope.model_dump()
-    assert dumped["ts"] == NOW.isoformat()
+    assert dumped["ts"] == "2026-05-04T10:15:30Z"
     assert dumped["data"] == {"cpu_percent": 41.2}
     assert set(dumped) == {"v", "type", "topic", "ts", "seq", "data"}
 

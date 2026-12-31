@@ -810,7 +810,7 @@ async def test_a_disabled_channel_writes_no_row_and_the_other_still_delivers(
 async def test_a_temporary_rcpt_refusal_hides_the_address_and_health_clears_on_success(
     stack: _Stack, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.WARNING, logger="app.services.notifications")
+    caplog.set_level(logging.ERROR, logger="app.services.notifications")
     stack.smtp.rcpt_reply = f"450 4.2.1 <{RECIPIENT}> mailbox busy"
     await notifications.start()
 
@@ -823,8 +823,12 @@ async def test_a_temporary_rcpt_refusal_hides_the_address_and_health_clears_on_s
     assert rows[0].attempts == notifications.MAX_ATTEMPTS
     assert rows[0].error == "smtp temporarily refused the recipients (450)"
     assert RECIPIENT not in rows[0].error
-    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
-    assert warnings
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.ERROR and record.name == "app.services.notifications"
+    ]
+    assert errors, "the undelivered alert must reach the ERROR log"
     assert RECIPIENT not in caplog.text
     assert stack.smtp.messages == []
 

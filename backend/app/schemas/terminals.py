@@ -11,7 +11,7 @@ auth schemas in :mod:`app.schemas.auth`, and the session's audit record in
 
 from __future__ import annotations
 
-from typing import Literal, Self
+from typing import Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -23,6 +23,19 @@ __all__ = [
     "TerminalSessionRequest",
     "TerminalSessionResponse",
 ]
+
+#: The largest single browser input frame the relay accepts, in characters. One paste
+#: past this bound is refused by :class:`TerminalClientFrame` — a debug record, and the
+#: relay keeps running — rather than relayed; 65,536 characters is far more than any
+#: terminal paste, and its JSON is still well inside uvicorn's 16 MiB receive limit.
+MAX_TERMINAL_INPUT_CHARS: Final[int] = 65_536
+
+#: How much of one input frame's text travels in a single ``pty.input`` operation. A
+#: worst-case JSON-escaped character is six bytes (``\uXXXX``), so one chunk encodes to
+#: at most 98,304 bytes of data plus the envelope — far under the agent channel's
+#: 262,144-byte frame bound (``app.agent_hub.protocol.MAX_FRAME_BYTES``), which every
+#: frame this control plane writes must respect.
+TERMINAL_INPUT_CHUNK_CHARS: Final[int] = 16_384
 
 
 class TerminalSessionRequest(BaseModel):
@@ -70,13 +83,17 @@ class TerminalClientFrame(BaseModel):
     ``resume`` and ``close`` carry nothing. ``data`` is the operator's
     keystrokes and may contain anything at all, including text that looks
     like a shell command, because it goes only into the PTY's stdin and never
-    onto a command line (plan 0.4.3); the router must never log it.
+    onto a command line (plan 0.4.3); the router must never log it. It is
+    bounded at :data:`MAX_TERMINAL_INPUT_CHARS` characters so a single browser
+    frame can never become an over-size frame on the agent channel: a longer
+    paste fails validation here, which the router logs at debug and ignores
+    while the relay keeps running.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["input", "resize", "pause", "resume", "close"]
-    data: str | None = None
+    data: str | None = Field(default=None, max_length=MAX_TERMINAL_INPUT_CHARS)
     cols: int | None = Field(default=None, ge=20, le=500)
     rows: int | None = Field(default=None, ge=5, le=200)
 

@@ -25,9 +25,10 @@ Readings taken where the row cannot be carried literally
   canonical loopback — redis on 127.0.0.1:6379 — reads exactly like one bound to every
   address — nginx on 8080. The port *set* is therefore what is compared, and the bind
   class the fixture records as context is printed as a reading rather than asserted.
-* **A discovered service exposes no process name.** ``ServiceRead`` is ``{id, signature,
-  display_name, unit, first_seen_at, last_seen_at, status, ports}``, so the ports on the
-  listing are its evidence of what the process listens on, and the host node's ports are
+* **A topology host node names no process.** ``ServiceRead`` is ``{id, signature,
+  display_name, unit, first_seen_at, last_seen_at, status, ports, process}``, while the
+  host node carries ports alone, so the two are tied by their ports: the ports on the
+  listing are the evidence of what the process listens on, and the host node's ports are
   the same agent inventory read the other way.
 * **Row 5's remaining assertions live in** ``tests/e2e/test_services.py``: the listing with
   ``unit: null`` and ``status: ok``, the transition to ``down`` with the health event it

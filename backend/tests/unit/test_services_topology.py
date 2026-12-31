@@ -10,20 +10,34 @@ a network or a socket:
 * ``record_inventory`` remembers the latest inventory per host synchronously and
   never raises — an empty or non-string host id and a value that is not an
   ``InventoryBlock`` are skipped at debug level, a repeat report replaces the entry
-  and refreshes its recency, and the cache is bounded at ``MAX_TRACKED_HOSTS`` with
-  the oldest host evicted from both the inventories and the metadata;
-* ``latest_inventory`` is the public read of that cache: it answers the
-  inventory recorded for a host, a later report replaces it, an id that never
+  and refreshes its recency, a failure while building either the metadata or the
+  projection leaves the cache untouched, and the cache is bounded at
+  ``MAX_TRACKED_HOSTS`` with the oldest host evicted from both the inventories and
+  the metadata;
+* what it keeps per host is the trimmed projection rather than the whole reported
+  block: the interface addresses that can resolve a connection to a host, the
+  exposed TCP ports, the established connections and each log source's id and size,
+  with the processes, units, containers and host facts dropped at ingest;
+* ``latest_inventory`` is the public read of that cache: it answers the trimmed
+  projection recorded for a host, a later report replaces it, an id that never
   reported and an empty or non-string id are ``None``, it raises nothing and
   leaves the cache's recency ordering untouched, and ``forget_host`` and
   ``reset_topology`` clear it;
 * ``forget_host`` drops a deleted host from the cache and from the snapshot being
   served, taking with it the external leaves only that host's links referenced, and
-  is a no-op with no snapshot or when nothing changed;
-* ``refresh`` reads the five named ``hosts`` columns once, rebuilds the snapshot
-  under a per-loop lock and degrades to the previous snapshot marked stale rather
-  than raising when the read fails — the exception class alone is logged, never the
-  driver message that can carry the DSN;
+  is a no-op with no snapshot or when nothing changed; a call that dropped
+  something counts itself so a build that raced it is dropped rather than
+  installed;
+* ``refresh`` reads the five named ``hosts`` columns once, hands the build of the
+  snapshot to a worker thread through ``run_in_threadpool`` — ``_build_snapshot``
+  takes the host metadata and the trimmed inventories as arguments and reads no
+  module state, which is what makes it safe there — rebuilds under a per-loop lock,
+  drops a build that overlapped a ``forget_host`` instead of installing a graph
+  drawn from pre-delete copies and rebuilds once from the post-delete state (a
+  delete that races every attempt leaves the pruned snapshot, its age and the stale
+  flag untouched, since that drop is not a failure), and degrades to the previous
+  snapshot marked stale rather than raising when the read fails; the exception
+  class alone is logged, never the driver message that can carry the DSN;
 * ``snapshot`` builds on demand when the cache is cold, reports stale for a failed
   rebuild or a snapshot older than ``STALE_AFTER_REFRESHES`` cadences, answers an
   empty fleet with the empty graph and ``stale`` false, drops the external leaves
@@ -38,6 +52,8 @@ a network or a socket:
   edge carrying every port, non-established connections are ignored, a malformed
   address is ignored rather than raised on, and a host that stopped reporting is
   marked stale on its node while keeping its last known ports;
+* the address memo: the same address parsed twice is the same object, a malformed
+  one is still ``None``, and the memo is bounded at ``_MAX_CACHED_ADDRESSES``;
 * ``stats`` summarises the cache as ``{hosts, nodes, links, stale}`` and
   ``reset_topology`` clears it.
 
@@ -49,6 +65,7 @@ or a snapshot cannot leak from one test into another.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta, timezone
@@ -58,7 +75,16 @@ from typing import Any
 import pytest
 
 from app.db.models import HostStatus
-from app.schemas.agent import ConnectionInfo, InterfaceInfo, InventoryBlock, ListeningPort
+from app.schemas.agent import (
+    ConnectionInfo,
+    ContainerInfo,
+    InterfaceInfo,
+    InventoryBlock,
+    ListeningPort,
+    LogSourceInfo,
+    ProcessInfo,
+    SystemdUnit,
+)
 from app.schemas.topology import TopologyNode, TopologyResponse
 from app.services import topology
 
@@ -380,11 +406,27 @@ async def test_record_inventory_records_a_host_status_as_its_wire_spelling(
 # --------------------------------------------------------------------- latest_inventory
 
 
-def test_latest_inventory_returns_the_inventory_a_host_reported() -> None:
-    inventory = _inventory(listeners=[_listener(443)])
+def test_latest_inventory_returns_the_trimmed_projection_a_host_reported() -> None:
+    inventory = _inventory(
+        interfaces=[_interface(addresses=["10.0.0.5/24"])],
+        listeners=[_listener(443)],
+        connections=[_connection(remote="93.184.216.34", remote_port=443)],
+    )
     _record(HOST_A, inventory, host_name="sim-a")
 
-    assert topology.latest_inventory(HOST_A) is inventory
+    assert topology.latest_inventory(HOST_A) == topology._HostInventory(
+        addresses=("10.0.0.5",),
+        ports=(443,),
+        connections=(
+            topology._EstablishedConnection(
+                local_address="10.0.0.5",
+                local_port=41234,
+                remote_address="93.184.216.34",
+                remote_port=443,
+            ),
+        ),
+        log_sources=(),
+    )
 
 
 async def test_latest_inventory_answers_the_inventory_of_a_later_report() -> None:
@@ -394,7 +436,182 @@ async def test_latest_inventory_answers_the_inventory_of_a_later_report() -> Non
     latest = topology.latest_inventory(HOST_A)
 
     assert latest is not None
-    assert [port.port for port in latest.listening_ports] == [8080]
+    assert latest.ports == (8080,)
+
+
+def test_the_projection_keeps_only_the_four_trimmed_fields() -> None:
+    inventory = InventoryBlock(
+        hostname="sim-a",
+        fqdn="sim-a.eu-west-1.internal",
+        os="Debian GNU/Linux 13 (trixie)",
+        kernel="6.12.9-amd64",
+        arch="amd64",
+        uptime_seconds=546268,
+        load1=1.42,
+        load5=1.18,
+        load15=0.96,
+        interfaces=[_interface(addresses=["10.0.0.5/24"])],
+        listening_ports=[_listener(443), _listener(80)],
+        connections=[_connection(remote="93.184.216.34", remote_port=443)],
+        processes=[ProcessInfo(pid=1, name="systemd"), ProcessInfo(pid=21, name="nginx")],
+        units=[SystemdUnit(name="nginx.service", active_state="active", enabled=True)],
+        containers=[
+            ContainerInfo(id="c1", name="web", image="nginx:1.27", state="running"),
+        ],
+        log_sources=[LogSourceInfo(id="7", path="/var/log/app.log", size_bytes=48213)],
+        systemd=True,
+    )
+    _record(HOST_A, inventory, host_name="sim-a")
+
+    latest = topology.latest_inventory(HOST_A)
+
+    assert latest == topology._HostInventory(
+        addresses=("10.0.0.5",),
+        ports=(80, 443),
+        connections=(
+            topology._EstablishedConnection(
+                local_address="10.0.0.5",
+                local_port=41234,
+                remote_address="93.184.216.34",
+                remote_port=443,
+            ),
+        ),
+        log_sources=(topology._LogSourceSize(id="7", size_bytes=48213),),
+    )
+    assert latest is not None
+    assert [field.name for field in dataclasses.fields(latest)] == [
+        "addresses",
+        "ports",
+        "connections",
+        "log_sources",
+    ]
+    # Nothing the whole block carried besides those four survives: the process
+    # table, the units, the containers and the host's own facts are gone, and the
+    # only objects the projection reaches are its own trimmed types.
+    assert {
+        type(latest),
+        *(type(connection) for connection in latest.connections),
+        *(type(source) for source in latest.log_sources),
+    } == {topology._HostInventory, topology._EstablishedConnection, topology._LogSourceSize}
+    for dropped in (
+        "hostname",
+        "fqdn",
+        "os",
+        "kernel",
+        "arch",
+        "boot_time",
+        "uptime_seconds",
+        "load1",
+        "interfaces",
+        "listening_ports",
+        "processes",
+        "units",
+        "containers",
+        "systemd",
+        "container_runtime_error",
+    ):
+        assert not hasattr(latest, dropped)
+
+
+def test_log_source_sizes_survive_the_trimming() -> None:
+    # ``routes_hosts._log_source_sizes`` renders ``last_seen_size`` from these, and a
+    # source's size has no column (plan 0.7.2): the projection is the only place it
+    # lives once the report is cached.
+    inventory = InventoryBlock(
+        hostname="sim-a",
+        log_sources=[
+            LogSourceInfo(id="3", path="/var/log/app.log", size_bytes=48213, inode=11),
+            LogSourceInfo(id="not-a-source", path="/var/log/other.log", size_bytes=0),
+        ],
+    )
+    _record(HOST_A, inventory, host_name="sim-a")
+
+    latest = topology.latest_inventory(HOST_A)
+
+    assert latest is not None
+    assert [(source.id, source.size_bytes) for source in latest.log_sources] == [
+        ("3", 48213),
+        ("not-a-source", 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("connection", "kept"),
+    [
+        pytest.param(_connection(remote="93.184.216.34", remote_port=443), True, id="established"),
+        pytest.param(
+            _connection(remote="93.184.216.34", remote_port=443, state="  Established  "),
+            True,
+            id="established-mixed-case",
+        ),
+        pytest.param(
+            _connection(remote="169.254.10.20", remote_port=9000), True, id="link-local-remote-kept"
+        ),
+        pytest.param(
+            _connection(remote="93.184.216.34", remote_port=443, state="TIME_WAIT"),
+            False,
+            id="not-established",
+        ),
+        pytest.param(
+            _connection(remote="93.184.216.34", remote_port=443, state=""),
+            False,
+            id="blank-state",
+        ),
+        pytest.param(
+            _connection(remote="127.0.0.1", remote_port=6379), False, id="loopback-remote"
+        ),
+        pytest.param(_connection(remote="::1", remote_port=6379), False, id="ipv6-loopback-remote"),
+        pytest.param(_connection(remote="::", remote_port=0), False, id="unspecified-remote"),
+        pytest.param(
+            _connection(remote="not-an-address", remote_port=443), False, id="malformed-remote"
+        ),
+        pytest.param(
+            _connection(local="not-an-address", remote="93.184.216.34", remote_port=443),
+            False,
+            id="malformed-local",
+        ),
+    ],
+)
+def test_the_projection_keeps_only_the_connections_the_graph_can_draw(
+    connection: ConnectionInfo, kept: bool
+) -> None:
+    _record(HOST_A, _inventory(connections=[connection]), host_name="sim-a")
+
+    latest = topology.latest_inventory(HOST_A)
+
+    assert latest is not None
+    assert bool(latest.connections) is kept
+
+
+def test_the_projection_shares_one_string_per_address_within_a_host() -> None:
+    _record(
+        HOST_A,
+        _inventory(
+            interfaces=[_interface(addresses=["10.0.0.5/24"])],
+            connections=[
+                _connection(local_port=41001, remote="93.184.216.34", remote_port=443),
+                _connection(local_port=41002, remote="93.184.216.34", remote_port=443),
+                _connection(local_port=41003, remote="203.0.113.9", remote_port=443),
+            ],
+        ),
+        host_name="sim-a",
+    )
+
+    latest = topology.latest_inventory(HOST_A)
+
+    assert latest is not None
+    first, second, third = latest.connections
+    # A host with thousands of connections to the same few peers otherwise holds
+    # thousands of copies of the same address text.
+    assert first.local_address is second.local_address
+    assert first.remote_address is second.remote_address
+    assert first.local_address is latest.addresses[0]
+    assert first.remote_address is not third.remote_address
+    assert [connection.remote_address for connection in latest.connections] == [
+        "93.184.216.34",
+        "93.184.216.34",
+        "203.0.113.9",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -656,6 +873,169 @@ async def test_refresh_serialises_concurrent_rebuilds() -> None:
     assert session.max_active == 1
     assert len(session.statements) == 2
     assert topology.stats() == {"hosts": 1, "nodes": 1, "links": 0, "stale": 0}
+
+
+async def test_refresh_builds_the_snapshot_in_a_worker_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _record(HOST_A, _inventory(listeners=[_listener(80)]), host_name="sim-a")
+    calls: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
+    in_threadpool = topology.run_in_threadpool
+
+    async def _recording(func: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append((func, args, kwargs))
+        return await in_threadpool(func, *args, **kwargs)
+
+    monkeypatch.setattr(topology, "run_in_threadpool", _recording)
+
+    await topology.refresh(_FakeSession([_row(HOST_A, "sim-a")]), now=NOW)
+
+    assert [call[0] for call in calls] == [topology._build_snapshot]
+    _, args, kwargs = calls[0]
+    hosts, inventories = args
+    # Copies taken on the loop before the hand-off, not the live module state the
+    # thread would be reading while a report lands.
+    assert hosts is not topology._meta
+    assert inventories is not topology._inventories
+    assert list(hosts) == [HOST_A]
+    assert list(inventories) == [HOST_A]
+    assert kwargs == {"now": NOW}
+    assert topology.stats() == {"hosts": 1, "nodes": 1, "links": 0, "stale": 0}
+    response = await topology.snapshot(_FakeSession(), now=NOW)
+    assert _only_node(response).ports == [80]
+
+
+@pytest.mark.parametrize("reported", [True, False], ids=["reported-inventory", "row-only"])
+async def test_refresh_drops_a_build_that_raced_a_host_delete(
+    monkeypatch: pytest.MonkeyPatch, reported: bool
+) -> None:
+    # A delete lands while the snapshot is being built in the worker thread:
+    # forget_host prunes the snapshot being served and drops the cache entry, and the
+    # graph the thread built from the pre-delete copies must not be installed over
+    # it. Both attempts are raced here — one delete each — so the build is dropped
+    # and the pruned snapshot is what stays served until the next cadence.
+    # ``reported`` covers both hosts forget_host can be called for: one that reported
+    # an inventory, and one that only has a row, whose node lives in the snapshot
+    # alone.
+    if reported:
+        _record(HOST_A, _inventory(listeners=[_listener(80)]), host_name="sim-a")
+    _record(HOST_B, _inventory(listeners=[_listener(5432)]), host_name="sim-b")
+    _record(HOST_C, _inventory(listeners=[_listener(443)]), host_name="sim-c")
+    session = _FakeSession([_row(HOST_A, "sim-a"), _row(HOST_B, "sim-b"), _row(HOST_C, "sim-c")])
+    await topology.refresh(session, now=NOW)
+    before = await topology.snapshot(session, now=NOW)
+    assert sorted(_nodes_by_id(before)) == [HOST_A, HOST_B, HOST_C]
+
+    in_threadpool = topology.run_in_threadpool
+    deletions = iter((HOST_A, HOST_B))
+
+    async def _build_then_delete(func: Any, *args: Any, **kwargs: Any) -> Any:
+        built = await in_threadpool(func, *args, **kwargs)
+        topology.forget_host(next(deletions))
+        return built
+
+    monkeypatch.setattr(topology, "run_in_threadpool", _build_then_delete)
+    racing = NOW + timedelta(seconds=30)
+
+    # Both deletes have committed, so the rows this refresh reads no longer carry
+    # either host — which is what the delete path guarantees before it calls
+    # forget_host.
+    await topology.refresh(_FakeSession([_row(HOST_C, "sim-c")]), now=racing)
+
+    served = await topology.snapshot(_FakeSession(), now=racing)
+    assert [node.id for node in served.nodes] == [HOST_C]
+    assert served.links == []
+    # The pruned snapshot, its age and the stale flag are left as forget_host and the
+    # previous install left them: the drop is not a failed refresh.
+    assert served.generated_at == NOW
+    assert served.stale is False
+    assert topology.stats() == {"hosts": 1, "nodes": 1, "links": 0, "stale": 0}
+
+    # Dropping that build does not block later installs: the next tick builds from
+    # the post-delete state and installs what it built.
+    monkeypatch.setattr(topology, "run_in_threadpool", in_threadpool)
+    _record(HOST_C, _inventory(listeners=[_listener(8443)]), host_name="sim-c")
+    later = NOW + timedelta(seconds=60)
+    await topology.refresh(_FakeSession([_row(HOST_C, "sim-c", last_report_at=later)]), now=later)
+
+    rebuilt = await topology.snapshot(_FakeSession(), now=later)
+    assert [node.id for node in rebuilt.nodes] == [HOST_C]
+    assert _only_node(rebuilt).ports == [8443]
+    assert rebuilt.generated_at == later
+    assert rebuilt.stale is False
+
+
+async def test_a_refresh_that_raced_a_host_delete_rebuilds_from_the_post_delete_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The delete path commits before it calls forget_host, so the rows the retry
+    # reads no longer carry the deleted host: the tick ends with a current snapshot
+    # instead of waiting a cadence for the pruned one to be replaced.
+    _record(HOST_A, _inventory(listeners=[_listener(80)]), host_name="sim-a")
+    _record(HOST_C, _inventory(listeners=[_listener(443)]), host_name="sim-c")
+    session = _FakeSession([_row(HOST_A, "sim-a"), _row(HOST_C, "sim-c")])
+    await topology.refresh(session, now=NOW)
+
+    in_threadpool = topology.run_in_threadpool
+    builds = 0
+
+    async def _build_then_delete_once(func: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal builds
+        built = await in_threadpool(func, *args, **kwargs)
+        builds += 1
+        if builds == 1:
+            topology.forget_host(HOST_A)
+        return built
+
+    monkeypatch.setattr(topology, "run_in_threadpool", _build_then_delete_once)
+    racing = NOW + timedelta(seconds=30)
+
+    await topology.refresh(_FakeSession([_row(HOST_C, "sim-c")]), now=racing)
+
+    served = await topology.snapshot(_FakeSession(), now=racing)
+    assert [(node.id, node.ports) for node in served.nodes] == [(HOST_C, [443])]
+    assert served.links == []
+    assert served.generated_at == racing
+    assert served.stale is False
+    assert builds == 2
+    assert topology.stats() == {"hosts": 1, "nodes": 1, "links": 0, "stale": 0}
+
+
+def test_the_snapshot_builder_is_a_pure_function_of_its_arguments() -> None:
+    # Called with explicit mappings and nothing recorded: the graph is built from
+    # the arguments alone, which is what makes it safe to run off the event loop.
+    hosts = {HOST_A: topology._HostMeta(name="sim-a", status="up", last_report_at=NOW)}
+    inventories = {
+        HOST_A: topology._HostInventory(
+            addresses=("10.0.0.5",),
+            ports=(80,),
+            connections=(
+                topology._EstablishedConnection(
+                    local_address="10.0.0.5",
+                    local_port=41234,
+                    remote_address="93.184.216.34",
+                    remote_port=443,
+                ),
+            ),
+            log_sources=(topology._LogSourceSize(id="7", size_bytes=48213),),
+        )
+    }
+
+    built = topology._build_snapshot(hosts, inventories, now=NOW)
+
+    assert topology.stats() == {"hosts": 0, "nodes": 0, "links": 0, "stale": 0}
+    assert [
+        (node.id, node.kind, node.label, node.status, node.ports, node.stale)
+        for node in built.nodes
+    ] == [
+        (HOST_A, "host", "sim-a", "up", [80], False),
+        (EXTERNAL_HTTPS, "external", "93.184.216.34:443", None, [], False),
+    ]
+    assert _link_tuples(built) == [(HOST_A, EXTERNAL_HTTPS, [443], 1)]
+    assert (built.generated_at, built.stale) == (NOW, False)
+    # Nothing was mutated or added to under it: the mappings are read, not written.
+    assert list(hosts) == [HOST_A]
+    assert list(inventories) == [HOST_A]
 
 
 async def test_refresh_lock_is_reused_within_one_event_loop() -> None:
@@ -1328,32 +1708,38 @@ async def test_loopback_and_link_local_addresses_never_resolve_to_a_host() -> No
 
 def test_the_address_map_keeps_only_unique_global_addresses() -> None:
     # Exercised directly because a loopback remote end is also filtered at the edge
-    # level: only the map itself shows which addresses it holds.
+    # level: only the map itself shows which addresses it holds. The inventories are
+    # the trimmed projections the graph is built from, so the filtering of loopback,
+    # link-local and unparseable addresses has already happened when they arrive.
     hosts = {
         HOST_A: topology._HostMeta(name="sim-a", status="up", last_report_at=None),
         HOST_B: topology._HostMeta(name="sim-b", status="up", last_report_at=None),
         HOST_C: topology._HostMeta(name="sim-c", status="up", last_report_at=None),
     }
     inventories = {
-        HOST_A: _inventory(
-            interfaces=[
-                _interface(
-                    addresses=[
-                        "10.0.0.5/24",
-                        "127.0.0.1",
-                        "::1",
-                        "169.254.10.20",
-                        "fe80::1%eth0",
-                    ]
-                ),
-                _interface(
-                    name="eth1",
-                    addresses=["172.17.0.1", "not-an-address", ""],
-                ),
-            ]
+        HOST_A: topology._project_inventory(
+            _inventory(
+                interfaces=[
+                    _interface(
+                        addresses=[
+                            "10.0.0.5/24",
+                            "127.0.0.1",
+                            "::1",
+                            "169.254.10.20",
+                            "fe80::1%eth0",
+                        ]
+                    ),
+                    _interface(
+                        name="eth1",
+                        addresses=["172.17.0.1", "not-an-address", ""],
+                    ),
+                ]
+            )
         ),
-        HOST_B: _inventory(interfaces=[_interface(addresses=["172.17.0.1", "::ffff:10.0.0.6"])]),
-        HOST_C: _inventory(),
+        HOST_B: topology._project_inventory(
+            _inventory(interfaces=[_interface(addresses=["172.17.0.1", "::ffff:10.0.0.6"])])
+        ),
+        HOST_C: topology._project_inventory(_inventory()),
     }
 
     owners = topology._address_owners(hosts, inventories)
@@ -1490,6 +1876,41 @@ async def test_malformed_addresses_are_ignored_rather_than_raised_on() -> None:
 
     assert _link_tuples(response) == [(HOST_A, EXTERNAL_HTTPS, [443], 1)]
     assert sorted(node.kind for node in response.nodes) == ["external", "host"]
+
+
+def test_the_address_memo_answers_the_same_object_for_a_repeated_address() -> None:
+    first = topology._parse_address("10.0.0.5/24")
+    second = topology._parse_address("  10.0.0.5/24  ")
+
+    assert first is not None
+    assert first is second
+    assert str(first) == "10.0.0.5"
+    mapped = topology._parse_address("::ffff:10.0.0.6")
+    assert mapped is not None
+    assert mapped is topology._parse_address("::ffff:10.0.0.6")
+    assert str(mapped) == "10.0.0.6"
+
+
+def test_the_address_memo_is_bounded() -> None:
+    # The text comes from agent payloads, so the memo is bounded at a published
+    # constant rather than growing with every distinct value a report submits.
+    assert topology._MAX_CACHED_ADDRESSES == 8_192
+    assert topology._parse_address_text.cache_info().maxsize == 8192
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="blank"),
+        pytest.param("not-an-address", id="text"),
+        pytest.param("300.0.0.1", id="out-of-range"),
+        pytest.param("10.0.0.5:443", id="with-a-port"),
+    ],
+)
+def test_the_address_memo_still_answers_none_for_a_malformed_address(raw: str) -> None:
+    assert topology._parse_address(raw) is None
+    assert topology._parse_address(raw) is None
 
 
 async def test_a_host_connecting_to_its_own_other_address_is_not_an_edge() -> None:

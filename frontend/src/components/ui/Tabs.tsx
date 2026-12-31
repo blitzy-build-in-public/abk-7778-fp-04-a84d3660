@@ -11,12 +11,23 @@
  *   example) pass `value` plus `onChange` and no `to`. Those items render as
  *   the `Button` primitive, the tree's only button.
  *
- * `aria-selected` and `aria-current` are both derived from `value`, and so is
- * every visual difference between a selected and an idle tab, which keeps the
- * state assistive technology reads and the state on screen from ever
- * disagreeing: the route a tab links to never decides either signal, so a
- * routed list whose `value` does not follow the location still names exactly
- * the tab the caller selected.
+ * `aria-selected` is the list's single state, derived from `value` exactly as
+ * every visual difference between a selected and an idle tab is, which keeps
+ * the state assistive technology reads and the state on screen from ever
+ * disagreeing: the route a tab links to never decides the signal, so a routed
+ * list whose `value` does not follow the location still names exactly the tab
+ * the caller selected. No tab carries `aria-current`: two spellings of one
+ * state give assistive technology a second signal that can disagree with the
+ * first.
+ *
+ * Panel contract (plan 0.6.5): a caller that passes `panelId` renders the
+ * region the tabs control as a `role="tabpanel"` element carrying that id and
+ * naming its selected tab through `aria-labelledby={tabId(panelId, value)}`.
+ * Every tab then carries `aria-controls={panelId}` and the id {@link tabId}
+ * derives for it, so the list and the panel point at each other in both
+ * directions for assistive technology. Without `panelId` neither `aria-controls`
+ * nor a tab id is emitted, so the primitive still stands alone for a list whose
+ * panel is not rendered beside it.
  *
  * Keyboard contract (plan 0.6.5): roving tabindex puts exactly one tab in the
  * Tab order, so Tab enters and leaves the list as a single stop. On a focused
@@ -74,6 +85,27 @@ export interface TabsProps {
   onChange?: (value: string) => void;
   /** Accessible name of the tab list. Required: an unnamed group is unusable. */
   'aria-label': string;
+  /**
+   * Id of the `role="tabpanel"` element these tabs control. When present, every
+   * tab carries `aria-controls={panelId}` and the id {@link tabId} derives for
+   * it, so the panel can name the selected tab with `aria-labelledby`; when
+   * absent neither attribute is emitted. Optional so the primitive stays usable
+   * on its own, and additive because plan 0.6.2 lists `items`, `value` and
+   * `onChange` as the contract.
+   */
+  panelId?: string;
+}
+
+/**
+ * The DOM id of one tab inside the panel it controls: the panel's id plus the
+ * tab's value. Defined here once so the tab's `id` and the panel's
+ * `aria-labelledby` cannot drift apart — the panel names the selected tab by
+ * calling this with the same `panelId` and `value` it hands `Tabs`, and a
+ * value that names no item would name no tab, which is why callers pass the
+ * value they pass as `value`.
+ */
+export function tabId(panelId: string, value: string): string {
+  return `${panelId}-tab-${value}`;
 }
 
 /**
@@ -210,7 +242,13 @@ interface FocusRequest {
  * items carry `to`, `Button`s otherwise, with roving tabindex and arrow-key
  * focus.
  */
-export function Tabs({ items, value, onChange, 'aria-label': ariaLabel }: TabsProps): ReactElement {
+export function Tabs({
+  items,
+  value,
+  onChange,
+  'aria-label': ariaLabel,
+  panelId,
+}: TabsProps): ReactElement {
   // Keyed by `value` rather than held as a list, so focus lookups survive an
   // items array whose length or order changed between renders.
   const tabRefs = useRef(new Map<string, HTMLElement>());
@@ -283,19 +321,25 @@ export function Tabs({ items, value, onChange, 'aria-label': ariaLabel }: TabsPr
         const tabbable = selected || (!hasSelection && item.value === fallbackValue);
         const label = <span style={labelStyle(selected)}>{item.label}</span>;
         const badge = hasBadge(item.badge) ? item.badge : null;
+        // With a panel to control, every tab points at it and carries the id
+        // the panel's `aria-labelledby` names; with no panel both attributes
+        // stay off the element entirely.
+        const tabDomId = panelId === undefined ? undefined : tabId(panelId, item.value);
 
         if (item.to !== undefined) {
           return (
             // `Link`, not `NavLink`: NavLink writes its own `aria-current`
             // from its route match after spreading the props it was given, so
-            // the DOM would mark whichever tab the location matches instead of
-            // the selected one. `Link` passes the attribute straight through.
+            // the DOM would carry a second state signal that follows the
+            // location instead of the selected tab. `aria-selected` is the
+            // list's single state, and `Link` passes the attributes through.
             <Link
               key={item.value}
               to={item.to}
+              id={tabDomId}
               role="tab"
               aria-selected={selected}
-              aria-current={selected ? 'page' : undefined}
+              aria-controls={panelId}
               tabIndex={tabbable ? 0 : -1}
               ref={registerTab(item.value)}
               onKeyDown={(event) => handleKeyDown(event, index)}
@@ -312,8 +356,10 @@ export function Tabs({ items, value, onChange, 'aria-label': ariaLabel }: TabsPr
             <Button
               variant="ghost"
               size="sm"
+              id={tabDomId}
               role="tab"
               aria-selected={selected}
+              aria-controls={panelId}
               tabIndex={tabbable ? 0 : -1}
               ref={registerTab(item.value)}
               onClick={() => onChange?.(item.value)}

@@ -690,6 +690,8 @@ async def test_record_logs_identifiers_only_and_never_the_arguments(
     assert "duration_ms=1250" in line
     assert secret not in line
     assert "web-1" not in line
+    assert caplog.records[0].host_id == HOST_ID
+    assert caplog.records[0].action == "container.restart"
 
 
 # ------------------------------------------------------------------------ record_denied

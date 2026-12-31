@@ -502,6 +502,52 @@ async def test_search_clamps_a_page_to_five_hundred(database: _Database) -> None
     assert next_cursor is not None
 
 
+@pytest.mark.parametrize("limit", [70, 100, 500])
+async def test_search_caps_a_page_at_the_page_message_byte_ceiling(
+    database: _Database, limit: int
+) -> None:
+    """Near-cap lines are trimmed to the page ceiling and the cursor resumes at the last kept row.
+
+    Each line is stored at ``logs.MAX_MESSAGE_BYTES``, so a 70-row request would carry
+    about 4.4 MB of message text; the page stops at ``logs.MAX_PAGE_MESSAGE_BYTES`` and
+    its cursor names the last row it kept, so walking the cursor returns every seeded
+    row exactly once in ``ts DESC, id DESC`` order. The three limits cover both reasons a
+    cursor is issued: a full page of ``limit`` rows (``limit`` equal to the 70 rows) and a
+    page the ceiling trimmed while the database returned fewer rows than ``limit`` —
+    the route's default 100 and its maximum 500 — where a cursor left off would drop the
+    trimmed rows from the walk with no error. Ordinary short lines still fill a 500-row
+    page, which ``test_search_clamps_a_page_to_five_hundred`` covers.
+    """
+    base = datetime(2026, 5, 4, 10, 0, tzinfo=UTC)
+    line_count = 70
+    instants = [base + timedelta(seconds=index) for index in range(line_count)]
+    lines = [
+        LogLineIn(ts=instant, level="info", message="x" * logs.MAX_MESSAGE_BYTES)
+        for instant in instants
+    ]
+    await logs.store(database.session, database.host_id, database.source_id, lines)
+    await database.session.commit()
+
+    first_page, cursor = await logs.search(database.session, limit=limit)
+
+    first_page_bytes = sum(len(item.message.encode("utf-8")) for item in first_page)
+    assert first_page_bytes <= logs.MAX_PAGE_MESSAGE_BYTES
+    assert len(first_page) == logs.MAX_PAGE_MESSAGE_BYTES // logs.MAX_MESSAGE_BYTES
+    assert len(first_page) < line_count
+    assert cursor is not None
+
+    seen = list(first_page)
+    while cursor is not None:
+        page, cursor = await logs.search(database.session, limit=limit, cursor=cursor)
+        page_bytes = sum(len(item.message.encode("utf-8")) for item in page)
+        assert page_bytes <= logs.MAX_PAGE_MESSAGE_BYTES
+        seen.extend(page)
+
+    assert len(seen) == line_count
+    assert len({item.id for item in seen}) == line_count
+    assert [item.ts for item in seen] == sorted(instants, reverse=True)
+
+
 async def test_search_filters_by_level_and_a_half_open_window(database: _Database) -> None:
     """``[start, stop)`` keeps the start instant, drops the stop instant, and applies level."""
     base = datetime(2026, 5, 4, 10, 0, tzinfo=UTC)

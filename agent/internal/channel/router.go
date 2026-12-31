@@ -41,12 +41,16 @@ import (
 // Two concurrency rules hold throughout:
 //
 //   - The frame handlers this file registers run on the connection's single
-//     reader goroutine, in arrival order. Only the short work happens there:
-//     registering a stream, writing to a PTY, resizing one, closing one. Every
-//     operation that waits — a listing, a container action, a log stream, a
-//     terminal's read loop, a pull, a deploy, a backfill — runs on its own
-//     goroutine, so one slow host operation cannot stall the keystrokes of an
-//     operator's terminal.
+//     reader goroutine, in arrival order, and do only short, non-blocking work
+//     there: registering a stream, queueing keystrokes on the terminal
+//     session's input backlog, resizing it, pausing it, closing it. The PTY
+//     write itself runs on the session's own writer goroutine (pty.go):
+//     queueing never waits for the shell, so a program that stops reading
+//     cannot park the reader goroutine and silence the host's control channel.
+//     Every operation that waits — a listing, a container action, a log
+//     stream, a terminal's read loop, a pull, a deploy, a backfill — runs on
+//     its own goroutine, so one slow host operation cannot stall the keystrokes
+//     of an operator's terminal.
 //   - A stream's frames are numbered from 1 under the stream's own mutex, and
 //     its terminal frame is sent exactly once. The control plane's SeqTracker
 //     reads the gap in those numbers as a dropped frame, so two producers on one
@@ -70,6 +74,14 @@ const defaultMaxStreams = 16
 // RouterOptions.RequestTimeout overrides it.
 const defaultRequestTimeout = 30 * time.Second
 
+// streamReapTick is how often a stream's orphan reaper compares its peer
+// deadline against the router's clock. It polls rather than arming a timer for
+// the reason pty.go's supervisor does: RouterOptions.Now is injectable, so a
+// test that advances a fake clock must be noticed without sleeping for the real
+// window. Each tick is one comparison, and MaxStreams bounds how many reapers
+// run at once.
+const streamReapTick = 200 * time.Millisecond
+
 // RouterOptions configures a Router. Config is required; every other field has
 // a defined default.
 type RouterOptions struct {
@@ -82,7 +94,9 @@ type RouterOptions struct {
 	// never terminal content. nil uses slog.Default().
 	Logger *slog.Logger
 
-	// Now is the clock the router stamps on its log lines. nil uses time.Now.
+	// Now is the router's clock: the orphan reapers measure a stream's peer
+	// deadline against it, and a test advances a fake clock rather than
+	// sleeping for the window. nil uses time.Now.
 	Now func() time.Time
 
 	// MaxStreams is the ceiling on streams one connection may hold open at
@@ -96,6 +110,15 @@ type RouterOptions struct {
 	// CodeTimeout and its context is cancelled, which stops the daemon call or
 	// probe batch it was running.
 	RequestTimeout time.Duration
+
+	// StreamReapAfter is how long a non-terminal stream survives without a
+	// frame from the control plane. Zero or negative takes DefaultReapAfter,
+	// the same 30s window a terminal session's own peer deadline uses: the
+	// control plane heartbeats every stream it keeps open with stream.keepalive
+	// well inside it, so a stream past it belongs to a peer that is gone. It is
+	// measured against Now, so a test can reap a stream by advancing a fake
+	// clock rather than by sleeping for the window.
+	StreamReapAfter time.Duration
 
 	// Docker answers the docker.* operations. nil means the Docker runtime is
 	// unavailable on this host: every docker.* op is answered with
@@ -167,6 +190,9 @@ func NewRouter(opts RouterOptions) (*Router, error) {
 	}
 	if opts.RequestTimeout <= 0 {
 		opts.RequestTimeout = defaultRequestTimeout
+	}
+	if opts.StreamReapAfter <= 0 {
+		opts.StreamReapAfter = DefaultReapAfter
 	}
 	return &Router{
 		opts:     opts,
@@ -285,9 +311,10 @@ func opOf(f Frame) (string, error) {
 }
 
 // onRequest handles a `request` frame. A frame bound to a stream id is a stream
-// control operation (keystrokes, a resize, a close) and is applied inline
-// because it is short and ordered; anything else is a one-shot operation and
-// runs on its own goroutine so a slow daemon call cannot delay the next frame.
+// control operation (keystrokes, a resize, flow control, a heartbeat, a close)
+// and is applied inline because it is short, non-blocking and ordered; anything
+// else is a one-shot operation and runs on its own goroutine so a slow daemon
+// call cannot delay the next frame.
 func (r *Router) onRequest(ctx context.Context, f Frame) {
 	if f.StreamID != "" {
 		r.handleStreamControl(ctx, f)
@@ -352,6 +379,29 @@ func (r *Router) requestTimeout() time.Duration {
 	return defaultRequestTimeout
 }
 
+// streamReapAfter reads the resolved orphan-reap window for a non-terminal
+// stream.
+func (r *Router) streamReapAfter() time.Duration {
+	if r.opts.StreamReapAfter > 0 {
+		return r.opts.StreamReapAfter
+	}
+	return DefaultReapAfter
+}
+
+// now reads the router's clock, the one the orphan reapers measure a stream's
+// peer deadline against.
+func (r *Router) now() time.Time {
+	if r.opts.Now != nil {
+		return r.opts.Now()
+	}
+	return time.Now()
+}
+
+// touchPeer records that the control plane sent a frame for this stream.
+func (r *Router) touchPeer(st *streamState) {
+	st.touchPeer(r.now())
+}
+
 // answerOpError answers a failed one-shot operation. When the request's own
 // deadline is what ended it, the answer is CodeTimeout: the operation's client
 // reports its own cancellation as `cancelled`, which is right for a stream whose
@@ -392,7 +442,11 @@ func (r *Router) onStreamOpen(ctx context.Context, f Frame) {
 
 // startStream registers a stream for the operation named and starts the
 // operation on its own goroutine. The stream is registered before the goroutine
-// starts, so a `stream.close` that arrives in the same batch of frames finds it.
+// starts, so a control frame that arrives in the same batch of frames finds it.
+//
+// Every stream kind but a terminal gets the router's orphan reaper: a terminal
+// stream's own session carries the peer deadline (pty.go), and stream.keepalive
+// moves both.
 func (r *Router) startStream(ctx context.Context, f Frame, op string) {
 	if f.StreamID == "" {
 		r.logger().Warn("refusing a stream operation with no stream id",
@@ -409,16 +463,21 @@ func (r *Router) startStream(ctx context.Context, f Frame, op string) {
 
 	switch op {
 	case OpDockerLogs:
+		r.startStreamReaper(st)
 		go r.runDockerLogs(st, f)
 	case OpDockerPull:
+		r.startStreamReaper(st)
 		go r.runDockerPull(st, f)
 	case OpPtyOpen:
 		go r.runPTY(st, f)
 	case OpDeployRun:
+		r.startStreamReaper(st)
 		go r.runDeploy(st, f, false)
 	case OpDeployRollback:
+		r.startStreamReaper(st)
 		go r.runDeploy(st, f, true)
 	case OpLogsRead:
+		r.startStreamReaper(st)
 		go r.runLogsRead(st, f)
 	case OpDockerList, OpDockerInspect, OpDockerStart, OpDockerStop, OpDockerRestart, OpProbeRun:
 		st.fail(CodeUnsupported, fmt.Sprintf("%s answers with a response, not a stream", op))
@@ -430,6 +489,49 @@ func (r *Router) startStream(ctx context.Context, f Frame, op string) {
 		)
 		st.fail(CodeUnsupported, fmt.Sprintf("operation %q is not supported", op))
 	}
+}
+
+// startStreamReaper starts the orphan reaper for a stream that is not a
+// terminal.
+//
+// The control plane heartbeats every stream it keeps open with stream.keepalive
+// (plan 0.4.5), so a non-terminal stream — a container log tail, a pull, a
+// deploy, a rollback, a log backfill — whose heartbeats stop belongs to a
+// control plane that is gone or has forgotten it, and plan 0.4.5 has the agent
+// reap the orphan rather than let the work run with nobody reading it. It is
+// one goroutine per stream, bounded by MaxStreams, and it ends when the
+// stream's context does.
+func (r *Router) startStreamReaper(st *streamState) {
+	go func() {
+		ticker := time.NewTicker(streamReapTick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-st.ctx.Done():
+				return
+			case <-ticker.C:
+				if !st.peerExpired(r.now(), r.streamReapAfter()) {
+					continue
+				}
+				r.reapStream(st)
+				return
+			}
+		}
+	}()
+}
+
+// reapStream ends a stream whose control plane went silent. It sends nothing —
+// the peer that would read a terminal frame is the one that stopped sending —
+// and cancels the stream's context, so the operation's daemon call or git
+// command stops and the stream's slot is released.
+func (r *Router) reapStream(st *streamState) {
+	st.cancel()
+	st.markEnded()
+	r.streamDone(st.id)
+	r.logger().Info("reaped an orphaned stream",
+		slog.String("stream_id", st.id),
+		slog.Duration("reap_after", r.streamReapAfter()),
+	)
 }
 
 // handleStreamControl applies a stream-control request (a `request` frame bound
@@ -451,10 +553,11 @@ func (r *Router) handleStreamControl(_ context.Context, f Frame) {
 }
 
 // applyStreamControl applies one control operation to the stream it names. The
-// pty.input and pty.resize operations act on a terminal session's own stream;
-// pty.close and stream.close end it. Both spellings of the close exist — the
-// folder brief's pty.close op and the control plane's generic stream.close op —
-// and both are honoured.
+// pty.input, pty.resize, pty.pause and pty.resume operations act on a terminal
+// session's own stream, pty.close ends it, and stream.keepalive records the
+// control plane's per-stream heartbeat. Every one of them is refused with
+// CodeInvalidPayload when the stream id is not open here, and an op outside the
+// closed set is answered CodeUnsupported.
 func (r *Router) applyStreamControl(f Frame, op string) {
 	st, ok := r.stream(f.StreamID)
 	if !ok {
@@ -468,10 +571,14 @@ func (r *Router) applyStreamControl(f Frame, op string) {
 		r.applyPtyInput(st, f)
 	case OpPtyResize:
 		r.applyPtyResize(st, f)
+	case OpPtyPause:
+		r.applyPtyPause(st, f)
+	case OpPtyResume:
+		r.applyPtyResume(st, f)
 	case OpPtyClose:
 		r.applyPtyClose(st, f)
-	case OpStreamClose:
-		r.applyStreamClose(st, f)
+	case OpStreamKeepalive:
+		r.applyStreamKeepalive(st)
 	default:
 		r.logger().Warn("refusing an unknown stream-control operation",
 			slog.String("type", f.Type),
@@ -544,11 +651,11 @@ func isStreamOp(op string) bool {
 }
 
 // isStreamControlOp reports whether op acts on a stream an earlier stream.open
-// opened: a terminal's keystrokes, geometry and close, and the generic
-// stream.close.
+// opened: a terminal's keystrokes, geometry, flow control and close, and the
+// per-stream keepalive.
 func isStreamControlOp(op string) bool {
 	switch op {
-	case OpPtyInput, OpPtyResize, OpPtyClose, OpStreamClose:
+	case OpPtyInput, OpPtyResize, OpPtyPause, OpPtyResume, OpPtyClose, OpStreamKeepalive:
 		return true
 	default:
 		return false
@@ -590,12 +697,13 @@ func (r *Router) newStream(parent context.Context, id string) (*streamState, err
 	}
 	ctx, cancel := context.WithCancel(parent)
 	st := &streamState{
-		id:     id,
-		ctx:    ctx,
-		cancel: cancel,
-		client: r.client,
-		router: r,
-		logger: r.logger(),
+		id:       id,
+		ctx:      ctx,
+		cancel:   cancel,
+		client:   r.client,
+		router:   r,
+		logger:   r.logger(),
+		lastPeer: r.now(),
 	}
 	r.streams[id] = st
 	return st, nil
@@ -636,7 +744,8 @@ func (r *Router) streamDone(id string) {
 }
 
 // streamState is one open stream: its id, its context, the connection it writes
-// on, and the sequence number of its last data frame.
+// on, the sequence number of its last data frame and the last time the control
+// plane said anything about it.
 type streamState struct {
 	id     string
 	ctx    context.Context
@@ -649,6 +758,26 @@ type streamState struct {
 	seq     uint64
 	ended   bool
 	session *Session
+	// lastPeer is when the control plane last sent a frame for this stream:
+	// a stream.keepalive, or a control op it accepted. The orphan reaper
+	// measures the reap window from it.
+	lastPeer time.Time
+}
+
+// touchPeer records a frame from the control plane for this stream, pushing the
+// stream's orphan deadline out by StreamReapAfter.
+func (s *streamState) touchPeer(now time.Time) {
+	s.mu.Lock()
+	s.lastPeer = now
+	s.mu.Unlock()
+}
+
+// peerExpired reports whether the stream has gone a whole reap window without a
+// frame from the control plane.
+func (s *streamState) peerExpired(now time.Time, after time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !now.Before(s.lastPeer.Add(after))
 }
 
 // markEnded marks the stream ended without sending anything — used when the
@@ -1212,11 +1341,16 @@ func (r *Router) runPTY(st *streamState, f Frame) {
 	})
 }
 
-// applyPtyInput writes an operator's keystrokes to the stream's terminal.
+// applyPtyInput queues an operator's keystrokes for the stream's terminal.
 //
 // The payload's data is the only free-form text the channel carries, and it
 // goes to the PTY's stdin and nowhere else: never to a command line, a log line
-// or an error message.
+// or an error message. Queueing is non-blocking — the session's own writer
+// goroutine performs the write — so this handler cannot park the reader
+// goroutine on a shell that has stopped reading. A full backlog is answered
+// CodeBusy, which tells the control plane the program on the host is not
+// reading; a session that has already ended answers nothing, because its stream
+// is on its way to a terminal frame either way.
 func (r *Router) applyPtyInput(st *streamState, f Frame) {
 	var req struct {
 		Data string `json:"data"`
@@ -1231,8 +1365,19 @@ func (r *Router) applyPtyInput(st *streamState, f Frame) {
 		return
 	}
 	session.Touch()
-	if _, err := session.Write([]byte(req.Data)); err != nil {
-		r.logger().Warn("pty input could not be written",
+	r.touchPeer(st)
+	switch err := session.Send([]byte(req.Data)); {
+	case err == nil:
+	case errors.Is(err, ErrInputFull):
+		r.logger().Warn("pty input refused: the terminal's input backlog is full",
+			slog.String("stream_id", st.id))
+		r.answerError(f, CodeBusy,
+			"the terminal input buffer is full: the program on the host is not reading")
+	case errors.Is(err, ErrSessionClosed):
+		r.logger().Debug("pty input dropped: the terminal session has ended",
+			slog.String("stream_id", st.id))
+	default:
+		r.logger().Warn("pty input could not be queued",
 			slog.String("stream_id", st.id), slog.String("error", errString(err)))
 	}
 }
@@ -1253,12 +1398,62 @@ func (r *Router) applyPtyResize(st *streamState, f Frame) {
 		return
 	}
 	session.Touch()
+	r.touchPeer(st)
 	if err := session.Resize(req.Cols, req.Rows); err != nil {
 		code, ok := PTYCode(err)
 		if !ok {
 			code = CodeInvalidPayload
 		}
 		r.answerError(f, code, "the terminal size was refused")
+	}
+}
+
+// applyPtyPause stops the stream's reader draining the PTY, which is the
+// backpressure plan 0.4.5 gives the browser: a browser whose buffer crosses its
+// high-water mark sends pty.pause, the shell's output then fills the PTY's
+// buffer and the program writing to it blocks, exactly as it would behind a
+// slow terminal. Nothing is answered on success, like every other control op;
+// a stream that holds no terminal session is refused the way a resize is.
+func (r *Router) applyPtyPause(st *streamState, f Frame) {
+	session, ok := st.pty()
+	if !ok {
+		r.answerError(f, CodeInvalidPayload, "this stream holds no terminal session")
+		return
+	}
+	session.Touch()
+	r.touchPeer(st)
+	session.Pause()
+}
+
+// applyPtyResume lets the stream's reader drain the PTY again, the other half
+// of plan 0.4.5's flow control: the browser sends it once its buffer falls
+// below the low-water mark, and stream.data frames flow again. Resuming a
+// running session is a no-op in pty.go, so a resume that arrives after a close
+// is harmless.
+func (r *Router) applyPtyResume(st *streamState, f Frame) {
+	session, ok := st.pty()
+	if !ok {
+		r.answerError(f, CodeInvalidPayload, "this stream holds no terminal session")
+		return
+	}
+	session.Touch()
+	r.touchPeer(st)
+	session.Resume()
+}
+
+// applyStreamKeepalive records the control plane's per-stream heartbeat.
+//
+// The control plane sends one for every stream it keeps open (plan 0.4.5), so
+// it is the liveness signal both orphan reapers measure: the stream's own peer
+// deadline here, which reaps a non-terminal stream, and a terminal session's
+// peer deadline through Touch, which is why an operator who is reading and
+// thinking is not reaped like a dead backend. Nothing is answered on success —
+// a heartbeat is sent for streams of every kind and nothing waits on an answer —
+// and a stream id that is not open is refused like any other control op.
+func (r *Router) applyStreamKeepalive(st *streamState) {
+	r.touchPeer(st)
+	if session, ok := st.pty(); ok {
+		session.Touch()
 	}
 }
 
@@ -1273,21 +1468,6 @@ func (r *Router) applyPtyClose(st *streamState, f Frame) {
 	r.logger().Info("closing a terminal session on the operator's request",
 		slog.String("stream_id", st.id))
 	_ = session.Close(ReasonPeerClose)
-}
-
-// applyStreamClose tears down any stream kind on the control plane's request.
-func (r *Router) applyStreamClose(st *streamState, _ Frame) {
-	session, hasSession := st.pty()
-	if hasSession {
-		_ = session.Close(ReasonPeerClose)
-		return
-	}
-	// A non-terminal stream ends when its context is cancelled: the operation's
-	// goroutine observes it, stops its daemon call or git command, and sends
-	// nothing more.
-	st.cancel()
-	r.streamDone(st.id)
-	st.markEnded()
 }
 
 // ---------------------------------------------------------------------------

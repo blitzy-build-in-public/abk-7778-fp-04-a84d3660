@@ -28,21 +28,25 @@
  *   `colSpan` then matches the columns actually drawn. The choice costs a
  *   header above an empty state and buys a stable layout and valid markup.
  *
- * - `rowKey` is React's `key` and nothing else, so reordering or refetching
- *   `rows` leaves each row's identity intact and its DOM node reused.
+ * - `rowKey` is React's `key` and the key the hover state follows, so
+ *   reordering or refetching `rows` leaves each row's identity intact, its DOM
+ *   node reused and a hovered fill attached to the row it belongs to rather
+ *   than to a position.
  *
  * - Supplying `onRowClick` makes a row operable by keyboard and pointer (plan
- *   0.6.5): the `<tr>` takes `tabIndex={0}` and `cursor: pointer`, and it
+ *   0.6.5): the `<tr>` takes `tabIndex={0}` and `cursor: pointer`, it
  *   activates on click, Enter and Space (Space calls `preventDefault` so the
- *   page does not scroll). The global `*:focus-visible` ring of
- *   `styles/tokens.css` is the focus indicator and is never restated or
+ *   page does not scroll), and while the pointer is over it the row paints the
+ *   `colors.control` hover fill in place of its alternating band, over the
+ *   `transition` token's duration (plan 0.6.3). The global `*:focus-visible`
+ *   ring of `styles/tokens.css` is the focus indicator and is never restated or
  *   suppressed here; as on the scroll region below, the row states only an
  *   inset `outline-offset`, because a row spans the scroll box and that ring
  *   drawn outward loses its left and right sides to the box's clip.
  *   `role="button"` is deliberately not set on the row: that would erase the
- *   row semantics the columns depend on, so the visible cursor, the focus ring
- *   and the cell text carry the affordance. Without `onRowClick` a row takes no
- *   tab stop and no handler.
+ *   row semantics the columns depend on, so the visible cursor, the hovered
+ *   fill, the focus ring and the cell text carry the affordance. Without
+ *   `onRowClick` a row takes no tab stop, no handler and no hover state.
  *
  * - A click that starts inside an interactive descendant (a Link, a Button, a
  *   form field) does not also activate the row: the row's handler inspects the
@@ -70,9 +74,12 @@
  * design layer carries no border-width token for a table rule, so the header,
  * the body and one row to the next are separated by alternating
  * `colors.bg`/`colors.surface` fills and cell padding instead of hairlines, and
- * no `outline` is written anywhere. `align` and `width` belong to the caller
- * and are forwarded untouched; this file builds no length of its own.
+ * no `outline` is written anywhere. A hovered interactive row swaps its band
+ * for `colors.control`, the control-well token, and transitions it over the
+ * `transition` token's duration (plan 0.6.3). `align` and `width` belong to the
+ * caller and are forwarded untouched; this file builds no length of its own.
  */
+import { useState } from 'react';
 import type {
   CSSProperties,
   KeyboardEvent,
@@ -81,7 +88,15 @@ import type {
   ReactNode,
 } from 'react';
 
-import { colors, fonts, fontSizes, fontWeights, lineHeight, space } from '../../theme';
+import {
+  colors,
+  fonts,
+  fontSizes,
+  fontWeights,
+  lineHeight,
+  space,
+  transition,
+} from '../../theme';
 import { StateMessage } from './StateMessage';
 
 /** Horizontal alignment a column may ask for; defaults to `left` for header and cell alike. */
@@ -110,7 +125,7 @@ export interface TableProps<Row> {
   columns: TableColumn<Row>[];
   /** Rows in display order; an empty array renders the empty state. */
   rows: Row[];
-  /** Identifies a row for React's key. Used for the key and nothing else. */
+  /** Identifies a row for React's key and for the hover state. */
   rowKey: (row: Row) => string;
   /** Empty-state message: a string becomes the `StateMessage` text, any other node is rendered as given. */
   empty?: ReactNode;
@@ -120,7 +135,7 @@ export interface TableProps<Row> {
    * the rows already on screen.
    */
   loading?: boolean;
-  /** Makes each row a click and keyboard target (Enter/Space). Omitted: rows are inert. */
+  /** Makes each row a click, hover and keyboard target (Enter/Space). Omitted: rows are inert. */
   onRowClick?: (row: Row) => void;
   /** Accessible name of the table, rendered as a `<caption>` inside the table itself. */
   caption?: string;
@@ -215,11 +230,20 @@ const STATE_CELL_STYLE: CSSProperties = {
 };
 
 /**
- * Hover would be an invented state here (no design variant defines one), so the
- * interactive affordance is the pointer cursor, the focus ring and the row's
- * own text.
+ * Hover of an interactive row. Inline styles cannot express `:hover`, so the
+ * pointer state lives in component state — the same technique `Button` and
+ * `SidebarLink` use — and the hovered row takes `colors.control`, the token
+ * `Field` paints a control's well with (plan 0.6.3). That fill keeps the
+ * alternation readable: it sits one step below `colors.bg`, so a hovered row
+ * differs from both band fills (`colors.surface`/`colors.bg`) and from its
+ * neighbours, and `colors.text` on it measures 16.36:1, above the design
+ * layer's 4.5:1 minimum. The fill transitions over `transition`, the token
+ * plan 0.6.3 reserves for hover and state changes; the pointer cursor and the
+ * focus ring remain the row's other affordances.
  */
 const INTERACTIVE_ROW_CURSOR = 'pointer';
+const INTERACTIVE_ROW_HOVER_FILL = colors.control;
+const ROW_HOVER_TRANSITION = `background-color ${transition}`;
 
 /**
  * Elements inside a cell that own their own pointer and keyboard activation. A
@@ -306,14 +330,24 @@ function bodyCellStyle<Row>(column: TableColumn<Row>): CSSProperties {
  * from the `bg`-filled header directly above it, and each row differs from its
  * neighbours without a hairline (plan 0.6.5).
  *
+ * A hovered interactive row replaces its band with
+ * {@link INTERACTIVE_ROW_HOVER_FILL} and transitions that fill over
+ * {@link ROW_HOVER_TRANSITION}; only an interactive row ever receives hover,
+ * so an inert row's style is exactly the band it always had.
+ *
  * An interactive row is a tab stop, so it carries the focus ring inset for the
  * reason stated on {@link FOCUS_RING_INSET_OFFSET}: the row spans the scroll
  * box, and the ring drawn outward would lose its left and right sides to the
  * box's clip.
  */
-function rowStyle(index: number, interactive: boolean): CSSProperties {
+function rowStyle(index: number, interactive: boolean, hovered: boolean): CSSProperties {
   return {
-    backgroundColor: index % 2 === 1 ? colors.bg : colors.surface,
+    backgroundColor: hovered
+      ? INTERACTIVE_ROW_HOVER_FILL
+      : index % 2 === 1
+        ? colors.bg
+        : colors.surface,
+    transition: interactive ? ROW_HOVER_TRANSITION : undefined,
     cursor: interactive ? INTERACTIVE_ROW_CURSOR : undefined,
     outlineOffset: interactive ? FOCUS_RING_INSET_OFFSET : undefined,
   };
@@ -364,6 +398,11 @@ export function Table<Row>({
   caption,
 }: TableProps<Row>): ReactElement {
   const interactive = onRowClick !== undefined;
+  // Inline styles cannot express `:hover`, so the hovered row lives in state,
+  // keyed by `rowKey` so the fill stays with the row it belongs to through a
+  // reorder or a refetch instead of following a position. Only an interactive
+  // table ever sets it.
+  const [hoveredRowKey, setHoveredRowKey] = useState<string | null>(null);
   const hasRows = rows.length > 0;
   // A row's `colSpan` must cover every rendered column; a degenerate call with
   // no columns still spans one cell so the state row stays valid markup.
@@ -425,25 +464,46 @@ export function Table<Row>({
         ) : null}
         <tbody>
           {hasRows ? (
-            rows.map((row, index) => (
-              <tr
-                key={rowKey(row)}
-                tabIndex={interactive ? 0 : undefined}
-                style={rowStyle(index, interactive)}
-                onClick={
-                  interactive ? (event) => handleRowClick(event, row) : undefined
-                }
-                onKeyDown={
-                  interactive ? (event) => handleRowKeyDown(event, row) : undefined
-                }
-              >
-                {columns.map((column) => (
-                  <td key={column.key} style={bodyCellStyle(column)}>
-                    {column.render(row)}
-                  </td>
-                ))}
-              </tr>
-            ))
+            rows.map((row, index) => {
+              const key = rowKey(row);
+              const hovered = interactive && hoveredRowKey === key;
+              return (
+                <tr
+                  key={key}
+                  tabIndex={interactive ? 0 : undefined}
+                  style={rowStyle(index, interactive, hovered)}
+                  onMouseEnter={
+                    interactive
+                      ? () => {
+                          setHoveredRowKey(key);
+                        }
+                      : undefined
+                  }
+                  onMouseLeave={
+                    interactive
+                      ? () => {
+                          // Only the row the pointer just left gives up the
+                          // fill, so a leave arriving after the next row's
+                          // enter cannot clear the row now under the pointer.
+                          setHoveredRowKey((current) => (current === key ? null : current));
+                        }
+                      : undefined
+                  }
+                  onClick={
+                    interactive ? (event) => handleRowClick(event, row) : undefined
+                  }
+                  onKeyDown={
+                    interactive ? (event) => handleRowKeyDown(event, row) : undefined
+                  }
+                >
+                  {columns.map((column) => (
+                    <td key={column.key} style={bodyCellStyle(column)}>
+                      {column.render(row)}
+                    </td>
+                  ))}
+                </tr>
+              );
+            })
           ) : (
             renderStateRow(
               stateColSpan,

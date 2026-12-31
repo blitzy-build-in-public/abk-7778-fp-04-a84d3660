@@ -511,7 +511,7 @@ def test_the_envelope_dump_is_json_ready_with_an_iso_timestamp() -> None:
         "v": 1,
         "type": "host.status",
         "topic": "fleet",
-        "ts": "2026-05-04T10:15:30+00:00",
+        "ts": "2026-05-04T10:15:30Z",
         "seq": 42,
         "data": {},
     }
@@ -526,7 +526,21 @@ def test_the_envelope_normalises_an_offset_timestamp_to_utc() -> None:
     envelope = StreamEnvelope(type="alert.state", topic="alerts", ts=moment, seq=1, data={})
 
     assert envelope.ts == NOW
-    assert envelope.model_dump()["ts"] == "2026-05-04T10:15:30+00:00"
+    assert envelope.model_dump()["ts"] == "2026-05-04T10:15:30Z"
+
+
+def test_a_microsecond_timestamp_keeps_its_fraction_with_the_z_suffix() -> None:
+    """A sub-second instant serialises as fractional seconds plus ``Z`` and round-trips."""
+    moment = datetime(2026, 5, 4, 10, 15, 30, 598045, tzinfo=UTC)
+    envelope = StreamEnvelope(type="alert.event", topic="alerts", ts=moment, seq=7, data={})
+
+    expected = "2026-05-04T10:15:30.598045Z"
+    assert envelope.model_dump()["ts"] == expected
+    assert envelope.model_dump(mode="json")["ts"] == expected
+    assert json.loads(envelope.model_dump_json())["ts"] == expected
+    round_tripped = StreamEnvelope.model_validate_json(envelope.model_dump_json())
+    assert round_tripped.ts == moment
+    assert round_tripped.model_dump() == envelope.model_dump()
 
 
 def test_the_envelope_defaults_the_version_to_one() -> None:
@@ -611,7 +625,7 @@ def test_every_documented_type_validates_on_every_documented_topic(
     assert dumped["v"] == 1
     assert dumped["type"] == message_type
     assert dumped["topic"] == topic
-    assert dumped["ts"] == "2026-05-04T10:15:30+00:00"
+    assert dumped["ts"] == "2026-05-04T10:15:30Z"
     assert dumped["seq"] == 42
     assert dumped["data"] == data
 
@@ -640,6 +654,15 @@ def test_token_response_dumps_exactly_the_published_pair() -> None:
 def test_token_response_declares_no_refresh_or_secret_field() -> None:
     """The refresh token travels in an HttpOnly cookie, so the body has no field for it."""
     assert list(TokenResponse.model_fields) == ["access_token", "expires_in"]
+
+
+def test_token_response_hides_the_access_token_from_its_repr() -> None:
+    token = TokenResponse(access_token="plaintext-sentinel", expires_in=900)
+
+    assert token.access_token == "plaintext-sentinel"
+    assert "plaintext-sentinel" not in repr(token)
+    assert "access_token" not in repr(token)
+    assert token.model_dump() == {"access_token": "plaintext-sentinel", "expires_in": 900}
 
 
 @pytest.mark.parametrize("field", ["token_type", "refresh_token", "refresh", "secret"])
@@ -799,6 +822,15 @@ def test_ticket_response_carries_the_ticket_and_its_aware_expiry() -> None:
         "ticket": "tkt",
         "expires_at": "2026-05-04T10:15:30Z",
     }
+
+
+def test_ticket_response_hides_the_ticket_from_its_repr() -> None:
+    response = TicketResponse(ticket="plaintext-sentinel", expires_at=NOW)
+
+    assert response.ticket == "plaintext-sentinel"
+    assert "plaintext-sentinel" not in repr(response)
+    assert "ticket" not in repr(response)
+    assert response.model_dump() == {"ticket": "plaintext-sentinel", "expires_at": NOW}
 
 
 def test_ticket_response_refuses_a_naive_expiry() -> None:

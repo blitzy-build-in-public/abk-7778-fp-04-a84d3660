@@ -22,9 +22,15 @@
  *   holds no rows for this host, and a successful read clears it on the render
  *   it sets data (plan 0.4.5, 0.7.5, 0.14.1).
  *
- * No host action lives here: the plan exposes no probe trigger through this
- * screen and signatures are code rather than rows (plan 0.4.4), so the tab has
- * no button, no form and no edit affordance at all.
+ * The one host action on this screen is the on-demand probe (plan 0.7.5 "Host
+ * detail → Services"): "Run probe" posts `POST /api/v1/hosts/{id}/probe` — no
+ * body, which the endpoint defines as every check the host has configured —
+ * behind `<RoleGate required="operator">`, and the per-check answer is listed
+ * beneath it. Results are keyed by check `name` rather than by a `services.id`,
+ * so they are listed as returned and never lined up with a table row, and a
+ * probe writes no audit row (plan 0.4.3), so no audit id is rendered. Signatures
+ * are code rather than rows (plan 0.4.4), so the tab has no form and no edit
+ * affordance.
  *
  * Every colour, length, radius, shadow and font comes from `theme.ts` (plan
  * 0.6.5), and colour reaches the screen only through `StatusBadge` tones, so a
@@ -35,15 +41,22 @@ import type { CSSProperties, ReactElement } from 'react';
 import { useParams } from 'react-router';
 
 import type { ApiRequestError } from '../../api/client';
-import { useServiceHealth, useServices } from '../../api/queries';
+import { useRunProbe, useServiceHealth, useServices } from '../../api/queries';
 import type { TimeWindow } from '../../api/queries';
-import type { ServiceHealthEvent, ServiceStatus, ServiceWithStatus } from '../../api/types';
+import type {
+  ServiceHealthEvent,
+  ServiceProbeResult,
+  ServiceStatus,
+  ServiceWithStatus,
+} from '../../api/types';
 import { StatusBadge } from '../../components/ui/Badge';
 import type { StatusTone } from '../../components/ui/Badge';
+import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
+import { RoleGate } from '../auth/RoleGate';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 
 /* ============================================================================
@@ -91,6 +104,17 @@ const HEALTH_EMPTY_MESSAGE = 'No health events yet.';
 /** Calm fallbacks for a failed request that carried no message of its own. */
 const SERVICES_ERROR_FALLBACK = 'Could not load services for this host.';
 const HEALTH_ERROR_FALLBACK = "Could not load this service's health history.";
+const PROBE_ERROR_FALLBACK = 'Could not run a probe on this host.';
+
+/** Label of the on-demand probe action and the accessible name of its results. */
+const PROBE_RUN_LABEL = 'Run probe';
+const PROBE_RESULTS_LABEL = 'Probe results';
+
+/**
+ * The empty answer of a probe: the host has no configured check to run, which
+ * is an answer rather than an error (plan 0.7.5).
+ */
+const PROBE_EMPTY_MESSAGE = 'The host answered the probe with no configured checks.';
 
 /** Said once under the table when every row reports no systemd unit (plan 0.10.1). */
 const NO_SYSTEMD_NOTICE =
@@ -256,6 +280,46 @@ const styles = {
     overflowWrap: 'break-word',
     minWidth: 0,
   },
+  /** The action bar holding the probe control above the services table. */
+  probeBar: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[3],
+    minWidth: 0,
+  },
+  /** The probe's answer: its summary line and one entry per check. */
+  probeResults: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    minWidth: 0,
+  },
+  /** The probe results as a plain list: no bullets, no indent, one row per check. */
+  probeList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    margin: 0,
+    padding: 0,
+    listStyle: 'none',
+    minWidth: 0,
+  },
+  /** One check's answer: name, status and latency on one line, detail beneath. */
+  probeItem: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    minWidth: 0,
+  },
+  /** A probe result's first line: check name, health badge and latency. */
+  probeHead: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+  },
 } as const satisfies Record<string, CSSProperties>;
 
 /* ============================================================================
@@ -320,6 +384,16 @@ function latencyText(latencyMs: number | null): string {
 function errorMessage(error: ApiRequestError | null, fallback: string): string {
   const message = error?.message.trim() ?? '';
   return message === '' ? fallback : message;
+}
+
+/**
+ * The summary line above a probe's results: the count of checks the agent
+ * answered for, in whole words so one answer does not read as a plural.
+ */
+function probeSummary(count: number): string {
+  return count === 1
+    ? 'The host answered the probe for 1 check.'
+    : `The host answered the probe for ${count} checks.`;
 }
 
 /* ============================================================================
@@ -413,6 +487,54 @@ function LastCheckCell({ lastCheck, now }: LastCheckCellProps): ReactElement {
     <time dateTime={lastCheck ?? undefined} style={styles.mono}>
       {`${CLOCK_FORMATTER.format(new Date(at))}${TIME_AGE_SEPARATOR}${formatAge(age)} ago`}
     </time>
+  );
+}
+
+/* ============================================================================
+ * On-demand probe
+ * ========================================================================== */
+
+/** Props of {@link ProbeResults}: the checks the agent answered with. */
+interface ProbeResultsProps {
+  results: readonly ServiceProbeResult[];
+}
+
+/**
+ * The answer of an on-demand probe, listed as the agent returned it.
+ *
+ * Results are keyed by check `name` rather than by a `services.id`, so they are
+ * never lined up with a row of the table above. Each entry shows the check's
+ * name, its health in the one status colour mapping this file owns, its latency
+ * and the probe's own detail when there is one; a probe that ran no check says
+ * so instead of rendering an empty list (plan 0.7.5, 0.14.1).
+ *
+ * The block is a labelled region so the answer is reachable by landmark as well
+ * as by reading, and its colour comes only from `StatusBadge` tones (plan
+ * 0.6.5).
+ */
+function ProbeResults({ results }: ProbeResultsProps): ReactElement {
+  return (
+    <section aria-label={PROBE_RESULTS_LABEL} style={styles.probeResults}>
+      <p style={styles.notice}>
+        {results.length === 0 ? PROBE_EMPTY_MESSAGE : probeSummary(results.length)}
+      </p>
+      {results.length === 0 ? null : (
+        <ul style={styles.probeList}>
+          {results.map((result, index) => (
+            <li key={`${result.name}#${index}`} style={styles.probeItem}>
+              <span style={styles.probeHead}>
+                <span style={styles.mono}>{result.name}</span>
+                <StatusBadge tone={serviceStatusTone(result.status)} label={result.status} />
+                <span style={styles.mono}>{latencyText(result.latency_ms)}</span>
+              </span>
+              {result.detail === null || result.detail.trim() === '' ? null : (
+                <span style={styles.muted}>{result.detail}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -602,13 +724,18 @@ interface RetainedFailure {
  * `GET /api/v1/services?host_id=`; the tab holds no server state of its own
  * (plan 0.14.1) — the only local state is which row is selected, the display
  * clock and the last read failure, held only while the cache holds no rows for
- * this host so a poll cannot blank the error state.
+ * this host so a poll cannot blank the error state. The on-demand probe's
+ * outcome is the mutation's own state (`useRunProbe`) and is shown only for the
+ * host it ran against; the table it refreshes reaches the new health through
+ * the `['services']` invalidation, never through a local copy of the result.
  *
  * The states are mutually exclusive and each is visible (plan 0.7.5): a failed
  * read is an error with a retry that stays on screen across the 30 s poll, the
  * first load is the table's loading state, an empty list is an explanation of
  * why no service has been recognised, and a populated list is the table plus
- * the selected service's history beneath it.
+ * the selected service's history beneath it. A probe's own answer or failure
+ * sits inside the services card without displacing the table, so an operator
+ * still reads the services the probe ran against.
  */
 export function ServicesTab(): ReactElement {
   const { id } = useParams<{ id: string }>();
@@ -616,6 +743,9 @@ export function ServicesTab(): ReactElement {
   // Held back until the route has an id, so the request never asks for every
   // host's services.
   const services = useServices({ host_id: hostId }, { enabled: hostId !== '' });
+  // Declared before any early return so every render runs the same hooks; no
+  // request is sent until an operator presses "Run probe".
+  const probe = useRunProbe();
   const [selectedServiceId, setSelectedServiceId] = useState<number | null>(null);
   const [lastFailure, setLastFailure] = useState<RetainedFailure | null>(null);
   const now = useDisplayClock();
@@ -651,6 +781,14 @@ export function ServicesTab(): ReactElement {
   // Plan 0.10.1: a host without systemd reports every `unit` as null. Saying so
   // once keeps each Unit / process cell from reading like a missing value.
   const hasNoSystemd = rows.length > 0 && rows.every((row) => row.service.unit === null);
+  // The outcome belongs to the host it was run against: one mutation instance
+  // outlives a route change, so a result from the host the operator just left
+  // is never shown against this one (plan 0.14.1).
+  const probeOutcome = probe.variables?.hostId === hostId ? probe : null;
+  const probeResults =
+    probeOutcome !== null && probeOutcome.status === 'success' ? probeOutcome.data.results : null;
+  const probeError =
+    probeOutcome !== null && probeOutcome.status === 'error' ? probeOutcome.error : null;
 
   if (hostId === '') {
     return <StateMessage kind="error" message={NO_HOST_MESSAGE} />;
@@ -726,6 +864,33 @@ export function ServicesTab(): ReactElement {
           />
         ) : (
           <div style={styles.body}>
+            <div style={styles.probeBar}>
+              {/* Plan 0.7.5: the probe is an operator action, so a viewer reads
+                  why it is unavailable instead of facing a dead control. */}
+              <RoleGate required="operator">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={probe.isPending}
+                  onClick={() => {
+                    probe.mutate({ hostId });
+                  }}
+                >
+                  {PROBE_RUN_LABEL}
+                </Button>
+              </RoleGate>
+            </div>
+            {probeError === null ? null : (
+              // A failed probe is shown as a failure inside the card; the
+              // services table stays on screen beside it so the operator still
+              // sees the services the probe could not answer for (plan 0.7.5,
+              // 0.14.1).
+              <StateMessage
+                kind="error"
+                message={errorMessage(probeError, PROBE_ERROR_FALLBACK)}
+              />
+            )}
+            {probeResults === null ? null : <ProbeResults results={probeResults} />}
             <Table<ServiceWithStatus>
               columns={columns}
               rows={rows}

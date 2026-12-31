@@ -30,10 +30,10 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from app import main as main_module
 from app.db import session as db_session
 from app.influx import client as influx_client
 from app.main import JsonLogFormatter, RequestLogMiddleware, configure_logging, create_app
+from app.services import health as health_module
 from app.services import notifications, uptime
 from app.settings import Settings, install_log_redaction
 from app.workers import scheduler as scheduler_module
@@ -630,7 +630,7 @@ async def test_the_lifespan_installs_the_root_json_handler(
     monkeypatch.setattr(notifications, "stop", lambda: recorded("notifications-stop"))
     monkeypatch.setattr(uptime, "reconcile_open_intervals", reconcile)
     monkeypatch.setattr(scheduler_module, "scheduler", Scheduler([]))
-    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
+    monkeypatch.setattr(health_module, "bundle_candidates", lambda: (tmp_path / "absent",))
 
     app = create_app(_settings())
     async with app.router.lifespan_context(app):

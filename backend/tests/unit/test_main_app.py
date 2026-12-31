@@ -48,6 +48,7 @@ from app.main import (
 )
 from app.schemas.common import AppError, ErrorCode
 from app.security.ratelimit import reset_limiter
+from app.services import health as health_module
 from app.services import ingest, notifications, uptime
 from app.services.notifications import NotificationHealth
 from app.settings import Settings
@@ -294,7 +295,7 @@ def bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (root / "assets" / "index-abc123.js").write_text("console.log('fleetview');", encoding="utf-8")
     (root / "favicon.ico").write_bytes(b"icon-bytes")
     (tmp_path / "secret.txt").write_text("outside-the-bundle", encoding="utf-8")
-    monkeypatch.setattr(main_module, "STATIC_DIR", root)
+    monkeypatch.setattr(health_module, "STATIC_DIR", root)
     return root
 
 
@@ -530,7 +531,7 @@ async def test_healthz_answers_503_when_postgres_is_unreachable(
     monkeypatch.setattr(db_session, "check_database", unreachable)
     # Point the bundle search at a directory that does not exist, so the bundle report is
     # the same whether or not the checkout holds a frontend/dist build.
-    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
+    monkeypatch.setattr(health_module, "bundle_candidates", lambda: (tmp_path / "absent",))
     influx.ping_ok = False
 
     response = await _request(_app(), "GET", HEALTHZ_PATH)
@@ -542,11 +543,10 @@ async def test_healthz_answers_503_when_postgres_is_unreachable(
     assert body["influx"] == {"ok": False, "detail": "storage_unavailable"}
     assert body["agent_channels"]["ok"] is True
     assert body["workers"]["ok"] is True
-    assert body["workers"]["jobs"] == [
-        {"job": ingest.JOB_INGEST_EVALUATION, "last_run_at": None, "last_error": None},
-        {"job": ingest.JOB_INGEST_DISCOVERY, "last_run_at": None, "last_error": None},
-        {"job": JOB_NOTIFICATIONS, "last_run_at": None, "last_error": None},
-    ]
+    # ``/healthz`` is unauthenticated, so it carries the workers component's verdict and
+    # not the per-job list whose ``last_error`` is driver text: the authenticated
+    # ``GET /api/v1/system/health`` is where ``jobs`` is published.
+    assert body["workers"]["jobs"] == []
     assert body["static_bundle"]["ok"] is False
 
 
@@ -632,8 +632,12 @@ async def test_healthz_surfaces_a_failing_job_and_never_raises(
     assert response.status_code == 200
     workers = response.json()["workers"]
     assert workers["ok"] is False
-    assert workers["jobs"][0]["job"] == "topology"
-    assert "topology refresh failed" in workers["jobs"][0]["last_error"]
+    # The failing job is named in the component's detail, and its error text — driver
+    # text that can carry a DSN, a table name or a path — stays off this unauthenticated
+    # surface with the per-job list.
+    assert workers["detail"] == "failing jobs: topology"
+    assert workers["jobs"] == []
+    assert "topology refresh failed" not in response.text
 
 
 async def test_healthz_surfaces_a_degraded_notifications_dispatcher(
@@ -659,11 +663,11 @@ async def test_healthz_surfaces_a_degraded_notifications_dispatcher(
     workers = response.json()["workers"]
     assert workers["ok"] is False
     assert workers["detail"] == f"failing jobs: {JOB_NOTIFICATIONS}"
-    assert len(workers["jobs"]) == 3
-    job = workers["jobs"][-1]
-    assert job["job"] == JOB_NOTIFICATIONS
-    assert job["last_error"] == detail
-    assert datetime.fromisoformat(job["last_run_at"].replace("Z", "+00:00")) == failed_at
+    # The unauthenticated probe names the failing job and withholds its sentence: the
+    # per-job list, with ``last_error`` and the failure time, belongs to the signed-in
+    # ``GET /api/v1/system/health``.
+    assert workers["jobs"] == []
+    assert detail not in response.text
 
 
 async def test_healthz_never_carries_a_credential_in_any_detail(
@@ -1040,11 +1044,11 @@ async def test_without_a_bundle_no_spa_is_served_and_one_warning_is_logged(
     runtime_absent = tmp_path / "runtime-absent"
     checkout_absent = tmp_path / "checkout-absent"
     monkeypatch.setattr(
-        main_module, "_bundle_candidates", lambda: (runtime_absent, checkout_absent)
+        health_module, "bundle_candidates", lambda: (runtime_absent, checkout_absent)
     )
     app = _app()
 
-    with caplog.at_level(logging.WARNING, logger="app.main"):
+    with caplog.at_level(logging.WARNING, logger="app.services.health"):
         root = await _request(app, "GET", "/")
         route = await _request(app, "GET", "/fleet")
         health = await _request(app, "GET", HEALTHZ_PATH)
@@ -1057,7 +1061,8 @@ async def test_without_a_bundle_no_spa_is_served_and_one_warning_is_logged(
     warnings = [
         record
         for record in caplog.records
-        if record.name == "app.main" and "Dashboard bundle not found" in record.getMessage()
+        if record.name == "app.services.health"
+        and "Dashboard bundle not found" in record.getMessage()
     ]
     assert len(warnings) == 1
     # The one warning names every directory searched, so an operator reading the log
@@ -1085,7 +1090,7 @@ async def test_a_native_run_serves_the_checkout_build_when_the_runtime_path_is_a
         return True
 
     monkeypatch.setattr(db_session, "check_database", reachable)
-    monkeypatch.setattr(main_module, "STATIC_DIR", tmp_path / "runtime-absent")
+    monkeypatch.setattr(health_module, "STATIC_DIR", tmp_path / "runtime-absent")
     monkeypatch.setattr(static_bundle, "checkout_static_dir", lambda: bundle)
     app = _app()
 
@@ -1120,7 +1125,7 @@ async def test_lifespan_keeps_the_process_up_when_postgres_is_down(
     monkeypatch.setattr(influx_client, "get_influx", lambda: store)
     monkeypatch.setattr(notifications, "start", lambda: recorded("notifications-start"))
     monkeypatch.setattr(notifications, "stop", lambda: recorded("notifications-stop"))
-    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
+    monkeypatch.setattr(health_module, "bundle_candidates", lambda: (tmp_path / "absent",))
 
     app = create_app(_settings())
     with caplog.at_level(logging.WARNING, logger="app.main"):
@@ -1133,8 +1138,57 @@ async def test_lifespan_keeps_the_process_up_when_postgres_is_down(
     assert store.bucket_calls == 1
     assert store.task_calls == 1
     assert store.close_calls == 1
-    assert calls == ["notifications-stop"]
+    assert calls == ["notifications-start", "notifications-stop"]
     assert "PostgreSQL is unreachable at startup" in caplog.text
+
+
+async def test_lifespan_starts_the_notification_dispatcher_when_postgres_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    idle_scheduler: Scheduler,
+) -> None:
+    """A DB-down boot still starts the dispatchers, so delivery heals with the store.
+
+    ``notifications.start()`` touches no store — a worker opens a session only when a
+    delivery arrives — so the startup probe must not gate it: gated, the channel queue
+    has no consumer for the life of the process and the delivery enqueued after
+    PostgreSQL returns is never sent.
+    """
+    store = _FakeInfluxStore(ping_ok=False)
+    reconciled: list[object] = []
+    email = _settings(smtp_host="mailpit", smtp_from="fleetview@example.test")
+
+    class _NoQueuedRows:
+        """The slice of ``AsyncSession`` the shutdown's queued-delivery sweep reads."""
+
+        async def execute(self, _statement: object) -> object:
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    @asynccontextmanager
+    async def idle_scope() -> AsyncIterator[_NoQueuedRows]:
+        yield _NoQueuedRows()
+
+    async def unreachable() -> bool:
+        return False
+
+    async def reconcile(_session: object) -> int:
+        reconciled.append(_session)
+        return 0
+
+    monkeypatch.setattr(db_session, "check_database", unreachable)
+    monkeypatch.setattr(influx_client, "get_influx", lambda: store)
+    monkeypatch.setattr(notifications, "session_scope", idle_scope)
+    monkeypatch.setattr(notifications, "get_settings", lambda: email)
+    monkeypatch.setattr(uptime, "reconcile_open_intervals", reconcile)
+    monkeypatch.setattr(health_module, "bundle_candidates", lambda: (tmp_path / "absent",))
+
+    app = create_app(_settings())
+    async with app.router.lifespan_context(app):
+        running = {task.get_name() for task in asyncio.all_tasks()}
+
+    assert "fleetview-email-worker" in running
+    assert "fleetview-email-worker" not in {task.get_name() for task in asyncio.all_tasks()}
+    assert reconciled == []
 
 
 async def test_lifespan_starts_the_database_dependent_steps_when_postgres_answers(
@@ -1157,7 +1211,7 @@ async def test_lifespan_starts_the_database_dependent_steps_when_postgres_answer
     monkeypatch.setattr(notifications, "start", lambda: recorded("notifications-start"))
     monkeypatch.setattr(notifications, "stop", lambda: recorded("notifications-stop"))
     monkeypatch.setattr(uptime, "reconcile_open_intervals", _no_reconcile)
-    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
+    monkeypatch.setattr(health_module, "bundle_candidates", lambda: (tmp_path / "absent",))
 
     app = create_app(_settings())
     async with app.router.lifespan_context(app):
@@ -1193,7 +1247,7 @@ async def test_lifespan_shutdown_is_bounded_and_still_runs_the_later_steps(
     monkeypatch.setattr(notifications, "stop", lambda: asyncio.sleep(0))
     monkeypatch.setattr(uptime, "reconcile_open_intervals", _no_reconcile)
     monkeypatch.setattr(db_session, "dispose_engine", dispose)
-    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
+    monkeypatch.setattr(health_module, "bundle_candidates", lambda: (tmp_path / "absent",))
     monkeypatch.setattr(main_module, "SHUTDOWN_BUDGET_SECONDS", 2.0)
     monkeypatch.setattr(main_module, "SHUTDOWN_STEP_SECONDS", 0.2)
 

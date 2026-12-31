@@ -23,7 +23,9 @@ The pieces
 * **Lifespan.** Settings, the root log handler and log redaction, the PostgreSQL
   probe, the InfluxDB bootstrap, the notification workers, the uptime repair and the
   job scheduler start in dependency order, and stop in reverse inside the 10-second
-  SIGTERM budget (plan 0.7.4).
+  SIGTERM budget (plan 0.7.4). The notification workers start unconditionally: they
+  touch no store until a delivery arrives, so alert delivery resumes by itself once
+  PostgreSQL returns.
 * **Logging.** The lifespan calls :func:`configure_logging`, which attaches one
   stderr handler carrying :class:`JsonLogFormatter` to the root logger, so every
   ``app.*`` record — the access line included — reaches the log as one JSON object
@@ -38,13 +40,17 @@ The pieces
   Pure ASGI rather than ``BaseHTTPMiddleware`` because the latter buffers a streaming
   response and cannot be trusted around the WebSocket routes.
 * **``GET /healthz``.** Unauthenticated readiness reporting database, storage, agent
-  channels, workers and the dashboard bundle separately; it answers 503 only when
-  PostgreSQL is unreachable (plan 0.10.1).
-* **The SPA.** The built dashboard is served from the first of :func:`_bundle_candidates`
-  that holds one — :data:`STATIC_DIR`, the runtime image's ``/app/static``, with a native
-  checkout run's ``frontend/dist`` as the fallback (see :mod:`app.static_bundle`) — with
-  an ``index.html`` fallback for client-side routes. The catch-all answers ``GET`` and
-  ``HEAD`` and never shadows an API path: a ``HEAD`` under ``/api`` or to ``/healthz``
+  channels, workers and the dashboard bundle separately, through the one composition in
+  :mod:`app.services.health`; it answers 503 only when PostgreSQL is unreachable (plan
+  0.10.1). Because nothing signs in to read it, it carries the workers component's ``ok``
+  and ``detail`` alone and sends ``jobs: []``: the per-job list, with each job's error
+  text, is published by the authenticated ``GET /api/v1/system/health``.
+* **The SPA.** The built dashboard is served from the first of
+  :func:`app.services.health.bundle_candidates` that holds one —
+  :data:`app.services.health.STATIC_DIR`, the runtime image's ``/app/static``, with a
+  native checkout run's ``frontend/dist`` as the fallback (see :mod:`app.static_bundle`) —
+  with an ``index.html`` fallback for client-side routes. The catch-all answers ``GET``
+  and ``HEAD`` and never shadows an API path: a ``HEAD`` under ``/api`` or to ``/healthz``
   keeps the answer the API's own routes give it.
 """
 
@@ -78,20 +84,11 @@ from starlette.routing import Match
 from starlette.types import ASGIApp, ExceptionHandler, Message, Receive, Scope, Send
 
 from app import api as api_package
-from app import static_bundle
 from app.agent_hub import registry as hub_registry
 from app.db import session as db_session
 from app.influx import client as influx_client
-from app.schemas.common import (
-    AppError,
-    ErrorCode,
-    ErrorDetail,
-    ErrorEnvelope,
-    HealthComponent,
-    new_ulid,
-)
-from app.schemas.system import HealthReport, WorkersHealth, WorkerStatus
-from app.services import deployments, notifications, presence, realtime, uptime
+from app.schemas.common import AppError, ErrorCode, ErrorDetail, ErrorEnvelope, new_ulid
+from app.services import deployments, health, notifications, presence, realtime, uptime
 from app.settings import Settings, get_settings, install_log_redaction, redact
 from app.workers import scheduler
 
@@ -100,7 +97,6 @@ __all__ = [
     "APP_TITLE",
     "APP_VERSION",
     "HEALTHZ_PATH",
-    "STATIC_DIR",
     "app",
     "create_app",
     "lifespan",
@@ -127,13 +123,6 @@ HEALTHZ_PATH: Final[str] = "/healthz"
 #: domain under ``/api/v1`` (plan 0.8.1, and the ``app.api`` package docstring), so
 #: :func:`_route_modules` finds the surfaces to mount by file name alone.
 _ROUTE_MODULE_PREFIX: Final[str] = "routes_"
-
-#: Where the built dashboard lives inside the runtime image: ``backend/Dockerfile`` copies
-#: ``frontend/dist`` here. A native run from the checkout finds the same build in the
-#: repository's ``frontend/dist`` instead (see :mod:`app.static_bundle`). Both locations are
-#: fixed paths and not settings: plan 0.4.7 enumerates every environment variable this
-#: process reads and adds none for the bundle.
-STATIC_DIR: Final[Path] = static_bundle.RUNTIME_STATIC_DIR
 
 #: The document served for ``/`` and for every client-side route, and the directory the
 #: hashed bundle files live in.
@@ -792,18 +781,6 @@ class RequestLogMiddleware:
 # ---------------------------------------------------------------- SPA and static files
 
 
-def _bundle_candidates() -> tuple[Path, ...]:
-    """Return the directories the dashboard bundle may live in, in search order.
-
-    :data:`STATIC_DIR` — the runtime image's ``/app/static`` — comes first and the
-    checkout's ``frontend/dist`` second, for a backend run natively from the repository.
-    The order is fixed rather than configurable because plan 0.4.7 adds no environment
-    variable for the bundle. ``STATIC_DIR`` is read from this module's global on every
-    call, so a test can point the search somewhere else through this seam.
-    """
-    return (STATIC_DIR, static_bundle.checkout_static_dir())
-
-
 def _bundle_file(root: Path, relative: str) -> Path | None:
     """Return the bundle file ``relative`` names, or ``None`` when it is not one.
 
@@ -827,31 +804,6 @@ def _bundle_cache_control(relative: str) -> str:
     if relative.startswith(ASSETS_PREFIX):
         return IMMUTABLE_CACHE_CONTROL
     return DOCUMENT_CACHE_CONTROL
-
-
-async def _static_root(app: FastAPI) -> Path | None:
-    """Return the SPA bundle directory, resolving the candidates once per app.
-
-    The factory may not read the filesystem while this module is imported, so the
-    first caller — the lifespan at startup, or a request in a test that runs without
-    one — resolves the directories :func:`_bundle_candidates` names off the event loop
-    and caches the outcome on the app state. Every later caller reads the cached value,
-    so the search runs once and never per request. A missing bundle is logged once,
-    here, naming every directory searched, and the API is served without the SPA.
-    """
-    state = app.state
-    if state.static_root_resolved:
-        return cast(Path | None, state.static_root)
-    candidates = _bundle_candidates()
-    root = await run_in_threadpool(static_bundle.find_bundle_root, candidates)
-    if root is None:
-        logger.warning(
-            "Dashboard bundle not found in %s: serving the API without the SPA",
-            ", ".join(str(candidate) for candidate in candidates),
-        )
-    state.static_root = root
-    state.static_root_resolved = True
-    return root
 
 
 def _not_found(message: str) -> AppError:
@@ -901,13 +853,14 @@ def _mount_spa(app: FastAPI) -> None:
     else inside the bundle's namespace is a client-side route (``/fleet``,
     ``/hosts/<id>``, ``/alerts``, ``/topology``, ``/uptime``, ``/settings`` and their
     nested paths) and answers ``index.html`` with ``Cache-Control: no-cache``. The
-    bundle directory is the first of :func:`_bundle_candidates` that exists.
+    bundle directory is the cached answer of :func:`app.services.health.static_root`, the
+    first of :func:`app.services.health.bundle_candidates` that exists.
     """
 
     async def serve_spa(full_path: str, request: Request) -> Response:
         if _is_api_path(request.url.path):
             raise _not_found("the requested resource was not found")
-        root = await _static_root(request.app)
+        root = await health.static_root(request.app)
         if root is None:
             raise _not_found("the requested resource was not found")
         if full_path:
@@ -944,74 +897,21 @@ def _mount_healthz(app: FastAPI) -> None:
 
     It reports the five components separately (plan 0.10.1) and answers 503 only when
     PostgreSQL is unreachable: an unreachable InfluxDB degrades storage and is still
-    200, because ingest, alerting and the audit trail do not stop for it. Nothing here
-    raises and no detail carries a DSN, a credential or a token.
+    200, because ingest, alerting and the audit trail do not stop for it. The report is
+    :func:`app.services.health.compose_health_report`'s, the same composition the signed-in
+    ``GET /api/v1/system/health`` publishes, with one difference: this probe sends the
+    workers component without its per-job list, because it needs no sign-in and a job's
+    error text can name a DSN, a table or a path (plan 0.4.7). Nothing here raises and no
+    detail carries a DSN, a credential or a token.
     """
 
     @app.get(HEALTHZ_PATH, include_in_schema=False, response_model=None)
     async def healthz(request: Request) -> JSONResponse:
-        # The two probes are independent and each bounded at two seconds, so they run
-        # together: one stalled store then costs the probe two seconds, not four, and
-        # the whole answer stays inside the three-second readiness budget.
-        database_ok, influx_ok = await asyncio.gather(
-            db_session.check_database(), _influx_reachable()
-        )
-        channels = hub_registry.stats()
-        jobs: list[WorkerStatus] = scheduler.status()
-        failing = [job.job for job in jobs if job.last_error is not None]
-        root = await _static_root(request.app)
-        report = HealthReport(
-            database=HealthComponent(
-                ok=database_ok,
-                detail=None if database_ok else "database unreachable",
-            ),
-            influx=HealthComponent(
-                ok=influx_ok,
-                detail=None if influx_ok else "storage_unavailable",
-            ),
-            agent_channels=HealthComponent(
-                ok=True,
-                detail=f"{channels.get('connected', 0)} connected",
-            ),
-            workers=WorkersHealth(
-                ok=not failing,
-                detail=None if not failing else f"failing jobs: {', '.join(failing)}",
-                jobs=jobs,
-            ),
-            static_bundle=HealthComponent(
-                ok=root is not None,
-                detail=None if root is not None else "dashboard bundle not found",
-            ),
-        )
+        report, database_ok = await health.compose_health_report(request.app, include_jobs=False)
         return JSONResponse(
             status_code=200 if database_ok else 503,
             content=report.model_dump(mode="json"),
         )
-
-
-async def _influx_reachable() -> bool:
-    """Report whether storage is usable for the health probe; a failure of any kind is ``False``.
-
-    ``InfluxStore.ping`` already bounds itself and never raises, but resolving the
-    store reads the settings on first use, so the probe is wrapped as well: a health
-    endpoint that raises is worse than one that reports storage degraded.
-
-    A reachable server is not enough: plan 0.7.4 has a bootstrap that cannot ensure the
-    buckets or the rollup tasks mark storage degraded, and the store records that
-    outcome in ``bootstrap_error``. The startup pass and the ``influx_tasks`` job both
-    clear it, so the degradation heals on the first bootstrap that succeeds.
-    """
-    try:
-        store = influx_client.get_influx()
-        reachable = await store.ping()
-    except Exception as error:
-        logger.warning(
-            "InfluxDB health probe failed: %s: %s", type(error).__name__, redact(str(error))
-        )
-        return False
-    if not reachable:
-        return False
-    return store.bootstrap_error is None
 
 
 # ------------------------------------------------------------------------------ lifespan
@@ -1033,7 +933,11 @@ def _resolve_settings(app: FastAPI) -> Settings:
 
 
 async def _start_notifications() -> None:
-    """Start the email and Slack workers; a failure is logged and startup continues."""
+    """Start the email and Slack workers; a failure is logged and startup continues.
+
+    Called regardless of the startup PostgreSQL probe: the dispatcher touches no store
+    until a delivery arrives, so it heals by itself once the store answers.
+    """
     try:
         await notifications.start()
     except Exception as error:
@@ -1142,13 +1046,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     redaction filter in that order — the filter attaches to the handlers that exist
     when it runs, so the handler has to be there first, and both are in place before
     anything can log a credential — then the PostgreSQL probe, the InfluxDB bootstrap,
-    the notification workers and the uptime repair that need the database, then the
+    the notification workers, then the uptime repair that needs the database, then the
     presence listener that turns a control-channel connect into a host's up interval,
     then the job scheduler last so no job runs against a half-initialised process.
 
     Nothing here raises because a store is down. A PostgreSQL that is unreachable at
     start leaves the process up so ``GET /healthz`` answers 503 and an operator can
-    see why (plan 0.10.1), and a failed InfluxDB bootstrap only marks storage degraded
+    see why (plan 0.10.1) and only the uptime repair is skipped, since the liveness
+    worker's first tick retries it; the notification workers start anyway, because
+    they touch no store until a delivery arrives, so alert delivery resumes by itself
+    once PostgreSQL returns. A failed InfluxDB bootstrap only marks storage degraded
     (plan 0.7.4: "failure marks storage degraded ... but does not stop the API").
     """
     _resolve_settings(app)
@@ -1158,19 +1065,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     db_ok = await db_session.check_database()
     if not db_ok:
         logger.warning(
-            "PostgreSQL is unreachable at startup: skipping uptime reconciliation and "
-            "notification workers; /healthz reports 503 until it answers"
+            "PostgreSQL is unreachable at startup: skipping uptime reconciliation; /healthz "
+            "reports 503 until it answers, and the notification workers start regardless "
+            "and deliver once it answers"
         )
 
     store = influx_client.get_influx()
     await scheduler.bootstrap_influx(store)
 
+    await _start_notifications()
     if db_ok:
-        await _start_notifications()
         await _reconcile_uptime()
 
     hub_registry.set_presence_listener(presence.UptimePresenceListener())
-    await _static_root(app)
+    await health.static_root(app)
     await scheduler.start()
     try:
         yield

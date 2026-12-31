@@ -282,6 +282,64 @@ def test_install_log_redaction_covers_propagated_application_records(
         assert secret not in late_text
 
 
+def test_late_handler_on_an_unlisted_logger_scrubs_extra_members() -> None:
+    """A handler attached after the install scrubs the ``extra=`` members it prints.
+
+    ``logging.Logger.makeRecord`` attaches a caller's ``extra=`` members after
+    the record factory has returned, so a handler attached after the install to a
+    logger outside ``_REDACTED_LOGGER_NAMES`` with ``propagate=False`` carries no
+    :class:`RedactionFilter` of its own and would print those members raw: the
+    factory's pass ran before they landed. The record's member mapping scrubs
+    each one as it is assigned, so this handler's JSON line carries no credential
+    while the values that carry none keep their type and shape.
+    """
+    from app.main import JsonLogFormatter
+
+    _settings_registering_influx_token()
+
+    app_logger = logging.getLogger("app.services.ingest")
+    app_logger.handlers = []
+    app_logger.propagate = False
+
+    install_log_redaction()
+
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(JsonLogFormatter())
+    app_logger.addHandler(handler)
+
+    app_logger.warning(
+        "GET %s -> 502",
+        _STUB_WEBHOOK,
+        extra={
+            "path": f"/api/v1/{_STUB_WEBHOOK}",
+            "authorization": f"Authorization: Bearer {_BEARER_TOKEN}",
+            "token": _INFLUX_TOKEN,
+            "host_id": "01MB33R36B2TKE1ECYWVCQPAJR",
+            "attempt": 3,
+            "detail": {"webhook": _STUB_WEBHOOK, "status": 502},
+        },
+    )
+
+    line = buffer.getvalue()
+    payload = json.loads(line)
+    assert payload["message"] == "GET *** -> 502"
+    assert payload["path"] == "/api/v1/***"
+    assert payload["authorization"] == "Authorization: ***"
+    assert payload["token"] == "***"
+    assert payload["host_id"] == "01MB33R36B2TKE1ECYWVCQPAJR"
+    assert payload["attempt"] == 3
+    assert '"attempt": 3' in line
+    assert payload["detail"] == {"webhook": "***", "status": 502}
+    for secret in (_STUB_WEBHOOK, _BEARER_TOKEN, _INFLUX_TOKEN, "slackstub", _DSN_PASSWORD):
+        assert secret not in line
+
+    # logging.makeLogRecord fills a record's members through the mapping's bulk
+    # update rather than item assignment; those members are scrubbed as well.
+    bulk_record = logging.makeLogRecord({"path": f"/api/v1/{_STUB_WEBHOOK}"})
+    assert bulk_record.path == "/api/v1/***"
+
+
 @pytest.mark.parametrize(
     ("field_name", "literal", "secret_kwargs"),
     [

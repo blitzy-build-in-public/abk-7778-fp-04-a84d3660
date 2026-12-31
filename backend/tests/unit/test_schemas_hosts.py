@@ -695,6 +695,26 @@ def test_the_rotated_token_response_serialises_the_token_and_nothing_else() -> N
     assert list(AgentTokenResponse.model_fields) == ["agent_token"]
 
 
+def test_host_created_hides_the_agent_token_from_its_repr() -> None:
+    created = HostCreated.model_validate(
+        {"host": _host_payload(), "agent_token": "plaintext-sentinel"}
+    )
+
+    assert created.agent_token == "plaintext-sentinel"
+    assert "plaintext-sentinel" not in repr(created)
+    assert "agent_token" not in repr(created)
+    assert created.model_dump()["agent_token"] == "plaintext-sentinel"
+
+
+def test_the_rotated_token_response_hides_the_agent_token_from_its_repr() -> None:
+    response = AgentTokenResponse(agent_token="plaintext-sentinel")
+
+    assert response.agent_token == "plaintext-sentinel"
+    assert "plaintext-sentinel" not in repr(response)
+    assert "agent_token" not in repr(response)
+    assert response.model_dump() == {"agent_token": "plaintext-sentinel"}
+
+
 def test_the_rotated_token_response_requires_the_token() -> None:
     with pytest.raises(ValidationError) as excinfo:
         AgentTokenResponse.model_validate({})

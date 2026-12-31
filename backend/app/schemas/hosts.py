@@ -14,11 +14,14 @@ the dashboard client reads, while the list endpoints answer a plain list of
 ``agent_token`` is the one field in this package that carries a secret, and it
 exists on :class:`HostCreated` and :class:`AgentTokenResponse` alone: the token
 is returned exactly once, on creation or on rotation, because the backend keeps
-only its argon2id digest and its last four characters (plan 0.4.2, 0.4.7). No
-read model declares a field that could carry the token or its digest, so a
-stored digest has no path back to a client; :class:`HostRead` carries the
-non-secret token metadata alone — the stored last four characters and the two
-timestamps the Settings token panel shows (plan 0.7.5).
+only its argon2id digest and its last four characters (plan 0.4.2, 0.4.7). Both
+models exclude it from their repr (``Field(repr=False)``), so a body formatted
+into a log line or a traceback does not print the credential, and neither
+validation nor serialisation changes. No read model declares a field that could
+carry the token or its digest, so a stored digest has no path back to a client;
+:class:`HostRead` carries the non-secret token metadata alone — the stored last
+four characters and the two timestamps the Settings token panel shows (plan
+0.7.5).
 
 Every model here is closed (``extra="forbid"``): a request member this contract
 does not name is a validation error rather than a silently dropped field, and a
@@ -384,7 +387,10 @@ class HostCreated(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     host: HostRead
-    agent_token: str
+    # repr=False keeps the plaintext token out of logs and tracebacks; it
+    # changes neither validation nor serialisation, and the response still
+    # carries the token because the caller has no other way to read it.
+    agent_token: str = Field(repr=False)
 
 
 class AgentTokenResponse(BaseModel):
@@ -397,7 +403,9 @@ class AgentTokenResponse(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    agent_token: str
+    # Same repr exclusion as `HostCreated.agent_token`: the rotated token is the
+    # same kind of credential and stays out of logs and tracebacks.
+    agent_token: str = Field(repr=False)
 
 
 class LogSourceCreate(BaseModel):

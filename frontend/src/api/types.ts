@@ -913,6 +913,21 @@ export interface ServiceProbeResult {
   detail: string | null;
 }
 
+/**
+ * Response of `POST /api/v1/hosts/{host_id}/probe` — the dashboard's on-demand
+ * probe (plan 0.7.5 "Host detail → Services", plan 0.4.3 `probe.run`).
+ *
+ * A wrapper rather than a bare list: `host_id` names the host the agent
+ * answered for, so a response can never be read against another host, and
+ * `results` holds one entry per check the agent ran, keyed by the check's
+ * `name` rather than by a `services.id`. No audit id rides along: a probe
+ * writes no `host_actions` row (plan 0.4.3).
+ */
+export interface ProbeResponse {
+  host_id: string;
+  results: ServiceProbeResult[];
+}
+
 /** Query parameters of `GET /api/v1/services`. */
 export interface ServiceQueryParams {
   host_id?: string;

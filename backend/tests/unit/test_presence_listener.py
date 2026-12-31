@@ -36,13 +36,13 @@ from pathlib import Path
 import pytest
 from _pytest.logging import LogCaptureFixture
 
-from app import main as main_module
 from app.agent_hub import registry as hub_registry
 from app.db import session as db_session
 from app.db.models import Host
 from app.influx import client as influx_client
 from app.main import create_app
 from app.services import alerting, notifications, presence, uptime
+from app.services import health as health_module
 from app.settings import Settings
 from app.workers import scheduler as scheduler_module
 
@@ -702,7 +702,7 @@ async def test_the_lifespan_installs_the_listener_before_the_scheduler_and_detac
     monkeypatch.setattr(notifications, "start", start_notifications)
     monkeypatch.setattr(notifications, "stop", stop_notifications)
     monkeypatch.setattr(uptime, "reconcile_open_intervals", reconcile)
-    monkeypatch.setattr(main_module, "_bundle_candidates", lambda: (tmp_path / "absent",))
+    monkeypatch.setattr(health_module, "bundle_candidates", lambda: (tmp_path / "absent",))
 
     install = hub_registry.set_presence_listener
 

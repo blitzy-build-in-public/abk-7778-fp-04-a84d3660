@@ -37,12 +37,13 @@ check — the case anchors on an instant production itself recorded (the session
 the suite runs and no ``asyncio.sleep`` appears anywhere. There is no real PTY and no real
 agent: the stream is a scripted double that stays open until the case ends it.
 
-**``pause`` and ``resume`` are the relay's own flow control.** The agent channel's operation
-vocabulary holds no ``pty.pause`` or ``pty.resume``, so ``app.api.routes_terminals``
-implements them itself: a paused browser stops this process draining the session's bounded
-stream queue. What a case asserts here is that neither frame reaches the host and that the
-relay still ends on the operator's close; the buffering itself is covered where the stream's
-queue can be held, in ``tests/unit/test_routes_terminals.py``.
+**``pause`` and ``resume`` reach the host's PTY as flow control.** The agent channel's
+closed operation vocabulary holds ``pty.pause`` and ``pty.resume`` beside ``pty.input``,
+``pty.resize`` and ``pty.close`` (plan 0.4.5), so a browser ``pause`` becomes a ``pty.pause``
+request on the session's stream — the agent stops draining the PTY, which pushes back on
+the program — and ``resume`` becomes ``pty.resume``. A case here asserts the two operations
+reach the host on the session's stream; the relay's own gate and the bounded queue behind
+it are covered where the queue can be held, in ``tests/unit/test_routes_terminals.py``.
 
 Nothing from plan 0.9.2 is touched: no SSH key custody, no keystroke recording, no file
 transfer and no arbitrary command execution. No user rules govern this folder (plan 0.12
@@ -71,7 +72,9 @@ from app.agent_hub.protocol import (
     CLOSE_NORMAL,
     OP_PTY_INPUT,
     OP_PTY_OPEN,
+    OP_PTY_PAUSE,
     OP_PTY_RESIZE,
+    OP_PTY_RESUME,
     Frame,
     FrameType,
 )
@@ -1201,7 +1204,7 @@ async def test_browser_frames_become_the_sessions_own_pty_operations(
     assert outcome.frames == []
 
 
-async def test_pause_and_resume_never_reach_the_host(
+async def test_pause_and_resume_reach_the_host_as_pty_flow_control(
     fake_registry: FakeAgentRegistry,
     fake_websocket: Callable[..., FakeWebSocket],
     make_host: Callable[..., Any],
@@ -1209,12 +1212,13 @@ async def test_pause_and_resume_never_reach_the_host(
     operator_headers: dict[str, str],
     open_terminal_session: Callable[..., Any],
 ) -> None:
-    """Flow control stays in the control plane: the channel has no ``pty.pause`` or ``resume``.
+    """The browser's ``pause`` and ``resume`` become ``pty.pause`` and ``pty.resume``.
 
-    So neither frame produces an agent operation, the relay keeps running through them, and
-    the operator's ``close`` still ends the session at ``1000``. That the paused relay stops
-    draining the bounded stream is asserted where the queue can be held open,
-    ``tests/unit/test_routes_terminals.py``.
+    Both travel as stream-bound requests on the session's own stream, so the agent stops
+    draining the PTY while the browser is paused and the program is pushed back on as plan
+    0.4.5 requires, and the operator's ``close`` still ends the session at ``1000``. That
+    the paused relay also stops draining the bounded stream is asserted where the queue
+    can be held open, ``tests/unit/test_routes_terminals.py``.
     """
     host, _token = await make_host()
     fake_registry.register(host.id)
@@ -1229,7 +1233,11 @@ async def test_pause_and_resume_never_reach_the_host(
         inbound=[{"type": "pause"}, {"type": "resume"}, {"type": "close"}],
     )
 
-    assert pty.controls == []
+    assert [frame.payload for frame in pty.controls] == [
+        {"op": OP_PTY_PAUSE},
+        {"op": OP_PTY_RESUME},
+    ]
+    assert {frame.stream_id for frame in pty.controls} == {pty.stream_id}
     assert outcome.close_code == CLOSE_NORMAL
     assert pty.closes == [True]
 

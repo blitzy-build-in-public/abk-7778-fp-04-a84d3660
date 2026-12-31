@@ -30,12 +30,16 @@ and the trailing id makes it total.
 The health history is ``app.services.discovery.health_history``: the router resolves
 the window with ``app.influx.queries.parse_window`` — which owns the ``422
 invalid_range`` refusal for an inverted, unparseable or over-wide window and the
-six-hour default — and calls that function with ``limit=None`` because the window
-already bounds the answer. The service owns the existence check that turns an unknown
-id into ``404 not_found`` and the half-open window rule, ``created_at >= start AND
-created_at < stop``, so two adjacent windows never both report a transition on their
-shared boundary. Its two statements are that existence check and the filtered history
-read.
+six-hour default — and passes the caller's ``limit`` through to it, defaulting to
+``app.services.discovery.HEALTH_HISTORY_DEFAULT_LIMIT`` (500) and bounded at the edge
+by ``app.services.discovery.MAX_LIST_LIMIT`` (2,000). A window is not a row bound: the
+events are a transition log and a flapping service writes one per probe, so this list
+read answers one capped page like every other list endpoint instead of streaming a
+month of transitions in a single body. The service owns the existence check that turns
+an unknown id into ``404 not_found``, the page clamp and the half-open window rule,
+``created_at >= start AND created_at < stop``, so two adjacent windows never both
+report a transition on their shared boundary. Its two statements are that existence
+check and the filtered history read.
 
 What the response carries
 -------------------------
@@ -58,19 +62,23 @@ for a host also answers ``[]`` until the next one — the same answer a stopped 
 gives. Nothing is persisted for ports: a stored copy would outlive the socket that held
 it.
 
-No probe trigger lives here either: plan 0.7.3 defines no dashboard endpoint for the
-agent's on-demand ``probe.run``, so this router has none.
+The on-demand ``probe.run`` lives on the host router instead:
+``POST /api/v1/hosts/{id}/probe`` in ``app.api.routes_hosts``. Plan 0.4.3 runs a host's
+administrator-defined ``service_checks`` rather than one discovered service, and plan
+0.7.5 gives the trigger to the host Services screen, so nothing here sends a probe.
 
 Errors and empty answers
 ------------------------
 Failures are the uniform :class:`app.schemas.common.AppError` envelope and nothing else:
 ``not_found`` at ``404`` for an unknown service id, which
-``app.services.discovery.health_history`` raises, and ``invalid_range`` at ``422`` for a
+``app.services.discovery.health_history`` raises, ``invalid_range`` at ``422`` for a
 window that is inverted, unparseable or wider than the hourly bucket's retention —
-``app.influx.queries.parse_window`` decides all three. An empty result is never an error.
-A host with no discovered service answers ``200`` with ``[]``, which the Services tab
-renders as an explicit message rather than a failure (plan 0.4.8, feature 5), and a
-service that never changed status answers ``200`` with an empty ``events`` list.
+``app.influx.queries.parse_window`` decides all three — and ``validation_error`` at
+``422`` for a ``limit`` outside 1..2000, which request validation refuses before the
+handler runs. An empty result is never an error. A host with no discovered service
+answers ``200`` with ``[]``, which the Services tab renders as an explicit message
+rather than a failure (plan 0.4.8, feature 5), and a service that never changed status
+answers ``200`` with an empty ``events`` list.
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -156,7 +164,10 @@ async def list_services(
         },
         422: {
             "model": ErrorEnvelope,
-            "description": "The window is inverted, unparseable or wider than the store retains.",
+            "description": (
+                "The window is inverted, unparseable or wider than the store retains, or "
+                "`limit` is outside 1-2000."
+            ),
         },
     },
 )
@@ -175,8 +186,16 @@ async def read_service_health(
         str | None,
         Query(description="Window end as an ISO-8601 timestamp; defaults to now."),
     ] = None,
+    limit: Annotated[
+        int,
+        Query(
+            ge=1,
+            le=discovery.MAX_LIST_LIMIT,
+            description=("Page size in health transitions, 1-2000, oldest first; defaults to 500."),
+        ),
+    ] = discovery.HEALTH_HISTORY_DEFAULT_LIMIT,
 ) -> ServiceHealthResponse:
-    """Return one service's health transitions inside a window, oldest first.
+    """Return one page of a service's health transitions inside a window, oldest first.
 
     The events are a transition history rather than a per-probe log (plan 0.7.2): a
     service that has stayed healthy for a week has one event, not one per report
@@ -185,9 +204,14 @@ async def read_service_health(
     ``app.influx.queries.parse_window``, which defaults to the last six hours and refuses
     a window that is inverted, unparseable or longer than the store retains.
 
-    The read is ``app.services.discovery.health_history`` with ``limit=None``: that
-    function owns the half-open predicate and the existence check, and applies no row
-    cap because the parsed window already bounds the answer.
+    The read is ``app.services.discovery.health_history``: that function owns the
+    half-open predicate, the existence check and the page clamp. ``limit`` defaults to
+    ``app.services.discovery.HEALTH_HISTORY_DEFAULT_LIMIT`` (500 transitions) and the
+    query parameter confines it to 1..``app.services.discovery.MAX_LIST_LIMIT`` (2,000),
+    so a page size outside that range is ``422 validation_error`` rather than a silently
+    clamped answer. The order is oldest first, so a window holding more transitions than
+    the page answers its oldest ``limit`` rows; the window alone is not a row bound,
+    because a service that flaps writes a transition per probe.
 
     A known service with no transition in the window answers ``200`` with an empty
     ``events`` list. An id that names no service is ``404 not_found``: an operator asking
@@ -195,5 +219,7 @@ async def read_service_health(
     that reads like a quiet week.
     """
     start, stop = parse_window(from_, to)
-    events = await discovery.health_history(session, service_id, start=start, stop=stop, limit=None)
+    events = await discovery.health_history(
+        session, service_id, start=start, stop=stop, limit=limit
+    )
     return ServiceHealthResponse(events=events)

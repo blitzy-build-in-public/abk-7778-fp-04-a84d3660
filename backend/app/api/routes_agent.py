@@ -320,8 +320,9 @@ async def submit_log_batch(
 
     The answer is ``202 Accepted`` with no body, as the agent's tailer requires only a
     successful status. The number of lines stored and the batch's ``dropped`` count — the
-    lines the agent's bounded ring discarded since its last accepted batch — are logged
-    together, so an operator can see what the ring lost without the control plane
+    lines the agent's bounded ring discarded since its last accepted batch — ride as
+    structured fields on one DEBUG record, and a non-zero ``dropped`` count raises a WARN
+    record of its own, so an operator can see what the ring lost without the control plane
     inventing a response contract nothing reads. A missing day partition surfaces from
     the store as ``503 storage_unavailable`` rather than a silently dropped batch: the
     agent keeps the batch and retries. A PostgreSQL outage anywhere in the source lookup,
@@ -339,13 +340,39 @@ async def submit_log_batch(
         if unavailable is None:
             raise
         raise unavailable from error
-    logger.info(
+    # One outcome record per accepted batch, at DEBUG: the published limit is sixty
+    # batches a minute per host (plan 0.7.3), and at INFO those records would bury the
+    # WARN/ERROR records an operator reads a log for — the reason
+    # ``app.services.ingest`` logs its per-report outcome at DEBUG as well. The host, the
+    # source and the outcome ride as structured fields (plan 0.14.1), so a collector
+    # filters on them without parsing the message.
+    logger.debug(
         "log batch stored: host_id=%s source_id=%d inserted=%d dropped=%d",
         host.id,
         batch.source_id,
         inserted,
         batch.dropped,
+        extra={
+            "host_id": host.id,
+            "source_id": batch.source_id,
+            "inserted": inserted,
+            "dropped": batch.dropped,
+        },
     )
+    # The lines the agent's bounded ring discarded since its last accepted batch are what
+    # an operator has to act on (plan 0.4.2), so a non-zero count is the one record this
+    # path raises at WARN, carrying the host, the source and the count as structured
+    # fields (plan 0.14.1).
+    if batch.dropped > 0:
+        logger.warning(
+            "agent log batch dropped %d line(s)",
+            batch.dropped,
+            extra={
+                "host_id": host.id,
+                "source_id": batch.source_id,
+                "dropped": batch.dropped,
+            },
+        )
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 

@@ -1,24 +1,36 @@
 /**
  * SettingsPage — the `/settings` screen of the dashboard: the admin-only
- * composition root of the fleet's three administration panels (plan 0.7.5's
- * Settings row "Administer the fleet safely — users and roles, host tokens,
- * channel status", plan 0.7.1's `features/settings/*` module, plan 0.11.1).
+ * composition root of the fleet's administration panels (plan 0.7.5's Settings
+ * row "Administer the fleet safely", plan 0.7.1's `features/settings/*` module,
+ * plan 0.11.1, plan 0.4.2 host enrolment, plan 0.4.3 centrally managed host
+ * configuration).
  *
  * What this file does is narrow by design. Plan 0.14.1 puts every query and
  * mutation inside the panel that owns it, so the page holds no server state, no
  * form state and no effect: each panel mounts on its own and loads
  * independently, which is what keeps a stalled `GET /api/v1/users` from
  * delaying the token table or the channel status. Composition order is the order
- * an administrator sets a fleet up in — identity first, then credentials, then
- * the outbound integrations alerts are delivered through:
+ * an administrator sets a fleet up in — identity, enrolment, credentials,
+ * per-host configuration, the audit trail and component health, then the
+ * outbound integrations alerts are delivered through:
  *
  * 1. `UsersPanel` — accounts, roles and deactivation (`GET`/`POST /api/v1/users`,
  *    `PATCH /users/{id}`, plan 0.7.3).
- * 2. `HostTokensPanel` — registered hosts with their agent token's last four,
- *    created and revoked values, token rotation (`POST /api/v1/hosts/{id}/token`)
- *    and the host's enable/disable action (`PATCH /api/v1/hosts/{id}` with
- *    `disabled`, plan 0.4.2, plan 0.7.3).
- * 3. `ChannelStatusPanel` — read-only status of the email and Slack channels
+ * 2. `HostEnrolmentPanel` — host creation and the one-time agent token it returns
+ *    (`POST /api/v1/hosts`, plan 0.4.2, plan 0.9.1).
+ * 3. `HostTokensPanel` — registered hosts with their agent token's last four,
+ *    created and revoked values, token rotation (`POST /api/v1/hosts/{id}/token`),
+ *    the host's enable/disable action (`PATCH /api/v1/hosts/{id}` with
+ *    `disabled`) and its removal (`DELETE /api/v1/hosts/{id}`, plan 0.4.2,
+ *    plan 0.7.3, plan 0.9.1).
+ * 4. `HostConfigPanel` — one host's log sources, service checks and deployment
+ *    targets (`GET`/`POST`/`PATCH`/`DELETE` on the three host-configuration
+ *    collections, plan 0.4.3, plan 0.7.3).
+ * 5. `AuditPanel` — the host-action audit trail (`GET /api/v1/host-actions`,
+ *    admin only, plan 0.7.3).
+ * 6. `SystemHealthPanel` — component health and every background job's last
+ *    outcome (`GET /api/v1/system/health`, plan 0.7.3, plan 0.7.4).
+ * 7. `ChannelStatusPanel` — read-only status of the email and Slack channels
  *    (`GET /api/v1/settings/channels`, plan 0.4.7).
  *
  * Three rules shape the rest of the file:
@@ -26,8 +38,8 @@
  * - **The screen is gated here as well as at the route.** `router.tsx` wraps
  *   `/settings` in `RoleGate role="admin"`, and the gate is repeated around the
  *   whole page — heading and lead sentence included — so mounting this component
- *   anywhere else (a component test, a future route) still keeps the three
- *   panels from mounting and from issuing their admin-only requests. A role that
+ *   anywhere else (a component test, a future route) still keeps the panels
+ *   from mounting and from issuing their reads. A role that
  *   may not open the screen reads `RoleGate`'s own reason in place of the page,
  *   never an empty settings shell that looks broken (plan 0.7.5). During session
  *   bootstrap the gate renders nothing at all, and the route guard owns the
@@ -46,8 +58,12 @@ import type { CSSProperties, ReactElement } from 'react';
 
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 import { RoleGate } from '../auth/RoleGate';
+import { AuditPanel } from './AuditPanel';
 import { ChannelStatusPanel } from './ChannelStatusPanel';
+import { HostConfigPanel } from './HostConfigPanel';
+import { HostEnrolmentPanel } from './HostEnrolmentPanel';
 import { HostTokensPanel } from './HostTokensPanel';
+import { SystemHealthPanel } from './SystemHealthPanel';
 import { UsersPanel } from './UsersPanel';
 
 /* ============================================================================
@@ -64,7 +80,7 @@ export const PAGE_TITLE = 'Settings';
  * it, so a reader knows the boundary before scrolling to any panel.
  */
 export const PAGE_LEAD =
-  'Administer dashboard accounts and roles, host agent credentials and host status, and notification channel status. This screen is restricted to the admin role.';
+  'Administer dashboard accounts and roles, enrol hosts and manage their agent credentials and status, edit each host\u2019s log sources, service checks and deployment targets, review the audit trail and component health, and read notification channel status. This screen is restricted to the admin role.';
 
 /* ============================================================================
  * Styles — `theme.ts` tokens only (plan 0.6.5)
@@ -121,8 +137,8 @@ const styles = {
 
 /**
  * The `/settings` route: the admin `RoleGate` around one page heading, its lead
- * sentence and the three administration panels. It renders no control, holds no
- * state and issues no request of its own.
+ * sentence and the administration panels. It renders no control, holds no state
+ * and issues no request of its own.
  */
 export function SettingsPage(): ReactElement {
   // Names the region from the heading it already renders, so a screen reader
@@ -144,7 +160,11 @@ export function SettingsPage(): ReactElement {
           <p style={styles.lead}>{PAGE_LEAD}</p>
         </header>
         <UsersPanel />
+        <HostEnrolmentPanel />
         <HostTokensPanel />
+        <HostConfigPanel />
+        <AuditPanel />
+        <SystemHealthPanel />
         <ChannelStatusPanel />
       </section>
     </RoleGate>

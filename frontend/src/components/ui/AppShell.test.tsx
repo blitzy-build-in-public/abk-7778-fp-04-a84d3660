@@ -3,7 +3,7 @@
  * screen (plan 0.6.2, 0.7.5, 0.14.2).
  *
  * The shell owns the one piece of chrome every route shares, so the cases below
- * pin the two contracts the header carries for the whole application:
+ * pin the three contracts the shell carries for the whole application:
  *
  * - The host scope is driven by the URL. The header's picker renders the host
  *   the pathname names, picking another host navigates to that host's route and
@@ -18,6 +18,11 @@
  *   the hook records for a refused ticket, and the count a `stream.lagged`
  *   envelope dropped — while an open socket with nothing dropped says nothing at
  *   all.
+ * - A route change is announced. Navigating moves focus to the `<main>`
+ *   landmark and rewrites `document.title` from the new screen's name, while
+ *   the first render sets only the title — the browser's own focus target on an
+ *   initial deep link is left alone — and a query-string-only change moves
+ *   nothing.
  *
  * Every case runs the real component over the repository's own doubles —
  * `test/render.tsx`'s fetch stub and fake WebSocket (plan 0.5.4 pins no mocking
@@ -29,7 +34,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, screen, within } from '@testing-library/react';
 import { useEffect } from 'react';
 import type { ReactElement, ReactNode } from 'react';
-import { useLocation } from 'react-router';
+import { Link, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AuthUser, HostSummary, StreamEnvelope } from '../../api/types';
@@ -38,6 +43,7 @@ import { resetStreamForTests, useStream } from '../../hooks/useStream';
 import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, WebSocketFakeRegistry } from '../../test/render';
 import { AppShell } from './AppShell';
+import { Tabs } from './Tabs';
 
 /* ============================================================================
  * Fixtures
@@ -93,6 +99,17 @@ const HOSTS: readonly HostSummary[] = [hostSummary(WEB_ID, 'web-1'), hostSummary
 /** Text the shell renders inside `<main>`, so a case can find its children. */
 const CHILD_WITNESS = 'routed screen';
 
+/**
+ * The title `index.html` ships with: every case starts from it so a title the
+ * shell writes is the shell's own rather than a previous case's.
+ */
+const INDEX_TITLE = 'Fleetview';
+
+/** The document titles the shell writes, asserted verbatim so a reworded title fails its case. */
+const FLEET_TITLE = 'Fleet — Fleetview';
+const LOGS_TITLE = 'Logs — Fleetview';
+const HOSTS_TITLE = 'Hosts — Fleetview';
+
 /** Wording the shell owns, asserted verbatim so a reworded notice fails its case. */
 const CONNECTING_MESSAGE = 'Connecting live updates…';
 const RECONNECTING_MESSAGE = 'Live updates disconnected — reconnecting…';
@@ -134,6 +151,45 @@ function sessionHandlers(): FetchStubHandlers {
 function LocationWitness(): ReactElement {
   const location = useLocation();
   return <p>{`path ${location.pathname}`}</p>;
+}
+
+/** The router's current query string, printed so a query-only navigation is observable. */
+function SearchWitness(): ReactElement {
+  const location = useLocation();
+  return <p>{`search ${location.search}`}</p>;
+}
+
+/** The two routed sections the witness tab list switches between. */
+const WITNESS_TABS = [
+  { value: 'metrics', label: 'Metrics', to: '/hosts/one/metrics' },
+  { value: 'containers', label: 'Containers', to: '/hosts/one/containers' },
+];
+
+/**
+ * A routed tab list inside the shell's content, driven by the location the way
+ * `HostDetailPage` drives its section tabs: activating a tab navigates and the
+ * selection follows the pathname. It is the shape that proves the shell's
+ * route-change focus does not fight the tab list's own keyboard focus move.
+ */
+function RoutedTabsWitness(): ReactElement {
+  const { pathname } = useLocation();
+  const value = pathname.endsWith('/containers') ? 'containers' : 'metrics';
+  return (
+    <Tabs
+      aria-label="Witness sections"
+      items={WITNESS_TABS}
+      value={value}
+      panelId="witness-panel"
+    />
+  );
+}
+
+/**
+ * A link that changes only the query string of the route the shell is already
+ * on, standing in for a screen narrowing its own view rather than navigating.
+ */
+function QueryOnlyLink({ to }: { readonly to: string }): ReactElement {
+  return <Link to={to}>narrow the view</Link>;
 }
 
 /**
@@ -290,6 +346,9 @@ function laggedEnvelope(dropped: number): StreamEnvelope {
 beforeEach(() => {
   resetAuthForTests();
   resetStreamForTests();
+  // `index.html` ships the bare brand; the document survives between cases in
+  // one worker, so every case starts from what a fresh page load carries.
+  document.title = INDEX_TITLE;
   // Plan 0.14.2: no wall clock. The clock pins "now" and the fake timers hold
   // back the reconnect backoff, so a broken socket stays in `reconnecting`
   // unless a case advances the clock.
@@ -542,5 +601,153 @@ describe('AppShell — the live-updates notice', () => {
       expect(within(header()).getByRole('status')).toHaveTextContent(TOPIC_LIMIT_MESSAGE);
     });
     expect(within(header()).queryByRole('alert')).toBeNull();
+  });
+});
+
+/* ============================================================================
+ * The route-change announcement: document.title and focus
+ * ========================================================================== */
+
+/** The `<main>` landmark the skip link targets and a route change focuses. */
+function mainLandmark(): HTMLElement {
+  return screen.getByRole('main');
+}
+
+describe('AppShell — route-change focus and document title', () => {
+  it('names the initial screen in the title and moves no focus on first render', () => {
+    mountShell('/');
+    expect(document.title).toBe(FLEET_TITLE);
+
+    // The first render leaves the browser's own focus target alone: an initial
+    // deep link must not be hijacked into the landmark.
+    expect(mainLandmark()).not.toHaveFocus();
+  });
+
+  it('leaves focus alone on an initial deep link while titling the host screen', () => {
+    mountShell(`/hosts/${WEB_ID}/metrics`);
+
+    expect(document.title).toBe(HOSTS_TITLE);
+    expect(mainLandmark()).not.toHaveFocus();
+  });
+
+  it.each<{ readonly route: string; readonly title: string }>([
+    { route: '/', title: FLEET_TITLE },
+    { route: '/logs', title: LOGS_TITLE },
+    { route: '/alerts', title: 'Alerts — Fleetview' },
+    { route: '/topology', title: 'Topology — Fleetview' },
+    { route: '/deployments', title: 'Deployments — Fleetview' },
+    { route: '/uptime', title: 'Uptime — Fleetview' },
+    { route: '/settings', title: 'Settings — Fleetview' },
+    { route: `/hosts/${WEB_ID}`, title: HOSTS_TITLE },
+    { route: `/hosts/${WEB_ID}/metrics`, title: HOSTS_TITLE },
+    { route: `/hosts/${WEB_ID}/terminal`, title: HOSTS_TITLE },
+    // A path the route table's catch-all serves has no screen of its own to
+    // name, so the title is the bare product name.
+    { route: '/not-a-screen/deeper', title: INDEX_TITLE },
+  ])('titles the document from the first path segment ($route → $title)', ({ route, title }) => {
+    mountShell(route);
+    expect(document.title).toBe(title);
+  });
+
+  it('moves focus to the main landmark and retitles the document on navigation', async () => {
+    mountShell('/');
+    expect(document.title).toBe(FLEET_TITLE);
+    expect(mainLandmark()).not.toHaveFocus();
+
+    fireEvent.click(screen.getByRole('link', { name: 'Logs' }));
+
+    await waitUntil(() => {
+      expect(screen.getByText('path /logs')).toBeInTheDocument();
+    });
+    // The landmark the skip link already names is the focus target, so the next
+    // Tab press continues inside the new screen rather than back at the sidebar.
+    expect(mainLandmark()).toHaveAttribute('id', 'fv-main');
+    expect(mainLandmark()).toHaveFocus();
+    expect(document.title).toBe(LOGS_TITLE);
+  });
+
+  it('moves focus to the main landmark without scrolling the header out of view', async () => {
+    // jsdom performs no layout, so the scroll a browser would do on focus is
+    // asserted at the call itself: the landmark is focused with `preventScroll`,
+    // which is what keeps the header above it — host picker, session block and
+    // log-out control — inside the viewport when a route change arrives.
+    const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus');
+    try {
+      mountShell('/');
+
+      fireEvent.click(screen.getByRole('link', { name: 'Logs' }));
+
+      await waitUntil(() => {
+        expect(screen.getByText('path /logs')).toBeInTheDocument();
+      });
+      expect(mainLandmark()).toHaveFocus();
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+    } finally {
+      focusSpy.mockRestore();
+    }
+  });
+
+  it('leaves focus on a routed tab the keyboard just activated', async () => {
+    mountShell(`/hosts/${WEB_ID}/metrics`, {}, <RoutedTabsWitness />);
+    const tablist = screen.getByRole('tablist', { name: 'Witness sections' });
+    const metricsTab = within(tablist).getByRole('tab', { name: 'Metrics' });
+    metricsTab.focus();
+    expect(metricsTab).toHaveFocus();
+
+    fireEvent.keyDown(metricsTab, { key: 'ArrowRight' });
+
+    await waitUntil(() => {
+      expect(screen.getByText('path /hosts/one/containers')).toBeInTheDocument();
+    });
+    // The tab list focuses the tab it selected, and the shell's route-change
+    // focus sees focus already inside the content, so the next arrow key keeps
+    // moving through the list rather than starting again from the landmark.
+    const containersTab = within(tablist).getByRole('tab', { name: 'Containers' });
+    expect(containersTab).toHaveAttribute('aria-selected', 'true');
+    expect(containersTab).toHaveFocus();
+    expect(mainLandmark()).not.toHaveFocus();
+    expect(document.title).toBe(HOSTS_TITLE);
+  });
+
+  it('moves focus to the main landmark when the host picker navigates', async () => {
+    mountShell(`/hosts/${WEB_ID}/metrics`);
+    await waitForHostOptions();
+    expect(document.title).toBe(HOSTS_TITLE);
+
+    fireEvent.change(hostSelect(), { target: { value: DB_ID } });
+
+    await waitUntil(() => {
+      expect(screen.getByText(`path /hosts/${DB_ID}/metrics`)).toBeInTheDocument();
+    });
+    expect(mainLandmark()).toHaveFocus();
+    // Both hosts are the host screen, so the title names the screen rather than
+    // the host the URL carries.
+    expect(document.title).toBe(HOSTS_TITLE);
+  });
+
+  it('leaves focus and the title alone when only the query string changes', async () => {
+    mountShell(
+      '/alerts',
+      {},
+      <>
+        <SearchWitness />
+        <QueryOnlyLink to="/alerts?alert=7" />
+      </>,
+    );
+    const alertsLink = screen.getByRole('link', { name: 'Alerts' });
+    alertsLink.focus();
+    expect(alertsLink).toHaveFocus();
+    expect(document.title).toBe('Alerts — Fleetview');
+
+    fireEvent.click(screen.getByRole('link', { name: 'narrow the view' }));
+
+    await waitUntil(() => {
+      expect(screen.getByText('search ?alert=7')).toBeInTheDocument();
+    });
+    // A filtered view is the same screen: nothing moved, so focus stays where
+    // the operator put it and the title still names the alerts screen.
+    expect(alertsLink).toHaveFocus();
+    expect(mainLandmark()).not.toHaveFocus();
+    expect(document.title).toBe('Alerts — Fleetview');
   });
 });

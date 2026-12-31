@@ -64,10 +64,12 @@
 #
 # Everything else here is a precondition those processes need:
 #
-#   identity       /seed/<host-name>.host_id and /seed/<host-name>.token are
-#                  what the seed job wrote. The token is copied to the agent's
-#                  token_file at mode 0600; the host id replaces the placeholder
-#                  of the same name in the configuration template.
+#   identity       /seed/<host-name>.host_id, /seed/<host-name>.token and
+#                  /seed/<host-name>.ids are what the seed job wrote. The host
+#                  id and the control-plane row ids replace the placeholders of
+#                  the same name in the configuration template, and the token is
+#                  installed at the agent's token_file at mode 0600 unless a
+#                  newer token file is already there (see install_token).
 #   configuration  /opt/fleetview/simhost/agent.yaml is a template: the host id,
 #                  the host name inside the container label filter and the three
 #                  control-plane row ids differ per host, so the file is
@@ -162,7 +164,7 @@ READY_ATTEMPTS=20
 # are in when their trap fires.
 AGENT_DRAIN_SECONDS=10
 CHILD_STOP_SECONDS=5
-# How long the seed volume may take to carry this host's two files. compose
+# How long the seed volume may take to carry this host's three files. compose
 # orders the seed job before every simulated host, so they are there on the
 # first look; the bound covers a container started by hand against a seed job
 # that is still running.
@@ -190,8 +192,79 @@ die() {
 }
 
 # ---------------------------------------------------------------------------
-# Identity: the host name, its ULID and its agent token
+# Identity: the host name, its ULID, its agent token and its row ids
 # ---------------------------------------------------------------------------
+
+# parse_row_ids reads the host's control-plane row ids from the seed volume's
+# <host-name>.ids file into log_source_app_id, log_source_access_id and
+# deployment_target_id. The seed job writes it because the ids are PostgreSQL
+# identity values: a row created before the seed — a host added in the dashboard,
+# a log source added to another host — moves every one of them, so the image
+# cannot restate a numbering and the database's own ids are what the agent has
+# to render.
+#
+# The file is parsed as data, one line at a time, and never sourced or eval-ed:
+# nothing the seed volume holds may reach the shell as code (plan 0.14.2). Every
+# line must be `key=value` with one of the three known keys and a positive
+# decimal integer as the value, no key may repeat and none may be missing; each
+# refusal names the file and the key at fault, and no message carries more than
+# a bounded excerpt of the file's own text.
+parse_row_ids() {
+  local file=$1
+  local line key value
+  local seen=" "
+  local app_id=""
+  local access_id=""
+  local target_id=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+    *=*) ;;
+    *)
+      die "the control-plane row ids in $file hold a line with no '='; every line must be key=value with no other content"
+      ;;
+    esac
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+    log_source_app_id | log_source_access_id | deployment_target_id) ;;
+    *)
+      die "the control-plane row ids in $file name the unknown key '$(printf '%.64s' "$key")'; the file holds exactly log_source_app_id, log_source_access_id and deployment_target_id"
+      ;;
+    esac
+    case "$seen" in
+    *" $key "*)
+      die "the control-plane row ids in $file name the key $key more than once; each key must appear exactly once"
+      ;;
+    esac
+    seen="$seen$key "
+    case "$value" in
+    '' | *[!0-9]*)
+      die "the control-plane row ids in $file give $key a value that is not a decimal integer; the value itself is never printed"
+      ;;
+    esac
+    case "$value" in
+    *[!0]*)
+      ;;
+    *)
+      die "the control-plane row ids in $file give $key the value zero; a control-plane row id is a positive decimal integer"
+      ;;
+    esac
+    case "$key" in
+    log_source_app_id) app_id=$value ;;
+    log_source_access_id) access_id=$value ;;
+    deployment_target_id) target_id=$value ;;
+    esac
+  done <"$file"
+  [ -n "$app_id" ] ||
+    die "the control-plane row ids in $file do not state log_source_app_id; the seed job writes all three keys and the host renders its own rows from them"
+  [ -n "$access_id" ] ||
+    die "the control-plane row ids in $file do not state log_source_access_id; the seed job writes all three keys and the host renders its own rows from them"
+  [ -n "$target_id" ] ||
+    die "the control-plane row ids in $file do not state deployment_target_id; the seed job writes all three keys and the host renders its own rows from them"
+  log_source_app_id=$app_id
+  log_source_access_id=$access_id
+  deployment_target_id=$target_id
+}
 
 resolve_identity() {
   if [ -z "${FLEETVIEW_HOST_NAME:-}" ]; then
@@ -217,66 +290,52 @@ resolve_identity() {
     ;;
   esac
 
-  # The control plane's row ids for this host. The agent tags every log batch
-  # with log_sources.id and matches a deploy request against
-  # deployment_targets.id, and the backend resolves both against the rows the
-  # seed job created for this host alone, so these ids are per host and cannot
-  # be derived from the image. The mapping is the seed's insertion order: hosts
-  # in sim-host-a, sim-host-b, sim-host-c order, each host's two log sources
-  # (app then access) and one deployment target. A name outside this table has
-  # no ids to render, so it stops here — before waiting on a seed volume that
-  # will never carry it — rather than running with another host's ids.
-  case "$HOST_NAME" in
-  sim-host-a)
-    log_source_app_id=1
-    log_source_access_id=2
-    deployment_target_id=1
-    ;;
-  sim-host-b)
-    log_source_app_id=3
-    log_source_access_id=4
-    deployment_target_id=2
-    ;;
-  sim-host-c)
-    log_source_app_id=5
-    log_source_access_id=6
-    deployment_target_id=3
-    ;;
-  *)
-    die "no control-plane row ids are recorded for host '$HOST_NAME'. deploy/simhost/entrypoint.sh maps each seeded host name to its log_sources.id and deployment_targets.id rows; add the host's ids there."
-    ;;
-  esac
-
+  # The three files the seed job writes for this host name: its ULID, its agent
+  # token and the control-plane row ids of its own log sources and deployment
+  # target. They are per host and per database, so none of them can be baked
+  # into the image the three hosts share.
   host_id_file="$SEED_DIR/$HOST_NAME.host_id"
   token_source="$SEED_DIR/$HOST_NAME.token"
+  row_ids_file="$SEED_DIR/$HOST_NAME.ids"
 
-  # Both files are written by the seed job, which compose orders before this
+  # All three files are written by the seed job, which compose orders before this
   # container. The wait is bounded and only ever entered when one of them is
   # still missing, so a run against a finished seed costs no time and a run
   # started by hand gets a diagnosable log line instead of an instant exit.
   waited=0
-  while [ ! -r "$host_id_file" ] || [ ! -r "$token_source" ]; do
+  while [ ! -r "$host_id_file" ] || [ ! -r "$token_source" ] || [ ! -r "$row_ids_file" ]; do
     if [ "$waited" -ge "$TOKEN_WAIT_SECONDS" ]; then
       break
     fi
     if [ "$waited" -eq 0 ]; then
-      log "waiting up to ${TOKEN_WAIT_SECONDS}s for the seed volume at $SEED_DIR to carry $HOST_NAME.host_id and $HOST_NAME.token"
+      log "waiting up to ${TOKEN_WAIT_SECONDS}s for the seed volume at $SEED_DIR to carry $HOST_NAME.host_id, $HOST_NAME.token and $HOST_NAME.ids"
     fi
     waited=$((waited + 1))
     sleep 1
   done
 
   [ -r "$host_id_file" ] ||
-    die "the seed volume has no readable host id at $host_id_file after ${TOKEN_WAIT_SECONDS}s. The seed job writes $SEED_DIR/<host-name>.host_id and $SEED_DIR/<host-name>.token, and a simulated host starts only after that job exits successfully."
+    die "the seed volume has no readable host id at $host_id_file after ${TOKEN_WAIT_SECONDS}s. The seed job writes $SEED_DIR/<host-name>.host_id, $SEED_DIR/<host-name>.token and $SEED_DIR/<host-name>.ids, and a simulated host starts only after that job exits successfully."
   [ -r "$token_source" ] ||
-    die "the seed volume has no readable agent token at $token_source after ${TOKEN_WAIT_SECONDS}s. The seed job writes $SEED_DIR/<host-name>.host_id and $SEED_DIR/<host-name>.token, and a simulated host starts only after that job exits successfully."
+    die "the seed volume has no readable agent token at $token_source after ${TOKEN_WAIT_SECONDS}s. The seed job writes $SEED_DIR/<host-name>.host_id, $SEED_DIR/<host-name>.token and $SEED_DIR/<host-name>.ids, and a simulated host starts only after that job exits successfully."
+  [ -r "$row_ids_file" ] ||
+    die "the seed volume has no readable control-plane row ids at $row_ids_file after ${TOKEN_WAIT_SECONDS}s. The seed job writes $SEED_DIR/<host-name>.host_id, $SEED_DIR/<host-name>.token and $SEED_DIR/<host-name>.ids, and a simulated host starts only after that job exits successfully."
 
-  # Both files hold one line. The trailing newline `cat` strips is not part of
-  # either value, and the character classes reject anything a placeholder or a
-  # truncated file could leave behind: the host id is a ULID (digits and
-  # letters) and the token is opaque base64/URL-safe text. The id goes into a
-  # sed substitution and the container name below, the token into no log line
-  # and no command line, so the token is only ever checked, never echoed.
+  # The agent tags every log batch with log_sources.id and matches a deploy
+  # request against deployment_targets.id, and the backend resolves both against
+  # the rows the seed job created for this host alone. The ids therefore come
+  # from the file the seed published rather than from a table here: PostgreSQL
+  # assigns them from identity sequences, so a row created before the seed moves
+  # every one of them and a restated numbering would name another host's rows —
+  # a log batch the backend refuses with 404 on every send.
+  parse_row_ids "$row_ids_file"
+
+  # The host id and token files hold one line each. The trailing newline `cat`
+  # strips is not part of either value, and the character classes reject anything
+  # a placeholder or a truncated file could leave behind: the host id is a ULID
+  # (digits and letters) and the token is opaque base64/URL-safe text. The id
+  # goes into a sed substitution and the container name below, the token into no
+  # log line and no command line, so the token is only ever checked, never echoed.
   HOST_ID=$(cat "$host_id_file")
   case "$HOST_ID" in
   '' | *[!0-9A-Za-z]*)
@@ -360,10 +419,29 @@ render_agent_config() {
   log "rendered $AGENT_CONFIG for $HOST_NAME"
 }
 
-# install_token copies the host's token from the seed volume to the path the
-# agent configuration names, at mode 0600 for the fleetview user (plan 0.4.2).
+# install_token puts the host's token at the path the agent configuration names,
+# at mode 0600 for the fleetview user (plan 0.4.2), copied from the seed volume.
 # The bytes are copied verbatim: the agent trims the file when it reads it.
+#
+# A token file that is already installed is kept when the seed volume's copy is
+# not newer than it, the way render_agent_config keeps an already rendered
+# configuration: a token the administrator rotated through the dashboard and
+# wrote into /etc/fleetview/agent.token then survives a container restart
+# instead of being silently reverted to the seed value, which would leave the
+# agent presenting a credential the control plane refuses until five rejections
+# revoke the token and mark the host auth_failed (plan 0.4.2). The seed job
+# rewrites /seed/<host-name>.token whenever it re-issues a token, and a
+# rewritten copy is newer than the installed file, so it is installed at the
+# next start. Ownership and mode are set on a kept file too, so a token written
+# into the container as root still reaches the agent. Neither branch logs the
+# token's value: the log line names the file and the outcome only.
 install_token() {
+  if [ -f "$AGENT_TOKEN" ] && [ ! "$token_source" -nt "$AGENT_TOKEN" ]; then
+    chown "$AGENT_USER:$AGENT_USER" "$AGENT_TOKEN"
+    chmod 0600 "$AGENT_TOKEN"
+    log "keeping the installed agent token at $AGENT_TOKEN (mode 0600, owned by $AGENT_USER)"
+    return 0
+  fi
   installing="$AGENT_TOKEN.new.$$"
   (
     umask 077

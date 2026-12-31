@@ -5,14 +5,16 @@
  *
  * The panel lists every registered host with its agent token's metadata,
  * rotates its token through `POST /api/v1/hosts/{id}/token` (`useRotateHostToken`,
- * admin only, plan 0.7.3) and offers the screen's host lifecycle action —
+ * admin only, plan 0.7.3), offers the screen's host lifecycle action —
  * disable or re-enable the host through `PATCH /api/v1/hosts/{id}` with
- * `{disabled}` (`useUpdateHost`, admin only, plan 0.7.3) — so plan 0.7.5's
- * "rotate token, disable host" pair is reachable from the one panel that owns
- * the host credential. Both actions are always confirmed first: the new token
- * invalidates the host's current credential at its next request (plan 0.4.2),
- * and a disabled host's agent is refused at authentication until it is
- * re-enabled, so an unconfirmed click could silently strand a host.
+ * `{disabled}` (`useUpdateHost`, admin only, plan 0.7.3) — and removes a host
+ * through `DELETE /api/v1/hosts/{id}` (`useDeleteHost`, admin only, plan 0.7.3),
+ * the deletion half of host enrolment (plan 0.9.1). All three actions are
+ * always confirmed first: the new token invalidates the host's current
+ * credential at its next request (plan 0.4.2), a disabled host's agent is
+ * refused at authentication until it is re-enabled, and a deletion cascades
+ * the host's configuration and revokes its token for good, so an unconfirmed
+ * click could silently strand or destroy a host.
  *
  * Three rules hold over the whole file:
  *
@@ -50,7 +52,7 @@ import { useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
 
 import { ApiRequestError } from '../../api/client';
-import { useHosts, useRotateHostToken, useUpdateHost } from '../../api/queries';
+import { useDeleteHost, useHosts, useRotateHostToken, useUpdateHost } from '../../api/queries';
 import type { HostSummary } from '../../api/types';
 import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
@@ -141,19 +143,30 @@ const ENABLE_TITLE_PREFIX = 'Enable the host';
 const DISABLE_CONFIRM_LABEL = 'Disable host';
 const ENABLE_CONFIRM_LABEL = 'Enable host';
 
+/** The deletion action's labels, one for the control and its accessible name (plan 0.9.1). */
+const REMOVE_LABEL = 'Remove host';
+const REMOVE_ACCESSIBLE_PREFIX = 'Remove the host';
+
+/** Confirmation copy of the deletion action; the dialog title names the host. */
+const REMOVE_TITLE_PREFIX = 'Remove the host';
+const REMOVE_CONFIRM_LABEL = 'Remove host';
+
 /** Why a row's controls are unavailable while a request is in flight. */
 const ROTATE_PENDING_REASON = "Rotating this host's token…";
 const LIFECYCLE_PENDING_REASON = "Changing this host's status…";
+const REMOVE_PENDING_REASON = 'Removing this host…';
 const OTHER_HOST_BUSY_REASON = "Another host's settings are being changed.";
 
 /** Success toast wording; it names the host and never the token. */
 const ROTATED_PREFIX = 'Token rotated for';
 const DISABLED_PREFIX = 'Host disabled:';
 const ENABLED_PREFIX = 'Host enabled:';
+const REMOVED_PREFIX = 'Host removed:';
 
 /** Fallback sentences when the server's error carries no message. */
 const UNEXPECTED_ROTATE_ERROR = 'The agent token could not be rotated. Try again.';
 const UNEXPECTED_LIFECYCLE_ERROR = 'The host could not be updated. Try again.';
+const UNEXPECTED_REMOVE_ERROR = 'The host could not be removed. Try again.';
 
 /* ============================================================================
  * Styles — `theme.ts` tokens only (plan 0.6.5)
@@ -317,9 +330,11 @@ interface ActionFeedback {
  * The action a confirmation dialog is open for. `rotate` replaces the host's
  * credential; `disable` and `enable` move its status through
  * `PATCH /hosts/{id}` (`{disabled}`), which the same dialog confirms for the
- * same reason: both change what the host's agent may do at its next request.
+ * same reason: both change what the host's agent may do at its next request;
+ * and `remove` deletes the host record through `DELETE /hosts/{id}`, which
+ * cannot be taken back (plan 0.9.1).
  */
-type PendingActionKind = 'rotate' | 'disable' | 'enable';
+type PendingActionKind = 'rotate' | 'disable' | 'enable' | 'remove';
 
 /** The host and the action the open confirmation dialog belongs to. */
 interface OpenConfirmation {
@@ -335,8 +350,8 @@ interface OpenConfirmation {
  * and the host id keeps the row being changed distinguishable from its siblings.
  */
 interface BusyMutation {
-  /** Which write is in flight: a rotation or a lifecycle change. */
-  kind: 'rotate' | 'update';
+  /** Which write is in flight: a rotation, a lifecycle change or a removal. */
+  kind: 'rotate' | 'update' | 'delete';
   /** Id of the host the write targets. */
   hostId: string;
 }
@@ -511,7 +526,10 @@ function busyReason(busy: BusyMutation | null, host: HostSummary): string | unde
   if (busy.hostId !== host.id) {
     return OTHER_HOST_BUSY_REASON;
   }
-  return busy.kind === 'rotate' ? ROTATE_PENDING_REASON : LIFECYCLE_PENDING_REASON;
+  if (busy.kind === 'rotate') {
+    return ROTATE_PENDING_REASON;
+  }
+  return busy.kind === 'delete' ? REMOVE_PENDING_REASON : LIFECYCLE_PENDING_REASON;
 }
 
 /** Props of {@link RowActions}: one row's rotate and lifecycle controls. */
@@ -524,13 +542,16 @@ interface RowActionsProps {
   onRotate: (host: HostSummary) => void;
   /** Opens the confirmation dialog for disabling or enabling the host. */
   onToggleLifecycle: (host: HostSummary) => void;
+  /** Opens the confirmation dialog for removing the host (plan 0.9.1). */
+  onRemove: (host: HostSummary) => void;
 }
 
 /**
  * One row's controls. Each button only opens the confirmation — rotation
- * replaces the credential the host is using and disabling stops the host's
- * agent from being accepted, so `ConfirmDialog` is the single path to either
- * request (plan 0.6.2) — and both are disabled with the reason spelled out
+ * replaces the credential the host is using, disabling stops the host's agent
+ * from being accepted and removal deletes the host record and its configuration
+ * for good — so `ConfirmDialog` is the single path to any of the three requests
+ * (plan 0.6.2), and every control is disabled with the reason spelled out
  * through `Button`'s `disabledReason` while any write is in flight.
  *
  * The lifecycle control follows the host's status: a host that stands
@@ -538,7 +559,13 @@ interface RowActionsProps {
  * status badge beside it is the server's answer after the write invalidates the
  * fleet list, never an optimistic local guess (plan 0.14.1).
  */
-function RowActions({ host, busy, onRotate, onToggleLifecycle }: RowActionsProps): ReactElement {
+function RowActions({
+  host,
+  busy,
+  onRotate,
+  onToggleLifecycle,
+  onRemove,
+}: RowActionsProps): ReactElement {
   const disabledReason = busyReason(busy, host);
   const hostDisabled = isDisabled(host);
   return (
@@ -569,6 +596,17 @@ function RowActions({ host, busy, onRotate, onToggleLifecycle }: RowActionsProps
       >
         {hostDisabled ? ENABLE_LABEL : DISABLE_LABEL}
       </Button>
+      <Button
+        variant="danger"
+        size="sm"
+        disabledReason={disabledReason}
+        aria-label={`${REMOVE_ACCESSIBLE_PREFIX} ${host.name}`}
+        onClick={() => {
+          onRemove(host);
+        }}
+      >
+        {REMOVE_LABEL}
+      </Button>
     </div>
   );
 }
@@ -593,6 +631,8 @@ interface HostTokensTableProps {
   onRotate: (host: HostSummary) => void;
   /** Opens the confirmation dialog for disabling or enabling a host. */
   onToggleLifecycle: (host: HostSummary) => void;
+  /** Opens the confirmation dialog for removing a host. */
+  onRemove: (host: HostSummary) => void;
 }
 
 /**
@@ -615,6 +655,7 @@ function HostTokensTable({
   busy,
   onRotate,
   onToggleLifecycle,
+  onRemove,
 }: HostTokensTableProps): ReactElement {
   if (query.isError) {
     return (
@@ -683,9 +724,10 @@ function HostTokensTable({
         },
         {
           // Plan 0.7.5 gives the Settings screen three actions: create user,
-          // rotate token and disable host. The credential and its enablement
-          // are the two host-scoped ones and live here; create user belongs to
-          // the screen's users panel.
+          // rotate token and disable host. The credential, its enablement and
+          // the removal plan 0.9.1 lists under host enrolment are the
+          // host-scoped ones and live here; create user belongs to the screen's
+          // users panel and host creation to the enrolment panel.
           key: 'actions',
           header: 'Actions',
           render: (host) => (
@@ -694,6 +736,7 @@ function HostTokensTable({
               busy={busy}
               onRotate={onRotate}
               onToggleLifecycle={onToggleLifecycle}
+              onRemove={onRemove}
             />
           ),
         },
@@ -810,6 +853,24 @@ function EnableConfirmBody({ hostName }: RotateConfirmBodyProps): ReactElement {
   );
 }
 
+/**
+ * What the confirmation dialog states before a host is removed: the record and
+ * its configuration are deleted, the token is revoked and the delete cannot be
+ * taken back; the metric series stay in InfluxDB until their retention expires
+ * and become unreachable from the API (plan 0.7.2, 0.7.3).
+ */
+function RemoveConfirmBody({ hostName }: RotateConfirmBodyProps): ReactElement {
+  return (
+    <>
+      Removing {hostName} deletes the host record and its host-scoped configuration — log sources,
+      service checks, deployment targets, labels and alert state — revokes its agent token and
+      closes its control channel, so the agent&apos;s next request is refused. This cannot be
+      undone: re-enrolling the host creates a new record with a new token. Its metric series stay
+      in InfluxDB until their retention expires and are no longer reachable from the API.
+    </>
+  );
+}
+
 /** The dialog title for a confirmed action; every title names the host. */
 function confirmationTitle(kind: PendingActionKind, hostName: string): string {
   switch (kind) {
@@ -819,6 +880,8 @@ function confirmationTitle(kind: PendingActionKind, hostName: string): string {
       return `${DISABLE_TITLE_PREFIX} ${hostName}?`;
     case 'enable':
       return `${ENABLE_TITLE_PREFIX} ${hostName}?`;
+    case 'remove':
+      return `${REMOVE_TITLE_PREFIX} ${hostName}?`;
     default: {
       const exhaustiveCheck: never = kind;
       return exhaustiveCheck;
@@ -835,6 +898,8 @@ function confirmationLabel(kind: PendingActionKind): string {
       return DISABLE_CONFIRM_LABEL;
     case 'enable':
       return ENABLE_CONFIRM_LABEL;
+    case 'remove':
+      return REMOVE_CONFIRM_LABEL;
     default: {
       const exhaustiveCheck: never = kind;
       return exhaustiveCheck;
@@ -861,6 +926,8 @@ function ConfirmationBody({
       return <DisableConfirmBody hostName={hostName} />;
     case 'enable':
       return <EnableConfirmBody hostName={hostName} />;
+    case 'remove':
+      return <RemoveConfirmBody hostName={hostName} />;
     default: {
       const exhaustiveCheck: never = kind;
       return exhaustiveCheck;
@@ -892,6 +959,7 @@ export function HostTokensPanel(): ReactElement {
   const hostsQuery = useHosts();
   const rotateToken = useRotateHostToken();
   const updateHost = useUpdateHost();
+  const deleteHost = useDeleteHost();
 
   // The action the open confirmation dialog asks about, or null while the table
   // is the only surface. Holds no credential.
@@ -909,6 +977,8 @@ export function HostTokensPanel(): ReactElement {
     busy = { kind: 'rotate', hostId: rotateToken.variables.hostId };
   } else if (updateHost.isPending && updateHost.variables !== undefined) {
     busy = { kind: 'update', hostId: updateHost.variables.hostId };
+  } else if (deleteHost.isPending && deleteHost.variables !== undefined) {
+    busy = { kind: 'delete', hostId: deleteHost.variables.hostId };
   }
 
   const openRotateConfirm = (host: HostSummary): void => {
@@ -917,6 +987,10 @@ export function HostTokensPanel(): ReactElement {
 
   const openLifecycleConfirm = (host: HostSummary): void => {
     setConfirmation({ kind: isDisabled(host) ? 'enable' : 'disable', host });
+  };
+
+  const openRemoveConfirm = (host: HostSummary): void => {
+    setConfirmation({ kind: 'remove', host });
   };
 
   const cancelConfirm = (): void => {
@@ -975,12 +1049,36 @@ export function HostTokensPanel(): ReactElement {
     );
   };
 
+  const confirmRemove = (host: HostSummary): void => {
+    deleteHost.mutate(
+      { hostId: host.id },
+      {
+        onSuccess: () => {
+          // The fleet list the mutation invalidated drops the row; the host's
+          // cached detail subtree was removed rather than refetched.
+          setFeedback({ tone: 'success', message: `${REMOVED_PREFIX} ${host.name}` });
+        },
+        onError: (error) => {
+          setFeedback({
+            tone: 'error',
+            message: mutationFailureMessage(error, UNEXPECTED_REMOVE_ERROR),
+          });
+        },
+        onSettled: () => {
+          setConfirmation(null);
+        },
+      },
+    );
+  };
+
   const confirmOpenAction = (): void => {
     if (confirmation === null) {
       return;
     }
     if (confirmation.kind === 'rotate') {
       confirmRotate(confirmation.host);
+    } else if (confirmation.kind === 'remove') {
+      confirmRemove(confirmation.host);
     } else {
       confirmLifecycle(confirmation.host, confirmation.kind === 'disable');
     }
@@ -1004,6 +1102,7 @@ export function HostTokensPanel(): ReactElement {
             busy={busy}
             onRotate={openRotateConfirm}
             onToggleLifecycle={openLifecycleConfirm}
+            onRemove={openRemoveConfirm}
           />
         </div>
       </Card>
@@ -1014,7 +1113,13 @@ export function HostTokensPanel(): ReactElement {
           body={<ConfirmationBody kind={confirmation.kind} hostName={confirmation.host.name} />}
           confirmLabel={confirmationLabel(confirmation.kind)}
           variant={confirmation.kind === 'enable' ? 'primary' : 'danger'}
-          pending={confirmation.kind === 'rotate' ? rotateToken.isPending : updateHost.isPending}
+          pending={
+            confirmation.kind === 'rotate'
+              ? rotateToken.isPending
+              : confirmation.kind === 'remove'
+                ? deleteHost.isPending
+                : updateHost.isPending
+          }
           onConfirm={confirmOpenAction}
           onCancel={cancelConfirm}
         />

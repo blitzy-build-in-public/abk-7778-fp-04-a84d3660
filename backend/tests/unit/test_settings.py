@@ -131,6 +131,16 @@ _MALFORMED_SETTINGS = [
         id="retention-days-above-range",
     ),
     pytest.param(
+        {"FLEETVIEW_PTY_MAX_SESSION_SECONDS": "59"},
+        "FLEETVIEW_PTY_MAX_SESSION_SECONDS",
+        id="pty-max-session-below-range",
+    ),
+    pytest.param(
+        {"FLEETVIEW_PTY_MAX_SESSION_SECONDS": "604801"},
+        "FLEETVIEW_PTY_MAX_SESSION_SECONDS",
+        id="pty-max-session-above-range",
+    ),
+    pytest.param(
         {"FLEETVIEW_PUBLIC_URL": "not-a-url"}, "FLEETVIEW_PUBLIC_URL", id="public-url-unparseable"
     ),
     pytest.param(
@@ -159,7 +169,7 @@ _MALFORMED_SETTINGS = [
 def test_a_complete_environment_yields_every_declared_value(
     settings_factory: _SettingsFactory,
 ) -> None:
-    """Every key of plan 0.4.7 is read from its variable and stored as configured."""
+    """Every declared key, plan 0.4.7's and the terminal ceiling, is read and stored."""
     settings = settings_factory(
         FLEETVIEW_JWT_SECRET=_JWT_SECRET,
         FLEETVIEW_AGENT_TOKEN_PEPPER=_AGENT_TOKEN_PEPPER,
@@ -178,6 +188,7 @@ def test_a_complete_environment_yields_every_declared_value(
         FLEETVIEW_SMTP_FROM="fleetview@example.test",
         FLEETVIEW_SLACK_WEBHOOK_URL=_SLACK_WEBHOOK,
         FLEETVIEW_LOG_RETENTION_DAYS="30",
+        FLEETVIEW_PTY_MAX_SESSION_SECONDS="7200",
         FLEETVIEW_PUBLIC_URL="http://console.example.test:9000",
         FLEETVIEW_CORS_ORIGINS="http://console.example.test:9000,https://console.example.test",
         FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL="admin@example.test",
@@ -199,6 +210,7 @@ def test_a_complete_environment_yields_every_declared_value(
     assert settings.smtp_from == "fleetview@example.test"
     assert settings.slack_webhook_url == _SLACK_WEBHOOK
     assert settings.log_retention_days == 30
+    assert settings.pty_max_session_seconds == 7200
     assert settings.public_url == "http://console.example.test:9000"
     assert settings.cors_origin_list == [
         "http://console.example.test:9000",
@@ -215,6 +227,15 @@ def test_log_retention_days_defaults_to_fourteen_days(
     settings = settings_factory(FLEETVIEW_LOG_RETENTION_DAYS=None)
 
     assert settings.log_retention_days == 14
+
+
+def test_pty_max_session_seconds_defaults_to_eight_hours(
+    settings_factory: _SettingsFactory,
+) -> None:
+    """An unset FLEETVIEW_PTY_MAX_SESSION_SECONDS is plan 0.4.3's 8-hour ceiling."""
+    settings = settings_factory(FLEETVIEW_PTY_MAX_SESSION_SECONDS=None)
+
+    assert settings.pty_max_session_seconds == 28_800
 
 
 @pytest.mark.parametrize(("overrides", "variable"), _MALFORMED_SETTINGS)

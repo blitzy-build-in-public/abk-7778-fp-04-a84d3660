@@ -6,10 +6,10 @@
  * The `logs` child route of `/hosts/:id`. It reads the host's configured
  * sources from `GET /api/v1/hosts/{id}/log-sources`, lets the operator pick a
  * source, searches its stored lines through `GET /api/v1/logs` (PostgreSQL
- * full-text search), and renders the live tail over `WS /api/v1/logs/tail` —
- * both by composing the sibling panels `LogViewer` and `LiveTailPanel`, so
- * this file opens no socket, mints no ticket and issues no request of its own
- * (plan 0.14.1).
+ * full-text search) narrowed by level and by a time window, and renders the
+ * live tail over `WS /api/v1/logs/tail` — both by composing the sibling panels
+ * `LogViewer` and `LiveTailPanel`, so this file opens no socket, mints no ticket
+ * and issues no request of its own (plan 0.14.1).
  *
  * Three rules shape the screen:
  *
@@ -24,13 +24,19 @@
  *   list explains why nothing is followed, a disabled source says no new lines
  *   are collected while its stored lines stay searchable, and a viewer reads
  *   the role reason the tail's gate renders instead of a dead panel.
- * - **Search is on demand and paged by an opaque cursor (plan 0.4.5, 0.7.3).**
- *   The query is submitted from the form and never polled; `next_cursor` is
- *   handed back verbatim and `Load older` appends the next page, keeping the
- *   lines already on screen while that page is in flight. The log line rows
- *   themselves are `LogViewer`'s — its card, its bounded window, its empty
- *   state — and its `host` column carries this host's display name rather than
- *   the identifier.
+ * - **Search is on demand, filterable by level and window, and paged by an
+ *   opaque cursor (plan 0.4.5, 0.7.3, 0.7.5).** The tab carries the screen's
+ *   three search actions: search a term, filter by level and backfill a time
+ *   window — the level and window choices are the fleet Logs page's own
+ *   (`LOG_LEVEL_OPTIONS`, `RANGE_OPTIONS`) and the range-to-window mapping is
+ *   the shared one (`rangeToWindow`, plan 0.6.4 gap 2). The window is measured
+ *   once per submit rather than at render, so the query key never moves under
+ *   the operator while they read or page through one result set. The query is
+ *   submitted from the form and never polled; `next_cursor` is handed back
+ *   verbatim and `Load older` appends the next page, keeping the lines already
+ *   on screen while that page is in flight. The log line rows themselves are
+ *   `LogViewer`'s — its card, its bounded window, its empty state — and its
+ *   `host` column carries this host's display name rather than the identifier.
  *
  * Styling obeys the design-layer contract (plan 0.6.5): every colour, spacing
  * and font value comes from `theme.ts`, paths and result counts use the
@@ -47,12 +53,16 @@ import type { LogEntry, LogSearchParams, LogSource } from '../../api/types';
 import { StatusBadge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
-import { Field, TextInput } from '../../components/ui/Field';
+import { Field, Select, TextInput } from '../../components/ui/Field';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
+import { DEFAULT_RANGE, RANGE_OPTIONS, rangeToWindow } from '../../hooks/useMetricRange';
+import type { TimeRange } from '../../hooks/useMetricRange';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 import { LiveTailPanel } from '../logs/LiveTailPanel';
+import { LOG_LEVEL_OPTIONS } from '../logs/LogSearch';
+import type { LogLevelFilter } from '../logs/LogSearch';
 import { LogViewer, toLogViewerRows } from '../logs/LogViewer';
 import type { LogViewerRow } from '../logs/LogViewer';
 
@@ -114,7 +124,12 @@ const DISABLED_SOURCE_MESSAGE =
 /** Labels of the stored-lines search form. */
 const SEARCH_LABEL = 'Search stored lines';
 const SEARCH_PLACEHOLDER = 'e.g. payment-gateway timeout';
+const LEVEL_LABEL = 'Level';
+const WINDOW_LABEL = 'Window';
 const SEARCH_BUTTON = 'Search';
+
+/** The unfiltered level: the value that sends no `level` parameter at all. */
+const ALL_LEVELS = 'all' as const satisfies LogLevelFilter;
 
 /** The first load of the stored lines, before any page has arrived. */
 const SEARCH_LOADING_MESSAGE = 'Loading stored lines…';
@@ -196,6 +211,41 @@ function lineCountLabel(count: number): string {
   return `${String(count)} ${count === 1 ? LINE_NOUN_SINGULAR : LINE_NOUN_PLURAL}`;
 }
 
+/** The level option a select value names, or `null` for a value the form does not offer. */
+function parseLevelFilter(value: string): LogLevelFilter | null {
+  for (const option of LOG_LEVEL_OPTIONS) {
+    if (option.value === value) {
+      return option.value;
+    }
+  }
+  return null;
+}
+
+/** The range option a select value names, or `null` for a value the form does not offer. */
+function parseTimeRange(value: string): TimeRange | null {
+  for (const option of RANGE_OPTIONS) {
+    if (option.value === value) {
+      return option.value;
+    }
+  }
+  return null;
+}
+
+/**
+ * The identity of one result set: the source, the submitted level, the window
+ * frozen at submit and the submitted query. Paging is bound to one of these, so
+ * a new source, level, window or query starts at the first page without an
+ * effect resetting state.
+ */
+function scopeKeyFor(
+  sourceId: number,
+  level: LogLevelFilter,
+  searchWindow: LogWindow,
+  query: string,
+): string {
+  return `${String(sourceId)}:${level}:${searchWindow.from}:${searchWindow.to}:${query}`;
+}
+
 /* ============================================================================
  * Styles — `theme.ts` tokens only (plan 0.6.5)
  * ========================================================================== */
@@ -226,6 +276,11 @@ const styles = {
   /** The field's own column; `Field` lays its label and control out inside it. */
   searchField: {
     flex: '1 1 auto',
+    minWidth: 0,
+  },
+  /** Level and window selects: three spacing eighths at rest, shrinking to fit the row. */
+  filterField: {
+    flex: `0 1 calc(${space[8]} * 3)`,
     minWidth: 0,
   },
   /** Result count and the cursor pager, pinned to opposite ends. */
@@ -312,12 +367,19 @@ const SOURCE_COLUMNS: TableColumn<LogSource>[] = [
  * Paging state
  * ========================================================================== */
 
+/** The ISO-8601 bounds of a search, measured once at submit and kept until the next submit. */
+interface LogWindow {
+  readonly from: string;
+  readonly to: string;
+}
+
 /**
  * The cursor pager's state. `scopeKey` binds the paging to one `(source,
- * submitted query)` pair, so switching source or submitting a new query starts
- * at the first page without an effect resetting state. `cursor` is the opaque
- * `next_cursor` the page on screen was read with; `olderEntries` are the lines
- * of every page already loaded.
+ * submitted query, submitted level, submitted window)` tuple, so switching
+ * source or submitting a new query, level or window starts at the first page
+ * without an effect resetting state. `cursor` is the opaque `next_cursor` the
+ * page on screen was read with; `olderEntries` are the lines of every page
+ * already loaded.
  */
 interface PagingState {
   readonly scopeKey: string;
@@ -346,7 +408,16 @@ export function LogsTab(): ReactElement {
 
   const [selectedSourceId, setSelectedSourceId] = useState<number | null>(null);
   const [draftQuery, setDraftQuery] = useState('');
+  const [draftLevel, setDraftLevel] = useState<LogLevelFilter>(ALL_LEVELS);
+  const [draftRange, setDraftRange] = useState<TimeRange>(DEFAULT_RANGE);
   const [submittedQuery, setSubmittedQuery] = useState('');
+  const [submittedLevel, setSubmittedLevel] = useState<LogLevelFilter>(ALL_LEVELS);
+  // The window is frozen at submit rather than at render: a window that moved
+  // with the clock would change the query key under the operator and throw away
+  // the cursor they are paging through (the fleet Logs page makes the same call).
+  const [searchWindow, setSearchWindow] = useState<LogWindow>(() =>
+    rangeToWindow(DEFAULT_RANGE, Date.now()),
+  );
   const [paging, setPaging] = useState<PagingState | null>(null);
 
   const sourceRows = sources.data ?? EMPTY_SOURCES;
@@ -356,16 +427,21 @@ export function LogsTab(): ReactElement {
   const selectedSource =
     sourceRows.find((source) => source.id === selectedSourceId) ?? sourceRows[0];
 
-  // Paging belongs to one source and one submitted query: a paging record for
-  // another scope reads as "first page, nothing loaded yet".
+  // Paging belongs to one source, one submitted level, one submitted window and
+  // one submitted query: a paging record for another scope reads as "first page,
+  // nothing loaded yet".
   const scopeKey =
-    selectedSource === undefined ? '' : `${String(selectedSource.id)}:${submittedQuery}`;
+    selectedSource === undefined
+      ? ''
+      : scopeKeyFor(selectedSource.id, submittedLevel, searchWindow, submittedQuery);
   const activePaging = paging !== null && paging.scopeKey === scopeKey ? paging : null;
   const cursor = activePaging?.cursor ?? null;
   const olderEntries = activePaging?.olderEntries ?? EMPTY_ENTRIES;
 
   // On demand only: `useLogSearch` carries no poll, and a null parameter keeps
-  // it disabled until a source is selected.
+  // it disabled until a source is selected. The unfiltered level is left out of
+  // the request entirely rather than sent as `all`, and the window travels with
+  // every page so a cursor pages through the same window it started in.
   const searchParams: LogSearchParams | null =
     selectedSource === undefined
       ? null
@@ -374,6 +450,9 @@ export function LogsTab(): ReactElement {
           source_id: selectedSource.id,
           q: submittedQuery,
           limit: LOG_PAGE_LIMIT,
+          from: searchWindow.from,
+          to: searchWindow.to,
+          ...(submittedLevel === ALL_LEVELS ? {} : { level: submittedLevel }),
           ...(cursor === null ? {} : { cursor }),
         };
   const search = useLogSearch(searchParams);
@@ -444,18 +523,37 @@ export function LogsTab(): ReactElement {
     setDraftQuery(event.target.value);
   };
 
+  const handleLevelChange = (event: ChangeEvent<HTMLSelectElement>): void => {
+    const nextLevel = parseLevelFilter(event.target.value);
+    if (nextLevel === null) {
+      return;
+    }
+    setDraftLevel(nextLevel);
+  };
+
+  const handleRangeChange = (event: ChangeEvent<HTMLSelectElement>): void => {
+    const nextRange = parseTimeRange(event.target.value);
+    if (nextRange === null) {
+      return;
+    }
+    setDraftRange(nextRange);
+  };
+
   const handleSearch = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
     if (selectedSource === undefined) {
       return;
     }
     const nextQuery = draftQuery.trim();
-    const nextScopeKey = `${String(selectedSource.id)}:${nextQuery}`;
-    // Submitting the same first-page query again changes no key, so the read is
+    const nextWindow = rangeToWindow(draftRange, Date.now());
+    const nextScopeKey = scopeKeyFor(selectedSource.id, draftLevel, nextWindow, nextQuery);
+    // Submitting the same first-page search again changes no key, so the read is
     // refreshed explicitly; any other submission changes the key and refetches.
     const refreshInPlace = nextScopeKey === scopeKey && cursor === null;
     setDraftQuery(nextQuery);
     setSubmittedQuery(nextQuery);
+    setSubmittedLevel(draftLevel);
+    setSearchWindow(nextWindow);
     setPaging(null);
     if (refreshInPlace) {
       void retrySearch();
@@ -501,6 +599,28 @@ export function LogsTab(): ReactElement {
                       autoComplete="off"
                       spellCheck={false}
                     />
+                  </Field>
+                </div>
+                <div style={styles.filterField}>
+                  <Field label={LEVEL_LABEL}>
+                    <Select name="level" value={draftLevel} onChange={handleLevelChange}>
+                      {LOG_LEVEL_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                </div>
+                <div style={styles.filterField}>
+                  <Field label={WINDOW_LABEL}>
+                    <Select name="range" value={draftRange} onChange={handleRangeChange}>
+                      {RANGE_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </Select>
                   </Field>
                 </div>
                 <Button type="submit" variant="primary" size="sm">

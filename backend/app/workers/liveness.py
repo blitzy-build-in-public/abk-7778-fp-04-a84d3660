@@ -56,21 +56,23 @@ from this tick for every down transition is the cost
 :func:`app.services.alerting.sweep` avoids by skipping a host silent past three
 intervals.
 
-The uptime interval closer is this loop
----------------------------------------
-Plan 0.7.4 also lists "Uptime interval closer | Every 60s", whose contract is to
-close an interval "whose end is implied by the next transition", with closing an
-already-closed interval a no-op and orphaned open intervals reconciled against
-``hosts.status`` on restart. Both halves are structural rather than a second loop, so
-that row is folded into this 15 s tick: every interval is opened by
-:func:`app.services.uptime.mark_down` and closed by :func:`app.services.uptime.mark_up`
-or :func:`app.services.uptime.close_open_interval` inside the transition that implies
-it, guarded by ``ended_at IS NULL`` and a ``FOR UPDATE`` lock on the open row, so no
-interval can be left open against a host that resumes reporting and none can be
-closed twice; and the one case no transition can cover — rows a crash or a restart
-left behind — is repaired by :func:`.reconcile`, which this worker runs on its first
-tick. A 60-second timer would have nothing left to do but repeat a reconciliation the
-transitions already guarantee.
+The uptime interval closer and this loop
+----------------------------------------
+Plan 0.7.4's "Uptime interval closer | Every 60s" row is served by the registered
+60 s ``uptime_closer`` job in :mod:`app.workers.scheduler`, whose tick calls
+:func:`app.services.uptime.reconcile_open_intervals` on a session of its own:
+idempotent, a no-op on an already-closed interval, and a single query on a fleet
+whose intervals already agree with ``hosts.status``.
+
+Every interval close stays structural inside the uptime transitions themselves:
+an interval is opened by :func:`app.services.uptime.mark_down` and closed by
+:func:`app.services.uptime.mark_up` or :func:`app.services.uptime.close_open_interval`
+inside the transition that implies it, guarded by ``ended_at IS NULL`` and a
+``FOR UPDATE`` lock on the open row, so no interval can be left open against a host
+that resumes reporting and none can be closed twice. This 15 s worker still runs
+:func:`.reconcile` once on its first tick (below), so a tick that ran before, or
+without, the lifespan's pass classifies hosts against a repaired interval set rather
+than one the previous process left inconsistent.
 
 Reconciliation on the first tick
 --------------------------------

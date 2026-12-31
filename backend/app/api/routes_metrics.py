@@ -312,5 +312,11 @@ async def read_host_metrics(
         family,
         resolution.value,
         len(series),
+        extra={
+            "host_id": host_id,
+            "family": family,
+            "resolution": resolution.value,
+            "series": len(series),
+        },
     )
     return MetricResponse(resolution=RESOLUTION_LITERALS[resolution], series=series)

@@ -428,6 +428,7 @@ async def mark_up(
         "availability interval opened: host_id=%s status=up reason=%s",
         host.id,
         _REASON_REPORT,
+        extra={"host_id": host.id, "status": "up", "reason": _REASON_REPORT},
     )
     return opened
 
@@ -476,6 +477,7 @@ async def mark_down(
         "availability interval opened: host_id=%s status=down reason=%s",
         host.id,
         cause,
+        extra={"host_id": host.id, "status": "down", "reason": cause},
     )
     return opened
 
@@ -513,6 +515,11 @@ async def close_open_interval(
         host.id,
         open_row.status,
         moment.isoformat(),
+        extra={
+            "host_id": host.id,
+            "status": open_row.status,
+            "ended_at": moment.isoformat(),
+        },
     )
     return open_row
 
@@ -845,9 +852,11 @@ async def status_transitions(
 async def reconcile_open_intervals(session: AsyncSession, *, now: datetime | None = None) -> int:
     """Repair the open intervals a crash or a restart could have left inconsistent.
 
-    Called once from the application's lifespan, before any worker runs (plan 0.7.4:
-    "On restart, orphaned open intervals are reconciled against ``hosts.status``").
-    Two defects are repaired, and the number of repairs is returned:
+    Called from the application's lifespan, before any worker runs (plan 0.7.4: "On
+    restart, orphaned open intervals are reconciled against ``hosts.status``"), and then
+    every 60 seconds by the scheduler's ``uptime_closer`` job, so a host whose report was
+    lost around a status change is repaired without waiting for a restart. Two defects are
+    repaired, and the number of repairs is returned:
 
     1. **More than one open interval for a host.** A crash between closing one interval
        and opening the next leaves two rows open at once, which would count one moment

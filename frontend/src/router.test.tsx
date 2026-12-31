@@ -23,9 +23,11 @@
  *   operator it requires the admin role and issues none of the panel reads,
  *   while an admin sees the page and its three panels.
  * - **Host detail and its six sections** (file decisions for
- *   `HostDetailPage`, `ContainerList`): `/hosts/:id` renders the layout with the
- *   index Metrics section, and `/hosts/:id/containers` renders the Containers
- *   card with the route's host id in the request path.
+ *   `HostDetailPage`, `ContainerList`, `LogsTab`): `/hosts/:id` renders the
+ *   layout with the index Metrics section, `/hosts/:id/containers` renders the
+ *   Containers card with the route's host id in the request path, and
+ *   `/hosts/:id/logs` renders the Logs tab's sources card and table from the
+ *   sources read the route's host id names.
  * - **A lazily loaded screen** (code splitting in `router.tsx`): `/topology`
  *   resolves through the shell's suspense boundary and renders inside the
  *   shell once its chunk arrives.
@@ -40,7 +42,7 @@
  * case; fixtures are fixed ULIDs and timestamps; no case reads the wall clock
  * and no case depends on another's order.
  */
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import type { ReactElement } from 'react';
 import { useLocation } from 'react-router';
@@ -54,6 +56,8 @@ import type {
   ChannelStatus,
   HostDetailResponse,
   HostSummary,
+  LogSearchResponse,
+  LogSource,
   MetricResponse,
   StreamTicket,
   TopologyNode,
@@ -130,6 +134,19 @@ const HOST_DETAIL: HostDetailResponse = {
 
 /** An empty metrics answer: the charts say the window holds no data. */
 const EMPTY_METRICS: MetricResponse = { resolution: 'raw', series: [] };
+
+/** The host's one configured log source, as `GET /api/v1/hosts/:id/log-sources` answers it. */
+const LOG_SOURCE: LogSource = {
+  id: 7,
+  name: 'app',
+  path: '/var/log/app.log',
+  allowed_root: '/var/log',
+  enabled: true,
+  last_seen_size: 4096,
+};
+
+/** An empty log-search page: no retained line matches, and there is no older page. */
+const EMPTY_LOG_SEARCH: LogSearchResponse = { items: [], next_cursor: null };
 
 /** A percentage rule the Alerts screen lists. */
 const CPU_RULE: AlertRule = {
@@ -253,6 +270,9 @@ const CONTAINERS_TITLE = 'Containers';
 const CONTAINERS_CAPTION = 'Containers on this host';
 const CONTAINERS_EMPTY = 'No containers on this host.';
 
+/** The Logs section's own copy: its sources card heading and the table's caption. */
+const LOGS_SOURCES_TITLE = 'Log sources';
+
 /** The not-found state's copy. */
 const NOT_FOUND_MESSAGE = 'This screen does not exist.';
 const NOT_FOUND_LINK_LABEL = 'Back to the fleet';
@@ -353,6 +373,8 @@ const HOST_HANDLERS: FetchStubHandlers = {
   'GET /api/v1/hosts/:id': () => ({ body: HOST_DETAIL }),
   'GET /api/v1/hosts/:id/metrics': () => ({ body: EMPTY_METRICS }),
   'GET /api/v1/hosts/:id/containers': () => ({ body: [] }),
+  'GET /api/v1/hosts/:id/log-sources': () => ({ body: [LOG_SOURCE] }),
+  'GET /api/v1/logs': () => ({ body: EMPTY_LOG_SEARCH }),
   'GET /api/v1/alert-rules': () => ({ body: [] }),
 };
 
@@ -573,6 +595,50 @@ describe('AppRoutes: the host detail layout and its sections', () => {
     expect(
       containerCalls.every((call) => call.path === `/api/v1/hosts/${HOST_ID}/containers`),
     ).toBe(true);
+  });
+
+  it('routes /hosts/:id/logs to the Logs tab with the route host id', async () => {
+    const stub = installStub({
+      ...sessionHandlers(OPERATOR),
+      ...SHELL_HANDLERS,
+      ...HOST_HANDLERS,
+    });
+
+    mountRoutes(`/hosts/${HOST_ID}/logs`);
+
+    const page = await screen.findByRole('region', { name: `Host ${HOST_NAME}` });
+    const tablist = within(page).getByRole('tablist', { name: TAB_LIST_LABEL });
+    const selected = within(tablist)
+      .getAllByRole('tab')
+      .filter((tab) => tab.getAttribute('aria-selected') === 'true')
+      .map((tab) => tab.textContent);
+    expect(selected).toEqual(['Logs']);
+
+    // The Logs section's own content: its sources card, the named table and the
+    // configured path the agent follows.
+    expect(
+      await screen.findByRole('heading', { level: 2, name: LOGS_SOURCES_TITLE }),
+    ).toBeInTheDocument();
+    expect(await screen.findByRole('table', { name: LOGS_SOURCES_TITLE })).toBeInTheDocument();
+    expect(await screen.findByText(LOG_SOURCE.path)).toBeInTheDocument();
+
+    // The section read the sources of the host the address names, and no other.
+    const sourceCalls = callsForOrThrow(stub, '/api/v1/hosts/:id/log-sources');
+    expect(
+      sourceCalls.every((call) => call.path === `/api/v1/hosts/${HOST_ID}/log-sources`),
+    ).toBe(true);
+
+    // The first page of stored lines was searched for that same host and source.
+    await waitFor(() => {
+      expect(stub.callsFor('GET', '/api/v1/logs').length).toBeGreaterThan(0);
+    });
+    const firstLogCall = callsForOrThrow(stub, '/api/v1/logs')[0];
+    if (firstLogCall === undefined) {
+      throw new Error('no GET /api/v1/logs call was made');
+    }
+    const search = new URL(firstLogCall.url).searchParams;
+    expect(search.get('host_id')).toBe(HOST_ID);
+    expect(search.get('source_id')).toBe(String(LOG_SOURCE.id));
   });
 });
 

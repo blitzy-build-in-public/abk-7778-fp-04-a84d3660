@@ -50,6 +50,7 @@ current UTC day once), and the pair of instants bracketing the one request whose
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -124,16 +125,20 @@ def log_batch(
     host: Host | str,
     source_id: int,
     lines: Sequence[Mapping[str, Any]],
+    *,
+    dropped: int = 0,
 ) -> dict[str, Any]:
     """Return the wire body of one log batch for ``host`` and ``source_id``.
 
     The batch is built through :class:`~app.schemas.agent.AgentLogBatch`, the contract the
     Go agent shares, so a field named wrongly here is a validation error rather than a
-    silently ignored default.
+    silently ignored default. ``dropped`` is the count of lines the agent's own bounded
+    ring discarded since its last accepted batch.
     """
     batch = AgentLogBatch(
         host_id=host_id_of(host),
         source_id=source_id,
+        dropped=dropped,
         lines=[AgentLogLine(**dict(line)) for line in lines],
     )
     return batch.model_dump(mode="json")
@@ -1417,6 +1422,59 @@ async def test_a_log_batch_lands_in_the_day_partition_and_is_searchable(
 
     assert miss.status_code == 200, miss.text
     assert miss.json() == {"items": [], "next_cursor": None}
+
+
+@pytest.mark.parametrize("dropped", [0, 3])
+async def test_an_accepted_log_batch_logs_its_outcome_at_debug_and_dropped_lines_at_warn(
+    dropped: int,
+    client: httpx.AsyncClient,
+    make_host: Callable[..., Any],
+    make_log_source: Callable[..., Any],
+    log_day: datetime,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An accepted batch writes one DEBUG record, and a non-zero ``dropped`` adds one WARN.
+
+    Sixty batches a minute per host (plan 0.7.3) makes this the highest-frequency record on
+    the ingest path, so it is DEBUG like :mod:`app.services.ingest`'s per-report outcome and
+    writes no INFO record. The host, source, inserted and dropped values are structured
+    fields, never prose a collector has to parse (plan 0.14.1); the lines the agent's ring
+    discarded are the one thing here an operator must see, so they warn once.
+    """
+    host, token = await make_host()
+    source = await make_log_source(host, name="app")
+    lines = [
+        {"ts": log_day, "level": "info", "message": "first line"},
+        {"ts": log_day + timedelta(seconds=1), "level": "info", "message": "second line"},
+    ]
+
+    with caplog.at_level(logging.DEBUG, logger="app.api.routes_agent"):
+        response = await post_log_batch(
+            client,
+            host,
+            log_batch(host, int(source.id), lines, dropped=dropped),
+            token,
+        )
+
+    assert response.status_code == 202, response.text
+    records = [record for record in caplog.records if record.name == "app.api.routes_agent"]
+    assert [record for record in records if record.levelno == logging.INFO] == []
+    outcomes = [record for record in records if record.levelno == logging.DEBUG]
+    assert len(outcomes) == 1
+    outcome = outcomes[0]
+    assert outcome.host_id == host.id
+    assert outcome.source_id == int(source.id)
+    assert outcome.inserted == len(lines)
+    assert outcome.dropped == dropped
+    warnings = [record for record in records if record.levelno == logging.WARNING]
+    if dropped == 0:
+        assert warnings == []
+    else:
+        assert len(warnings) == 1
+        assert warnings[0].getMessage() == f"agent log batch dropped {dropped} line(s)"
+        assert warnings[0].host_id == host.id
+        assert warnings[0].source_id == int(source.id)
+        assert warnings[0].dropped == dropped
 
 
 async def test_a_batch_for_another_hosts_source_is_refused_and_stores_nothing(

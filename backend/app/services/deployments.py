@@ -84,7 +84,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent_hub.protocol import (
     OP_DEPLOY_ROLLBACK,
     OP_DEPLOY_RUN,
-    OP_STREAM_CLOSE,
     Frame,
     stream_open_frame,
 )
@@ -120,7 +119,6 @@ __all__ = [
     "DEPLOY_RUN",
     "JOB_NAME",
     "MAX_EXCERPT_CHARS",
-    "STREAM_CLOSE",
     "STREAM_QUEUE_MAX",
     "cancel_all",
     "list_deployments",
@@ -137,16 +135,17 @@ logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- frames
 #
-# The three operations this module puts on a host's control channel (plan 0.4.3),
+# The two operations this module puts on a host's control channel (plan 0.4.3),
 # named from the protocol's own allowlist so the two cannot drift apart. A deploy and
-# a rollback open a stream the agent feeds with output lines and ends with a result;
-# `stream.close` is what ``StreamHandle.aclose`` sends if the control plane gives up
-# on one early. The payloads carry a target id, a revision and a request id and
-# nothing else — never the repository path, the unit, the compose file or any text a
-# shell could read (plan 0.4.3, plan 0.9.1).
+# a rollback open a stream the agent feeds with output lines and ends with a result.
+# When the control plane gives up on one early it sends nothing generic, because the
+# host action surface plan 0.4.3 enumerates has no such operation: the stream's
+# keepalive stops and the agent's 30-second orphan reaper ends it (plan 0.4.5). The
+# payloads carry a target id, a revision and a request id and nothing else — never
+# the repository path, the unit, the compose file or any text a shell could read
+# (plan 0.4.3, plan 0.9.1).
 DEPLOY_RUN: Final[str] = OP_DEPLOY_RUN
 DEPLOY_ROLLBACK: Final[str] = OP_DEPLOY_ROLLBACK
-STREAM_CLOSE: Final[str] = OP_STREAM_CLOSE
 
 # --------------------------------------------------------------------------- limits
 #
@@ -1196,6 +1195,11 @@ async def start_deploy(
         deployment_id,
         host_id,
         target_id,
+        extra={
+            "deployment_id": deployment_id,
+            "host_id": host_id,
+            "target_id": target_id,
+        },
     )
     return DeploymentAccepted(deployment_id=deployment_id, status="running")
 
@@ -1280,8 +1284,10 @@ async def _consume(
 
     The handle is closed in a ``finally``: an agent that sent its terminal frame has
     already ended the stream, and one that did not — the control plane gave up after
-    an error payload, or the task was cancelled — is told with one best-effort
-    ``stream.close`` so it reaps the run instead of finishing it for nobody.
+    an error payload, or the task was cancelled — simply loses its keepalive, so the
+    agent's 30-second orphan reaper ends the run instead of finishing it for nobody
+    (plan 0.4.5). A deploy stream has no enumerated close operation to send: plan
+    0.4.3's host action surface holds none, and ``pty.close`` belongs to a terminal.
     """
     handle = registry.open_stream(host_id, stream_open_frame(op, payload))
     try:
@@ -1431,6 +1437,12 @@ async def _record_outcome(
         host_id,
         target_id,
         outcome.status,
+        extra={
+            "deployment_id": deployment_id,
+            "host_id": host_id,
+            "target_id": target_id,
+            "status": outcome.status,
+        },
     )
 
 
@@ -1614,6 +1626,12 @@ async def rollback(
         host_id,
         target_id,
         deployment_id,
+        extra={
+            "deployment_id": new_id,
+            "host_id": host_id,
+            "target_id": target_id,
+            "rollback_of": deployment_id,
+        },
     )
     return RollbackResponse(deployment_id=new_id)
 

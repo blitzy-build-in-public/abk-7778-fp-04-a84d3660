@@ -33,10 +33,11 @@ from typing import Any
 import httpx
 import pytest
 
-from app.api import routes_system
+from app import static_bundle
 from app.api.deps import get_settings_dep
 from app.schemas.common import AppError, ErrorCode
 from app.security.tickets import TicketResource, params_digest, tickets
+from app.services import health as health_module
 from app.services import notifications
 from app.workers.scheduler import JOB_NOTIFICATIONS
 
@@ -78,6 +79,7 @@ async def _dispatcher_running(loops: Any) -> AsyncIterator[None]:
 
 async def test_health_probes_the_real_database_and_reports_a_degraded_store(
     client: httpx.AsyncClient,
+    app_instance: Any,
     fake_influx: Any,
     viewer_headers: dict[str, str],
     no_background_loops: Any,
@@ -87,8 +89,11 @@ async def test_health_probes_the_real_database_and_reports_a_degraded_store(
     """A viewer reads all five components; PostgreSQL answers and the store is unavailable."""
     fake_influx.fail()
     # Both bundle candidates are replaced through the seam, so the report does not depend
-    # on whether the checkout holds a frontend/dist build.
-    monkeypatch.setattr(routes_system, "_bundle_candidates", lambda: (tmp_path,))
+    # on whether the checkout holds a frontend/dist build. The lifespan has already cached
+    # a bundle root on the app state, so the cache is cleared for the patched candidates to
+    # be the ones the next request resolves.
+    monkeypatch.setattr(health_module, "bundle_candidates", lambda: (tmp_path,))
+    app_instance.state.static_root_resolved = False
 
     async with _dispatcher_running(no_background_loops):
         response = await client.get("/api/v1/system/health", headers=viewer_headers)
@@ -108,6 +113,44 @@ async def test_health_probes_the_real_database_and_reports_a_degraded_store(
         assert set(job) == {"job", "last_run_at", "last_error"}
     assert body["workers"]["jobs"][-1]["job"] == JOB_NOTIFICATIONS
     assert body["static_bundle"] == {"ok": True, "detail": None}
+
+
+async def test_health_and_healthz_resolve_the_bundle_root_once_per_app(
+    client: httpx.AsyncClient,
+    app_instance: Any,
+    viewer_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The signed-in report reuses the cached bundle root instead of rescanning per request.
+
+    The bundle resolution belongs to ``app.services.health.static_root``, which caches its
+    answer on ``app.state``: the lifespan resolves it once, and every later health read —
+    ``GET /api/v1/system/health`` and ``GET /healthz`` alike — takes the cached value. The
+    cache is cleared here so the resolution this case counts is the one the next request
+    performs with the patched candidate directory.
+    """
+    resolutions: list[tuple[Path, ...]] = []
+
+    def _counting_find_bundle_root(candidates: Any) -> Path:
+        resolutions.append(tuple(candidates))
+        return tmp_path
+
+    monkeypatch.setattr(health_module, "bundle_candidates", lambda: (tmp_path,))
+    monkeypatch.setattr(static_bundle, "find_bundle_root", _counting_find_bundle_root)
+    app_instance.state.static_root_resolved = False
+
+    first = await client.get("/api/v1/system/health", headers=viewer_headers)
+    second = await client.get("/api/v1/system/health", headers=viewer_headers)
+    probe = await client.get("/healthz")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert probe.status_code == 200
+    for response in (first, second, probe):
+        assert response.json()["static_bundle"] == {"ok": True, "detail": None}
+    assert len(resolutions) == 1, "the bundle root was searched more than once for one app"
+    assert app_instance.state.static_root == tmp_path
 
 
 async def test_health_requires_a_bearer_token(client: httpx.AsyncClient) -> None:

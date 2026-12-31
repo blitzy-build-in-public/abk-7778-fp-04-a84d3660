@@ -68,14 +68,17 @@ __all__ = [
     "OP_PTY_CLOSE",
     "OP_PTY_INPUT",
     "OP_PTY_OPEN",
+    "OP_PTY_PAUSE",
     "OP_PTY_RESIZE",
-    "OP_STREAM_CLOSE",
+    "OP_PTY_RESUME",
+    "OP_STREAM_KEEPALIVE",
     "OUTBOUND_TYPES",
     "PONG_TIMEOUT",
     "REQUEST_OPS",
     "SEQ_TRACKER_MAX_STREAMS",
     "SERVER_PING_INTERVAL",
     "STREAM_CONTROL_OPS",
+    "STREAM_KEEPALIVE_INTERVAL",
     "STREAM_OPS",
     "SUPPORTED_OPS",
     "ConnectionLike",
@@ -215,16 +218,29 @@ OP_DOCKER_STOP = "docker.stop"
 OP_DOCKER_RESTART = "docker.restart"
 OP_DOCKER_PULL = "docker.pull"
 OP_PTY_OPEN = "pty.open"
-# The three operations on a terminal stream that ``pty.open`` already opened
+# The five operations on a terminal stream that ``pty.open`` already opened
 # (plan 0.4.3: ``pty.open`` → ``pty.data`` ↔ ``pty.input``, ``pty.resize``,
-# ``pty.close``). ``pty.open`` stays the only terminal stream opener: these act
-# on the stream it established and are addressed to that stream's id. Their
-# payloads carry the operator's keystrokes, the terminal geometry, or nothing at
-# all; the text of a ``pty.input`` payload goes only to the PTY's stdin (plan
-# 0.4.3) and is never a command line.
+# ``pty.close``; plan 0.4.5: ``pty.pause`` and ``pty.resume`` for flow control).
+# ``pty.open`` stays the only terminal stream opener: these act on the stream it
+# established and are addressed to that stream's id. Their payloads carry the
+# operator's keystrokes, the terminal geometry, or nothing at all; the text of a
+# ``pty.input`` payload goes only to the PTY's stdin (plan 0.4.3) and is never a
+# command line. ``pty.pause`` stops the agent draining the PTY, which pushes back
+# on the program as a real terminal would, and ``pty.resume`` starts it again
+# (plan 0.4.5). The host action surface plan 0.4.3 enumerates is closed: there is
+# no generic close operation, a terminal closes with ``pty.close`` and any other
+# stream ends at the agent's 30-second orphan reaper once its keepalives stop.
 OP_PTY_INPUT = "pty.input"
 OP_PTY_RESIZE = "pty.resize"
+OP_PTY_PAUSE = "pty.pause"
+OP_PTY_RESUME = "pty.resume"
 OP_PTY_CLOSE = "pty.close"
+# The keepalive for any open stream, terminal or not: a ``request`` bound to the
+# stream's id with no payload, refreshing that stream's peer-liveness deadline and,
+# for a PTY stream, its session's (plan 0.4.5). The control plane sends it every
+# :data:`STREAM_KEEPALIVE_INTERVAL` seconds, which is what keeps a connected but idle
+# operator from being reaped by the agent's 30-second orphan reaper.
+OP_STREAM_KEEPALIVE = "stream.keepalive"
 OP_DEPLOY_RUN = "deploy.run"
 OP_DEPLOY_ROLLBACK = "deploy.rollback"
 OP_LOGS_READ = "logs.read"
@@ -232,14 +248,6 @@ OP_LOGS_READ = "logs.read"
 # one request answered by one response carrying the probe results, with no audit
 # row per probe.
 OP_PROBE_RUN = "probe.run"
-# ``stream.close`` is the one operation the plan's operation list does not name:
-# FrameType has no stream-close member, yet a terminal or a log drawer closed
-# early still has to tell the agent to reap that stream's PTY or tail reader. The
-# agent's router accepts it and treats an unknown ``stream_id`` as a no-op; where
-# the agent's router does not know it at all the product still degrades safely,
-# because the agent's own 30-second orphan reaper (plan 0.4.5) closes any stream
-# whose pings have stopped.
-OP_STREAM_CLOSE = "stream.close"
 
 SUPPORTED_OPS: frozenset[str] = frozenset(
     {
@@ -253,12 +261,14 @@ SUPPORTED_OPS: frozenset[str] = frozenset(
         OP_PTY_OPEN,
         OP_PTY_INPUT,
         OP_PTY_RESIZE,
+        OP_PTY_PAUSE,
+        OP_PTY_RESUME,
         OP_PTY_CLOSE,
+        OP_STREAM_KEEPALIVE,
         OP_DEPLOY_RUN,
         OP_DEPLOY_ROLLBACK,
         OP_LOGS_READ,
         OP_PROBE_RUN,
-        OP_STREAM_CLOSE,
     }
 )
 
@@ -280,15 +290,23 @@ STREAM_OPS: frozenset[str] = frozenset(
 # Operations that act on a stream an earlier ``stream.open`` opened. They belong
 # to neither group beside them: they neither open a stream nor answer once with a
 # ``response``, so they travel on a ``request`` frame bound to the open stream's
-# id — the operator's terminal keystrokes, the terminal geometry, the terminal
-# close and the generic ``stream.close``. A stream id the host is not holding is
-# the agent's to refuse; this side validates only the envelope.
+# id. The set is closed and holds the terminal's ``pty.input``, ``pty.resize``,
+# ``pty.pause``, ``pty.resume`` and ``pty.close`` plus ``stream.keepalive``, which
+# every open stream of any kind carries so the agent's orphan reaper can tell a
+# live operator from a control plane that has gone away (plan 0.4.5). There is no
+# generic close operation: plan 0.4.3 enumerates the host action surface, a
+# terminal closes with ``pty.close``, and any other stream ends at the agent's
+# 30-second orphan reaper once its keepalives stop (plan 0.4.5). A stream id the
+# host is not holding is the agent's to refuse; this side validates only the
+# envelope.
 STREAM_CONTROL_OPS: frozenset[str] = frozenset(
     {
         OP_PTY_INPUT,
         OP_PTY_RESIZE,
+        OP_PTY_PAUSE,
+        OP_PTY_RESUME,
         OP_PTY_CLOSE,
-        OP_STREAM_CLOSE,
+        OP_STREAM_KEEPALIVE,
     }
 )
 
@@ -297,10 +315,13 @@ STREAM_CONTROL_OPS: frozenset[str] = frozenset(
 # that is already open — the five remaining daemon calls and the on-demand probe.
 REQUEST_OPS: frozenset[str] = SUPPORTED_OPS - STREAM_OPS - STREAM_CONTROL_OPS
 
-# The largest frame this side will decode, in bytes. It matches the plan's
-# 256 KB per-stream buffer bound (plan 0.4.2) and exists to stop a hostile or
-# broken agent from making :meth:`Frame.decode` allocate without limit: the
-# check runs on the raw length before any JSON parser sees the text.
+# The largest frame this side will decode or write, in bytes. It matches the plan's
+# 256 KB per-stream buffer bound (plan 0.4.2) and holds in both directions: on decode
+# it stops a hostile or broken agent from making :meth:`Frame.decode` allocate without
+# limit, because the check runs on the raw length before any JSON parser sees the
+# text; on write the registry's ``AgentConnection.send`` refuses a larger frame before
+# anything reaches the socket, because the agent's read limit would otherwise drop the
+# whole channel.
 MAX_FRAME_BYTES: int = 262_144
 
 
@@ -599,16 +620,22 @@ def stream_control_frame(
     """Build a ``request`` frame for an operation on an already-open stream.
 
     ``op`` must be one of :data:`STREAM_CONTROL_OPS` and ``stream_id`` the id of a
-    stream :func:`stream_open_frame` opened: these operations act on that stream —
-    terminal keystrokes, terminal geometry, a terminal close, the generic
-    ``stream.close`` — and never open one, so ``stream.open`` stays the only opener.
-    The frame is a ``request`` because the plan's five outbound frame types leave no
+    stream :func:`stream_open_frame` opened: the set is closed and holds the terminal's
+    ``pty.input``, ``pty.resize``, ``pty.pause``, ``pty.resume`` and ``pty.close`` plus
+    ``stream.keepalive``, which every open stream of any kind carries. They act on the
+    stream :func:`stream_open_frame` opened and never open one, so ``stream.open`` stays
+    the only opener. There is no generic close operation: plan 0.4.3 enumerates the host
+    action surface, a terminal closes with ``pty.close``, and any other stream ends at
+    the agent's 30-second orphan reaper once its keepalives stop (plan 0.4.5). The frame
+    is a ``request`` because the plan's five outbound frame types leave no
     stream-control type of their own (plan 0.7.3), and it carries the id of the stream
     it acts on. Whether the host still holds that stream is the agent's to settle: a
-    stream id it is not holding is refused there, and its 30-second orphan reaper
-    closes any stream whose pings have stopped (plan 0.4.5). A request id is minted
-    with :func:`new_ulid` unless the caller supplies one. A ``pty.input`` payload
-    carries the operator's keystrokes, which go only to the PTY's stdin (plan 0.4.3).
+    stream id it is not holding is refused there, and its 30-second orphan reaper closes
+    any stream whose frames and keepalives have stopped (plan 0.4.5). A request
+    id is minted with :func:`new_ulid` unless the caller supplies one. A ``pty.input``
+    payload carries the operator's keystrokes, which go only to the PTY's stdin (plan
+    0.4.3); ``pty.pause``, ``pty.resume``, ``pty.close`` and ``stream.keepalive`` carry
+    no payload at all.
     """
     if not isinstance(stream_id, str) or not stream_id:
         raise AppError(
@@ -803,6 +830,17 @@ class StreamRouter:
 # carries no server-side ping frame.
 SERVER_PING_INTERVAL: float = 20.0
 PONG_TIMEOUT: float = 10.0
+
+# How often the control plane refreshes one open stream's liveness on the agent
+# channel (plan 0.4.5, plan 0.7.3). The agent's orphan reaper closes a stream —
+# and its PTY session with it — once frames and keepalives have been silent for
+# 30 seconds, so a keepalive every 10 seconds leaves room for two to be lost and
+# still keeps an idle operator's shell alive; a control plane that has restarted
+# and forgotten the stream stops sending them, and the agent reaps the orphan
+# inside its 30 seconds as plan 0.4.5 requires. app.agent_hub.registry reads this
+# module-level name to pace each open handle's keepalive task, and tests patch it
+# to a small value.
+STREAM_KEEPALIVE_INTERVAL: float = 10.0
 
 # WebSocket close codes for the agent channel (plan 0.7.3). 1000 is a normal,
 # completed close. 1001 (CLOSE_HOST_RESTART) is what the agent channel is closed

@@ -19,9 +19,15 @@
  * - The routed path renders react-router's `Link`, not `NavLink`: `NavLink`
  *   rewrites `aria-current` from its own route match after spreading its props,
  *   so it would mark the location-matching tab instead of the selected one.
- *   `aria-current="page"` therefore comes from `value` exactly as
- *   `aria-selected` does, and the cases where `value` and the location disagree
- *   are pinned here alongside the one where they agree.
+ *   `aria-selected` is the list's single state and no tab carries
+ *   `aria-current`, so the cases where `value` and the location disagree are
+ *   pinned here alongside the one where they agree.
+ *
+ * The panel half of the tabs pattern is pinned here too (finding CR2-F03, plan
+ * 0.6.5): with a `panelId` supplied every tab — link and button alike — carries
+ * `aria-controls` pointing at the panel and the stable id `tabId(panelId,
+ * value)` the panel's `aria-labelledby` names, and without a `panelId` neither
+ * attribute is emitted.
  *
  * Inline declarations are read through `element.style` rather than `toHaveStyle`:
  * jsdom's CSSOM normalises what it stores (hex colours become `rgb()`, font
@@ -35,7 +41,7 @@ import { MemoryRouter, useLocation } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 
 import { colors, fonts, fontSizes, lineHeight, radii, space, transition } from '../../theme';
-import { Tabs } from './Tabs';
+import { Tabs, tabId } from './Tabs';
 import type { TabItem } from './Tabs';
 
 /** Accessible name every list in this suite carries unless a case says otherwise. */
@@ -483,7 +489,7 @@ describe('Tabs selection', () => {
     }
   });
 
-  it('marks the route-selected link tab with aria-selected, aria-current and the raised styling', () => {
+  it('marks the route-selected link tab with aria-selected only, and the raised styling', () => {
     const { container } = renderRouteTabs('/hosts/h1/containers', vi.fn());
     const list = tablistOf(container);
 
@@ -499,7 +505,8 @@ describe('Tabs selection', () => {
 
     const selected = tabOfValue(list, 'containers');
     expect(selected).toHaveAttribute('aria-selected', 'true');
-    expect(selected).toHaveAttribute('aria-current', 'page');
+    // `aria-selected` is the list's single state: no tab carries `aria-current`.
+    expect(selected.hasAttribute('aria-current')).toBe(false);
     expect(selected.tabIndex).toBe(0);
     expect(selected.style.backgroundColor).toBe(selectedFill());
     expect(selected.style.color).toBe(rgbOf(colors.text));
@@ -509,7 +516,6 @@ describe('Tabs selection', () => {
     for (const value of ['metrics', 'services']) {
       const idle = tabOfValue(list, value);
       expect(idle, `aria-selected of ${value}`).toHaveAttribute('aria-selected', 'false');
-      // `aria-current` follows `value`, so an idle tab carries none.
       expect(idle.hasAttribute('aria-current'), `aria-current of ${value}`).toBe(false);
       expect(idle.tabIndex, `tabIndex of ${value}`).toBe(-1);
       expect(idle.style.backgroundColor, `fill of ${value}`).toBe('transparent');
@@ -522,14 +528,14 @@ describe('Tabs selection', () => {
   });
 
   it.each(DECOUPLED_ROUTE_VALUES)(
-    'marks the value-named tab %s current and leaves the route-matching tab unmarked',
+    'marks the value-named tab %s selected and leaves the route-matching tab unmarked',
     (value) => {
       const { container } = renderRoutedTabs('/hosts/h1/containers', value);
       const list = tablistOf(container);
 
       const selected = tabOfValue(list, value);
       expect(selected).toHaveAttribute('aria-selected', 'true');
-      expect(selected).toHaveAttribute('aria-current', 'page');
+      expect(selected.hasAttribute('aria-current')).toBe(false);
       expect(selected.tabIndex).toBe(0);
       expect(selected.style.backgroundColor).toBe(selectedFill());
       expect(labelSpanOf(selected).style.color).toBe(rgbOf(colors.text));
@@ -634,6 +640,113 @@ describe('Tabs selection', () => {
 
     expect(onChange).toHaveBeenCalledWith('containers');
     expect(document.activeElement).toBe(tabOfValue(list, 'containers'));
+  });
+});
+
+/* ============================================================================
+ * The panel a tab list controls (finding CR2-F03, plan 0.6.5)
+ * ========================================================================== */
+
+/** The id a screen gives the `role="tabpanel"` its tab list controls. */
+const PANEL_ID = 'fv-test-panel';
+
+/** The value the panel cases select, so the panel's `aria-labelledby` names it. */
+const PANEL_SELECTED = 'containers';
+
+/**
+ * One render path of the list beside the panel it controls, as a screen renders
+ * them: the caller owns the `role="tabpanel"` element and names its selected tab
+ * with the shared `tabId` helper, exactly as HostDetailPage and AlertsPage do.
+ */
+interface PanelCase {
+  readonly name: string;
+  readonly render: () => ReturnType<typeof render>;
+}
+
+const PANEL_CASES: readonly PanelCase[] = [
+  {
+    name: 'button path',
+    render: () =>
+      render(
+        <>
+          <Tabs
+            items={SECTION_TABS}
+            value={PANEL_SELECTED}
+            onChange={vi.fn()}
+            aria-label={TAB_LIST_LABEL}
+            panelId={PANEL_ID}
+          />
+          <div role="tabpanel" id={PANEL_ID} aria-labelledby={tabId(PANEL_ID, PANEL_SELECTED)} />
+        </>,
+      ),
+  },
+  {
+    name: 'routed link path',
+    render: () =>
+      render(
+        <MemoryRouter initialEntries={[`/hosts/h1/${PANEL_SELECTED}`]}>
+          <Tabs
+            items={ROUTED_TABS}
+            value={PANEL_SELECTED}
+            aria-label={TAB_LIST_LABEL}
+            panelId={PANEL_ID}
+          />
+          <div role="tabpanel" id={PANEL_ID} aria-labelledby={tabId(PANEL_ID, PANEL_SELECTED)} />
+        </MemoryRouter>,
+      ),
+  },
+];
+
+describe('Tabs panel association', () => {
+  it.each(PANEL_CASES)(
+    '$name: with panelId every tab points aria-controls at the panel and carries its own id',
+    ({ render: renderCase }) => {
+      const { container } = renderCase();
+      const list = tablistOf(container);
+      const tabs = tabsOf(list);
+      expect(tabs).toHaveLength(SECTION_TABS.length);
+
+      for (const { value } of SECTION_TABS) {
+        const tab = tabOfValue(list, value);
+        expect(tab, `aria-controls of ${value}`).toHaveAttribute('aria-controls', PANEL_ID);
+        expect(tab, `id of ${value}`).toHaveAttribute('id', tabId(PANEL_ID, value));
+        expect(tab.hasAttribute('aria-current'), `aria-current of ${value}`).toBe(false);
+      }
+      // One id per tab, so the panel's `aria-labelledby` names exactly one of them.
+      expect(new Set(tabs.map((tab) => tab.id)).size).toBe(SECTION_TABS.length);
+
+      const panel = within(container).getByRole('tabpanel');
+      expect(panel).toHaveAttribute('id', PANEL_ID);
+      const selectedTab = tabOfValue(list, PANEL_SELECTED);
+      expect(panel).toHaveAttribute('aria-labelledby', selectedTab.id);
+      expect(
+        document.getElementById(panel.getAttribute('aria-labelledby') ?? ''),
+        'the tab the panel is named by',
+      ).toBe(selectedTab);
+    },
+  );
+
+  it('emits no aria-controls and no tab id on either path when no panelId is supplied', () => {
+    const { getAllByRole } = render(
+      <>
+        <MemoryRouter initialEntries={[`/hosts/h1/${PANEL_SELECTED}`]}>
+          <Tabs items={ROUTED_TABS} value={PANEL_SELECTED} aria-label={TAB_LIST_LABEL} />
+        </MemoryRouter>
+        <Tabs items={SECTION_TABS} value={PANEL_SELECTED} aria-label={TAB_LIST_LABEL} />
+      </>,
+    );
+
+    const lists = getAllByRole('tablist', { name: TAB_LIST_LABEL });
+    expect(lists).toHaveLength(2);
+    for (const list of lists) {
+      const tabs = tabsOf(list);
+      expect(tabs).toHaveLength(SECTION_TABS.length);
+      for (const tab of tabs) {
+        const name = tab.textContent ?? '';
+        expect(tab.hasAttribute('aria-controls'), `aria-controls of ${name}`).toBe(false);
+        expect(tab.hasAttribute('id'), `id of ${name}`).toBe(false);
+      }
+    }
   });
 });
 
@@ -765,7 +878,7 @@ describe('Tabs activation', () => {
       expect(currentPath(container)).toBe(`/hosts/h1/${to}`);
       expect(onChange).not.toHaveBeenCalled();
       expect(tabOfValue(list, to)).toHaveAttribute('aria-selected', 'true');
-      expect(tabOfValue(list, to)).toHaveAttribute('aria-current', 'page');
+      expect(tabOfValue(list, to).hasAttribute('aria-current'), 'aria-current').toBe(false);
       expect(tabOfValue(list, to).tabIndex).toBe(0);
       expect(tabOfValue(list, from)).toHaveAttribute('aria-selected', 'false');
       expect(document.activeElement).toBe(tabOfValue(list, to));

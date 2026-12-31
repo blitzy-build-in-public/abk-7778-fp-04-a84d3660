@@ -303,8 +303,8 @@ def _host(host_id: str = HOST_ID) -> Any:
 
 
 @pytest.fixture(autouse=True)
-def _forget_remembered_ports() -> Iterator[None]:
-    """Keep the module-global port cache one test writes out of the next one."""
+def _forget_remembered_detections() -> Iterator[None]:
+    """Keep the module-global detection cache one test writes out of the next one."""
     for host_id in (HOST_ID, OTHER_HOST_ID):
         discovery.forget_host(host_id)
     yield
@@ -347,6 +347,7 @@ def published(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, dict[str,
 def test_the_module_exports_the_documented_surface() -> None:
     assert set(discovery.__all__) == {
         "GENERIC",
+        "HEALTH_HISTORY_DEFAULT_LIMIT",
         "MAX_LIST_LIMIT",
         "MAX_TRACKED_HOSTS",
         "SIGNATURES",
@@ -1479,6 +1480,27 @@ async def test_an_agent_signal_merges_into_the_catalogue_detection(
         "nginx": [80],
         "redis": [6379, 16379],
     }
+    assert {item.service.signature: item.service.process for item in items} == {
+        "nginx": "nginx",
+        "redis": "redis-server",
+    }
+
+
+async def test_a_service_the_host_named_no_process_for_reports_no_process(
+    fake_session: _FakeSession,
+    host: Any,
+    make_inventory: Callable[..., InventoryBlock],
+) -> None:
+    inventory = make_inventory(listening_ports=[_listener(80, None)])
+    signal = _signal("mysql", ports=(3306,))
+
+    await apply_inventory(fake_session, host, inventory, [signal], now=NOW)
+
+    items = await list_services(fake_session, host_id=HOST_ID)
+    assert {item.service.signature: item.service.process for item in items} == {
+        "nginx": None,
+        "mysql": None,
+    }
 
 
 async def test_a_signal_for_a_service_the_catalogue_missed_becomes_its_own_row(
@@ -1598,7 +1620,7 @@ async def test_a_signal_for_a_matched_signature_keeps_the_catalogue_unit(
     assert (fake_session.events[0].status, fake_session.events[0].detail) == ("ok", "present")
 
 
-async def test_forget_host_drops_the_ports_the_read_path_shows(
+async def test_forget_host_drops_the_ports_and_process_the_read_path_shows(
     fake_session: _FakeSession,
     host: Any,
     make_inventory: Callable[..., InventoryBlock],
@@ -1609,19 +1631,24 @@ async def test_forget_host_drops_the_ports_the_read_path_shows(
         "nginx": [80],
         "redis": [6379],
     }
+    assert {item.service.signature: item.service.process for item in before} == {
+        "nginx": "nginx",
+        "redis": "redis-server",
+    }
 
     discovery.forget_host(HOST_ID)
 
     after = await list_services(fake_session, host_id=HOST_ID)
     assert [item.service.ports for item in after] == [[], []]
+    assert [item.service.process for item in after] == [None, None]
 
 
-async def test_the_port_memory_is_bounded_and_evicts_the_oldest_host(
+async def test_the_detection_memory_is_bounded_and_evicts_the_oldest_host(
     fake_session: _FakeSession,
     monkeypatch: pytest.MonkeyPatch,
     make_inventory: Callable[..., InventoryBlock],
 ) -> None:
-    """The remembered ports are per host and bounded: the oldest host is dropped first."""
+    """The remembered ports and process names are per host, oldest host dropped first."""
     monkeypatch.setattr(discovery, "MAX_TRACKED_HOSTS", 1)
     fake_session.host_names[OTHER_HOST_ID] = "web-2"
 
@@ -1632,8 +1659,10 @@ async def test_the_port_memory_is_bounded_and_evicts_the_oldest_host(
 
     evicted = await list_services(fake_session, host_id=HOST_ID)
     assert [item.service.ports for item in evicted] == [[], []]
+    assert [item.service.process for item in evicted] == [None, None]
     kept = await list_services(fake_session, host_id=OTHER_HOST_ID)
     assert [item.service.ports for item in kept] == [[80], [6379]]
+    assert [item.service.process for item in kept] == ["nginx", "redis-server"]
 
 
 async def test_the_read_path_filters_by_signature_and_answers_empty_for_no_match(

@@ -15,10 +15,11 @@ of two places depending on how the process was started:
 
 The search order is fixed in code and not configurable: plan 0.4.7 enumerates every
 environment variable this process reads and adds none for the bundle, so the runtime
-image's copy is always preferred and the checkout build is the fallback. ``app.main`` and
-``app.api.routes_system`` both resolve the bundle through :func:`find_bundle_root`, so
-``GET /healthz``, ``GET /api/v1/system/health`` and the SPA catch-all always agree on
-whether a bundle exists.
+image's copy is always preferred and the checkout build is the fallback.
+:mod:`app.services.health` resolves the bundle through :func:`find_bundle_root` once per
+application for both health surfaces and ``app.main`` reuses that cached answer for the SPA
+catch-all, so ``GET /healthz``, ``GET /api/v1/system/health`` and the SPA catch-all always
+agree on whether a bundle exists.
 
 :func:`resolve_static_dir` and :func:`find_bundle_root` touch the filesystem, so a caller runs
 them in a worker thread (plan 0.14.1 has no blocking call on the event loop).

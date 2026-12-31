@@ -33,11 +33,15 @@ from app.agent_hub.protocol import (
     CLOSE_HOST_RESTART,
     CLOSE_PROTOCOL_ERROR,
     INBOUND_TYPES,
+    MAX_FRAME_BYTES,
     OP_DOCKER_LOGS,
+    OP_LOGS_READ,
     OP_PROBE_RUN,
+    OP_PTY_CLOSE,
     OP_PTY_INPUT,
+    OP_PTY_OPEN,
     OP_PTY_RESIZE,
-    OP_STREAM_CLOSE,
+    OP_STREAM_KEEPALIVE,
     PONG_TIMEOUT,
     SERVER_PING_INTERVAL,
     Frame,
@@ -576,10 +580,11 @@ async def test_stream_handle_aclose_without_notifying_the_agent_removes_every_tr
     assert socket.sent == []
 
 
-async def test_stream_handle_aclose_sends_one_stream_close_and_is_idempotent() -> None:
+async def test_stream_handle_aclose_sends_one_pty_close_and_is_idempotent() -> None:
+    """A ``pty.open`` stream closes with the enumerated ``pty.close``, once, on its own id."""
     socket = FakeSocket()
     connection = _connect_direct(socket)
-    handle = _make_handle(connection)
+    handle = _make_handle(connection, op=OP_PTY_OPEN)
     connection.streams[STREAM_ID] = handle
     assert connection.seq.observe(STREAM_ID, 0) is None
 
@@ -593,18 +598,40 @@ async def test_stream_handle_aclose_sends_one_stream_close_and_is_idempotent() -
     closing = socket.sent[0]
     assert closing.type is FrameType.REQUEST
     assert closing.stream_id == STREAM_ID
-    assert closing.payload == {"op": OP_STREAM_CLOSE}
+    assert closing.payload == {"op": OP_PTY_CLOSE}
     assert closing.id is not None
     assert closing.id != ""
 
 
-async def test_stream_handle_aclose_logs_and_swallows_a_failed_stream_close_send(
+@pytest.mark.parametrize(
+    "op", [OP_DOCKER_LOGS, OP_LOGS_READ], ids=["container-logs", "log-backfill"]
+)
+async def test_stream_handle_aclose_sends_nothing_for_a_non_terminal_stream(op: str) -> None:
+    """No generic close exists: any other stream ends at the agent's orphan reaper.
+
+    Plan 0.4.3 enumerates the host action surface and names no ``stream.close``, so
+    closing a log or deploy stream only forgets the handle here; its keepalive stops and
+    the agent's 30-second reaper ends the stream (plan 0.4.5).
+    """
+    socket = FakeSocket()
+    connection = _connect_direct(socket)
+    handle = _make_handle(connection, op=op)
+    connection.streams[STREAM_ID] = handle
+
+    await handle.aclose()
+
+    assert handle.closed is True
+    assert connection.streams == {}
+    assert socket.sent == []
+
+
+async def test_stream_handle_aclose_logs_and_swallows_a_failed_pty_close_send(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     socket = FakeSocket()
     socket.send_error = RuntimeError("write failed")
     connection = _connect_direct(socket)
-    handle = _make_handle(connection)
+    handle = _make_handle(connection, op=OP_PTY_OPEN)
     connection.streams[STREAM_ID] = handle
     with pytest.raises(AppError):
         await connection.send(pong_frame("ping-1"))
@@ -618,7 +645,134 @@ async def test_stream_handle_aclose_logs_and_swallows_a_failed_stream_close_send
     assert connection.streams == {}
     assert socket.sent == []
     messages = [record.getMessage() for record in caplog.records]
-    assert "stream.close could not be sent" in messages
+    assert "pty.close could not be sent" in messages
+
+
+# ----------------------------------------------------------------------------- keepalive
+
+
+def _keepalive_tasks(stream_id: str) -> list[asyncio.Task[Any]]:
+    """Every live keepalive task the handle for ``stream_id`` started."""
+    name = f"agent-stream-keepalive-{stream_id}"
+    return [task for task in asyncio.all_tasks() if task.get_name() == name]
+
+
+async def _wait_until_elapsed(
+    predicate: Callable[[], bool], *, attempts: int = 400, delay: float = 0.005
+) -> None:
+    """Yield real time until ``predicate`` holds, for the tests that pace a timer."""
+    for _ in range(attempts):
+        if predicate():
+            return
+        await asyncio.sleep(delay)
+    assert predicate(), "condition was not reached in the time allowed"
+
+
+async def test_open_stream_keepalives_the_stream_every_interval(
+    agent_registry: AgentRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every stream the registry opens carries ``stream.keepalive`` on its own id.
+
+    The agent's orphan reaper closes a stream whose frames and keepalives have been
+    silent for 30 s (plan 0.4.5), so each handle heartbeats at the protocol's interval;
+    the test shortens that interval to observe the pace without waiting ten seconds.
+    """
+    monkeypatch.setattr(registry_module, "STREAM_KEEPALIVE_INTERVAL", 0.005)
+    socket = FakeSocket()
+    agent_registry.register(HOST_ID, socket)
+
+    handle = agent_registry.open_stream(HOST_ID, stream_open_frame(OP_DOCKER_LOGS))
+    await _wait_until_elapsed(
+        lambda: (
+            len([frame for frame in socket.sent if frame.payload.get("op") == OP_STREAM_KEEPALIVE])
+            >= 2
+        )
+    )
+
+    assert socket.sent[0].type is FrameType.STREAM_OPEN
+    keepalives = socket.sent[1:]
+    assert keepalives, "the opener is followed by the stream's keepalives"
+    for frame in keepalives:
+        assert frame.type is FrameType.REQUEST
+        assert frame.stream_id == handle.stream_id
+        assert frame.payload == {"op": OP_STREAM_KEEPALIVE}
+        assert frame.id is not None
+        assert frame.id != ""
+
+    await handle.aclose()
+
+
+async def test_a_directly_built_handle_starts_no_keepalive_until_it_is_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(registry_module, "STREAM_KEEPALIVE_INTERVAL", 0.005)
+    socket = FakeSocket()
+    connection = _connect_direct(socket)
+    handle = _make_handle(connection)
+
+    await asyncio.sleep(0.03)
+    assert socket.sent == []
+    assert _keepalive_tasks(STREAM_ID) == []
+
+    handle.start_keepalive()
+    handle.start_keepalive()
+    await _wait_until_elapsed(lambda: len(socket.sent) >= 1)
+
+    assert len(_keepalive_tasks(STREAM_ID)) == 1, "a second call starts no second timer"
+    assert socket.sent[0].payload == {"op": OP_STREAM_KEEPALIVE}
+
+    handle.finish()
+    await _settle()
+    assert _keepalive_tasks(STREAM_ID) == [], "finishing the stream cancels its keepalive"
+
+
+@pytest.mark.parametrize("ending", ["finish", "fail", "aclose", "connection-loss"])
+async def test_stream_keepalive_stops_with_its_handle(
+    ending: str, agent_registry: AgentRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every terminal transition cancels the keepalive and nothing further is sent."""
+    monkeypatch.setattr(registry_module, "STREAM_KEEPALIVE_INTERVAL", 0.005)
+    socket = FakeSocket()
+    connection = agent_registry.register(HOST_ID, socket)
+    handle = agent_registry.open_stream(HOST_ID, stream_open_frame(OP_DOCKER_LOGS))
+    await _wait_until_elapsed(lambda: len(socket.sent) >= 2)
+    assert len(_keepalive_tasks(handle.stream_id)) == 1
+
+    if ending == "finish":
+        handle.finish()
+    elif ending == "fail":
+        handle.fail("stream failed", offline=False)
+    elif ending == "aclose":
+        await handle.aclose()
+    else:
+        connection.fail_all("connection lost")
+    await _wait_until(lambda: _keepalive_tasks(handle.stream_id) == [])
+
+    sent = len(socket.sent)
+    await asyncio.sleep(0.02)
+    assert len(socket.sent) == sent, "no keepalive follows the stream's terminal transition"
+
+
+async def test_a_failed_keepalive_send_is_logged_and_ends_the_loop(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A send failure never escapes the keepalive task a caller never awaits."""
+    monkeypatch.setattr(registry_module, "STREAM_KEEPALIVE_INTERVAL", 0.005)
+    socket = FakeSocket()
+    socket.send_error = RuntimeError("write failed")
+    connection = _connect_direct(socket)
+    handle = _make_handle(connection)
+    connection.streams[STREAM_ID] = handle
+
+    with caplog.at_level(logging.DEBUG, logger="app.agent_hub.registry"):
+        handle.start_keepalive()
+        await _wait_until_elapsed(lambda: _keepalive_tasks(STREAM_ID) == [])
+
+    assert socket.sent == []
+    assert handle.closed is False, "an undelivered keepalive is not a stream transition"
+    messages = [record.getMessage() for record in caplog.records]
+    assert "stream.keepalive could not be sent" in messages
+    assert PAYLOAD_SECRET not in caplog.text
 
 
 async def test_stream_handle_repr_is_bounded_and_carries_no_payload() -> None:
@@ -717,6 +871,99 @@ async def test_connection_send_failure_marks_dead_and_refuses_later_sends() -> N
     assert refused.value.message == "agent connection closed"
     assert refused.value.details == {"host_id": HOST_ID}
     assert socket.sent == []
+
+
+def _frame_of_bytes(size: int) -> Frame:
+    """Return a frame whose compact UTF-8 JSON encoding is exactly ``size`` bytes."""
+    frame = Frame(type=FrameType.STREAM_DATA, stream_id=STREAM_ID, seq=1, payload={"data": ""})
+    overhead = len(frame.encode().encode("utf-8"))
+    assert size > overhead, "the size asked for cannot hold the envelope"
+    frame.payload["data"] = "a" * (size - overhead)
+    assert len(frame.encode().encode("utf-8")) == size
+    return frame
+
+
+async def test_connection_send_accepts_a_frame_at_the_bound_and_refuses_one_byte_more() -> None:
+    """The 262,144-byte frame bound holds on the write side too (plan 0.4.2)."""
+    socket = FakeSocket()
+    connection = _connect_direct(socket)
+    at_bound = _frame_of_bytes(MAX_FRAME_BYTES)
+
+    await connection.send(at_bound)
+
+    assert socket.sent == [at_bound]
+
+    over = _frame_of_bytes(MAX_FRAME_BYTES + 1)
+    with pytest.raises(AppError) as excinfo:
+        await connection.send(over)
+
+    assert excinfo.value.code is ErrorCode.validation_error
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.message == f"frame exceeds {MAX_FRAME_BYTES} bytes"
+    assert excinfo.value.details == {"host_id": HOST_ID}
+    assert socket.sent == [at_bound], "the over-size frame is refused before anything is written"
+
+
+async def test_a_refused_over_size_frame_leaves_the_connection_usable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The refusal turns a whole-channel drop into one refused frame.
+
+    The agent's read limit would close the socket and fail every stream and pending
+    request on that host; refusing the frame here leaves the connection alive for the
+    next one, and neither the error nor a log record carries the frame's content.
+    """
+    socket = FakeSocket()
+    connection = _connect_direct(socket)
+    oversized = Frame(
+        type=FrameType.STREAM_DATA,
+        stream_id=STREAM_ID,
+        seq=1,
+        payload={"data": PAYLOAD_SECRET + "x" * MAX_FRAME_BYTES},
+    )
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="app.agent_hub.registry"),
+        pytest.raises(AppError) as excinfo,
+    ):
+        await connection.send(oversized)
+
+    assert excinfo.value.code is ErrorCode.validation_error
+    assert excinfo.value.status_code == 400
+    assert PAYLOAD_SECRET not in excinfo.value.message
+    assert PAYLOAD_SECRET not in str(excinfo.value.details)
+    assert PAYLOAD_SECRET not in caplog.text
+    assert socket.sent == []
+
+    after = pong_frame("ping-2")
+    await connection.send(after)
+
+    assert socket.sent == [after], "the connection still carries the next frame"
+
+
+async def test_sending_a_frame_with_a_lone_surrogate_is_refused_without_killing_the_channel() -> (
+    None
+):
+    """A frame that cannot be encoded as UTF-8 is one refused frame, not a dead socket."""
+    socket = FakeSocket()
+    connection = _connect_direct(socket)
+    frame = Frame(
+        type=FrameType.STREAM_DATA, stream_id=STREAM_ID, seq=1, payload={"data": "\ud800"}
+    )
+
+    with pytest.raises(AppError) as excinfo:
+        await connection.send(frame)
+
+    assert excinfo.value.code is ErrorCode.validation_error
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.message == "frame text is not valid UTF-8"
+    assert excinfo.value.details == {"host_id": HOST_ID}
+    assert socket.sent == []
+
+    after = pong_frame("ping-3")
+    await connection.send(after)
+
+    assert socket.sent == [after], "the refused frame did not mark the connection dead"
 
 
 async def test_connection_fail_all_fails_pending_requests_and_handles_and_consumes_them() -> None:

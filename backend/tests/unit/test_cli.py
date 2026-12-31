@@ -327,9 +327,10 @@ def test_default_deployment_target_takes_the_compose_path() -> None:
 def test_default_log_sources_cover_the_simulated_host_log_files() -> None:
     """The two files deploy/simhost/agent.yaml follows, in its own order.
 
-    ``access`` after ``app`` is the order the seeded rows take their ids in, which
-    deploy/simhost/entrypoint.sh renders into each agent's configuration, so the tuple's
-    order is part of the contract rather than cosmetic.
+    ``access`` after ``app`` is the order the rows are inserted in, so on a fresh database
+    their ids follow that order, and it is the order the seed's row-id file lists them in
+    for deploy/simhost/entrypoint.sh; the tuple's order is part of the contract rather than
+    cosmetic.
     """
     sources = cli.DEFAULT_LOG_SOURCES
     assert [type(source) for source in sources] == [LogSourceCreate, LogSourceCreate]

@@ -12,11 +12,13 @@
  *   rows on screen and appends the loading state as one final row spanning every
  *   column, so a screen holding previous data shows both at once. The header
  *   stays in place throughout so the panel does not jump between states.
- * - `rowKey` is React's `key` and nothing else, so a reorder or a refetch
- *   reuses each row's DOM node instead of rebuilding it.
+ * - `rowKey` is React's `key`, so a reorder or a refetch reuses each row's DOM
+ *   node instead of rebuilding it.
  * - Supplying `onRowClick` makes a row operable by pointer and keyboard (Enter
- *   and Space), gives it a tab stop, and leaves activation to an interactive
- *   descendant inside a cell; without it a row is inert.
+ *   and Space), gives it a tab stop, paints the hovered `colors.control` fill
+ *   while the pointer is over it and transitions that fill over the `transition`
+ *   token, and leaves activation to an interactive descendant inside a cell;
+ *   without it a row is inert and keeps its alternating fill on hover.
  * - `caption` names the table, and `align` and `width` reach the cells as the
  *   caller wrote them.
  * - The table owns the horizontal scroll region a table wider than its screen
@@ -47,6 +49,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 
 import { renderWithProviders } from '../../test/render';
+import { colors, transition } from '../../theme';
 import { Button } from './Button';
 import { Table } from './Table';
 import type { TableColumn } from './Table';
@@ -184,6 +187,19 @@ function stateCell(container: HTMLElement): HTMLTableCellElement {
     throw new Error('Table rendered no spanning state cell');
   }
   return cell;
+}
+
+/**
+ * A `theme.ts` hex token as jsdom's CSSOM serialises it in `element.style`, so
+ * each fill assertion compares the token the component painted rather than a
+ * second colour literal.
+ */
+function rgbOf(hex: string): string {
+  const value = hex.replace('#', '');
+  const red = Number.parseInt(value.slice(0, 2), 16);
+  const green = Number.parseInt(value.slice(2, 4), 16);
+  const blue = Number.parseInt(value.slice(4, 6), 16);
+  return `rgb(${red}, ${green}, ${blue})`;
 }
 
 /* ============================================================================
@@ -592,6 +608,47 @@ describe('Table', () => {
       fireEvent.click(row);
       expect(onRowClick).toHaveBeenCalledTimes(1);
       expect(onRowClick).toHaveBeenCalledWith(ROW_A);
+    });
+  });
+
+  describe('row hover', () => {
+    it('paints a hovered interactive row with the control fill and restores its band on leave', () => {
+      const { container } = renderInteractiveTable(ROWS);
+      const firstRow = rowOf(container, ROW_A.id);
+      const secondRow = rowOf(container, ROW_B.id);
+
+      // The bands as they stand before the pointer arrives: index 0 is
+      // `surface` and index 1 is `bg`.
+      expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.surface));
+      expect(secondRow.style.backgroundColor).toBe(rgbOf(colors.bg));
+      // The hover fill transitions over the token plan 0.6.3 reserves for
+      // hover and state changes.
+      expect(firstRow.style.transition).toBe(`background-color ${transition}`);
+
+      fireEvent.mouseEnter(firstRow);
+      expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.control));
+      // Only the hovered row changes: the other rows keep their alternation.
+      expect(secondRow.style.backgroundColor).toBe(rgbOf(colors.bg));
+
+      fireEvent.mouseLeave(firstRow);
+      expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.surface));
+    });
+
+    it('keeps the alternating fills of a table with no onRowClick on hover', () => {
+      const container = renderTable(ROWS);
+      const firstRow = rowOf(container, ROW_A.id);
+      const secondRow = rowOf(container, ROW_B.id);
+
+      expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.surface));
+      expect(secondRow.style.backgroundColor).toBe(rgbOf(colors.bg));
+      // An inert row carries no hover fill and no transition to animate one.
+      expect(firstRow.style.transition).toBe('');
+      expect(secondRow.style.transition).toBe('');
+
+      fireEvent.mouseEnter(firstRow);
+      fireEvent.mouseEnter(secondRow);
+      expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.surface));
+      expect(secondRow.style.backgroundColor).toBe(rgbOf(colors.bg));
     });
   });
 

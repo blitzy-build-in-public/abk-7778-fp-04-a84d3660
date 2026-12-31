@@ -45,9 +45,10 @@ A listening socket no signature claims becomes one ``generic`` service per host
 carrying every unclaimed port, because the uniqueness above allows a host only
 one row with ``unit IS NULL`` whatever its signature; ``display_name`` is the
 first unclaimed process name in order, or ``Service`` when the host could not
-name a socket's owner. The schema has no process column, so the process name is
-carried in the health event's ``detail`` instead and the row is identified by
-its ports. A socket bound to a loopback address other than 127.0.0.1 or ::1 is
+name a socket's owner. The services table has no process column (plan 0.7.2), so
+the process name a match resolves to is reported on the read path beside the
+listening ports from the last detection, never stored, and the row is identified
+by its ports. A socket bound to a loopback address other than 127.0.0.1 or ::1 is
 not a service at all: Docker's embedded resolver listens on 127.0.0.11 inside
 every container, and that socket is the host's sandbox, so it is left out of
 the catalogue attribution and never becomes a generic detection. The agent
@@ -98,6 +99,7 @@ from app.services import realtime
 
 __all__ = [
     "GENERIC",
+    "HEALTH_HISTORY_DEFAULT_LIMIT",
     "MAX_LIST_LIMIT",
     "MAX_TRACKED_HOSTS",
     "SIGNATURES",
@@ -142,16 +144,24 @@ _DETAIL_PROCESS_MISSING: Final[str] = "process missing"
 # message with an embedded URL is not, and this column is rendered verbatim.
 _MAX_DETAIL_CHARS: Final[int] = 256
 
-# Bound on one page of services or health events. ``GET /api/v1/services`` has no
-# cursor (plan 0.7.3), so the cap is what keeps a fleet-wide listing bounded. The
-# plan sizes the fleet at 200 hosts with at most one row per catalogue signature
-# (plan 0.3.3) — roughly 1,400 rows — so the bound sits at 2,000: above a complete
-# fleet list, where a lower cap would silently truncate one, and still far below an
-# unbounded table scan.
+# Bound on one page of services or health events. Neither ``GET /api/v1/services``
+# nor ``GET /api/v1/services/{id}/health`` has a cursor (plan 0.7.3), so the cap is
+# what keeps each listing bounded. The plan sizes the fleet at 200 hosts with at most
+# one row per catalogue signature (plan 0.3.3) — roughly 1,400 rows — so the bound
+# sits at 2,000: above a complete fleet list, where a lower cap would silently
+# truncate one, and still far below an unbounded table scan.
 _MIN_LIST_LIMIT: Final[int] = 1
 MAX_LIST_LIMIT: Final[int] = 2000
 
-# How many hosts' last detection the in-memory port cache holds. The plan sizes
+# The page a health-history read returns when the caller names no ``limit``. It sits
+# below ``MAX_LIST_LIMIT`` because this table is a 30-day transition log rather than a
+# fleet-sized catalogue: a service that flaps writes a transition per probe, so the
+# history is the one list whose rows grow with elapsed time instead of with the fleet,
+# and 500 transitions keeps one response small enough for a browser to parse promptly.
+# A caller that needs a wider view asks for a larger page, up to ``MAX_LIST_LIMIT``.
+HEALTH_HISTORY_DEFAULT_LIMIT: Final[int] = 500
+
+# How many hosts' last detection the in-memory detection cache holds. The plan sizes
 # the fleet at 200 hosts (plan 0.3.3), so the bound is five times that.
 MAX_TRACKED_HOSTS: Final[int] = 1000
 
@@ -770,47 +780,61 @@ def _publish_change(
     )
 
 
-# Ports are not a column of ``services`` (plan 0.7.2): the open socket is the
-# evidence for a port, so a stored copy would outlive the process that held it.
-# The last detection is therefore remembered per host here, bounded and
-# oldest-first evicted, purely so the read path can show the ports each service
-# was listening on. A restart reads them as empty until the agent's next report,
-# which is the same answer a service that stopped listening gives.
-_ports_by_host: OrderedDict[str, dict[tuple[str, str | None], tuple[int, ...]]] = OrderedDict()
+# Ports and the matched process name are not columns of ``services`` (plan 0.7.2):
+# the open socket and the running process are the evidence for them, so a stored
+# copy would outlive the process that held it. The last detection is therefore
+# remembered per host here, bounded and oldest-first evicted, purely so the read
+# path can show the ports each service was listening on and the process name the
+# catalogue match resolved to. A restart reads both as absent until the agent's
+# next report, which is the same answer a service that stopped listening gives.
+@dataclass(frozen=True, slots=True)
+class _RememberedDetection:
+    """What the read path shows of one service from its host's last detection."""
+
+    ports: tuple[int, ...]
+    process: str | None
 
 
-def _remember_ports(
+_NO_DETECTION: Final[_RememberedDetection] = _RememberedDetection(ports=(), process=None)
+
+_detections_by_host: OrderedDict[str, dict[tuple[str, str | None], _RememberedDetection]] = (
+    OrderedDict()
+)
+
+
+def _remember_detections(
     host_id: str,
-    ports: dict[tuple[str, str | None], tuple[int, ...]],
+    detections: dict[tuple[str, str | None], _RememberedDetection],
 ) -> None:
-    """Remember the ports every detected service of ``host_id`` is listening on."""
-    _ports_by_host[host_id] = ports
-    _ports_by_host.move_to_end(host_id)
-    while len(_ports_by_host) > MAX_TRACKED_HOSTS:
-        _ports_by_host.popitem(last=False)
+    """Remember the ports and process name of every service ``host_id`` reported."""
+    _detections_by_host[host_id] = detections
+    _detections_by_host.move_to_end(host_id)
+    while len(_detections_by_host) > MAX_TRACKED_HOSTS:
+        _detections_by_host.popitem(last=False)
 
 
-def _ports_for(host_id: str, signature: str, unit: str | None) -> tuple[int, ...]:
-    """Return the ports this process last saw ``signature`` bound to on the host."""
-    return _ports_by_host.get(host_id, {}).get((signature, unit), ())
+def _remembered(host_id: str, signature: str, unit: str | None) -> _RememberedDetection:
+    """Return what this process last saw for ``signature`` on the host."""
+    return _detections_by_host.get(host_id, {}).get((signature, unit), _NO_DETECTION)
 
 
 def forget_host(host_id: str) -> None:
-    """Drop the ports remembered for a deleted host."""
-    _ports_by_host.pop(host_id, None)
+    """Drop the ports and process names remembered for a deleted host."""
+    _detections_by_host.pop(host_id, None)
 
 
 def reset_discovery_state() -> None:
-    """Forget the ports remembered for every host, for tests that need a cold service.
+    """Forget the remembered ports and process names of every host (a cold service).
 
-    ``_ports_by_host`` is this module's only process state, and it is module state by
-    design: ports are not a column of ``services`` (plan 0.7.2), so a restart reads
-    them as empty until the agent's next report, the same answer a service that
-    stopped listening gives. Never a production operation — :func:`forget_host` is
-    what a deleted host calls — and it exists for tests that need a cold service, so
-    one test's inventory cannot leave ports behind that the next test reads.
+    ``_detections_by_host`` is this module's only process state, and it is module
+    state by design: ports and the matched process name are not columns of
+    ``services`` (plan 0.7.2), so a restart reads them as absent until the agent's
+    next report, the same answer a service that stopped listening gives. Never a
+    production operation — :func:`forget_host` is what a deleted host calls — and
+    it exists for tests that need a cold service, so one test's inventory cannot
+    leave ports or a process name behind that the next test reads.
     """
-    _ports_by_host.clear()
+    _detections_by_host.clear()
 
 
 async def apply_inventory(
@@ -869,12 +893,15 @@ async def apply_inventory(
 
     transitions: list[Transition] = []
     handled: set[int] = set()
-    ports: dict[tuple[str, str | None], tuple[int, ...]] = {}
+    remembered: dict[tuple[str, str | None], _RememberedDetection] = {}
     evaluated: list[tuple[int, DetectedService, ServiceStatus, int | None, str]] = []
 
     for candidate in candidates:
         detected = candidate.detected
-        ports[(detected.signature, detected.unit)] = detected.ports
+        remembered[(detected.signature, detected.unit)] = _RememberedDetection(
+            ports=detected.ports,
+            process=detected.process_name,
+        )
         service_id = await _upsert_service(session, host.id, detected, moment)
         handled.add(service_id)
         status, latency, detail = health_status(
@@ -931,7 +958,7 @@ async def apply_inventory(
             )
         )
 
-    _remember_ports(host.id, ports)
+    _remember_detections(host.id, remembered)
     return transitions
 
 
@@ -1001,9 +1028,11 @@ async def list_services(
     ``last_check`` is that event's timestamp, so a never-probed service is
     distinguishable from a healthy one.
 
-    ``ports`` comes from the last detection this process saw for the service, not
-    from the database: a port's evidence is the open socket, and a stored copy
-    would outlive the process that held it (plan 0.7.2).
+    ``ports`` and ``process`` come from the last detection this process saw for
+    the service, not from the database: a port's evidence is the open socket and a
+    process's is the running process, and a stored copy would outlive both (plan
+    0.7.2). ``process`` is ``None`` when the host named none — a service matched
+    only by a unit or an agent signal.
     """
     page_size = _page_size(limit)
     statement = select(Service, Host.name).join(Host, Host.id == Service.host_id)
@@ -1024,6 +1053,7 @@ async def list_services(
         service = row[0]
         event = latest.get(int(service.id))
         status = _status_of(event.status if event is not None else None)
+        remembered = _remembered(service.host_id, service.signature, service.unit)
         items.append(
             ServiceWithStatus(
                 service=ServiceRead(
@@ -1034,7 +1064,8 @@ async def list_services(
                     first_seen_at=service.first_seen_at,
                     last_seen_at=service.last_seen_at,
                     status=status,
-                    ports=list(_ports_for(service.host_id, service.signature, service.unit)),
+                    ports=list(remembered.ports),
+                    process=remembered.process,
                 ),
                 status=status,
                 last_check=event.created_at if event is not None else None,
@@ -1048,7 +1079,7 @@ async def health_history(
     service_id: int,
     start: datetime | None = None,
     stop: datetime | None = None,
-    limit: int | None = 500,
+    limit: int = HEALTH_HISTORY_DEFAULT_LIMIT,
 ) -> list[ServiceHealthEventRead]:
     """Return one service's health transitions oldest-first inside a half-open window.
 
@@ -1056,10 +1087,15 @@ async def health_history(
     inclusive and ``stop`` is not, so two adjacent windows never both report the
     transition on their shared boundary. Both bounds are aware timestamps — a
     naive bound is ``validation_error`` — and an inverted window (``start`` after
-    ``stop``) is ``invalid_range`` at 400. ``limit=None`` applies no row cap and
-    returns every transition in the window, which is what the route asks for
-    because the parsed window already bounds the answer; an explicit ``limit`` is
-    clamped to this module's page bound.
+    ``stop``) is ``invalid_range`` at 400.
+
+    Every read is bounded: ``limit`` defaults to ``HEALTH_HISTORY_DEFAULT_LIMIT``
+    (500 transitions) and is clamped through this module's page bound, 1 to
+    ``MAX_LIST_LIMIT`` (2,000). The window is not a row bound on its own —
+    ``services_health_events`` is a transition log, so a service that flaps writes
+    a transition per probe — and no value of ``limit``, ``None`` included, lifts
+    the cap. Because the order is oldest-first, a window holding more transitions
+    than the page answers its oldest ``limit`` rows.
 
     An empty list is the honest answer for a service that has never changed
     status. A ``service_id`` that names no service is ``404 not_found``, not an
@@ -1077,7 +1113,7 @@ async def health_history(
             details={"start": start.isoformat(), "stop": stop.isoformat()},
         )
 
-    page_size = _page_size(limit) if limit is not None else None
+    page_size = _page_size(limit)
     found = await session.scalar(select(Service.id).where(Service.id == service_id))
     if found is None:
         raise AppError(
@@ -1092,9 +1128,9 @@ async def health_history(
         statement = statement.where(ServiceHealthEvent.created_at >= start)
     if stop is not None:
         statement = statement.where(ServiceHealthEvent.created_at < stop)
-    statement = statement.order_by(ServiceHealthEvent.created_at.asc(), ServiceHealthEvent.id.asc())
-    if page_size is not None:
-        statement = statement.limit(page_size)
+    statement = statement.order_by(
+        ServiceHealthEvent.created_at.asc(), ServiceHealthEvent.id.asc()
+    ).limit(page_size)
     events = (await session.execute(statement)).scalars().all()
     return [
         ServiceHealthEventRead(

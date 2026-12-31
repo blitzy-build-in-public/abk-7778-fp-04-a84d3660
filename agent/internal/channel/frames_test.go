@@ -636,11 +636,14 @@ func TestSeqTrackerEvictionKeepsTheMapBounded(t *testing.T) {
 }
 
 // TestOpConstantsMatchTheBackendVocabulary pins the agent's half of the closed
-// op vocabulary: the sixteen wire names the contract freezes, the plan's host
-// operations plus stream.close, which asks the agent to tear down one open
-// stream. It checks the constants against a literal list and never reads
+// op vocabulary: the eighteen wire names the contract freezes — the plan's host
+// operations (plan 0.4.3), the terminal's flow-control ops and the per-stream
+// keepalive. A generic stream.close is deliberately absent: the plan's
+// host-action surface enumerates pty.close for a terminal, and a stream of any
+// other kind ends when the control plane's keepalives stop and the agent reaps
+// the orphan. It checks the constants against a literal list and never reads
 // backend/app/agent_hub/protocol.py, whose SUPPORTED_OPS carries the same
-// sixteen names that backend/tests/unit/test_agent_hub_protocol.py pins.
+// eighteen names that backend/tests/unit/test_agent_hub_protocol.py pins.
 func TestOpConstantsMatchTheBackendVocabulary(t *testing.T) {
 	t.Parallel()
 
@@ -655,12 +658,14 @@ func TestOpConstantsMatchTheBackendVocabulary(t *testing.T) {
 		"pty.open",
 		"pty.input",
 		"pty.resize",
+		"pty.pause",
+		"pty.resume",
 		"pty.close",
 		"deploy.run",
 		"deploy.rollback",
 		"logs.read",
 		"probe.run",
-		"stream.close",
+		"stream.keepalive",
 	}
 	got := []string{
 		OpDockerList,
@@ -673,12 +678,14 @@ func TestOpConstantsMatchTheBackendVocabulary(t *testing.T) {
 		OpPtyOpen,
 		OpPtyInput,
 		OpPtyResize,
+		OpPtyPause,
+		OpPtyResume,
 		OpPtyClose,
 		OpDeployRun,
 		OpDeployRollback,
 		OpLogsRead,
 		OpProbeRun,
-		OpStreamClose,
+		OpStreamKeepalive,
 	}
 
 	if !slices.Equal(got, want) {
@@ -692,8 +699,11 @@ func TestOpConstantsMatchTheBackendVocabulary(t *testing.T) {
 		}
 		seen[op] = struct{}{}
 	}
-	if len(seen) != 16 {
-		t.Errorf("distinct ops = %d, want 16", len(seen))
+	if len(seen) != 18 {
+		t.Errorf("distinct ops = %d, want 18", len(seen))
+	}
+	if _, closed := seen["stream.close"]; closed {
+		t.Error(`the op vocabulary carries "stream.close", which the plan's host-action surface does not enumerate`)
 	}
 
 	// Configuration sync is a frame type, never an op: the control plane sends it
@@ -743,8 +753,9 @@ func TestFrameTypeVocabulariesAreDisjoint(t *testing.T) {
 	// surface is checked beside it.
 	for _, op := range []string{
 		OpDockerList, OpDockerInspect, OpDockerLogs, OpDockerStart, OpDockerStop,
-		OpDockerRestart, OpDockerPull, OpPtyOpen, OpPtyInput, OpPtyResize, OpPtyClose,
-		OpDeployRun, OpDeployRollback, OpLogsRead, OpProbeRun, OpStreamClose,
+		OpDockerRestart, OpDockerPull, OpPtyOpen, OpPtyInput, OpPtyResize, OpPtyPause,
+		OpPtyResume, OpPtyClose, OpDeployRun, OpDeployRollback, OpLogsRead, OpProbeRun,
+		OpStreamKeepalive, "stream.close",
 	} {
 		if IsInbound(op) || IsOutbound(op) {
 			t.Errorf("op %q is classified as a frame type, want both directions to refuse it", op)

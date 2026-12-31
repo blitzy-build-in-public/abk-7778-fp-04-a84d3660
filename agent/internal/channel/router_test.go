@@ -337,6 +337,23 @@ func openBlockingStream(t *testing.T, h *routerHarness, streamID string, started
 	}
 }
 
+// waitForTerminalSession waits until the stream holds its terminal session.
+// PTYManager.Sessions rises inside Open, before the router has attached the
+// session to the stream, and a pty.input that arrives in that window is
+// answered invalid_payload because the stream holds no session yet: a test that
+// types as soon as the count rises races its own input frame.
+func waitForTerminalSession(t *testing.T, h *routerHarness, streamID string) {
+	t.Helper()
+	waitUntil(t, "the stream to hold its terminal session", func() bool {
+		st, open := h.router.stream(streamID)
+		if !open {
+			return false
+		}
+		_, ok := st.pty()
+		return ok
+	})
+}
+
 // ---------------------------------------------------------------------------
 // Fakes
 // ---------------------------------------------------------------------------
@@ -824,7 +841,7 @@ func TestRouter(t *testing.T) {
 			waitUntil(t, "the stream table to empty", func() bool { return h.router.ActiveStreams() == 0 })
 		})
 
-		t.Run("stream.close cancels only the stream it names", func(t *testing.T) {
+		t.Run("stream.close is unsupported and changes nothing", func(t *testing.T) {
 			started := make(chan struct{}, 2)
 			reader := &fakeBackfillReader{block: true, started: started}
 			h := newBackfillHarness(t, reader, RouterOptions{})
@@ -839,43 +856,61 @@ func TestRouter(t *testing.T) {
 				t.Fatalf("streams registered: a=%v b=%v, want both", okA, okB)
 			}
 
+			// A generic stream.close is not part of the plan's host-action
+			// surface: a terminal closes with pty.close, and every other stream
+			// ends when the control plane stops its keepalives and the orphan
+			// reaper takes it. The frame is therefore an unknown op, answered
+			// unsupported on a response frame so the stream it named lives on.
 			h.send(Frame{
 				ID:       "close-a",
 				Type:     TypeRequest,
 				StreamID: "a",
 				Payload:  json.RawMessage(`{"op":"stream.close"}`),
 			})
-			select {
-			case <-a.ctx.Done():
-			case <-time.After(waitFor):
-				t.Fatal("stream a was not cancelled by stream.close")
+			resp := h.nextForRequest("close-a")
+			if resp.Type != TypeResponse {
+				t.Errorf("answer type = %q, want response", resp.Type)
 			}
-			waitUntil(t, "stream a to leave the table", func() bool {
-				_, open := h.router.stream("a")
-				return !open
+			if got := errorCode(t, resp); got != CodeUnsupported {
+				t.Errorf("code = %q, want %q", got, CodeUnsupported)
+			}
+			// Under the frame-type spelling it is refused the same way.
+			h.send(Frame{
+				ID:       "close-b",
+				Type:     "stream.close",
+				StreamID: "b",
+				Payload:  json.RawMessage(`{}`),
 			})
+			resp = h.nextForRequest("close-b")
+			if got := errorCode(t, resp); got != CodeUnsupported {
+				t.Errorf("frame-typed stream.close code = %q, want %q", got, CodeUnsupported)
+			}
 
-			// The other stream is untouched: its context is live, it is still
-			// registered, and the slot it holds is the only one left.
-			select {
-			case <-b.ctx.Done():
-				t.Fatal("closing stream a also cancelled stream b")
-			case <-time.After(quietWindow):
+			// Neither stream was touched: both contexts are live and both are
+			// still registered.
+			for _, st := range []*streamState{a, b} {
+				select {
+				case <-st.ctx.Done():
+					t.Fatalf("stream %s was cancelled by a refused stream.close", st.id)
+				case <-time.After(quietWindow):
+				}
 			}
-			if got := h.router.ActiveStreams(); got != 1 {
-				t.Errorf("ActiveStreams after closing one of two = %d, want 1", got)
+			if got := h.router.ActiveStreams(); got != 2 {
+				t.Errorf("ActiveStreams after a refused stream.close = %d, want 2", got)
 			}
-			// Closing a stream sends nothing for it: the control plane asked,
-			// and a terminal frame would answer a stream it already considers
-			// closed.
 			h.expectNoFrame(quietWindow)
 		})
 	})
 
 	t.Run("5 concurrent-stream ceiling", func(t *testing.T) {
+		clock := newPTYTestClock(ptyTestEpoch())
 		started := make(chan struct{}, 4)
 		reader := &fakeBackfillReader{block: true, started: started}
-		h := newBackfillHarness(t, reader, RouterOptions{MaxStreams: 2})
+		h := newBackfillHarness(t, reader, RouterOptions{
+			MaxStreams:      2,
+			Now:             clock.Now,
+			StreamReapAfter: 5 * time.Second,
+		})
 		openBlockingStream(t, h, "s1", started)
 		openBlockingStream(t, h, "s2", started)
 		if got := h.router.ActiveStreams(); got != 2 {
@@ -916,14 +951,26 @@ func TestRouter(t *testing.T) {
 			t.Errorf("duplicate stream.open answer = %s %+v, want stream.error busy", dup.Type, dup.Error)
 		}
 
-		// Closing one frees its slot and lets the next stream register.
+		// A stream frees its slot when the orphan reaper ends it: s1 is left
+		// silent, s2 is heartbeated, and the clock passes the reap window. Only
+		// the stream whose keepalives stopped is reaped, and the slot it held
+		// lets the next stream register.
+		clock.Advance(3 * time.Second)
 		h.send(Frame{
-			ID:       "close-s1",
+			ID:       "ka-s2",
 			Type:     TypeRequest,
-			StreamID: "s1",
-			Payload:  json.RawMessage(`{"op":"stream.close"}`),
+			StreamID: "s2",
+			Payload:  json.RawMessage(`{"op":"stream.keepalive"}`),
 		})
-		waitUntil(t, "a stream slot to free up", func() bool { return h.router.ActiveStreams() == 1 })
+		time.Sleep(3 * streamReapTick)
+		clock.Advance(3 * time.Second)
+		waitUntil(t, "the silent stream to be reaped", func() bool { return h.router.ActiveStreams() == 1 })
+		if _, open := h.router.stream("s1"); open {
+			t.Error("s1 was not reaped although no keepalive arrived for it")
+		}
+		if _, open := h.router.stream("s2"); !open {
+			t.Error("s2 was reaped although keepalives kept arriving for it")
+		}
 		openBlockingStream(t, h, "s4", started)
 		waitUntil(t, "the replacement stream to register", func() bool { return h.router.ActiveStreams() == 2 })
 		if _, open := h.router.stream("s4"); !open {
@@ -1210,7 +1257,7 @@ func TestRouter(t *testing.T) {
 			StreamID: "term-ctl",
 			Payload:  json.RawMessage(`{"op":"pty.open","session_id":"sess-ctl","cols":80,"rows":24}`),
 		})
-		waitUntil(t, "the shell to open", func() bool { return mgr.Sessions() == 1 })
+		waitForTerminalSession(t, h, "term-ctl")
 		h.send(Frame{
 			ID:       "in-1",
 			Type:     TypeRequest,
@@ -1237,13 +1284,13 @@ func TestRouter(t *testing.T) {
 			}
 		}
 
-		// stream.close closes the session: the shell is told, the slot is
+		// pty.close closes the session: the shell is told, the slot is
 		// released, and the stream ends with the session's own reason.
 		h.send(Frame{
 			ID:       "close-term",
 			Type:     TypeRequest,
 			StreamID: "term-ctl",
-			Payload:  json.RawMessage(`{"op":"stream.close"}`),
+			Payload:  json.RawMessage(`{"op":"pty.close"}`),
 		})
 		var end Frame
 		closing := time.After(waitFor)
@@ -1484,8 +1531,9 @@ func TestRouterRunsATerminalSessionEndToEnd(t *testing.T) {
 		Payload:  json.RawMessage(`{"op":"pty.open","session_id":"sess-1","cols":80,"rows":24}`),
 	})
 
-	// Wait until the shell has opened, then type a command and read its output.
-	waitUntil(t, "the session to open", func() bool { return mgr.Sessions() == 1 })
+	// Wait until the shell has opened and the stream holds its session, then
+	// type a command and read its output.
+	waitForTerminalSession(t, h, "term-1")
 	h.send(Frame{
 		ID:       "in-1",
 		Type:     TypeRequest,
@@ -1580,6 +1628,412 @@ func TestRouterRunsATerminalSessionEndToEnd(t *testing.T) {
 		t.Errorf("reason = %q, want %q", ending.Reason, ReasonPeerClose)
 	}
 	waitUntil(t, "the session to close", func() bool { return mgr.Sessions() == 0 })
+}
+
+// TestRouterPtyPauseHoldsOutputUntilResume is plan 0.4.5's terminal flow
+// control reaching the agent: pty.pause stops the stream emitting stream.data
+// frames and pty.resume lets them flow again. The marker is printed by an
+// arithmetic expansion so the echo of the typed command can never be mistaken
+// for the program's output.
+func TestRouterPtyPauseHoldsOutputUntilResume(t *testing.T) {
+	shell := "/bin/sh"
+	if _, err := os.Stat(shell); err != nil {
+		t.Skipf("%s is not present on this host", shell)
+	}
+	extra := "pty:\n  shell: " + shell + "\n  idle_timeout: 60s\n  max_sessions: 1\n"
+	cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), extra)
+	mgr := NewPTYManager(PTYOptions{Limits: cfg.PTY.Limits(), Log: quietLogger()})
+	h := newHarness(t, RouterOptions{Config: cfg, PTY: mgr}, "")
+
+	h.send(Frame{
+		Type:     TypeStreamOpen,
+		StreamID: "term-flow",
+		Payload:  json.RawMessage(`{"op":"pty.open","session_id":"sess-flow","cols":80,"rows":24}`),
+	})
+	waitForTerminalSession(t, h, "term-flow")
+
+	// A program that prints a tick every 50ms: a stream that is still draining
+	// the PTY emits a frame every tick, so silence is the pause gate holding
+	// and nothing else. The marker is printed by an arithmetic expansion, so
+	// the echo of the typed command cannot carry it.
+	h.send(Frame{
+		ID:       "in-ticks",
+		Type:     TypeRequest,
+		StreamID: "term-flow",
+		Payload:  json.RawMessage(`{"op":"pty.input","data":"while true; do echo PTY-$((6*7))-TICK; sleep 0.05; done\n"}`),
+	})
+	ptyAwaitRouterOutput(t, h, "term-flow", "PTY-42-TICK", waitFor)
+
+	// Pause takes effect on the reader's next pass, so a read already in flight
+	// may still deliver one chunk: drain it, then require the stream to be
+	// silent while the program keeps producing.
+	h.send(Frame{
+		ID:       "pause-1",
+		Type:     TypeRequest,
+		StreamID: "term-flow",
+		Payload:  json.RawMessage(`{"op":"pty.pause"}`),
+	})
+	time.Sleep(400 * time.Millisecond)
+draining:
+	for {
+		select {
+		case f := <-h.inbound:
+			if f.Type == TypeResponse || f.Type == TypeStreamError || f.Type == TypeStreamEnd {
+				t.Fatalf("pty.pause was answered with %s %+v", f.Type, f.Error)
+			}
+		default:
+			break draining
+		}
+	}
+	h.expectNoFrame(600 * time.Millisecond)
+
+	// The resume reaches the agent under its own op name as the frame type, the
+	// second spelling the router honours, and the backlogged ticks flow again.
+	h.send(Frame{Type: OpPtyResume, StreamID: "term-flow", Payload: json.RawMessage(`{}`)})
+	ptyAwaitRouterOutput(t, h, "term-flow", "PTY-42-TICK", waitFor)
+
+	h.send(Frame{
+		ID:       "close-flow",
+		Type:     TypeRequest,
+		StreamID: "term-flow",
+		Payload:  json.RawMessage(`{"op":"pty.close"}`),
+	})
+	end := awaitStreamTerminal(t, h, "term-flow", waitFor)
+	var ending struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(end.Payload, &ending); err != nil {
+		t.Fatalf("decode stream.end payload %s: %v", end.Payload, err)
+	}
+	if ending.Reason != ReasonPeerClose {
+		t.Errorf("reason = %q, want %q", ending.Reason, ReasonPeerClose)
+	}
+	waitUntil(t, "the session to close", func() bool { return mgr.Sessions() == 0 })
+}
+
+// TestRouterPtyFlowControlRefusesAStreamWithNoSession: pty.pause and pty.resume
+// act on a terminal session, so a stream that owns none answers
+// CodeInvalidPayload exactly as pty.resize does, on a response frame that does
+// not end the stream.
+func TestRouterPtyFlowControlRefusesAStreamWithNoSession(t *testing.T) {
+	started := make(chan struct{}, 1)
+	reader := &fakeBackfillReader{block: true, started: started}
+	h := newBackfillHarness(t, reader, RouterOptions{})
+	openBlockingStream(t, h, "logs-flow", started)
+
+	for _, op := range []string{OpPtyPause, OpPtyResume} {
+		id := "ctl-" + op
+		h.send(Frame{
+			ID:       id,
+			Type:     TypeRequest,
+			StreamID: "logs-flow",
+			Payload:  json.RawMessage(`{"op":"` + op + `"}`),
+		})
+		resp := h.nextForRequest(id)
+		if resp.Type != TypeResponse {
+			t.Errorf("%s answer type = %q, want response", op, resp.Type)
+		}
+		if got := errorCode(t, resp); got != CodeInvalidPayload {
+			t.Errorf("%s code = %q, want %q", op, got, CodeInvalidPayload)
+		}
+	}
+	if _, open := h.router.stream("logs-flow"); !open {
+		t.Error("a refused flow-control op ended the stream")
+	}
+	h.expectNoFrame(quietWindow)
+}
+
+// ptyAwaitRouterOutput reads the harness's frames until want appears in the
+// terminal output streamID sent, and fails the test when it never does.
+func ptyAwaitRouterOutput(t *testing.T, h *routerHarness, streamID, want string, timeout time.Duration) string {
+	t.Helper()
+	var output strings.Builder
+	deadline := time.After(timeout)
+	for !strings.Contains(output.String(), want) {
+		select {
+		case f := <-h.inbound:
+			if f.Type == TypeStreamData && f.StreamID == streamID {
+				var chunk struct {
+					Data string `json:"data"`
+				}
+				if err := json.Unmarshal(f.Payload, &chunk); err != nil {
+					t.Fatalf("decode pty chunk %s: %v", f.Payload, err)
+				}
+				output.WriteString(chunk.Data)
+			}
+		case <-deadline:
+			t.Fatalf("the terminal printed no %q; output so far: %q", want, output.String())
+		}
+	}
+	return output.String()
+}
+
+// TestRouterReapsANonTerminalStreamWhenKeepalivesStop is plan 0.4.5's orphan
+// reaper for a stream that has no session of its own: stream.keepalive keeps it
+// alive past the reap window, one window with no keepalive ends it silently,
+// and the operation the stream was running is cancelled with it.
+func TestRouterReapsANonTerminalStreamWhenKeepalivesStop(t *testing.T) {
+	clock := newPTYTestClock(ptyTestEpoch())
+	started := make(chan struct{}, 1)
+	reader := &fakeBackfillReader{block: true, started: started, cancelled: make(chan struct{})}
+	h := newBackfillHarness(t, reader, RouterOptions{
+		Now:             clock.Now,
+		StreamReapAfter: 20 * time.Second,
+	})
+	openBlockingStream(t, h, "logs-live", started)
+	st, open := h.router.stream("logs-live")
+	if !open {
+		t.Fatal("the stream is not registered")
+	}
+
+	// Four keepalives at 10s intervals carry the stream to 40s — twice the
+	// window it was opened with — without the reaper touching it.
+	for i := 0; i < 4; i++ {
+		clock.Advance(10 * time.Second)
+		frame := Frame{
+			ID:       fmt.Sprintf("ka-%d", i),
+			Type:     TypeRequest,
+			StreamID: "logs-live",
+			Payload:  json.RawMessage(`{"op":"stream.keepalive"}`),
+		}
+		if i == 3 {
+			// The last one arrives under the op-as-frame-type spelling.
+			frame = Frame{Type: OpStreamKeepalive, StreamID: "logs-live", Payload: json.RawMessage(`{}`)}
+		}
+		h.send(frame)
+		time.Sleep(3 * streamReapTick)
+		if _, open := h.router.stream("logs-live"); !open {
+			t.Fatalf("the stream was reaped at %ds although keepalives kept arriving",
+				(i+1)*10)
+		}
+	}
+	h.expectNoFrame(quietWindow)
+
+	// The heartbeats stop: one full window later the stream is reaped, its
+	// operation observes the cancellation and nothing is sent for it.
+	clock.Advance(21 * time.Second)
+	waitUntil(t, "the stream to be reaped", func() bool { return h.router.ActiveStreams() == 0 })
+	select {
+	case <-st.ctx.Done():
+	case <-time.After(waitFor):
+		t.Fatal("the reaped stream's context was not cancelled")
+	}
+	select {
+	case <-reader.cancelled:
+	case <-time.After(waitFor):
+		t.Fatal("the blocked read never observed the reaped stream's cancellation")
+	}
+	h.expectNoFrame(quietWindow)
+}
+
+// TestRouterKeepaliveKeepsAnIdleTerminalSessionAlive: a connected operator who
+// is thinking must not be reaped as an orphan. Two sessions are opened on a
+// fake clock whose reap window is 5s; only one is heartbeated, and the clock
+// then passes the window. The heartbeated session is still open while the other
+// ends with ReasonPeerSilent — and the heartbeated one ends the same way once
+// its keepalives stop.
+func TestRouterKeepaliveKeepsAnIdleTerminalSessionAlive(t *testing.T) {
+	shell := "/bin/sh"
+	if _, err := os.Stat(shell); err != nil {
+		t.Skipf("%s is not present on this host", shell)
+	}
+	const reapAfter = 5 * time.Second
+
+	clock := newPTYTestClock(ptyTestEpoch())
+	extra := "pty:\n  shell: " + shell + "\n  idle_timeout: 60s\n  max_sessions: 2\n"
+	cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), extra)
+	mgr := NewPTYManager(PTYOptions{
+		Limits:    cfg.PTY.Limits(),
+		Log:       quietLogger(),
+		Now:       clock.Now,
+		ReapAfter: reapAfter,
+	})
+	h := newHarness(t, RouterOptions{
+		Config:          cfg,
+		PTY:             mgr,
+		Now:             clock.Now,
+		StreamReapAfter: reapAfter,
+	}, "")
+
+	for _, id := range []string{"term-ka", "term-orphan"} {
+		h.send(Frame{
+			Type:     TypeStreamOpen,
+			StreamID: id,
+			Payload:  json.RawMessage(`{"op":"pty.open","session_id":"sess-` + id + `","cols":80,"rows":24}`),
+		})
+		waitForTerminalSession(t, h, id)
+	}
+
+	// One heartbeat at 3s: inside the window for both sessions, so neither is
+	// reaped yet, and it moves only the heartbeated session's peer deadline.
+	clock.Advance(3 * time.Second)
+	h.send(Frame{
+		ID:       "ka-1",
+		Type:     TypeRequest,
+		StreamID: "term-ka",
+		Payload:  json.RawMessage(`{"op":"stream.keepalive"}`),
+	})
+	time.Sleep(3 * ptyTimerTick)
+	for _, id := range []string{"term-ka", "term-orphan"} {
+		if reason := routerTerminalReason(t, h, id); reason != "" {
+			t.Fatalf("%s ended with %q at 3s of a 5s reap window, want it still open", id, reason)
+		}
+	}
+
+	// Past the window the session with no heartbeat is reaped as an orphan; the
+	// heartbeated one, whose deadline moved to 8s, is still open.
+	clock.Advance(3 * time.Second)
+	end := awaitStreamTerminal(t, h, "term-orphan", waitFor)
+	var ending struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(end.Payload, &ending); err != nil {
+		t.Fatalf("decode stream.end payload %s: %v", end.Payload, err)
+	}
+	if ending.Reason != ReasonPeerSilent {
+		t.Errorf("unheartbeated session reason = %q, want %q", ending.Reason, ReasonPeerSilent)
+	}
+	if reason := routerTerminalReason(t, h, "term-ka"); reason != "" {
+		t.Fatalf("the heartbeated session ended with %q, want it still open", reason)
+	}
+
+	// With the keepalives stopped, the heartbeated session is reaped a window
+	// after its last one.
+	clock.Advance(6 * time.Second)
+	end = awaitStreamTerminal(t, h, "term-ka", waitFor)
+	ending = struct {
+		Reason string `json:"reason"`
+	}{}
+	if err := json.Unmarshal(end.Payload, &ending); err != nil {
+		t.Fatalf("decode stream.end payload %s: %v", end.Payload, err)
+	}
+	if ending.Reason != ReasonPeerSilent {
+		t.Errorf("heartbeated session reason = %q, want %q once its keepalives stopped", ending.Reason, ReasonPeerSilent)
+	}
+	waitUntil(t, "both sessions to close", func() bool { return mgr.Sessions() == 0 })
+	h.expectNoFrame(quietWindow)
+}
+
+// TestRouterStreamKeepaliveRefusesAnUnknownStream: a keepalive is answered with
+// nothing for a live stream and with CodeInvalidPayload for a stream id this
+// host does not hold, on a response frame that names the stream.
+func TestRouterStreamKeepaliveRefusesAnUnknownStream(t *testing.T) {
+	h := newHarness(t, RouterOptions{}, "")
+
+	h.send(Frame{
+		ID:       "ka-ghost",
+		Type:     TypeRequest,
+		StreamID: "ghost",
+		Payload:  json.RawMessage(`{"op":"stream.keepalive"}`),
+	})
+	resp := h.nextForRequest("ka-ghost")
+	if resp.Type != TypeResponse {
+		t.Errorf("answer type = %q, want response", resp.Type)
+	}
+	if resp.StreamID != "ghost" {
+		t.Errorf("answer stream id = %q, want ghost", resp.StreamID)
+	}
+	if got := errorCode(t, resp); got != CodeInvalidPayload {
+		t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
+	}
+	h.expectNoFrame(quietWindow)
+}
+
+// routerTerminalReason reads the reason of the terminal session a stream holds,
+// or reports that it holds none.
+func routerTerminalReason(t *testing.T, h *routerHarness, streamID string) string {
+	t.Helper()
+	st, open := h.router.stream(streamID)
+	if !open {
+		t.Fatalf("stream %s is not registered", streamID)
+	}
+	session, ok := st.pty()
+	if !ok {
+		return "no_session"
+	}
+	return session.Reason()
+}
+
+// awaitStreamTerminal reads frames until streamID's terminal frame arrives.
+func awaitStreamTerminal(t *testing.T, h *routerHarness, streamID string, timeout time.Duration) Frame {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case f := <-h.inbound:
+			if f.StreamID == streamID && (f.Type == TypeStreamEnd || f.Type == TypeStreamError) {
+				if f.Type != TypeStreamEnd {
+					t.Fatalf("terminal frame for %s = %s %+v, want stream.end", streamID, f.Type, f.Error)
+				}
+				return f
+			}
+		case <-deadline:
+			t.Fatalf("no terminal frame arrived for stream %s", streamID)
+		}
+	}
+}
+
+// TestRouterPtyInputAnswersBusyWhenTheInputBacklogIsFull covers the frame
+// reader's side of the bounded PTY write path: a shell that has stopped reading
+// fills the session's backlog, and the next pty.input is answered CodeBusy
+// rather than parking the connection's reader goroutine. The answer echoes the
+// frame's own id and stream id, the stream survives it, and nothing the
+// operator typed reaches the log.
+func TestRouterPtyInputAnswersBusyWhenTheInputBacklogIsFull(t *testing.T) {
+	const canary = "s3cr3t-backlog-canary"
+
+	logger, logs := captureLogger()
+	h := newHarness(t, RouterOptions{Logger: logger}, "")
+
+	// A session around a descriptor the test owns, with no writer goroutine
+	// draining it: that is exactly the state a shell that stopped reading
+	// leaves its backlog in.
+	_, write := ptyTestPipe(t)
+	sessionLogs := &ptyLogBuffer{}
+	session := ptyTestBareSessionWithLog(t, write, sessionLogs)
+	st, err := h.router.newStream(context.Background(), "term-full")
+	if err != nil {
+		t.Fatalf("register the stream: %v", err)
+	}
+	st.attachSession(session)
+
+	// The first frame fills the whole budget and is accepted silently.
+	h.send(Frame{
+		ID:       "in-fill",
+		Type:     TypeRequest,
+		StreamID: "term-full",
+		Payload:  json.RawMessage(`{"op":"pty.input","data":"` + strings.Repeat("a", ptyInputBudget) + `"}`),
+	})
+	h.expectNoFrame(quietWindow)
+
+	// The next one cannot be queued: the answer is CodeBusy, on a response
+	// frame that names the request and the stream so the control plane can
+	// correlate it, and the stream is still open.
+	h.send(Frame{
+		ID:       "in-full",
+		Type:     TypeRequest,
+		StreamID: "term-full",
+		Payload:  json.RawMessage(`{"op":"pty.input","data":"` + canary + `"}`),
+	})
+	resp := h.nextForRequest("in-full")
+	if resp.Type != TypeResponse {
+		t.Fatalf("answer type = %q, want response: a control frame must not end the stream", resp.Type)
+	}
+	if resp.StreamID != "term-full" {
+		t.Errorf("answer stream id = %q, want term-full", resp.StreamID)
+	}
+	if got := errorCode(t, resp); got != CodeBusy {
+		t.Errorf("code = %q, want %q", got, CodeBusy)
+	}
+	if _, open := h.router.stream("term-full"); !open {
+		t.Error("the stream left the table over a refused keystroke")
+	}
+	h.expectNoFrame(quietWindow)
+
+	logs.waitForLine(t, "level=WARN", "input backlog is full")
+	if strings.Contains(logs.String()+sessionLogs.String(), canary) {
+		t.Errorf("a refused pty.input was echoed into the log: %s%s", logs.String(), sessionLogs.String())
+	}
 }
 
 // TestRouterStreamsADeployRunWhoseResultIsAStreamDataFrame checks the framing

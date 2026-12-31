@@ -314,9 +314,11 @@ def _error_detail(error: BaseException) -> str:
     every exception the driver can raise, and a record naming only the host, the source
     and the internal error code reads the same whether the network dropped or the query
     was malformed. The class name says which failure it was and the message says what
-    happened, put through ``app.settings.redact`` here because an extra member is not one
-    of the fields the record-scrubbing filter redacts, and cut to ``_MAX_ERROR_CHARS`` so
-    a verbose or hostile driver message cannot grow the record.
+    happened. The record-scrubbing filter does redact every non-standard record member —
+    this one included, beside the message, the arguments, the traceback and the stack
+    text — so ``app.settings.redact`` here is the call site's own net, and the cut to
+    ``_MAX_ERROR_CHARS`` is the bound the filter does not apply, keeping a verbose or
+    hostile driver message from growing the record.
     """
     return redact(f"{type(error).__name__}: {error}").strip()[:_MAX_ERROR_CHARS]
 

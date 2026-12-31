@@ -1,11 +1,14 @@
 """Unit tests for the log search, stored-line and live-tail contracts in ``app.schemas.logs``.
 
-Three shapes make up the log API surface (plan 0.7.3): ``LogEntryRead`` is one stored
-``log_entries`` row as a search result returns it, ``LogSearchResponse`` is the page
-``GET /api/v1/logs`` answers with, and ``LogTailFrame`` is one frame of
-``WS /api/v1/logs/tail``. ``LogLineIn`` and ``LogBatchIn`` are the agent's own ingest
-models — defined in ``app.schemas.agent`` and re-exported under the names the service and
-router are written against.
+Four shapes make up the log API surface: ``LogEntryRead`` is one stored ``log_entries``
+row as a search result returns it, ``LogSearchResponse`` is the page ``GET /api/v1/logs``
+answers with, ``LogTailFrame`` is one frame of ``WS /api/v1/logs/tail`` (all plan 0.7.3),
+and ``LogBackfillResponse`` is what the operator-initiated backfill
+``POST /api/v1/hosts/{id}/log-sources/{sid}/read`` answers with — with its request
+``LogBackfillRequest`` and line ``LogBackfillLine`` (plan 0.4.3, §0.7.5). ``LogLineIn``
+and ``LogBatchIn`` are the agent's own ingest models — defined in
+``app.schemas.agent`` and re-exported under the names the service and router are written
+against.
 
 What this suite pins. A stored line's message bound is the store-side cap of 65 536
 characters (plan 0.4.8): accepted exactly at the bound and refused one over, on both
@@ -34,6 +37,9 @@ from pydantic import BaseModel, ValidationError
 from app.schemas import logs
 from app.schemas.agent import AgentLogBatch, AgentLogLine
 from app.schemas.logs import (
+    LogBackfillLine,
+    LogBackfillRequest,
+    LogBackfillResponse,
     LogBatchIn,
     LogEntryRead,
     LogLineIn,
@@ -70,6 +76,18 @@ def _entry_payload(**overrides: object) -> dict[str, object]:
         "source": "nginx-error",
         "level": "error",
         "message": "upstream timed out while reading response header",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _backfill_line_payload(**overrides: object) -> dict[str, object]:
+    """A minimal valid ``LogBackfillLine`` payload, as the agent's tailer emits it."""
+    payload: dict[str, object] = {
+        "seq": 7,
+        "ts": NOW,
+        "level": "info",
+        "message": "started",
     }
     payload.update(overrides)
     return payload
@@ -418,6 +436,12 @@ def test_log_tail_frame_declares_no_sequence_field_and_refuses_one() -> None:
         (LogEntryRead, _entry_payload()),
         (LogSearchResponse, {"items": [_entry_payload()], "next_cursor": "cursor"}),
         (LogTailFrame, {"type": "log", "lines": [_entry_payload()], "dropped": 0}),
+        (LogBackfillRequest, {"from_offset": 0, "limit_lines": 50}),
+        (LogBackfillLine, _backfill_line_payload()),
+        (
+            LogBackfillResponse,
+            {"source_id": 3, "lines": [_backfill_line_payload()], "count": 1, "dropped": 0},
+        ),
     ],
 )
 def test_every_dashboard_facing_model_refuses_an_unknown_key(
@@ -430,14 +454,63 @@ def test_every_dashboard_facing_model_refuses_an_unknown_key(
     assert _errors(excinfo) == [("extra_forbidden", ("undeclared",), _EXTRA_FORBIDDEN)]
 
 
-def test_the_module_exports_the_three_models_and_the_two_agent_aliases() -> None:
+def test_the_module_exports_the_backfill_models_and_the_two_agent_aliases() -> None:
     assert logs.__all__ == [
+        "LogBackfillLine",
+        "LogBackfillRequest",
+        "LogBackfillResponse",
         "LogBatchIn",
         "LogEntryRead",
         "LogLineIn",
         "LogSearchResponse",
         "LogTailFrame",
     ]
+
+
+def test_backfill_request_defaults_and_bounds() -> None:
+    """``from_offset`` defaults to 0 and is never negative; ``limit_lines`` is at least 1."""
+    request = LogBackfillRequest.model_validate({})
+
+    assert (request.from_offset, request.limit_lines) == (0, None)
+    assert LogBackfillRequest.model_validate({"limit_lines": None}).limit_lines is None
+
+    with pytest.raises(ValidationError) as offset_error:
+        LogBackfillRequest.model_validate({"from_offset": -1})
+    assert [(kind, where) for kind, where, _msg in _errors(offset_error)] == [
+        ("greater_than_equal", ("from_offset",))
+    ]
+
+    with pytest.raises(ValidationError) as limit_error:
+        LogBackfillRequest.model_validate({"limit_lines": 0})
+    assert [(kind, where) for kind, where, _msg in _errors(limit_error)] == [
+        ("greater_than_equal", ("limit_lines",))
+    ]
+
+
+def test_backfill_line_holds_the_store_cap_and_an_aware_timestamp() -> None:
+    """A tailer line validates at the store cap and refuses one over it, and a naive ts."""
+    line = LogBackfillLine.model_validate(_backfill_line_payload(message="x" * 65_536))
+
+    assert (line.seq, line.ts, line.level, len(line.message)) == (7, NOW, "info", 65_536)
+
+    with pytest.raises(ValidationError) as too_long:
+        LogBackfillLine.model_validate(_backfill_line_payload(message="x" * 65_537))
+    assert [(kind, where) for kind, where, _msg in _errors(too_long)] == [
+        ("string_too_long", ("message",))
+    ]
+
+    with pytest.raises(ValidationError) as naive:
+        LogBackfillLine.model_validate(_backfill_line_payload(ts=datetime(2026, 3, 1, 10, 0)))
+    assert _errors(naive) == [("value_error", ("ts",), _NAIVE_RULE)]
+
+
+def test_backfill_response_defaults_dropped_and_counts_its_lines() -> None:
+    response = LogBackfillResponse.model_validate(
+        {"source_id": 3, "lines": [_backfill_line_payload()], "count": 1}
+    )
+
+    assert (response.source_id, response.count, response.dropped) == (3, 1, 0)
+    assert json.loads(response.model_dump_json())["lines"][0]["ts"] == "2026-03-01T10:00:00Z"
 
 
 # --------------------------------------------------------------- re-exported agent models

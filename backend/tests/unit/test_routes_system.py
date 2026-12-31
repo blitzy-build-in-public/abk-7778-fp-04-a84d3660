@@ -14,8 +14,10 @@ What the suite pins, and why each pin matters:
 * **The five health components.** ``database``, ``influx``, ``agent_channels``, ``workers``
   and ``static_bundle`` are always present, each in its documented shape; a failing worker
   job turns ``workers.ok`` false and names the job in ``detail``, and the ``notifications``
-  dispatcher job is published after the scheduled loops; an influx store whose ping fails
-  or whose bootstrap could not complete reports ``ok=False`` with
+  dispatcher job is published after the scheduled loops; a failed ``agent_channels`` channel
+  sweep turns ``agent_channels.ok`` false with the fixed ``channel sweep failed`` detail
+  beside the connected count, without echoing the job's error text; an influx store whose
+  ping fails or whose bootstrap could not complete reports ``ok=False`` with
   ``detail="storage_unavailable"``; a database probe that reports the store unreachable is
   reported as ``database.ok = False`` in the ``200`` body of an authenticated caller, since
   this route is a report and not the readiness gate — an outage that stopped the caller's
@@ -79,6 +81,7 @@ from app.security import jwt as jwt_module
 from app.security.jwt import REFRESH_COOKIE_NAME, create_access_token, format_refresh_cookie
 from app.security.passwords import hash_password
 from app.security.tickets import TicketResource, params_digest, reset_tickets, tickets
+from app.services import health as health_module
 from app.services import ingest, realtime
 from app.services import notifications as notifications_module
 from app.services.notifications import NotificationHealth
@@ -278,8 +281,9 @@ class _Probes:
         ingest.reset_ingest_state()
         # The bundle search is replaced wholesale rather than the first candidate alone,
         # so the report is deterministic whether or not the checkout holds a
-        # ``frontend/dist`` build.
-        monkeypatch.setattr(routes_system, "_bundle_candidates", lambda: (static_dir,))
+        # ``frontend/dist`` build. The search lives in ``app.services.health``, the one
+        # composition the route and ``GET /healthz`` share.
+        monkeypatch.setattr(health_module, "bundle_candidates", lambda: (static_dir,))
 
 
 def _scheduler_reporting(jobs: list[WorkerStatus]) -> Scheduler:
@@ -586,6 +590,42 @@ async def test_health_names_a_failing_ingest_stage_in_the_workers_component(
     assert workers["jobs"][-1]["job"] == JOB_NOTIFICATIONS
 
 
+async def test_health_reports_a_failed_channel_sweep_in_the_agent_channels_component(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A failed channel sweep turns ``agent_channels.ok`` false with the fixed detail.
+
+    The component derives ``ok`` from the ``agent_channels`` scheduler job's last outcome —
+    the registry's dead-channel sweep — so it can report a fault instead of standing
+    permanently green. ``detail`` keeps the connected count the component publishes, adds
+    the fixed sweep-failed suffix, and never echoes the job's own error text; ``workers``
+    names the same failing job beside it.
+    """
+    probes = _Probes()
+    probes.jobs = [
+        WorkerStatus(job="topology", last_run_at=None, last_error=None),
+        WorkerStatus(
+            job=scheduler.JOB_AGENT_CHANNELS,
+            last_run_at=None,
+            last_error="RuntimeError: registry sweep failed",
+        ),
+    ]
+    probes.install(monkeypatch, tmp_path)
+    app = _build_app(FakeSession())
+
+    response = await _request(app, "GET", "/api/v1/system/health", headers=_bearer("viewer"))
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["agent_channels"] == {
+        "ok": False,
+        "detail": f"{probes.connected} connected; channel sweep failed",
+    }
+    assert body["workers"]["ok"] is False
+    assert body["workers"]["detail"] == f"failing jobs: {scheduler.JOB_AGENT_CHANNELS}"
+    assert body["workers"]["jobs"][1]["last_error"] == "RuntimeError: registry sweep failed"
+
+
 @pytest.mark.parametrize(
     "influx",
     [
@@ -612,7 +652,7 @@ async def test_health_reports_storage_degraded_without_leaking_the_target(
     probes.install(monkeypatch, tmp_path)
     app = _build_app(FakeSession())
 
-    with caplog.at_level(logging.WARNING, logger="app.api.routes_system"):
+    with caplog.at_level(logging.WARNING, logger="app.services.health"):
         response = await _request(app, "GET", "/api/v1/system/health", headers=_bearer("viewer"))
 
     assert response.status_code == 200

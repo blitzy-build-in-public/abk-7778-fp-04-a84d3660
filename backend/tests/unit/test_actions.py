@@ -39,7 +39,7 @@ commits it makes before raising a refusal or a failure.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -53,6 +53,7 @@ from app.schemas.common import AppError, ErrorCode
 from app.security.tickets import TicketResource, reset_tickets, tickets
 from app.services import actions
 from app.services.audit import args_digest
+from app.settings import Settings
 
 NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
 HOST_ID = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
@@ -282,6 +283,21 @@ def other_host() -> Host:
 @pytest.fixture
 def actor() -> User:
     return User(id=1, email="operator@fleetview.local", role="operator", password_hash="stub")
+
+
+@pytest.fixture(autouse=True)
+def _process_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    settings_factory: Callable[..., Settings],
+) -> None:
+    """Answer ``actions.get_settings`` from the pinned test environment, never the host's.
+
+    ``open_terminal`` reads the configured hard maximum on every session it opens
+    (plan 0.4.3), so the suite binds the provider to ``settings_factory`` — a validated
+    configuration built from the fixed test environment — instead of depending on what
+    the process running the tests happens to export.
+    """
+    monkeypatch.setattr(actions, "get_settings", settings_factory)
 
 
 # --------------------------------------------------------------------- containers
@@ -935,6 +951,33 @@ async def test_open_terminal_mints_a_bound_ticket_and_audits_the_session(
             now=NOW,
         )
     assert refused.value.code is ErrorCode.forbidden
+
+
+@pytest.mark.parametrize("configured_seconds", [60, 7200, 604_800])
+async def test_open_terminal_expires_at_follows_the_configured_hard_maximum(
+    monkeypatch: pytest.MonkeyPatch,
+    settings_factory: Callable[..., Settings],
+    fake_registry: _FakeRegistry,
+    fake_session: _FakeSession,
+    host: Host,
+    actor: User,
+    configured_seconds: int,
+) -> None:
+    """The expiry is ``now + settings.pty_max_session_seconds`` (plan 0.4.3).
+
+    ``PTY_MAX_SESSION_SECONDS`` is only the 8-hour default: a deployment that sets
+    ``FLEETVIEW_PTY_MAX_SESSION_SECONDS`` inside the setting's 60-604800 s bounds gets
+    that ceiling on the session and in the response it returns.
+    """
+    fake_registry.connected.add(HOST_ID)
+    configured = settings_factory(FLEETVIEW_PTY_MAX_SESSION_SECONDS=str(configured_seconds))
+    monkeypatch.setattr(actions, "get_settings", lambda: configured)
+
+    response = await actions.open_terminal(fake_session, host, actor, 80, 24, now=NOW)
+
+    expected = NOW + timedelta(seconds=configured_seconds)
+    assert response.expires_at == expected
+    assert actions.session(response.session_id).expires_at == expected
 
 
 async def test_open_terminal_refuses_a_third_session_on_the_same_host(

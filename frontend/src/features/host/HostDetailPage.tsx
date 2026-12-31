@@ -37,6 +37,14 @@
  *   `unsubscribe` as well would release a second reference another screen may
  *   still be holding for the same host.
  *
+ * The section tabs and the routed outlet are one tab/panel pair (plan 0.6.5,
+ * finding CR2-F03): the tab list carries `aria-controls` pointing at the
+ * `role="tabpanel"` wrapper around `<Outlet/>`, and the panel names its
+ * selected tab through `aria-labelledby` built with the shared `tabId` helper,
+ * so assistive technology can move from a selected tab to the section it
+ * controls. The wrapper exists for that association alone and changes no
+ * styling or layout.
+ *
  * Composition follows the design-layer contract (plan 0.6.2, 0.6.5): the
  * header, tab list and state messages are the `HostHeader`, `Tabs`,
  * `StateMessage` and `Button` primitives, every colour, space and type value
@@ -51,7 +59,7 @@ import type { ApiRequestError } from '../../api/client';
 import { useHost } from '../../api/queries';
 import { Button } from '../../components/ui/Button';
 import { StateMessage } from '../../components/ui/StateMessage';
-import { Tabs } from '../../components/ui/Tabs';
+import { Tabs, tabId } from '../../components/ui/Tabs';
 import type { TabItem } from '../../components/ui/Tabs';
 import { useStream } from '../../hooks/useStream';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
@@ -101,6 +109,14 @@ const TAB_PATH_INDEX = 2;
 
 /** Accessible name of the tab list. */
 const TAB_LIST_LABEL = 'Host sections';
+
+/**
+ * Id of the panel the section tabs control: the wrapper around `<Outlet/>`
+ * carries it, every tab points `aria-controls` at it, and the panel names its
+ * selected tab through `tabId(SECTION_PANEL_ID, activeTab)`. One screen renders
+ * one host detail, so one constant is unique in the document.
+ */
+const SECTION_PANEL_ID = 'fv-host-section-panel';
 
 /** Accessible name of the page region while the host is not yet on screen. */
 const STATE_REGION_LABEL = 'Host detail';
@@ -200,6 +216,17 @@ const styles = {
     flexDirection: 'column',
     minWidth: 0,
   },
+  /*
+   * The routed section's panel. It lays the child out the way the page laid it
+   * out before the panel existed — a column flex item, full width, free to
+   * shrink inside the page — so adding the `role="tabpanel"` association moves
+   * nothing on screen.
+   */
+  panel: {
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+  },
   refreshNotice: {
     margin: 0,
     minWidth: 0,
@@ -285,20 +312,33 @@ export function HostDetailPage(): ReactElement {
     );
   }
 
+  const activeTab = activeTabForPath(pathname);
+
   return (
     <section aria-label={`Host ${detail.host.name}`} style={styles.root}>
       <HostHeader host={detail.host} />
       <Tabs
         aria-label={TAB_LIST_LABEL}
         items={tabItems(detail.host.id)}
-        value={activeTabForPath(pathname)}
+        value={activeTab}
+        panelId={SECTION_PANEL_ID}
       />
       {error === null ? null : (
         <p role="status" style={styles.refreshNotice}>
           {REFRESH_FAILED_MESSAGE}
         </p>
       )}
-      <Outlet />
+      {/* The section the selected tab controls: one panel behind the outlet,
+          named by whichever tab is selected, so a screen reader can move
+          between the tab list and the section it shows. */}
+      <div
+        role="tabpanel"
+        id={SECTION_PANEL_ID}
+        aria-labelledby={tabId(SECTION_PANEL_ID, activeTab)}
+        style={styles.panel}
+      >
+        <Outlet />
+      </div>
     </section>
   );
 }

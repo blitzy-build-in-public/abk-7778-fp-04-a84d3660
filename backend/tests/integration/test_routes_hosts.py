@@ -42,6 +42,15 @@ application with the shared bearer headers, and nothing here reaches InfluxDB or
 channel — conftest's ``fake_influx`` answers the reads and its ``fake_registry`` answers
 ``config.sync`` with ``False`` for a host with no agent connection, which is the
 stored-but-not-yet-applied case plan 0.4.2 publishes.
+
+The last section covers the two host-action routes this router publishes beside the host
+configuration: the on-demand service probe (``POST /hosts/{id}/probe`` — ``probe.run`` on
+the host's control channel, plan 0.4.3, 0.7.5) and the operator-initiated log backfill
+(``POST /hosts/{id}/log-sources/{sid}/read`` — ``logs.read``, plan 0.4.3, 0.7.5). Both are
+additive to plan 0.7.3's endpoint table. Every frame the application sends is asserted
+through ``fake_registry.sent``, and every audit outcome is read back from ``host_actions``:
+a probe writes none ("no per-probe audit row", plan 0.4.3) and a backfill writes exactly
+one ``logs.read`` row, ``ok``, ``denied`` or ``error``.
 """
 
 from __future__ import annotations
@@ -61,14 +70,23 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.db.models import Base, Deployment, DeploymentTarget, Host
+from app.agent_hub.protocol import FrameType
+from app.db.models import (
+    Base,
+    Deployment,
+    DeploymentTarget,
+    Host,
+    HostAction,
+    LogSource,
+    ServiceCheck,
+)
 from app.db.session import get_session
 from app.schemas.agent import InventoryBlock, LogSourceInfo
 from app.schemas.common import ErrorCode
 from app.schemas.logs import LogTailFrame
 from app.security.tokens import auth_failures
+from app.services import actions, realtime, topology
 from app.services import logs as logs_service
-from app.services import realtime, topology
 from tests.conftest import FakeAgentRegistry
 
 pytestmark = pytest.mark.integration
@@ -1202,3 +1220,630 @@ async def test_a_defect_on_the_dashboard_credential_read_is_not_reported_as_an_o
         app_instance.dependency_overrides[get_session] = healthy_override
 
     assert session.gets == 1, "the credential check is the one store read that runs"
+
+
+# ------------------------------------------------ host actions: probe and log backfill
+#
+# The two host-action routes plan 0.7.5 gives the host's Services and Logs screens and plan
+# 0.4.3 gives the agent: the on-demand ``probe.run`` and the operator-initiated ``logs.read``
+# backfill. Both are additive to plan 0.7.3's endpoint table. ``probe.run`` is answered by
+# one ``request`` frame and writes no audit row ("no per-probe audit row", plan 0.4.3); a
+# backfill opens one ``logs.read`` stream and writes exactly one ``host_actions`` row —
+# ``ok``, ``denied`` or ``error`` — carrying the source id and the window's bounds and never
+# a path or a line.
+
+
+async def _service_check(
+    database: _Database,
+    *,
+    target: str = "10.0.0.5",
+    port: int = 5432,
+    host_id: str | None = None,
+) -> int:
+    """Insert one administrator-defined check and return its id."""
+    check_id = await database.session.scalar(
+        sa.insert(ServiceCheck)
+        .values(
+            host_id=host_id or database.host_id,
+            kind="tcp",
+            target=target,
+            port=port,
+            interval_seconds=30,
+        )
+        .returning(ServiceCheck.id)
+    )
+    await database.session.commit()
+    assert check_id is not None
+    return int(check_id)
+
+
+async def _log_source(
+    database: _Database,
+    *,
+    name: str = "app",
+    path: str = "/var/log/app.log",
+    enabled: bool = True,
+    host_id: str | None = None,
+) -> int:
+    """Insert one log source row and return its id."""
+    source_id = await database.session.scalar(
+        sa.insert(LogSource)
+        .values(
+            host_id=host_id or database.host_id,
+            name=name,
+            path=path,
+            allowed_root="/var/log",
+            enabled=enabled,
+        )
+        .returning(LogSource.id)
+    )
+    await database.session.commit()
+    assert source_id is not None
+    return int(source_id)
+
+
+async def _other_host(database: _Database, name: str = "sim-host-b") -> str:
+    """Insert a second host and return its id."""
+    host_id = await database.session.scalar(sa.insert(Host).values(name=name).returning(Host.id))
+    await database.session.commit()
+    assert host_id is not None
+    return str(host_id)
+
+
+async def _audit_rows(database: _Database) -> list[HostAction]:
+    """Return every ``host_actions`` row, oldest first, re-read from the database."""
+    statement = (
+        sa.select(HostAction).order_by(HostAction.id).execution_options(populate_existing=True)
+    )
+    return list((await database.session.execute(statement)).scalars().all())
+
+
+# ------------------------------------------------------------------------------- probe
+
+
+async def test_probe_runs_the_requested_checks_and_answers_their_results(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """200 with ``{host_id, results}``, one ``probe.run`` frame naming the check ids."""
+    first = await _service_check(database, target="10.0.0.5", port=5432)
+    second = await _service_check(database, target="10.0.0.6", port=6379)
+    fake_registry.register(database.host_id)
+    fake_registry.expect(
+        "probe.run",
+        {
+            "results": [
+                {"name": "tcp", "status": "ok", "latency_ms": 4},
+                {
+                    "name": "tcp-2",
+                    "status": "down",
+                    "latency_ms": 2000,
+                    "detail": "connect timed out",
+                },
+            ]
+        },
+    )
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/probe",
+        json={"check_ids": [first, first, second]},
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "host_id": database.host_id,
+        "results": [
+            {"name": "tcp", "status": "ok", "latency_ms": 4, "detail": None},
+            {
+                "name": "tcp-2",
+                "status": "down",
+                "latency_ms": 2000,
+                "detail": "connect timed out",
+            },
+        ],
+    }
+    assert len(fake_registry.sent) == 1
+    host_id, frame = fake_registry.sent[0]
+    assert host_id == database.host_id
+    assert frame.type is FrameType.REQUEST
+    # The duplicate collapses: the agent is asked for each check once, in request order.
+    assert frame.payload == {
+        "op": "probe.run",
+        "check_ids": [str(first), str(second)],
+    }
+    assert await _audit_rows(database) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(None, id="no-body"),
+        pytest.param({}, id="empty-object"),
+        pytest.param({"check_ids": []}, id="empty-check-list"),
+    ],
+)
+async def test_probe_without_check_ids_asks_the_agent_for_every_check(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+    body: dict[str, object] | None,
+) -> None:
+    """An absent or empty ``check_ids`` travels as an empty list — every configured check."""
+    fake_registry.register(database.host_id)
+    fake_registry.expect(
+        "probe.run",
+        {"results": [{"name": "http", "status": "ok", "latency_ms": 1}]},
+    )
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/probe",
+        json=body,
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["results"] == [
+        {"name": "http", "status": "ok", "latency_ms": 1, "detail": None}
+    ]
+    assert len(fake_registry.sent) == 1
+    assert fake_registry.sent[0][1].payload == {"op": "probe.run", "check_ids": []}
+
+
+async def test_probe_refuses_a_check_id_that_is_not_on_that_host(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """An unknown id and another host's check are both 404 before any frame exists."""
+    other_host_id = await _other_host(database)
+    foreign_check = await _service_check(database, host_id=other_host_id)
+    fake_registry.register(database.host_id)
+
+    for check_id in (999_999, foreign_check):
+        response = await client.post(
+            f"/api/v1/hosts/{database.host_id}/probe",
+            json={"check_ids": [check_id]},
+            headers=operator_headers,
+        )
+
+        assert response.status_code == 404
+        error = response.json()["error"]
+        assert error["code"] == "not_found"
+        assert error["message"] == "service check not found"
+        assert error["details"]["check_ids"] == [check_id]
+
+    assert fake_registry.sent == []
+    assert await _audit_rows(database) == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({}, id="missing-results"),
+        pytest.param({"results": "ok"}, id="results-not-a-list"),
+        pytest.param({"results": ["tcp"]}, id="result-not-an-object"),
+        pytest.param(
+            {"results": [{"name": "tcp", "status": "healthy"}]},
+            id="status-outside-vocabulary",
+        ),
+        pytest.param(
+            {"results": [{"name": "tcp", "status": "ok", "extra": 1}]},
+            id="result-extra-member",
+        ),
+    ],
+)
+async def test_probe_refuses_a_malformed_agent_answer(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+    answer: dict[str, object],
+) -> None:
+    fake_registry.register(database.host_id)
+    fake_registry.expect("probe.run", answer)
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/probe",
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "agent_error"
+    assert error["message"] == "agent returned a malformed probe result"
+    assert await _audit_rows(database) == []
+
+
+async def test_probe_answers_503_when_the_host_has_no_control_channel(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    fake_registry.expect_offline(database.host_id)
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/probe",
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "agent_offline"
+    assert await _audit_rows(database) == []
+
+
+# -------------------------------------------------------------------------- log backfill
+
+
+async def test_log_backfill_answers_the_lines_and_audits_one_ok_row(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """200 with ``{source_id, lines, count, dropped}`` and one ``logs.read`` ok row."""
+    source_id = await _log_source(database)
+    fake_registry.register(database.host_id)
+    fake_registry.script_stream(
+        "logs.read",
+        [
+            {"seq": 1, "ts": "2026-05-04T10:15:30Z", "level": "info", "message": "started"},
+            {"seq": 2, "ts": "2026-05-04T10:15:31Z", "level": "error", "message": "boom"},
+        ],
+        dropped=3,
+    )
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}/read",
+        json={"from_offset": 64, "limit_lines": 5000},
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "source_id": source_id,
+        "lines": [
+            {"seq": 1, "ts": "2026-05-04T10:15:30Z", "level": "info", "message": "started"},
+            {"seq": 2, "ts": "2026-05-04T10:15:31Z", "level": "error", "message": "boom"},
+        ],
+        "count": 2,
+        "dropped": 3,
+    }
+    assert len(fake_registry.sent) == 1
+    host_id, frame = fake_registry.sent[0]
+    assert host_id == database.host_id
+    assert frame.type is FrameType.STREAM_OPEN
+    # The line bound is clamped to the agent's own ceiling (2000) and no path travels.
+    assert frame.payload == {
+        "op": "logs.read",
+        "source_id": str(source_id),
+        "from_offset": 64,
+        "limit_lines": 2000,
+    }
+    rows = await _audit_rows(database)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.action == "logs.read"
+    assert row.result == "ok"
+    assert row.host_id == database.host_id
+    assert row.user_id is not None
+    assert row.error is None
+    assert row.duration_ms is not None
+    assert row.args_summary == f"from_offset=64, limit_lines=2000, source_id={source_id}"
+    assert "/var/log" not in row.args_summary
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_window"),
+    [
+        pytest.param(None, {"from_offset": 0}, id="no-body"),
+        pytest.param({}, {"from_offset": 0}, id="empty-object"),
+        pytest.param({"limit_lines": None}, {"from_offset": 0}, id="null-limit"),
+        pytest.param(
+            {"from_offset": 128, "limit_lines": 50},
+            {"from_offset": 128, "limit_lines": 50},
+            id="explicit-window",
+        ),
+        pytest.param({"limit_lines": 1}, {"from_offset": 0, "limit_lines": 1}, id="lowest-limit"),
+        pytest.param(
+            {"limit_lines": 5000},
+            {"from_offset": 0, "limit_lines": 2000},
+            id="clamped-limit",
+        ),
+    ],
+)
+async def test_log_backfill_frames_the_clamped_window(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+    body: dict[str, object] | None,
+    expected_window: dict[str, int],
+) -> None:
+    source_id = await _log_source(database)
+    fake_registry.register(database.host_id)
+    fake_registry.script_stream(
+        "logs.read",
+        [{"seq": 1, "ts": "2026-05-04T10:15:30Z", "level": "info", "message": "one"}],
+    )
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}/read",
+        json=body,
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["count"] == 1
+    assert response.json()["dropped"] == 0
+    assert fake_registry.sent[0][1].payload == {
+        "op": "logs.read",
+        "source_id": str(source_id),
+        **expected_window,
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("unknown", id="unknown-source"),
+        pytest.param("other-host", id="another-hosts-source"),
+        pytest.param("disabled", id="disabled-source"),
+    ],
+)
+async def test_log_backfill_refuses_a_source_the_host_cannot_read(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+    case: str,
+) -> None:
+    """404 not_found with a ``denied`` ``logs.read`` row, and no frame sent."""
+    if case == "unknown":
+        source_id = 999_999
+    elif case == "other-host":
+        other_host_id = await _other_host(database)
+        source_id = await _log_source(database, host_id=other_host_id)
+    else:
+        source_id = await _log_source(database, enabled=False)
+    fake_registry.register(database.host_id)
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}/read",
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 404
+    error = response.json()["error"]
+    assert error["code"] == "not_found"
+    assert error["message"] == "log source not found"
+    assert fake_registry.sent == []
+    rows = await _audit_rows(database)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.action == "logs.read"
+    assert row.result == "denied"
+    assert row.error == "log source not found"
+    assert row.duration_ms == 0
+    assert row.args_summary == f"from_offset=0, limit_lines=0, source_id={source_id}"
+    assert "/var/log" not in row.args_summary
+
+
+async def test_log_backfill_audits_an_offline_host_as_an_error(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    source_id = await _log_source(database)
+    fake_registry.expect_offline(database.host_id)
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}/read",
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "agent_offline"
+    rows = await _audit_rows(database)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.action == "logs.read"
+    assert row.result == "error"
+    assert row.error == "agent offline"
+    assert row.duration_ms is not None
+
+
+async def test_log_backfill_relays_an_agent_stream_error_and_audits_it(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    source_id = await _log_source(database)
+    fake_registry.register(database.host_id)
+    fake_registry.script_stream("logs.read", [], error="unknown_source")
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}/read",
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "agent_error"
+    assert error["message"] == "unknown_source"
+    rows = await _audit_rows(database)
+    assert len(rows) == 1
+    assert rows[0].action == "logs.read"
+    assert rows[0].result == "error"
+    assert rows[0].error == "unknown_source"
+
+
+async def test_log_backfill_refuses_a_malformed_line_frame(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    source_id = await _log_source(database)
+    fake_registry.register(database.host_id)
+    fake_registry.script_stream(
+        "logs.read",
+        [
+            {"seq": 1, "ts": "2026-05-04T10:15:30Z", "level": "info", "message": "ok"},
+            {"seq": 2, "level": "info"},
+        ],
+    )
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}/read",
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "agent_error"
+    assert error["message"] == "agent returned a malformed log line"
+    rows = await _audit_rows(database)
+    assert len(rows) == 1
+    assert rows[0].action == "logs.read"
+    assert rows[0].result == "error"
+    assert rows[0].error == "agent returned a malformed log line"
+
+
+async def test_a_backfill_that_outlives_the_deadline_is_abandoned_and_audited(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream that never ends is abandoned at LOG_BACKFILL_TIMEOUT with an error row."""
+    source_id = await _log_source(database)
+    fake_registry.register(database.host_id)
+
+    class _HungStream:
+        dropped = 0
+        closed = False
+
+        async def recv(self) -> Any:
+            await asyncio.sleep(3600)
+            return None
+
+        async def aclose(self, *, notify_agent: bool = True) -> None:
+            del notify_agent
+            self.closed = True
+
+    hung = _HungStream()
+    monkeypatch.setattr(fake_registry, "open_stream", lambda host_id, frame: hung)
+    monkeypatch.setattr(actions, "LOG_BACKFILL_TIMEOUT", 0.01)
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}/read",
+        headers=operator_headers,
+    )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["message"] == (
+        "the agent did not finish the log backfill before the deadline"
+    )
+    assert hung.closed is True
+    rows = await _audit_rows(database)
+    assert len(rows) == 1
+    assert rows[0].action == "logs.read"
+    assert rows[0].result == "error"
+    assert rows[0].error == "the agent did not finish the log backfill before the deadline"
+
+
+# ------------------------------------------------------------------- roles and bodies
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        pytest.param("probe", id="probe"),
+        pytest.param("log-sources/{source}/read", id="log-backfill"),
+    ],
+)
+async def test_a_viewer_is_forbidden_on_the_host_action_routes(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+    suffix: str,
+) -> None:
+    source_id = await _log_source(database)
+    path = f"/api/v1/hosts/{database.host_id}/" + suffix.format(source=source_id)
+
+    response = await client.post(path, json={}, headers=viewer_headers)
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "forbidden"
+    assert fake_registry.sent == []
+    assert await _audit_rows(database) == []
+
+
+@pytest.mark.parametrize(
+    ("suffix", "payload"),
+    [
+        pytest.param("probe", {"check_ids": [0]}, id="probe-zero-check-id"),
+        pytest.param("probe", {"check_ids": "1"}, id="probe-check-ids-not-a-list"),
+        pytest.param("probe", {"unexpected": 1}, id="probe-extra-member"),
+        pytest.param(
+            "log-sources/{source}/read", {"from_offset": -1}, id="backfill-negative-offset"
+        ),
+        pytest.param("log-sources/{source}/read", {"limit_lines": 0}, id="backfill-zero-limit"),
+        pytest.param("log-sources/{source}/read", {"unexpected": 1}, id="backfill-extra-member"),
+    ],
+)
+async def test_the_host_action_bodies_are_closed_and_bounded(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+    suffix: str,
+    payload: dict[str, object],
+) -> None:
+    source_id = await _log_source(database)
+    fake_registry.register(database.host_id)
+    path = f"/api/v1/hosts/{database.host_id}/" + suffix.format(source=source_id)
+
+    response = await client.post(path, json=payload, headers=operator_headers)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+    assert fake_registry.sent == []
+    assert await _audit_rows(database) == []
+
+
+async def test_the_host_action_routes_share_the_per_user_host_action_limit(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """The 31st host action in a minute is refused ``429`` with ``Retry-After`` (plan 0.7.3)."""
+    fake_registry.register(database.host_id)
+
+    for _ in range(30):
+        allowed = await client.post(
+            f"/api/v1/hosts/{database.host_id}/log-sources/999999/read",
+            headers=operator_headers,
+        )
+        assert allowed.status_code == 404
+
+    refused = await client.post(
+        f"/api/v1/hosts/{database.host_id}/probe",
+        headers=operator_headers,
+    )
+
+    assert refused.status_code == 429
+    assert refused.json()["error"]["code"] == "rate_limited"
+    assert "Retry-After" in refused.headers
+    assert fake_registry.sent == []

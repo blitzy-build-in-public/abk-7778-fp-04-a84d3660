@@ -43,8 +43,8 @@ disagree:
    ``database = {ok: false, detail: "database unreachable"}`` when the handler's own probe
    fails. ``GET /healthz``, which needs no sign-in, is where the ``503`` gates the
    container.
-2. *The job vocabulary.* The brief lists six job names; the report publishes the eleven
-   ``docs/api.md`` and ``app/schemas/system.py`` document — the eight scheduled loops,
+2. *The job vocabulary.* The brief lists six job names; the report publishes the twelve
+   ``docs/api.md`` and ``app/schemas/system.py`` document — the nine scheduled loops,
    the two ingest stages and the notification dispatcher. The six are asserted as a subset
    and the set is asserted to be exactly the documented one, so an invented name still
    fails.
@@ -112,7 +112,7 @@ pytestmark = pytest.mark.integration
 HEALTH_PATH = "/api/v1/system/health"
 CHANNELS_PATH = "/api/v1/settings/channels"
 
-#: Every job name the health report may publish: the eight loops
+#: Every job name the health report may publish: the nine loops
 #: ``app.workers.scheduler.default_jobs`` registers, the two ingest stages of
 #: ``app.services.ingest`` and the notification dispatcher ``scheduler.status`` composes
 #: beside them. Built from the constants rather than transcribed, so a renamed job fails
@@ -127,6 +127,7 @@ _DOCUMENTED_JOBS: frozenset[str] = frozenset(
         scheduler_module.JOB_INFLUX_TASKS,
         scheduler_module.JOB_AGENT_CHANNELS,
         scheduler_module.JOB_HOUSEKEEPING,
+        scheduler_module.JOB_UPTIME_CLOSER,
         scheduler_module.JOB_NOTIFICATIONS,
         ingest.JOB_INGEST_EVALUATION,
         ingest.JOB_INGEST_DISCOVERY,
@@ -722,6 +723,10 @@ async def test_healthz_reports_database_and_storage_separately_while_reachable(
     assert _component(body, "influx") == {"ok": True, "detail": None}
     for name in _NAMED_COMPONENTS:
         _component(body, name)
+    # The probe needs no sign-in, so it reports the workers component's verdict and not
+    # the per-job list: a job's ``last_error`` is driver text that can name the DSN's host
+    # and port, a table or a path. The signed-in report carries the list.
+    assert _component(body, "workers")["jobs"] == []
 
 
 async def test_healthz_stays_ready_while_only_storage_is_unreachable(
@@ -743,6 +748,7 @@ async def test_healthz_stays_ready_while_only_storage_is_unreachable(
     body = response.json()
     assert _component(body, "database") == {"ok": True, "detail": None}
     assert _component(body, "influx") == {"ok": False, "detail": "storage_unavailable"}
+    assert _component(body, "workers")["jobs"] == []
 
 
 async def test_healthz_answers_503_only_while_postgres_is_unreachable(
@@ -779,6 +785,113 @@ async def test_healthz_answers_503_only_while_postgres_is_unreachable(
 
     assert recovered.status_code == 200
     assert _component(recovered.json(), "database") == {"ok": True, "detail": None}
+    assert _component(degraded_body, "workers")["jobs"] == []
+    assert _component(recovered.json(), "workers")["jobs"] == []
+
+
+async def test_healthz_never_publishes_a_job_error_that_names_a_dsn(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+    no_background_loops: BackgroundLoops,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The unauthenticated probe withholds the job list; the signed-in report carries it.
+
+    ``WorkerStatus.last_error`` is driver text: for a failure against PostgreSQL the
+    scheduler redacts the password and keeps the host, the port and the database name.
+    ``GET /healthz`` names the failing job in the workers ``detail`` and sends ``jobs: []``,
+    so none of that text leaves the process on a surface anyone who can reach the port
+    reads without a token. ``GET /api/v1/system/health`` still publishes the redacted text
+    to a signed-in caller.
+    """
+
+    async def _broken() -> None:
+        raise RuntimeError(f"could not reach {_FAILING_DSN}")
+
+    replacement = scheduler_module.Scheduler(
+        [
+            scheduler_module.Job(
+                name=scheduler_module.JOB_TOPOLOGY,
+                interval_seconds=_ONE_TICK_SECONDS,
+                tick=_broken,
+            ),
+        ]
+    )
+    monkeypatch.setattr(scheduler_module, "scheduler", replacement)
+
+    async with _dispatcher_running(no_background_loops):
+        await replacement.start()
+        try:
+            await _wait_for(lambda: replacement.status()[0].last_error is not None)
+        finally:
+            await replacement.stop()
+        probe = await client.get(HEALTHZ_PATH)
+        report = await _health(client, viewer_headers)
+
+    assert probe.status_code == 200
+    probe_workers = _component(probe.json(), "workers")
+    assert probe_workers["ok"] is False
+    assert probe_workers["detail"] == f"failing jobs: {scheduler_module.JOB_TOPOLOGY}"
+    assert probe_workers["jobs"] == []
+    assert _FAILING_PASSWORD not in probe.text
+    assert "postgresql+asyncpg://" not in probe.text
+    assert "127.0.0.1:5432" not in probe.text
+
+    failing = _jobs(report)[scheduler_module.JOB_TOPOLOGY]
+    assert failing["last_error"] is not None
+    assert "postgresql+asyncpg://" in failing["last_error"], (
+        "the signed-in report still publishes the redacted driver text"
+    )
+    assert _FAILING_PASSWORD not in failing["last_error"]
+
+
+async def test_health_reports_a_failed_channel_sweep_in_the_agent_channels_component(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+    no_background_loops: BackgroundLoops,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed channel sweep turns ``agent_channels.ok`` false with the fixed detail.
+
+    The sweep is the ``agent_channels`` scheduler job, so its ``last_error`` is the last
+    reap outcome and the component derives ``ok`` from it on both surfaces. ``detail`` keeps
+    the connected count, adds the fixed suffix and never echoes the job's error text — the
+    unauthenticated probe publishes this component too — while ``workers`` names the same
+    failing job.
+    """
+
+    async def _failed_sweep() -> None:
+        raise RuntimeError("registry sweep failed against postgresql+asyncpg://fleetview@127.0.0.1")
+
+    replacement = scheduler_module.Scheduler(
+        [
+            scheduler_module.Job(
+                name=scheduler_module.JOB_AGENT_CHANNELS,
+                interval_seconds=_ONE_TICK_SECONDS,
+                tick=_failed_sweep,
+            ),
+        ]
+    )
+    monkeypatch.setattr(scheduler_module, "scheduler", replacement)
+
+    async with _dispatcher_running(no_background_loops):
+        await replacement.start()
+        try:
+            await _wait_for(lambda: replacement.status()[0].last_error is not None)
+        finally:
+            await replacement.stop()
+        body = await _health(client, viewer_headers)
+        probe = await client.get(HEALTHZ_PATH)
+
+    sweep_failed = {"ok": False, "detail": "0 connected; channel sweep failed"}
+    assert _component(body, "agent_channels") == sweep_failed
+    workers = _component(body, "workers")
+    assert workers["ok"] is False
+    assert workers["detail"] == f"failing jobs: {scheduler_module.JOB_AGENT_CHANNELS}"
+
+    assert probe.status_code == 200
+    assert _component(probe.json(), "agent_channels") == sweep_failed
+    assert "registry sweep failed" not in probe.text
 
 
 # ---------------------------------------------------------------------------------------

@@ -31,20 +31,22 @@ The decisions a reader would otherwise reasonably take the other way:
   caller's id and nothing else — not the value, not the params, not the request body — and
   the socket's reader logs a rejected message with fixed text, never the text a client
   sent.
-* **Health mirrors ``GET /healthz`` without importing ``app.main``, and its behaviour during
-  a PostgreSQL outage differs because this route authenticates.** ``app.main`` imports this
-  module to mount it, so importing ``app.main`` back would close a cycle at import time.
-  Both endpoints build the same five components from the same probes — the database check,
-  the InfluxDB ping plus bootstrap state, the agent registry's connection count, the job
-  outcomes :func:`app.workers.scheduler.status` reports for the eight scheduled loops, the
-  two ingest stages (``ingest_evaluation`` and ``ingest_discovery``) and the
-  ``notifications`` dispatcher job, and the dashboard bundle directory — resolved
-  through :func:`app.static_bundle.find_bundle_root` over the same two candidates the SPA
-  catch-all searches, so both endpoints report the bundle the SPA is actually served
-  from. The readiness
-  rule is ``/healthz``'s alone: it needs no sign-in and answers ``503`` when PostgreSQL is
-  unreachable because it gates the container. Its handler never answers ``503``; when it
-  is reached and its own database probe finds the store unreachable it answers ``200`` with
+* **Health is one composition shared with ``GET /healthz``, and its behaviour during a
+  PostgreSQL outage differs because this route authenticates.** Both surfaces build the
+  same five components — the database check, the InfluxDB ping plus bootstrap state, the
+  agent registry's connection count and channel sweep, the job outcomes
+  :func:`app.workers.scheduler.status` reports for the scheduled loops, the two ingest
+  stages (``ingest_evaluation`` and ``ingest_discovery``) and the ``notifications``
+  dispatcher job, and the dashboard bundle directory — through
+  :func:`app.services.health.compose_health_report`, the one module both import. The
+  bundle root that composition reports is the one the application cached on its state at
+  startup, so this route reuses the resolution the SPA catch-all serves from instead of
+  searching the candidate directories again on every request, and the two surfaces cannot
+  disagree about whether a bundle exists (plan 0.4.1). The readiness rule is
+  ``/healthz``'s alone: it needs no sign-in and answers ``503`` when PostgreSQL is
+  unreachable because it gates the container, and it omits the per-job list because it is
+  unauthenticated. Its handler never answers ``503``; when it is reached and its own
+  database probe finds the store unreachable it answers ``200`` with
   ``database.ok = False``, so the dashboard renders that component's state instead of an
   error page. A PostgreSQL outage that stops the caller's user row from being read never
   reaches the handler — the authentication dependency
@@ -72,8 +74,10 @@ gone, and on a server-side close the hub has sent the frame.
 Nothing here reads configuration, builds an engine or touches a store at import time, so
 ``app.api.routes_system`` imports with an empty environment; the settings the channel status
 reports arrive through ``SettingsDep``, so a test replaces them through
-``app.dependency_overrides`` rather than through the process environment. The bundle
-candidates are likewise computed when a health request resolves them, never at import.
+``app.dependency_overrides`` rather than through the process environment. The health
+composition lives in :mod:`app.services.health`, which resolves the bundle root once per
+app through :func:`app.services.health.static_root` and computes the candidate directories
+when it resolves them, never at import.
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -83,17 +87,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Annotated, Any, Final, cast
 
-from fastapi import APIRouter, Depends, WebSocket
+from fastapi import APIRouter, Depends, Request, WebSocket
 from pydantic import ValidationError
 from sqlalchemy import select
-from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketDisconnect
 
-from app import static_bundle
-from app.agent_hub import registry as hub_registry
 from app.api.deps import (
     AdminDep,
     SettingsDep,
@@ -101,45 +101,26 @@ from app.api.deps import (
     require_ticket_surface,
     ticket_dependency,
 )
-from app.db import session as db_session
 from app.db.models import Host, User
 from app.db.session import session_scope
-from app.influx import client as influx_client
 from app.schemas.auth import SubscribeMessage, TicketRequest, TicketResponse
-from app.schemas.common import AppError, ErrorEnvelope, HealthComponent
+from app.schemas.common import AppError, ErrorEnvelope
 from app.schemas.system import (
     ChannelStatus,
     EmailChannelStatus,
     HealthReport,
     SlackChannelStatus,
-    WorkersHealth,
-    WorkerStatus,
 )
 from app.schemas.users import Role
 from app.security.tickets import Ticket, TicketResource, tickets
-from app.services import realtime
+from app.services import health, realtime
 from app.settings import redact
-from app.workers import scheduler
 
 __all__ = ["router"]
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["system"])
-
-# Where the built dashboard lives inside the runtime image (plan 0.4.1; the backend
-# Dockerfile copies the SPA build here), with the checkout's frontend/dist as the fallback
-# for a native run. Fixed paths and not settings: plan 0.4.7 enumerates every environment
-# variable this process reads and adds none for the bundle, so the health report searches
-# these two directories in order rather than a configured location.
-STATIC_DIR: Final[Path] = static_bundle.RUNTIME_STATIC_DIR
-
-# The fixed detail strings the health report carries when a component is not usable. Each
-# names the component's state in words an operator can act on and none can ever carry a
-# DSN, a URL or a token (plan 0.14.2).
-_DATABASE_UNREACHABLE: Final[str] = "database unreachable"
-_STORAGE_UNAVAILABLE: Final[str] = "storage_unavailable"
-_BUNDLE_MISSING: Final[str] = "dashboard bundle not found"
 
 # What each documented failure status means, for the OpenAPI operation objects.
 _ERROR_DESCRIPTIONS: Final[dict[int, str]] = {
@@ -167,113 +148,43 @@ def _error_responses(*codes: int) -> dict[int | str, dict[str, Any]]:
 # ------------------------------------------------------------------ health and channels
 
 
-def _bundle_candidates() -> tuple[Path, ...]:
-    """Return the directories the dashboard bundle may live in, in search order.
-
-    ``app.main`` searches the same two directories for the SPA catch-all: :data:`STATIC_DIR`
-    — the runtime image's ``/app/static`` — first and the checkout's ``frontend/dist``
-    second, for a backend run natively from the repository. The search is shared through
-    :mod:`app.static_bundle` rather than imported from ``app.main``, because ``app.main``
-    imports this module to mount it.
-    """
-    return (STATIC_DIR, static_bundle.checkout_static_dir())
-
-
-async def _static_bundle_root() -> Path | None:
-    """Return the resolved dashboard directory, or ``None``, off the event loop.
-
-    The probe runs in a worker thread because the filesystem calls block, and plan 0.14.1
-    has no blocking call on the event loop. ``_bundle_candidates`` only names the two
-    directories — naming the checkout one touches no disk — so building the list here costs
-    the loop nothing.
-    """
-    return await run_in_threadpool(static_bundle.find_bundle_root, _bundle_candidates())
-
-
-async def _influx_reachable() -> bool:
-    """Report whether storage is usable for the health report; any failure is ``False``.
-
-    ``InfluxStore.ping`` already bounds itself and never raises, but resolving the store
-    reads the settings on first use, so the probe is wrapped as well: a health endpoint
-    that raises is worse than one that reports storage degraded.
-
-    A reachable server is not enough: plan 0.7.4 has the bucket and rollup-task bootstrap
-    record a failure it could not clear in ``bootstrap_error``, and storage is reported
-    degraded until a later bootstrap succeeds. The warning carries the exception class and
-    the redacted message only — a driver error can name the target and the URL holds the
-    token.
-    """
-    try:
-        store = influx_client.get_influx()
-        reachable = await store.ping()
-    except Exception as error:
-        logger.warning(
-            "InfluxDB health probe failed: %s: %s", type(error).__name__, redact(str(error))
-        )
-        return False
-    if not reachable:
-        return False
-    return store.bootstrap_error is None
-
-
 @router.get(
     "/system/health",
     response_model=HealthReport,
     summary="Report component health",
     responses=_error_responses(401, 403),
 )
-async def system_health(_user: ViewerDep) -> HealthReport:
+async def system_health(request: Request, _user: ViewerDep) -> HealthReport:
     """Report every dependency and background job separately, answering ``200`` when reached.
 
     This is the report ``GET /healthz`` builds, for a signed-in caller: the same five
-    components from the same probes, assembled without importing ``app.main``. The
-    readiness rule belongs to ``/healthz`` alone — it needs no sign-in and answers ``503``
-    when PostgreSQL is unreachable, which is what fails the container's healthcheck. The
-    handler itself never answers ``503``: when it is reached and its own database probe reports
-    the store unreachable it answers ``200`` with ``database.ok = False``, so the dashboard
-    renders that component's state instead of an error page. A PostgreSQL outage that stops
-    the caller's user row from being read never reaches this handler, because the
-    authentication dependency fails first and the request answers ``503`` with the uniform
-    error envelope's ``storage_unavailable``.
+    components from the same probes, assembled by
+    :func:`app.services.health.compose_health_report` — the one composition both surfaces
+    import, so neither can drift from the other. The readiness rule belongs to ``/healthz``
+    alone — it needs no sign-in and answers ``503`` when PostgreSQL is unreachable, which is
+    what fails the container's healthcheck. This handler never answers ``503``: when it is
+    reached and its own database probe reports the store unreachable it answers ``200`` with
+    ``database.ok = False``, so the dashboard renders that component's state instead of an
+    error page. A PostgreSQL outage that stops the caller's user row from being read never
+    reaches this handler, because the authentication dependency fails first and the request
+    answers ``503`` with the uniform error envelope's ``storage_unavailable``.
 
     The two store probes are independent and each bounded at two seconds, so they run
     together: one stalled store costs the answer two seconds rather than four. The worker
     component is ``ok`` only when no job's ``last_error`` is set, and its ``detail`` names
-    the failing jobs (plan 0.7.4); its ``jobs`` list holds the eight scheduled loops, the
-    two ingest stages (``ingest_evaluation`` and ``ingest_discovery``) and the
-    ``notifications`` dispatcher job, composed by :func:`app.workers.scheduler.status` from
-    the dispatcher's own health report and the ingest stages' failure report. No detail or
-    job text carries a DSN, a URL or a token: the fixed strings above and the redacted job
-    errors are the whole vocabulary.
+    the failing jobs (plan 0.7.4); its ``jobs`` list holds the scheduler's loops, the two
+    ingest stages (``ingest_evaluation`` and ``ingest_discovery``) and the ``notifications``
+    dispatcher job, composed by :func:`app.workers.scheduler.status` from the dispatcher's
+    own health report and the ingest stages' failure report. This is the surface that
+    carries the per-job list: ``GET /healthz`` is unauthenticated and sends the workers
+    component without it. The bundle root is the application's cached resolution —
+    :func:`app.services.health.static_root` resolves the candidate directories once per app
+    — so this report names the bundle the SPA catch-all actually serves. No detail carries
+    a DSN, a URL or a token: the fixed strings in :mod:`app.services.health` and the
+    redacted job errors are the whole vocabulary.
     """
-    database_ok, influx_ok = await asyncio.gather(db_session.check_database(), _influx_reachable())
-    channels = hub_registry.stats()
-    jobs: list[WorkerStatus] = scheduler.status()
-    failing = [job.job for job in jobs if job.last_error is not None]
-    root = await _static_bundle_root()
-    return HealthReport(
-        database=HealthComponent(
-            ok=database_ok,
-            detail=None if database_ok else _DATABASE_UNREACHABLE,
-        ),
-        influx=HealthComponent(
-            ok=influx_ok,
-            detail=None if influx_ok else _STORAGE_UNAVAILABLE,
-        ),
-        agent_channels=HealthComponent(
-            ok=True,
-            detail=f"{channels.get('connected', 0)} connected",
-        ),
-        workers=WorkersHealth(
-            ok=not failing,
-            detail=None if not failing else f"failing jobs: {', '.join(failing)}",
-            jobs=jobs,
-        ),
-        static_bundle=HealthComponent(
-            ok=root is not None,
-            detail=None if root is not None else _BUNDLE_MISSING,
-        ),
-    )
+    report, _database_ok = await health.compose_health_report(request.app, include_jobs=True)
+    return report
 
 
 @router.get(
@@ -344,6 +255,7 @@ async def mint_stream_ticket(
         "stream ticket minted: resource=%s user_id=%d",
         body.resource.value,
         user.id,
+        extra={"resource": body.resource.value, "user_id": user.id},
     )
     return TicketResponse(ticket=ticket.value, expires_at=ticket.expires_at)
 

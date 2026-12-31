@@ -33,11 +33,16 @@
 # token that already exists.
 #
 # Behaviour of the `seed-data` volume (mounted at /seed in the seed job and
-# read-only at /seed in each simulated host), one file per host name:
+# read-only at /seed in each simulated host), three files per host name:
 #   /seed/<host-name>.host_id   the host's ULID, one line
-#   /seed/<host-name>.token     the host's one-time agent token, one line
+#   /seed/<host-name>.token     the host's one-time agent token, one line, mode 0600
+#   /seed/<host-name>.ids       the log_sources.id values of the host's two log
+#                               sources and the host's deployment_targets.id, one
+#                               key=value per line
 # so a simulated host's entrypoint copies /seed/$FLEETVIEW_HOST_NAME.token into
-# the agent's token_file and boots the agent with that host's identity.
+# the agent's token_file, renders the host id and those control-plane row ids
+# into the agent configuration, and boots the agent with that host's own identity
+# and rows.
 
 name: fleetview
 
@@ -83,6 +88,7 @@ x-backend-environment: &backend-environment
   FLEETVIEW_PUBLIC_URL: ${FLEETVIEW_PUBLIC_URL}
   FLEETVIEW_CORS_ORIGINS: ${FLEETVIEW_CORS_ORIGINS}
   FLEETVIEW_LOG_RETENTION_DAYS: ${FLEETVIEW_LOG_RETENTION_DAYS}
+  FLEETVIEW_PTY_MAX_SESSION_SECONDS: ${FLEETVIEW_PTY_MAX_SESSION_SECONDS:-28800}
 
 # What the three simulated hosts have in common: the image built from
 # deploy/simhost/Dockerfile (debian:13.8-slim plus nginx, redis-server, git and
@@ -202,8 +208,9 @@ services:
     # the 10s the plan gives the drain. Docker's default 10s stop timeout leaves
     # no room for the signal's delivery plus that drain, so allow 15s.
     stop_grace_period: 15s
-    # The image entrypoint runs `alembic upgrade head`, creates the three buckets
-    # and the two Flux rollup tasks if absent, and then starts uvicorn.
+    # The image entrypoint applies `alembic upgrade head` and execs uvicorn; its
+    # lifespan runs `scheduler.bootstrap_influx`, so the three InfluxDB buckets
+    # and the two Flux rollup tasks exist before `/healthz` answers.
     environment: *backend-environment
     ports:
       - "${FLEETVIEW_BACKEND_HOST_PORT:-8000}:8000"

@@ -27,7 +27,7 @@ The argon2id work a handler needs is handed to the default thread pool
 of milliseconds and 64 MiB of memory, and no other request, browser socket or agent
 report should wait behind it (plan 0.14.1, "no blocking calls on the event loop").
 
-Four decisions a reader would otherwise reasonably take the other way:
+Five decisions a reader would otherwise reasonably take the other way:
 
 * **The refresh cookie's path is ``/``, not ``/api/v1/auth``.** The cookie is also
   what identifies the caller of every browser socket: ``app.api.deps._socket_user``
@@ -50,6 +50,13 @@ Four decisions a reader would otherwise reasonably take the other way:
   cookie: absent, malformed, already revoked or another user's. The SPA refreshes an
   expired access token transparently and treats a failed logout as a logout
   (``useAuth.ts``), so a dead session still ends cleanly in the browser.
+* **An unreachable PostgreSQL is the stated ``503 storage_unavailable``.** Login and
+  refresh run their store work before any credential dependency, so each classifies a
+  connectivity failure the way :mod:`app.api.deps` and :mod:`app.api.routes_agent` already
+  do -- through :func:`app.db.session.database_unavailable` -- instead of letting the
+  driver exception answer ``500 internal_error``. The warning names the operation and the
+  exception class only: a driver's message can carry the target and the DSN holds the
+  password (plan 0.3.3, 0.14.1).
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -75,6 +82,7 @@ from app.api.deps import (
 )
 from app.db.models import Session as SessionRow
 from app.db.models import User
+from app.db.session import database_unavailable
 from app.schemas.auth import LoginRequest, MeResponse, TokenResponse
 from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
 from app.security import tickets
@@ -135,6 +143,11 @@ _ERROR_DESCRIPTIONS: Final[dict[int, str]] = {
         f"The login limit of {LOGIN_LIMIT[0]} requests per "
         f"{int(LOGIN_LIMIT[1].total_seconds())} seconds per client address is exhausted. "
         "`Retry-After` carries the number of seconds to wait."
+    ),
+    503: (
+        "The relational store is unavailable: PostgreSQL could not be reached for the "
+        "account or session read or write. The request may be retried once PostgreSQL "
+        "answers again."
     ),
 }
 
@@ -197,6 +210,29 @@ def _invalid_credentials() -> AppError:
     )
 
 
+def _database_outage(error: Exception, *, operation: str) -> AppError | None:
+    """Return the ``503 storage_unavailable`` refusal for a PostgreSQL connectivity failure.
+
+    The single place these routes classify a store failure, so both handlers answer an
+    unreachable PostgreSQL the way :func:`app.api.deps._store_outage` and
+    :func:`app.api.routes_agent._database_outage` do: the classification and the fixed
+    sentence are :func:`app.db.session.database_unavailable`'s, and every other error — an
+    :class:`~app.schemas.common.AppError` the handler already chose, or an ordinary defect —
+    returns ``None`` so the caller re-raises it unchanged. The warning names the operation and
+    the exception class only: a driver's message can carry the target, and the DSN holds the
+    password (plan 0.14.1, 0.14.2).
+    """
+    unavailable = database_unavailable(error)
+    if unavailable is None:
+        return None
+    logger.warning(
+        "%s could not reach PostgreSQL (%s); answering storage_unavailable",
+        operation,
+        type(error).__name__,
+    )
+    return unavailable
+
+
 def _refresh_refused(reason: str, *, session_id: int | None = None) -> AppError:
     """Log why a refresh was refused and return the one answer the caller gets.
 
@@ -206,7 +242,12 @@ def _refresh_refused(reason: str, *, session_id: int | None = None) -> AppError:
     to an operator as the theft signal plan 0.7.2's rotation provides. The secret, the
     cookie value and the hash are never logged (plan 0.14.2).
     """
-    logger.info("refresh refused: reason=%s session_id=%s", reason, session_id)
+    logger.info(
+        "refresh refused: reason=%s session_id=%s",
+        reason,
+        session_id,
+        extra={"reason": reason, "session_id": session_id},
+    )
     return AppError(
         code=ErrorCode.unauthorized,
         message=_INVALID_SESSION_MESSAGE,
@@ -342,7 +383,7 @@ def _cookie_session_id(raw_cookie: str) -> int | None:
     response_model=TokenResponse,
     status_code=200,
     summary="Sign in and open a dashboard session",
-    responses=_error_responses(401, 422, 429),
+    responses=_error_responses(401, 422, 429, 503),
 )
 async def login(
     payload: LoginRequest,
@@ -361,33 +402,46 @@ async def login(
     before the access token is minted, so a token is never issued for a session that
     failed to persist.
 
+    An unreachable PostgreSQL answers ``503 storage_unavailable`` in the uniform envelope
+    rather than escaping as ``500 internal_error``: a lookup, session insert or commit that
+    cannot reach the store is classified through :func:`_database_outage`, the same answer
+    :func:`app.api.deps.get_current_user` gives every other dashboard route (plan 0.3.3,
+    0.14.1). The refusal this handler chose (``401`` for bad credentials) and every
+    non-connectivity error pass through untouched.
+
     The password verification and the new session's digest both run in the default thread
     pool, so a login spends its argon2id work without holding the event loop every other
     request and socket shares (plan 0.14.1).
     """
     now = _utcnow()
-    user = await _lookup_user(session, payload.email)
-    if user is None:
-        # Spend the argon2id work a real account would before refusing, so the response
-        # time does not tell the caller that the address is unknown.
-        await asyncio.to_thread(verify_password, payload.password, _ABSENT_ACCOUNT_DIGEST)
-        raise _invalid_credentials()
-    if not await asyncio.to_thread(verify_password, payload.password, user.password_hash):
-        raise _invalid_credentials()
-    # Checked after the password so that a deactivated account costs what a wrong
-    # password costs and answers identically.
-    if not user.is_active:
-        raise _invalid_credentials()
+    try:
+        user = await _lookup_user(session, payload.email)
+        if user is None:
+            # Spend the argon2id work a real account would before refusing, so the response
+            # time does not tell the caller that the address is unknown.
+            await asyncio.to_thread(verify_password, payload.password, _ABSENT_ACCOUNT_DIGEST)
+            raise _invalid_credentials()
+        if not await asyncio.to_thread(verify_password, payload.password, user.password_hash):
+            raise _invalid_credentials()
+        # Checked after the password so that a deactivated account costs what a wrong
+        # password costs and answers identically.
+        if not user.is_active:
+            raise _invalid_credentials()
 
-    session_row, secret = await _issue_session(
-        session,
-        user=user,
-        user_agent=_user_agent(request),
-        ip=_client_ip(request),
-        now=now,
-    )
-    user.last_login_at = now
-    await session.commit()
+        session_row, secret = await _issue_session(
+            session,
+            user=user,
+            user_agent=_user_agent(request),
+            ip=_client_ip(request),
+            now=now,
+        )
+        user.last_login_at = now
+        await session.commit()
+    except Exception as error:
+        unavailable = _database_outage(error, operation="dashboard login")
+        if unavailable is None:
+            raise
+        raise unavailable from error
 
     access_token, expires_in = create_access_token(user.id, user.role)
     _set_refresh_cookie(response, session_row.id, secret)
@@ -399,7 +453,7 @@ async def login(
     response_model=TokenResponse,
     status_code=200,
     summary="Rotate the refresh session and mint a new access token",
-    responses=_error_responses(401),
+    responses=_error_responses(401, 503),
 )
 async def refresh(
     request: Request,
@@ -423,6 +477,11 @@ async def refresh(
     theft signal plan 0.7.2's design provides, logged with the session id and the reason a
     cookie was refused.
 
+    An unreachable PostgreSQL answers ``503 storage_unavailable`` for the session read, the
+    guarded claim, the successor insert or the commit, classified the way :func:`login`
+    classifies it, so a rotation during an outage reports the store rather than an internal
+    defect (plan 0.3.3, 0.14.1); a refusal this route chose passes through untouched.
+
     The secret is verified against the stored digest and the successor's digest is minted
     in the default thread pool, so the argon2id work a rotation costs never holds the event
     loop (plan 0.14.1).
@@ -434,49 +493,56 @@ async def refresh(
     # session id it returns is the only part of the cookie that may be logged.
     session_id, secret = parse_refresh_cookie(raw_cookie)
 
-    found = (
-        await session.execute(
-            select(SessionRow, User)
-            .join(User, User.id == SessionRow.user_id)
-            .where(SessionRow.id == session_id)
-        )
-    ).first()
-    if found is None:
-        raise _refresh_refused("unknown session", session_id=session_id)
-    session_row: SessionRow = found[0]
-    user: User = found[1]
-
     now = _utcnow()
-    if session_row.revoked_at is not None:
-        raise _refresh_refused("revoked session", session_id=session_id)
-    if _as_utc(session_row.expires_at) <= now:
-        raise _refresh_refused("expired session", session_id=session_id)
-    if not await asyncio.to_thread(verify_password, secret, session_row.refresh_hash):
-        raise _refresh_refused("cookie does not match", session_id=session_id)
-    if not user.is_active:
-        raise _refresh_refused("deactivated account", session_id=session_id)
+    try:
+        found = (
+            await session.execute(
+                select(SessionRow, User)
+                .join(User, User.id == SessionRow.user_id)
+                .where(SessionRow.id == session_id)
+            )
+        ).first()
+        if found is None:
+            raise _refresh_refused("unknown session", session_id=session_id)
+        session_row: SessionRow = found[0]
+        user: User = found[1]
 
-    # The row read above is a snapshot, so two requests presenting one cookie can both find
-    # ``revoked_at`` null. The guarded claim is what decides between them: under READ
-    # COMMITTED the loser waits on the winner's row lock, re-checks the predicate once the
-    # winner commits, matches nothing and is refused before a successor is minted.
-    claimed = await session.execute(
-        update(SessionRow)
-        .where(SessionRow.id == session_id, SessionRow.revoked_at.is_(None))
-        .values(revoked_at=now)
-        .returning(SessionRow.id)
-    )
-    if claimed.scalar_one_or_none() is None:
-        raise _refresh_refused("replayed session", session_id=session_id)
+        if session_row.revoked_at is not None:
+            raise _refresh_refused("revoked session", session_id=session_id)
+        if _as_utc(session_row.expires_at) <= now:
+            raise _refresh_refused("expired session", session_id=session_id)
+        if not await asyncio.to_thread(verify_password, secret, session_row.refresh_hash):
+            raise _refresh_refused("cookie does not match", session_id=session_id)
+        if not user.is_active:
+            raise _refresh_refused("deactivated account", session_id=session_id)
 
-    rotated, rotated_secret = await _issue_session(
-        session,
-        user=user,
-        user_agent=session_row.user_agent,
-        ip=session_row.ip,
-        now=now,
-    )
-    await session.commit()
+        # The row read above is a snapshot, so two requests presenting one cookie can both
+        # find ``revoked_at`` null. The guarded claim is what decides between them: under
+        # READ COMMITTED the loser waits on the winner's row lock, re-checks the predicate
+        # once the winner commits, matches nothing and is refused before a successor is
+        # minted.
+        claimed = await session.execute(
+            update(SessionRow)
+            .where(SessionRow.id == session_id, SessionRow.revoked_at.is_(None))
+            .values(revoked_at=now)
+            .returning(SessionRow.id)
+        )
+        if claimed.scalar_one_or_none() is None:
+            raise _refresh_refused("replayed session", session_id=session_id)
+
+        rotated, rotated_secret = await _issue_session(
+            session,
+            user=user,
+            user_agent=session_row.user_agent,
+            ip=session_row.ip,
+            now=now,
+        )
+        await session.commit()
+    except Exception as error:
+        unavailable = _database_outage(error, operation="dashboard refresh")
+        if unavailable is None:
+            raise
+        raise unavailable from error
 
     access_token, expires_in = create_access_token(user.id, user.role)
     _set_refresh_cookie(response, rotated.id, rotated_secret)

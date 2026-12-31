@@ -62,10 +62,10 @@ class _Database:
 
 @pytest.fixture(autouse=True)
 def _fresh_discovery_state() -> Iterator[None]:
-    """Forget the per-host port cache between tests, as a fresh process would."""
-    discovery._ports_by_host.clear()
+    """Forget the per-host detection cache between tests, as a fresh process would."""
+    discovery._detections_by_host.clear()
     yield
-    discovery._ports_by_host.clear()
+    discovery._detections_by_host.clear()
 
 
 @pytest.fixture
@@ -596,7 +596,9 @@ async def test_list_services_is_empty_for_a_host_with_no_services(database: _Dat
     assert await discovery.list_services(database.session, host_id=database.host.id) == []
 
 
-async def test_list_services_reports_status_last_check_and_ports(database: _Database) -> None:
+async def test_list_services_reports_status_last_check_process_and_ports(
+    database: _Database,
+) -> None:
     await _report(database, _sim_inventory(), now=NOW)
 
     listed = await discovery.list_services(database.session, host_id=database.host.id)
@@ -607,13 +609,34 @@ async def test_list_services_reports_status_last_check_and_ports(database: _Data
     assert nginx.service.status == "ok"
     assert nginx.last_check == NOW
     assert nginx.service.ports == [80]
+    assert nginx.service.process == "nginx"
     assert nginx.service.unit is None
     assert nginx.service.display_name == "nginx"
     assert redis.service.ports == [6379]
+    assert redis.service.process == "redis-server"
     assert redis.service.display_name == "Redis"
 
     filtered = await discovery.list_services(database.session, signature="redis")
     assert [item.service.signature for item in filtered] == ["redis"]
+
+
+async def test_list_services_reports_no_process_for_a_service_the_host_did_not_name(
+    database: _Database,
+) -> None:
+    """A detection the host named no process for reads ``process: null``, not an empty string."""
+    await _report(
+        database,
+        _inventory(ports=[_port(80, None)]),
+        [_signal("mysql", ports=(3306,))],
+        now=NOW,
+    )
+
+    listed = await discovery.list_services(database.session, host_id=database.host.id)
+
+    assert [(item.service.signature, item.service.process) for item in listed] == [
+        ("mysql", None),
+        ("nginx", None),
+    ]
 
 
 async def test_list_services_reads_one_event_per_service_in_two_statements(
@@ -810,6 +833,48 @@ async def test_health_history_returns_transitions_oldest_first_within_the_window
     assert [event.status for event in capped] == ["ok"]
 
 
+async def test_health_history_caps_every_read_at_its_default_page(
+    database: _Database,
+) -> None:
+    """No read is uncapped: ``limit`` defaults to the 500-row page and ``None`` is refused."""
+    await _report(database, _sim_inventory(), now=NOW)
+    await _report(database, _sim_inventory(redis=False), now=NOW + timedelta(seconds=30))
+    redis = next(
+        service for service in await _services(database.session) if service.signature == "redis"
+    )
+    seeded = discovery.HEALTH_HISTORY_DEFAULT_LIMIT + 50
+    await database.session.execute(
+        sa.insert(ServiceHealthEvent),
+        [
+            {
+                "service_id": redis.id,
+                "status": "ok" if index % 2 == 0 else "down",
+                "created_at": NOW + timedelta(seconds=index + 31),
+            }
+            for index in range(seeded)
+        ],
+    )
+    await database.session.commit()
+    oldest_first = [NOW, NOW + timedelta(seconds=30)] + [
+        NOW + timedelta(seconds=offset + 31) for offset in range(seeded)
+    ]
+
+    page = await discovery.health_history(database.session, redis.id)
+
+    assert discovery.HEALTH_HISTORY_DEFAULT_LIMIT == 500
+    assert [event.created_at for event in page] == oldest_first[
+        : discovery.HEALTH_HISTORY_DEFAULT_LIMIT
+    ]
+
+    wider = await discovery.health_history(
+        database.session, redis.id, limit=discovery.MAX_LIST_LIMIT
+    )
+    assert [event.created_at for event in wider] == oldest_first
+
+    with pytest.raises(TypeError):
+        await discovery.health_history(database.session, redis.id, limit=None)
+
+
 async def test_health_history_refuses_a_naive_bound_and_an_inverted_window(
     database: _Database,
 ) -> None:
@@ -829,9 +894,10 @@ async def test_health_history_refuses_a_naive_bound_and_an_inverted_window(
     assert inverted.value.code is ErrorCode.invalid_range
 
 
-async def test_forget_host_drops_the_remembered_ports(database: _Database) -> None:
+async def test_forget_host_drops_the_remembered_ports_and_process(database: _Database) -> None:
     await _report(database, _sim_inventory(), now=NOW)
     discovery.forget_host(database.host.id)
 
     listed = await discovery.list_services(database.session, host_id=database.host.id)
     assert [item.service.ports for item in listed] == [[], []]
+    assert [item.service.process for item in listed] == [None, None]

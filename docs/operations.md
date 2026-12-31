@@ -310,9 +310,14 @@ and keeps`) is not in the dump either — a restore is a restart.
    until `PATCH /api/v1/hosts/{id}` with `disabled: false`.
 2. Write the plaintext into the host's `/etc/fleetview/agent.token` (mode `0600`) with
    whatever host-side tooling owns that file, and restart the agent
-   (`systemctl restart fleetview-agent`). In the composed stack each simulated host copies
-   its token from `/seed/<host-name>.token` in the `seed-data` volume at boot, so a
-   re-issued token has to be written there before the host starts.
+   (`systemctl restart fleetview-agent`). In the composed stack a simulated host installs
+   its token from `/seed/<host-name>.token` in the `seed-data` volume, which is read-only
+   inside the container, so a token re-issued for a simulated host is minted and written
+   there in one run by the CLI in the `seed` service — the service that mounts the
+   volume — instead of by step 1:
+   `python -m app.cli rotate-token sim-host-a --seed-dir /seed`. Restart the host's
+   container afterwards to install it; `### Rotate an agent token` carries both commands
+   in full.
 3. Until the host presents the new token, its requests answer `401`; five consecutive
    failures revoke the row again (`revoked_at` set, host marked `auth_failed`).
 
@@ -322,7 +327,7 @@ Each playbook names what an operator sees, what the control plane does meanwhile
 to do. The signals are the same in any deployment: `GET /healthz` for readiness,
 `GET /api/v1/system/health` for a signed-in caller, the dashboard's screens, the rows in
 PostgreSQL and the backend's JSON log lines. No failure is silent: every background job's
-failure — the eight scheduled loops and the notification dispatcher —
+failure — the nine scheduled loops and the notification dispatcher —
 is reported in `GET /api/v1/system/health`, every delivery failure is recorded in
 `notification_deliveries`, every store failure has its own health detail, and an
 unreachable store, host or daemon reads differently on the dashboard.
@@ -337,15 +342,19 @@ because the user row the authentication dependency reads lives in PostgreSQL too
 agent ingest routes (`POST /api/v1/agent/reports`, `POST /api/v1/agent/logs`) answer the
 same `503` so the agent keeps its report or batch and retries, and the dashboard shows
 those failures. The two unauthenticated auth routes (`POST /api/v1/auth/login`,
-`POST /api/v1/auth/refresh`) carry no authentication dependency to classify their lookups
-and answer `500` with code `internal_error`.
+`POST /api/v1/auth/refresh`) answer the same `503` with code `storage_unavailable`: each
+classifies an unreachable store around its own lookups and session write, so a store outage
+leaves every route with the same answer and no route answers `500 internal_error` for it.
 
 **What the control plane does meanwhile.** A backend that starts with PostgreSQL
-unreachable stays up so the readiness probe can say why: it skips the notification workers
-and the uptime reconciliation and starts the scheduler, whose database-backed jobs record a
-`last_error` when a tick fails. No report is ingested, so no alert is evaluated and no
-availability interval changes; agents receive errors and spool their reports (64 MB per
-host, oldest dropped first) while retrying with backoff.
+unreachable stays up so the readiness probe can say why: it skips only the startup uptime
+reconciliation, starts the notification workers regardless — the dispatcher touches no store
+until it has a delivery to attempt, so it delivers on its own once PostgreSQL answers and
+never needs a restart — and starts the scheduler, whose database-backed jobs record a
+`last_error` when a tick fails and clear it on the first tick that succeeds. No report is
+ingested, so no alert is evaluated and no availability interval changes; agents receive
+errors and spool their reports (64 MB per host, oldest dropped first) while retrying with
+backoff.
 
 **Action.**
 1. Check the store: `docker compose -f deploy/compose/docker-compose.yml --env-file .env ps
@@ -356,9 +365,10 @@ host, oldest dropped first) while retrying with backoff.
 3. If the volume is lost, follow `## Backups and restore`. A restore taken after the
    outage began loses everything written since the dump.
 4. When PostgreSQL answers again, the backend's connection pool reconnects without a
-   restart. If the container was replaced, restart the backend so the startup pass runs
-   again — uptime reconciliation, notification workers, InfluxDB bootstrap:
-   `docker compose ... restart backend`.
+   restart, the `uptime_closer` and notification workers recover on their own, and every
+   job's `last_error` clears on its next successful tick. If the container was replaced,
+   restart the backend so the startup pass runs again — InfluxDB bootstrap and the startup
+   uptime reconciliation: `docker compose ... restart backend`.
 5. Agents flush their spool oldest-first. A retried report is a duplicate on
    `(host_id, sequence)`: it is not re-evaluated — so a retry cannot advance a breach count
    twice — and its samples are still written at their original `collected_at`.
@@ -519,17 +529,20 @@ deliveries are marked `failed` with `shutdown`, so an operator sees what was not
 **Symptoms.** `GET /api/v1/system/health` reports `workers.ok: false` with `detail`
 naming the failing jobs (for example `failing jobs: retention`), and each failing job's
 `last_error` carries the failure text with credentials already redacted and cut at 300
-characters; `GET /healthz` reports the same `workers` component. The backend log carries a
+characters; `GET /healthz` reports the same `workers` `ok` and `detail` with an empty
+`jobs` list, so a failing job is still named in the unauthenticated probe's detail while
+no job's error text leaves the process without a token. The backend log carries a
 `Background job <name> failed: ...` line for each failing tick.
 
 **How a job behaves.** A failing tick never stops its loop: the error is recorded, the
 loop sleeps until its next tick and retries, and the next successful tick clears
 `last_error` and moves `last_run_at`. One job cannot delay or cancel another. Each of the
-eight scheduled loops runs its first tick immediately at startup.
+nine scheduled loops runs its first tick immediately at startup.
 
 The `notifications` row is one of the jobs with no tick of its own: it is the
 notification dispatcher, whose per-channel workers `app.services.notifications.start()`
-owns and which the backend starts at startup only when PostgreSQL answered. Its
+owns and which the backend starts at startup whether or not PostgreSQL answered, because
+the dispatcher's per-channel loops retry their queue reads until the store returns. Its
 `last_error` is the dispatcher's detail sentence naming every problem found, and its
 `last_run_at` is the most recent failure time — `null` until the dispatcher has failed —
 because a queue consumer has no tick to stamp. The other two are the ingest stages
@@ -548,6 +561,7 @@ minutes after it and `null` once it has passed.
 | `influx_tasks` | 10 min | Bucket or rollup-task bootstrap failed; storage is reported degraded (`influx.detail: "storage_unavailable"`) rather than the job failing. Fix InfluxDB. |
 | `agent_channels` | 10 s | Dead control channels are not being reaped. Fix the cause named in `last_error`. |
 | `housekeeping` | 1 min | Expired stream tickets are not purged and idle terminal sessions are not closed. Fix the cause named in `last_error`. |
+| `uptime_closer` | 1 min | Orphaned open availability intervals are not being repaired, so a status change whose report was lost can count availability wrongly until the next restart. The next 60 s tick retries it; fix the cause named in `last_error`. |
 | `ingest_evaluation` | Inside each accepted report (no tick) | Alert evaluation is failing inside its savepoint: breach counts do not advance and alerts on the reports in hand do not fire, while ingest still answers `202`. The burst is in `job_runs` (`job='ingest_evaluation'`) and the log carries one `ERROR` record per minute naming the job. Fix the cause named in `last_error`; the entry clears three minutes after the last failure. |
 | `ingest_discovery` | Inside each accepted report (no tick) | Service discovery is failing inside its savepoint: the discovered-service inventory and health history stop updating for the reports whose discovery failed, while ingest still answers `202`. The burst is in `job_runs` (`job='ingest_discovery'`) and the log carries one `ERROR` record per minute naming the job. Fix the cause named in `last_error`; the entry clears three minutes after the last failure. |
 | `notifications` | Queue consumer, continuous | The notification dispatcher is degraded: an enabled channel has no running worker (the dispatcher was never started or its task ended), a channel's circuit breaker is open after five consecutive failures, or a delivery failed. `last_error` names which. Read the failed rows in `notification_deliveries`, fix the cause — usually the SMTP relay or the Slack webhook — and restart the backend if a channel's worker is not running. |
@@ -613,10 +627,10 @@ closes every session by design, and the agent's orphaned-PTY reaper closes any s
 whose pings have stopped within 30 s, so no shell is left behind. A host or agent restart
 closes the browser socket and the terminal reports that the host restarted instead of
 pretending to be connected. A session is closed after 15 minutes without a frame
-(`PTY_IDLE_TIMEOUT_SECONDS = 900`), at its hard maximum of 8 hours
-(`PTY_MAX_SESSION_SECONDS = 28800`), and by the housekeeping tick when it finds it idle;
-at most two sessions may be open per host, and a third is refused with `conflict` and
-`details.max_sessions = 2`.
+(`PTY_IDLE_TIMEOUT_SECONDS = 900`), at its hard maximum — 8 hours by default
+(`FLEETVIEW_PTY_MAX_SESSION_SECONDS`, an integer from 60 to 604800) — and by the
+housekeeping tick when it finds it idle; at most two sessions may be open per host, and a
+third is refused with `conflict` and `details.max_sessions = 2`.
 
 **Action.** Open a new session. The `host_actions` audit row records the actor, host,
 action, result, arguments summary and duration of the closed session; the session's
@@ -633,6 +647,7 @@ unusable one instead of failing at first use: `FLEETVIEW_JWT_SECRET` and
 `FLEETVIEW_DATABASE_URL` must be a `postgresql+asyncpg://` URL; `FLEETVIEW_SMTP_FROM` is
 required whenever `FLEETVIEW_SMTP_HOST` is set; an unparsable `FLEETVIEW_INFLUX_URL` or
 `FLEETVIEW_PUBLIC_URL`, a `FLEETVIEW_LOG_RETENTION_DAYS` outside 1–3650, a
+`FLEETVIEW_PTY_MAX_SESSION_SECONDS` outside 60–604800, a
 `FLEETVIEW_SLACK_WEBHOOK_URL` that is neither `https` nor a loopback or private-network
 `http` URL, and one bootstrap-administrator variable set without its pair are refused the
 same way. Error messages name the variable and never echo a secret value.
@@ -735,6 +750,26 @@ stack up and reproducing the acceptance suite are in
 3. The old token stops working at the next request. A host left presenting it answers
    `401`, and five consecutive rejections revoke the token again and mark the host
    `auth_failed`.
+
+**A simulated host.** In the composed stack a simulated host installs its token from
+`/seed/<host-name>.token` in the `seed-data` volume, which is mounted read-only inside the
+container, so a rotation there replaces steps 1 and 2 with one CLI run in the `seed`
+service — the service that mounts the volume — and a restart of the host's container:
+
+```bash
+docker compose -f deploy/compose/docker-compose.yml --env-file .env \
+  run --rm --entrypoint python seed \
+  -m app.cli rotate-token sim-host-a --seed-dir /seed
+docker compose -f deploy/compose/docker-compose.yml --env-file .env restart sim-host-a
+```
+
+`rotate-token` mints the new token, rewrites the host's `host_tokens` row and writes
+`/seed/sim-host-a.token` in the one run, and the restarted host installs the newer seed
+copy. A plaintext written into the container's `/etc/fleetview/agent.token` instead of
+the seed file also survives a restart: `deploy/simhost/entrypoint.sh` keeps an installed
+token file unless the seed copy is newer than it. A later `make seed` re-issues the token
+whenever the seed file no longer verifies against the stored digest, rewriting the row and
+the seed file together; restart the host's container to pick that value up.
 
 **Check.** `GET $API/api/v1/hosts` shows the host back `up`; `### A host is degraded or
 down` covers a host that stays `auth_failed`.
@@ -968,8 +1003,9 @@ model, and horizontal scale-out is out of scope (`## Out-of-scope limitations`).
 
 Every value below is a fixed limit, not a tuning knob. Raising one is a code change with a
 test, not a configuration key — the exceptions are the keys the product publishes for the
-operator: `FLEETVIEW_LOG_RETENTION_DAYS` (`## Retention windows`), the channel endpoints
-and their credentials in the environment (`## Secrets and exposure`), and the alert
+operator: `FLEETVIEW_LOG_RETENTION_DAYS` (`## Retention windows`),
+`FLEETVIEW_PTY_MAX_SESSION_SECONDS` (the terminal row below), the channel endpoints and
+their credentials in the environment (`## Secrets and exposure`), and the alert
 thresholds, breach counts and targets through the rule API.
 
 | Limit | Value | Where it is enforced |
@@ -983,11 +1019,12 @@ thresholds, breach counts and targets through the rule API.
 | Ingest dedupe window | 64 newest sequences per host, at most 1,000 hosts, process-local | `backend/app/services/ingest.py` |
 | Dashboard stream | 50 topics per connection; a 1,000-envelope queue per subscriber; overflow drops the oldest and sends `stream.lagged` | `backend/app/services/realtime.py` |
 | Agent channel stream queue | 256 frames per open stream, oldest dropped beyond that | `backend/app/agent_hub/registry.py` |
-| Terminal session | 2 concurrent sessions per host; 15-minute idle timeout; 8-hour hard maximum; orphaned PTY reaped 30 s after pings stop; geometry 20–500 columns × 5–200 rows | `backend/app/services/actions.py` |
+| Terminal session | 2 concurrent sessions per host; 15-minute idle timeout; hard maximum 8 hours by default, configurable through `FLEETVIEW_PTY_MAX_SESSION_SECONDS` (60–604800 s); orphaned PTY reaped 30 s after pings stop; geometry 20–500 columns × 5–200 rows | `backend/app/services/actions.py` |
 | Log tail stream | 500 ms batching window, at most 200 lines per frame | `backend/app/services/logs.py` |
 | Notification delivery | a 100-job queue per channel; 3 attempts; 10 s per attempt; backoff 1 s / 2 s / 4 s; circuit breaker 5 failures for 60 s; Slack posts serialised | `backend/app/services/notifications.py` |
 | List pages | `GET /api/v1/alerts` returns at most 2,000 rows; `GET /api/v1/logs` clamps the page size to 1–500 and pages with `cursor` | `backend/app/services/alerting.py`, `backend/app/services/logs.py` |
 | Retention | the windows in `## Retention windows` | bucket configuration, `backend/app/workers/retention.py` |
+| Topology inventory cache | one trimmed projection per host for at most 1,000 hosts, process-local: the interface addresses, the exposed TCP listening ports, the established connections and the log-source sizes only — the reported processes, units, containers and the rest of the inventory block are dropped at ingest; the address-parse memo holds at most 8,192 entries | `backend/app/services/topology.py` |
 
 ### Rate limits
 
@@ -1004,6 +1041,11 @@ limit (`### One backend process`).
   shorter `FLEETVIEW_LOG_RETENTION_DAYS` or more disk.
 - **Metric history** is bounded by the bucket retentions in `## Retention windows`, which
   is also the furthest any chart or availability reconciliation can read.
+- **The topology snapshot** is memory-only and process-local: the inventory cache behind it
+  holds one trimmed projection per host and grows with hosts × the agent's per-host
+  reporting caps (2,048 connections, 1,024 listening ports); the 1,024 processes, 512 units
+  and 256 containers per host the graph never reads are dropped at ingest, so the cache does
+  not follow the whole inventory block.
 - **No quota rejects a host or a rule.** Nothing caps the number of host records, alert
   rules or log sources; capacity is a sizing question, checked against the table above and
   the 200-host target, not an enforced limit.

@@ -590,10 +590,10 @@ describe('AlertsPage: the default mount', () => {
     expect(screen.getByText(PAGE_INTRO)).toBeInTheDocument();
 
     const tablist = screen.getByRole('tablist', { name: 'Alert views' });
-    expect(within(tablist).getByRole('tab', { name: 'Active' })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
+    const activeTab = within(tablist).getByRole('tab', { name: 'Active' });
+    expect(activeTab).toHaveAttribute('aria-selected', 'true');
+    // `aria-selected` is the tab list's single state: no tab carries `aria-current`.
+    expect(activeTab.hasAttribute('aria-current')).toBe(false);
     expect(within(tablist).getByRole('tab', { name: 'Rules' })).toHaveAttribute(
       'aria-selected',
       'false',
@@ -602,7 +602,23 @@ describe('AlertsPage: the default mount', () => {
       'aria-selected',
       'false',
     );
-    expect(screen.getByRole('heading', { level: 2, name: ACTIVE_CARD_TITLE })).toBeInTheDocument();
+
+    // The tab list and the view body are one tab/panel pair (finding CR2-F03):
+    // every view tab points `aria-controls` at the panel's id, the panel names
+    // the selected tab, and the Active card renders inside the panel.
+    const panel = screen.getByRole('tabpanel');
+    expect(panel.id).not.toBe('');
+    for (const name of ['Rules', 'Active', 'History']) {
+      expect(within(tablist).getByRole('tab', { name })).toHaveAttribute(
+        'aria-controls',
+        panel.id,
+      );
+      expect(within(tablist).getByRole('tab', { name }).hasAttribute('aria-current')).toBe(false);
+    }
+    expect(panel).toHaveAttribute('aria-labelledby', activeTab.id);
+    expect(
+      within(panel).getByRole('heading', { level: 2, name: ACTIVE_CARD_TITLE }),
+    ).toBeInTheDocument();
 
     // The queue is the first read, and it carries no `state` parameter: the API
     // matches `state` exactly and has no "open" value (plan 0.7.3), so the
@@ -728,6 +744,12 @@ describe('AlertsPage: the view switch', () => {
     expect(
       await screen.findByRole('heading', { level: 2, name: RULES_CARD_TITLE }),
     ).toBeInTheDocument();
+    // The one view panel now names the Rules tab, which points back at it.
+    const panel = screen.getByRole('tabpanel');
+    const rulesTab = screen.getByRole('tab', { name: 'Rules' });
+    expect(rulesTab).toHaveAttribute('aria-selected', 'true');
+    expect(rulesTab).toHaveAttribute('aria-controls', panel.id);
+    expect(panel).toHaveAttribute('aria-labelledby', rulesTab.id);
     const rules = within(await findRuleTable());
     expect(rules.getByText('CPU total > 90 %')).toBeInTheDocument();
     // The Rules view reads the rule query alone: the instance queue is untouched.

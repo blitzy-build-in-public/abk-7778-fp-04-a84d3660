@@ -9,9 +9,11 @@
   ``FLEETVIEW_BOOTSTRAP_ADMIN_*``, the three simulated hosts with their agent
   tokens, the four default alert rules plus the system-owned host-down rule the
   liveness sweep opens, one service check, one deployment target
-  and the two log sources per host, and the two seed-volume files per host the
-  simulated hosts read their identity from. The compose seed job runs it on every
-  ``make up``, so it is idempotent: a row that already exists is left untouched.
+  and the two log sources per host, and the three seed-volume files per host the
+  simulated hosts render their identity from: the host id, the agent token and the
+  control-plane row ids of that host's own log sources and deployment target. The
+  compose seed job runs it on every ``make up``, so it is idempotent: a row that
+  already exists is left untouched.
 * ``create-user`` creates one local dashboard account.
 * ``rotate-token`` replaces one host's agent token, prints the plaintext once and,
   given ``--seed-dir``, rewrites that host's token file in the seed volume.
@@ -108,13 +110,18 @@ logger = logging.getLogger(__name__)
 ASGI_APP: Final[str] = "app.main:app"
 
 # Where the compose file mounts the seed volume (deploy/compose/docker-compose.yml). One
-# file per host name: `<seed_dir>/<host>.host_id` and `<seed_dir>/<host>.token`.
+# file per host name and role: `<seed_dir>/<host>.host_id`, `<seed_dir>/<host>.token` and
+# `<seed_dir>/<host>.ids`, the last naming the control-plane rows of that host's own log
+# sources and deployment target.
 DEFAULT_SEED_DIR: Final[str] = "/seed"
 _HOST_ID_FILE_SUFFIX: Final[str] = ".host_id"
 _AGENT_CREDENTIAL_SUFFIX: Final[str] = ".token"
-# The credential file is private to its owner; the host id file is not a secret.
+_HOST_ROW_IDS_FILE_SUFFIX: Final[str] = ".ids"
+# The credential file is private to its owner; the host id and row-id files name rows rather
+# than grant access, so they are world-readable.
 _HOST_ID_FILE_MODE: Final[int] = 0o644
 _AGENT_CREDENTIAL_MODE: Final[int] = 0o600
+_HOST_ROW_IDS_FILE_MODE: Final[int] = 0o644
 
 # The three hosts the composed stack runs (plan 0.4.1, 0.10.1). fixtures/
 # topology-expected.json matches host nodes by name and never states ULID ids, so these
@@ -598,6 +605,18 @@ def _write_seed_file(path: Path, content: str, mode: int) -> None:
         raise
 
 
+def _read_seed_file(path: Path) -> str | None:
+    """Return the whole text of one seed-volume file, or ``None`` when it cannot be read.
+
+    A missing or undecodable file is treated as absent: the caller then writes the content
+    it holds, which is the repair a partially written volume needs.
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def _read_seed_value(path: Path) -> str | None:
     """Return the single value a seed-volume file holds, or ``None`` when unusable.
 
@@ -606,9 +625,8 @@ def _read_seed_value(path: Path) -> str | None:
     trailing newline is stripped, so a token written with one compares equal to the
     same token read back.
     """
-    try:
-        content = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+    content = _read_seed_file(path)
+    if content is None:
         return None
     value = content.rstrip("\r\n")
     if not value or "\n" in value or "\r" in value:
@@ -824,8 +842,8 @@ async def _seed_service_check(session: AsyncSession, host: Host, summary: _SeedS
     )
 
 
-async def _seed_deployment_target(session: AsyncSession, host: Host, summary: _SeedSummary) -> None:
-    """Create the host's default compose deployment target when none identical exists.
+async def _seed_deployment_target(session: AsyncSession, host: Host, summary: _SeedSummary) -> int:
+    """Ensure the host's default compose deployment target exists and return its row id.
 
     The simulated hosts have no systemd, so their deployment target takes the compose
     path (plan 0.4.3, 0.10.1): the fixture checkout at ``/srv/app`` tracks ``origin``'s
@@ -833,6 +851,12 @@ async def _seed_deployment_target(session: AsyncSession, host: Host, summary: _S
     ``/srv/app/docker-compose.yml``, the repository deploy/simhost/seed-repo.sh builds.
     The row is compared on host, repository path, remote, branch, service kind and
     service name, so a target an administrator edited is never duplicated or reverted.
+
+    The id is returned for both paths — the kept row's ``deployment_targets.id`` and the
+    identity id PostgreSQL assigns the inserted row once it is flushed — because it is the
+    id the host's agent names in a deploy request and the one
+    :func:`_host_row_ids_content` publishes into the seed volume. It cannot be restated by
+    the simulated host: any row created before the seed shifts the sequence.
     """
     target = DEFAULT_DEPLOYMENT_TARGET
     existing = await session.scalar(
@@ -847,27 +871,32 @@ async def _seed_deployment_target(session: AsyncSession, host: Host, summary: _S
     )
     if existing is not None:
         summary.targets_kept += 1
-        return
-    session.add(
-        DeploymentTarget(
-            host_id=host.id,
-            repo_path=target.repo_path,
-            remote=target.remote,
-            branch=target.branch,
-            service_kind=target.service_kind,
-            service_name=target.service_name,
-            compose_file=target.compose_file,
-        )
+        return existing
+    row = DeploymentTarget(
+        host_id=host.id,
+        repo_path=target.repo_path,
+        remote=target.remote,
+        branch=target.branch,
+        service_kind=target.service_kind,
+        service_name=target.service_name,
+        compose_file=target.compose_file,
     )
+    session.add(row)
+    # Flushed now so the row's identity id is known before the seed publishes it into the
+    # volume; the transaction still commits every row or none.
+    await session.flush()
     summary.targets_created += 1
     summary.notes.append(
         f"created the {target.service_kind} deployment target {target.repo_path} "
         f"({target.service_name}) for host {host.name}"
     )
+    return row.id
 
 
-async def _seed_log_sources(session: AsyncSession, host: Host, summary: _SeedSummary) -> None:
-    """Create the host's two log sources in the order the agent configuration names them.
+async def _seed_log_sources(
+    session: AsyncSession, host: Host, summary: _SeedSummary
+) -> dict[str, int]:
+    """Ensure the host's two log sources exist and return their row ids by source name.
 
     The rows are what the host's agent ships lines against: deploy/simhost/agent.yaml
     follows ``/var/log/fleetview/app.log`` and ``access.log`` under the one root
@@ -876,12 +905,16 @@ async def _seed_log_sources(session: AsyncSession, host: Host, summary: _SeedSum
 
     Each row is matched on ``(host_id, name)`` — the table's unique constraint — so a source
     an administrator repathed or disabled is kept exactly as it is, never duplicated and
-    never reverted. The rows are flushed one at a time so their identity ids follow the
-    configured order: ``app`` then ``access`` per host, hosts in
-    :data:`SIMULATED_HOST_NAMES` order, which is the ``log_sources.id`` numbering
-    deploy/simhost/entrypoint.sh renders into each agent's configuration (1..6 on a fresh
-    database). A change to that order must move both places together.
+    never reverted.
+
+    The ids are ``log_sources.id`` as PostgreSQL holds them for this host's own rows: the
+    kept row's id, or the identity id the inserted row receives when it is flushed. They are
+    published into the seed volume as ``<host-name>.ids`` by :func:`_host_row_ids_content`,
+    so each simulated host renders the rows that are its own whatever numbering the identity
+    sequences hand out — a row inserted before the seed shifts every id the seed's inserts
+    receive, which is why no numbering can be restated in the image.
     """
+    row_ids: dict[str, int] = {}
     for source in DEFAULT_LOG_SOURCES:
         existing = await session.scalar(
             select(LogSource.id).where(
@@ -891,21 +924,63 @@ async def _seed_log_sources(session: AsyncSession, host: Host, summary: _SeedSum
         )
         if existing is not None:
             summary.log_sources_kept += 1
+            row_ids[source.name] = existing
             continue
-        session.add(
-            LogSource(
-                host_id=host.id,
-                name=source.name,
-                path=source.path,
-                allowed_root=source.allowed_root,
-                enabled=source.enabled,
-            )
+        row = LogSource(
+            host_id=host.id,
+            name=source.name,
+            path=source.path,
+            allowed_root=source.allowed_root,
+            enabled=source.enabled,
         )
+        session.add(row)
         await session.flush()
+        row_ids[source.name] = row.id
         summary.log_sources_created += 1
         summary.notes.append(
             f"created the {source.name} log source {source.path} for host {host.name}"
         )
+    return row_ids
+
+
+def _host_row_ids_content(log_source_ids: dict[str, int], deployment_target_id: int) -> str:
+    """Render one host's control-plane row ids as the seed volume's ``<host>.ids`` file.
+
+    One ``key=value`` line per row, keys fixed by the agent configuration's placeholders:
+    ``log_source_<name>_id`` for each source in :data:`DEFAULT_LOG_SOURCES` order — so
+    ``log_source_app_id`` then ``log_source_access_id`` — and then
+    ``deployment_target_id``, with a trailing newline on every line.
+    deploy/simhost/entrypoint.sh parses exactly these keys as positive decimal integers and
+    refuses any other key, value or line.
+    """
+    lines = [
+        f"log_source_{source.name}_id={log_source_ids[source.name]}"
+        for source in DEFAULT_LOG_SOURCES
+    ]
+    lines.append(f"deployment_target_id={deployment_target_id}")
+    return "".join(f"{line}\n" for line in lines)
+
+
+def _queue_host_row_ids(
+    seed_dir: Path,
+    name: str,
+    log_source_ids: dict[str, int],
+    deployment_target_id: int,
+    writes: list[_SeedFile],
+) -> None:
+    """Queue this host's row-id file unless the volume already holds exactly that content.
+
+    Mirrors how :func:`_seed_host` writes the host id file only when it is missing or does
+    not match: a second seed run whose rows kept their ids leaves the file it already
+    published untouched, and a stale or truncated file — a volume restored beside a
+    reseeded database, say — is rewritten with the ids the database holds now, so the host
+    never renders rows that are not its own.
+    """
+    content = _host_row_ids_content(log_source_ids, deployment_target_id)
+    path = seed_dir / f"{name}{_HOST_ROW_IDS_FILE_SUFFIX}"
+    if _read_seed_file(path) == content:
+        return
+    writes.append(_SeedFile(path, content, _HOST_ROW_IDS_FILE_MODE))
 
 
 def _alert_rule_row(payload: AlertRuleCreate) -> AlertRule:
@@ -1013,14 +1088,17 @@ async def _seed_once(
 
     The summary and the seed-volume file list are filled in as the pass goes; nothing is
     written to the volume here, so a pass that fails leaves neither a row nor a file behind.
+    The row-id file is queued from the ids the pass's own rows carry in this transaction,
+    which is why its write waits for the commit like the token and host id files do.
     """
     async with db_session.session_scope() as session:
         await _seed_administrator(session, settings, summary)
         for name in SIMULATED_HOST_NAMES:
             host = await _seed_host(session, settings, name, seed_dir, summary, writes)
             await _seed_service_check(session, host, summary)
-            await _seed_deployment_target(session, host, summary)
-            await _seed_log_sources(session, host, summary)
+            deployment_target_id = await _seed_deployment_target(session, host, summary)
+            log_source_ids = await _seed_log_sources(session, host, summary)
+            _queue_host_row_ids(seed_dir, name, log_source_ids, deployment_target_id, writes)
         await _seed_alert_rules(session, summary)
 
 

@@ -9,7 +9,10 @@ the only reader of that table, and four properties of the schema drive all of it
 * **The parent is partitioned on ``ts``.** Every key is therefore ``(id, ts)`` —
   the parent's primary key — and ``id`` is not ordered across partitions. A page
   is always ordered ``ts DESC, id DESC`` and continues from the row comparison
-  ``(ts, id) < (:cursor_ts, :cursor_id)``, never from a bare ``id``.
+  ``(ts, id) < (:cursor_ts, :cursor_id)``, never from a bare ``id``. A page is
+  bounded in rows and in message bytes (:data:`MAX_PAGE_MESSAGE_BYTES`), and the
+  cursor names the last row returned so a page trimmed by that ceiling resumes
+  without a gap.
 * **``ts_search`` belongs to the database.** Migration ``0002`` installs the
   trigger that derives it from ``message``; this module never writes that column
   and never computes a tsvector. The full-text predicate is passed to PostgreSQL
@@ -56,8 +59,9 @@ or rewrites a line's timestamp to make it fit.
 Everything here is async, touches only the session it is handed plus module
 state, and logs no message content: a log line is the operator's data and may
 hold a credential, so it is stored and never repeated into the application log.
-Auditing a backfill read (``logs.read``) is the router's job through
-``app.services.audit.record`` (plan 0.4.3) and is deliberately not done here.
+Auditing a backfill read (``logs.read``) is ``app.services.actions.read_log_backfill``'s
+job — it opens the agent stream and writes the row through ``app.services.audit.record``
+(plan 0.4.3) — and is deliberately not done here.
 """
 
 from __future__ import annotations
@@ -88,6 +92,7 @@ from app.settings import get_settings
 __all__ = [
     "LEVELS",
     "MAX_MESSAGE_BYTES",
+    "MAX_PAGE_MESSAGE_BYTES",
     "PartitionGap",
     "drop_expired",
     "ensure_partition",
@@ -228,6 +233,16 @@ _LEADING_INSTANT_RE: Final[re.Pattern[str]] = re.compile(
 # The most bytes of a message the store keeps (plan 0.4.8, and the cap
 # `AgentLogLine.message` and `LogEntryRead.message` already enforce).
 MAX_MESSAGE_BYTES: Final[int] = 65_536
+
+# The most message text one page of :func:`search` may carry, in UTF-8 bytes.
+# A line is capped at `MAX_MESSAGE_BYTES` and a page at `_MAX_LIMIT` rows, so
+# without this ceiling a legal page could return 500 x 64 KiB — about 32 MB of
+# message text in one JSON body. An ordinary line of a few hundred bytes never
+# reaches it, so a 500-row page of them is unchanged; a page of near-cap lines
+# is cut short and the cursor resumes from the last row returned. JSON escaping
+# can expand a pathological line (one control character becomes six bytes), so
+# the ceiling bounds the message text rather than the serialized body exactly.
+MAX_PAGE_MESSAGE_BYTES: Final[int] = 4 * 1024 * 1024
 
 # Appended to a message that was longer than the cap, so a reader can see the
 # line was cut rather than wondering where the sentence went.
@@ -960,6 +975,12 @@ async def store(
             host_id,
             source_id,
             len(identifiers),
+            extra={
+                "host_id": host_id,
+                "source_id": source_id,
+                "prepared": len(prepared),
+                "identifiers": len(identifiers),
+            },
         )
     entries = [
         LogEntryRead(
@@ -980,6 +1001,11 @@ async def store(
         len(values),
         host_id,
         source_id,
+        extra={
+            "host_id": host_id,
+            "source_id": source_id,
+            "lines": len(values),
+        },
     )
     return len(values)
 
@@ -1028,6 +1054,11 @@ async def _insert_lines(
             host_id,
             source_id,
             getattr(exc, "orig", exc),
+            extra={
+                "host_id": host_id,
+                "source_id": source_id,
+                "lines": len(values),
+            },
         )
         _record_partition_gap(host_id, source_id, values)
         raise AppError(
@@ -1154,6 +1185,15 @@ async def search(
     boundary falls between two rows and never inside a group of equal
     timestamps. ``limit`` is clamped to 1-500 (plan 0.7.3).
 
+    A page is bounded in rows and in message bytes. ``limit`` names the rows the
+    database may return, and the page keeps the longest in-order prefix of them
+    whose messages total at most :data:`MAX_PAGE_MESSAGE_BYTES` UTF-8 bytes. The
+    first row is always kept, so a page always makes progress even if one
+    message were larger than the ceiling. An ordinary line of a few hundred
+    bytes never reaches the ceiling, so a 500-row page of them comes back whole;
+    a page of near-cap lines is cut short and the cursor continues from the last
+    row it kept.
+
     ``q`` is a free-text search: an empty or whitespace-only term skips the
     full-text predicate entirely, so ``GET /logs`` with no query lists recent
     lines rather than matching nothing. ``level``, ``host_id``, ``source_id`` and
@@ -1166,8 +1206,12 @@ async def search(
     ``invalid_cursor`` for anything this API did not issue; the page predicate is
     the row comparison ``(ts, id) < (cursor_ts, cursor_id)``, which is exactly
     "every row after the one the cursor names" under the ordering above.
-    ``next_cursor`` is produced only when a full page came back, so the last page
-    carries ``None``.
+    ``next_cursor`` is produced whenever rows may still follow the page the
+    caller received: when the database returned a full page of ``limit`` rows, or
+    when the byte ceiling trimmed rows out of the page the database returned. It
+    names the last row *returned* — the last row kept, not the last row fetched —
+    so a trimmed page resumes exactly where it stopped with no gap and no
+    duplicate. Only a page that returned every matching row carries ``None``.
 
     ``log_sources`` is outer joined to render the source's name. The join is on
     ``source_id`` and ``host_id``, and a line whose source row is gone still
@@ -1210,6 +1254,16 @@ async def search(
     statement = statement.order_by(LogEntry.ts.desc(), LogEntry.id.desc()).limit(page_size)
 
     rows = (await session.execute(statement)).all()
+    # Keep an in-order prefix whose message text fits the page ceiling, always
+    # keeping the first row so a page makes progress.
+    kept: list[Any] = []
+    page_message_bytes = 0
+    for row in rows:
+        message_bytes = len(row.message.encode("utf-8"))
+        if kept and page_message_bytes + message_bytes > MAX_PAGE_MESSAGE_BYTES:
+            break
+        page_message_bytes += message_bytes
+        kept.append(row)
     items = [
         LogEntryRead(
             id=row.id,
@@ -1219,11 +1273,16 @@ async def search(
             level=row.level,
             message=row.message,
         )
-        for row in rows
+        for row in kept
     ]
     next_cursor: str | None = None
-    if len(rows) == page_size:
-        last = rows[-1]
+    # A cursor follows whenever the caller has not seen every matching row: a full
+    # page of ``page_size`` rows may have more behind it, and a page the ceiling
+    # trimmed left rows of the fetched page behind it — whether or not the database
+    # returned a full page. Omitting the cursor on a trimmed page would drop those
+    # rows from the walk with no error to say so.
+    if len(rows) == page_size or len(kept) < len(rows):
+        last = kept[-1]
         next_cursor = encode_cursor(last.ts, last.id)
     return items, next_cursor
 

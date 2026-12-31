@@ -19,7 +19,8 @@ one subscription message's topic list — is declared here and re-exported by
 Two strings in this module are bearer credentials for a short life:
 ``TokenResponse.access_token`` (15 minutes, plan 0.3.2) and ``TicketResponse.ticket``
 (60 seconds, single use, bound to one socket surface). They are the only opaque
-values declared here, and both are documented as such. The refresh token is
+values declared here, both are documented as such, and both are excluded from
+their model's repr so a formatted body cannot print them. The refresh token is
 deliberately absent from every model — it travels in an ``HttpOnly`` cookie the
 auth route sets — and no field here can carry a signing secret, an agent token
 pepper or a notification endpoint (plan 0.4.7).
@@ -29,7 +30,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Final, Literal, Self
 
@@ -207,6 +208,10 @@ class TokenResponse(BaseModel):
     scheme of the ``Authorization`` header, and echoing it back would widen a
     published shape ``frontend/src/api/types.ts`` does not describe.
 
+    ``access_token`` is a bearer credential, so it is excluded from the model's
+    repr: a body formatted into a log line or a traceback does not print it, and
+    neither validation nor serialisation changes.
+
     The refresh token is deliberately not a field of this model: the auth route
     sets it as an ``HttpOnly`` cookie, so it never appears in a response body and
     cannot be read back by the SPA (plan 0.3.2, 0.4.5). ``extra="forbid"`` is what
@@ -215,7 +220,10 @@ class TokenResponse(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    access_token: str
+    # repr=False keeps the bearer token out of logs and tracebacks; it changes
+    # neither validation nor serialisation, and the field order the route dumps
+    # (`access_token`, `expires_in`) is unchanged.
+    access_token: str = Field(repr=False)
     expires_in: int
 
 
@@ -306,11 +314,19 @@ class TicketResponse(BaseModel):
     handshake and for no other surface, no other user and no other parameter set
     (plan 0.4.5). It leaves the process once, in this response body, and is never
     logged or echoed again. ``expires_at`` is when the store will refuse it.
+
+    ``ticket`` is the same kind of bearer credential as :class:`TokenResponse`'s
+    ``access_token``, so it is excluded from the model's repr as well: a body
+    formatted into a log line or a traceback does not print it, and neither
+    validation nor serialisation changes.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    ticket: str
+    # repr=False keeps the single-use ticket out of logs and tracebacks; it
+    # changes neither validation nor serialisation, and the response still
+    # carries the ticket because the caller has no other way to read it.
+    ticket: str = Field(repr=False)
     expires_at: UtcDatetime
 
 
@@ -321,7 +337,10 @@ class StreamEnvelope(BaseModel):
     "data": {...}}``. ``app.services.realtime`` builds it and the stream route
     writes it to every subscribed connection; ``seq`` is per connection and
     monotonic, so a gap in it is the dropped-frame signal the client surfaces as a
-    refetch.
+    refetch. ``ts`` is the publishing instant as a UTC ISO-8601 string ending in
+    ``Z`` — the spelling the plan's 0.4.5 example shows, and the one every other
+    API timestamp uses — carrying the value's own precision, so a whole second has
+    no fractional part and a microsecond-bearing instant keeps it.
 
     ``type`` is a plain ``str`` rather than a ``Literal`` over the eight types the
     plan names today — ``host.status``, ``host.metric_summary``, ``alert.state``,
@@ -350,14 +369,18 @@ class StreamEnvelope(BaseModel):
 
     @field_serializer("ts")
     def _serialise_ts(self, value: datetime) -> str:
-        """Write ``ts`` as its ISO-8601 spelling in both dump modes.
+        """Write ``ts`` as the UTC ``Z``-suffixed ISO-8601 spelling in both dump modes.
 
         The envelope goes straight onto a socket, so ``model_dump()`` has to be
-        JSON-encodable without a second conversion: serialising the timestamp here
-        produces the same offset-bearing string in Python and JSON mode, which is
-        what the browser parses.
+        JSON-encodable without a second conversion, and the text has to match the
+        rest of the API: the plan's 0.4.5 example writes ``ts`` as
+        ``2026-05-04T10:15:30Z``, and every REST model emits its UTC instants
+        through pydantic's JSON mode in that same ``Z`` form. ``isoformat()`` alone
+        would spell a UTC instant ``+00:00`` instead. ``UtcDatetime`` has already
+        normalised any offset to UTC on the way in, and the value keeps whatever
+        sub-second precision it carries.
         """
-        return value.isoformat()
+        return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 class SubscribeMessage(BaseModel):

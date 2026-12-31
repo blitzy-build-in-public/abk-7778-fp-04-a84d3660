@@ -3,10 +3,12 @@
 The module is one half of the contract the agent's ``agent/internal/channel/frames.go``
 implements: the closed operation vocabulary (plan 0.4.3), the frame builders and the
 envelope parser. These tests pin the parts of that contract the terminal data plane and
-the on-demand probe depend on — ``pty.input``, ``pty.resize``, ``pty.close`` and
-``stream.close`` travelling as stream-bound requests, ``probe.run`` as a one-shot
-request, the size bound measured in UTF-8 bytes, and the ignore-unknown-envelope-keys
-policy shared with the agent's decoder.
+the on-demand probe depend on — ``pty.input``, ``pty.resize``, ``pty.pause``,
+``pty.resume`` and ``pty.close`` travelling as stream-bound requests, ``stream.keepalive``
+on every open stream, ``probe.run`` as a
+one-shot request, the closed vocabulary carrying no generic close operation, the size
+bound measured in UTF-8 bytes, and the ignore-unknown-envelope-keys policy shared with
+the agent's decoder.
 """
 
 from __future__ import annotations
@@ -30,14 +32,17 @@ from app.agent_hub.protocol import (
     OP_PTY_CLOSE,
     OP_PTY_INPUT,
     OP_PTY_OPEN,
+    OP_PTY_PAUSE,
     OP_PTY_RESIZE,
-    OP_STREAM_CLOSE,
+    OP_PTY_RESUME,
+    OP_STREAM_KEEPALIVE,
     OUTBOUND_TYPES,
     PONG_TIMEOUT,
     REQUEST_OPS,
     SEQ_TRACKER_MAX_STREAMS,
     SERVER_PING_INTERVAL,
     STREAM_CONTROL_OPS,
+    STREAM_KEEPALIVE_INTERVAL,
     STREAM_OPS,
     SUPPORTED_OPS,
     ConnectionLike,
@@ -54,8 +59,8 @@ from app.agent_hub.protocol import (
 )
 from app.schemas.common import AppError, ErrorCode
 
-# The sixteen operations the two halves of the wire contract share. The agent's
-# frames_test.go lists the same sixteen names, so renaming one breaks both suites.
+# The operations the two halves of the wire contract share. The agent's
+# frames_test.go lists the same names, so renaming one breaks both suites.
 EXPECTED_SUPPORTED_OPS = frozenset(
     {
         "docker.list",
@@ -68,12 +73,14 @@ EXPECTED_SUPPORTED_OPS = frozenset(
         "pty.open",
         "pty.input",
         "pty.resize",
+        "pty.pause",
+        "pty.resume",
         "pty.close",
+        "stream.keepalive",
         "deploy.run",
         "deploy.rollback",
         "logs.read",
         "probe.run",
-        "stream.close",
     }
 )
 
@@ -91,8 +98,10 @@ SENTINEL = "frame-contents-must-never-be-echoed"
         pytest.param(
             OP_PTY_RESIZE, {"cols": 120, "rows": 40}, {"cols": 120, "rows": 40}, id="pty.resize"
         ),
+        pytest.param(OP_PTY_PAUSE, None, {}, id="pty.pause"),
+        pytest.param(OP_PTY_RESUME, None, {}, id="pty.resume"),
         pytest.param(OP_PTY_CLOSE, None, {}, id="pty.close"),
-        pytest.param(OP_STREAM_CLOSE, None, {}, id="stream.close"),
+        pytest.param(OP_STREAM_KEEPALIVE, None, {}, id="stream.keepalive"),
     ],
 )
 def test_stream_control_frame_builds_a_request_bound_to_the_open_stream(
@@ -120,7 +129,7 @@ def test_stream_control_frame_honours_a_supplied_request_id() -> None:
     assert frame.id == "req-1"
 
 
-@pytest.mark.parametrize("op", [OP_PTY_INPUT, OP_PTY_RESIZE, OP_PTY_CLOSE])
+@pytest.mark.parametrize("op", sorted(STREAM_CONTROL_OPS))
 def test_request_frame_refuses_the_stream_control_ops(op: str) -> None:
     with pytest.raises(AppError) as excinfo:
         request_frame(op, {"data": "ls\n"})
@@ -129,7 +138,7 @@ def test_request_frame_refuses_the_stream_control_ops(op: str) -> None:
     assert op in excinfo.value.message
 
 
-@pytest.mark.parametrize("op", [OP_PTY_INPUT, OP_PTY_RESIZE, OP_PTY_CLOSE])
+@pytest.mark.parametrize("op", sorted(STREAM_CONTROL_OPS))
 def test_stream_open_frame_refuses_the_stream_control_ops(op: str) -> None:
     with pytest.raises(AppError) as excinfo:
         stream_open_frame(op, {"data": "ls\n"})
@@ -177,6 +186,21 @@ def test_stream_control_frame_refuses_a_payload_that_carries_an_op_key() -> None
     assert excinfo.value.message == "payload must not carry an op key"
 
 
+def test_stream_keepalive_interval_leaves_room_for_two_lost_keepalives() -> None:
+    """The heartbeat paces well inside the agent's 30-second orphan reaper (plan 0.4.5).
+
+    Two keepalives may be lost and the stream still stays alive, while a control plane
+    that has restarted and stopped sending them lets the reaper end the stream inside its
+    30 seconds.
+    """
+    assert OP_STREAM_KEEPALIVE == "stream.keepalive"
+    assert OP_STREAM_KEEPALIVE in SUPPORTED_OPS
+    assert OP_STREAM_KEEPALIVE in STREAM_CONTROL_OPS
+    assert STREAM_KEEPALIVE_INTERVAL == 10.0
+    assert STREAM_KEEPALIVE_INTERVAL * 2 < 30.0
+    assert STREAM_KEEPALIVE_INTERVAL < 30.0
+
+
 def test_probe_run_builds_a_one_shot_request() -> None:
     frame = request_frame(OP_PROBE_RUN, {"service_id": "svc-1"})
 
@@ -189,8 +213,8 @@ def test_probe_run_builds_a_one_shot_request() -> None:
     assert frame.payload == {"op": "probe.run", "service_id": "svc-1"}
 
 
-def test_supported_ops_is_the_sixteen_op_vocabulary_in_three_disjoint_classes() -> None:
-    assert len(SUPPORTED_OPS) == 16
+def test_supported_ops_is_the_closed_vocabulary_in_three_disjoint_classes() -> None:
+    assert len(SUPPORTED_OPS) == len(EXPECTED_SUPPORTED_OPS)
     assert SUPPORTED_OPS == EXPECTED_SUPPORTED_OPS
     assert SUPPORTED_OPS == STREAM_OPS | REQUEST_OPS | STREAM_CONTROL_OPS
     assert STREAM_OPS.isdisjoint(REQUEST_OPS)
@@ -198,10 +222,26 @@ def test_supported_ops_is_the_sixteen_op_vocabulary_in_three_disjoint_classes() 
     assert REQUEST_OPS.isdisjoint(STREAM_CONTROL_OPS)
 
 
+def test_the_vocabulary_carries_no_generic_close_operation() -> None:
+    """Plan 0.4.3 enumerates the host action surface; ``stream.close`` is not on it.
+
+    A terminal closes with ``pty.close`` and any other stream ends at the agent's
+    30-second orphan reaper once its keepalives stop, so neither the allowlist nor the
+    stream-control builder accepts a generic close.
+    """
+    assert "stream.close" not in SUPPORTED_OPS
+    assert "stream.close" not in STREAM_CONTROL_OPS
+    with pytest.raises(AppError) as excinfo:
+        stream_control_frame("stream.close", STREAM_ID)
+
+    assert excinfo.value.code is ErrorCode.agent_error
+    assert "unsupported operation" in excinfo.value.message
+
+
 def test_every_op_constant_in_the_module_is_a_supported_op() -> None:
     constants = {name: value for name, value in vars(protocol).items() if name.startswith("OP_")}
 
-    assert len(constants) == 16
+    assert len(constants) == len(SUPPORTED_OPS)
     assert frozenset(constants.values()) == SUPPORTED_OPS
 
 

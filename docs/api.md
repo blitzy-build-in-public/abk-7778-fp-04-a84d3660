@@ -104,14 +104,17 @@ currently `GET /api/v1/logs`:
 page, and must be passed back verbatim.
 
 `HealthComponent` is one dependency's reachability, reported separately by
-`GET /api/v1/system/health` and by `GET /healthz`:
+`GET /api/v1/system/health` and by `GET /healthz` — both compose the report in
+`app.services.health`, so the two surfaces cannot disagree:
 
 ```json
 {"ok": true, "detail": null}
 ```
 
 `detail` is a short operator-facing text (`"connection refused"`, `"storage_unavailable"`,
-`"3 connected"`) and never a DSN, URL or credential.
+`"3 connected"`) and never a DSN, URL or credential. The one difference between the two
+surfaces is the `workers.jobs` list, which only the authenticated
+`GET /api/v1/system/health` publishes.
 
 ### Rate limits
 
@@ -162,10 +165,12 @@ the terminal session.
 | `GET /api/v1/hosts/{id}/log-sources` | List configured log sources | — | `[{id, name, path, allowed_root, enabled, last_seen_size}]` | viewer+ |
 | `POST /api/v1/hosts/{id}/log-sources` | Add a log source (pushed to the agent) | `{name, path, allowed_root}` | `{source}` | admin |
 | `PATCH /api/v1/hosts/{id}/log-sources/{sid}` | Enable, disable or repath a source | `{enabled?, path?}` | `{source}` | admin |
+| `POST /api/v1/hosts/{id}/log-sources/{sid}/read` | Operator-initiated backfill of one enabled source through the host's agent — `logs.read`, additive to plan 0.7.3's table (§0.4.3, §0.7.5); one `host_actions` `logs.read` row | `{from_offset?, limit_lines?}` — a body may be omitted | `{source_id, lines: [{seq, ts, level, message}], count, dropped}` | operator+ |
 | `GET /api/v1/hosts/{id}/service-checks` | List administrator-defined health checks | — | `[{id, kind, target, port, path, interval_seconds}]` | viewer+ |
 | `POST /api/v1/hosts/{id}/service-checks` | Add a check (pushed to the agent) | `{kind, target, port?, path?, interval_seconds}` | `{check}` | admin |
 | `PATCH /api/v1/hosts/{id}/service-checks/{cid}` | Edit a check | partial of the create shape | `{check}` | admin |
 | `DELETE /api/v1/hosts/{id}/service-checks/{cid}` | Remove a check | — | `204` | admin |
+| `POST /api/v1/hosts/{id}/probe` | Run the host's configured health checks now — `probe.run`, additive to plan 0.7.3's table (§0.4.3, §0.7.5); no `host_actions` row | `{check_ids?: [int]}` — absent or empty runs every configured check; a body may be omitted | `{host_id, results: [{name, status, latency_ms, detail}]}` | operator+ |
 | `WS /api/v1/logs/tail` | Live log tail; ticket from `POST /api/v1/stream/tickets` with `resource=logs` | `?host_id=&source_id=&ticket=` | `{type:"log", lines: []}` batches | operator+ |
 | `GET /api/v1/alert-rules` | Rules with their per-host overrides | — | `[{rule, overrides}]` | viewer+ |
 | `POST /api/v1/alert-rules` | Create a rule | `{name, metric, comparison, threshold, unit, target?, consecutive_breaches, severity, channels, channel_config?: {recipients: []}, repeat_interval_seconds?}` — `target` is required when `comparison=absent`, and `channel_config.recipients` when `channels` contains `email` | `{rule}` | admin |
@@ -176,7 +181,7 @@ the terminal session.
 | `POST /api/v1/alerts/{id}/resolve` | Resolve an instance manually | `{note?}` | `{instance}` | operator+ |
 | `POST /api/v1/alerts/{id}/silence` | Silence an instance until a timestamp | `{until, reason}` | `{instance}` | operator+ |
 | `GET /api/v1/services` | Discovered services | `?host_id=&signature=` | `[{service, status, last_check}]` | viewer+ |
-| `GET /api/v1/services/{id}/health` | A service's health-transition history | `?from=&to=` | `{events: []}` | viewer+ |
+| `GET /api/v1/services/{id}/health` | A service's health-transition history, oldest first, one bounded page | `?from=&to=&limit=` | `{events: []}` | viewer+ |
 | `GET /api/v1/topology` | Topology snapshot | `?include_external=` | `{nodes: [], links: [], generated_at, stale}` | viewer+ |
 | `GET /api/v1/hosts/{id}/deployment-targets` | Deployment targets | — | `[{id, repo_path, remote, branch, service_kind, service_name, compose_file}]` | viewer+ |
 | `POST /api/v1/hosts/{id}/deployment-targets` | Add a deployment target | target fields (`repo_path`, `remote`, `branch`, `service_kind`, `service_name`, `compose_file?`) | `{target}` | admin |
@@ -273,7 +278,7 @@ accepted again once the host is re-enabled.
 |---|---|---|
 | `database` | `HealthComponent` | PostgreSQL reachability (`app.db.session.check_database`) |
 | `influx` | `HealthComponent` | Time-series reachability; `ok=false` with `detail="storage_unavailable"` when the store is unreachable or a bucket or rollup task could not be ensured |
-| `agent_channels` | `HealthComponent` | Control-channel registry; `detail` may carry a count such as `"3 connected"` |
+| `agent_channels` | `HealthComponent` | Control-channel registry; `detail` carries a count such as `"3 connected"`, and `ok` is `false` with `detail` `"<n> connected; channel sweep failed"` when the registry's last `agent_channels` sweep job failed |
 | `workers` | `WorkersHealth` | The background jobs — see below |
 | `static_bundle` | `HealthComponent` | Whether the built dashboard bundle was found at the path the backend serves it from (`backend/app/static_bundle.py`) — see [Member provenance](#member-provenance) |
 
@@ -281,14 +286,18 @@ accepted again once the host is re-enabled.
 `HealthComponent & { jobs: WorkerStatus[] }`) is a `HealthComponent` whose `ok` is `false`
 whenever any job's `last_error` is set, plus `jobs: WorkerStatus[]` — see
 [Member provenance](#member-provenance). Each `WorkerStatus` is `{job, last_run_at,
-last_error}`: `job` is the job name — the eight scheduled loops `liveness`, `evaluation`,
+last_error}`: `job` is the job name — the nine scheduled loops `liveness`, `evaluation`,
 `topology`, `log_partitions`, `retention`, `influx_tasks`, `agent_channels`,
-`housekeeping`, the two ingest stages `ingest_evaluation` and `ingest_discovery` that run
-inside each accepted report rather than on a tick, and `notifications` for the
-continuous notification dispatcher that `app.workers.scheduler.status()` publishes
-beside them from `app.services.notifications.health()`. For a loop, `last_run_at` is its
-last successful tick and `last_error` its last failure text with credentials already
-redacted. For an
+`housekeeping`, `uptime_closer`, the two ingest stages `ingest_evaluation` and
+`ingest_discovery` that run inside each accepted report rather than on a tick, and
+`notifications` for the continuous notification dispatcher that
+`app.workers.scheduler.status()` publishes beside them from
+`app.services.notifications.health()`. `GET /healthz` — the unauthenticated readiness
+probe — carries the same `workers` component with `jobs` always `[]`: `ok` and `detail`
+are computed from the full list, so a failing job still turns `workers.ok` `false` with
+its name in `detail`, while no job's `last_error` leaves the process without a token.
+For a loop, `last_run_at` is its last successful tick and `last_error` its last failure
+text with credentials already redacted. For an
 ingest stage, `last_run_at` is the last report that stage completed and `last_error` is
 the redacted, 300-character-bounded text of its last savepoint failure, published for
 three minutes after that failure and `null` once that window has passed — a failure
@@ -413,6 +422,22 @@ An administrator-defined check (`GET /api/v1/hosts/{id}/service-checks`, `{check
 write endpoints) is `{id, kind, target, port, path, interval_seconds}` with `kind` one of
 `tcp`, `http`, `process`.
 
+`POST /api/v1/hosts/{id}/log-sources/{sid}/read` answers `LogBackfillResponse`
+(`app.schemas.logs.LogBackfillResponse`) — `{source_id, lines, count, dropped}` — one
+window the host's agent read through `logs.read` (plan 0.4.3, §0.7.5). The body is
+`LogBackfillRequest` (`{from_offset?, limit_lines?}`): `from_offset` defaults to 0, and
+`limit_lines` is clamped to `app.services.actions.LOG_BACKFILL_MAX_LINES` (2,000), the
+agent's own ceiling, with an absent or `null` value leaving that ceiling to bound the
+window. Each line (`LogBackfillLine`) is `{seq, ts, level, message}`: the agent tailer's
+per-source ordinal, the read instant, its level parse and the line text capped at 65,536
+characters. `count` is `len(lines)` and `dropped` counts frames the stream's bounded queue
+discarded. The lines are returned to the caller and never inserted into `log_entries` —
+the table has no dedupe key. The source must belong to the host and be enabled (else `404
+not_found` with a `denied` audit row); an offline host answers `503 agent_offline`, an
+agent stream error `502 agent_error` carrying the agent's code, and a stream that outlives
+`app.services.actions.LOG_BACKFILL_TIMEOUT` (30 s) or a malformed line frame `502
+agent_error`; every outcome records one `host_actions` `logs.read` row.
+
 `WS /api/v1/logs/tail` pushes `{type: "log", lines: LogEntry[], dropped?}` batches and
 `{type: "end", reason}` when the source is removed or the client closes. `dropped` is the
 "N lines dropped" notice for frames coalesced under backpressure.
@@ -533,6 +558,7 @@ is written when the breach count promotes it to
 | `last_seen_at` | `UtcDatetime` | Latest report that still saw the service |
 | `status` | `ok` \| `degraded` \| `down` \| `unknown` | Read from the service's latest `services_health_events` row — see [Member provenance](#member-provenance) |
 | `ports` | integer[] | The listening sockets the agent reported for the service; not a stored column — see [Member provenance](#member-provenance) |
+| `process` | string \| null | The process name the catalogue match resolved to — the report's process table first, else the owner of its listening socket, `null` when the host named neither; not a stored column — see [Member provenance](#member-provenance) |
 
 `status` is repeated at the `ServiceWithStatus` level from the service's latest health
 event, and `last_check` is that event's `created_at` (`null` before the first probe).
@@ -543,6 +569,30 @@ one event. `latency_ms` is whole milliseconds (`integer | null`, `null` when the
 could not complete), the unit the agent's probe publishes and
 `services_health_events.latency_ms` stores; `detail` is the probe's short text and never
 carries a credential or a URL.
+
+The history read is bounded like every other list: `limit` defaults to
+`app.services.discovery.HEALTH_HISTORY_DEFAULT_LIMIT` (500) and the query parameter
+confines it to 1–2,000 (`app.services.discovery.MAX_LIST_LIMIT`), so `?limit=0`,
+`?limit=2001` or a non-integer answers `422 validation_error`. Events are ordered oldest
+first, so a window holding more transitions than the page answers its oldest `limit` rows
+— the window is not a row bound on its own, because a service that flaps writes a
+transition per probe.
+
+`POST /api/v1/hosts/{id}/probe` runs the host's configured health checks now and answers
+`ServiceProbeResponse` (`app.schemas.services.ServiceProbeResponse`) — `{host_id,
+results}`. The body is `ServiceProbeRequest` (`{check_ids?}`): an absent or empty list asks
+for every check the host is configured with, each id is a `service_checks.id` of that host,
+and a body may be omitted. Each result (`ServiceProbeResult`, TS `ServiceProbeResult`) is
+`{name, status, latency_ms, detail}` in the order the agent ran the checks, `status` one
+of `ok`, `degraded` or `down`. The probe is `probe.run` on the host's control channel
+(plan 0.4.3, §0.7.5) — additive to plan 0.7.3's endpoint table, which names no probe route
+— and writes no `host_actions` row ("no per-probe audit row", plan 0.4.3). An id that is
+not one of this host's checks answers `404 not_found` before any frame is sent, an offline
+host `503 agent_offline`, an agent refusal or malformed answer `502 agent_error`, and a
+caller past the host-action limit `429 rate_limited`. The agent matches named ids against
+the checks its last `config.sync` pushed, so a host whose agent has never been synced from
+the control plane still refuses a named id with `502 agent_error` (`invalid_payload`) while
+an unnamed probe runs whatever checks that agent holds.
 
 ### Topology
 
@@ -768,7 +818,7 @@ stated below (`IncidentRead.host_name` with its computed `host` mirror).
 | 7 | `SlaReportResponse.window` | required closed `SlaWindow` `{from, to}` of `UtcDatetime` | `app.schemas.reports.SlaWindow` · TS `SlaWindow` | Echoes the window exactly as the server resolved it, so a relative request is answered with concrete instants the client can display and re-request; a report that named no window is rejected rather than serialised as an empty object |
 | 8 | `SlaReportResponse.target` | number, default `99.9` | `app.schemas.reports.SlaReportResponse` · TS `SlaReportResponse` | Echoes the `target` the request named (the endpoint's own query parameter); `hosts_below_target` and each host row's `meets_target` are judged against it |
 | 9 | `TopologyResponse.stale` | boolean, default `false` | `app.schemas.topology.TopologyResponse` · TS `TopologySnapshot` | True when the 30-second refresh (`backend/app/workers/topology_worker.py`) failed and the previous in-memory snapshot is being served, so the screen says so instead of showing an empty fleet. Distinct from `TopologyNode.stale`, which marks one host that stopped reporting |
-| 10 | `WorkersHealth.jobs` | `WorkerStatus[]`, default `[]`; each `{job, last_run_at, last_error}` | `app.schemas.system.WorkersHealth` · TS `WorkersHealth` | Every background job's last outcome — the eight scheduled loops, the two ingest stages (`ingest_evaluation`, `ingest_discovery`) and the `notifications` dispatcher job (`backend/app/workers/scheduler.py`) — so every job's failure is visible in `GET /api/v1/system/health`. `workers.ok` is `false` whenever any job's `last_error` is set. For `notifications`, `last_error` is the dispatcher's detail sentence when its report is not `ok` and `last_run_at` is its most recent failure time; for an ingest stage it is the redacted text of its last savepoint failure, published for three minutes after that failure. The field is `job` on the wire; `name` is accepted as a validation alias |
+| 10 | `WorkersHealth.jobs` | `WorkerStatus[]`, default `[]`; each `{job, last_run_at, last_error}` | `app.schemas.system.WorkersHealth` · TS `WorkersHealth` | Every background job's last outcome — the nine scheduled loops (`liveness`, `evaluation`, `topology`, `log_partitions`, `retention`, `influx_tasks`, `agent_channels`, `housekeeping`, `uptime_closer`), the two ingest stages (`ingest_evaluation`, `ingest_discovery`) and the `notifications` dispatcher job (`backend/app/workers/scheduler.py`) — so every job's failure is visible in `GET /api/v1/system/health`. The unauthenticated `GET /healthz` publishes the same component with `jobs: []`: its `ok` and `detail` still name a failing job, but no job's `last_error` is sent without a token. `workers.ok` is `false` whenever any job's `last_error` is set. For `notifications`, `last_error` is the dispatcher's detail sentence when its report is not `ok` and `last_run_at` is its most recent failure time; for an ingest stage it is the redacted text of its last savepoint failure, published for three minutes after that failure. The field is `job` on the wire; `name` is accepted as a validation alias |
 | 11 | `HostSummary.labels` | `Record<string, string>` | TS `HostSummary` · `models.py` `HostLabel` (`host_labels`) | `host_labels`, the only home for host labels (`backend/app/db/models.py`). The host scope selector, the label chips and the `?label=` filter all read this one table |
 | 12 | `HostSummary.agent_version` | `string \| null` | TS `HostSummary` · `models.py` `Host.agent_version` | `hosts.agent_version` (`backend/app/db/models.py`), reported in every agent report (`backend/app/schemas/agent.py`). Shows the agent build each host runs |
 | 13 | `DeploymentTarget.compose_file` | `string \| null` | TS `DeploymentTarget` · `models.py` `DeploymentTarget.compose_file` | `deployment_targets.compose_file` (`backend/app/db/models.py`). The file the compose restart argv names: `docker compose -f <compose_file> up -d --no-deps <service>` (`agent/internal/channel/deploy.go`). `DeploymentTargetCreateRequest.compose_file` is optional |
@@ -786,6 +836,7 @@ stated below (`IncidentRead.host_name` with its computed `host` mirror).
 | 25 | `HostSummary.token_revoked_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.revoked_at` (`backend/app/db/models.py`). The instant the host's token was revoked, `null` while it is live — creation and rotation both leave it `null` (`backend/app/api/routes_hosts.py`) — so the Settings screen can show the token's "revoked" value (`frontend/src/features/settings/HostTokensPanel.tsx`); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
 | 26 | `SlaHostReport.incident_downtime_seconds` and `SlaFleetReport.incident_downtime_seconds` | number, default `0.0` | `app.schemas.reports.SlaHostReport`, `app.schemas.reports.SlaFleetReport` · backend-only: no dashboard type carries it | The contractual `downtime_seconds` stays interval-derived from `host_status_events` (`backend/app/services/uptime.py`), and a host down with a silenced or absent alert still counts its downtime. This member carries the alert-instance-derived figure beside it (`backend/app/services/sla.py`): per host, the seconds each counted, overlapping instance covers inside the window (`started_at` to `resolved_at` or the window end, clipped at both ends); on the fleet row, the sum of the per-host figures. Backend-only — the dashboard type is not changed and the screen keeps rendering `downtime_seconds` |
 | 27 | `LogSourceRead.allowed_root` | required `string` | `app.schemas.hosts.LogSourceRead` · TS `LogSource` | `log_sources.allowed_root` (`backend/app/db/models.py`). The root `app.security.allowlist.validate_log_path` confines `path` to and the agent re-checks before opening a file; echoed on the wire because the dashboard's edit form shows the root a source is saved against. Not a secret — the create request body carries the same value — and no response member is derived from it |
+| 28 | `ServiceRead.process` | `string \| null`, default `null` | `app.schemas.services.ServiceRead` · backend-only: no dashboard type carries it | The process name `backend/app/services/discovery.py` resolved for the service — the report's process table first, else the owner of its listening socket (`backend/app/schemas/agent.py`) — reported on the read path because §0.10.2 row 5's observable names it ("nginx and redis both listed with signature, process name, listening ports and `ok`"); not a stored column, because the running process is the evidence and a stored copy would outlive it (`backend/app/db/models.py` carries no process column). `null` when the host named neither — a service matched only by a systemd unit or an agent signal |
 
 ### Notes on individual members
 
@@ -798,7 +849,11 @@ stated below (`IncidentRead.host_name` with its computed `host` mirror).
   of the service's latest health event, so the nested and outer values cannot disagree.
 - **`WorkersHealth.jobs`.** `GET /api/v1/system/health` must build `workers` as a
   `WorkersHealth` — a bare `HealthComponent` is rejected by `HealthReport`, which is how
-  the jobs list is kept from being dropped. `WorkerStatus.last_error` is the last failure
+  the jobs list is kept from being dropped. The list is published by that authenticated
+  route alone: the unauthenticated `GET /healthz` sends `jobs: []`, because `last_error`
+  is exception text that can name the DSN's host and port, a table or partition, or a
+  filesystem path (§0.4.1, §0.4.7); its `ok` and `detail` are still computed from the
+  full list. `WorkerStatus.last_error` is the last failure
   text after the settings redaction filter, so a worker that failed against a
   credential-bearing URL shows the reason and never the credential. The `notifications`
   job is composed in `app.workers.scheduler.status()` from
@@ -866,12 +921,15 @@ dashboard declares in `frontend/src/api/queries.ts`; every other dashboard type 
 | `containers.ContainerPort`, `containers.ContainerRead`, `containers.ContainerActionRequest`, `containers.ContainerActionResponse` | `ContainerPort`, `Container`, `ContainerAction`, `ContainerActionResponse` |
 | `containers.ImagePullRequest`, `containers.ImagePullFrame`, `containers.ContainerLogFrame` | the `{reference}` pull body (`queries.ts`), `ImagePullFrame`, `ContainerLogFrame` |
 | `logs.LogEntryRead`, `logs.LogSearchResponse`, `logs.LogTailFrame` | `LogEntry`, `LogSearchResponse`, `LogTailFrame` |
+| `logs.LogBackfillRequest`, `logs.LogBackfillLine`, `logs.LogBackfillResponse` | none yet: the backfill route's models, which no dashboard screen declares a type for |
 | `alerts.ChannelConfig`, `alerts.AlertRuleCreate`, `alerts.AlertRuleUpdate`, `alerts.AlertRuleRead` | `ChannelConfig`, `AlertRuleCreateRequest`, `AlertRuleUpdateRequest`, `AlertRule` |
 | `alerts.AlertRuleResponse`, `alerts.AlertRuleWithOverrides` | `AlertRuleResponse`, `AlertRuleWithOverrides` |
 | `alerts.AlertRuleOverridePut`, `alerts.AlertRuleOverrideRead`, `alerts.AlertRuleOverrideResponse` | `AlertRuleOverridePutRequest`, `AlertRuleOverride`, `AlertRuleOverrideResponse` |
 | `alerts.AlertInstanceRead`, `alerts.AlertInstanceResponse`, `alerts.AlertWithContext` | `AlertInstance`, `AlertInstanceResponse`, `AlertWithContext` |
 | `alerts.AlertAckRequest`, `alerts.AlertResolveRequest`, `alerts.AlertSilenceRequest` | `AlertAckRequest`, `AlertResolveRequest`, `AlertSilenceRequest` |
 | `services.ServiceRead`, `services.ServiceWithStatus`, `services.ServiceHealthResponse` | `Service`, `ServiceWithStatus`, `ServiceHealthResponse` |
+| `services.ServiceProbeRequest` | none: the dashboard's probe call sends no body, so no dashboard type consumes the request model |
+| `services.ServiceProbeResponse` | `ProbeResponse` |
 | `services.ServiceHealthEventRead`, `services.ServiceProbeResult` | `ServiceHealthEvent`, `ServiceProbeResult` |
 | `topology.TopologyResponse`, `topology.TopologyNode`, `topology.TopologyLink` | `TopologySnapshot`, `TopologyNode`, `TopologyLink` |
 | `deployments.DeploymentTargetCreate`, `deployments.DeploymentTargetRead` | `DeploymentTargetCreateRequest`, `DeploymentTarget` |
@@ -908,7 +966,7 @@ Heartbeats and close codes are fixed per surface:
 |---|---|---|---|---|---|
 | `/api/v1/agent/channel` | WSS, agent-initiated, `Authorization: Bearer <agent_token>` + `X-Fleetview-Host-Id` | `hello`, `ping`, `response`, `stream.data`, `stream.end`, `stream.error` | `request`, `stream.open`, `stream.ack`, `config.sync`, `pong` | Server pings at the WebSocket protocol level every 20 s and closes the socket when the agent has not answered within 10 s; at the application layer the agent's `ping` is answered with `pong` | `1001` on backend shutdown (agent reconnects with backoff), `1008` on auth failure (agent stops and logs, no retry storm), `1011` on protocol error |
 | `/api/v1/stream` | WSS, dashboard, `?ticket=` | `subscribe`, `unsubscribe`, `ping` | Envelope below | Server ping 25 s (the ASGI server's protocol-level ping; the writer's 25 s wait is a wake-up cadence and sends no frame of its own) | `1000` on user logout, `1012` on backend restart (client reconnects and resubscribes), `4401` on a missing, expired or already-used ticket, `4403` when the ticket was minted for another user |
-| `/api/v1/terminals/{session_id}` | WSS, dashboard | `input`, `resize`, `pause`, `resume`, `close` | `data`, `exit`, `closed` | uvicorn's protocol-level ping every 20 s; the agent reaps a PTY after 30 s without frames | `1000` on normal exit, `1001` when the host or agent restarts, `4408` on session expiry, `4401` on an invalid or used ticket, `4403` when the ticket or session belongs to another user, `1011` on an agent error the browser can do nothing about |
+| `/api/v1/terminals/{session_id}` | WSS, dashboard | `input`, `resize`, `pause`, `resume`, `close` | `data`, `exit`, `closed` | uvicorn's protocol-level ping every 20 s; the control plane sends `stream.keepalive` on every open stream every 10 s (`STREAM_KEEPALIVE_INTERVAL`), and the agent reaps a PTY after 30 s without frames or keepalives | `1000` on normal exit, `1001` when the host or agent restarts, `4408` on session expiry, `4401` on an invalid or used ticket, `4403` when the ticket or session belongs to another user, `1011` on an agent error the browser can do nothing about |
 | `/api/v1/hosts/{id}/containers/{cid}/logs` | WSS, dashboard | `pause`, `resume`, `close` | `log` frames, `end` | uvicorn's protocol-level ping every 20 s | `1000` on stream end, container stop or client close, `1001` when the agent goes away, `1011` on an unexpected failure |
 | `/api/v1/logs/tail` | WSS, dashboard | `pause`, `resume` | `log` batches | uvicorn's protocol-level ping every 20 s | `1000` on client close or source removal, `1011` on an unexpected failure |
 
@@ -1074,11 +1132,18 @@ normalises it to its code. `type` is a plain string on the model so an unknown f
 still deserialises and can be answered, while the protocol layer's own vocabulary is
 closed: inbound `hello`, `ping`, `response`, `stream.data`, `stream.end`, `stream.error`;
 outbound `request`, `stream.open`, `stream.ack`, `config.sync`, `pong`. The largest frame
-the backend decodes is 256 KB.
+the backend decodes is 256 KB (262144 bytes), and 256 KB is also the largest frame it
+writes: a frame above the bound is refused before anything reaches the socket rather than
+letting the agent's own read limit drop the whole channel, and browser terminal input above
+65,536 characters is refused by the frame model and relayed in 16,384-character `pty.input`
+chunks so no single frame approaches the bound.
 
 A `request` or `stream.open` frame names its operation in `payload.op`, drawn from a
 closed allowlist — the API-side counterpart of the agent's verb allowlist, widened only
-by a reviewed change on both sides. A `stream` operation opens a stream on a `stream.open`
+by a reviewed change on both sides. The host action surface plan 0.4.3 enumerates is that
+allowlist, so there is no generic close operation: a terminal closes with `pty.close` and
+any other stream ends at the agent's 30-second orphan reaper once its `stream.keepalive`
+frames stop. A `stream` operation opens a stream on a `stream.open`
 frame carrying a `stream_id`; a `stream control` operation acts on that open stream and
 travels on a `request` frame bound to its `stream_id`; a `request` operation is answered
 once with a `response` frame:
@@ -1088,11 +1153,11 @@ once with a `response` frame:
 | `docker.list`, `docker.inspect`, `docker.start`, `docker.stop`, `docker.restart` | request | One of the five single-response Docker calls |
 | `docker.logs`, `docker.pull` | stream | Container logs and image-pull progress as a frame stream |
 | `pty.open` | stream | Spawn the host PTY for a terminal session; its output streams back on `stream.data` frames, tagged with the `stream_id` and a per-stream `seq` |
-| `pty.input`, `pty.resize`, `pty.close` | stream control | Keystrokes, window geometry and close for the open `stream_id` |
+| `pty.input`, `pty.resize`, `pty.pause`, `pty.resume`, `pty.close` | stream control | Keystrokes, window geometry, flow control and close for the open `stream_id`: `pty.pause` stops the agent draining the PTY so the program is pushed back on, `pty.resume` starts it again, and `pty.close` sends SIGHUP to the shell's process group |
+| `stream.keepalive` | stream control | Refreshes the peer-liveness deadline of the open `stream_id` and of its PTY session; the control plane sends it on every open stream every 10 s and the agent's 30-second orphan reaper closes any stream whose keepalives stop. It carries no payload |
 | `deploy.run`, `deploy.rollback` | stream | Git work and the configured service restart, with streamed output |
 | `logs.read` | stream | Operator-initiated log backfill from a configured source |
 | `probe.run` | request | On-demand health probe of a service |
-| `stream.close` | stream control | End an open stream early; the agent's 30-second orphan reaper closes any stream whose pings have stopped, so an agent that does not know the op degrades safely |
 
 A `config.sync` frame — its own frame type, not an operation — pushes host configuration
 (log sources, deployment targets, service checks) to the agent, which persists it and
@@ -1109,5 +1174,9 @@ reader for arbitrary paths.
 `GET /healthz` is unauthenticated, outside the versioned prefix, and answers with the same
 per-component health shape so the container healthcheck reports database and storage
 reachability separately. It answers `503` only when the database is unreachable, and never
-carries a DSN, credential or token in its `detail`.
+carries a DSN, credential or token in its `detail`. Its `workers` component reports `ok`
+and `detail` (the failing job names) and always sends `jobs: []`: the per-job list, whose
+`last_error` is exception text, is published only by the authenticated
+`GET /api/v1/system/health`. Both surfaces share one composition
+(`app.services.health`), including the bundle root cached once per app.
 

@@ -14,7 +14,9 @@
  *    stating the host is gone, never a failed read to retry.
  * 2. The loaded layout: the host header, the six section tabs as real links
  *    whose selection comes from the URL alone, and the child route rendered
- *    through `<Outlet/>`. A refresh that fails while the host is on screen
+ *    through `<Outlet/>` inside the `role="tabpanel"` every tab points
+ *    `aria-controls` at and the panel names its selected tab after
+ *    (finding CR2-F03). A refresh that fails while the host is on screen
  *    keeps the last data the server sent and says the view may be stale
  *    (AAP 0.14.1).
  * 3. The single `host:<id>` push subscription: held while the host is on
@@ -412,7 +414,8 @@ describe('HostDetailPage: the loaded host', () => {
     expect(tabs.map((tab) => tab.getAttribute('href'))).toEqual(
       EXPECTED_TABS.map((tab) => tab.href),
     );
-    // The index route selects Metrics and only Metrics.
+    // The index route selects Metrics and only Metrics. `aria-selected` is the
+    // tab list's single state, so no tab carries `aria-current`.
     expect(tabs.map((tab) => tab.getAttribute('aria-selected'))).toEqual([
       'true',
       'false',
@@ -421,18 +424,29 @@ describe('HostDetailPage: the loaded host', () => {
       'false',
       'false',
     ]);
-    expect(tabs.map((tab) => tab.getAttribute('aria-current'))).toEqual([
-      'page',
-      null,
-      null,
-      null,
-      null,
-      null,
+    expect(tabs.map((tab) => tab.hasAttribute('aria-current'))).toEqual([
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
     ]);
 
-    // The index child renders through the outlet, and the header made its own
-    // one metrics read for the host.
-    expect(within(page).getByText(METRICS_WITNESS)).toBeInTheDocument();
+    // The tab list and the section panel are one tab/panel pair: every tab
+    // points `aria-controls` at the panel's id, and the panel names the tab
+    // that is selected.
+    const panel = within(page).getByRole('tabpanel');
+    expect(panel.id).not.toBe('');
+    expect(tabs.map((tab) => tab.getAttribute('aria-controls'))).toEqual(
+      EXPECTED_TABS.map(() => panel.id),
+    );
+    const metricsTab = within(tablist).getByRole('tab', { name: 'Metrics' });
+    expect(panel).toHaveAttribute('aria-labelledby', metricsTab.id);
+
+    // The index child renders through the outlet inside the panel, and the
+    // header made its own one metrics read for the host.
+    expect(within(panel).getByText(METRICS_WITNESS)).toBeInTheDocument();
     expect(installed.callsFor('GET', '/api/v1/hosts/:id/metrics')).toHaveLength(1);
   });
 
@@ -471,11 +485,16 @@ describe('HostDetailPage: the loaded host', () => {
 
       const tablist = await screen.findByRole('tablist', { name: TAB_LIST_LABEL });
       expect(selectedTabLabels(tablist)).toEqual([selected]);
-      expect(within(tablist).getByRole('tab', { name: selected })).toHaveAttribute(
-        'aria-current',
-        'page',
-      );
-      expect(screen.getByText(witness)).toBeInTheDocument();
+      const selectedTab = within(tablist).getByRole('tab', { name: selected });
+      expect(selectedTab).toHaveAttribute('aria-selected', 'true');
+      expect(selectedTab.hasAttribute('aria-current')).toBe(false);
+      // The panel the tabs control exists, is the one the selected tab points
+      // at, is named by that tab and holds the routed section inside it.
+      const panel = screen.getByRole('tabpanel');
+      expect(panel.id).not.toBe('');
+      expect(selectedTab).toHaveAttribute('aria-controls', panel.id);
+      expect(panel).toHaveAttribute('aria-labelledby', selectedTab.id);
+      expect(within(panel).getByText(witness)).toBeInTheDocument();
     },
   );
 
@@ -494,11 +513,18 @@ describe('HostDetailPage: the loaded host', () => {
 
     const moved = hostTabList();
     expect(selectedTabLabels(moved)).toEqual(['Logs']);
-    expect(within(moved).getByRole('tab', { name: 'Logs' })).toHaveAttribute(
-      'aria-current',
-      'page',
-    );
-    expect(within(moved).getByRole('tab', { name: 'Metrics' })).not.toHaveAttribute('aria-current');
+    const logsTab = within(moved).getByRole('tab', { name: 'Logs' });
+    const metricsTab = within(moved).getByRole('tab', { name: 'Metrics' });
+    expect(logsTab).toHaveAttribute('aria-selected', 'true');
+    expect(metricsTab).toHaveAttribute('aria-selected', 'false');
+    expect(logsTab.hasAttribute('aria-current')).toBe(false);
+    expect(metricsTab.hasAttribute('aria-current')).toBe(false);
+    // The panel stays the one both tabs control and now names the Logs tab.
+    const panel = screen.getByRole('tabpanel');
+    expect(panel).toHaveAttribute('aria-labelledby', logsTab.id);
+    expect(logsTab).toHaveAttribute('aria-controls', panel.id);
+    expect(metricsTab).toHaveAttribute('aria-controls', panel.id);
+    expect(within(panel).getByText(LOGS_WITNESS)).toBeInTheDocument();
   });
 });
 

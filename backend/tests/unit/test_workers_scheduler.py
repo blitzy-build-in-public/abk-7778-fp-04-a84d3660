@@ -13,19 +13,21 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from app.agent_hub import registry as hub_registry
+from app.db import session as db_session
 from app.influx import client as influx_client
 from app.schemas.system import WorkerStatus
 from app.security import tickets as tickets_module
 from app.security.tickets import TicketResource
 from app.services import actions as actions_module
-from app.services import ingest, notifications
+from app.services import ingest, notifications, uptime
 from app.services.notifications import NotificationHealth
 from app.workers import evaluation, liveness, log_partitions, retention, topology_worker
 from app.workers import scheduler as scheduler_module
@@ -42,7 +44,9 @@ from app.workers.scheduler import (
     JOB_NOTIFICATIONS,
     JOB_RETENTION,
     JOB_TOPOLOGY,
+    JOB_UPTIME_CLOSER,
     MAX_ERROR_CHARS,
+    UPTIME_CLOSER_INTERVAL_SECONDS,
     Job,
     Scheduler,
     bootstrap_influx,
@@ -112,6 +116,7 @@ def test_default_jobs_are_every_loop_plan_0_7_4_runs_in_this_process() -> None:
         (JOB_INFLUX_TASKS, INFLUX_TASKS_INTERVAL_SECONDS),
         (JOB_AGENT_CHANNELS, AGENT_CHANNELS_INTERVAL_SECONDS),
         (JOB_HOUSEKEEPING, HOUSEKEEPING_INTERVAL_SECONDS),
+        (JOB_UPTIME_CLOSER, UPTIME_CLOSER_INTERVAL_SECONDS),
     ]
     assert liveness.INTERVAL_SECONDS == 15.0
     assert evaluation.INTERVAL_SECONDS == 15.0
@@ -121,6 +126,7 @@ def test_default_jobs_are_every_loop_plan_0_7_4_runs_in_this_process() -> None:
     assert INFLUX_TASKS_INTERVAL_SECONDS == 600.0
     assert AGENT_CHANNELS_INTERVAL_SECONDS == 10.0
     assert HOUSEKEEPING_INTERVAL_SECONDS == 60.0
+    assert UPTIME_CLOSER_INTERVAL_SECONDS == 60.0
     assert [job.tick for job in jobs[:5]] == [
         liveness.run,
         evaluation.run,
@@ -238,6 +244,71 @@ async def test_a_failing_housekeeping_tick_is_recorded_as_the_jobs_last_error(
 
     assert scheduler.status()[0].last_error == (
         "RuntimeError: the audit row could not be completed"
+    )
+
+
+@pytest.mark.parametrize(
+    ("repaired", "logged"),
+    [
+        pytest.param(3, True, id="repairs-logged"),
+        pytest.param(0, False, id="no-op-silent"),
+    ],
+)
+async def test_the_uptime_closer_job_reconciles_on_its_own_session_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    repaired: int,
+    logged: bool,
+) -> None:
+    """Plan 0.7.4's 60 s closer opens its own session and calls the repair through its module."""
+    sessions: list[object] = []
+    reconciled: list[object] = []
+
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[SimpleNamespace]:
+        session = SimpleNamespace()
+        sessions.append(session)
+        yield session
+
+    async def fake_reconcile(session: object, *, now: datetime | None = None) -> int:
+        reconciled.append(session)
+        return repaired
+
+    monkeypatch.setattr(db_session, "session_scope", _scope)
+    monkeypatch.setattr(uptime, "reconcile_open_intervals", fake_reconcile)
+    job = next(job for job in default_jobs() if job.name == JOB_UPTIME_CLOSER)
+
+    with caplog.at_level(logging.INFO, logger="app.workers.scheduler"):
+        await job.tick()
+
+    assert len(sessions) == 1
+    assert reconciled == sessions
+    message = f"Background job {JOB_UPTIME_CLOSER} repaired {repaired} orphaned uptime interval(s)"
+    assert (message in caplog.text) is logged
+
+
+async def test_a_failing_uptime_closer_tick_is_recorded_as_the_jobs_last_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace()
+
+    async def broken_reconcile(session: object, *, now: datetime | None = None) -> int:
+        raise RuntimeError("the interval repair could not commit")
+
+    monkeypatch.setattr(db_session, "session_scope", _scope)
+    monkeypatch.setattr(uptime, "reconcile_open_intervals", broken_reconcile)
+    tick = next(job for job in default_jobs() if job.name == JOB_UPTIME_CLOSER).tick
+    scheduler = Scheduler([Job(name=JOB_UPTIME_CLOSER, interval_seconds=0.01, tick=tick)])
+    await scheduler.start()
+    try:
+        await _wait_until(lambda: scheduler.status()[0].last_error is not None)
+    finally:
+        await scheduler.stop()
+
+    assert scheduler.status()[0].last_error == (
+        "RuntimeError: the interval repair could not commit"
     )
 
 
@@ -516,6 +587,7 @@ def test_reset_scheduler_replaces_the_process_scheduler_with_fresh_jobs(
         JOB_INFLUX_TASKS,
         JOB_AGENT_CHANNELS,
         JOB_HOUSEKEEPING,
+        JOB_UPTIME_CLOSER,
         ingest.JOB_INGEST_EVALUATION,
         ingest.JOB_INGEST_DISCOVERY,
         JOB_NOTIFICATIONS,
@@ -528,7 +600,7 @@ def test_the_notifications_dispatcher_is_not_one_of_the_scheduled_loops() -> Non
     """The dispatcher is composed into ``status()``, never registered as a tick.
 
     ``notifications.start()`` owns its per-channel tasks and the lifespan starts them
-    only when PostgreSQL answered at startup, so the dispatcher is a queue consumer the
+    at startup regardless of the store probe, so the dispatcher is a queue consumer the
     scoped status appends rather than a loop :func:`default_jobs` schedules.
     """
     assert JOB_NOTIFICATIONS not in [job.name for job in default_jobs()]

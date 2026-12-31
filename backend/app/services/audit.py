@@ -342,6 +342,14 @@ async def record(
         row.user_id,
         outcome,
         row.duration_ms,
+        extra={
+            "action_id": row.id,
+            "action": verb,
+            "host_id": row.host_id,
+            "user_id": row.user_id,
+            "result": outcome,
+            "duration_ms": row.duration_ms,
+        },
     )
     return int(row.id)
 

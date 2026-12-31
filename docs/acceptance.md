@@ -250,10 +250,10 @@ asserted is the real evaluation, notification and delivery path.
 
 - **Action.** Open Host -> Services on a host running nginx and redis, then stop redis.
 - **Observable result.** nginx and redis are both listed with their signature, display name,
-  listening ports and `ok`. `unit` is `null` because the simulated host has no systemd; a systemd
-  host's unit name is covered by the agent's unit tests. Stopping redis flips its health to
-  `down` within one interval, appends a health event, and its port disappears from the host's
-  open ports.
+  process name, listening ports and `ok`. `unit` is `null` because the simulated host has no
+  systemd; a systemd host's unit name is covered by the agent's unit tests. Stopping redis flips
+  its health to `down` within one interval, appends a health event, and its port disappears
+  from the host's open ports.
 - **Evidence.** `tests/e2e/test_services.py`, and `GET /api/v1/services?host_id=`,
   `GET /api/v1/services/{id}/health` and the host node of `GET /api/v1/topology`.
 - **Negative case.** A host with no recognised service answers an empty list with an explicit

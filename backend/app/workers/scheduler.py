@@ -9,15 +9,16 @@ here rather than by a supervisor restarting it.
 What is registered
 ------------------
 Plan 0.7.4's loops all live in this process and every one of them is registered:
-the eight loops ``GET /api/v1/system/health`` publishes (``liveness``, ``evaluation``,
+the nine loops ``GET /api/v1/system/health`` publishes (``liveness``, ``evaluation``,
 ``topology``, ``log_partitions``, ``retention``, ``influx_tasks``, ``agent_channels``,
-``housekeeping``) — the last two being the agent-channel sweep and the housekeeping tick.
+``housekeeping``, ``uptime_closer``) — the last three being the agent-channel sweep, the
+housekeeping tick and the uptime interval closer.
 
 Plan 0.7.4's notification dispatcher is published beside them as the ``notifications``
 job, from the report ``app.services.notifications.health()`` returns. It is not in
 :func:`default_jobs`: it is a continuous queue consumer rather than a tick loop,
 ``app.services.notifications.start()`` owns its per-channel tasks, and the lifespan starts
-it only when PostgreSQL answered at startup (plan 0.7.4, plan 0.4.6).
+it at startup regardless of whether the store probe answered (plan 0.7.4, plan 0.4.6).
 
 The two ingest stages, ``ingest_evaluation`` and ``ingest_discovery``, are published
 beside the loops for the same reason — neither is a tick loop: evaluation and discovery
@@ -28,9 +29,10 @@ breach counts and the discovered-service inventory frozen while ``GET /healthz``
 maps :func:`app.services.ingest.failure_report` onto ``WorkerStatus`` entries the way
 :func:`_notification_dispatcher_status` maps the dispatcher's report, and :func:`status`
 composes the loops, the two ingest stages and the dispatcher — so both health endpoints
-report the dispatcher's state (an enabled channel with no running worker, an open circuit
-breaker, a failed delivery) and each ingest stage's redacted last error beside every
-periodic loop's last outcome.
+turn the workers component ``ok`` false on the dispatcher's state (an enabled channel
+with no running worker, an open circuit breaker, a failed delivery) or on any ingest
+stage's last error, and the authenticated ``GET /api/v1/system/health`` publishes each
+job's outcome and redacted ``last_error`` beside every periodic loop's.
 
 * ``liveness`` every :data:`app.workers.liveness.INTERVAL_SECONDS` (15 s), calling
   ``await app.workers.liveness.run()``: the host liveness sweep that marks a host
@@ -77,6 +79,15 @@ periodic loop's last outcome.
   and a terminal session idles out at 15 minutes (plan 0.4.3), so an idle shell is
   ended within a minute of that limit. Both calls are idempotent, so a retried tick
   cannot purge or close anything twice.
+* ``uptime_closer`` every :data:`UPTIME_CLOSER_INTERVAL_SECONDS` (60 s), calling
+  ``await app.services.uptime.reconcile_open_intervals(session)`` on a
+  ``session_scope()`` of its own: plan 0.7.4's "Uptime interval closer | Every 60s" row.
+  Every interval close is structural inside the uptime transitions themselves
+  (``ended_at IS NULL`` under a ``FOR UPDATE`` lock), so this pass repairs the intervals
+  whose end is implied by the next transition from the rows a crash or a restart left
+  behind, reconciling orphaned open intervals against ``hosts.status``. The repair is
+  idempotent by construction — closing an already-closed interval is a no-op and an
+  already-consistent fleet costs one query — so a retried tick repairs nothing twice.
 
 Because every job runs its first tick immediately, the ``influx_tasks`` job repeats
 the steps the lifespan has just taken. The steps are idempotent by contract
@@ -116,10 +127,11 @@ from datetime import UTC, datetime
 from typing import Final
 
 from app.agent_hub import registry as hub_registry
+from app.db import session as db_session
 from app.influx import client as influx_client
 from app.schemas.system import WorkerStatus
 from app.security import tickets
-from app.services import actions, ingest, notifications
+from app.services import actions, ingest, notifications, uptime
 from app.settings import redact
 from app.workers import (
     evaluation,
@@ -143,6 +155,8 @@ __all__ = [
     "JOB_NOTIFICATIONS",
     "JOB_RETENTION",
     "JOB_TOPOLOGY",
+    "JOB_UPTIME_CLOSER",
+    "UPTIME_CLOSER_INTERVAL_SECONDS",
     "Job",
     "Scheduler",
     "bootstrap_influx",
@@ -163,8 +177,9 @@ AGENT_CHANNELS_INTERVAL_SECONDS: Final[float] = 10.0
 
 #: The housekeeping tick's cadence: expired stream tickets leave the store and idle
 #: terminal sessions are closed within a minute of their lifetime or idle limit. Plan
-#: 0.7.4's worker table names no cadence for either, and 60 s is the cadence it gives
-#: the uptime interval closer — the same order of housekeeping.
+#: 0.7.4's worker table names no cadence for either, and 60 s serves both: a ticket
+#: lives 60 s and a terminal session idles out at 15 minutes, so neither lingers long
+#: past its limit.
 HOUSEKEEPING_INTERVAL_SECONDS: Final[float] = 60.0
 
 #: The InfluxDB bootstrap's cadence: plan 0.7.4 schedules it "at startup and every 10
@@ -172,8 +187,13 @@ HOUSEKEEPING_INTERVAL_SECONDS: Final[float] = 60.0
 #: store without restarting the API.
 INFLUX_TASKS_INTERVAL_SECONDS: Final[float] = 600.0
 
+#: The uptime interval closer's cadence: plan 0.7.4's worker table names "Every 60s" for
+#: the uptime interval closer, the pass that reconciles open availability intervals left
+#: orphaned by a crash or a restart against ``hosts.status``.
+UPTIME_CLOSER_INTERVAL_SECONDS: Final[float] = 60.0
+
 #: Job names, spelled once: they are the ``WorkerStatus.job`` values the health
-#: endpoints report and the names a log line carries. The eight loop names and
+#: endpoints report and the names a log line carries. The nine loop names and
 #: ``notifications``, the continuous notification dispatcher :func:`status` publishes
 #: beside them, are the ones ``app.schemas.system.WorkerStatus`` and ``docs/api.md``
 #: list for the ``workers.jobs`` member.
@@ -185,6 +205,7 @@ JOB_RETENTION: Final[str] = "retention"
 JOB_INFLUX_TASKS: Final[str] = "influx_tasks"
 JOB_AGENT_CHANNELS: Final[str] = "agent_channels"
 JOB_HOUSEKEEPING: Final[str] = "housekeeping"
+JOB_UPTIME_CLOSER: Final[str] = "uptime_closer"
 JOB_NOTIFICATIONS: Final[str] = "notifications"
 
 #: How long :meth:`Scheduler.stop` waits for cancelled tasks before giving up on them.
@@ -192,9 +213,10 @@ JOB_NOTIFICATIONS: Final[str] = "notifications"
 #: (plan 0.7.3), so a stuck loop may spend at most this much of it.
 DEFAULT_STOP_TIMEOUT: Final[float] = 3.0
 
-#: A job's failure text reaches ``GET /healthz`` and ``GET /api/v1/system/health``,
-#: so it is cut here: an exception message naming a whole response body must not
-#: become part of every health probe's answer.
+#: A job's failure text reaches ``GET /api/v1/system/health``'s ``workers.jobs`` list, so
+#: it is cut here: an exception message naming a whole response body must not become
+#: part of the signed-in health report. The unauthenticated ``GET /healthz`` publishes
+#: only the workers component's ``ok`` and the failing job names in ``detail``.
 MAX_ERROR_CHARS: Final[int] = 300
 
 _ELLIPSIS: Final[str] = "\u2026"
@@ -281,6 +303,37 @@ async def _housekeeping() -> None:
             "Housekeeping: purged %d expired stream ticket(s), closed %d idle terminal session(s)",
             purged,
             len(closed),
+        )
+
+
+async def _close_uptime_intervals() -> None:
+    """Reconcile orphaned availability intervals: the 60-second uptime closer tick.
+
+    Plan 0.7.4's "Uptime interval closer | Every 60s" row: closes the intervals whose end
+    is implied by the next transition, is a no-op on an already-closed interval, and
+    reconciles orphaned open intervals against ``hosts.status`` on restart. Every close
+    a transition implies is structural in :mod:`app.services.uptime` (``ended_at IS NULL``
+    under a ``FOR UPDATE`` lock), so this pass runs the one repair no transition can
+    cover: :func:`app.services.uptime.reconcile_open_intervals` closes every open row but
+    a host's newest and re-opens the one ``hosts.status`` implies. The repair is
+    idempotent by construction, so an already-consistent fleet costs one query.
+
+    The worker opens its own session through
+    :func:`app.db.session.session_scope` — the block a worker opens for itself, never the
+    request dependency — and the function is reached through its module
+    (``uptime.reconcile_open_intervals``) so a test's patch takes effect on the next tick.
+    An exception is not swallowed: it propagates so the tick wrapper records it in
+    ``last_error`` for the health report, and the next tick retries the repair.
+    """
+    async with db_session.session_scope() as session:
+        repaired = await uptime.reconcile_open_intervals(session)
+    # Logged after the session has committed, so a count that was rolled back cannot be
+    # published as a repair.
+    if repaired:
+        logger.info(
+            "Background job %s repaired %d orphaned uptime interval(s)",
+            JOB_UPTIME_CLOSER,
+            repaired,
         )
 
 
@@ -390,6 +443,11 @@ def default_jobs() -> tuple[Job, ...]:
             name=JOB_HOUSEKEEPING,
             interval_seconds=HOUSEKEEPING_INTERVAL_SECONDS,
             tick=_housekeeping,
+        ),
+        Job(
+            name=JOB_UPTIME_CLOSER,
+            interval_seconds=UPTIME_CLOSER_INTERVAL_SECONDS,
+            tick=_close_uptime_intervals,
         ),
     )
 
@@ -505,8 +563,9 @@ class Scheduler:
 
         The tick is the registered job's own, and so is the bookkeeping: the outcome
         lands on that :class:`Job` record, which is the record :meth:`status` — and
-        therefore ``GET /healthz`` and ``GET /api/v1/system/health`` — publishes, so a
-        caller that drives a tick on purpose sees what it did in the health report
+        therefore ``GET /api/v1/system/health``, and the ``workers`` component both health
+        endpoints publish — reports, so a caller that drives a tick on purpose sees what
+        it did in the health report
         rather than only in its own variable. A failing tick is recorded and logged
         there exactly as in the loop, and then re-raised: the caller asked for this one
         tick and learns why it failed, while the loop's own path contains the same
@@ -592,10 +651,11 @@ def _notification_dispatcher_status() -> WorkerStatus:
 
     The dispatcher is a continuous queue consumer rather than a tick loop, so it is
     not one of :func:`default_jobs`: ``app.services.notifications.start`` owns its
-    per-channel tasks and the lifespan starts it only when PostgreSQL answered at
-    startup (plan 0.7.4, plan 0.4.6). Its report is mapped onto a ``WorkerStatus``
-    here so the dispatcher's failure is visible beside every loop's in both health
-    endpoints (plan 0.14.2).
+    per-channel tasks and the lifespan starts it at startup regardless of the store
+    probe (plan 0.7.4, plan 0.4.6). Its report is mapped onto a ``WorkerStatus``
+    here so the dispatcher's failure is visible beside every loop's: it turns the
+    ``workers`` component ``ok`` false, and the authenticated
+    ``GET /api/v1/system/health`` publishes it in ``workers.jobs`` (plan 0.14.2).
 
     ``last_error`` is the report's ``detail`` sentence when the report is not ``ok``,
     because that one sentence names every problem the dispatcher found — an enabled
@@ -630,10 +690,11 @@ def _ingest_stage_statuses() -> list[WorkerStatus]:
     in :func:`default_jobs`; a savepoint failure is swallowed so the report still lands,
     and :func:`app.services.ingest.failure_report` holds each stage's last failure and
     last successful report. Mapping it onto ``WorkerStatus`` here puts a failing stage's
-    job name in ``WorkersHealth.detail`` and its redacted text in that job's
-    ``last_error`` in both health endpoints — the one thing that turns a systematic
-    defect visible to an operator (plan 0.14.2). The text is bounded again here, so a
-    health answer cannot outgrow :data:`MAX_ERROR_CHARS` whatever a stage reports.
+    job name in ``WorkersHealth.detail`` on both health endpoints and its redacted text
+    in that job's ``last_error`` in the authenticated ``GET /api/v1/system/health`` —
+    the one thing that turns a systematic defect visible to an operator (plan 0.14.2).
+    The text is bounded again here, so a health answer cannot outgrow
+    :data:`MAX_ERROR_CHARS` whatever a stage reports.
 
     A probe that raises is recorded as both stages' ``last_error`` rather than
     propagated: a health endpoint that raises is worse than one reporting ingest degraded.
@@ -660,8 +721,10 @@ def status() -> list[WorkerStatus]:
 
     The scheduler's registered loops come first, in registration order, then the two
     ingest stages and the continuous notification dispatcher last: one composition point,
-    so ``GET /healthz`` and ``GET /api/v1/system/health`` cannot disagree about what the
-    backend is running (plan 0.7.4, plan 0.14.2).
+    so the two health endpoints cannot disagree about what the backend is running (plan
+    0.7.4, plan 0.14.2). ``GET /api/v1/system/health`` publishes the whole list;
+    ``GET /healthz`` reports this component's ``ok`` and ``detail`` alone and sends
+    ``jobs: []`` (see :mod:`app.services.health`).
     """
     return [
         *scheduler.status(),

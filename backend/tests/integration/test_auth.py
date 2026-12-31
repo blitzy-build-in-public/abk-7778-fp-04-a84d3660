@@ -21,6 +21,10 @@ PostgreSQL 17 built by the real migrations:
 * **0.7.3 rate limits.** Five login attempts per minute per client address pass and the
   sixth answers ``429 rate_limited`` with a ``Retry-After`` header, driven by the injected
   ``clock`` fixture so the window is never a function of wall time.
+* **0.3.3/0.14.1 store outage.** While PostgreSQL is unreachable, ``POST /auth/login`` and
+  ``POST /auth/refresh`` answer ``503 storage_unavailable`` in the uniform envelope rather
+  than ``500 internal_error``; a non-connectivity defect from the same session still
+  propagates unchanged, and a wrong password still answers ``401 unauthorized``.
 * **0.14.2 quality gates.** ``app/security`` and ``app/api``: this module exercises the
   cookie attributes, the rotation persistence, the ``403``-versus-``401`` distinction and
   the ``429`` that the unit suite cannot reach.
@@ -63,6 +67,9 @@ No user rules govern this folder (plan 0.12 records that none were provided).
 
 from __future__ import annotations
 
+import logging
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -70,13 +77,15 @@ from typing import Any
 import httpx
 import jwt as pyjwt
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api import deps
+from app.api import deps, routes_auth
 from app.db.models import Session as SessionRow
 from app.db.models import User
+from app.db.session import get_session
 from app.schemas.common import AppError, ErrorCode
 from app.security import jwt as jwt_security
 from app.security.passwords import verify_password
@@ -261,6 +270,8 @@ OPERATOR_CASES: tuple[RoleCase, ...] = (
     RoleCase("POST", "/api/v1/hosts/{id}/containers/{cid}/actions", "operator"),
     RoleCase("POST", "/api/v1/hosts/{id}/images/pull", "operator"),
     RoleCase("POST", "/api/v1/hosts/{id}/terminal/sessions", "operator"),
+    RoleCase("POST", "/api/v1/hosts/{id}/probe", "operator"),
+    RoleCase("POST", "/api/v1/hosts/{id}/log-sources/{sid}/read", "operator"),
     RoleCase("POST", "/api/v1/alerts/{id}/ack", "operator"),
     RoleCase("POST", "/api/v1/alerts/{id}/resolve", "operator"),
     RoleCase("POST", "/api/v1/alerts/{id}/silence", "operator"),
@@ -510,6 +521,279 @@ async def test_replaying_a_rotated_cookie_is_refused_and_leaves_the_live_session
     live = [row for row in rows if row.revoked_at is None]
     assert len(live) == 1, "the successor of the legitimate rotation must stay live"
     assert live[0].refresh_hash == rows[-1].refresh_hash
+
+
+# --------------------------------------------------------------------------------------
+# Store outage (plan 0.3.3, plan 0.14.1)
+#
+# login and refresh run their store work before any credential dependency, so a driver
+# connectivity failure -- ConnectionRefusedError from asyncpg's connect attempt, or
+# sqlalchemy.exc.OperationalError from a connection lost mid-session -- would reach the
+# unhandled-error handler as ``500 internal_error`` unless classified. Both hand it to
+# ``app.db.session.database_unavailable`` through ``routes_auth._database_outage`` and
+# answer ``503 storage_unavailable`` in the uniform envelope; any other error from the same
+# session still propagates unchanged, and every refusal the handlers chose is untouched.
+# --------------------------------------------------------------------------------------
+
+
+class _OutageSession:
+    """A session double whose PostgreSQL access fails the way an unreachable store does.
+
+    The real session is wrapped rather than replaced, so the rows a test creates through
+    ``make_user`` and the assertions after the request still see the database.
+    ``allow_executes`` is how many ``execute`` calls reach PostgreSQL before every later
+    one raises ``error``: ``0`` fails the handler's first statement -- login's account
+    lookup or refresh's session read -- and ``1`` lets refresh's session read pass and
+    fails its guarded claim instead. ``fail_commit`` lets every statement through and
+    raises ``error`` from ``commit``, after rolling the real transaction back as
+    ``app.db.session.get_session`` does in production when a handler raises.
+    """
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        error: Exception,
+        *,
+        allow_executes: int = 0,
+        fail_commit: bool = False,
+    ) -> None:
+        self._session = session
+        self._error = error
+        self._allow_executes = allow_executes
+        self._fail_commit = fail_commit
+        self.executes = 0
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate everything else -- ``add``, ``flush``, ``rollback`` -- untouched."""
+        return getattr(self._session, name)
+
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the statement while the allowance lasts, then raise the configured error."""
+        if self._fail_commit:
+            return await self._session.execute(*args, **kwargs)
+        if self.executes >= self._allow_executes:
+            raise self._error
+        self.executes += 1
+        return await self._session.execute(*args, **kwargs)
+
+    async def commit(self) -> None:
+        """Commit normally, or roll back and raise the configured error as a dead link does."""
+        if not self._fail_commit:
+            await self._session.commit()
+            return
+        await self._session.rollback()
+        raise self._error
+
+
+def _connection_refused() -> OSError:
+    """Return what an asyncpg connect attempt raises while PostgreSQL is down."""
+    return ConnectionRefusedError(111, "Connection refused")
+
+
+def _connection_lost(statement: str) -> sa.exc.OperationalError:
+    """Return what SQLAlchemy raises when the connection drops mid-session."""
+    return sa.exc.OperationalError(statement, {}, _connection_refused())
+
+
+@contextmanager
+def _unreachable_store(app_instance: FastAPI, session: _OutageSession) -> Iterator[None]:
+    """Answer every request from ``session`` for the duration, as a dead store would.
+
+    The shared application hands each request the test's one session through
+    ``get_session``, so overriding that dependency is the seam that puts the failing
+    double in its place; the override the application installed is back on the way out.
+    """
+    healthy = app_instance.dependency_overrides[get_session]
+
+    async def _dependency() -> AsyncIterator[AsyncSession]:
+        yield session
+
+    app_instance.dependency_overrides[get_session] = _dependency
+    try:
+        yield
+    finally:
+        app_instance.dependency_overrides[get_session] = healthy
+
+
+def _assert_storage_unavailable(
+    response: httpx.Response, *, driver_text: str = "Connection refused"
+) -> None:
+    """Assert the one ``503`` envelope a relational-store outage answers."""
+    error = assert_error(response, 503, ErrorCode.storage_unavailable)
+    assert error["message"] == "the relational store is unavailable"
+    assert error["details"] == {}
+    assert driver_text not in response.text, "no driver text may reach the response body"
+
+
+async def _store_state(db_session: AsyncSession, user_id: int) -> tuple[User, list[SessionRow]]:
+    """Return the account re-read from the database and every one of its session rows."""
+    stored = await _stored_user(db_session, user_id)
+    return stored, await _session_rows(db_session, stored)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _connection_lost("SELECT users.id FROM users WHERE users.email = $1"),
+        _connection_refused(),
+    ],
+    ids=["operational-error", "connection-refused"],
+)
+async def test_login_answers_storage_unavailable_while_postgres_is_unreachable(
+    client: httpx.AsyncClient,
+    make_user: Any,
+    db_session: AsyncSession,
+    app_instance: FastAPI,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+) -> None:
+    """An unreachable store at the account lookup answers ``503``, never ``500``."""
+    user = await make_user("operator", email="outage-login@example.test", password=PASSWORD)
+    user_id = user.id
+    session = _OutageSession(db_session, error)
+
+    with (
+        _unreachable_store(app_instance, session),
+        caplog.at_level(logging.WARNING, logger=routes_auth.__name__),
+    ):
+        response = await _login(client, user.email, PASSWORD)
+
+    _assert_storage_unavailable(response)
+    assert session.executes == 0, "the account lookup is the first store touch and it failed"
+    stored, rows = await _store_state(db_session, user_id)
+    assert stored.last_login_at is None, "a failed login stamps no timestamp"
+    assert rows == [], "a failed login opens no session row"
+    warnings = [
+        record.getMessage() for record in caplog.records if record.levelno == logging.WARNING
+    ]
+    assert warnings == [
+        f"dashboard login could not reach PostgreSQL ({type(error).__name__}); "
+        "answering storage_unavailable"
+    ]
+    assert "Connection refused" not in " ".join(warnings), "the driver's text is never logged"
+
+
+async def test_login_answers_storage_unavailable_when_the_commit_cannot_reach_postgres(
+    client: httpx.AsyncClient,
+    make_user: Any,
+    db_session: AsyncSession,
+    app_instance: FastAPI,
+) -> None:
+    """The session insert ran inside the transaction; the dead link at commit answers ``503``."""
+    user = await make_user("operator", email="outage-login-commit@example.test", password=PASSWORD)
+    user_id = user.id
+    session = _OutageSession(db_session, _connection_lost("COMMIT"), fail_commit=True)
+
+    with _unreachable_store(app_instance, session):
+        response = await _login(client, user.email, PASSWORD)
+
+    _assert_storage_unavailable(response)
+    stored, rows = await _store_state(db_session, user_id)
+    assert stored.last_login_at is None, "a rolled-back login stamps no timestamp"
+    assert rows == [], "a rolled-back login leaves no session row"
+
+
+@pytest.mark.parametrize(
+    ("error", "allow_executes"),
+    [
+        (_connection_lost("SELECT sessions.id, users.id FROM sessions JOIN users"), 0),
+        (_connection_refused(), 1),
+    ],
+    ids=["session-read", "guarded-claim"],
+)
+async def test_refresh_answers_storage_unavailable_while_postgres_is_unreachable(
+    client: httpx.AsyncClient,
+    make_user: Any,
+    db_session: AsyncSession,
+    app_instance: FastAPI,
+    error: Exception,
+    allow_executes: int,
+) -> None:
+    """A live cookie presented during an outage answers ``503`` for either store call."""
+    user = await make_user("operator", email="outage-refresh@example.test", password=PASSWORD)
+    user_id = user.id
+    signed_in = await _login(client, user.email, PASSWORD)
+    assert signed_in.status_code == 200, signed_in.text
+    presented = refresh_cookie(signed_in)
+    assert presented is not None
+    session = _OutageSession(db_session, error, allow_executes=allow_executes)
+
+    with _unreachable_store(app_instance, session):
+        response = await _refresh(client, presented)
+
+    _assert_storage_unavailable(response)
+    assert session.executes == allow_executes
+    _stored, rows = await _store_state(db_session, user_id)
+    assert len(rows) == 1, "a refused rotation inserts no successor"
+    assert rows[0].revoked_at is None, "the presented row stays live"
+
+
+async def test_refresh_answers_storage_unavailable_when_the_commit_cannot_reach_postgres(
+    client: httpx.AsyncClient,
+    make_user: Any,
+    db_session: AsyncSession,
+    app_instance: FastAPI,
+) -> None:
+    """The claim and successor insert ran; the dead link at commit answers ``503``."""
+    user = await make_user(
+        "operator", email="outage-refresh-commit@example.test", password=PASSWORD
+    )
+    user_id = user.id
+    signed_in = await _login(client, user.email, PASSWORD)
+    assert signed_in.status_code == 200, signed_in.text
+    presented = refresh_cookie(signed_in)
+    assert presented is not None
+    session = _OutageSession(db_session, _connection_lost("COMMIT"), fail_commit=True)
+
+    with _unreachable_store(app_instance, session):
+        response = await _refresh(client, presented)
+
+    _assert_storage_unavailable(response)
+    assert refresh_cookie(response) is None, "a refused rotation sets no cookie"
+    _stored, rows = await _store_state(db_session, user_id)
+    assert len(rows) == 1, "the rolled-back rotation leaves no successor"
+    assert rows[0].revoked_at is None, "the presented row is not revoked by a failed commit"
+
+
+@pytest.mark.parametrize("route", ["login", "refresh"])
+async def test_a_non_connectivity_error_from_the_store_is_not_reported_as_an_outage(
+    client: httpx.AsyncClient,
+    make_user: Any,
+    db_session: AsyncSession,
+    app_instance: FastAPI,
+    route: str,
+) -> None:
+    """A programming defect from the same session propagates unchanged, never as a 503."""
+    user = await make_user(
+        "operator", email=f"outage-defect-{route}@example.test", password=PASSWORD
+    )
+    user_id = user.id
+    presented: str | None = None
+    if route == "refresh":
+        signed_in = await _login(client, user.email, PASSWORD)
+        assert signed_in.status_code == 200, signed_in.text
+        presented = refresh_cookie(signed_in)
+        assert presented is not None
+    session = _OutageSession(db_session, RuntimeError("bad statement"))
+
+    with (
+        _unreachable_store(app_instance, session),
+        pytest.raises(RuntimeError, match="bad statement"),
+    ):
+        if route == "login":
+            await _login(client, user.email, PASSWORD)
+        else:
+            assert presented is not None
+            await _refresh(client, presented)
+
+    assert session.executes == 0
+    stored, rows = await _store_state(db_session, user_id)
+    if route == "login":
+        assert stored.last_login_at is None
+        assert rows == []
+    else:
+        assert len(rows) == 1
+        assert rows[0].revoked_at is None
 
 
 async def test_logout_revokes_the_presented_session_row_and_clears_the_cookie(

@@ -52,6 +52,7 @@ def test_null_unit_row_reads_unknown_with_no_ports() -> None:
     assert service.unit is None
     assert service.status == "unknown"
     assert service.ports == []
+    assert service.process is None
     assert service.model_dump()["status"] == "unknown"
 
 
@@ -63,6 +64,14 @@ def test_a_discovered_service_carries_its_ports_and_status() -> None:
     assert service.unit == "redis-server.service"
     assert service.status == "ok"
     assert service.ports == [6379]
+
+
+@pytest.mark.parametrize("process", [None, "redis-server"], ids=["unnamed", "named"])
+def test_service_read_carries_the_matched_process_name(process: str | None) -> None:
+    service = ServiceRead.model_validate(_service_row(process=process))
+
+    assert service.process == process
+    assert service.model_dump()["process"] == process
 
 
 @pytest.mark.parametrize(

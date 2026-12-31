@@ -33,6 +33,22 @@
  *   (`FleetOverviewPage` sends a label as `GET /hosts?label=` and filters its
  *   own rows by the search term), so a header copy of either would be a field
  *   whose value nothing consumes.
+ * - **A route change is announced (plan 0.6.5, 0.9.2).** Navigating moves focus
+ *   to the `<main>` landmark the skip link already targets, so the next Tab
+ *   press continues inside the screen the operator asked for instead of back at
+ *   the sidebar, and the same effect writes `document.title` from the
+ *   pathname's first segment ("Alerts — Fleetview", "Hosts — Fleetview"), so
+ *   the tab and the screen reader name the view in hand. The first render sets
+ *   only the title: focus stays where the browser put it, so an initial deep
+ *   link is not hijacked, and a query-string-only change moves nothing because
+ *   the pathname is the effect's sole input. A route change the screen itself
+ *   made keeps its own focus — a routed tab activated from the keyboard is
+ *   still focused, and the landmark would take it off the tab the operator is
+ *   arrowing through — so the move happens only when focus is not already
+ *   inside `<main>`. The focus ring is left to the global `*:focus-visible`
+ *   rule; nothing here suppresses or restates it, and the move uses
+ *   `preventScroll` so the header above the landmark is not scrolled out of the
+ *   viewport on arrival.
  * - **The shell opens the one shared stream, so every screen can be told live
  *   from stale.** `useStream()` connects while a session is signed in, and this
  *   header renders what it reports — the first connect, a reconnect in
@@ -59,7 +75,7 @@
  * renders. The host section names are mirrored rather than imported from
  * `HostDetailPage` for the same reason (see {@link HOST_ROUTE_SECTIONS}).
  */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router';
 
@@ -218,6 +234,50 @@ function hostLocationScope(pathname: string): HostLocationScope {
     section:
       decodedSection !== null && HOST_ROUTE_SECTIONS.has(decodedSection) ? decodedSection : null,
   };
+}
+
+/* ============================================================================
+ * Route title and route-change focus
+ * ========================================================================== */
+
+/** The screen name of the index route `/`, which names no first segment. */
+const FLEET_SCREEN_NAME = 'Fleet';
+
+/** Separator between the screen name and the product name in `document.title`. */
+const TITLE_SEPARATOR = ' — ';
+
+/**
+ * Screen name per first pathname segment, mirroring the route table in
+ * `router.tsx` (plan 0.7.5). The map is keyed on the first segment alone so a
+ * deeper path — `/hosts/<id>/metrics`, `/hosts/<id>/terminal` — resolves to the
+ * host screen its route family belongs to. `/hosts` with no id names the same
+ * segment and so carries the same title, while the catch-all not-found route
+ * names a segment this map does not hold and carries the bare product name.
+ */
+const ROUTE_SCREEN_NAMES: Readonly<Record<string, string>> = {
+  [HOST_ROUTE_ROOT]: 'Hosts',
+  logs: 'Logs',
+  alerts: 'Alerts',
+  topology: 'Topology',
+  deployments: 'Deployments',
+  uptime: 'Uptime',
+  settings: 'Settings',
+};
+
+/**
+ * The `document.title` for one pathname: "<Screen> — Fleetview" for a route the
+ * map names, and the bare product name for a path it does not — the catch-all
+ * not-found screen, which has no screen of its own to name. The query string is
+ * not part of a pathname, so a filtered view keeps the title of the screen it
+ * filters.
+ */
+function documentTitleForPath(pathname: string): string {
+  const [firstSegment] = pathname.split('/').filter((segment) => segment !== '');
+  if (firstSegment === undefined) {
+    return `${FLEET_SCREEN_NAME}${TITLE_SEPARATOR}${BRAND_LABEL}`;
+  }
+  const screenName = ROUTE_SCREEN_NAMES[firstSegment];
+  return screenName === undefined ? BRAND_LABEL : `${screenName}${TITLE_SEPARATOR}${BRAND_LABEL}`;
 }
 
 /* ============================================================================
@@ -573,6 +633,54 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
   const location = useLocation();
   const navigate = useNavigate();
   const [skipLinkVisible, setSkipLinkVisible] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
+  // The pathname the shell last announced, or `null` until the first effect has
+  // run: that is how a navigation is told apart from the initial render, whose
+  // focus belongs to the browser rather than to the shell.
+  const announcedPathnameRef = useRef<string | null>(null);
+
+  // Announce every route change: the tab names the screen in hand and focus
+  // moves to the `<main>` landmark the skip link already targets, so the next
+  // Tab press continues inside the new screen rather than back at the sidebar.
+  // `pathname` is the effect's only input, so a query-string-only change — a
+  // link that filters the screen already on view — moves nothing, and the first
+  // render sets the title without stealing the focus an initial deep link has.
+  // The global `*:focus-visible` ring is left untouched: focusing the landmark
+  // relies on `tabIndex={-1}`, not on suppressing a ring.
+  //
+  // `preventScroll` because `<main>` sits below the header and the alert banner
+  // in normal flow: the browser's default scroll-into-view on focus would drag
+  // the header's host picker, session block and log-out control out of the
+  // viewport by their own height on every navigation. The landmark still takes
+  // focus, so the keyboard path and the screen-reader position both move; the
+  // viewport stays where the operator left it.
+  useEffect(() => {
+    document.title = documentTitleForPath(location.pathname);
+
+    if (announcedPathnameRef.current === null) {
+      announcedPathnameRef.current = location.pathname;
+      return;
+    }
+    if (announcedPathnameRef.current === location.pathname) {
+      return;
+    }
+    announcedPathnameRef.current = location.pathname;
+
+    // A route change the screen itself caused has already put focus where it
+    // belongs: a routed tab activated from the keyboard focuses the tab it
+    // selected in its own effect, which runs before this one because children
+    // commit before the shell. Taking focus back to the landmark would leave
+    // the operator unable to arrow to the next tab, so the landmark only takes
+    // focus when focus is not already inside the content. A sidebar link, the
+    // header's host picker and the browser's back button all leave focus
+    // outside `<main>` — or nowhere, once the focused element unmounts — and
+    // are the navigations this announcement is for.
+    const main = mainRef.current;
+    const focusedElement = document.activeElement;
+    if (main === null || focusedElement === null || !main.contains(focusedElement)) {
+      main?.focus({ preventScroll: true });
+    }
+  }, [location.pathname]);
 
   // Only an authenticated session has an identity to show: `user` can carry the
   // previous session's user for a moment while `status` is not `authenticated`,
@@ -731,7 +839,7 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
 
         {alertBanner}
 
-        <main id={MAIN_ID} tabIndex={-1} style={MAIN_STYLE}>
+        <main ref={mainRef} id={MAIN_ID} tabIndex={-1} style={MAIN_STYLE}>
           {children}
         </main>
       </div>

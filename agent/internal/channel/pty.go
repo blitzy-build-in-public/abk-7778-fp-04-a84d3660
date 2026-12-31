@@ -23,9 +23,13 @@
 // minutes by default) ends a session with no traffic in either direction, and
 // the peer-silence ceiling (30 seconds by default) ends one whose control plane
 // stopped sending frames — plan 0.4.5's orphan reaper, so a terminal cannot
-// outlive the backend that opened it. The reasons are distinct strings because
-// the dashboard reports them differently: an idle logout is a courtesy, a
-// silent peer is a broken connection.
+// outlive the backend that opened it. The control plane heartbeats every open
+// stream with stream.keepalive, which is what tells an operator who is thinking
+// apart from a backend that is gone: the heartbeat moves the peer-silence
+// deadline and nothing else, so a connected idle session still ends on
+// pty.idle_timeout. The reasons are distinct strings because the dashboard
+// reports them differently: an idle logout is a courtesy, a silent peer is a
+// broken connection.
 package channel
 
 import (
@@ -56,11 +60,13 @@ import (
 
 const (
 	// DefaultReapAfter is how long a session survives without a frame from the
-	// control plane. The backend heartbeats a terminal stream well inside this
-	// (its ping interval is 20s, plan 0.7.3), so 30s is one heartbeat plus the
-	// slack a slow link needs: past it the peer is gone — a dead backend or a
-	// closed laptop — and plan 0.4.5 requires the agent to reap the orphan
+	// control plane. The control plane heartbeats every stream it keeps open
+	// with stream.keepalive (plan 0.4.5), so 30s is several missed heartbeats
+	// at the cadence it sends them: past it the peer is gone — a dead backend
+	// or a closed laptop — and plan 0.4.5 requires the agent to reap the orphan
 	// rather than leave a login shell running with nobody reading it.
+	// RouterOptions.StreamReapAfter measures a stream that has no session of
+	// its own against the same window.
 	DefaultReapAfter = 30 * time.Second
 
 	// maxPTYDimension is the largest column or row count a peer may ask for.
@@ -97,6 +103,23 @@ const (
 	// or two reads while keeping each session's footprint small: pty.max_sessions
 	// bounds the number of sessions, never the size of a read buffer.
 	ptyReadBuffer = 32 << 10
+
+	// ptyInputBudget is the most input one session may hold queued for a shell
+	// that is not reading. 64 KiB is a generous paste and small enough that
+	// pty.max_sessions sessions amount to nothing against the agent's 50 MB
+	// ceiling (plan 0.4.2). A chunk larger than the whole budget is still
+	// accepted when the queue is empty, so one large paste is never refused for
+	// its own size.
+	ptyInputBudget = 64 << 10
+
+	// ptyWriteTimeout bounds one write of a queued chunk to the shell's stdin.
+	// The descriptor is pollable, so without it a shell that stops reading
+	// would park the session's writer goroutine for as long as it liked; with
+	// it the deadline expires, the rest of that chunk is dropped and the
+	// session stays open for the next keystroke. It sits well above any
+	// legitimate write to a shell's stdin and well below the 30s reap ceiling,
+	// so a slow shell is never itself the reason a session ends.
+	ptyWriteTimeout = 2 * time.Second
 
 	// ptyTermName is the TERM a session's shell is given. The agent has no
 	// terminal of its own to inherit a value from, and this name is the one the
@@ -145,10 +168,10 @@ const (
 	ReasonCanceled = "canceled"
 )
 
-// Sentinel errors for the three ways a PTY operation is refused or ends. Each
-// is wrapped by a PTYError carrying the channel code the router needs, so a
-// caller can assert either the class of failure with errors.Is or the wire code
-// with PTYCode.
+// Sentinel errors for the ways a PTY operation is refused or ends. Each is
+// wrapped by a PTYError carrying the channel code the router needs, so a caller
+// can assert either the class of failure with errors.Is or the wire code with
+// PTYCode.
 var (
 	// ErrTooManySessions is returned by PTYManager.Open when the host already
 	// runs pty.max_sessions sessions.
@@ -165,6 +188,14 @@ var (
 	// ErrShellNotAbsolute is returned when pty.shell does not name a program by
 	// absolute path, so spawning it would mean a PATH lookup.
 	ErrShellNotAbsolute = errors.New("pty: shell path is not absolute")
+
+	// ErrInputFull is returned by Session.Send when the session's input backlog
+	// is full: the shell has stopped reading and already holds ptyInputBudget
+	// bytes of input nobody has consumed. The router answers the frame that hit
+	// it with CodeBusy rather than waiting, so a program that is not reading
+	// pushes back on the operator instead of parking the host's control
+	// channel.
+	ErrInputFull = errors.New("pty: input backlog is full")
 )
 
 // PTYError is a PTY failure carrying the stable channel error code the router
@@ -383,13 +414,16 @@ func (m *PTYManager) Open(ctx context.Context, cols, rows uint16) (*Session, err
 		lastPeer:     now,
 	}
 
-	// One waiter and one supervisor per session, both bounded by
-	// pty.max_sessions. The waiter is the only caller of cmd.Wait, so the child
-	// is reaped exactly once whether it exits on its own or the session closes
-	// it; the supervisor is started through StartIdleTimer, the same entry point
-	// a caller uses.
+	// One waiter, one supervisor and one writer per session, all bounded by
+	// pty.max_sessions (plan 0.4.2's one writer per active stream). The waiter
+	// is the only caller of cmd.Wait, so the child is reaped exactly once
+	// whether it exits on its own or the session closes it; the supervisor is
+	// started through StartIdleTimer, the same entry point a caller uses; and
+	// the writer is the session's only writer goroutine, so a shell that stops
+	// reading can never park the connection's frame reader.
 	go s.wait()
 	s.StartIdleTimer(sctx)
+	s.startWriter()
 
 	s.log.Info("pty session opened",
 		slog.String("shell", m.opts.Limits.Shell),
@@ -487,6 +521,23 @@ type Session struct {
 	paused   bool
 	resumeCh chan struct{}
 
+	// inputMu guards the input backlog Send fills and the session's writer
+	// goroutine drains. inputChunks holds the queued chunks in arrival order
+	// and inputBytes their total size, counted against ptyInputBudget.
+	inputMu     sync.Mutex
+	inputChunks [][]byte
+	inputBytes  int
+
+	// inputWake is signalled on every enqueue. It is buffered, so an enqueue
+	// never blocks, and the writer selects on it beside the session's context
+	// so a close ends a waiting writer at once.
+	inputWake chan struct{}
+
+	// writerOnce starts the session's single writer goroutine: Open starts it
+	// beside the waiter and the supervisor, and a test built on a bare session
+	// starts it itself through startWriter.
+	writerOnce sync.Once
+
 	// timerOnce keeps a second StartIdleTimer call from running a second
 	// supervisor against the same session.
 	timerOnce sync.Once
@@ -494,6 +545,11 @@ type Session struct {
 
 // Write sends p to the shell's stdin — the operator's keystrokes, a paste, the
 // bytes of a control sequence — and returns how many were accepted.
+//
+// It writes synchronously and is the one write path every caller goes through:
+// Send's writer goroutine drains its queue through it, and a caller that wants
+// its bytes on the descriptor before it returns calls it directly. A caller
+// that must not block — the router's frame reader — uses Send instead.
 //
 // p is never logged, never echoed into a buffer, never accumulated into a line
 // and never attached to an error: plan 0.4.3 forbids keystroke logging, so the
@@ -515,6 +571,141 @@ func (s *Session) Write(p []byte) (int, error) {
 		return n, fmt.Errorf("write to pty: %w", err)
 	}
 	return n, nil
+}
+
+// Send enqueues p for the shell's stdin and returns without waiting for the
+// write to happen. It is the entry point the router's frame reader uses, and it
+// never blocks: the shell is written to by the session's own writer goroutine,
+// which Open starts, so a program that stops reading parks that goroutine and
+// cannot silence the host's control channel (plan 0.4.2's one writer per active
+// stream).
+//
+// p is copied, so the caller's slice is never retained. An empty payload is a
+// no-op. A session that has ended refuses input with ErrSessionClosed, the same
+// condition Write reports. The backlog is bounded by ptyInputBudget bytes: a
+// chunk that would take a non-empty queue past the budget is refused with
+// ErrInputFull, which the router answers CodeBusy, while a chunk larger than
+// the whole budget is accepted when the queue is empty so one large paste is
+// never refused for its own size.
+func (s *Session) Send(p []byte) error {
+	if len(p) == 0 {
+		return nil
+	}
+	if s.ended() {
+		return ErrSessionClosed
+	}
+
+	chunk := make([]byte, len(p))
+	copy(chunk, p)
+
+	s.inputMu.Lock()
+	if s.inputBytes > 0 && s.inputBytes+len(chunk) > ptyInputBudget {
+		s.inputMu.Unlock()
+		return ErrInputFull
+	}
+	s.inputChunks = append(s.inputChunks, chunk)
+	s.inputBytes += len(chunk)
+	s.inputMu.Unlock()
+
+	select {
+	case s.inputWake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// startWriter starts the session's single writer goroutine. Open calls it once
+// per session; the writerOnce makes every later call a no-op, which is what
+// lets a test built on a bare session start the writer explicitly.
+func (s *Session) startWriter() {
+	s.writerOnce.Do(func() {
+		s.inputWake = make(chan struct{}, 1)
+		go s.writeLoop()
+	})
+}
+
+// writeLoop drains the input backlog onto the shell's stdin until the session
+// ends. It is the only goroutine the session writes to the descriptor from, and
+// its own context ends it, so a closed session leaves nothing behind.
+func (s *Session) writeLoop() {
+	for {
+		if s.ctx.Err() != nil {
+			return
+		}
+		chunk, ok := s.dequeueInput()
+		if !ok {
+			select {
+			case <-s.inputWake:
+				continue
+			case <-s.ctx.Done():
+				return
+			}
+		}
+		if !s.writeChunk(chunk) {
+			return
+		}
+	}
+}
+
+// dequeueInput takes the oldest queued chunk, returns its bytes to the
+// session's budget, and reports whether there was one.
+func (s *Session) dequeueInput() ([]byte, bool) {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	if len(s.inputChunks) == 0 {
+		return nil, false
+	}
+	chunk := s.inputChunks[0]
+	s.inputChunks[0] = nil
+	s.inputChunks = s.inputChunks[1:]
+	if len(s.inputChunks) == 0 {
+		// Release the backing array once the queue empties so an idle session
+		// holds no queue storage for its whole life.
+		s.inputChunks = nil
+	}
+	s.inputBytes -= len(chunk)
+	return chunk, true
+}
+
+// writeChunk writes one queued chunk to the shell's stdin under the write
+// deadline and reports whether the writer loop should keep going.
+//
+// The deadline is what bounds the write the review found unbounded: when it
+// expires the rest of that chunk is dropped and the session stays open, because
+// the shell is still there and the next keystroke may go through. A descriptor
+// that cannot take a deadline answers os.ErrNoDeadline; the write then blocks
+// as it always did, and Close still unblocks it by closing the descriptor. The
+// warning carries the cause alone — never a byte the operator typed, which plan
+// 0.4.3 forbids logging.
+func (s *Session) writeChunk(chunk []byte) bool {
+	if err := s.pty.SetWriteDeadline(time.Now().Add(ptyWriteTimeout)); err != nil {
+		if !errors.Is(err, os.ErrNoDeadline) {
+			s.log.Warn("pty input write deadline could not be set",
+				slog.String("error", errString(err)))
+		}
+	} else {
+		defer func() { _ = s.pty.SetWriteDeadline(time.Time{}) }()
+	}
+
+	_, err := s.Write(chunk)
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		// The shell did not read its input before the deadline. The chunk is
+		// abandoned rather than retried: retrying would re-send bytes the
+		// shell may already have half of, and the operator's next keystroke is
+		// the better signal that the shell is reading again.
+		s.log.Warn("pty input dropped: the shell did not read it before the write deadline",
+			slog.Duration("timeout", ptyWriteTimeout))
+		return true
+	case errors.Is(err, ErrSessionClosed):
+		return false
+	default:
+		s.log.Warn("pty input could not be written",
+			slog.String("error", errString(err)))
+		return false
+	}
 }
 
 // Read drains the shell's output. It returns io.EOF once the last slave of the
@@ -760,6 +951,14 @@ func (s *Session) Close(reason string) error {
 		// arrives while the shell is dying starts new work on the session.
 		s.cancel()
 
+		// Queued input the shell never read is worth nothing once the session
+		// is closing, so release it rather than holding the backlog, and let
+		// the writer goroutine observe the cancellation it is selecting on.
+		s.inputMu.Lock()
+		s.inputChunks = nil
+		s.inputBytes = 0
+		s.inputMu.Unlock()
+
 		s.signalGroup()
 
 		if err := s.pty.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
@@ -927,11 +1126,11 @@ func (s *Session) expired(now time.Time) (string, bool) {
 	}
 }
 
-// Touch records a frame from the peer — input, a resize, a ping — and pushes
-// the peer-silence deadline out by ReapAfter. It deliberately does not count as
-// session traffic: if it did, a peer that kept pinging would keep a shell with
-// nothing typed into it alive past pty.idle_timeout, and the idle limit could
-// never fire on a connected session.
+// Touch records a frame from the peer — input, a resize, flow control, the
+// per-stream keepalive — and pushes the peer-silence deadline out by ReapAfter.
+// It deliberately does not count as session traffic: if it did, a peer that
+// kept heartbeating would keep a shell with nothing typed into it alive past
+// pty.idle_timeout, and the idle limit could never fire on a connected session.
 func (s *Session) Touch() {
 	now := s.now()
 	s.stateMu.Lock()

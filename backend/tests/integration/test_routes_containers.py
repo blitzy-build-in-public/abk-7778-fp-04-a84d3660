@@ -8,7 +8,7 @@ flushed by ``app.services.actions`` and committed by the route, a refused id lea
 ``denied`` row behind, and a pull's or a log stream's row is opened, committed and later
 completed by an ``UPDATE`` from a transaction of its own.
 
-Four contracts shape the cases below:
+Five contracts shape the cases below:
 
 * **Role enforcement is the dependency's.** A viewer reads the inventory and is refused
   ``403`` on the action, the pull and the socket; an operator performs all three; a
@@ -28,6 +28,10 @@ Four contracts shape the cases below:
   ``reason``, then close ``1000``; an agent that goes away closes ``1001``; a browser
   ``close`` frame ends the stream and completes the audit row with the operator's own
   reason.
+* **No pooled connection spans an agent round-trip.** The host lookup's read-only
+  transaction is released before the handler asks the host's agent, so a container listing,
+  a lifecycle action, an image pull and a terminal session each reach the fake registry
+  holding no connection from the pool the request's own session draws on.
 
 The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
 migrations build and it is truncated around every test, the application is
@@ -47,7 +51,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -57,13 +61,19 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.routing import APIWebSocketRoute
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from starlette.exceptions import WebSocketException
 
 from app.agent_hub.protocol import Frame, FrameType
 from app.api import routes_containers
 from app.api.deps import REFRESH_COOKIE_NAME
 from app.db.models import HostAction, User
+from app.db.session import get_session
 from app.schemas.common import AppError, ErrorCode
 from app.security.ratelimit import HOST_ACTIONS_PER_USER
 from app.security.tickets import TicketResource, tickets
@@ -1436,3 +1446,177 @@ async def test_the_router_publishes_the_four_container_routes(app_instance: Fast
         app_instance.url_path_for("stream_container_log", id="h", cid="c")
         == "/api/v1/hosts/h/containers/c/logs"
     )
+
+
+# ------------------------------------------------------------------- connection lifecycle
+
+
+@dataclass(frozen=True, slots=True)
+class _AgentRoute:
+    """One request whose handler resolves a host and then waits on that host's agent."""
+
+    key: str
+    method: str
+    path: str
+    body: dict[str, Any] | None
+    role: str
+    ops: tuple[str, ...]
+
+
+# The four handler paths that reach the agent: the container listing (``LIST_TIMEOUT``), a
+# lifecycle action (the listing then the verb, ``CONTAINER_REQUEST_TIMEOUT``), the image pull
+# and the terminal session creation. ``ops`` is what the fake registry must be asked for, in
+# order, and ``role`` is the credential the route admits.
+_AGENT_ROUTES = (
+    _AgentRoute(
+        key="container-list",
+        method="GET",
+        path="/api/v1/hosts/{host_id}/containers",
+        body=None,
+        role="viewer",
+        ops=("docker.list",),
+    ),
+    _AgentRoute(
+        key="container-action",
+        method="POST",
+        path=f"/api/v1/hosts/{{host_id}}/containers/{CONTAINER_A}/actions",
+        body={"action": "stop"},
+        role="operator",
+        ops=("docker.list", "docker.stop"),
+    ),
+    _AgentRoute(
+        key="image-pull",
+        method="POST",
+        path="/api/v1/hosts/{host_id}/images/pull",
+        body={"reference": "nginx:1.27"},
+        role="operator",
+        ops=("docker.pull",),
+    ),
+    _AgentRoute(
+        key="terminal-session",
+        method="POST",
+        path="/api/v1/hosts/{host_id}/terminal/sessions",
+        body={"cols": 80, "rows": 24},
+        role="operator",
+        ops=("pty.open",),
+    ),
+)
+
+
+@pytest.fixture
+async def request_pool(test_database_url: str) -> AsyncIterator[AsyncEngine]:
+    """A two-connection pool on the migrated test database: the requests' only session source.
+
+    The shared harness points ``get_session`` at the test's single ``db_session``, whose
+    identity map already holds the host and the users ``make_host`` and ``make_user``
+    returned — a route's ``session.get`` would answer from that map without emitting SQL and
+    so would never open the read-only transaction the routes are responsible for releasing.
+    A pool of its own gives every request a fresh session, exactly as
+    ``app.db.session.get_session`` does in production, and makes every connection a request
+    checks out visible in ``pool.checkedout()``.
+    """
+    engine = create_async_engine(test_database_url, pool_size=2, max_overflow=0)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+def pooled_requests(
+    app_instance: FastAPI, request_pool: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> AsyncEngine:
+    """Point the request-scoped session dependency at ``request_pool``.
+
+    ``expire_on_commit=False`` matches ``app.db.session.get_sessionmaker``: services return
+    ORM rows after committing, and an expiring commit would make the first attribute read
+    attempt a lazy refresh the async engine cannot perform.
+    """
+    factory = async_sessionmaker(bind=request_pool, expire_on_commit=False)
+
+    async def _request_session() -> AsyncIterator[AsyncSession]:
+        async with factory() as session:
+            yield session
+
+    monkeypatch.setitem(app_instance.dependency_overrides, get_session, _request_session)
+    return request_pool
+
+
+@pytest.fixture
+def pool_checkouts(request_pool: AsyncEngine) -> list[int]:
+    """Record one entry per connection the pool hands out, so a request proves it used it."""
+    checkouts: list[int] = []
+    sa.event.listen(request_pool.sync_engine, "checkout", lambda *_: checkouts.append(1))
+    return checkouts
+
+
+@pytest.fixture
+def connections_at_the_agent(
+    registry: FakeAgentRegistry, request_pool: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> list[int]:
+    """Record how many pooled connections the request holds whenever it calls the agent.
+
+    Wraps the fake registry's two agent entry points — the awaited ``request`` a listing or a
+    lifecycle action waits on and the ``open_stream`` a pull or a terminal session opens — so
+    the count is read in the event-loop turn the agent is asked, before the handler's own
+    commit closes whatever the lookup left open.
+    """
+    held: list[int] = []
+    original_request = registry.request
+    original_open_stream = registry.open_stream
+
+    async def _request(*args: Any, **kwargs: Any) -> Any:
+        held.append(request_pool.pool.checkedout())
+        return await original_request(*args, **kwargs)
+
+    def _open_stream(*args: Any, **kwargs: Any) -> Any:
+        held.append(request_pool.pool.checkedout())
+        return original_open_stream(*args, **kwargs)
+
+    monkeypatch.setattr(registry, "request", _request)
+    monkeypatch.setattr(registry, "open_stream", _open_stream)
+    return held
+
+
+@pytest.mark.parametrize("route", _AGENT_ROUTES, ids=[route.key for route in _AGENT_ROUTES])
+async def test_no_pooled_connection_is_held_while_the_request_waits_on_the_agent(
+    route: _AgentRoute,
+    client: httpx.AsyncClient,
+    database: _Database,
+    registry: FakeAgentRegistry,
+    connections_at_the_agent: list[int],
+    pool_checkouts: list[int],
+    pooled_requests: AsyncEngine,
+    operator_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+) -> None:
+    """The host lookup's transaction is released before the handler reaches the agent.
+
+    ``_get_host``'s lookup (and the terminal route's own) runs in the request-scoped session,
+    whose first statement opens a transaction and checks out a pooled connection. The agent
+    round-trip that follows can wait thirty seconds for a listing and sixty for a lifecycle
+    action, so a connection still held at that point sits idle-in-transaction for the whole
+    wait and thirty concurrent slow round-trips exhaust the ten-plus-twenty pool
+    (``app.db.session``). Each agent call is read in the event-loop turn it is made: the
+    request must hold no connection at all.
+    """
+    if "docker.stop" in route.ops:
+        registry.expect("docker.stop", {"container": _STOPPED})
+    if "docker.pull" in route.ops:
+        registry.script_stream("docker.pull", [{"digest": DIGEST}])
+
+    response = await client.request(
+        route.method,
+        route.path.format(host_id=database.host_id),
+        json=route.body,
+        headers=viewer_headers if route.role == "viewer" else operator_headers,
+    )
+
+    expected_status = 201 if route.key == "terminal-session" else 200
+    assert response.status_code == expected_status, response.text
+    assert _ops(registry) == list(route.ops)
+    # The request really ran on the pool, so the zeroes below are a released lookup and not
+    # a session that never touched PostgreSQL.
+    assert pool_checkouts, "the request checked out no connection from the pool under test"
+    assert connections_at_the_agent == [0] * len(route.ops)
+    assert pooled_requests.pool.checkedout() == 0

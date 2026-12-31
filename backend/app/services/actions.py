@@ -52,12 +52,14 @@ scope rather than half-solved. Nothing here reaches for a shared store either �
 terminal whose session this process does not know is simply unknown, and the agent
 reaps its PTY within ``PTY_REAP_SECONDS`` (plan 0.4.5).
 
-Closing a terminal is the one place this module departs from a literal reading of
-the plan's terminal termination path: the channel's closed frame vocabulary has no
-``stream.close`` frame *type*, and the agent's decoder refuses any type it does not
-declare, so the close travels as the ``stream.close`` *operation* on a request
-frame — which is what ``StreamHandle.aclose()`` sends, best effort — and the reason
-the session ended is recorded in its audit row.
+Closing a terminal follows the plan's terminal termination path: the close travels as
+the enumerated ``pty.close`` *operation* on a request frame bound to the terminal's
+stream — which is what ``StreamHandle.aclose()`` sends, best effort — and the agent
+answers it by sending SIGHUP to the shell's process group. The channel has no
+stream-close frame *type* and no generic close operation, because plan 0.4.3
+enumerates the host action surface and any other stream ends at the agent's 30-second
+orphan reaper once its keepalives stop. The reason the session ended is recorded in
+its audit row.
 """
 
 from __future__ import annotations
@@ -65,14 +67,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from pydantic import ValidationError
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent_hub.protocol import (
@@ -82,14 +84,17 @@ from app.agent_hub.protocol import (
     OP_DOCKER_RESTART,
     OP_DOCKER_START,
     OP_DOCKER_STOP,
+    OP_LOGS_READ,
+    OP_PROBE_RUN,
     OP_PTY_INPUT,
     OP_PTY_OPEN,
     OP_PTY_RESIZE,
+    FrameType,
     request_frame,
     stream_open_frame,
 )
 from app.agent_hub.registry import StreamHandle, registry
-from app.db.models import ActionResult, Host, HostAction, User
+from app.db.models import ActionResult, Host, HostAction, LogSource, ServiceCheck, User
 from app.db.session import session_scope
 from app.schemas.agent import ContainerInfo
 from app.schemas.common import AppError, ErrorCode, new_ulid
@@ -99,6 +104,8 @@ from app.schemas.containers import (
     ContainerRead,
     ImagePullFrame,
 )
+from app.schemas.logs import LogBackfillLine, LogBackfillResponse
+from app.schemas.services import ServiceProbeResult
 from app.schemas.terminals import TerminalSessionResponse
 from app.security.allowlist import (
     validate_container_id,
@@ -106,7 +113,7 @@ from app.security.allowlist import (
 )
 from app.security.tickets import TicketResource, tickets
 from app.services.audit import args_summary, record, record_denied
-from app.settings import redact
+from app.settings import get_settings, redact
 
 __all__ = [
     "ACTION_VERBS",
@@ -115,6 +122,9 @@ __all__ = [
     "CONTAINER_REQUEST_TIMEOUT",
     "LISTING_TTL_SECONDS",
     "LIST_TIMEOUT",
+    "LOG_BACKFILL_MAX_LINES",
+    "LOG_BACKFILL_TIMEOUT",
+    "PROBE_TIMEOUT",
     "PTY_IDLE_TIMEOUT_SECONDS",
     "PTY_MAX_COLS",
     "PTY_MAX_ROWS",
@@ -133,7 +143,9 @@ __all__ = [
     "list_containers",
     "open_container_logs",
     "open_terminal",
+    "probe_host",
     "pull_image",
+    "read_log_backfill",
     "reap_idle_terminals",
     "reset_actions_state",
     "session",
@@ -151,6 +163,11 @@ logger = logging.getLogger(__name__)
 # They are module constants rather than settings because they are part of the
 # privilege boundary the agent enforces too, and a configuration value that could
 # silently widen them would be a security change dressed as an operator preference.
+# The one ceiling the plan makes configurable is the terminal hard maximum: its
+# default is PTY_MAX_SESSION_SECONDS below, and the value a session actually gets
+# is the validated ``pty_max_session_seconds`` setting
+# (``FLEETVIEW_PTY_MAX_SESSION_SECONDS``), whose bounds keep it from being
+# switched off or from ending a shell before it can be used.
 
 # At most two shells per host: a browser tab that was closed and one the operator is
 # using, and no more. The third session is refused (plan 0.4.3).
@@ -159,8 +176,11 @@ PTY_MAX_SESSIONS_PER_HOST: Final[int] = 2
 # Fifteen minutes without a frame in either direction closes a session (plan 0.4.3).
 PTY_IDLE_TIMEOUT_SECONDS: Final[int] = 900
 
-# The hard ceiling on a session's life, whatever the operator is doing in it
-# (plan 0.4.3: "a configurable hard maximum").
+# The default hard ceiling on a session's life, whatever the operator is doing in it
+# (plan 0.4.3: "a configurable hard maximum"): eight hours, the figure the product
+# publishes. The effective ceiling is ``settings.pty_max_session_seconds``, read
+# through :func:`_pty_max_session_seconds`; this constant is the documented default
+# a deployment inherits and what the published limits are written against.
 PTY_MAX_SESSION_SECONDS: Final[int] = 28_800
 
 # How long the agent answers after the control plane disappears: its orphaned-PTY
@@ -200,6 +220,24 @@ ACTION_VERBS: Final[dict[str, str]] = {
 # whole log file into a single answer.
 CONTAINER_LOG_TAIL_DEFAULT: Final[int] = 200
 CONTAINER_LOG_TAIL_MAX: Final[int] = 5_000
+
+# How long one on-demand probe (plan 0.4.3, 0.7.5) waits for the host's answer. A
+# check's own default timeout is 2 s and the agent runs up to 32 concurrently, so a
+# full sweep of a host with every check timing out still answers inside this budget;
+# the 30 s listing deadline is not enough for it.
+PROBE_TIMEOUT: Final[float] = 60.0
+
+# The most lines one ``logs.read`` backfill asks for. It mirrors the agent's own
+# ceiling (``MaxBackfillLines``, agent/internal/channel/logs.go): a larger page is
+# clamped to it rather than refused, exactly as the agent clamps every bound it is
+# sent.
+LOG_BACKFILL_MAX_LINES: Final[int] = 2_000
+
+# How long a whole log backfill may take. The agent reads the window from the host's
+# disk and streams one frame per line — at most ``LOG_BACKFILL_MAX_LINES`` of them —
+# so this is a disk-bound read rather than a network round trip; past it the stream
+# is abandoned, the failure is audited and the operator is told.
+LOG_BACKFILL_TIMEOUT: Final[float] = 30.0
 
 # The filter arguments of one denied or failed action are digested, not stored, but
 # they are clipped before they are digested so a 100 KB path cannot make the digest
@@ -246,6 +284,18 @@ _NOT_ON_HOST_RULE: Final[str] = "container is not on this host"
 _NO_LIST_RULE: Final[str] = "agent returned no container list"
 _MALFORMED_CONTAINER_RULE: Final[str] = "agent returned a malformed container entry"
 _MISSING_SESSION_RULE: Final[str] = "terminal session not found"
+_CHECK_NOT_FOUND_RULE: Final[str] = "service check not found"
+_LOG_SOURCE_NOT_FOUND_RULE: Final[str] = "log source not found"
+_MALFORMED_PROBE_RULE: Final[str] = "agent returned a malformed probe result"
+_MALFORMED_BACKFILL_RULE: Final[str] = "agent returned a malformed log line"
+_BACKFILL_TIMEOUT_RULE: Final[str] = "the agent did not finish the log backfill before the deadline"
+
+# The verb ``app.services.audit`` reserves for a backfill read (plan 0.4.3: a
+# ``logs.read`` backfill is audited, and the probe beside it is not). It is written
+# here as the audit vocabulary's own spelling rather than reused from the agent
+# protocol's ``OP_LOGS_READ``: the op names a frame, the verb names an audit row,
+# and a change to either must not silently rename the other.
+_LOG_READ_ACTION: Final[str] = "logs.read"
 
 # ------------------------------------------------------------------- module state
 #
@@ -1258,6 +1308,18 @@ def _host_session_count(host_id: str) -> int:
     return sum(1 for term in _sessions.values() if term.host_id == host_id)
 
 
+def _pty_max_session_seconds() -> int:
+    """The configured hard ceiling on a terminal session's life, in seconds.
+
+    ``PTY_MAX_SESSION_SECONDS`` is only the documented default (8 hours, plan 0.4.3);
+    the validated ``settings.pty_max_session_seconds``
+    (``FLEETVIEW_PTY_MAX_SESSION_SECONDS``) is what a new session's ``expires_at``
+    is computed from, so an operator who lowers or raises the ceiling gets it
+    without a code change.
+    """
+    return get_settings().pty_max_session_seconds
+
+
 async def open_terminal(
     session: AsyncSession,
     host: Host,
@@ -1356,7 +1418,7 @@ async def open_terminal(
             now=moment,
         )
         ws_url = f"/api/v1/terminals/{session_id}"
-        expires_at = moment + timedelta(seconds=PTY_MAX_SESSION_SECONDS)
+        expires_at = moment + timedelta(seconds=_pty_max_session_seconds())
         args = {"cols": cols_value, "rows": rows_value, "session_id": session_id}
         try:
             stream = registry.open_stream(
@@ -1521,12 +1583,12 @@ async def close_terminal(
     racing the client — is a no-op rather than a second stream close and a second
     audit write.
 
-    The agent is told to reap the shell by ``stream.close``, which
-    :meth:`app.agent_hub.registry.StreamHandle.aclose` sends for the PTY's stream id
-    and which the agent answers by sending SIGHUP to the shell's process group. The
-    reason travels in the audit row: the channel's frame vocabulary has no
-    ``stream.close`` type, and its decoder refuses a type it does not declare, so
-    the close is an operation on a request frame and carries no free text.
+    The agent is told to close the shell by the enumerated ``pty.close`` operation,
+    which :meth:`app.agent_hub.registry.StreamHandle.aclose` sends on the PTY's stream
+    id and which the agent answers by sending SIGHUP to the shell's process group. The
+    close travels on a request frame, because the channel has no stream-close frame
+    type and no generic close operation — plan 0.4.3 enumerates the host action
+    surface — and it carries no free text: the reason travels in the audit row.
 
     ``session`` is the caller's transaction when it still has one; without it the
     audit row is completed in a transaction of this call's own. ``now`` is accepted
@@ -1603,3 +1665,302 @@ async def close_all_terminals(
     for session_id in doomed:
         await close_terminal(session_id, "backend_restarted", now=moment, session=session)
     return len(doomed)
+
+
+# ------------------------------------------------------------------- on-demand probe
+
+
+async def _host_check_ids(session: AsyncSession, host: Host, requested: Sequence[int]) -> list[int]:
+    """Return ``requested`` once every id is confirmed to name a check on ``host``.
+
+    The agent answers ``probe.run`` over the checks the control plane pushed to it
+    in its last ``config.sync`` — the ids are ``str(service_checks.id)`` — and
+    refuses a request whose ids match none of them with ``invalid_payload``. An id
+    naming another host's check, or no check at all, is the operator's mistake to
+    be told about here as ``404`` before any frame exists, not the agent's error to
+    relay. Duplicates are collapsed keeping the first occurrence, so a check is
+    never run twice by one request.
+    """
+    wanted = list(dict.fromkeys(requested))
+    if not wanted:
+        return []
+    found = set(
+        (
+            await session.execute(
+                select(ServiceCheck.id).where(
+                    ServiceCheck.host_id == host.id,
+                    ServiceCheck.id.in_(wanted),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    missing = [check_id for check_id in wanted if check_id not in found]
+    if missing:
+        raise AppError(
+            code=ErrorCode.not_found,
+            message=_CHECK_NOT_FOUND_RULE,
+            status_code=404,
+            details={"host_id": host.id, "check_ids": missing},
+        )
+    return wanted
+
+
+def _probe_results(payload: Mapping[str, Any]) -> list[ServiceProbeResult]:
+    """Return the probe results of a ``probe.run`` answer, refusing anything malformed.
+
+    One unreadable entry fails the whole answer rather than being dropped: a probe
+    list that silently omits the check that is down is worse than a surface that
+    says the host answered something unusable — the rule :func:`_parse_container_list`
+    follows for a container listing.
+    """
+    entries = payload.get("results")
+    if not isinstance(entries, list):
+        raise _agent_error(_MALFORMED_PROBE_RULE)
+    results: list[ServiceProbeResult] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise _agent_error(_MALFORMED_PROBE_RULE)
+        try:
+            results.append(ServiceProbeResult.model_validate(dict(entry)))
+        except ValidationError as error:
+            raise _agent_error(_MALFORMED_PROBE_RULE) from error
+    return results
+
+
+async def probe_host(
+    session: AsyncSession,
+    host: Host,
+    *,
+    check_ids: Sequence[int] = (),
+) -> list[ServiceProbeResult]:
+    """Run ``host``'s configured service checks now and answer what each found.
+
+    The on-demand ``probe.run`` plan 0.4.3 gives the agent and plan 0.7.5 gives the
+    host Services screen. ``check_ids`` names administrator-defined checks of this
+    host; an empty sequence asks for every check the host is configured with, which
+    the agent reads from an empty ``check_ids`` in the payload. Every requested id
+    is confirmed against the host's own ``service_checks`` rows first, so another
+    host's check never travels to this host and an unknown one is ``404`` before a
+    frame exists.
+
+    The lookup is the only store work this call does, and its transaction is
+    released before the request frame is sent: the probe can wait up to
+    ``PROBE_TIMEOUT`` on a host whose checks are slow, and the connection pool is
+    small enough (plan 0.7.1) that one request holding a connection
+    idle-in-transaction across that wait would starve others.
+
+    No ``host_actions`` row is written: plan 0.4.3 gives the probe "no per-probe
+    audit row". ``agent_offline`` (503) and an agent's own refusal (``agent_error``
+    502) propagate from the registry unchanged, and an answer whose ``results`` is
+    not a list of valid :class:`ServiceProbeResult` entries is answered as a
+    malformed answer (``agent_error`` 502) rather than an empty result list.
+    """
+    requested = await _host_check_ids(session, host, check_ids)
+    if requested:
+        # Release the read-only lookup transaction before the agent round trip: the
+        # connection pool's checkout timeout is ten seconds (app.db.session) and this
+        # wait can last PROBE_TIMEOUT, so a held connection would stall the pool.
+        await session.commit()
+    frame = request_frame(OP_PROBE_RUN, {"check_ids": [str(check_id) for check_id in requested]})
+    answer = await registry.request(host.id, frame, timeout=PROBE_TIMEOUT)
+    return _probe_results(answer.payload)
+
+
+# ---------------------------------------------------------------- log backfill read
+
+
+def _backfill_window(from_offset: int, limit_lines: int | None) -> tuple[int, int]:
+    """Return the effective ``(from_offset, limit_lines)`` of one backfill request.
+
+    ``from_offset`` is floored at 0 and ``limit_lines`` clamped to
+    ``LOG_BACKFILL_MAX_LINES`` — the agent's own ceiling — with 0 meaning the window
+    is bounded by that ceiling rather than by the caller. Nothing here is refused: a
+    caller that asked for more lines than the bound gets the bound, which is what the
+    agent itself does with the bounds it receives (agent/internal/channel/logs.go).
+
+    ``limit_lines`` is an ``int`` rather than an optional one because 0 is exactly
+    what the wire and the audit row mean by "the agent's ceiling": the payload omits
+    the key and the audit summary reads ``limit_lines=0``.
+    """
+    offset = max(0, from_offset)
+    if limit_lines is None or limit_lines <= 0:
+        return offset, 0
+    return offset, min(LOG_BACKFILL_MAX_LINES, int(limit_lines))
+
+
+def _backfill_line(payload: Mapping[str, Any]) -> LogBackfillLine:
+    """Return one backfill line validated from a ``stream.data`` frame's payload.
+
+    The agent streams the tailer's own line JSON — ``seq``, ``ts``, ``level``,
+    ``message`` — one frame per line. A frame that does not validate is a malformed
+    answer rather than a line to invent: a line the product cannot read is refused
+    the same way a malformed probe result is, so a caller never receives a
+    half-decoded window and believes it complete.
+    """
+    try:
+        return LogBackfillLine.model_validate(dict(payload))
+    except ValidationError as error:
+        raise _agent_error(_MALFORMED_BACKFILL_RULE) from error
+
+
+async def read_log_backfill(
+    session: AsyncSession,
+    host: Host,
+    *,
+    source_id: int,
+    actor: User,
+    from_offset: int = 0,
+    limit_lines: int | None = None,
+    now: datetime | None = None,
+) -> LogBackfillResponse:
+    """Read one window of a configured log source's file through the agent's ``logs.read``.
+
+    The operator-initiated backfill plan 0.4.3 names and plan 0.7.5 gives the host
+    Logs screen as "backfill a window". The source must be one this host configured
+    and enabled: the agent knows only the sources the last ``config.sync`` pushed,
+    and an enabled one is exactly what that push carries, so a source belonging to
+    another host or a disabled one is ``404`` here — audited ``denied`` — before any
+    frame exists. A source id never becomes a path: the payload carries the decimal
+    id, the byte offset and the line bound alone, and the agent re-checks the
+    stored path against the host's own ``allowed_roots`` before opening the file.
+
+    The lookup is released before the stream is opened — the read can take up to
+    ``LOG_BACKFILL_TIMEOUT`` and the pool is small — and every outcome writes one
+    ``host_actions`` row with the ``logs.read`` verb plan 0.4.3 reserves for backfill
+    reads:
+
+    * a source this host does not have, or has disabled, records ``denied`` and
+      raises ``404 not_found`` (committed before the error, like every other refusal
+      in this module);
+    * an offline host, a stream ``stream.error`` the agent sent (for example
+      ``unknown_source``), a malformed line frame and a stream that outlives
+      ``LOG_BACKFILL_TIMEOUT`` each record ``error`` with the duration so far and
+      commit it before the failure propagates;
+    * a complete read records ``ok`` with the duration, in the caller's transaction —
+      the router commits it, as the container routes commit theirs.
+
+    The audit arguments are the source id, the effective offset and the effective
+    line bound: no path and no line content ever reaches the trail. The lines are
+    returned to the caller and not inserted into ``log_entries`` — the table has no
+    dedupe key, so re-inserting a window the tailer already shipped would duplicate
+    it, and ``logs.read`` is a read.
+    """
+    moment = _now(now)
+    started_monotonic = _monotonic()
+    offset, limit = _backfill_window(from_offset, limit_lines)
+    args: dict[str, Any] = {
+        "source_id": source_id,
+        "from_offset": offset,
+        "limit_lines": limit,
+    }
+    source = (
+        await session.execute(
+            select(LogSource.id).where(
+                LogSource.id == source_id,
+                LogSource.host_id == host.id,
+                LogSource.enabled.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if source is None:
+        await _deny(
+            session,
+            actor=actor,
+            host=host,
+            action=_LOG_READ_ACTION,
+            args=args,
+            reason=_LOG_SOURCE_NOT_FOUND_RULE,
+            moment=moment,
+        )
+        raise AppError(
+            code=ErrorCode.not_found,
+            message=_LOG_SOURCE_NOT_FOUND_RULE,
+            status_code=404,
+            details={"host_id": host.id, "source_id": source_id},
+        )
+    # Release the read-only lookup transaction before the agent round trip: the
+    # stream can take up to LOG_BACKFILL_TIMEOUT and the pool's checkout timeout is
+    # ten seconds, so the lookup must not hold a connection idle-in-transaction
+    # across it.
+    await session.commit()
+
+    payload: dict[str, Any] = {"source_id": str(source_id), "from_offset": offset}
+    if limit:
+        payload["limit_lines"] = limit
+    try:
+        handle = registry.open_stream(host.id, stream_open_frame(OP_LOGS_READ, payload))
+    except AppError as error:
+        await _record_failure(
+            session,
+            actor=actor,
+            host=host,
+            action=_LOG_READ_ACTION,
+            args=args,
+            error=error.message,
+            moment=moment,
+            started_monotonic=started_monotonic,
+        )
+        raise
+
+    lines: list[LogBackfillLine] = []
+    try:
+        async with asyncio.timeout(LOG_BACKFILL_TIMEOUT):
+            while True:
+                frame = await handle.recv()
+                if frame is None:
+                    break
+                # One ``stream.data`` frame is one line; any other frame the stream
+                # carries is not a line and is skipped rather than invented into one,
+                # the rule the container-log relay applies.
+                if frame.type is not FrameType.STREAM_DATA:
+                    continue
+                lines.append(_backfill_line(frame.payload))
+    except TimeoutError as error:
+        await _record_failure(
+            session,
+            actor=actor,
+            host=host,
+            action=_LOG_READ_ACTION,
+            args=args,
+            error=_BACKFILL_TIMEOUT_RULE,
+            moment=moment,
+            started_monotonic=started_monotonic,
+        )
+        raise _agent_error(_BACKFILL_TIMEOUT_RULE) from error
+    except AppError as error:
+        await _record_failure(
+            session,
+            actor=actor,
+            host=host,
+            action=_LOG_READ_ACTION,
+            args=args,
+            error=error.message,
+            moment=moment,
+            started_monotonic=started_monotonic,
+        )
+        raise
+    finally:
+        # A stream that ended cleanly has already released its handle; one that was
+        # abandoned (a timeout, an agent error, a malformed frame) is closed here so
+        # the agent stops reading the file and the handle leaves the connection.
+        await handle.aclose()
+
+    await record(
+        session,
+        actor=actor,
+        host=host,
+        action=_LOG_READ_ACTION,
+        args=args,
+        result=ActionResult.ok.value,
+        started_at=moment,
+        duration_ms=_elapsed_ms(started_monotonic),
+        now=moment,
+    )
+    return LogBackfillResponse(
+        source_id=source_id,
+        lines=lines,
+        count=len(lines),
+        dropped=handle.dropped,
+    )

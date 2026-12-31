@@ -12,15 +12,19 @@
 #   HOST_ID                 the host's ULID, from /seed/<host-name>.host_id
 #   HOST_NAME               FLEETVIEW_HOST_NAME, the host name the seed job
 #                           created the host under
-#   LOG_SOURCE_APP_ID       log_sources.id of /var/log/fleetview/app.log
-#   LOG_SOURCE_ACCESS_ID    log_sources.id of /var/log/fleetview/access.log
-#   DEPLOYMENT_TARGET_ID    deployment_targets.id of the /srv/app target
+#   LOG_SOURCE_APP_ID       log_sources.id of /var/log/fleetview/app.log, from
+#                           /seed/<host-name>.ids
+#   LOG_SOURCE_ACCESS_ID    log_sources.id of /var/log/fleetview/access.log,
+#                           from /seed/<host-name>.ids
+#   DEPLOYMENT_TARGET_ID    deployment_targets.id of the /srv/app target, from
+#                           /seed/<host-name>.ids
 #
 # The three row ids belong to this host alone: the backend resolves a log batch's
 # source_id and a deployment's target id against the rows the seed job created
-# for that host, so another host's id would be refused. The entrypoint holds the
-# per-host table (it is the single place to change if the seed's numbering
-# moves).
+# for that host, so another host's id would be refused. They are PostgreSQL
+# identity values, so the seed job writes each host's own ids into
+# /seed/<host-name>.ids beside its host id and token, and the entrypoint renders
+# those rather than a numbering restated in the image.
 #
 # The file is installed at build time by deploy/agent/install.sh (--no-unit
 # --no-start), so the image is built through the same installer a real host
@@ -80,12 +84,13 @@ spool_max_bytes: 67108864
 # log_sources.id values for this host, in decimal, which is how the backend
 # attributes shipped lines to a source: the tailer refuses an id that is not a
 # positive decimal integer, before the file is ever opened. The seed job creates
-# these two rows as app and then access for each host in sim-host-a, sim-host-b,
-# sim-host-c order — app and access are also the source tokens
-# fixtures/log-corpus.ndjson carries — which is the numbering the entrypoint's
-# table renders (1 and 2 for sim-host-a on a fresh database). allowed_roots
-# states the host's grant: the directory the agent may read log files from, and
-# nothing wider.
+# these two rows as app and then access for each host — app and access are also
+# the source tokens fixtures/log-corpus.ndjson carries — and writes each host's
+# own ids into /seed/<host-name>.ids, which the entrypoint renders here. The ids
+# are the database's identity values, not a fixed numbering: a row created before
+# the seed shifts them, which is why the host reads them from the seed volume.
+# allowed_roots states the host's grant: the directory the agent may read log
+# files from, and nothing wider.
 log_sources:
   - id: "__LOG_SOURCE_APP_ID__"
     path: /var/log/fleetview/app.log

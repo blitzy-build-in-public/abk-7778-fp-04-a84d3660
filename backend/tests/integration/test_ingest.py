@@ -679,12 +679,20 @@ async def test_the_inventory_and_the_host_meta_reach_the_topology_cache(
     evaluator: _Evaluator,
     store: _RecordingStore,
 ) -> None:
-    """The topology cache gets the inventory and the host's state as it is after mark_up."""
+    """The topology cache gets the trimmed inventory and the host's state after mark_up."""
     report = _report(database.host.id, sequence=15)
 
     await ingest.ingest_report(report, database.host, session=database.session, received_at=NOW)
 
-    assert topology.latest_inventory(database.host.id) == report.inventory
+    latest = topology.latest_inventory(database.host.id)
+    assert latest is not None
+    # The cache holds the projection, not the whole block the agent reported: the
+    # port the report carried, and none of the process table it also carried.
+    assert latest.ports == (80,)
+    assert latest.addresses == ()
+    assert latest.connections == ()
+    assert latest.log_sources == ()
+    assert not hasattr(latest, "processes")
     view = await topology.snapshot(database.session, now=NOW)
     node = next(node for node in view.nodes if node.id == database.host.id)
     assert node.kind == "host"

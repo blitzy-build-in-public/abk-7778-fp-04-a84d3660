@@ -19,10 +19,11 @@ suite pins them without a database, a network or a real sleep:
   ``notification_state``; a 429 waits the ``Retry-After`` delay rather than
   failing the row; a 4xx other than 429 stops after one attempt; a 5xx is
   retried three times and the email channel is unaffected by it;
-* five consecutive failures open a channel's breaker for 60 seconds, the next
-  job is recorded ``circuit_open`` with no adapter call, a failed probe after the
-  cooldown re-opens it for another minute, a success closes it, and one channel's
-  open breaker leaves the other sending;
+* five consecutive failures open a channel's breaker for 60 seconds, the opening
+  logs one WARNING naming the channel, its failure count and the cooldown, the
+  next job is recorded ``circuit_open`` with no adapter call, a failed probe after
+  the cooldown re-opens it for another minute, a success closes it, and one
+  channel's open breaker leaves the other sending;
 * the two channels are separate bulkheads: an email attempt hanging on its relay
   does not delay a Slack post, and an unexpected failure in one worker leaves the
   other delivering;
@@ -1706,7 +1707,7 @@ async def test_a_temporary_smtp_refusal_never_records_the_recipient_address(
     error: BaseException,
     expected: str,
 ) -> None:
-    caplog.set_level(logging.WARNING, logger="app.services.notifications")
+    caplog.set_level(logging.ERROR, logger="app.services.notifications")
     wiring = wire(smtp=_SmtpStub(*[error for _ in range(MAX_ATTEMPTS)]))
 
     await notifications._process_job(await _queued_job(wiring, channel=EMAIL))
@@ -1716,9 +1717,12 @@ async def test_a_temporary_smtp_refusal_never_records_the_recipient_address(
     assert row.attempts == MAX_ATTEMPTS
     assert row.error == expected
     assert len(clock.delays) == MAX_ATTEMPTS - 1
-    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
-    assert warnings, "the failed delivery must still reach the WARNING log"
-    assert all("alice@example.com" not in record.getMessage() for record in warnings)
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert errors, "the undelivered alert must reach the ERROR log"
+    assert [record.getMessage() for record in errors] == [
+        f"notification delivery 1 on {EMAIL} failed after {MAX_ATTEMPTS} attempt(s): {expected}"
+    ]
+    assert all("alice@example.com" not in record.getMessage() for record in errors)
     assert "alice@example.com" not in caplog.text
 
 
@@ -2145,6 +2149,60 @@ async def test_breaker_opens_on_the_fifth_failure_and_closes_after_the_cooldown(
     assert breaker.failures == 0
     assert breaker.open_until is None
     assert len(wiring.slack.calls) == calls_while_closed + 1
+
+
+async def test_opening_the_breaker_logs_one_warning_naming_channel_failures_and_cooldown(
+    wire: Any, clock: _Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The open transition leaves a record of its own, without waiting for another job.
+
+    Four failed jobs stay quiet, the fifth opens the breaker and logs one WARNING
+    naming the channel, the failure count and the cooldown, a failed probe after the
+    cooldown logs one more for its reopening, and the successful probe that closes
+    the breaker logs none.
+    """
+    caplog.set_level(logging.WARNING, logger="app.services.notifications")
+    wiring = wire()
+    wiring.slack.responses[:] = [_FakeResponse(500) for _ in range(40)]
+
+    def breaker_warnings() -> list[logging.LogRecord]:
+        return [
+            record
+            for record in caplog.records
+            if record.name == "app.services.notifications" and record.levelno == logging.WARNING
+        ]
+
+    cooldown = f"{BREAKER_COOLDOWN_SECONDS:g}s"
+    for _ in range(BREAKER_THRESHOLD - 1):
+        await notifications._process_job(await _queued_job(wiring, channel=SLACK))
+    assert breaker_warnings() == []
+
+    await notifications._process_job(await _queued_job(wiring, channel=SLACK))
+
+    opened = breaker_warnings()
+    assert len(opened) == 1
+    message = opened[0].getMessage()
+    assert SLACK in message
+    assert str(BREAKER_THRESHOLD) in message
+    assert cooldown in message
+
+    breaker = notifications._breakers[SLACK]
+    assert breaker.open_until == clock.now + BREAKER_COOLDOWN_SECONDS
+
+    clock.now += BREAKER_COOLDOWN_SECONDS
+    await notifications._process_job(await _queued_job(wiring, channel=SLACK))
+
+    reopened = breaker_warnings()
+    assert len(reopened) == 2
+    assert str(BREAKER_THRESHOLD + 1) in reopened[1].getMessage()
+    assert cooldown in reopened[1].getMessage()
+
+    clock.now += BREAKER_COOLDOWN_SECONDS
+    wiring.slack.responses[:] = [_FakeResponse(200)]
+    await notifications._process_job(await _queued_job(wiring, channel=SLACK))
+
+    assert breaker.open_until is None
+    assert len(breaker_warnings()) == 2
 
 
 async def test_a_failed_probe_after_the_cooldown_reopens_the_breaker_for_another_minute(

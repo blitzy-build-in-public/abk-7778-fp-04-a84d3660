@@ -378,6 +378,16 @@ class Settings(BaseSettings):
     log_retention_days: int = Field(
         default=14, ge=1, le=3650, validation_alias="FLEETVIEW_LOG_RETENTION_DAYS"
     )
+    # Default 8 hours: the hard ceiling on a terminal session's life whatever the
+    # operator is doing in it (plan 0.4.3's configurable hard maximum). The bounds
+    # keep a mistyped value from switching the ceiling off — a session may not
+    # outlive a week — or from ending a session before an operator can type in it.
+    pty_max_session_seconds: int = Field(
+        default=28_800,
+        ge=60,
+        le=604_800,
+        validation_alias="FLEETVIEW_PTY_MAX_SESSION_SECONDS",
+    )
     public_url: _RequiredStr = Field(
         default="http://localhost:8000", validation_alias="FLEETVIEW_PUBLIC_URL"
     )
@@ -684,11 +694,13 @@ def _scrub_record(record: logging.LogRecord) -> logging.LogRecord:
     record's structured members — the ``extra=`` attributes a formatter such as
     :class:`app.main.JsonLogFormatter` prints under their own keys — are every
     field a formatter prints, so scrubbing them covers this application's
-    formatter and any library's. One implementation serves both the record
-    factory and :class:`RedactionFilter`: the factory scrubs what the record
-    already carries when it is built, and the filter scrubs the ``extra=``
-    members that ``logging.Logger.makeRecord`` attaches to the record only after
-    the factory has returned.
+    formatter and any library's. One implementation serves the record factory,
+    the member mapping the factory leaves on the record and
+    :class:`RedactionFilter`: the factory scrubs what the record already carries
+    when it is built, the mapping scrubs each ``extra=`` member
+    ``logging.Logger.makeRecord`` attaches only after the factory has returned,
+    and the filter scrubs a record that reached a covered handler without passing
+    through the factory at all.
     """
     # Compose the message before scrubbing it: scrubbing the template alone
     # would rewrite a placeholder sitting right after a key word (``"%s"`` after
@@ -745,6 +757,48 @@ def _scrub_record(record: logging.LogRecord) -> logging.LogRecord:
     return record
 
 
+class _ScrubbingRecordMembers(dict[str, Any]):
+    """A record's member mapping that scrubs each member assigned to it.
+
+    ``logging.Logger.makeRecord`` attaches a caller's ``extra=`` members to the
+    record only after the record factory has returned, through
+    ``record.__dict__[key] = value``, so a factory that only scrubbed the record
+    it built would leave them to whichever handler happened to carry a
+    :class:`RedactionFilter`. The factory therefore hands the record back with
+    its members held in this mapping: every non-standard member written into the
+    mapping afterwards — one at a time or in bulk — is redacted by
+    :func:`_redact_structured_value` on the way in, so a handler attached later
+    to any logger — including one outside ``_REDACTED_LOGGER_NAMES`` with
+    ``propagate=False`` — receives an already-redacted record and needs no filter
+    of its own.
+
+    ``logging.makeLogRecord`` fills a record's members in bulk through
+    ``record.__dict__.update``, which in CPython does not go through
+    :meth:`__setitem__`, so :meth:`update` is overridden to route each member
+    through it as well. A record's standard attributes pass through untouched:
+    :func:`_scrub_record` has already scrubbed them in the shape each of them
+    needs — ``msg`` and ``args`` separately, ``exc_text`` and ``stack_info`` as
+    rendered text — and ``message`` and ``asctime`` are what
+    :class:`logging.Formatter` writes as it renders. Scrubbing is idempotent, so
+    :class:`RedactionFilter` running :func:`_scrub_record` over such a record
+    again leaves it as it was.
+    """
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if key not in _STANDARD_RECORD_ATTRIBUTES:
+            value = _redact_structured_value(value)
+        super().__setitem__(key, value)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        if len(args) > 1:
+            raise TypeError(f"update expected at most 1 argument, got {len(args)}")
+        for entries in args:
+            for key, value in dict(entries).items():
+                self[key] = value
+        for key, value in kwargs.items():
+            self[key] = value
+
+
 class RedactionFilter(logging.Filter):
     """Scrub credentials from a record before any handler formats it.
 
@@ -783,10 +837,19 @@ _record_factory_delegate: Callable[..., logging.LogRecord] = logging.LogRecord
 def _build_redacting_record_factory(
     delegate: Callable[..., logging.LogRecord],
 ) -> Callable[..., logging.LogRecord]:
-    """Return a factory that creates the record ``delegate`` would, scrubbed as it is built."""
+    """Return a factory that creates the record ``delegate`` would, scrubbed as it is built.
+
+    The record is scrubbed once here and then handed back holding its members in
+    :class:`_ScrubbingRecordMembers`, which scrubs the ``extra=`` members
+    ``logging.Logger.makeRecord`` assigns after this factory has returned. That
+    is what makes the redaction hold for a handler attached later to a logger
+    the install's filters never reached.
+    """
 
     def _redacting_record_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
-        return _scrub_record(delegate(*args, **kwargs))
+        record = _scrub_record(delegate(*args, **kwargs))
+        record.__dict__ = _ScrubbingRecordMembers(record.__dict__)
+        return record
 
     return _redacting_record_factory
 
@@ -800,16 +863,22 @@ def install_log_redaction() -> None:
     """Make every log record this process creates from now on carry no credential.
 
     The primary control is a log-record factory registered with
-    ``logging.setLogRecordFactory``: each record is scrubbed as it is built, so
-    coverage does not depend on the caller's logging configuration — an
-    application logger such as ``app.services.ingest`` is covered whether or not
-    a root handler exists (uvicorn installs none), and a handler attached later
-    receives an already-redacted record. :class:`RedactionFilter` is also
-    attached to the root logger, the loggers in ``_REDACTED_LOGGER_NAMES`` and
-    the handlers they hold at call time, which covers records built directly
-    with ``logging.LogRecord`` (bypassing the factory) or created before this
-    call. No root handler is added, so a later ``logging.basicConfig()`` still
-    configures one.
+    ``logging.setLogRecordFactory``: each record is scrubbed as it is built and
+    is handed back holding its members in a mapping that scrubs every
+    non-standard member assigned to it afterwards.
+    ``logging.Logger.makeRecord`` attaches a caller's ``extra=`` members to the
+    record only after the factory has returned, so that mapping is what covers
+    them. Coverage therefore does not depend on the caller's logging
+    configuration — an application logger such as ``app.services.ingest`` is
+    covered whether or not a root handler exists (uvicorn installs none), and a
+    handler attached later to any logger, including one outside
+    ``_REDACTED_LOGGER_NAMES`` with ``propagate=False``, receives an
+    already-redacted record whose ``extra=`` members carry no credential.
+    :class:`RedactionFilter` is also attached to the root logger, the loggers in
+    ``_REDACTED_LOGGER_NAMES`` and the handlers they hold at call time, which
+    covers records built directly with ``logging.LogRecord`` (bypassing the
+    factory) or created before this call. No root handler is added, so a later
+    ``logging.basicConfig()`` still configures one.
 
     Call it from the application lifespan and from the CLI, never at import time,
     so importing the configuration cannot reconfigure logging as a side effect.

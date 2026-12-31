@@ -2,8 +2,9 @@
 
 Reviewer action: open Host -> Services on a host running nginx and redis, then stop
 redis. Observable result: nginx and redis are both listed with their signature, display
-name, listening ports and ``ok`` — ``unit`` is ``null`` because the simulated host has no
-systemd (plan 0.10.1), while a systemd host's unit name is covered by the unit tests.
+name, process name, listening ports and ``ok`` — ``unit`` is ``null`` because the simulated
+host has no systemd (plan 0.10.1), while a systemd host's unit name is covered by the unit
+tests.
 Stopping redis flips its health to ``down`` within one interval, appends a health event,
 and its port disappears from the host's open ports.
 
@@ -27,6 +28,10 @@ from support import REPORT_INTERVAL_SECONDS, SEEDED_HOSTS, wait_for
 # The two services the simulated host runs (plan 0.10.1) and the ports they listen on:
 # nginx on 8080 from deploy/simhost/nginx.conf, redis-server on 6379.
 EXPECTED_SERVICES = {"nginx": 8080, "redis": 6379}
+
+# The process name discovery resolves for each signature: nginx's own process name, and
+# redis-server as the Debian package names redis's process.
+EXPECTED_PROCESSES = {"nginx": "nginx", "redis": "redis-server"}
 
 # The topology snapshot is rebuilt every 30 s (plan 0.7.4), so a port that stopped being
 # reported takes at most one refresh to disappear; the bound allows two.
@@ -53,7 +58,7 @@ def _seeded_host(api: Any, name: str) -> dict[str, Any]:
 
 
 def test_nginx_and_redis_are_discovered_with_ports_and_health(admin: Any) -> None:
-    """Every simulated host reports nginx and redis with their ports and a healthy status."""
+    """Every simulated host reports nginx and redis with their process, ports and health."""
     for name in SEEDED_HOSTS:
         host = _seeded_host(admin, name)
         found = _by_signature(_services(admin, host["id"]))
@@ -65,6 +70,10 @@ def test_nginx_and_redis_are_discovered_with_ports_and_health(admin: Any) -> Non
             entry = found[signature]
             service = entry["service"]
             assert service["display_name"], f"{signature} carries no display name"
+            assert service.get("process") == EXPECTED_PROCESSES[signature], (
+                f"{signature} on {name} reports process {service.get('process')!r}, not "
+                f"{EXPECTED_PROCESSES[signature]!r}"
+            )
             assert service["unit"] is None, (
                 f"{signature} on {name} carries unit {service['unit']!r}; the simulated host "
                 "has no systemd, so its services are discovered from processes and ports"

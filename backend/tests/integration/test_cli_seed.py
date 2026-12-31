@@ -15,15 +15,20 @@ What is asserted here:
   fixture names, three host tokens, the five alert rules — the four default operator
   rules plus the system-owned host-down rule the liveness sweep opens — with their exact
   thresholds, three service checks, three deployment targets and six log sources — ids
-  1..6 in host order (sim-host-a: app 1, access 2; sim-host-b: 3, 4; sim-host-c: 5, 6),
-  the numbering deploy/simhost/entrypoint.sh renders into the agents' configuration —
-  plus the two seed-volume files per host (the token file at mode 0600, the token
-  verifying against the stored digest).
+  1..6 in host order (sim-host-a: app 1, access 2; sim-host-b: 3, 4; sim-host-c: 5, 6) on
+  a fresh database — plus the three seed-volume files per host: the token file at mode
+  0600 whose token verifies against the stored digest, the host id file, and the row-id
+  file at mode 0644 naming that host's own ``log_sources.id`` values and
+  ``deployment_targets.id``, which is what deploy/simhost/entrypoint.sh renders into the
+  agent's configuration.
 * A second run creates nothing and changes nothing: same ids, same token digests, same
   row counts, same files.
 * An unusable agent credential — a missing token file, a stale token file or a revoked
   token row — is reissued on the next run, the file is rewritten, and a host left
   ``auth_failed`` returns to ``pending``.
+* Rows created before the seed shift the identity ids the seeded rows receive, and each
+  simulated host's row-id file still carries its own rows' ids rather than a fixed
+  numbering; a stale row-id file is rewritten with the ids the database holds.
 * The administrator pair unset skips the administrator with a warning and still exits 0;
   an existing administrator is left untouched whatever its role or password digest.
 * ``create-user`` creates an account (role defaulting to viewer, password read from a
@@ -77,6 +82,10 @@ pytestmark = pytest.mark.integration
 
 # A host id is a 26-character uppercase Crockford ULID (app.schemas.common.new_ulid).
 ULID_PATTERN = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+
+# The ULID of the host a test creates before the seed runs, so the seeded log sources and
+# deployment targets do not receive the ids a fresh database would hand them.
+_PREEXISTING_HOST_ID = "01J9Z6PRE3XSTH0STA00000000"
 
 # Credential-shaped values are assembled at run time so no literal secret sits in this
 # file; these are test values for one test run, never deployed secrets.
@@ -184,7 +193,7 @@ class _Snapshot:
     tokens: tuple[tuple[str, str, str, object], ...]
     rules: tuple[tuple[object, ...], ...]
     checks: tuple[tuple[str, str, str, int | None, str | None, int], ...]
-    targets: tuple[tuple[str, str, str, str, str, str, str | None], ...]
+    targets: tuple[tuple[int, str, str, str, str, str, str, str | None], ...]
     log_sources: tuple[tuple[int, str, str, str, str, bool], ...]
 
 
@@ -237,6 +246,7 @@ async def _snapshot(dsn: str) -> _Snapshot:
             )
             targets = tuple(
                 (
+                    row.id,
                     row.host_id,
                     row.repo_path,
                     row.remote,
@@ -290,6 +300,23 @@ def _read(database: _Database) -> _Snapshot:
 def _write(database: _Database, statement: sa.Executable) -> None:
     """Apply one write to ``database``."""
     asyncio.run(_mutate(database.dsn, statement))
+
+
+def _expected_ids_file(snapshot: _Snapshot, host_id: str) -> str:
+    """Return the row-id file a host's entrypoint reads, built from the rows in the database.
+
+    The three ``key=value`` lines are written out literally here rather than rendered by
+    ``app.cli``'s own helper, so the assertion compares what the seed published with what
+    the database holds for that host: its own two ``log_sources.id`` values, app before
+    access, and its own ``deployment_targets.id``.
+    """
+    source_ids = {row[2]: row[0] for row in snapshot.log_sources if row[1] == host_id}
+    target_id = next(row[0] for row in snapshot.targets if row[1] == host_id)
+    return (
+        f"log_source_app_id={source_ids['app']}\n"
+        f"log_source_access_id={source_ids['access']}\n"
+        f"deployment_target_id={target_id}\n"
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -425,6 +452,7 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
         assert (kind, target, port, path, interval) == ("http", "127.0.0.1", 8080, "/health", 60)
     assert len(snapshot.targets) == 3
     for (
+        target_id,
         host_id,
         repo_path,
         remote,
@@ -434,6 +462,7 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
         compose_file,
     ) in snapshot.targets:
         assert host_id in {row[0] for row in snapshot.hosts}
+        assert target_id >= 1
         assert (repo_path, remote, branch, service_kind, service_name, compose_file) == (
             "/srv/app",
             "origin",
@@ -443,9 +472,10 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
             "/srv/app/docker-compose.yml",
         )
 
-    # Six log sources, two per host, numbered 1..6 in host order with app before access:
-    # deploy/simhost/entrypoint.sh renders exactly this table into each simulated host's
-    # agent configuration, and deploy/simhost/agent.yaml follows the same two paths.
+    # Six log sources, two per host, numbered 1..6 in host order with app before access on a
+    # fresh database: the ids are PostgreSQL's to assign, so each host's row-id file below
+    # carries the ids its own rows hold for deploy/simhost/entrypoint.sh to render, and
+    # deploy/simhost/agent.yaml follows the same two paths.
     host_ids = {name: host_id for host_id, name, _, _ in snapshot.hosts}
     assert snapshot.log_sources == tuple(
         (
@@ -466,8 +496,10 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
         )
     )
 
-    # The seed volume holds one host id and one agent token per host, and each token
-    # verifies against the digest the database stored for that host.
+    # The seed volume holds one host id, one agent token and one row-id file per host: each
+    # token verifies against the digest the database stored for that host, and each row-id
+    # file names the log_sources.id values and deployment_targets.id that host's own rows
+    # hold, which deploy/simhost/entrypoint.sh renders into the agent configuration.
     token_files = {
         name: (database.seed_dir / f"{name}.token").read_text(encoding="utf-8")
         for _, name, _, _ in snapshot.hosts
@@ -476,6 +508,9 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
     digests = {row[0]: row[1] for row in snapshot.tokens}
     for host_id, name, _, _ in snapshot.hosts:
         assert (database.seed_dir / f"{name}.host_id").read_text(encoding="utf-8") == f"{host_id}\n"
+        row_ids_path = database.seed_dir / f"{name}.ids"
+        assert row_ids_path.read_text(encoding="utf-8") == _expected_ids_file(snapshot, host_id)
+        assert stat.S_IMODE(row_ids_path.stat().st_mode) == 0o644
         raw = token_files[name]
         assert raw.endswith("\n") and raw.count("\n") == 1
         token = raw.rstrip("\n")
@@ -738,6 +773,99 @@ def test_seed_leaves_an_existing_log_source_untouched(
     # No row added, none renumbered and none rewritten back to the seeded values.
     assert _read(database) == edited
     assert [row[0] for row in edited.log_sources] == [1, 2, 3, 4, 5, 6]
+
+
+def test_seed_publishes_each_hosts_own_row_ids_whatever_earlier_rows_exist(
+    database: _Database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Rows created before the seed shift the ids, and each host still renders its own.
+
+    ``log_sources.id`` and ``deployment_targets.id`` are PostgreSQL identity columns, so a
+    host with a log source and a deployment target created before the seed — one added in
+    the dashboard, say — moves every id the seed's own inserts receive. The ids are
+    published into the seed volume's ``<host-name>.ids`` file, which is what
+    deploy/simhost/entrypoint.sh parses into the agent configuration, so each simulated
+    host names the rows the database holds for it alone rather than a fixed numbering.
+    """
+    _write(
+        database,
+        sa.insert(Host).values(id=_PREEXISTING_HOST_ID, name="preexisting-host"),
+    )
+    _write(
+        database,
+        sa.insert(LogSource).values(
+            host_id=_PREEXISTING_HOST_ID,
+            name="early",
+            path="/var/log/early.log",
+            allowed_root="/var/log",
+            enabled=True,
+        ),
+    )
+    _write(
+        database,
+        sa.insert(DeploymentTarget).values(
+            host_id=_PREEXISTING_HOST_ID,
+            repo_path="/srv/early",
+            remote="origin",
+            branch="main",
+            service_kind="compose",
+            service_name="early",
+        ),
+    )
+    assert ULID_PATTERN.fullmatch(_PREEXISTING_HOST_ID)
+
+    assert _seed(database) == 0
+    capsys.readouterr()
+    snapshot = _read(database)
+
+    # The pre-existing rows took ids 1, so every seeded row's id is shifted off the numbering
+    # a fresh database hands out, and each simulated host still names its own rows.
+    early_source = next(row for row in snapshot.log_sources if row[1] == _PREEXISTING_HOST_ID)
+    early_target = next(row for row in snapshot.targets if row[1] == _PREEXISTING_HOST_ID)
+    assert (early_source[0], early_target[0]) == (1, 1)
+    host_ids = {name: host_id for host_id, name, _, _ in snapshot.hosts}
+    for name in cli.SIMULATED_HOST_NAMES:
+        host_id = host_ids[name]
+        source_ids = {row[2]: row[0] for row in snapshot.log_sources if row[1] == host_id}
+        target_id = next(row[0] for row in snapshot.targets if row[1] == host_id)
+        assert source_ids["app"] > early_source[0]
+        assert source_ids["access"] > early_source[0]
+        assert source_ids["app"] != source_ids["access"]
+        assert target_id > early_target[0]
+        assert (database.seed_dir / f"{name}.ids").read_text(encoding="utf-8") == (
+            _expected_ids_file(snapshot, host_id)
+        )
+
+
+def test_seed_rewrites_a_stale_row_ids_file(
+    database: _Database, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A row-id file that does not match the database is rewritten from the rows themselves.
+
+    A seed volume restored beside a database whose identity sequences moved on, or a
+    truncated file, would otherwise leave the agent naming rows that are not its own — the
+    backend refuses such a log batch with 404 — so the next seed run rewrites the file the
+    way it rewrites a mismatched host id file.
+    """
+    assert _seed(database) == 0
+    capsys.readouterr()
+    snapshot = _read(database)
+    host_ids = {name: host_id for host_id, name, _, _ in snapshot.hosts}
+    stale_path = database.seed_dir / "sim-host-b.ids"
+    stale_path.write_text(
+        "log_source_app_id=1\nlog_source_access_id=2\ndeployment_target_id=1\n",
+        encoding="utf-8",
+    )
+    missing_path = database.seed_dir / "sim-host-c.ids"
+    missing_path.unlink()
+
+    assert _seed(database) == 0
+    capsys.readouterr()
+    assert _read(database) == snapshot
+    for name in ("sim-host-b", "sim-host-c"):
+        path = database.seed_dir / f"{name}.ids"
+        assert path.read_text(encoding="utf-8") == _expected_ids_file(snapshot, host_ids[name])
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644
 
 
 def test_seed_fails_cleanly_when_the_seed_directory_cannot_be_written(

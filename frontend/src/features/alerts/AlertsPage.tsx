@@ -73,6 +73,11 @@
  *   the Slack webhook are process environment on the backend (plan 0.4.7) and
  *   appear in no model this file reads; the Channels column shows the channel
  *   names and the recipient count, never an address.
+ * - **The tab list and the view body are one tab/panel pair** (plan 0.6.5,
+ *   finding CR2-F03). All three views render inside one `role="tabpanel"`
+ *   element carrying `VIEW_PANEL_ID`: every tab points `aria-controls` at it
+ *   and the panel names the selected view tab through `aria-labelledby`, so
+ *   assistive technology can move from a tab to the view it switched to.
  *
  * Scope bounds follow plan 0.9.2: no escalation, on-call, grouping, inhibition,
  * maintenance-window, per-user preference, saved view, export or i18n control
@@ -106,7 +111,7 @@ import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
-import { Tabs } from '../../components/ui/Tabs';
+import { Tabs, tabId } from '../../components/ui/Tabs';
 import type { TabItem } from '../../components/ui/Tabs';
 import { Toast } from '../../components/ui/Toast';
 import type { ToastTone } from '../../components/ui/Toast';
@@ -231,6 +236,15 @@ function viewAlertRows(view: InstanceView, rows: AlertWithContext[]): AlertWithC
 const PAGE_TITLE = 'Alerts';
 const PAGE_INTRO = 'Thresholds evaluated against every agent report, and the instances they open.';
 const VIEW_TAB_LIST_LABEL = 'Alert views';
+
+/**
+ * Id of the panel the view tabs control. The Rules card and the Active/History
+ * alerts card replace each other inside this one `role="tabpanel"` element, so
+ * every tab points `aria-controls` at the same id and the panel names the
+ * selected view tab through `tabId(VIEW_PANEL_ID, activeView)`. One alerts screen
+ * renders at a time, so the constant is unique in the document.
+ */
+const VIEW_PANEL_ID = 'fv-alerts-view-panel';
 
 const RULES_CARD_TITLE = 'Alert rules';
 const RULES_TABLE_CAPTION = 'Alert rules';
@@ -760,6 +774,19 @@ const INTRO_STYLE: CSSProperties = {
 };
 
 /**
+/**
+ * The view panel below the tabs. It lays the active view's card out exactly as
+ * the page laid it out before the panel existed — a column flex item, full
+ * width, free to shrink inside the page — so the `role="tabpanel"`
+ * association changes nothing on screen.
+ */
+const PANEL_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  minWidth: 0,
+};
+
+/**
  * The sentence naming the instance the URL selected: the muted body text the
  * page intro uses, so the note reads as an annotation on the queue beneath it
  * rather than as a second heading.
@@ -1085,95 +1112,106 @@ export function AlertsPage(): ReactElement {
           value={activeView}
           onChange={handleViewChange}
           aria-label={VIEW_TAB_LIST_LABEL}
+          panelId={VIEW_PANEL_ID}
         />
 
-        {activeView === 'rules' ? (
-          <Card
-            title={RULES_CARD_TITLE}
-            actions={
-              <RoleGate required="admin">
-                <Button variant="primary" onClick={openCreateRule}>
-                  {NEW_RULE_LABEL}
-                </Button>
-              </RoleGate>
-            }
-          >
-            {rulesError === null ? (
-              /* The `Table` primitive owns the focusable horizontal scroll
-                 region, so the rules table adds no scroll wrapper of its own. */
-              <Table<AlertRuleWithOverrides>
-                columns={ruleColumns}
-                rows={rulesQuery.data ?? []}
-                rowKey={(entry) => String(entry.rule.id)}
-                loading={rulesQuery.isLoading}
-                empty={<StateMessage kind="empty" message={EMPTY_RULES_MESSAGE} />}
-                caption={RULES_TABLE_CAPTION}
-              />
-            ) : (
-              // The failure replaces the table rather than sitting inside it: a
-              // column header over an empty body would read as "no rules".
-              <StateMessage kind="error" message={rulesError} onRetry={retryRules} />
-            )}
-          </Card>
-        ) : (
-          <Card
-            title={activeView === 'active' ? ACTIVE_CARD_TITLE : HISTORY_CARD_TITLE}
-            actions={
-              // The linked-alert selection is the only thing "Show all alerts"
-              // clears, so the control exists only while a selection stands.
-              linkedAlertId === null ? undefined : (
-                <Button variant="secondary" size="sm" onClick={showAllAlerts}>
-                  {SHOW_ALL_ALERTS_LABEL}
-                </Button>
-              )
-            }
-          >
-            {linkedMissingMessage !== null ? (
-              /*
-               * The id the URL names is not in the alert list: a sentence in
-               * place of the table, because an empty table would read as "no
-               * alerts at all" rather than "not this one".
-               */
-              <StateMessage kind="empty" message={linkedMissingMessage} />
-            ) : (
-              <div style={INSTANCE_BODY_STYLE}>
-                {linkedBanner}
-                <AlertTable
-                  // The rows the view renders: its own rows without a
-                  // selection, and the linked row alone with one.
-                  rows={
-                    linkedAlertId === null
-                      ? viewAlertRows(activeView, alertsQuery.data ?? [])
-                      : linkedRow === undefined
-                        ? []
-                        : [linkedRow]
-                  }
-                  // Either instance read still in flight is the loading
-                  // surface: the queue's own read, or the lookup that decides
-                  // which row the URL names.
-                  loading={alertsQuery.isLoading || linkedLookupQuery.isLoading}
-                  error={alertsError}
-                  onRetry={retryAlerts}
-                  // The filters in force, so the State control reads the view's
-                  // default (`resolved` in the resolved history) and the host
-                  // and window the operator chose.
-                  filters={effectiveFilters}
-                  onFiltersChange={handleFiltersChange}
-                  hosts={hostOptions}
-                  caption={ALERTS_TABLE_CAPTION}
-                  // The Active view keeps only the open states, so its State
-                  // filter offers those alone under "All open"; History passes
-                  // no scope and keeps the default four-state filter.
-                  stateScope={activeView === 'active' ? ACTIVE_STATE_SCOPE : undefined}
-                  // A resolved instance has nothing left to acknowledge, so the
-                  // History view passes no actions at all and the column is
-                  // absent.
-                  actions={activeView === 'active' ? renderAlertActions : undefined}
+        {/* The view the selected tab controls: one panel over all three views,
+            named by whichever tab is selected, so a screen reader can move
+            between the tab list and the view it shows. */}
+        <div
+          role="tabpanel"
+          id={VIEW_PANEL_ID}
+          aria-labelledby={tabId(VIEW_PANEL_ID, activeView)}
+          style={PANEL_STYLE}
+        >
+          {activeView === 'rules' ? (
+            <Card
+              title={RULES_CARD_TITLE}
+              actions={
+                <RoleGate required="admin">
+                  <Button variant="primary" onClick={openCreateRule}>
+                    {NEW_RULE_LABEL}
+                  </Button>
+                </RoleGate>
+              }
+            >
+              {rulesError === null ? (
+                /* The `Table` primitive owns the focusable horizontal scroll
+                   region, so the rules table adds no scroll wrapper of its own. */
+                <Table<AlertRuleWithOverrides>
+                  columns={ruleColumns}
+                  rows={rulesQuery.data ?? []}
+                  rowKey={(entry) => String(entry.rule.id)}
+                  loading={rulesQuery.isLoading}
+                  empty={<StateMessage kind="empty" message={EMPTY_RULES_MESSAGE} />}
+                  caption={RULES_TABLE_CAPTION}
                 />
-              </div>
-            )}
-          </Card>
-        )}
+              ) : (
+                // The failure replaces the table rather than sitting inside it: a
+                // column header over an empty body would read as "no rules".
+                <StateMessage kind="error" message={rulesError} onRetry={retryRules} />
+              )}
+            </Card>
+          ) : (
+            <Card
+              title={activeView === 'active' ? ACTIVE_CARD_TITLE : HISTORY_CARD_TITLE}
+              actions={
+                // The linked-alert selection is the only thing "Show all alerts"
+                // clears, so the control exists only while a selection stands.
+                linkedAlertId === null ? undefined : (
+                  <Button variant="secondary" size="sm" onClick={showAllAlerts}>
+                    {SHOW_ALL_ALERTS_LABEL}
+                  </Button>
+                )
+              }
+            >
+              {linkedMissingMessage !== null ? (
+                /*
+                 * The id the URL names is not in the alert list: a sentence in
+                 * place of the table, because an empty table would read as "no
+                 * alerts at all" rather than "not this one".
+                 */
+                <StateMessage kind="empty" message={linkedMissingMessage} />
+              ) : (
+                <div style={INSTANCE_BODY_STYLE}>
+                  {linkedBanner}
+                  <AlertTable
+                    // The rows the view renders: its own rows without a
+                    // selection, and the linked row alone with one.
+                    rows={
+                      linkedAlertId === null
+                        ? viewAlertRows(activeView, alertsQuery.data ?? [])
+                        : linkedRow === undefined
+                          ? []
+                          : [linkedRow]
+                    }
+                    // Either instance read still in flight is the loading
+                    // surface: the queue's own read, or the lookup that decides
+                    // which row the URL names.
+                    loading={alertsQuery.isLoading || linkedLookupQuery.isLoading}
+                    error={alertsError}
+                    onRetry={retryAlerts}
+                    // The filters in force, so the State control reads the view's
+                    // default (`resolved` in the resolved history) and the host
+                    // and window the operator chose.
+                    filters={effectiveFilters}
+                    onFiltersChange={handleFiltersChange}
+                    hosts={hostOptions}
+                    caption={ALERTS_TABLE_CAPTION}
+                    // The Active view keeps only the open states, so its State
+                    // filter offers those alone under "All open"; History passes
+                    // no scope and keeps the default four-state filter.
+                    stateScope={activeView === 'active' ? ACTIVE_STATE_SCOPE : undefined}
+                    // A resolved instance has nothing left to acknowledge, so the
+                    // History view passes no actions at all and the column is
+                    // absent.
+                    actions={activeView === 'active' ? renderAlertActions : undefined}
+                  />
+                </div>
+              )}
+            </Card>
+          )}
+        </div>
       </div>
 
       {/*

@@ -42,9 +42,9 @@ _RelayAddress = Annotated[str, AfterValidator(validate_email_address)]
 class WorkerStatus(BaseModel):
     """Last outcome of one background job, as ``GET /api/v1/system/health`` reports it.
 
-    ``job`` is the job's name — the scheduler's eight loops ``liveness``, ``evaluation``,
-    ``topology``, ``log_partitions``, ``retention``, ``influx_tasks``, ``agent_channels``
-    and ``housekeeping``, the two ingest stages ``ingest_evaluation`` and
+    ``job`` is the job's name — the scheduler's nine loops ``liveness``, ``evaluation``,
+    ``topology``, ``log_partitions``, ``retention``, ``influx_tasks``, ``agent_channels``,
+    ``housekeeping`` and ``uptime_closer``, the two ingest stages ``ingest_evaluation`` and
     ``ingest_discovery`` that run inside each accepted report rather than on a tick, or
     ``notifications`` for the continuous notification dispatcher that
     :func:`app.workers.scheduler.status` publishes beside them (plan 0.7.4, 0.14.2). The
@@ -76,11 +76,16 @@ class WorkersHealth(HealthComponent):
     Plan 0.7.3 types the ``workers`` member as a :class:`HealthComponent`, and plan
     0.7.4 requires every background job's failure to be visible in the same response.
     This subclass is both: ``ok`` is ``False`` whenever any job's ``last_error`` is set,
-    ``detail`` says in a sentence what is wrong, and ``jobs`` names the job that failed.
-    ``jobs`` carries the eight scheduled loops, the two ingest stages and the
-    ``notifications`` dispatcher job, so a dispatcher that is not running, an open circuit
-    breaker, a failed delivery or an ingest stage failing inside its savepoint marks this
-    component ``ok=False`` with the failing jobs named in ``detail``.
+    ``detail`` says in a sentence what is wrong and names the failing jobs, and ``jobs``
+    carries every job's last outcome — the nine scheduled loops, the two ingest stages
+    and the ``notifications`` dispatcher job. A dispatcher that is not running, an open
+    circuit breaker, a failed delivery or an ingest stage failing inside its savepoint
+    therefore marks this component ``ok=False`` with the failing jobs named in
+    ``detail``. The authenticated
+    ``GET /api/v1/system/health`` publishes that list; the unauthenticated ``GET /healthz``
+    reports the same ``ok``, ``detail`` and ``jobs`` members with ``jobs`` empty, because a
+    job's ``last_error`` is driver or client text that can name a DSN, a table or a path
+    (see :mod:`app.services.health`).
     Unknown keys are forbidden through :class:`HealthComponent`'s closed configuration.
     """
 
@@ -102,8 +107,9 @@ class HealthReport(BaseModel):
     - ``database``: PostgreSQL reachability.
     - ``influx``: time-series reachability, and the reason when a bucket or a rollup
       task is missing.
-    - ``agent_channels``: the control-channel registry; ``detail`` may carry a count
-      such as ``"3 connected"``.
+    - ``agent_channels``: the control-channel registry; ``detail`` carries a count such
+      as ``"3 connected"``, and ``ok`` is ``False`` with ``"channel sweep failed"``
+      appended when the registry's last channel sweep failed.
     - ``workers``: the background loops, the two ingest stages and the ``notifications``
       dispatcher, ``ok=False`` when any job's ``last_error`` is set, with the per-job
       detail in ``jobs``.

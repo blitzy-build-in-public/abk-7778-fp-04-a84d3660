@@ -24,11 +24,18 @@
  * Neither may degrade into an empty table: a host whose daemon is unreachable
  * must never look merely quiet. Both offer a retry, and a failure during a
  * refetch keeps the rows already on screen with the error above them instead
- * of blanking the panel (plan 0.7.5, 0.14.1). A failed read that holds no rows
- * keeps its sentence through every 15-second poll as well: query-core clears
+ * of blanking the panel (plan 0.7.5, 0.14.1). A read that has settled in such
+ * a failure is not polled: the sentence and its Retry are the error state the
+ * surface designs (plan 0.7.5), while the 15 s cadence governs the live read
+ * (plan 0.4.5) and resumes with the first success. The operator is not the
+ * only way out of that state either — the host row the host-detail route
+ * already polls carries `last_report_at`, so the first report after the
+ * failure re-arms the read on its own, exactly as the operator's Retry/Refresh
+ * or a refetch a push invalidation starts does. A failed read that holds no
+ * rows keeps its sentence through any such request as well: query-core clears
  * `error` and reports `status: 'pending'` when it fetches a query that has no
- * `data` (`fetchState`), so the last failure is retained here for the length
- * of the request rather than letting the panel fall back to a loading table.
+ * `data` (`fetchState`), so the last failure is retained here for the length of
+ * the request rather than letting the panel fall back to a loading table.
  *
  * What the component owns besides the table:
  *
@@ -55,12 +62,13 @@
  * writes no colour, spacing, radius or font literal of its own outside the
  * constants below that carry plan-mandated sentences and unit conversions.
  */
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
+import { useQuery } from '@tanstack/react-query';
 
 import { ApiRequestError } from '../../api/client';
-import { useContainers } from '../../api/queries';
-import type { Container, ContainerPort } from '../../api/types';
+import { hostDetailQueryOptions, useContainers } from '../../api/queries';
+import type { Container, ContainerPort, HostDetailResponse } from '../../api/types';
 import { StatusBadge } from '../../components/ui/Badge';
 import type { StatusTone } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
@@ -549,18 +557,41 @@ interface SelectedContainer {
 }
 
 /**
- * The last failed inventory read, remembered for the host it belongs to.
+ * The last failed inventory read, remembered for the host it belongs to
+ * together with the host row's `last_report_at` observed when it was recorded.
  *
- * The query cache cannot hand the failure back during a poll: query-core's
+ * The query cache cannot hand the failure back during a retry: query-core's
  * `fetchState` (5.108.9) replaces the state with `{ error: null, status:
- * 'pending' }` whenever it fetches a query that holds no `data`, so the error
- * an operator is reading disappears for the length of the request. This
- * component remembers the error instead and shows it only while the cache
- * still holds no rows for the same host (plan 0.7.5, 0.14.1).
+ * 'pending' }` whenever it fetches a query that holds no `data` — the
+ * operator's Retry, a refetch a push invalidation starts, or the re-arm a new
+ * host report triggers — so the error an operator is reading disappears for
+ * the length of the request. This component remembers the error instead and
+ * shows it only while the cache still holds no rows for the same host (plan
+ * 0.7.5, 0.14.1). The report it was seen at is what lets a later report be
+ * told apart from the same one, so one report re-arms the read once.
  */
 interface RetainedFailure {
   readonly hostId: string;
   readonly error: ApiRequestError;
+  /** The host row's `last_report_at` when the failure was recorded; `null` before any report. */
+  readonly lastReportAt: string | null;
+}
+
+/**
+ * The `last_report_at` of the host's row, read from the `['host', id]` cache
+ * entry the host-detail route already polls every 15 s. This observer is
+ * disabled and carries no interval of its own (TanStack Query's
+ * `shouldFetchOnMount` / `#shouldScheduleTimer` both stop on `enabled: false`),
+ * so the route keeps the one cadence and this component issues no request of
+ * its own; it only re-renders when that entry is written.
+ */
+function useHostLastReportAt(hostId: string): string | null {
+  const host = useQuery<HostDetailResponse, ApiRequestError>({
+    ...hostDetailQueryOptions(hostId),
+    enabled: false,
+    refetchInterval: false,
+  });
+  return host.data?.host.last_report_at ?? null;
 }
 
 /**
@@ -568,7 +599,10 @@ interface RetainedFailure {
  * and the log drawer a row opens. Every piece of server state comes from the
  * `useContainers` cache on render; the only local state is which container's
  * log drawer this component opened and the last read failure, held only while
- * the cache has no rows so a poll cannot blank the error state.
+ * the cache has no rows so a retry cannot blank the error state. The host
+ * row's `last_report_at` the read re-arms on is observed from the `['host',
+ * id]` entry the host-detail route polls — nothing is fetched or polled for it
+ * here.
  */
 export function ContainerList({
   hostId,
@@ -576,27 +610,49 @@ export function ContainerList({
   selectedContainerId = null,
 }: ContainerListProps): ReactElement {
   // Always `all: true`: a stopped container is the state an operator is usually
-  // hunting for, so the inventory never hides it (plan 0.7.3). The 15 s poll
-  // and the `action.result` invalidation live in the hook and the stream hook.
+  // hunting for, so the inventory never hides it (plan 0.7.3). The 15 s poll —
+  // the live read's cadence (plan 0.4.5), suspended while the read has settled
+  // in the failure its error state designs (plan 0.7.5) — and the
+  // `action.result` invalidation live in the hook and the stream hook.
   const { data, error, isLoading, isFetching, refetch } = useContainers(hostId, { all: true });
   const [selected, setSelected] = useState<SelectedContainer | null>(null);
   const [lastFailure, setLastFailure] = useState<RetainedFailure | null>(null);
+  const hostLastReportAt = useHostLastReportAt(hostId);
 
   // query-core's `fetchState` clears `error` and sets `status: 'pending'` on
   // every fetch of a query that holds no `data`
-  // (`...data === void 0 && { error: null, status: 'pending' }`), so the 15 s
-  // poll of a failed, rowless read would drop the failure for the length of
-  // the request and flash the loading table. Remember the error for the host
-  // it came from and keep showing it while the cache still holds no rows; a
-  // successful read sets `data` on the same render the failure clears, so a
-  // stale sentence can never sit above fresh rows (plan 0.7.5, 0.14.1).
+  // (`...data === void 0 && { error: null, status: 'pending' }`), so the
+  // operator's Retry of a failed, rowless read — a refetch a push invalidation
+  // starts, or the re-arm a new host report triggers — would drop the failure
+  // for the length of the request and flash the loading table. Remember the
+  // error for the host it came from, and the report the host row carried at
+  // that moment, then keep showing the error while the cache still holds no
+  // rows; a successful read sets `data` on the same render the failure clears,
+  // so a stale sentence can never sit above fresh rows (plan 0.7.5, 0.14.1).
   if (error !== null) {
     if (lastFailure === null || lastFailure.hostId !== hostId || lastFailure.error !== error) {
-      setLastFailure({ hostId, error });
+      setLastFailure({ hostId, error, lastReportAt: hostLastReportAt });
     }
   } else if (!isFetching && lastFailure !== null) {
     setLastFailure(null);
   }
+
+  // The paused read heals itself once the agent is heard from again. While the
+  // agent is silent no report lands, so the host row's `last_report_at` does
+  // not move and nothing is issued; the first report after the failure is the
+  // recovery signal this page already receives, because the host-detail route
+  // polls `['host', id]` every 15 s. That re-arms the containers read after an
+  // agent disconnect, after a transient 5xx on a list that still holds rows,
+  // or during a control-channel or daemon fault while reports kept flowing —
+  // that last case re-arming at one attempt per report, a slower cadence than
+  // the 15 s poll of the live read (plan 0.4.5). The operator's Retry/Refresh
+  // and a push invalidation of `['host', id]` keep working as before.
+  useEffect(() => {
+    if (lastFailure === null || lastFailure.hostId !== hostId) return;
+    if (isFetching) return;
+    if (hostLastReportAt === null || hostLastReportAt === lastFailure.lastReportAt) return;
+    void refetch();
+  }, [hostId, hostLastReportAt, isFetching, lastFailure, refetch]);
 
   const rows = data ?? EMPTY_ROWS;
   const retained = lastFailure !== null && lastFailure.hostId === hostId ? lastFailure.error : null;

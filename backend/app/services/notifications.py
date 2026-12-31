@@ -336,6 +336,7 @@ class _Breaker:
     a breaker early.
     """
 
+    channel: str
     failures: int = 0
     open_until: float | None = None
 
@@ -353,6 +354,16 @@ class _Breaker:
         self.failures += 1
         if self.failures >= BREAKER_THRESHOLD:
             self.open_until = now + BREAKER_COOLDOWN_SECONDS
+            # Logged at the transition, not per job: the opening is the signal an
+            # operator needs, and a failed probe after the cooldown re-enters this
+            # branch for one record of its own (plan 0.4.6).
+            logger.warning(
+                "notification circuit breaker for %s opened after %d consecutive failed "
+                "deliveries; deliveries pause for %gs",
+                self.channel,
+                self.failures,
+                BREAKER_COOLDOWN_SECONDS,
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,7 +406,7 @@ _PENDING_KEY: Final[str] = "fleetview_notifications_pending"
 _HOOKS_KEY: Final[str] = "fleetview_notifications_hooks"
 
 _queues: dict[str, asyncio.Queue[DeliveryJob]] = {channel: _new_queue() for channel in CHANNELS}
-_breakers: dict[str, _Breaker] = {channel: _Breaker() for channel in CHANNELS}
+_breakers: dict[str, _Breaker] = {channel: _Breaker(channel=channel) for channel in CHANNELS}
 _tasks: list[asyncio.Task[None]] = []
 # Row writes scheduled from a commit hook: the hook is synchronous, so the
 # ``queue_full`` record of a full queue runs as a task of its own.
@@ -1835,7 +1846,10 @@ async def _record_failed(job: DeliveryJob, attempts: int, error: BaseException |
     """Mark one delivery failed with the sanitized error text — never a secret or an address."""
     text = _truncate(_failure_text(error), ERROR_COLUMN_LIMIT)
     _note_failure(job.channel, text)
-    logger.warning(
+    # Every path into here ends the attempt series — a permanent refusal or the last
+    # of MAX_ATTEMPTS — so the alert was never delivered and an operator filtering at
+    # ERROR has to see it (plan 0.14.1).
+    logger.error(
         "notification delivery %d on %s failed after %d attempt(s): %s",
         job.delivery_id,
         job.channel,

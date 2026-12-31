@@ -1642,6 +1642,13 @@ func ptyTestPipe(t *testing.T) (*os.File, *os.File) {
 // production bookkeeping.
 func ptyTestBareSession(t *testing.T, file *os.File) *Session {
 	t.Helper()
+	return ptyTestBareSessionWithLog(t, file, &ptyLogBuffer{})
+}
+
+// ptyTestBareSessionWithLog is ptyTestBareSession for a test that asserts on
+// what the session logged: the writer's deadline warning, say.
+func ptyTestBareSessionWithLog(t *testing.T, file *os.File, logs *ptyLogBuffer) *Session {
+	t.Helper()
 
 	opts := ptyTestOptions(t, nil)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1652,7 +1659,7 @@ func ptyTestBareSession(t *testing.T, file *os.File) *Session {
 		pty:          file,
 		limits:       opts.Limits,
 		mgr:          NewPTYManager(opts),
-		log:          ptyTestLogger(&ptyLogBuffer{}),
+		log:          ptyTestLogger(logs),
 		now:          time.Now,
 		reapAfter:    time.Hour,
 		ctx:          ctx,
@@ -1877,5 +1884,186 @@ func TestPTYWaitRecordsTheReasonForACommandThatNeverStarted(t *testing.T) {
 	}
 	if got := s.Reason(); got != ReasonShellExit {
 		t.Errorf("Reason() after the waiter finished the session = %q, want %q", got, ReasonShellExit)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The bounded input queue
+// ---------------------------------------------------------------------------
+
+// TestPTYSendQueuesACopyWithinTheBudget: Send takes a caller's slice without
+// retaining it and refuses a chunk that would take a non-empty backlog past
+// ptyInputBudget, while a chunk larger than the whole budget is accepted when
+// the queue is empty so one large paste is never refused for its own size.
+func TestPTYSendQueuesACopyWithinTheBudget(t *testing.T) {
+	_, write := ptyTestPipe(t)
+	s := ptyTestBareSession(t, write)
+
+	// An empty payload is a no-op on the queue.
+	for _, empty := range [][]byte{nil, {}} {
+		if err := s.Send(empty); err != nil {
+			t.Errorf("Send(%v) = %v, want nil", empty, err)
+		}
+	}
+	if s.inputBytes != 0 || len(s.inputChunks) != 0 {
+		t.Fatalf("an empty payload was queued: bytes=%d chunks=%d", s.inputBytes, len(s.inputChunks))
+	}
+
+	// The caller's slice is copied, not retained.
+	typed := []byte("typed")
+	if err := s.Send(typed); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	typed[0] = 'X'
+	s.inputMu.Lock()
+	queued := append([]byte(nil), s.inputChunks[0]...)
+	held := s.inputBytes
+	s.inputMu.Unlock()
+	if string(queued) != "typed" {
+		t.Errorf("queued chunk = %q, want the bytes as they were when Send was called", queued)
+	}
+	if held != 5 {
+		t.Errorf("inputBytes = %d, want 5", held)
+	}
+
+	// A second chunk that does not fit beside what is already queued is
+	// refused rather than blocking or growing the backlog.
+	if err := s.Send(make([]byte, ptyInputBudget)); !errors.Is(err, ErrInputFull) {
+		t.Errorf("Send past the budget on a non-empty queue = %v, want ErrInputFull", err)
+	}
+	if held := s.inputBytes; held != 5 {
+		t.Errorf("inputBytes after a refused Send = %d, want the backlog unchanged at 5", held)
+	}
+
+	// The same oversized chunk is accepted on an empty queue.
+	_, other := ptyTestPipe(t)
+	empty := ptyTestBareSession(t, other)
+	if err := empty.Send(make([]byte, ptyInputBudget+1)); err != nil {
+		t.Errorf("Send of a chunk larger than the whole budget on an empty queue = %v, want nil", err)
+	}
+	if got := empty.inputBytes; got != ptyInputBudget+1 {
+		t.Errorf("inputBytes = %d, want %d", got, ptyInputBudget+1)
+	}
+}
+
+// TestPTYSendRefusesAfterTheSessionEnds: once the session has recorded its end
+// there is no shell to type into, so Send reports ErrSessionClosed the way
+// Write does, and the backlog the closed session held is dropped.
+func TestPTYSendRefusesAfterTheSessionEnds(t *testing.T) {
+	_, write := ptyTestPipe(t)
+	s := ptyTestBareSession(t, write)
+
+	if err := s.Send([]byte("x")); err != nil {
+		t.Fatalf("Send on a live session: %v", err)
+	}
+	// A bare session has no child to hang up, so its exited channel is closed
+	// first: that is what keeps Close's signalGroup from signalling a pid the
+	// session does not own.
+	close(s.exited)
+	if err := s.Close(ReasonPeerClose); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := s.Send([]byte("x")); !errors.Is(err, ErrSessionClosed) {
+		t.Errorf("Send after Close = %v, want ErrSessionClosed", err)
+	}
+	// An empty payload stays a no-op, exactly as Write's is.
+	if err := s.Send(nil); err != nil {
+		t.Errorf("Send(nil) after Close = %v, want nil", err)
+	}
+	s.inputMu.Lock()
+	held, chunks := s.inputBytes, len(s.inputChunks)
+	s.inputMu.Unlock()
+	if held != 0 || chunks != 0 {
+		t.Errorf("a closed session still holds %d bytes in %d chunks, want its backlog released", held, chunks)
+	}
+}
+
+// TestPTYWriterDropsAChunkTheShellNeverReads: a shell that stops reading parks
+// the session's writer goroutine, and the write deadline bounds it. The rest of
+// that chunk is dropped, the session stays open for the next keystroke, the
+// backlog is released, and the warning carries no byte the operator typed.
+func TestPTYWriterDropsAChunkTheShellNeverReads(t *testing.T) {
+	const canary = "s3cr3t-paste-canary"
+
+	_, write := ptyTestPipe(t)
+	// Fill the descriptor so the next write has nowhere to go, the way a shell
+	// that has stopped reading leaves its input buffer full.
+	fill := make([]byte, 64<<10)
+	for {
+		_ = write.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+		if _, err := write.Write(fill); err != nil {
+			break
+		}
+	}
+	_ = write.SetWriteDeadline(time.Time{})
+
+	logs := &ptyLogBuffer{}
+	s := ptyTestBareSessionWithLog(t, write, logs)
+	s.startWriter()
+
+	if err := s.Send([]byte(canary)); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	if !ptyWaitFor(t, 10*time.Second, func() bool {
+		return strings.Contains(logs.String(), "pty input dropped")
+	}) {
+		t.Fatalf("the writer never reported the timed-out write; log so far: %q", logs.String())
+	}
+	if got := s.Reason(); got != "" {
+		t.Errorf("Reason() after a timed-out write = %q, want the session still open", got)
+	}
+	if err := s.ctx.Err(); err != nil {
+		t.Errorf("session context after a timed-out write = %v, want it live", err)
+	}
+	s.inputMu.Lock()
+	held := s.inputBytes
+	s.inputMu.Unlock()
+	if held != 0 {
+		t.Errorf("inputBytes after the chunk was dropped = %d, want 0", held)
+	}
+
+	captured := logs.String()
+	if strings.Contains(captured, canary) {
+		t.Errorf("the log carries the typed token %q", canary)
+	}
+	for start := 0; start+8 <= len(canary); start++ {
+		if fragment := canary[start : start+8]; strings.Contains(captured, fragment) {
+			t.Errorf("the log carries %q, a fragment of what the operator typed (plan 0.4.3)", fragment)
+		}
+	}
+}
+
+// TestPTYWriterFallsBackToABlockingWriteWithoutADeadline: a descriptor the
+// runtime cannot poll answers os.ErrNoDeadline to SetWriteDeadline. The writer
+// then writes as it always did — the bytes reach the descriptor and the session
+// carries on — and nothing is logged as a failure, because a deadline is a
+// bound the writer tries to apply and not a condition the session needs.
+func TestPTYWriterFallsBackToABlockingWriteWithoutADeadline(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "pty-stdin")
+	if err != nil {
+		t.Fatalf("create a file that cannot take a deadline: %v", err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+
+	logs := &ptyLogBuffer{}
+	s := ptyTestBareSessionWithLog(t, file, logs)
+	s.startWriter()
+
+	if err := s.Send([]byte("hello\n")); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if !ptyWaitFor(t, ptyTestTimeout, func() bool {
+		written, err := os.ReadFile(file.Name())
+		return err == nil && string(written) == "hello\n"
+	}) {
+		got, _ := os.ReadFile(file.Name())
+		t.Fatalf("the writer never delivered the chunk without a deadline; file holds %q", got)
+	}
+	if got := s.Reason(); got != "" {
+		t.Errorf("Reason() = %q, want the session still open", got)
+	}
+	if captured := logs.String(); strings.Contains(captured, "deadline could not be set") {
+		t.Errorf("a descriptor without deadline support was logged as a failure: %q", captured)
 	}
 }

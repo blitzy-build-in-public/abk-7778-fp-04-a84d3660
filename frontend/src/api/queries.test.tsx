@@ -23,7 +23,7 @@
  *    asserted as behaviour — mount the hook, let the first fetch settle,
  *    advance fake timers and count requests — never by reading the constants,
  *    so a hook that quietly gained or lost a `refetchInterval` fails here.
- * 4. Mutations. All 21 assert their wire shape and the exact key prefixes they
+ * 4. Mutations. All 23 assert their wire shape and the exact key prefixes they
  *    invalidate on success, that a failed mutation invalidates nothing, and
  *    that none of them writes a server row into the cache: the screens render
  *    the authoritative refetch (AAP 0.14.1).
@@ -53,11 +53,13 @@ import {
   useContainerAction,
   useContainers,
   useCreateAlertRule,
+  useCreateDeploymentTarget,
   useCreateHost,
   useCreateLogSource,
   useCreateServiceCheck,
   useCreateTerminalSession,
   useCreateUser,
+  useDeleteHost,
   useDeleteServiceCheck,
   useDeploymentTargets,
   useDeployments,
@@ -92,6 +94,7 @@ import type {
   AlertInstanceResponse,
   AlertRuleOverrideResponse,
   AlertRuleResponse,
+  DeploymentTargetResponse,
   HostResponse,
   LogSourceResponse,
   ServiceCheckResponse,
@@ -110,6 +113,8 @@ import type {
   Deployment,
   DeploymentAccepted,
   DeploymentStatus,
+  DeploymentTarget,
+  DeploymentTargetCreateRequest,
   HostCreated,
   HostSummary,
   HostUpdateRequest,
@@ -349,6 +354,26 @@ const SERVICE_CHECK_CREATE: ServiceCheckCreateRequest = {
 };
 
 const SERVICE_CHECK_UPDATE: ServiceCheckUpdateRequest = { interval_seconds: 60 };
+
+/** One deployment target and the snake_case create body the mutation sends. */
+const DEPLOYMENT_TARGET: DeploymentTarget = {
+  id: 8,
+  repo_path: '/srv/app',
+  remote: 'origin',
+  branch: 'main',
+  service_kind: 'compose',
+  service_name: 'demo',
+  compose_file: '/srv/app/docker-compose.yml',
+};
+
+const DEPLOYMENT_TARGET_CREATE: DeploymentTargetCreateRequest = {
+  repo_path: '/srv/app',
+  remote: 'origin',
+  branch: 'main',
+  service_kind: 'compose',
+  service_name: 'demo',
+  compose_file: '/srv/app/docker-compose.yml',
+};
 
 /** One deployment row, in the status a case needs. */
 function deploymentRow(id: number, status: DeploymentStatus): Deployment {
@@ -1392,6 +1417,56 @@ describe('read hooks: poll cadences (AAP 0.4.5)', () => {
     unmount();
   });
 
+  it('suspends the containers poll on a failure and resumes after a refetch', async () => {
+    let calls = 0;
+    const stub = createFetchStub({
+    'GET /api/v1/hosts/:id/containers': () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          status: 503,
+          body: {
+            error: {
+              code: 'agent_offline',
+              message: 'The host has no agent channel.',
+              details: {},
+            },
+          },
+        };
+      }
+      return { body: [] };
+    },
+    });
+    stub.install();
+
+    const { result, unmount } = renderQueryHook(() => useContainers(HOST_ID));
+    await settle();
+    expect(stub.calls).toHaveLength(1);
+    expect(result.current.isError).toBe(true);
+
+    // The read settled in the designed `agent_offline` failure: the screen
+    // states the cause and offers Retry, so the 15 s cadence is suspended.
+    await advance(60_000);
+    expect(stub.calls).toHaveLength(1);
+
+    // The operator's Retry (or a push invalidation) refetches, and this one
+    // answers: the first success restores the cadence at full length.
+    await act(async () => {
+      await result.current.refetch();
+    });
+    await settle();
+    expect(stub.calls).toHaveLength(2);
+    expect(result.current.isError).toBe(false);
+
+    await advance(14_999);
+    expect(stub.calls).toHaveLength(2);
+
+    await advance(1);
+    expect(stub.calls).toHaveLength(3);
+
+    unmount();
+  });
+
   /** Every read AAP 0.4.5 puts on demand: log search, reports and configuration. */
   const ON_DEMAND_CASES: ReadonlyArray<{
     name: string;
@@ -1736,6 +1811,19 @@ describe('mutations', () => {
       invalidated: [['hosts']],
     }),
     defineMutation({
+      name: 'useDeleteHost',
+      useHook: () => useDeleteHost(),
+      variables: { hostId: HOST_ID },
+      method: 'DELETE',
+      target: `/api/v1/hosts/${HOST_ID}`,
+      body: null,
+      response: { status: 204 },
+      // The removed host subtree is dropped with removeQueries, not
+      // invalidated; the fleet list is the key this case invalidates, and the
+      // subtree removal has its own case below.
+      invalidated: [['hosts']],
+    }),
+    defineMutation({
       name: 'useCreateLogSource',
       useHook: () => useCreateLogSource(),
       variables: { hostId: HOST_ID, body: LOG_SOURCE_CREATE },
@@ -1784,6 +1872,18 @@ describe('mutations', () => {
       body: null,
       response: { status: 204 },
       invalidated: SERVICE_CHECK_TARGETS,
+    }),
+    defineMutation({
+      name: 'useCreateDeploymentTarget',
+      useHook: () => useCreateDeploymentTarget(),
+      variables: { hostId: HOST_ID, body: DEPLOYMENT_TARGET_CREATE },
+      method: 'POST',
+      target: `/api/v1/hosts/${HOST_ID}/deployment-targets`,
+      // The camelCase `{hostId, body}` variables are not the wire body: the
+      // request carries the snake_case target fields and no wrapper.
+      body: DEPLOYMENT_TARGET_CREATE,
+      response: { body: { target: DEPLOYMENT_TARGET } satisfies DeploymentTargetResponse },
+      invalidated: [['host', HOST_ID, 'deployment-targets'], ['host', HOST_ID]],
     }),
   ];
 
@@ -2064,6 +2164,98 @@ describe('mutations', () => {
       unmount();
     },
   );
+
+  /* ------------------------------------------------------------------------
+   * The created deployment target and the deleted host
+   * ---------------------------------------------------------------------- */
+
+  it('returns the created target under target and leaves the cached list to the refetch', async () => {
+    const stub = createFetchStub({
+      '*': () => ({ status: 201, body: { target: DEPLOYMENT_TARGET } }),
+    });
+    stub.install();
+    const queryClient = createTestQueryClient({ gcTime: Infinity });
+    const listKey = queryKeys.hostDeploymentTargets(HOST_ID);
+    const existing: DeploymentTarget[] = [DEPLOYMENT_TARGET];
+    queryClient.setQueryData(listKey, existing);
+    const { result, unmount } = renderQueryHook(() => useCreateDeploymentTarget(), queryClient);
+
+    let created: DeploymentTargetResponse | undefined;
+    await act(async () => {
+      created = await result.current.mutateAsync({
+        hostId: HOST_ID,
+        body: DEPLOYMENT_TARGET_CREATE,
+      });
+    });
+
+    const call = await firstCall(stub);
+    expect(call.method).toBe('POST');
+    expect(requestTarget(call)).toBe(`/api/v1/hosts/${HOST_ID}/deployment-targets`);
+    // The camelCase variables are not sent verbatim: the wire carries the
+    // snake_case target fields under no `hostId`/`body` wrapper.
+    expect(call.body).toEqual(DEPLOYMENT_TARGET_CREATE);
+    expect(call.body).not.toHaveProperty('hostId');
+    expect(call.body).not.toHaveProperty('body');
+
+    // The caller gets the plan 0.7.3 `{target}` wrapper; the cached list is
+    // invalidated for a refetch, never edited by hand (AAP 0.14.1).
+    expect(created).toEqual({ target: DEPLOYMENT_TARGET });
+    expect(queryClient.getQueryState(listKey)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryData(listKey)).toEqual(existing);
+
+    unmount();
+  });
+
+  it("removes the deleted host's cached subtree and invalidates the fleet list", async () => {
+    const stub = createFetchStub({ '*': () => ({ status: 204 }) });
+    stub.install();
+    const queryClient = createTestQueryClient({ gcTime: Infinity });
+    const hostKey = queryKeys.host(HOST_ID);
+    const childKeys = [
+      queryKeys.hostDeploymentTargets(HOST_ID),
+      queryKeys.hostLogSources(HOST_ID),
+      queryKeys.hostMetrics(HOST_ID, 'cpu', '1h'),
+    ];
+    queryClient.setQueryData(hostKey, SEEDED);
+    for (const key of childKeys) {
+      queryClient.setQueryData(key, SEEDED);
+    }
+    // Another host and the fleet list must survive the removal.
+    const otherHostKey = queryKeys.host('h2');
+    queryClient.setQueryData(otherHostKey, SEEDED);
+    const fleetKey = queryKeys.hosts();
+    queryClient.setQueryData(fleetKey, SEEDED);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const removeSpy = vi.spyOn(queryClient, 'removeQueries');
+    const { result, unmount } = renderQueryHook(() => useDeleteHost(), queryClient);
+
+    await act(async () => {
+      await result.current.mutateAsync({ hostId: HOST_ID });
+    });
+
+    const call = await firstCall(stub);
+    expect(call.method).toBe('DELETE');
+    expect(requestTarget(call)).toBe(`/api/v1/hosts/${HOST_ID}`);
+    expect(call.body).toBeNull();
+
+    // The whole ['host', id] subtree — the detail row and every child key — is
+    // dropped, because refetching a deleted host could only answer 404.
+    expect(removeSpy).toHaveBeenCalledWith({ queryKey: hostKey });
+    expect(queryClient.getQueryCache().find({ queryKey: hostKey })).toBeUndefined();
+    for (const key of childKeys) {
+      expect(queryClient.getQueryCache().find({ queryKey: key })).toBeUndefined();
+    }
+    expect(queryClient.getQueryData(hostKey)).toBeUndefined();
+
+    // The fleet list is invalidated (not removed) so every filtered screen
+    // refetches without the row, and no other host's subtree is touched.
+    expect(invalidateSpy.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([['hosts']]);
+    expect(queryClient.getQueryState(fleetKey)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryData(fleetKey)).toEqual(SEEDED);
+    expect(queryClient.getQueryData(otherHostKey)).toEqual(SEEDED);
+
+    unmount();
+  });
 
   /* ------------------------------------------------------------------------
    * One-time credentials and the cache

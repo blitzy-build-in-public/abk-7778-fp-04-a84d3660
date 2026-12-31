@@ -2,11 +2,15 @@
 
 The router of plan 0.7.3's host endpoints: the fleet list, host enrolment and
 edit, agent-token rotation, and the log sources and service checks an
-administrator configures for one host. Every route is thin — it resolves the
-caller through :mod:`app.api.deps`, reads or writes PostgreSQL and answers
-through the response model of :mod:`app.schemas.hosts`. Nothing here evaluates a
-threshold, writes an audit row for a host action or publishes to the realtime
-hub: those belong to ``app.services.*`` (plan 0.7.1). It does keep the hub's
+administrator configures for one host, plus the two host-action triggers that
+reach the host's agent through ``app.services.actions``: the on-demand service
+probe and the log-source backfill read (plan 0.4.3, plan 0.7.5). Every route is
+thin — it resolves the caller through :mod:`app.api.deps`, reads or writes
+PostgreSQL and answers through the response model of :mod:`app.schemas.hosts`,
+or of :mod:`app.schemas.services` and :mod:`app.schemas.logs` for the two
+actions. Nothing here evaluates a threshold, writes an audit row for a host
+action or publishes to the realtime hub: those belong to ``app.services.*``
+(plan 0.7.1). It does keep the hub's
 known-host cache in step with the rows it reads and writes — a host the dashboard
 can list is one it can subscribe to, and a deleted host stops being one —
 without the hub reaching into PostgreSQL itself.
@@ -74,7 +78,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
@@ -119,10 +123,12 @@ from app.schemas.hosts import (
     ServiceCheckResponse,
     ServiceCheckUpdate,
 )
+from app.schemas.logs import LogBackfillRequest, LogBackfillResponse
+from app.schemas.services import ServiceProbeRequest, ServiceProbeResponse
 from app.security.allowlist import validate_log_path
 from app.security.tokens import auth_failures, mint_agent_token
+from app.services import actions, realtime, topology
 from app.services import logs as log_service
-from app.services import realtime, topology
 
 __all__ = ["push_config_sync", "router"]
 
@@ -1454,6 +1460,100 @@ async def delete_service_check(
 
     await push_config_sync(session, host)
     return Response(status_code=204)
+
+
+# ---------------------------------------------------------------- host action routes
+
+
+@router.post(
+    "/{id}/probe",
+    response_model=ServiceProbeResponse,
+    summary="Run a host's configured service checks now",
+)
+async def run_host_probe(
+    id: str,
+    session: deps.SessionDep,
+    _actor: deps.OperatorDep,
+    _rate_limit: None = Depends(deps.rate_limit(*deps.HOST_ACTION_LIMIT, key="user")),
+    body: ServiceProbeRequest | None = None,
+) -> ServiceProbeResponse:
+    """Run a host's configured health checks now and answer what each found.
+
+    The on-demand ``probe.run`` plan 0.4.3 gives the agent and plan 0.7.5 gives the
+    host Services screen as "run an on-demand probe" — additive to plan 0.7.3's
+    endpoint table, which names no probe route. ``body`` is optional so a caller
+    that wants every configured check can post with no body at all; an empty
+    ``check_ids`` asks the agent for the same thing. The ids are validated and the
+    frame is built inside ``app.services.actions.probe_host``, so the only SQL in
+    this handler is the host lookup, and an id that is not one of this host's
+    checks is ``404`` before any frame exists.
+
+    The lookup's read-only transaction is released before the call: a probe is an
+    agent round trip that can take up to ``PROBE_TIMEOUT``, and the pool's checkout
+    timeout is ten seconds, so the request must not hold its connection
+    idle-in-transaction across it. No ``host_actions`` row is written — plan 0.4.3
+    gives the probe "no per-probe audit row" — which is why nothing is committed
+    after the service returns: ``agent_offline`` (503) and ``agent_error`` (502)
+    propagate unchanged, so the Services tab can say the host did not answer
+    (plan 0.3.3).
+    """
+    host = await _get_host(session, id)
+    # Release the host lookup's read-only transaction before the agent round trip:
+    # the pool checks out a connection within ten seconds and a probe can wait up
+    # to PROBE_TIMEOUT for the host's answer.
+    await session.commit()
+    results = await actions.probe_host(
+        session, host, check_ids=() if body is None else body.check_ids
+    )
+    return ServiceProbeResponse(host_id=host.id, results=results)
+
+
+@router.post(
+    "/{id}/log-sources/{sid}/read",
+    response_model=LogBackfillResponse,
+    summary="Read a window of one log source through the host's agent",
+)
+async def backfill_log_source(
+    id: str,
+    sid: int,
+    session: deps.SessionDep,
+    user: deps.OperatorDep,
+    _rate_limit: None = Depends(deps.rate_limit(*deps.HOST_ACTION_LIMIT, key="user")),
+    body: LogBackfillRequest | None = None,
+) -> LogBackfillResponse:
+    """Read one window of a configured log source's file through the host's agent.
+
+    The operator-initiated ``logs.read`` backfill plan 0.4.3 names and plan 0.7.5
+    gives the host Logs screen as "backfill a window" — additive to plan 0.7.3's
+    endpoint table, which names no backfill route. ``body`` is optional: a caller
+    that wants the agent's ceiling from the start of the file posts with no body.
+    ``app.services.actions.read_log_backfill`` settles the source — it must be a
+    log source of this host and enabled, else ``404`` with a ``denied`` audit row —
+    opens the stream and returns the lines, so the only SQL in this handler is the
+    host lookup.
+
+    The lookup's read-only transaction is released before the agent round trip, as
+    on the probe route: a backfill can stream for up to ``LOG_BACKFILL_TIMEOUT``.
+    The ``logs.read`` audit row the service records on success is committed here,
+    so the trail is durable before the response is sent; a refusal or a failure the
+    service has already committed before its error propagates.
+    """
+    host = await _get_host(session, id)
+    # Release the host lookup's read-only transaction before the agent round trip:
+    # a backfill can stream for up to LOG_BACKFILL_TIMEOUT and the pool's checkout
+    # timeout is ten seconds.
+    await session.commit()
+    window = body or LogBackfillRequest()
+    response = await actions.read_log_backfill(
+        session,
+        host,
+        source_id=sid,
+        actor=user,
+        from_offset=window.from_offset,
+        limit_lines=window.limit_lines,
+    )
+    await session.commit()
+    return response
 
 
 # ------------------------------------------------------- host status and label helpers

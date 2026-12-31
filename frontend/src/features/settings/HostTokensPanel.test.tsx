@@ -424,3 +424,107 @@ describe('HostTokensPanel — token rotation', () => {
     expect(screen.queryByText(ROTATED_TOKEN)).not.toBeInTheDocument();
   });
 });
+
+/* ============================================================================
+ * Host removal (plan 0.9.1, 0.7.3 DELETE /hosts/{id})
+ * ========================================================================== */
+
+describe('HostTokensPanel — removing a host', () => {
+  /** A fleet stub whose DELETE drops the row the next GET answers with. */
+  function installRemovableFleet(overrides: FetchStubHandlers = {}): {
+    stub: FetchStub;
+    deleted: string[];
+  } {
+    const deleted: string[] = [];
+    const stub = createFetchStub({
+      'GET /api/v1/hosts': () => ({
+        body: HOSTS.filter((row) => !deleted.includes(row.id)).map((row) => ({ ...row })),
+      }),
+      'DELETE /api/v1/hosts/:id': (call) => {
+        const target = HOSTS.find((row) => call.path.endsWith(row.id));
+        if (target === undefined) {
+          return { status: 404, body: errorEnvelope('not_found', 'host not found') };
+        }
+        deleted.push(target.id);
+        return { status: 204 };
+      },
+      ...overrides,
+    });
+    stub.install();
+    return { stub, deleted };
+  }
+
+  it('confirms first, sends DELETE once, toasts the removal and drops the row on refetch', async () => {
+    const { stub } = installRemovableFleet();
+
+    renderWithProviders(<HostTokensPanel />);
+    await screen.findByText('sim-host-a');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove the host sim-host-a' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Remove the host sim-host-a?')).toBeInTheDocument();
+    expect(dialog.textContent ?? '').toContain('cannot be undone');
+    // Nothing is sent until the dialog is confirmed.
+    expect(stub.callsFor('DELETE', '/api/v1/hosts/:id')).toHaveLength(0);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Remove host' }));
+
+    await waitFor(() => {
+      expect(stub.callsFor('DELETE', '/api/v1/hosts/:id')).toHaveLength(1);
+    });
+    const call = stub.callsFor('DELETE', '/api/v1/hosts/:id')[0];
+    expect(call?.path).toBe(`/api/v1/hosts/${HOST_A.id}`);
+    expect(call?.body).toBeNull();
+
+    await screen.findByText('Host removed: sim-host-a');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    // The invalidated fleet list refetches, and the deleted row is gone.
+    await waitFor(() => {
+      expect(screen.queryByText('sim-host-a')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('sim-host-b')).toBeInTheDocument();
+  });
+
+  it('sends nothing when the removal confirmation is cancelled', async () => {
+    const { stub } = installRemovableFleet();
+
+    renderWithProviders(<HostTokensPanel />);
+    await screen.findByText('sim-host-a');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove the host sim-host-a' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(stub.callsFor('DELETE', '/api/v1/hosts/:id')).toHaveLength(0);
+    expect(screen.getByText('sim-host-a')).toBeInTheDocument();
+  });
+
+  it('shows the server\u2019s refusal when the caller may not remove the host', async () => {
+    const { stub } = installRemovableFleet({
+      'DELETE /api/v1/hosts/:id': () => ({
+        status: 403,
+        body: errorEnvelope('forbidden', 'Requires the admin role'),
+      }),
+    });
+
+    renderWithProviders(<HostTokensPanel />);
+    await screen.findByText('sim-host-a');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove the host sim-host-a' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Remove host' }));
+
+    await screen.findByText('Requires the admin role');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('sim-host-a')).toBeInTheDocument();
+    expect(stub.callsFor('DELETE', '/api/v1/hosts/:id')).toHaveLength(1);
+  });
+});

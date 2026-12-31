@@ -64,9 +64,13 @@ when the session is gone for any other reason (plan 0.7.3). The union is closed 
 ``extra="forbid"``, so a malformed browser frame is ignored rather than answered, and a
 binary frame — which carries no JSON text to validate — is ignored the same way rather
 than ending the relay as an agent failure. No application-level heartbeat frame is
-invented: uvicorn's protocol-level ping every 20 s is the documented "server ping 20s",
-exactly as ``app.api.routes_deployments`` states for its own socket. A browser that
-disconnects ends the relay quietly.
+invented on the browser socket: uvicorn's protocol-level ping every 20 s is the
+documented "server ping 20s", exactly as ``app.api.routes_deployments`` states for its
+own socket. The host side of the relay is kept alive separately — every open stream sends
+the agent one ``stream.keepalive`` every ten seconds
+(:data:`app.agent_hub.protocol.STREAM_KEEPALIVE_INTERVAL`), so a connected but idle
+operator is never reaped as an orphan — and a browser that disconnects ends the relay
+quietly.
 
 Close codes
 -----------
@@ -87,17 +91,19 @@ carries ``input_value`` — and the ticket value appears only in the session-cre
 response that minted it. The same holds for the agent's PTY output: frames are relayed
 and never echoed into a log line.
 
-One recorded divergence: browser ``pause`` and ``resume`` are relay-side flow control
-----------------------------------------------------------------------------------------
+Flow control
+------------
 The agent control channel's operation vocabulary is closed (``SUPPORTED_OPS`` and
 ``STREAM_CONTROL_OPS`` in ``app.agent_hub.protocol``, mirrored by the ``Op*`` constants in
-``agent/internal/channel/frames.go``), and it contains no ``pty.pause`` or ``pty.resume``
-operation; adding one needs a reviewed change on both sides. Plan 0.4.5's flow control is
-therefore the relay's own: while the browser is paused this module stops reading the
-session's bounded :class:`app.agent_hub.registry.StreamHandle`, so the registry's queue
-fills and its oldest frames are dropped and counted (the bound is ``STREAM_QUEUE_MAX``,
-256 frames) instead of server memory growing, and ``resume`` starts reading again. The
-browser sees the dropped count as a gap in the ``seq`` numbers it receives.
+``agent/internal/channel/frames.go``), and its stream-control set holds ``pty.pause`` and
+``pty.resume`` beside ``pty.input``, ``pty.resize`` and ``pty.close``. Browser flow control
+is therefore the real thing plan 0.4.5 describes: a ``pause`` frame closes this relay's own
+gate and sends ``pty.pause`` on the session's stream, so the agent stops draining the PTY
+and the program is pushed back on as it would be in a real terminal, and ``resume`` sends
+``pty.resume`` and reopens the gate. While the gate is closed this module also stops
+reading the session's bounded :class:`app.agent_hub.registry.StreamHandle`, so the agent's
+remaining frames land in a bounded queue rather than this process buffering them; anything
+the queue does drop is counted and the browser sees it as a gap in the ``seq`` numbers.
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -116,6 +122,7 @@ from pydantic import ValidationError
 from starlette.exceptions import WebSocketException
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
+from app.agent_hub.protocol import OP_PTY_PAUSE, OP_PTY_RESUME
 from app.api.deps import (
     TERMINAL_CREATE_LIMIT,
     OperatorDep,
@@ -126,6 +133,7 @@ from app.api.deps import (
 from app.db.models import Host
 from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
 from app.schemas.terminals import (
+    TERMINAL_INPUT_CHUNK_CHARS,
     TerminalClientFrame,
     TerminalServerFrame,
     TerminalSessionRequest,
@@ -150,8 +158,9 @@ _CLOSE_FORBIDDEN: Final[int] = 4403
 _CLOSE_SESSION_EXPIRED: Final[int] = 4408
 
 # How often the socket re-checks its session against the idle timeout and the hard
-# maximum. The agent reaps an orphaned PTY 30 seconds after frames stop (plan 0.4.5), so
-# a quarter-minute tick notices a quiet session well before the agent would.
+# maximum. The stream's own keepalive keeps a quiet session alive at the agent, which
+# reaps an orphaned PTY 30 seconds after its keepalives stop (plan 0.4.5), so a
+# quarter-minute tick notices a session past its idle limit well before that.
 _WATCHDOG_INTERVAL_SECONDS: Final[float] = 15.0
 
 # A reason the agent sends verbatim (``peer_silent`` or a reason a newer agent adds) is
@@ -254,6 +263,10 @@ async def create_terminal_session(
             status_code=404,
             details={"host_id": id},
         )
+    # End the read-only lookup's transaction before the shell is opened on the host's agent:
+    # a pooled connection held idle-in-transaction across a slow handshake would starve the
+    # pool (ten connections plus twenty overflow, ten-second checkout timeout — app.db.session).
+    await session.commit()
     response = await actions.open_terminal(
         session,
         host,
@@ -386,13 +399,14 @@ async def _pump_agent(
     """Relay the agent's PTY output to the browser until the stream ends.
 
     The loop waits on ``resumed`` before every read and again before every send, so a
-    paused browser stops this relay consuming the session's bounded stream queue: the
-    registry drops and counts the oldest frames instead of this process buffering them.
-    A ``stream.data`` frame whose ``data`` is not text is ignored; a frame without a
-    ``seq`` takes a local monotonic counter seeded from the last sequence number the
-    agent sent. Only the session id and the error code are logged, as the structured
-    ``session_id`` and ``error_code`` fields: what the PTY printed never reaches a log
-    line.
+    paused browser stops this relay consuming the session's bounded stream queue while
+    the ``pty.pause`` the browser's ``pause`` frame sent has already stopped the agent
+    draining the PTY, which pushes back on the program as a real terminal would (plan
+    0.4.5). A ``stream.data`` frame whose ``data`` is not text is ignored; a frame
+    without a ``seq`` takes a local monotonic counter seeded from the last sequence
+    number the agent sent. Only the session id and the error code are logged, as the
+    structured ``session_id`` and ``error_code`` fields: what the PTY printed never
+    reaches a log line.
     """
     last_seq = 0
     while True:
@@ -427,6 +441,22 @@ async def _pump_agent(
         await _send_frame(websocket, TerminalServerFrame(type="data", seq=seq, data=data))
 
 
+def _input_chunks(data: str) -> list[str]:
+    """Split one browser input payload into the ordered ``pty.input`` chunks to send.
+
+    Each chunk is at most :data:`app.schemas.terminals.TERMINAL_INPUT_CHUNK_CHARS`
+    characters, which keeps even a worst-case JSON-escaped ``pty.input`` frame well
+    under the agent channel's 262,144-byte frame bound, and the chunks concatenate back
+    to exactly ``data``. An empty payload yields one empty chunk: the empty string is a
+    valid input frame and stays the one ``pty.input`` operation it has always been.
+    """
+    chunks = [
+        data[start : start + TERMINAL_INPUT_CHUNK_CHARS]
+        for start in range(0, len(data), TERMINAL_INPUT_CHUNK_CHARS)
+    ]
+    return chunks or [""]
+
+
 async def _pump_browser(
     websocket: WebSocket,
     session_id: str,
@@ -440,9 +470,16 @@ async def _pump_browser(
     which carries ``input_value``, the operator's keystrokes. A binary frame is ignored
     the same way, logged as a rejected frame with ``frame_type`` ``binary`` and none of
     its bytes. ``data`` travels only to :func:`app.services.actions.terminal_input`,
-    which hands it to the PTY's stdin. ``pause`` and ``resume`` are this relay's own
-    flow control (see the module docstring), and a ``close`` frame ends the session as
-    ``closed_by_operator``.
+    which hands it to the PTY's stdin, in ``pty.input`` operations of at most
+    :data:`app.schemas.terminals.TERMINAL_INPUT_CHUNK_CHARS` characters each and in
+    order, so a large paste reaches the PTY whole without any one frame approaching the
+    agent channel's 262,144-byte bound; an input frame longer than the schema's
+    ``MAX_TERMINAL_INPUT_CHARS`` fails validation and is dropped like any other
+    malformed frame. ``pause`` clears this relay's gate and sends
+    ``pty.pause`` on the session's stream, so the agent stops draining the PTY and the
+    program is pushed back on (plan 0.4.5), and ``resume`` sends ``pty.resume`` and
+    reopens the gate. A control operation that cannot reach the stream ends the relay as
+    a host failure, and a ``close`` frame ends the session as ``closed_by_operator``.
     """
     while True:
         message = await websocket.receive()
@@ -479,7 +516,8 @@ async def _pump_browser(
         actions.touch(session_id)
         if frame.type == "input" and frame.data is not None:
             try:
-                await actions.terminal_input(session_id, frame.data)
+                for chunk in _input_chunks(frame.data):
+                    await actions.terminal_input(session_id, chunk)
             except AppError as error:
                 return _control_failure(session_id, error)
         elif frame.type == "resize" and frame.cols is not None and frame.rows is not None:
@@ -489,7 +527,15 @@ async def _pump_browser(
                 return _control_failure(session_id, error)
         elif frame.type == "pause":
             resumed.clear()
+            try:
+                await actions.session(session_id).stream.send_control(OP_PTY_PAUSE)
+            except AppError as error:
+                return _control_failure(session_id, error)
         elif frame.type == "resume":
+            try:
+                await actions.session(session_id).stream.send_control(OP_PTY_RESUME)
+            except AppError as error:
+                return _control_failure(session_id, error)
             resumed.set()
         elif frame.type == "close":
             return _Ending(None, _CLOSE_NORMAL, "closed_by_operator")
@@ -498,11 +544,12 @@ async def _pump_browser(
 def _control_failure(session_id: str, error: AppError) -> _Ending:
     """End the session when a control frame could not reach the host's stream.
 
-    The only failures ``terminal_input`` and ``terminal_resize`` raise for a live
-    session are a closed stream or a dropped connection, so the browser is told the host
-    went away and the audit row says ``host_restarted``. The session id and the error
-    code are logged as the structured ``session_id`` and ``error_code`` fields; the
-    frame's content never is.
+    The only failures this module's control operations — ``terminal_input``,
+    ``terminal_resize`` and the ``pty.pause``/``pty.resume`` frames it sends itself for
+    the browser's pause and resume — raise for a live session are a closed stream or a
+    dropped connection, so the browser is told the host went away and the audit row says
+    ``host_restarted``. The session id and the error code are logged as the structured
+    ``session_id`` and ``error_code`` fields; the frame's content never is.
     """
     logger.warning(
         "control frame failed",
@@ -595,10 +642,13 @@ async def terminal_socket(
     browser, the browser's frames to the PTY, and the idle watchdog. The first to finish
     decides the ending — its last frame is sent, its close code applied, and
     :func:`app.services.actions.close_terminal` called once in a ``finally`` with the
-    audit reason, which sends ``stream.close`` to the agent and completes the
-    ``host_actions`` row. There is no application-level heartbeat: uvicorn's
-    protocol-level ping every 20 s is the documented heartbeat, and the published frame
-    union is ``data``, ``exit`` and ``closed`` only.
+    audit reason, which sends the enumerated ``pty.close`` to the agent and completes
+    the ``host_actions`` row. uvicorn's protocol-level ping every 20 s is the browser
+    socket's documented heartbeat, and the published frame union is ``data``, ``exit``
+    and ``closed`` only. The session's agent stream carries its own keepalive — one
+    ``stream.keepalive`` every ten seconds from the stream handle — so an idle operator
+    stays connected while the control plane is alive, and a backend restart stops the
+    keepalives so the agent reaps the orphaned shell inside 30 s (plan 0.4.5).
     """
     if ticket.session_id != session_id:
         await _refuse(websocket, _CLOSE_FORBIDDEN, _TICKET_NOT_BOUND)

@@ -435,11 +435,15 @@ async def _revoke_agent_token(session: AsyncSession, host: Host, token_row: Host
     host.status = HostStatus.auth_failed.value
     await session.commit()
     # The host id is not a secret and the failure count is the whole message; the token,
-    # its hash and the header it arrived in are never logged (plan 0.14.2).
+    # its hash and the header it arrived in are never logged (plan 0.14.2). The host and
+    # the count ride as structured fields so a collector filters on ``host_id`` without
+    # parsing the message (plan 0.14.1).
+    failures = auth_failures.failures(host.id)
     logger.warning(
         "agent token revoked after %d consecutive authentication failures: host_id=%s",
-        auth_failures.failures(host.id),
+        failures,
         host.id,
+        extra={"host_id": host.id, "auth_failures": failures},
     )
 
 

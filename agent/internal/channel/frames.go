@@ -142,6 +142,14 @@ func IsOutbound(typ string) bool {
 // adding an op here is the only way to widen what the control plane can ask a
 // host to do.
 //
+// The names are the host operations plan 0.4.3 enumerates — the docker verbs,
+// the terminal's open, input, resize and close, the deploy run and rollback,
+// the log backfill and the probe — plus the terminal's flow-control pair
+// (pty.pause and pty.resume, plan 0.4.5) and the per-stream keepalive the orphan
+// reapers measure. There is deliberately no generic stream-close op: a
+// terminal stream ends with pty.close, and every other stream ends when the
+// control plane stops its keepalive and the agent reaps the orphan.
+//
 // Configuration sync is deliberately not an op. A pushed host configuration
 // arrives as a TypeConfigSync frame and is identified by that frame type alone,
 // with no "op" key in its payload (plan 0.7.3 lists config.sync among the
@@ -159,6 +167,11 @@ const (
 	OpPtyOpen   = "pty.open"
 	OpPtyInput  = "pty.input"
 	OpPtyResize = "pty.resize"
+	// OpPtyPause and OpPtyResume are the terminal's flow control (plan 0.4.5):
+	// the control plane pauses a stream whose browser buffer is full so the PTY
+	// pushes back on the program, and resumes it when there is room again.
+	OpPtyPause  = "pty.pause"
+	OpPtyResume = "pty.resume"
 	OpPtyClose  = "pty.close"
 
 	OpDeployRun      = "deploy.run"
@@ -167,9 +180,11 @@ const (
 	OpLogsRead = "logs.read"
 	OpProbeRun = "probe.run"
 
-	// OpStreamClose asks the agent to tear down one open stream. The backend's
-	// op allowlist names it for closing any stream kind.
-	OpStreamClose = "stream.close"
+	// OpStreamKeepalive is the control plane's per-stream heartbeat. It sends
+	// one for every stream it keeps open (plan 0.4.5), which is what lets a
+	// terminal session outlive pty.idle_timeout while an operator is thinking
+	// and still be reaped as an orphan when the control plane goes away.
+	OpStreamKeepalive = "stream.keepalive"
 )
 
 // Stable error codes for FrameError.Code. They are part of the wire contract

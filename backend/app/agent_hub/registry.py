@@ -52,9 +52,13 @@ from app.agent_hub.protocol import (
     CLOSE_HOST_RESTART,
     CLOSE_PROTOCOL_ERROR,
     INBOUND_TYPES,
-    OP_STREAM_CLOSE,
+    MAX_FRAME_BYTES,
+    OP_PTY_CLOSE,
+    OP_PTY_OPEN,
+    OP_STREAM_KEEPALIVE,
     PONG_TIMEOUT,
     SERVER_PING_INTERVAL,
+    STREAM_KEEPALIVE_INTERVAL,
     ConnectionLike,
     Frame,
     FrameType,
@@ -243,7 +247,11 @@ class StreamHandle:
     Every terminal transition is idempotent and wakes a waiting consumer, so a
     caller's ``await handle.recv()`` can never hang on a stream that can no
     longer produce anything. That is the contract ``app.services.actions`` and
-    ``app.services.deployments`` rely on.
+    ``app.services.deployments`` rely on. While the stream is open its keepalive task
+    (:meth:`start_keepalive`) sends one ``stream.keepalive`` per
+    :data:`app.agent_hub.protocol.STREAM_KEEPALIVE_INTERVAL` seconds, and every
+    terminal transition cancels it, so no handle leaves a pending task behind
+    (plan 0.4.5).
     """
 
     STREAM_QUEUE_MAX: Final[int] = _QUEUE_MAX_DEFAULT
@@ -265,6 +273,9 @@ class StreamHandle:
         self._terminated = False
         self._exhausted = False
         self._end_payload: dict[str, Any] | None = None
+        # The keepalive task :meth:`start_keepalive` starts, held here for its whole
+        # life so the loop cannot collect it mid-flight.
+        self._keepalive_task: asyncio.Task[None] | None = None
         #: Frames discarded because the consumer was slower than the agent.
         self.dropped: int = 0
 
@@ -396,28 +407,54 @@ class StreamHandle:
             )
         await self._connection.send(stream_control_frame(op, self._stream_id, payload))
 
+    def start_keepalive(self) -> None:
+        """Start this stream's per-stream keepalive task, idempotently.
+
+        :meth:`AgentRegistry.open_stream` calls this for every stream it opens, so the
+        agent receives one ``stream.keepalive`` request on this stream's id every
+        :data:`app.agent_hub.protocol.STREAM_KEEPALIVE_INTERVAL` seconds for as long as
+        the stream stays open, and an idle operator's terminal is never reaped as an
+        orphan (plan 0.4.5). A handle built directly starts no timer until a caller
+        calls this. A handle that has already terminated starts nothing, and a call
+        outside a running event loop is a no-op: no task can be scheduled there, and a
+        stream no loop holds is not open on any channel. The task is kept on the handle
+        so the loop cannot collect it, and every terminal transition cancels it.
+        """
+        if self._terminated or self._keepalive_task is not None:
+            return
+        loop = _current_loop()
+        if loop is None:
+            return
+        self._keepalive_task = loop.create_task(
+            self._keepalive_loop(), name=f"agent-stream-keepalive-{self._stream_id}"
+        )
+
     async def aclose(self, *, notify_agent: bool = True) -> None:
         """Close the stream from this side, idempotently.
 
         Marks the handle closed, forgets it on its connection, wakes any waiting
         :meth:`recv` with ``None`` and, when the stream was still live, tells the
-        agent to reap it with one ``stream.close`` request bound to this stream's
-        id. That send is best effort: a failure is logged at debug and never
-        raised to the operator, because the agent's own 30-second orphan reaper
-        closes any stream whose pings have stopped anyway (plan 0.4.5).
+        agent to close it with one enumerated ``pty.close`` request bound to this
+        stream's id if the stream was opened with ``pty.open`` — the agent answers
+        that by sending SIGHUP to the shell's process group (plan 0.4.5). That send
+        is best effort: a failure is logged at debug and never raised to the
+        operator. Every other stream kind sends nothing at all: the host action
+        surface plan 0.4.3 enumerates has no generic close operation, so the
+        keepalive stops and the agent's own 30-second orphan reaper ends the stream
+        (plan 0.4.5).
         """
         was_closed = self._terminated
         self._terminate(_Terminal())
         connection = self._connection
         connection.streams.pop(self._stream_id, None)
         connection.seq.drop(self._stream_id)
-        if not notify_agent or was_closed:
+        if not notify_agent or was_closed or self._op != OP_PTY_OPEN:
             return
         try:
-            await connection.send(stream_control_frame(OP_STREAM_CLOSE, self._stream_id))
+            await connection.send(stream_control_frame(OP_PTY_CLOSE, self._stream_id))
         except AppError as exc:
             logger.debug(
-                "stream.close could not be sent",
+                "pty.close could not be sent",
                 extra={
                     "host_id": connection.host_id,
                     "stream_id": self._stream_id,
@@ -432,11 +469,49 @@ class StreamHandle:
             f"stream_id={self._stream_id:.64})"
         )
 
+    async def _keepalive_loop(self) -> None:
+        """Send one ``stream.keepalive`` per interval until the stream or the send ends.
+
+        The first keepalive follows one full interval, because the ``stream.open`` frame
+        that established the stream is already the agent's first liveness reading for it,
+        and the agent's 30-second orphan reaper gives two intervals of room (plan 0.4.5).
+        A failed send ends the loop with a debug record instead of an exception no caller
+        awaits: a connection that cannot take this frame is gone, and the read loop owns
+        its cleanup. Cancellation — the stream terminating — propagates untouched.
+        """
+        try:
+            while not self._terminated:
+                await asyncio.sleep(STREAM_KEEPALIVE_INTERVAL)
+                await self._connection.send(
+                    stream_control_frame(OP_STREAM_KEEPALIVE, self._stream_id)
+                )
+        except AppError as exc:
+            logger.debug(
+                "stream.keepalive could not be sent",
+                extra={
+                    "host_id": self._connection.host_id,
+                    "stream_id": self._stream_id,
+                    "reason": exc.message,
+                },
+            )
+        except Exception as exc:
+            logger.debug(
+                "stream keepalive stopped",
+                extra={
+                    "host_id": self._connection.host_id,
+                    "stream_id": self._stream_id,
+                    "error": type(exc).__name__,
+                },
+            )
+
     def _terminate(self, terminal: _Terminal) -> None:
-        """Apply one terminal transition: mark closed and wake the consumer."""
+        """Apply one terminal transition: mark closed, stop the keepalive, wake the consumer."""
         if self._terminated:
             return
         self._terminated = True
+        keepalive = self._keepalive_task
+        if keepalive is not None and not keepalive.done():
+            keepalive.cancel()
         if self._exhausted:
             return
         self._make_room()
@@ -516,6 +591,14 @@ class AgentConnection:
         specific error (a stream opener's ``agent_error``, say) is not overwritten
         here. The frame is never logged: its payload is an operator's keystrokes
         or a host's data.
+
+        The 262,144-byte frame bound holds on this side of the channel too
+        (:data:`app.agent_hub.protocol.MAX_FRAME_BYTES`): the agent refuses a larger
+        frame with ``ErrReadLimit`` and drops the whole socket, failing every stream
+        and pending request on that host, so an over-size frame is refused here
+        first with ``400 validation_error`` — before anything is written and without
+        marking the connection dead, so the next well-formed frame still travels.
+        The refusal names the bound and never the frame's content.
         """
         if self._dead:
             raise AppError(
@@ -525,6 +608,22 @@ class AgentConnection:
                 details={"host_id": self.host_id},
             )
         text = frame.encode()
+        try:
+            encoded = text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise AppError(
+                code=ErrorCode.validation_error,
+                message="frame text is not valid UTF-8",
+                status_code=400,
+                details={"host_id": self.host_id},
+            ) from exc
+        if len(encoded) > MAX_FRAME_BYTES:
+            raise AppError(
+                code=ErrorCode.validation_error,
+                message=f"frame exceeds {MAX_FRAME_BYTES} bytes",
+                status_code=400,
+                details={"host_id": self.host_id},
+            )
         try:
             async with self._write_lock:
                 await self._ws.send_text(text)
@@ -946,7 +1045,11 @@ class AgentRegistry:
         Synchronous by contract: the ``stream.open`` frame is sent as a scheduled
         task and the caller reads frames with :meth:`StreamHandle.recv`. If that
         send fails the handle is failed with ``agent_error``, so a consumer
-        awaiting ``recv`` gets an error instead of hanging.
+        awaiting ``recv`` gets an error instead of hanging. The handle's keepalive
+        task is started here, so every stream this registry opens carries one
+        ``stream.keepalive`` every :data:`app.agent_hub.protocol.STREAM_KEEPALIVE_INTERVAL`
+        seconds until it terminates and the agent's orphan reaper never sees a live
+        stream fall silent (plan 0.4.5).
         """
         connection = self._connections.get(host_id)
         if connection is None:
@@ -988,6 +1091,7 @@ class AgentRegistry:
             queue_max=connection.stream_queue_max,
         )
         connection.streams[stream_id] = handle
+        handle.start_keepalive()
         self._spawn(self._send_stream_open(connection, frame, handle))
         return handle
 

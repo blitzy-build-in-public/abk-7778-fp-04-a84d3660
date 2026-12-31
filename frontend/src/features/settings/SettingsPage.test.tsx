@@ -36,7 +36,18 @@ import { screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { queryKeys } from '../../api/queries';
-import type { AuthUser, ChannelStatus, HostSummary, Role, User } from '../../api/types';
+import type {
+  AuthUser,
+  ChannelStatus,
+  DeploymentTarget,
+  HealthReport,
+  HostAction,
+  HostSummary,
+  LogSource,
+  Role,
+  ServiceCheck,
+  User,
+} from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
 import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
@@ -122,19 +133,94 @@ const CHANNELS: ChannelStatus = {
 };
 
 /**
- * The three panel headings, in the order the page composes them. The panels do
- * not export their `PANEL_TITLE`, so the expected copy is spelled here: it is
- * what the administrator reads.
+ * The panel headings, in the order the page composes them — identity, enrolment,
+ * credentials, per-host configuration, the audit trail and component health,
+ * then the outbound integrations. The panels do not export their `PANEL_TITLE`,
+ * so the expected copy is spelled here: it is what the administrator reads.
  */
-const PANEL_HEADINGS = ['Users', 'Host agent tokens', 'Notification channels'] as const;
+const PANEL_HEADINGS = [
+  'Users',
+  'Host enrolment',
+  'Host agent tokens',
+  'Host configuration',
+  'Audit trail',
+  'Component health',
+  'Notification channels',
+] as const;
 
 /** The reason `RoleGate` paints in place of the page for a role below admin. */
 const ROLE_REASON = 'Requires the admin role';
 
-/** The paths the three panels read, as the fetch stub records them. */
+/** The paths the panels read, as the fetch stub records them. */
 const USERS_PATH = '/api/v1/users';
 const HOSTS_PATH = '/api/v1/hosts';
 const CHANNELS_PATH = '/api/v1/settings/channels';
+const AUDIT_PATH = '/api/v1/host-actions';
+const HEALTH_PATH = '/api/v1/system/health';
+const LOG_SOURCES_PATH = '/api/v1/hosts/:id/log-sources';
+const SERVICE_CHECKS_PATH = '/api/v1/hosts/:id/service-checks';
+const DEPLOYMENT_TARGETS_PATH = '/api/v1/hosts/:id/deployment-targets';
+
+/** One audit row `GET /api/v1/host-actions` answers with (AAP 0.7.3). */
+const AUDIT_ROWS: readonly HostAction[] = [
+  {
+    id: 11,
+    host_id: HOSTS[0]?.id ?? '01MB1ADPKTV34EG2CA0QDCB6KB',
+    host_name: 'sim-host-a',
+    user_id: 1,
+    user_email: ADMIN_EMAIL,
+    action: 'container.restart',
+    args_summary: 'container=4f9c2a1b7e3d',
+    args_digest: 'a'.repeat(64),
+    result: 'ok',
+    error: null,
+    started_at: '2026-05-04T10:15:00Z',
+    duration_ms: 420,
+  },
+];
+
+/** The component-health report `GET /api/v1/system/health` answers with. */
+const HEALTH_REPORT: HealthReport = {
+  database: { ok: true, detail: null },
+  influx: { ok: true, detail: null },
+  agent_channels: { ok: true, detail: '3 connected' },
+  workers: {
+    ok: true,
+    detail: null,
+    jobs: [{ job: 'liveness', last_run_at: '2026-05-04T10:00:00Z', last_error: null }],
+  },
+  static_bundle: { ok: true, detail: null },
+};
+
+/** One log source `GET /api/v1/hosts/{id}/log-sources` answers with. */
+const LOG_SOURCES: readonly LogSource[] = [
+  {
+    id: 1,
+    name: 'app',
+    path: '/var/log/fleetview/app.log',
+    allowed_root: '/var/log/fleetview',
+    enabled: true,
+    last_seen_size: 4096,
+  },
+];
+
+/** One service check `GET /api/v1/hosts/{id}/service-checks` answers with. */
+const SERVICE_CHECKS: readonly ServiceCheck[] = [
+  { id: 2, kind: 'tcp', target: '127.0.0.1', port: 8080, path: null, interval_seconds: 60 },
+];
+
+/** One deployment target `GET .../deployment-targets` answers with. */
+const DEPLOYMENT_TARGETS: readonly DeploymentTarget[] = [
+  {
+    id: 3,
+    repo_path: '/srv/app',
+    remote: 'origin',
+    branch: 'main',
+    service_kind: 'compose',
+    service_name: 'demo',
+    compose_file: '/srv/app/docker-compose.yml',
+  },
+];
 
 /** A `500` carrying the uniform error envelope (AAP 0.7.3). */
 const USERS_FAULT: StubResponse = {
@@ -165,12 +251,17 @@ function sessionHandlers(user: AuthUser): FetchStubHandlers {
   };
 }
 
-/** Answers the three reads the administration panels issue on mount. */
+/** Answers every read the administration panels issue on mount. */
 function adminReadHandlers(): FetchStubHandlers {
   return {
     [`GET ${USERS_PATH}`]: () => ({ body: USERS }),
     [`GET ${HOSTS_PATH}`]: () => ({ body: HOSTS }),
     [`GET ${CHANNELS_PATH}`]: () => ({ body: CHANNELS }),
+    [`GET ${AUDIT_PATH}`]: () => ({ body: AUDIT_ROWS }),
+    [`GET ${HEALTH_PATH}`]: () => ({ body: HEALTH_REPORT }),
+    [`GET ${LOG_SOURCES_PATH}`]: () => ({ body: LOG_SOURCES }),
+    [`GET ${SERVICE_CHECKS_PATH}`]: () => ({ body: SERVICE_CHECKS }),
+    [`GET ${DEPLOYMENT_TARGETS_PATH}`]: () => ({ body: DEPLOYMENT_TARGETS }),
   };
 }
 
@@ -229,7 +320,7 @@ afterEach(() => {
  * ========================================================================== */
 
 describe('SettingsPage — an admin session', () => {
-  it('renders the heading, the lead sentence and the three panels, and reads each panel\u2019s endpoint once', async () => {
+  it('renders the heading, the lead sentence and every panel, and reads each panel\u2019s endpoint once', async () => {
     const stub = installStub({ ...sessionHandlers(sessionUser('admin')), ...adminReadHandlers() });
 
     renderWithProviders(<SettingsPage />);
@@ -241,17 +332,23 @@ describe('SettingsPage — an admin session', () => {
     expect(within(region).getByRole('heading', { level: 1, name: PAGE_TITLE })).toBe(heading);
     expect(screen.getByText(PAGE_LEAD)).toBeInTheDocument();
 
-    // Composition order is identity, then credentials, then the outbound
+    // Composition order is identity, enrolment, credentials, per-host
+    // configuration, the audit trail and component health, then the outbound
     // integrations alerts are delivered through.
     expect(within(region).getAllByRole('heading', { level: 2 }).map((h) => h.textContent)).toEqual([
       ...PANEL_HEADINGS,
     ]);
 
-    // Every panel owns its query, so mounting the page issues all three reads.
+    // Every panel owns its query, so mounting the page issues each read once.
     await waitFor(() => {
       expect(stub.callsFor('GET', USERS_PATH)).toHaveLength(1);
       expect(stub.callsFor('GET', HOSTS_PATH)).toHaveLength(1);
       expect(stub.callsFor('GET', CHANNELS_PATH)).toHaveLength(1);
+      expect(stub.callsFor('GET', AUDIT_PATH)).toHaveLength(1);
+      expect(stub.callsFor('GET', HEALTH_PATH)).toHaveLength(1);
+      expect(stub.callsFor('GET', LOG_SOURCES_PATH)).toHaveLength(1);
+      expect(stub.callsFor('GET', SERVICE_CHECKS_PATH)).toHaveLength(1);
+      expect(stub.callsFor('GET', DEPLOYMENT_TARGETS_PATH)).toHaveLength(1);
     });
 
     // AAP 0.4.7: no secret reaches the browser. A Slack webhook URL is the one
@@ -293,6 +390,8 @@ describe('SettingsPage — a session below admin', () => {
       expect(stub.callsFor('GET', USERS_PATH)).toHaveLength(0);
       expect(stub.callsFor('GET', HOSTS_PATH)).toHaveLength(0);
       expect(stub.callsFor('GET', CHANNELS_PATH)).toHaveLength(0);
+      expect(stub.callsFor('GET', AUDIT_PATH)).toHaveLength(0);
+      expect(stub.callsFor('GET', HEALTH_PATH)).toHaveLength(0);
       expect(stub.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
         'POST /api/v1/auth/refresh',
         'GET /api/v1/auth/me',
@@ -348,7 +447,7 @@ describe('SettingsPage — session bootstrap', () => {
  * ========================================================================== */
 
 describe('SettingsPage — independent panels', () => {
-  it('keeps the page and the other two panels when the users read fails', async () => {
+  it('keeps the page and every other panel when the users read fails', async () => {
     const stub = installStub({
       ...sessionHandlers(sessionUser('admin')),
       ...adminReadHandlers(),
@@ -357,20 +456,51 @@ describe('SettingsPage — independent panels', () => {
     const { queryClient } = renderWithProviders(<SettingsPage />);
 
     // Each panel loads on its own, so one failed read cannot hold up or empty
-    // the other two: all three were requested and the other two answered.
+    // the others: every read was requested and the rest answered.
     await waitFor(() => {
       expect(queryClient.getQueryState(queryKeys.users())?.status).toBe('error');
       expect(queryClient.getQueryState(queryKeys.hosts())?.status).toBe('success');
       expect(queryClient.getQueryState(queryKeys.channelStatus())?.status).toBe('success');
+      expect(queryClient.getQueryState(queryKeys.audit())?.status).toBe('success');
+      expect(queryClient.getQueryState(queryKeys.systemHealth())?.status).toBe('success');
     });
     expect(stub.callsFor('GET', USERS_PATH)).toHaveLength(1);
     expect(stub.callsFor('GET', HOSTS_PATH)).toHaveLength(1);
     expect(stub.callsFor('GET', CHANNELS_PATH)).toHaveLength(1);
+    expect(stub.callsFor('GET', AUDIT_PATH)).toHaveLength(1);
+    expect(stub.callsFor('GET', HEALTH_PATH)).toHaveLength(1);
 
-    // The page itself is untouched by a panel's fault: its heading and all
-    // three panel headings are still in place.
+    // The page itself is untouched by a panel's fault: its heading and every
+    // panel heading are still in place.
     expect(screen.getByRole('heading', { level: 1, name: PAGE_TITLE })).toBeInTheDocument();
     expect(panelHeadings()).toEqual([...PANEL_HEADINGS]);
+  });
+});
+
+/* ============================================================================
+ * The administrative surfaces the page mounts
+ * ========================================================================== */
+
+describe('SettingsPage — the administrative surfaces', () => {
+  it('renders the enrolment form, the host configuration, the audit trail and component health', async () => {
+    installStub({ ...sessionHandlers(sessionUser('admin')), ...adminReadHandlers() });
+
+    renderWithProviders(<SettingsPage />);
+    await screen.findByRole('heading', { level: 2, name: 'Host configuration' });
+
+    // Host enrolment (plan 0.4.2): the form the dashboard creates a host with.
+    expect(screen.getByLabelText('Host name')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Enrol host' })).toBeInTheDocument();
+
+    // Host configuration (plan 0.4.3): the chosen host's three collections.
+    expect(await screen.findByText('/var/log/fleetview/app.log')).toBeInTheDocument();
+    expect(await screen.findByText('127.0.0.1')).toBeInTheDocument();
+    expect(await screen.findByText('/srv/app')).toBeInTheDocument();
+
+    // The audit trail and component health (plan 0.7.3, 0.7.4).
+    expect(await screen.findByText('container=4f9c2a1b7e3d')).toBeInTheDocument();
+    expect(await screen.findByText('3 connected')).toBeInTheDocument();
+    expect(screen.getByText('liveness')).toBeInTheDocument();
   });
 });
 

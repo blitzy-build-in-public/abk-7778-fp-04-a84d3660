@@ -297,12 +297,20 @@ def _restore_logging_state() -> Iterator[None]:
     """Put back the process-global logging state ``cli.main`` changes.
 
     Every command that reaches configuration calls ``app.settings.install_log_redaction``
-    (through ``cli._load_settings``), which replaces the process log-record factory and
-    attaches its filter to the root logger, the named loggers and their handlers. Left in
-    place, a later test in the same pytest process would snapshot the redacting factory as
-    its "previous" factory and chain the filter onto itself — recursion on every log
-    record it then builds — so the suite would depend on file order (plan 0.14.2). The
-    snapshot mirrors the one tests/unit/test_settings_redaction.py takes for its module.
+    through ``cli._load_settings``, and that call installs a redacting log-record factory
+    for the whole process and attaches its ``RedactionFilter`` to the root logger, to the
+    loggers in ``app.settings._REDACTED_LOGGER_NAMES`` and to the handlers they hold.
+    ``reset_singletons`` in ``tests/conftest.py`` puts the interpreter's log-record
+    factory back around every test, but it does not undo the rest — the loggers' handlers,
+    filters, level and propagation stay as the CLI left them, and so do the handlers' own
+    filter lists. This fixture snapshots all of those on the way in and restores them on
+    the way out, so no change outlives the test that caused it and the suite does not
+    depend on file order (plan 0.14.2); the snapshot mirrors the one
+    ``tests/unit/test_settings_redaction.py`` takes for its module. Restoring the factory
+    here is hygiene rather than protection against recursion: ``install_log_redaction``
+    builds a fresh closure around the factory it finds on each install, and that closure
+    calls its own delegate, so the chain ends at the interpreter's factory and can never
+    call itself.
     """
     factory = logging.getLogRecordFactory()
     loggers = {name: logging.getLogger(name) for name in settings_module._REDACTED_LOGGER_NAMES}

@@ -97,11 +97,19 @@ def _clean_topology_state() -> Iterator[None]:
     are module state the conftest ``reset_singletons`` fixture clears around every test
     too; clearing them here as well keeps this module's cases self-contained when it runs
     on its own, so a test never sees the graph its predecessor built. The ``client``
-    fixture enters the application lifespan, which calls ``configure_logging`` and
-    ``install_log_redaction``; the log-record factory, the root handler and the root level
-    are put back for the same reason, because a later test that snapshots the "previous"
-    factory would snapshot the redacting one, wrap it and recurse. Cleared before as well
-    as after, so a failing test cannot leak into the next.
+    fixture enters the application lifespan, which calls ``configure_logging`` — adding a
+    root handler and raising the root level — and ``install_log_redaction`` — replacing the
+    log-record factory and attaching redaction filters to the root logger and the handlers
+    it holds — so the root logger's handlers, filters and level and the log-record factory
+    are put back here: this module leaves the process's logging as it found it, and its
+    effect ends with its own tests. The factory chain is acyclic by construction:
+    ``install_log_redaction`` builds a fresh per-install factory around the one it
+    replaces, so the chain ends at the interpreter's factory. ``tests/conftest.py``'s
+    ``lifespan`` fixture snapshots and restores that state around the application lifespan,
+    and its ``reset_singletons`` fixture puts the interpreter's factory back around every
+    test, so restoring the factory here is self-containment, not protection against
+    recursion (plan 0.14.2). Cleared before as well as after, so a failing test cannot leak
+    into the next.
     """
     topology.reset_topology()
     topology_worker.reset_topology_worker()

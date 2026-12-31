@@ -65,11 +65,15 @@ plausible Slack or SMTP endpoint appears in this file.
 **What this module restores.** Entering the real lifespan changes two pieces of
 process-global state — the notification dispatcher's workers and the logging controls
 ``app.main.configure_logging`` and ``app.settings.install_log_redaction`` install — and
-neither is undone by the application itself. Two autouse fixtures here put both back after
-every case, so the suite does not depend on the order its files run in (plan 0.14.2): a
-redacting record factory left installed makes the next module that wraps the factory wrap
-itself, and a root logger left at INFO puts library records into a later case's
-``caplog``.
+the application itself undoes neither. ``tests/conftest.py``'s ``lifespan`` fixture
+already snapshots and restores the record factory, its delegate, the loggers and the
+handler filters when the lifespan exits, and ``reset_singletons`` puts the interpreter's
+own factory back around every test; the two autouse fixtures here put the state back
+after every case as well, so this module's cases stay self-contained and the suite does
+not depend on the order its files run in (plan 0.14.2). A root logger left at INFO emits
+library records that a later case reads out of ``caplog`` and asserts are absent, and a
+handler, filter list or level the lifespan changed would otherwise stand for the rest of
+the process.
 """
 
 from __future__ import annotations
@@ -212,23 +216,28 @@ def _restored_logging_state() -> Iterator[None]:
 
     Starting the application runs ``app.main.configure_logging`` and then
     ``app.settings.install_log_redaction`` (plan 0.4.7): the first gives the root logger a
-    JSON handler and raises its level to INFO, the second wraps the log-record factory and
-    attaches :class:`~app.settings.RedactionFilter` to the root logger, the loggers it
-    names and their handlers. Both are idempotent and neither is reversible, and this
-    module is the only one in the suite that enters the real lifespan, so it is the one
-    that owes the restore:
+    JSON handler and raises its level to INFO, the second installs a fresh log-record
+    factory around its delegate and attaches :class:`~app.settings.RedactionFilter` to the
+    root logger, the loggers it names and their handlers. Both are idempotent and neither
+    is undone by the application itself, so what the lifespan leaves behind outlives the
+    test that entered it:
 
-    * the redacting factory left in place breaks
-      ``tests/unit/test_settings_redaction.py::test_redacting_factory_keeps_the_previous_
-      factory_and_scrubs_arguments``, which wraps whatever factory it finds — wrapping the
-      redacting one makes the chain call itself and every later log record raises
-      ``RecursionError``;
     * a root logger left at INFO emits library records that a later case reads out of
-      ``caplog`` and asserts are absent.
+      ``caplog`` and asserts are absent;
+    * a handler, filter list or level the lifespan changed would otherwise stand for the
+      rest of the process.
+
+    ``tests/conftest.py``'s ``lifespan`` fixture snapshots and restores the record
+    factory, its delegate, the loggers and the handler filters when the lifespan exits, and
+    ``reset_singletons`` puts the interpreter's own factory back around every test. This
+    fixture keeps that restore local to the module so its cases stay self-contained when
+    it runs alone. The factory is part of that same state, and its chain is acyclic by
+    construction: ``install_log_redaction`` builds a fresh factory around its delegate per
+    install, so the chain ends at the interpreter's factory and cannot call itself.
 
     The snapshot mirrors the ones ``tests/integration/test_cli_seed.py`` and
-    ``tests/unit/test_settings_redaction.py`` take for their own commands, so the suite
-    does not depend on file order (plan 0.14.2).
+    ``tests/unit/test_settings_redaction.py`` take for their own commands and cases, so the
+    suite does not depend on file order (plan 0.14.2).
     """
     factory = logging.getLogRecordFactory()
     loggers = {name: logging.getLogger(name) for name in _LOGGING_LOGGERS}

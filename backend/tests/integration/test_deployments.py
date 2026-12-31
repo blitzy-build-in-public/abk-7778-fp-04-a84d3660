@@ -191,10 +191,14 @@ async def _fresh_deployment_state(app_instance: FastAPI) -> AsyncIterator[None]:
     teardown runs.
 
     The log-record factory is put back for the same reason. Entering the lifespan installs
-    ``app.settings``'s redacting factory process-wide, and nothing else in the suite undoes
-    that: a later unit test that wraps "the current factory" to assert on records would
-    then wrap the redacting one around itself and recurse. Restoring what stood there
-    before the lifespan ran keeps this module's effect on the process to its own tests.
+    ``app.settings.install_log_redaction``'s redacting factory process-wide, but that
+    factory is acyclic by construction: each install builds a fresh factory around the
+    delegate it found installed, so the chain only ever reaches older factories and cannot
+    call itself. ``tests/conftest.py``'s ``lifespan`` fixture snapshots and restores the
+    factory and its delegate as well, and ``reset_singletons`` puts the interpreter's own
+    factory back around every test — so no later test can wrap the redacting factory
+    around itself. Restoring what stood there before the lifespan ran keeps this module's
+    effect on the process to its own tests.
     """
     factory = logging.getLogRecordFactory()
     deployments.reset_deployments_state()

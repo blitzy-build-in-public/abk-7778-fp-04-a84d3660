@@ -83,10 +83,13 @@
 #                  fleetview user is added to a group carrying the socket's GID,
 #                  so it reaches the socket without the socket ever being
 #                  widened. The socket is never chmod-ed.
-#   compose name   COMPOSE_PROJECT_NAME is exported to the agent, so the deploy
-#                  runner's `docker compose -f <compose_file> up -d --no-deps
-#                  <service>` (plan 0.4.3) acts inside this host's own project on
-#                  the shared daemon instead of colliding with another host's.
+#   compose name   COMPOSE_PROJECT_NAME is exported to the agent as
+#                  `fleetview-<host-name>-<first 12 of the host id, lower case>`,
+#                  so the deploy runner's `docker compose -f <compose_file> up
+#                  -d --no-deps <service>` (plan 0.4.3) acts inside this host's
+#                  own project on the shared daemon instead of colliding with
+#                  another host's or another stack's; that same name is what the
+#                  shutdown path brings down again.
 #
 # Supervision and signals. Every child started here — nginx, redis-server,
 # loggen.sh, the rotation loop, the edge loop and the agent — is watched: the
@@ -97,12 +100,14 @@
 # because an acceptance check that kills a service has to watch the host go
 # down. SIGTERM and SIGINT take the graceful path: SIGTERM to the agent first and
 # up to 10 s for the drain it performs on that signal (plan 0.4.2), then SIGTERM
-# to everything else with 5 s, then SIGKILL, then the seeded workload container
-# is removed from the outer daemon by its exact name — `docker compose down`
-# removes only the compose project's own containers, and the seeded one sits
-# outside every project on the shared daemon. That bounded sequence is what the
-# compose service's `stop_grace_period` has to cover; on the common path every
-# child answers within about a second.
+# to everything else with 5 s, then SIGKILL, then what this host put on the
+# outer daemon is taken off it again — the seeded workload container by its
+# exact name, because it sits outside every compose project on the shared
+# daemon, and then the deploy compose project, brought down under the name
+# exported to the agent above so no container and network named for a host that
+# is running nowhere outlives it. That bounded sequence — 10 + 5 + 10 + 10 = 35 s
+# at worst — is what the compose service's `stop_grace_period` has to cover; on
+# the common path every child answers within about a second.
 
 set -euo pipefail
 umask 022
@@ -135,6 +140,14 @@ WORKLOAD_COMMAND="trap 'exit 0' TERM INT; while :; do echo \"fleetview demo work
 # stop`'s grace period.
 DOCKER_SEED_TIMEOUT=30
 DOCKER_CLEANUP_TIMEOUT=5
+# The deploy compose project sits on that same outer daemon: this is the fixture
+# compose file the host's deployment target names (deploy/simhost/agent.yaml,
+# written into the image by deploy/simhost/seed-repo.sh) and the bound one
+# `docker compose down` of the project gets on shutdown. A compose call is
+# slower than a single docker CLI call — about 1.4 s idle, because it reads the
+# whole project before it acts — so it gets its own, longer bound.
+DEPLOY_COMPOSE_FILE=/srv/app/docker-compose.yml
+DOCKER_COMPOSE_CLEANUP_TIMEOUT=10
 NGINX_PORT=8080
 REDIS_PORT=6379
 EDGE_SOURCE_HOST=sim-host-a
@@ -159,6 +172,7 @@ HOST_NAME=""
 HOST_ID=""
 TOKEN=""
 workload_container=""
+compose_project=""
 agent_pid=""
 shutdown_requested=0
 shutdown_done=0
@@ -279,6 +293,18 @@ resolve_identity() {
   # of any other stack sharing the daemon, and a restart of this container finds
   # the container it seeded before rather than creating a second.
   workload_container="fleetview-workload-$HOST_NAME-$(printf '%.12s' "$HOST_ID")"
+
+  # The compose project this host's deploys act in, exported to the agent as
+  # COMPOSE_PROJECT_NAME below and brought down again by the same name on the
+  # way out. The host's name keeps the three hosts of a stack apart, and the
+  # first 12 characters of the ULID — issued per seeded stack — keep stacks
+  # sharing one daemon apart, which is what lets the second stack on one host
+  # docs/acceptance.md documents run beside the first. The host id is upper-case
+  # Crockford base32 and `docker compose` refuses an upper-case project name, so
+  # the prefix is lower-cased; that alphabet has no letters differing only in
+  # case, so no two host ids share a suffix.
+  compose_suffix=$(printf '%.12s' "$HOST_ID")
+  compose_project="fleetview-$HOST_NAME-${compose_suffix,,}"
 
   TOKEN=$(cat "$token_source")
   case "$TOKEN" in
@@ -605,13 +631,13 @@ seed_workload_container() {
 }
 
 # remove_workload_container removes this host's seeded container by its exact
-# name: `docker compose down` removes only the compose project's own containers,
-# and the seeded one is the host's own to clean up on the shared daemon. One
-# `docker rm --force` is a single round trip and so fits the shutdown budget,
-# where a stop followed by a remove could spend two timeouts; the exact name is
-# the only match used, so a container another host or another stack seeded is
-# never touched, and nothing is pruned. Every failure is logged and swallowed:
-# the host is already on its way down.
+# name: `docker compose down` removes only the deploy compose project's own
+# containers, and the seeded one is the host's own to clean up on the shared
+# daemon. One `docker rm --force` is a single round trip and so fits the
+# shutdown budget, where a stop followed by a remove could spend two timeouts;
+# the exact name is the only match used, so a container another host or another
+# stack seeded is never touched, and nothing is pruned. Every failure is logged
+# and swallowed: the host is already on its way down.
 remove_workload_container() {
   if [ -z "$workload_container" ] || [ ! -S "$DOCKER_SOCKET" ]; then
     return 0
@@ -629,6 +655,44 @@ remove_workload_container() {
   return 0
 }
 
+# remove_deploy_compose_project brings down the compose project this host's
+# deploys created on the outer daemon. The agent's deploy runner runs
+# `docker compose -f <compose_file> up -d --no-deps <service>` there, and the
+# COMPOSE_PROJECT_NAME exported to it is what decides the project, so the
+# container and the network that deploy leaves are this host's own to remove
+# when the host stops — nothing else will: `docker compose down` is not in the
+# agent's verb allowlist, and the acceptance suite never shells out to docker.
+# The project is named with -p rather than through the environment, so the
+# project reached is the one exported above whatever COMPOSE_PROJECT_NAME the
+# caller carries. No volume is removed: the fixture compose file declares none,
+# and `make down` leaves the stack's own volumes behind too. Every failure is
+# logged and swallowed: the host is already on its way down.
+remove_deploy_compose_project() {
+  local output=""
+  if [ -z "$compose_project" ] || [ ! -S "$DOCKER_SOCKET" ]; then
+    return 0
+  fi
+  if [ ! -f "$DEPLOY_COMPOSE_FILE" ]; then
+    return 0
+  fi
+  if output=$(timeout "$DOCKER_COMPOSE_CLEANUP_TIMEOUT" docker compose \
+    -p "$compose_project" -f "$DEPLOY_COMPOSE_FILE" \
+    down --timeout 2 --remove-orphans 2>&1); then
+    # A host nothing was deployed to has no project on the daemon: compose says
+    # so with no output at all, and some versions with a warning naming it,
+    # while still exiting 0. Nothing was removed, so that costs no log line.
+    case "$output" in
+    "" | *"No resource found to remove"*)
+      return 0
+      ;;
+    esac
+    log "brought down the deploy compose project $compose_project"
+    return 0
+  fi
+  log "could not bring down the deploy compose project $compose_project; whatever it holds stays on the shared daemon"
+  return 0
+}
+
 # ---------------------------------------------------------------------------
 # The agent
 # ---------------------------------------------------------------------------
@@ -636,8 +700,10 @@ remove_workload_container() {
 start_agent() {
   # COMPOSE_PROJECT_NAME is inherited by the agent's deploy runner, which runs
   # `docker compose -f <compose_file> up -d --no-deps <service>` against the
-  # outer daemon: the project name scopes that action to this simulated host.
-  compose_project="fleetview-$HOST_NAME"
+  # outer daemon: the project name scopes that action to this simulated host,
+  # as its own name plus its ULID prefix, so no other host of this stack and no
+  # other stack sharing the daemon acts in the same project. It is also the name
+  # remove_deploy_compose_project brings down when this host stops.
   log "starting $AGENT_BIN as $AGENT_USER (COMPOSE_PROJECT_NAME=$compose_project)"
   # setpriv execs the binary as the fleetview user with its supplementary
   # groups, so the process is the agent itself: `pgrep -x fleetview-agent`
@@ -760,11 +826,15 @@ stop_children() {
 }
 
 # shutdown is the one way out: the agent first with its drain, then the
-# services, then the seeded workload container, and the container exits with the
-# status the caller names. The whole path is bounded by AGENT_DRAIN_SECONDS plus
-# CHILD_STOP_SECONDS plus the cleanup's own timeout, which is the window the
-# compose service's stop_grace_period has to cover; the common path takes a
-# couple of seconds because every child answers promptly.
+# services, then what this host put on the outer daemon — the seeded workload
+# container and the deploy compose project — and the container exits with the
+# status the caller names. The whole path is bounded by AGENT_DRAIN_SECONDS (10
+# s) plus CHILD_STOP_SECONDS (5 s) plus the workload container's inspect and
+# remove (two DOCKER_CLEANUP_TIMEOUT, 10 s) plus
+# DOCKER_COMPOSE_CLEANUP_TIMEOUT (10 s) — 35 s in the worst case — which is the
+# window the compose service's stop_grace_period has to cover. The common path
+# takes a couple of seconds: every child answers promptly, and a down of a
+# project nothing was deployed to returns at once.
 shutdown() {
   local want_status=${1:-0}
   if [ "$shutdown_done" -eq 1 ]; then
@@ -774,13 +844,15 @@ shutdown() {
   stop_agent
   stop_children
   remove_workload_container
+  remove_deploy_compose_project
   log "stopped with status $want_status"
   exit "$want_status"
 }
 
 # on_exit stops whatever was started on any path that leaves main without going
 # through shutdown — a die during start-up, for instance — so a half-started
-# host never outlives the entrypoint. `exit` inside the trap re-enters it, so the
+# host never outlives the entrypoint, and takes what it may already have put on
+# the outer daemon back off it. `exit` inside the trap re-enters it, so the
 # guard flag is what makes the second pass a no-op.
 on_exit() {
   local status=$?
@@ -790,6 +862,7 @@ on_exit() {
     stop_agent
     stop_children
     remove_workload_container
+    remove_deploy_compose_project
   fi
 }
 

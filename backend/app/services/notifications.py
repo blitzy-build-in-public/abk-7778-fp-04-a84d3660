@@ -32,6 +32,20 @@ and a slow channel can never slow alert evaluation down.
   outcome: the send for ``status=sent``, the recording of the failure for
   ``status=failed`` — so a row that reached either outcome ages out on that one
   window, and only a row a crash left ``queued`` carries a NULL.
+* **One delivery per transition is in flight at a time.** The repeat decision
+  above can only suppress a send that has finished, because ``notification_state``
+  records the outcome after it: a transition whose delivery is still queued or on
+  the wire has no timestamp to compare against yet. :func:`enqueue` therefore
+  claims the ``(instance, channel, state)`` transition from the moment its job is
+  queued until its outcome is recorded, and a second evaluation of the same
+  transition while that claim is held queues nothing. The 15 s sweep re-judges
+  every firing instance on each tick and an arriving report re-enqueues its firing
+  instance beside it (plan 0.4.6), while Slack's one-post-per-second gate keeps a
+  post in flight for about a second, so without the claim one firing transition
+  was delivered twice. The claim carries no timestamp and writes no row: it is
+  released on every path that ends the job — the recorded outcome, a discarded
+  rollback, a full queue, a queue drained at shutdown — so a failed or discarded
+  delivery still lets the next evaluation send.
 * **Secrets never leave the process.** The SMTP password and the Slack webhook
   URL come from :mod:`app.settings` and appear in no log line, no exception
   message and no stored error: the Slack adapter reports a status code or a
@@ -391,6 +405,13 @@ _slack_last_post: float | None = None
 # The most recent failed delivery per channel, cleared by the next success on
 # that channel: what :func:`health` reports as the dispatcher's last failure.
 _last_failures: dict[str, _LastFailure] = {}
+# The transitions whose delivery has been queued and whose outcome has not been
+# recorded yet: ``(instance id, channel, instance state)`` mapped to the delivery
+# id holding the claim. ``notification_state`` only carries a timestamp once a
+# send has finished, so this claim is what keeps a second evaluation of the same
+# transition — the 15 s sweep tick, or a report arriving while a Slack post is
+# still on the wire — from queueing a second delivery.
+_in_flight: dict[tuple[int, str, str], int] = {}
 
 
 def _note_failure(channel: str, text: str) -> None:
@@ -876,9 +897,16 @@ async def enqueue(
        log of attempts and a row with no ``sent_at`` could never age out of its
        30-day retention window while the instance stays open for 400 days
        (plan 0.4.4, 0.4.6).
-    3. A silenced instance sends nothing: the overlay keeps the alert visible
+    3. A transition whose delivery is still queued or on the wire is not queued
+       again. The repeat decision above reads a timestamp a *finished* send wrote,
+       so nothing suppresses a second evaluation of the same transition while the
+       first delivery is still running; the module's in-process claim on
+       ``(instance, channel, state)`` does, and a repeat it suppresses writes no
+       row and counts nothing, because there is no state row to count it on until
+       the first delivery records its outcome.
+    4. A silenced instance sends nothing: the overlay keeps the alert visible
        without notifying it (plan 0.4.6).
-    4. Otherwise a ``queued`` row is flushed now and the job reaches the channel's
+    5. Otherwise a ``queued`` row is flushed now and the job reaches the channel's
        queue only when that row's transaction commits, from the session's
        ``after_commit`` hook. The worker opens its own session, so a job handed
        over before the commit could send before the row is durable, record its
@@ -890,7 +918,8 @@ async def enqueue(
        after the commit rather than blocking the caller.
 
     The returned ids are the rows this call created, in the order the channels
-    were given; a suppressed repeat creates no row and so contributes no id.
+    were given; a suppressed repeat creates no row and so contributes no id, and
+    neither does a transition whose delivery is already in flight.
     """
     settings = get_settings()
     moment = _as_utc(now) if now is not None else datetime.now(tz=UTC)
@@ -943,6 +972,23 @@ async def enqueue(
             )
             continue
 
+        key = _transition_key(read.id, channel, str(read.state))
+        claimed = _in_flight.get(key)
+        if claimed is not None:
+            # The transition's delivery is queued or on the wire, so its
+            # ``notification_state`` row has no timestamp to suppress against yet.
+            # Queueing a second delivery here is what delivered one firing
+            # transition twice: the sweep and an arriving report both re-enqueue
+            # it, and Slack's one-post-per-second gate keeps a post in flight.
+            logger.info(
+                "notification for instance %d on %s is already queued or in flight as "
+                "delivery %d; no second delivery queued",
+                read.id,
+                channel,
+                claimed,
+            )
+            continue
+
         row = NotificationDelivery(
             instance_id=read.id,
             channel=channel,
@@ -964,7 +1010,23 @@ async def enqueue(
             first_seen_at=_as_utc(read.started_at),
             occurred_at=moment,
         )
-        await _hand_off(session, channel, job, row)
+        # The claim is taken with the row that carries the job, before the job can
+        # reach its queue: another evaluation of this transition may run before the
+        # worker takes it. The claim check above and this line straddle the row's
+        # flush, so a concurrent enqueue for one transition could pass the check in
+        # between; nothing can interleave there today because ``app.services.alerting``
+        # serialises evaluation per host and one instance belongs to one host. A
+        # caller that enqueues for one instance from two tasks would need the claim
+        # taken before this call's first await instead.
+        _in_flight[key] = row.id
+        try:
+            await _hand_off(session, channel, job, row)
+        except BaseException:
+            # The job never reached a queue, so nothing is in flight for it: the
+            # next evaluation of the transition may try again rather than being
+            # suppressed until the process ends.
+            _release_claim(job)
+            raise
         delivery_ids.append(row.id)
     return delivery_ids
 
@@ -1008,6 +1070,8 @@ async def _put_nowait_now(
     A full queue ends the attempt series before its first attempt, so the row is
     stamped with the instant it failed: ``sent_at`` is the terminal timestamp the
     30-day retention window ages the row out by, whatever the outcome (plan 0.4.4).
+    The job never reaches the worker, so its in-flight claim is released here: the
+    next evaluation of the transition may try again.
     """
     try:
         _queues[channel].put_nowait(job)
@@ -1016,6 +1080,7 @@ async def _put_nowait_now(
         row.error = "queue_full"
         row.sent_at = datetime.now(tz=UTC)
         _note_failure(channel, "queue_full")
+        _release_claim(job)
         await session.flush()
         logger.warning(
             "notification queue for %s is full; delivery %d recorded as queue_full",
@@ -1046,12 +1111,18 @@ def _on_soft_rollback(session: Session, previous_transaction: Any) -> None:
     SQLAlchemy dispatches ``after_soft_rollback`` for a savepoint rollback and
     for a root rollback. Each pending job is kept unless the transaction it was
     recorded in is ``previous_transaction`` or nested inside it, so a savepoint
-    rollback drops only the jobs recorded in that savepoint.
+    rollback drops only the jobs recorded in that savepoint. A dropped job will
+    never be delivered, so its in-flight claim goes with it.
     """
     pending: list[_PendingJob] | None = session.info.get(_PENDING_KEY)
     if not pending:
         return
-    kept = [entry for entry in pending if not _within(entry.transaction, previous_transaction)]
+    kept: list[_PendingJob] = []
+    for entry in pending:
+        if _within(entry.transaction, previous_transaction):
+            _release_claim(entry.job)
+        else:
+            kept.append(entry)
     if kept:
         session.info[_PENDING_KEY] = kept
     else:
@@ -1073,7 +1144,9 @@ def _dispatch(channel: str, job: DeliveryJob) -> None:
 
     A full queue is a recorded failure, not a wait: the ``queue_full`` row write
     is scheduled as a task of its own because this runs synchronously inside the
-    commit hook. Nothing raises out of here for the same reason.
+    commit hook. Nothing raises out of here for the same reason. Either way the
+    job never reaches the worker, so its in-flight claim is released and the next
+    evaluation of the transition may try again.
     """
     try:
         _queues[channel].put_nowait(job)
@@ -1084,8 +1157,10 @@ def _dispatch(channel: str, job: DeliveryJob) -> None:
             channel,
             job.delivery_id,
         )
+        _release_claim(job)
         _schedule_queue_full(job.delivery_id)
     except Exception as error:
+        _release_claim(job)
         logger.error(
             "could not hand notification delivery %d to the %s queue: %s",
             job.delivery_id,
@@ -1197,6 +1272,30 @@ def _suppresses(
         return False
     elapsed = (moment - _as_utc(state.last_sent_at)).total_seconds()
     return elapsed < float(facts.repeat_interval_seconds)
+
+
+def _transition_key(instance_id: int, channel: str, state: str) -> tuple[int, str, str]:
+    """The transition one delivery carries: its instance, its channel and its state.
+
+    Three deliveries are distinct even though one instance produced them — the
+    firing and the resolution, and the two channels — so the key that keeps one
+    transition from being delivered twice is exactly this triple.
+    """
+    return (int(instance_id), channel, state)
+
+
+def _release_claim(job: DeliveryJob) -> None:
+    """Drop ``job``'s in-flight claim, leaving a newer delivery's claim alone.
+
+    Called on every path that ends a job: its outcome is recorded by
+    :func:`_record_sent` or :func:`_record_failed`, its queue was full, the
+    transaction that queued it rolled back, or shutdown drained its queue. The
+    delivery id is the guard, so a path that runs after the next delivery of the
+    same transition has already claimed it cannot release that newer claim.
+    """
+    key = _transition_key(job.instance.id, job.channel, str(job.instance.state))
+    if _in_flight.get(key) == job.delivery_id:
+        del _in_flight[key]
 
 
 def _instance_read(instance: InstanceLike, value: float | None) -> AlertInstanceRead:
@@ -1335,7 +1434,8 @@ def reset_notifications() -> None:
     ``asyncio.Queue`` binds its waiter objects to the event loop that first waits
     on it, so one left over from an earlier test's loop would raise on the next
     one. ``sleeper`` and ``monotonic`` are left as they are — a test replaces
-    them with its own and expects them to stay until it is done.
+    them with its own and expects them to stay until it is done. The in-flight
+    claims go with the queues they were taken for.
     """
     global _slack_last_post
     _background.clear()
@@ -1346,6 +1446,7 @@ def reset_notifications() -> None:
         breaker.open_until = None
     _slack_last_post = None
     _last_failures.clear()
+    _in_flight.clear()
 
 
 async def _email_worker() -> None:
@@ -1363,7 +1464,10 @@ async def _worker_loop(channel: str) -> None:
 
     The loop never lets a job's failure end it: anything a job raises is logged
     and the next job is taken. ``asyncio.CancelledError`` propagates, so
-    :func:`stop` ends this channel and only this channel.
+    :func:`stop` ends this channel and only this channel. A job that leaves this
+    loop without a recorded outcome — one the worker was cancelled before it could
+    attempt, or one whose attempt raised past :func:`_process_job` — gives up its
+    in-flight claim here, so the next evaluation of its transition can send.
     """
     queue = _queues[channel]
     while True:
@@ -1371,8 +1475,10 @@ async def _worker_loop(channel: str) -> None:
         try:
             await _process_job(job)
         except asyncio.CancelledError:
+            _release_claim(job)
             raise
         except Exception as error:
+            _release_claim(job)
             logger.error(
                 "notification worker %s failed on delivery %d: %s",
                 channel,
@@ -1533,6 +1639,20 @@ def health() -> NotificationHealth:
 
 
 async def _process_job(job: DeliveryJob) -> None:
+    """Attempt one job and release its in-flight claim once its outcome is recorded.
+
+    The claim lasts exactly as long as the job is queued or being delivered, so it
+    is dropped here whatever the outcome — sent, failed, refused by an open
+    breaker or cancelled with the worker — and only after the outcome has been
+    recorded, so a repeat is suppressed by ``notification_state`` from then on.
+    """
+    try:
+        await _attempt_job(job)
+    finally:
+        _release_claim(job)
+
+
+async def _attempt_job(job: DeliveryJob) -> None:
     """Attempt one queued job, record its outcome and keep the breaker honest."""
     breaker = _breakers[job.channel]
     if not breaker.allows(monotonic()):
@@ -1803,12 +1923,18 @@ async def _fail_queued_deliveries(error_text: str) -> int:
 
 
 def _drain_queues() -> None:
-    """Empty both channel queues, keeping each queue's unfinished-task count honest."""
+    """Empty both channel queues, keeping each queue's unfinished-task count honest.
+
+    Every job dropped here is marked failed by the shutdown that follows, so its
+    in-flight claim is released with it: nothing is in flight for a delivery the
+    worker will never attempt.
+    """
     for queue in _queues.values():
         while True:
             try:
-                queue.get_nowait()
+                job = queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
             else:
+                _release_claim(job)
                 queue.task_done()

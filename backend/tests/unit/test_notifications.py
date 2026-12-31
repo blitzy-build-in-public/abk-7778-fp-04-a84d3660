@@ -923,6 +923,202 @@ async def test_enqueue_sends_when_the_state_row_never_sent(wire: Any) -> None:
     assert state.suppressed_count == 0
 
 
+async def test_enqueue_queues_one_delivery_while_the_first_is_still_in_flight(
+    wire: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A repeat that lands while the transition's own delivery is running queues nothing.
+
+    ``notification_state`` carries no timestamp until a send has finished, so the
+    sweep tick or an arriving report that re-judges a firing instance finds no row to
+    suppress against. The dispatcher's in-flight claim on the transition is what keeps
+    one firing transition from being delivered twice (plan 0.4.6).
+    """
+    caplog.set_level(logging.INFO, logger="app.services.notifications")
+    wiring = wire()
+
+    first = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+    second = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+
+    assert first == [1]
+    assert second == []
+    assert len(wiring.session.rows) == 1
+    assert notifications._queues[EMAIL].qsize() == 1
+    assert "already queued or in flight as delivery 1" in caplog.text
+
+
+async def test_enqueue_sends_the_resolution_while_the_firing_delivery_is_in_flight(
+    wire: Any,
+) -> None:
+    """A state change is never suppressed: only the same transition is in flight."""
+    wiring = wire()
+
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+    ids = await enqueue(
+        wiring.session,
+        instance=_instance(state="resolved"),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        event_type="resolved",
+        now=NOW,
+    )
+
+    assert ids == [2]
+    assert [row.status for row in wiring.session.rows] == [DeliveryStatus.queued] * 2
+    assert notifications._queues[EMAIL].qsize() == 2
+    assert [_popped(EMAIL).event_type, _popped(EMAIL).event_type] == ["firing", "resolved"]
+
+
+async def test_a_failed_delivery_releases_its_claim_so_the_next_evaluation_sends(
+    wire: Any,
+) -> None:
+    """A dead channel leaves no dedup trace: the next evaluation queues again."""
+    wiring = wire()
+    wiring.smtp.responses[:] = [
+        aiosmtplib.SMTPRecipientRefused(550, "5.1.1 recipient refused", RECIPIENT)
+    ]
+
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+    await notifications._process_job(_popped(EMAIL))
+    assert wiring.session.rows[0].status == DeliveryStatus.failed
+    assert notifications._in_flight == {}
+
+    ids = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+
+    assert ids == [2]
+    assert [row.status for row in wiring.session.rows] == [
+        DeliveryStatus.failed,
+        DeliveryStatus.queued,
+    ]
+    assert notifications._queues[EMAIL].qsize() == 1
+
+
+async def test_a_full_queue_releases_the_claim_of_the_job_it_failed(wire: Any) -> None:
+    """A job that never reached the queue leaves the transition free to try again."""
+    wiring = wire()
+    for _ in range(QUEUE_SIZE):
+        notifications._queues[EMAIL].put_nowait(_job())
+
+    ids = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+    assert ids == [1]
+    assert wiring.session.rows[0].error == "queue_full"
+    assert notifications._in_flight == {}
+
+    while notifications._queues[EMAIL].qsize():
+        _popped(EMAIL)
+    again = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+
+    assert again == [2]
+    assert notifications._queues[EMAIL].qsize() == 1
+
+
+async def test_a_dispatch_that_cannot_queue_releases_the_claim_and_does_not_raise(
+    wire: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The commit hook is synchronous: a queue that refuses the job is logged, not raised."""
+    caplog.set_level(logging.ERROR, logger="app.services.notifications")
+    wire()
+    job = _job(delivery_id=7)
+    notifications._in_flight[notifications._transition_key(42, EMAIL, "firing")] = 7
+
+    class _BrokenQueue(asyncio.Queue):
+        def put_nowait(self, item: Any) -> None:
+            raise RuntimeError("queue unavailable")
+
+    monkeypatch.setitem(notifications._queues, EMAIL, _BrokenQueue(maxsize=QUEUE_SIZE))
+
+    notifications._dispatch(EMAIL, job)
+
+    assert notifications._in_flight == {}
+    assert "could not hand notification delivery 7" in caplog.text
+
+
+async def test_a_job_whose_hand_off_raised_releases_its_claim(
+    wire: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing in flight means nothing suppressed: a failed hand-off frees the claim."""
+    wiring = wire()
+    original = notifications._hand_off
+
+    async def broken(session: Any, channel: str, job: Any, row: Any) -> None:
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(notifications, "_hand_off", broken)
+
+    with pytest.raises(RuntimeError):
+        await enqueue(
+            wiring.session,
+            instance=_instance(),
+            rule=_rule(),
+            host=_host(),
+            channels=[EMAIL],
+            now=NOW,
+        )
+    assert notifications._in_flight == {}
+
+    monkeypatch.setattr(notifications, "_hand_off", original)
+    ids = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+
+    assert len(ids) == 1
+    assert notifications._queues[EMAIL].qsize() == 1
+
+
 async def test_enqueue_sends_nothing_for_a_silenced_instance(wire: Any) -> None:
     wiring = wire()
     silenced = _instance(
@@ -2185,10 +2381,12 @@ async def test_start_skips_a_disabled_email_channel(wire: Any) -> None:
 
 async def test_stop_fails_every_still_queued_row_with_shutdown(wire: Any) -> None:
     wiring = wire()
-    for _ in range(3):
+    # Three different instances: one instance's firing transition is delivered
+    # once, so three queued jobs are three transitions.
+    for instance_id in (42, 43, 44):
         await enqueue(
             wiring.session,
-            instance=_instance(),
+            instance=_instance(id=instance_id),
             rule=_rule(),
             host=_host(),
             channels=[EMAIL],
@@ -2208,6 +2406,34 @@ async def test_stop_fails_every_still_queued_row_with_shutdown(wire: Any) -> Non
 
     await notifications.stop()
     assert [row.status for row in wiring.session.rows] == [DeliveryStatus.failed] * 3
+
+
+async def test_stop_releases_the_claims_of_the_queued_jobs_it_drains(wire: Any) -> None:
+    """Shutdown fails the queued rows, so nothing is in flight for them any more."""
+    wiring = wire()
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+    assert notifications._in_flight
+
+    await notifications.stop()
+
+    assert notifications._in_flight == {}
+    assert wiring.session.rows[0].error == "shutdown"
+    ids = await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
+    assert ids == [2]
 
 
 async def test_stop_cancels_running_workers_inside_the_budget(wire: Any) -> None:
@@ -2273,7 +2499,7 @@ async def test_worker_loop_survives_an_unexpected_exception(
 
     await enqueue(
         wiring.session,
-        instance=_instance(),
+        instance=_instance(id=42),
         rule=_rule(),
         host=_host(),
         channels=[EMAIL],
@@ -2281,7 +2507,7 @@ async def test_worker_loop_survives_an_unexpected_exception(
     )
     await enqueue(
         wiring.session,
-        instance=_instance(),
+        instance=_instance(id=43),
         rule=_rule(),
         host=_host(),
         channels=[EMAIL],
@@ -2297,8 +2523,15 @@ async def test_worker_loop_survives_an_unexpected_exception(
 
 
 async def test_reset_notifications_drains_queues_and_clears_breaker_and_gate(wire: Any) -> None:
-    wire()
-    notifications._queues[EMAIL].put_nowait(_job())
+    wiring = wire()
+    await enqueue(
+        wiring.session,
+        instance=_instance(),
+        rule=_rule(),
+        host=_host(),
+        channels=[EMAIL],
+        now=NOW,
+    )
     notifications._breakers[EMAIL].failures = BREAKER_THRESHOLD
     notifications._breakers[EMAIL].open_until = 123.0
     notifications._slack_last_post = 456.0
@@ -2309,6 +2542,7 @@ async def test_reset_notifications_drains_queues_and_clears_breaker_and_gate(wir
     assert notifications._breakers[EMAIL].failures == 0
     assert notifications._breakers[EMAIL].open_until is None
     assert notifications._slack_last_post is None
+    assert notifications._in_flight == {}
     await asyncio.wait_for(notifications._queues[EMAIL].join(), timeout=1.0)
 
 

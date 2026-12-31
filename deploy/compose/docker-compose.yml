@@ -96,12 +96,14 @@ x-simhost: &simhost
     dockerfile: deploy/simhost/Dockerfile
   image: fleetview-simhost:${COMPOSE_PROJECT_NAME:-local}
   restart: unless-stopped
-  # Above the 20s the container's graceful path can take, or SIGKILL ends it
+  # Above the 35s the container's graceful path can take, or SIGKILL ends it
   # early: entrypoint.sh SIGTERMs the agent and allows it 10s to drain, then
   # gives nginx, redis, the log generator and the rotation loop 5s, then spends
-  # up to 5s removing the seeded workload container from the shared daemon —
-  # left behind, that container outlives the host it belongs to.
-  stop_grace_period: 30s
+  # up to 10s taking the seeded workload container off the shared daemon
+  # (inspect then remove) and up to 10s bringing the deploy compose project down
+  # — left behind, that container and project outlive the host they belong to.
+  # The 10s of margin keeps Docker's own kill out of that work.
+  stop_grace_period: 45s
   volumes:
     - seed-data:/seed:ro
     - /var/run/docker.sock:/var/run/docker.sock

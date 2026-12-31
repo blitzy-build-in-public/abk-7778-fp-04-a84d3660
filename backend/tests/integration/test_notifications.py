@@ -354,19 +354,26 @@ async def _enqueue(
 
 
 async def _enqueue_in(
-    stack: _Stack, session: AsyncSession, *, channels: list[str] | None = None
+    stack: _Stack,
+    session: AsyncSession,
+    *,
+    channels: list[str] | None = None,
+    event_type: str = "firing",
+    state: str = "firing",
 ) -> list[int]:
     """Enqueue inside ``session`` and leave the transaction open for the caller."""
     instance = await session.get(AlertInstance, stack.instance_id)
     rule = await session.get(AlertRule, stack.rule_id)
     host = await session.get(Host, stack.host_id)
     assert instance is not None and rule is not None and host is not None
+    instance.state = state
     return await notifications.enqueue(
         session,
         instance=instance,
         rule=rule,
         host=host,
         channels=channels if channels is not None else [EMAIL, SLACK],
+        event_type=event_type,
         value=93.2,
         now=NOW,
     )
@@ -428,6 +435,47 @@ async def test_a_rolled_back_transaction_delivers_nothing(stack: _Stack) -> None
 
     assert notifications._queues[EMAIL].qsize() == 0
     assert await _deliveries(stack) == []
+    # The job the rollback discarded is nothing in flight, so the transition is
+    # free to be delivered by the next evaluation.
+    assert notifications._in_flight == {}
+    again = await _enqueue(stack, channels=[EMAIL])
+    assert len(again) == 1
+    rows = await _deliveries(stack)
+    assert [(row.id, row.channel, row.status) for row in rows] == [
+        (again[0], EMAIL, DeliveryStatus.queued)
+    ]
+
+
+async def test_two_enqueues_of_one_transition_queue_one_delivery(stack: _Stack) -> None:
+    """The second evaluation finds no ``notification_state`` row and still queues nothing.
+
+    Nothing has been sent yet, so the row that suppresses a repeat carries no
+    timestamp: the in-flight claim on the transition is what stops the sweep tick or
+    an arriving report from queueing a second delivery of the same firing (plan 0.4.6).
+    """
+    first = await _enqueue(stack, channels=[EMAIL])
+    second = await _enqueue(stack, channels=[EMAIL])
+
+    assert first == [1]
+    assert second == []
+    rows = await _deliveries(stack)
+    assert [(row.id, row.channel, row.status) for row in rows] == [
+        (1, EMAIL, DeliveryStatus.queued)
+    ]
+    assert notifications._queues[EMAIL].qsize() == 1
+    assert await _states(stack) == []
+
+
+async def test_the_claim_of_a_delivered_transition_is_released(stack: _Stack) -> None:
+    await notifications.start()
+    await _enqueue(stack, channels=[EMAIL])
+    await _drain()
+    await notifications.stop()
+
+    assert notifications._in_flight == {}
+    states = await _states(stack)
+    assert [(state.channel, state.last_status) for state in states] == [(EMAIL, "firing")]
+    assert states[0].last_sent_at is not None
 
 
 async def test_the_job_is_handed_over_only_after_the_commit(stack: _Stack) -> None:
@@ -458,7 +506,11 @@ async def test_a_savepoint_rollback_drops_only_the_job_recorded_inside_it(
     async with stack.sessionmaker() as session:
         outer = await _enqueue_in(stack, session, channels=[EMAIL])
         savepoint = await session.begin_nested()
-        inner = await _enqueue_in(stack, session, channels=[EMAIL])
+        # A second transition of the same instance — the resolution — so the two
+        # enqueues are two deliveries rather than one delivered twice.
+        inner = await _enqueue_in(
+            stack, session, channels=[EMAIL], event_type="resolved", state="resolved"
+        )
 
         await savepoint.rollback()
 
@@ -482,7 +534,10 @@ async def test_a_released_savepoint_hands_over_its_job_only_at_the_root_commit(
     async with stack.sessionmaker() as session:
         outer = await _enqueue_in(stack, session, channels=[EMAIL])
         async with session.begin_nested():
-            inner = await _enqueue_in(stack, session, channels=[EMAIL])
+            # The instance's resolution, which is a delivery of its own.
+            inner = await _enqueue_in(
+                stack, session, channels=[EMAIL], event_type="resolved", state="resolved"
+            )
 
         assert len(outer) == 1 and len(inner) == 1
         assert notifications._queues[EMAIL].qsize() == 0
@@ -505,7 +560,9 @@ async def test_a_full_queue_is_recorded_after_the_commit(
     assert queue.qsize() == 1
     assert notifications._background == set()
 
-    second = await _enqueue(stack, channels=[EMAIL])
+    # The instance's resolution: a second transition, so it is a second delivery
+    # that can find the queue full.
+    second = await _enqueue(stack, channels=[EMAIL], event_type="resolved", state="resolved")
 
     assert queue.qsize() == 1
     assert len(notifications._background) == 1
@@ -719,8 +776,10 @@ async def test_a_failed_delivery_carries_sent_at_and_ages_out_of_its_window(
 
 
 async def test_stop_marks_queued_rows_failed_in_the_database(stack: _Stack) -> None:
-    for _ in range(3):
-        await _enqueue(stack, channels=[EMAIL])
+    # Three deliveries of three distinct transitions: the firing on both channels
+    # and the resolution on email.
+    await _enqueue(stack, channels=[EMAIL, SLACK])
+    await _enqueue(stack, channels=[EMAIL], event_type="resolved", state="resolved")
     assert [row.status for row in await _deliveries(stack)] == [DeliveryStatus.queued] * 3
 
     await notifications.stop()

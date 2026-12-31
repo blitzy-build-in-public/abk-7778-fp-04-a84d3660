@@ -49,7 +49,11 @@ The backend's routes are discovered rather than listed: `app.main` mounts every
 reaches the application by adding its module. The dashboard bundle is served from
 `/app/static` in the runtime image, or from the checkout's `frontend/dist` for a backend run
 natively from the repository, with an `index.html` fallback for client-side routes that never
-shadows an API path. `GET /healthz` is the one unauthenticated endpoint.
+shadows an API path. `GET /healthz` is the one unauthenticated endpoint that is not part of
+signing in: `POST /api/v1/auth/login` is public because it issues the credentials, and
+`POST /api/v1/auth/refresh` carries no authentication dependency because it authenticates
+by the refresh cookie alone. Every other API route requires an access token or, on the
+agent routes, the host's agent token.
 
 ```mermaid
 flowchart LR
@@ -79,14 +83,14 @@ flowchart LR
     AG -->|"WSS /api/v1/agent/channel, initiated by the agent and carrying frames both ways"| API
     AG -->|"Docker Engine API over the unix socket"| DS
     AG -->|"read only"| LOG
-    AG -->|"read only"| UNIT
+    AG -->|"read unit state; systemctl restart the configured unit on a deploy"| UNIT
     AG -->|"git fetch, rev-parse, reset"| REPO
     REPO -->|"git fetch"| GIT
     API -->|"SQL over asyncpg"| PG
     API -->|"Flux write and query"| IFX
     WEB -->|"HTTPS and WebSocket"| API
     API -->|"SMTP submission"| SMTP
-    API -->|"HTTPS POST"| SLACK
+    API -->|"HTTPS POST (plain http to the local stub)"| SLACK
 ```
 
 **Startup and health ordering.** Compose expresses bring-up as conditions rather than sleeps.

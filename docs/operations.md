@@ -856,6 +856,52 @@ The one secret that lives on a managed host is the agent's own token, in
 `/etc/fleetview/agent.token` at mode `0600`; the control plane holds only its argon2id hash
 and last four characters. Its custody is [docs/agent.md](agent.md).
 
+### Non-secret configuration keys
+
+The keys below are not secrets — nothing redacts them and no endpoint withholds them — but
+each changes what the deployment does, and each is set in the same `.env` (or deployment
+environment) as the secrets above. `.env.example` carries every one with a comment.
+
+| Key | Default | Effect |
+|---|---|---|
+| `FLEETVIEW_CORS_ORIGINS` | blank — no cross-origin browser access | Comma-separated browser origins allowed to call the API, read by `backend/app/settings.py` and applied by the CORS middleware in `backend/app/main.py`. Each entry is canonicalised at startup (`scheme://host[:port]`, no path, query or userinfo) and a malformed entry fails validation with a message naming the variable. Blank is right when the backend serves the SPA itself; a dashboard on another origin, or the Vite dev server, needs its origin listed. The local stack sets `http://localhost:8000,http://localhost:5173`, whose first entry carries `FLEETVIEW_BACKEND_HOST_PORT`. |
+| `VITE_API_BASE_URL` | blank — same origin | Build-time only: the API base URL the dashboard bundle is compiled against. The compose build passes it to `backend/Dockerfile` as a build argument, and `frontend/src/api/client.ts` falls back to the page's own origin when it is blank. Set it when the bundle is served from an origin other than the API's. It is the one value compiled into the browser bundle in clear text, so it must never hold a token, a webhook URL or a store credential. Changing it takes a rebuild of the SPA (`make up`, or `npm run build`), not a backend restart. |
+
+#### Published host ports (local stack)
+
+`deploy/compose/docker-compose.yml` binds six ports on the host. Each key below is the host
+side of one mapping; the default shown is what compose falls back to when the key is unset
+or blank. Only the host side moves: the containers keep their own ports on the compose
+network, so the `FLEETVIEW_*` URLs above keep the container port whatever these are set to.
+
+| Key | Default | Effect |
+|---|---|---|
+| `FLEETVIEW_BACKEND_HOST_PORT` | `8000` | Host port for the backend's `8000` — the dashboard and the API, the one port an operator opens in a browser. Moving it also moves `FLEETVIEW_PUBLIC_URL` and the backend-origin entry in `FLEETVIEW_CORS_ORIGINS`, which both carry the port. |
+| `FLEETVIEW_POSTGRES_HOST_PORT` | `5432` | Host port for PostgreSQL's `5432`, for a `psql` session from the host; `FLEETVIEW_DATABASE_URL` keeps `postgres:5432`. |
+| `FLEETVIEW_INFLUXDB_HOST_PORT` | `8086` | Host port for InfluxDB's `8086` HTTP API and UI; `FLEETVIEW_INFLUX_URL` keeps `influxdb:8086`. |
+| `FLEETVIEW_MAILPIT_SMTP_HOST_PORT` | `1025` | Host port for Mailpit's SMTP listener; `FLEETVIEW_SMTP_PORT` stays `1025`. |
+| `FLEETVIEW_MAILPIT_HTTP_HOST_PORT` | `8025` | Host port for Mailpit's API and web UI, where captured alert email is read. Nothing inside the stack calls it. |
+| `FLEETVIEW_SLACKSTUB_HOST_PORT` | `8099` | Host port for the Slack stub's recorder API; `FLEETVIEW_SLACK_WEBHOOK_URL` keeps `slackstub:8099`. |
+
+A second stack on one host takes its own project name and its own six host ports
+([README.md](../README.md), `## Quick start`); two stacks cannot bind one host port twice.
+
+#### InfluxDB first-boot keys (local stack)
+
+These are read by the `influxdb` image's own setup step against an empty volume, not by the
+backend. `deploy/compose/docker-compose.yml` passes each through from `.env` with no
+fallback of its own, so the value shown is the one `.env.example` ships for the local stack.
+
+| Key | Local value | Effect |
+|---|---|---|
+| `DOCKER_INFLUXDB_INIT_MODE` | `setup` | Runs the initial setup once against an empty volume and then starts the server, so an untouched volume converges unattended. |
+| `DOCKER_INFLUXDB_INIT_USERNAME` | `fleetview` | The initial InfluxDB operator account, used for the InfluxDB UI; the backend never authenticates with it. |
+| `DOCKER_INFLUXDB_INIT_PASSWORD` | `local-dev-influx-admin-password` | That operator's password, at least 8 characters — the minimum the InfluxDB setup step accepts. A local-stack value only; a real deployment sets its own. |
+| `DOCKER_INFLUXDB_INIT_ORG` | `fleetview` | The organisation the setup step creates; it must equal `FLEETVIEW_INFLUX_ORG`, or the backend's queries address an organisation that does not exist. |
+| `DOCKER_INFLUXDB_INIT_BUCKET` | `fleetview_raw` | The one bucket the setup step creates, matching `FLEETVIEW_INFLUX_BUCKET_RAW`; the backend creates the two rollup buckets itself. |
+| `DOCKER_INFLUXDB_INIT_RETENTION` | `30d` | The expiry the setup step gives that bucket: the 30-day raw window the backend expects (2,592,000 seconds), from which InfluxDB derives the 1-day shard group. Left unset, the bucket is created with no expiry at all and the backend has to shorten a bucket that already holds points. |
+| `DOCKER_INFLUXDB_INIT_ADMIN_TOKEN` | `local-dev-influx-admin-token` | The all-access token the setup step issues; it must equal `FLEETVIEW_INFLUX_TOKEN`, because the backend presents that value and no other. A mismatch answers every write and query with `401`. |
+
 ### Exposure rules
 
 - `.env` is git-ignored and reaches the containers only through `--env-file`, and the

@@ -63,7 +63,7 @@ and `seed-data` volumes, so the next `make up` resumes rather than starting from
 $ make verify
 ```
 
-`make verify` does two things in order.
+`make verify` does three things in order.
 
 1. **Waits for the stack, bounded by `STACK_WAIT` (90 seconds by default).** Every two seconds it
    asks for the state of the eight long-running services (`postgres`, `influxdb`, `backend`,
@@ -71,10 +71,24 @@ $ make verify
    report `running healthy`, and for the one-shot `seed` job to report `exited 0`. A seed job
    that exited non-zero fails immediately with the command that shows its log, because the
    simulated hosts wait on it and no acceptance test can pass without it. A service that never
-   becomes healthy is named with its state when the deadline expires.
-2. **Runs the suite.** `pytest tests/e2e -m e2e` from the repository root.
+   becomes healthy is named with its state when the deadline expires. When the stack is ready it
+   prints `verify: 8 services running healthy and the seed job exited 0`.
+2. **Probes each published health signal from this host, on a second `STACK_WAIT` budget.** A
+   container that is healthy inside the compose network but unpublished still fails a run, so the
+   four signals the suite itself dials are each repeated every two seconds until they answer:
+   `GET $DASHBOARD_URL/healthz` on the backend, `GET $MAILPIT_URL/api/v1/info` on Mailpit,
+   `GET $SLACKSTUB_URL/_health` on the stub, and `pg_isready` run inside the `postgres`
+   container. A probe that answers prints `verify: '<name>' answers`; one that never does fails the
+   run naming the probe and its command when the budget is spent. `DASHBOARD_URL`, `MAILPIT_URL`
+   and `SLACKSTUB_URL` default to the values `FLEETVIEW_PUBLIC_URL`,
+   `FLEETVIEW_MAILPIT_HTTP_HOST_PORT` and `FLEETVIEW_SLACKSTUB_HOST_PORT` hold in `.env` — or in
+   `.env.example` before the first `make up` — so a stack whose published ports were moved is
+   probed on the ports it published, and each can also be given on the command line as
+   `make verify DASHBOARD_URL=http://host:8000`.
+3. **Runs the suite.** `pytest tests/e2e -m e2e` from the repository root.
 
-Override the bound with `make verify STACK_WAIT=180`.
+Override the bound with `make verify STACK_WAIT=180`. Each of the two bounded waits gets its own
+`STACK_WAIT` budget, so the worst case before pytest starts is twice that.
 
 ### Re-running one row
 
@@ -178,7 +192,8 @@ public ingest contract through `support.ScriptedAgent` and deletes it afterwards
   `terminal.session` read from `GET /api/v1/host-actions`.
 - **Negative case.** A `viewer` gets 403 on session creation; a third concurrent session on one
   host is refused with 409; closing the session ends the shell with SIGHUP and closes the audit
-  row; a ticket that has been spent cannot open a second socket and is closed with 4401.
+  row; a ticket that has been spent cannot open a second socket, which the server refuses with
+  the close code `docs/api.md` gives for it.
 
 The suite opens the session with `POST /api/v1/hosts/{id}/terminal/sessions` and connects to
 `WS /api/v1/terminals/{session_id}` with the single-use ticket and the account's refresh cookie.
@@ -244,9 +259,13 @@ asserted is the real evaluation, notification and delivery path.
 - **Negative case.** A host with no recognised service answers an empty list with an explicit
   message, not an error.
 
-`tests/e2e/test_topology.py` carries row 5's services evidence in the delivered suite, through
-`test_discovered_service_ports_are_the_ports_its_host_node_lists`, which ties the ports a
-discovered service holds to the ports its host node exposes. Redis is a process inside a
+`tests/e2e/test_services.py` carries row 5, through
+`test_nginx_and_redis_are_discovered_with_ports_and_health`,
+`test_service_health_history_answers_events`,
+`test_a_service_that_disappears_goes_down_and_loses_its_port` and
+`test_host_with_no_recognised_service_answers_an_empty_list`; `tests/e2e/test_topology.py` ties a
+discovered service's ports to the ports its host node exposes, in
+`test_discovered_service_ports_are_the_ports_its_host_node_lists`. Redis is a process inside a
 simulated host's container that no HTTP call can stop, so the stop is played through the public
 ingest contract on an enrolled host whose report carries the `services` signal and the listening
 ports first with redis healthy and then with it gone; everything asserted afterwards is the
@@ -353,7 +372,7 @@ simulated host is a `debian:13.8-slim` container treated as a real server would 
 
 | Real, not simulated | How |
 | --- | --- |
-| The agent | The real `fleetview-agent` binary is built from `agent/` in the image's Go stage and installed by the same `deploy/agent/install.sh` a real host runs: same user, same binary path, same configuration file |
+| The agent | The real `fleetview-agent` binary is built from `agent/` in the image's Go stage and installed by the same `deploy/agent/install.sh` a real host runs: same user, same binary path, same configuration file. Its daemon-socket privilege is the one difference: that is granted at container start rather than at install time, as the daemon-socket privilege row below states |
 | nginx and redis-server | Debian packages running as ordinary processes with real listening sockets |
 | Log rotation | A real `logrotate -f` cycle every 60 seconds using rename-and-create, over files `loggen.sh` keeps writing |
 | The git fixture | A real checkout at `/srv/app` with a real bare remote at `/srv/git/demo.git` |
@@ -363,6 +382,8 @@ simulated host is a `debian:13.8-slim` container treated as a real server would 
 | Simulated | Why, and what it means for a reviewer |
 | --- | --- |
 | The host's own Docker daemon | Containers come from the **outer** Docker daemon through a mounted `/var/run/docker.sock`, with a per-host label filter (`fleetview.host=<name>`) so each agent sees only the containers seeded for it. On a real host each agent talks to its own daemon; the label filter is the deliberate stand-in for that isolation |
+| Daemon-socket privilege | The image ships no `docker` group, because the mounted `/var/run/docker.sock` carries the host's GID and no build step can know it. `deploy/simhost/entrypoint.sh`'s `grant_docker_socket_access` settles the privilege at container start: it reads that GID, creates or finds a group carrying it (`created the group <name> with GID <n> for /var/run/docker.sock`) and adds the `fleetview` user to it (`added fleetview to the group <name> (GID <n>) so it can reach /var/run/docker.sock`). A real host's `deploy/agent/install.sh` adds `fleetview` to the host's own `docker` group at install time (`docs/agent.md`). In both cases the socket itself is never widened — only the group the agent belongs to changes — so the container operations the agent performs hold the privilege a real install grants and nothing more |
+| The seeded workload container | No fixture file seeds containers, so each simulated host seeds its own: `deploy/simhost/entrypoint.sh`'s `seed_workload_container` starts one with `docker run --detach --name … --label fleetview.host=<name> --pull=never`, which is what puts a container in front of row 3 before a reviewer looks. The suite never shells out to `docker` itself, which `tests/e2e/conftest.py` records as the reading taken. A host whose socket or image is unavailable logs that and continues without its container, so row 3 on such a host finds no seeded container |
 | systemd | The container has no booted systemd. The agent reports `systemd: false` with an empty unit list, service discovery runs on process and listening-port signatures, and every simulated host's deployment target takes the `compose` path |
 | The host's network namespace | An inter-host connection is held open by `entrypoint.sh` from `sim-host-a` to `sim-host-b:8080` rather than by a real workload, and the connection-kill negative is driven through the enrolled-host path |
 | A host's agent stopping | No HTTP call can stop a seeded host's container, so the negative cases that need a silent, unrepeated or reconfigured host enrol one through `POST /api/v1/hosts` and drive `POST /api/v1/agent/reports` directly |
@@ -451,8 +472,11 @@ $ make up
 $ make verify
 ```
 
-`make verify` blocks until the eight services are healthy and the seed job has exited 0, then
-runs the suite. To run pytest yourself against the same stack, from the repository root:
+`make verify` blocks until the eight services are healthy and the seed job has exited 0, probes
+each published health signal from this host (`$DASHBOARD_URL/healthz`, `$MAILPIT_URL/api/v1/info`,
+`$SLACKSTUB_URL/_health` and `pg_isready` inside the `postgres` container), and only then runs the
+suite — the three steps are described under [`make verify`](#make-verify). To run pytest yourself
+against the same stack, from the repository root:
 
 ```
 $ python -m pytest tests/e2e -m e2e

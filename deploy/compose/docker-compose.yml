@@ -14,6 +14,15 @@
 # documents, each falling back to the port plan 0.10.1 publishes, so a second
 # stack on one host moves its host ports from `.env` without editing this file.
 #
+# The substitutions are deliberately bare, with no `:?` required-variable
+# marker: `.env.example` documents that the bootstrap administrator's password
+# may be dropped from `.env` once the account exists, and a required marker on
+# any key would stop every compose command — `make down` included — from parsing
+# the file, instead of letting the process say which variable is missing.
+# `app/settings.py` validates every key when the process starts and refuses to
+# start naming the offending variable, so a blank value fails there, loudly and
+# by name (plan 0.4.7), and `make down` still works on a half-edited `.env`.
+#
 # Bring-up order is expressed with conditions, not sleeps:
 #   postgres + influxdb healthy  ->  backend healthy  ->  seed exits 0  ->  sim hosts
 # The backend migrates its schema and creates the three InfluxDB buckets and the
@@ -87,10 +96,19 @@ x-simhost: &simhost
     dockerfile: deploy/simhost/Dockerfile
   image: fleetview-simhost:${COMPOSE_PROJECT_NAME:-local}
   restart: unless-stopped
+  # Above the 20s the container's graceful path can take, or SIGKILL ends it
+  # early: entrypoint.sh SIGTERMs the agent and allows it 10s to drain, then
+  # gives nginx, redis, the log generator and the rotation loop 5s, then spends
+  # up to 5s removing the seeded workload container from the shared daemon —
+  # left behind, that container outlives the host it belongs to.
+  stop_grace_period: 30s
   volumes:
     - seed-data:/seed:ro
     - /var/run/docker.sock:/var/run/docker.sock
   depends_on:
+    backend:
+      # The agent's first report has nowhere to land until the API answers.
+      condition: service_healthy
     seed:
       # Not "started": the agent's token has to exist before it boots, and the
       # job writes it on its way out.
@@ -98,6 +116,9 @@ x-simhost: &simhost
   healthcheck:
     # The agent process is what makes a simulated host a monitored host; the
     # end-to-end acceptance signal is its first accepted report in GET /hosts.
+    # `-x` matches the binary's own 15-character process name — the probe
+    # deploy/simhost/Dockerfile's procps note names — where a `-f` prefix match
+    # would also hit any shell whose command line mentions the binary's path.
     test: ["CMD-SHELL", "pgrep -x fleetview-agent >/dev/null"]
     interval: 10s
     timeout: 5s
@@ -157,7 +178,10 @@ services:
       - influxdb-data:/var/lib/influxdb2
       - influxdb-config:/etc/influxdb2
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8086/health"]
+      # `influx ping` asks the `GET /health` endpoint of plan 0.10.1 with the CLI
+      # the image already ships (/usr/local/bin/influx) and exits non-zero when
+      # the server does not answer, so the probe adds no tooling to the image.
+      test: ["CMD", "influx", "ping", "--host", "http://localhost:8086"]
       interval: 3s
       timeout: 5s
       retries: 20
@@ -171,6 +195,11 @@ services:
     image: *backend-image
     build: *backend-build
     restart: unless-stopped
+    # uvicorn is PID 1 (`exec` in the entrypoint) and drains the lifespan hooks
+    # — agent channels, notification queues, worker loops — on SIGTERM within
+    # the 10s the plan gives the drain. Docker's default 10s stop timeout leaves
+    # no room for the signal's delivery plus that drain, so allow 15s.
+    stop_grace_period: 15s
     # The image entrypoint runs `alembic upgrade head`, creates the three buckets
     # and the two Flux rollup tasks if absent, and then starts uvicorn.
     environment: *backend-environment
@@ -206,6 +235,9 @@ services:
 
   seed:
     image: *backend-image
+    # The same recipe and the same tag as `backend`, never a second image: the
+    # job has to run the code the API runs, and carrying `build:` here is what
+    # lets `make seed` run it on a checkout whose backend image is not built yet.
     build: *backend-build
     # One-shot: it runs to completion once, and a non-zero exit fails the stack's
     # bring-up instead of being retried forever.
@@ -234,6 +266,12 @@ services:
     <<: *simhost
     # The name the seed job created the host under, and the one its agent
     # reports; the host's own token is /seed/sim-host-a.token.
+    #
+    # It is the only variable the entrypoint reads here: the agent's
+    # `backend_url: http://backend:8000`, its log sources, its label filter and
+    # its synthetic scenario come from the /opt/fleetview/simhost/agent.yaml
+    # template the image carries, rendered per host at container start. An
+    # environment variable for any of those would be dead config.
     hostname: sim-host-a
     environment:
       FLEETVIEW_HOST_NAME: sim-host-a
@@ -265,8 +303,11 @@ services:
       - "${FLEETVIEW_MAILPIT_SMTP_HOST_PORT:-1025}:1025"
       - "${FLEETVIEW_MAILPIT_HTTP_HOST_PORT:-8025}:8025"
     healthcheck:
-      # `GET /api/v1/messages` answering is what proves the capture API is up.
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8025/api/v1/messages"]
+      # Mailpit's own readiness subcommand, answered by the binary the image
+      # already carries: it probes the listener the capture API and the web UI
+      # are served from and exits 1 when the server does not answer, so the
+      # probe depends on no shell utility the image might stop shipping.
+      test: ["CMD", "/mailpit", "readyz"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -301,6 +342,14 @@ services:
       timeout: 3s
       retries: 12
       start_period: 5s
+
+# There is no `networks:` section, on purpose. Compose creates one bridge
+# network scoped to the project (fleetview_default, or <project>_default under
+# `-p`), joins every service to it and removes it with the project — the single
+# network the architecture calls for. A network declared with a fixed `name:`
+# would instead put every stack on one host on that one network, so two stacks'
+# `backend`, `postgres` and `influxdb` would resolve to each other's containers;
+# the built image tags carry the project name for the same reason.
 
 volumes:
   postgres-data:

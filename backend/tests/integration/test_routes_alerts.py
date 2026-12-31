@@ -77,9 +77,10 @@ class _Database:
 def _fresh_alert_state() -> Iterator[None]:
     """Start and end every test with no alerting or notification module state.
 
-    ``reset_singletons`` clears the limiter, the registry, the hub and ingest; the alert
-    engine's in-flight set and the notification queues and breaker are module state it
-    does not own, and a queue binds its waiters to the loop that first waited on it.
+    ``reset_singletons`` clears the limiter, the registry, the hub, ingest and the alert
+    engine's in-flight set and notification queues and breaker as well; this module clears
+    its own so its cases do not depend on that fixture. A fresh queue per test is also what
+    keeps a queue's waiters bound to the loop that first waited on it.
     """
     alerting.reset_alerting()
     notifications.reset_notifications()

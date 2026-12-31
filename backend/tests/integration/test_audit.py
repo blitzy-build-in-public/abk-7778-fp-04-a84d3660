@@ -148,12 +148,14 @@ def now() -> datetime:
 def _reset_process_state() -> Iterator[None]:
     """Put back the process-global state that a test running the app changes.
 
-    Two things outlive a test here. The actions and deployments services keep module
-    dictionaries — cached container listings, open terminal sessions and per-deployment
-    broadcasts — while the fixture layer's truncation resets the identity sequences, so a
-    later test would meet the same deployment ids with a previous test's broadcast still
-    attached. And the application lifespan installs ``install_log_redaction``'s log-record
-    factory process-wide: leaving it installed would make a later test that snapshots the
+    Two process-wide pieces of state a test here changes. The actions and deployments
+    services keep module dictionaries — cached container listings, open terminal sessions
+    and per-deployment broadcasts — while the fixture layer's truncation resets the
+    identity sequences, so without a clear a later test would meet the same deployment ids
+    with a previous test's broadcast still attached; the conftest singleton reset clears
+    them too, and this module clears its own so its cases do not depend on that fixture.
+    And the application lifespan installs ``install_log_redaction``'s log-record factory
+    process-wide: leaving it installed would make a later test that snapshots the
     "previous" factory snapshot the redacting one instead, wrap it, and recurse — the
     reason ``tests/unit/test_main_app.py`` restores it around its own lifespan tests.
 

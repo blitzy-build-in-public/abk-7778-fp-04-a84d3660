@@ -112,10 +112,10 @@ def _fresh_service_state() -> Iterator[None]:
     """Start and end every test from clean process-wide alerting and channel state.
 
     ``app.services.alerting`` holds the in-flight host claims and
-    ``app.services.notifications`` the two channel queues in process memory, and the
-    conftest singleton reset covers neither, so both are cleared around every test. The
-    realtime hub, the settings cache and the other process singletons are the conftest
-    fixture's own work.
+    ``app.services.notifications`` the two channel queues in process memory. The conftest
+    singleton reset clears both around every test as well; this module clears them itself
+    so its cases do not depend on that fixture. The realtime hub, the settings cache and
+    the other process singletons are the conftest fixture's own work.
     """
     alerting.reset_alerting()
     notifications.reset_notifications()

@@ -97,6 +97,7 @@ __all__ = [
     "partition_health",
     "partition_name",
     "partition_names",
+    "reset_logs_state",
     "search",
     "store",
     "subscriber_count",
@@ -1082,6 +1083,23 @@ def partition_health() -> PartitionGap | None:
     gap; the ERROR record :func:`_insert_lines` logs is the trail.
     """
     return _last_partition_gap
+
+
+def reset_logs_state() -> None:
+    """Clear the tail subscribers and the last partition gap. For tests only.
+
+    Two pieces of process state live in this module's globals. The tail fan-out
+    maps ``(host_id, source_id)`` to the queues reading that source; it is
+    single-process by design, the assumption the realtime hub shares (plan 0.9.2).
+    The last partition gap is what :func:`partition_health` reports to
+    ``GET /system/health``. A subscriber left behind by an earlier test would be
+    offered the next test's lines, and a gap left behind would report a missing
+    partition the next test never hit. Never a production operation: a restart
+    begins with both empty.
+    """
+    global _last_partition_gap
+    _tail_subscribers.clear()
+    _last_partition_gap = None
 
 
 def _partition_gap_days(values: Sequence[Mapping[str, Any]]) -> tuple[date, ...]:

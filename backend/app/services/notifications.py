@@ -104,6 +104,7 @@ __all__ = [
     "build_plain_body",
     "build_slack_payload",
     "build_subject",
+    "cancel_workers",
     "deliver_email",
     "deliver_slack",
     "display_label",
@@ -1305,6 +1306,26 @@ async def stop() -> None:
         await asyncio.wait(set(_background), timeout=SHUTDOWN_BUDGET_SECONDS)
     _drain_queues()
     await _fail_queued_deliveries("shutdown")
+
+
+async def cancel_workers() -> int:
+    """Cancel the channel worker tasks and return how many there were. For tests only.
+
+    :func:`stop` is the process shutdown: it also drains both queues and marks the
+    queued rows ``failed`` so an operator sees what was not delivered (plan 0.7.4).
+    This is the test-only sibling that drops the tasks themselves, touching neither
+    the database nor ``sleeper``/``monotonic``, so no worker task is left pending
+    when the test's event loop closes; :func:`reset_notifications` then replaces
+    the queues those tasks were reading. Idempotent: a second call finds no tasks
+    and returns ``0``.
+    """
+    tasks = list(_tasks)
+    _tasks.clear()
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return len(tasks)
 
 
 def reset_notifications() -> None:

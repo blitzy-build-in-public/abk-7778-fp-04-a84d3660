@@ -346,9 +346,10 @@ async def _only_row(db_engine: AsyncEngine, host_id: str) -> HostAction:
 def _clean_terminal_state() -> Iterator[None]:
     """Forget every open shell around each case.
 
-    ``app.services.actions`` keeps its sessions in a process-wide table that no other
-    fixture resets, so a session left open by one case would hold a slot against the
-    two-sessions-per-host ceiling in the next.
+    ``app.services.actions`` keeps its sessions in a process-wide table, so a session left
+    open by one case would hold a slot against the two-sessions-per-host ceiling in the
+    next. The conftest singleton reset clears that table too; this module clears it itself
+    so its cases do not depend on that fixture.
     """
     actions.reset_actions_state()
     yield

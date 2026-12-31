@@ -2312,6 +2312,20 @@ async def test_reset_notifications_drains_queues_and_clears_breaker_and_gate(wir
     await asyncio.wait_for(notifications._queues[EMAIL].join(), timeout=1.0)
 
 
+async def test_cancel_workers_drops_every_worker_task_and_writes_no_row(wire: Any) -> None:
+    """``cancel_workers`` ends the dispatchers without ``stop``'s database writes."""
+    wiring = wire()
+    notifications._tasks.extend(asyncio.create_task(asyncio.sleep(3600)) for _ in range(2))
+    tasks = list(notifications._tasks)
+
+    assert await notifications.cancel_workers() == 2
+
+    assert notifications._tasks == []
+    assert [task.cancelled() for task in tasks] == [True, True]
+    assert wiring.session.rows == []
+    assert await notifications.cancel_workers() == 0
+
+
 async def test_recording_a_vanished_row_is_logged_and_does_not_raise(wire: Any) -> None:
     wiring = wire()
 

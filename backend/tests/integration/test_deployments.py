@@ -182,10 +182,10 @@ async def _fresh_deployment_state(app_instance: FastAPI) -> AsyncIterator[None]:
     """Start and end every test with no run in flight, no broadcast left over and no log factory.
 
     ``app.services.deployments`` keeps its runs' tasks and per-deployment broadcasts in
-    process memory, which ``tests/conftest.py``'s singleton reset does not cover — and
-    ``db_clean`` truncates with ``RESTART IDENTITY``, so a deployment id is reused by the
-    next test. A broadcast left behind would answer a later deployment's subscriber with a
-    run that no longer exists, so the state is cleared around every test and anything
+    process memory, and ``db_clean`` truncates with ``RESTART IDENTITY``, so a deployment
+    id is reused by the next test. A broadcast left behind would answer a later
+    deployment's subscriber with a run that no longer exists, so the state is cleared
+    around every test — ``tests/conftest.py``'s singleton reset does so too — and anything
     still in flight is cancelled through the module's own shutdown hook. ``app_instance``
     is requested so the session factory that hook opens is still the test's while the
     teardown runs.

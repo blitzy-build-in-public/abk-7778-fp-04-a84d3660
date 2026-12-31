@@ -359,6 +359,7 @@ def test_the_module_exports_the_documented_surface() -> None:
         "health_status",
         "list_services",
         "match_signature",
+        "reset_discovery_state",
     }
     for name in discovery.__all__:
         assert hasattr(discovery, name)

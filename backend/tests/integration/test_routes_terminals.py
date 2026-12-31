@@ -67,9 +67,10 @@ UNKNOWN_HOST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 def _clean_terminal_state() -> Iterator[None]:
     """Forget every open shell around each case.
 
-    ``app.services.actions`` keeps its sessions in a process-wide table that no conftest
-    fixture resets, so a session left open by one case would hold a slot against the
-    two-sessions-per-host ceiling in the next.
+    ``app.services.actions`` keeps its sessions in a process-wide table, so a session left
+    open by one case would hold a slot against the two-sessions-per-host ceiling in the
+    next. The conftest singleton reset clears that table too; this module clears it itself
+    so its cases do not depend on that fixture.
     """
     actions.reset_actions_state()
     yield

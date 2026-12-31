@@ -212,7 +212,16 @@ from app.schemas.common import AppError, ErrorCode, new_ulid
 from app.security import jwt as jwt_security
 from app.security import passwords, ratelimit, tickets, tokens
 from app.security.allowlist import validate_host_name
-from app.services import ingest, realtime, topology
+from app.services import (
+    actions,
+    alerting,
+    deployments,
+    discovery,
+    ingest,
+    logs,
+    realtime,
+    topology,
+)
 from app.services import notifications as notifications_service
 from app.settings import Settings, get_settings, redact, reset_settings_cache
 from app.workers import scheduler as scheduler_module
@@ -1754,9 +1763,14 @@ async def _reset_process_singletons() -> None:
     connections, the topology snapshot and the inventories behind it, the topology
     worker's refresh time and failure flag, the InfluxDB store and the scheduler are all
     module state that outlives a test, so each one is reset rather than left to the next
-    test's luck. The configuration cache, the ingest dedupe window and its published stage
-    failures, the agent-token failure counter, the log-record factory and the database
-    engine are cleared here for the same reason.
+    test's luck. The service modules' own process state is cleared beside them: the
+    cached container listings and open terminal sessions of ``actions``, the deployment
+    run tasks and frame broadcasts of ``deployments``, the alert evaluator's in-flight
+    claims in ``alerting``, the queues, breakers and worker tasks of ``notifications``,
+    the per-host detected ports of ``discovery`` and the tail subscribers and last
+    partition gap of ``logs``. The configuration cache, the ingest dedupe window and its
+    published stage failures, the agent-token failure counter, the log-record factory and
+    the database engine are cleared here for the same reason.
     """
     # The configuration cache first: everything below may resolve settings.
     reset_settings_cache()
@@ -1780,6 +1794,24 @@ async def _reset_process_singletons() -> None:
     # stale before its first refresh.
     topology.reset_topology()
     topology_worker.reset_topology_worker()
+    # The service modules keep process state of their own: cached container listings and
+    # open terminal sessions, the alert evaluator's in-flight claims, notification queues,
+    # breakers and worker tasks, deployment run tasks and frame broadcasts, the ports each
+    # host was last seen listening on, and the log tail's subscribers and last partition
+    # gap. A test that leaves any of it behind would answer the next test with something it
+    # never created — sharpest for deployments, because ``db_clean`` truncates with
+    # ``RESTART IDENTITY``, so a deployment id repeats and a broadcast left behind would
+    # answer the new run's subscribers. In-flight runs are cancelled through the module's
+    # own shutdown hook first, so they record their failure while the database is still
+    # there, and only then is the rest forgotten.
+    actions.reset_actions_state()
+    await deployments.cancel_all()
+    deployments.reset_deployments_state()
+    alerting.reset_alerting()
+    await notifications_service.cancel_workers()
+    notifications_service.reset_notifications()
+    discovery.reset_discovery_state()
+    logs.reset_logs_state()
     # The five-failure agent-token revocation counter is process state too.
     tokens.auth_failures.reset_all()
     # The log-record factory is process state as well: the application lifespan installs

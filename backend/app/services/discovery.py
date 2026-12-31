@@ -110,6 +110,7 @@ __all__ = [
     "health_status",
     "list_services",
     "match_signature",
+    "reset_discovery_state",
 ]
 
 logger = logging.getLogger(__name__)
@@ -797,6 +798,19 @@ def _ports_for(host_id: str, signature: str, unit: str | None) -> tuple[int, ...
 def forget_host(host_id: str) -> None:
     """Drop the ports remembered for a deleted host."""
     _ports_by_host.pop(host_id, None)
+
+
+def reset_discovery_state() -> None:
+    """Forget the ports remembered for every host, for tests that need a cold service.
+
+    ``_ports_by_host`` is this module's only process state, and it is module state by
+    design: ports are not a column of ``services`` (plan 0.7.2), so a restart reads
+    them as empty until the agent's next report, the same answer a service that
+    stopped listening gives. Never a production operation — :func:`forget_host` is
+    what a deleted host calls — and it exists for tests that need a cold service, so
+    one test's inventory cannot leave ports behind that the next test reads.
+    """
+    _ports_by_host.clear()
 
 
 async def apply_inventory(

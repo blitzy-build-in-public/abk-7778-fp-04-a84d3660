@@ -21,7 +21,7 @@ reviewer action and the expected result it asserts.
 | --- | --- | --- |
 | `tests/e2e/test_ingest.py` | 1 | The 30-second metric pipeline: fleet status, measured report cadence, chart series, and a stopped agent |
 | `tests/e2e/test_terminal.py` | 2 | The browser terminal backed by a real PTY: identity, geometry, resize, audit row, refusals |
-| `tests/e2e/test_containers.py` | 3 | Container inventory, stop and start, image pull with its digest, container logs, both refusals |
+| `tests/e2e/test_containers.py` | 3 | Container inventory, stop, start and restart, image pull with its digest, container logs, both refusals |
 | `tests/e2e/test_alerting.py` | 4 | Threshold alerting from breach count to firing, email and Slack delivery, resolution, four negatives |
 | `tests/e2e/test_services.py` | 5 | Service discovery, health, the port a service holds, and the empty-list case |
 | `tests/e2e/test_logs.py` | 6 | Log search over the seeded corpus, live tail latency, rotation survival, both negatives |
@@ -190,15 +190,18 @@ shell's answer.
 
 - **Action.** Open Host -> Containers; stop, start and pull.
 - **Observable result.** The seeded container appears with its state and image; stop leaves it
-  `exited` and records the actor in the audit trail; start brings it back to `running`; a pull
-  streams progress and reports the final digest; opening logs shows the container's own output.
+  `exited` and records the actor in the audit trail; start brings it back to `running`; a restart
+  leaves it running with a fresh start and is audited too; a pull streams progress and reports the
+  final digest; opening logs shows the container's own output.
 - **Evidence.** `tests/e2e/test_containers.py`; `GET /api/v1/hosts/{id}/containers`,
   `POST /api/v1/hosts/{id}/containers/{cid}/actions`, `POST /api/v1/hosts/{id}/images/pull`
   (an NDJSON body of progress frames), `WS /api/v1/hosts/{id}/containers/{cid}/logs`, and
   `GET /api/v1/host-actions`.
 - **Negative case.** An action naming a container id that is not on that host is rejected and
-  audited `denied`; an image reference carrying shell metacharacters is refused by the
-  reference grammar before any frame reaches the host, and audited `denied`.
+  audited `denied`, whether no container carries the id or the container exists on the shared
+  daemon under another host's `fleetview.host` label; an image reference carrying shell
+  metacharacters is refused by the reference grammar before any frame reaches the host, and
+  audited `denied`.
 
 Two bounds are measured rather than assumed. The stop's elapsed time is printed and bounded by
 the agent's own stop grace: the agent gives a container ten seconds before `SIGKILL`

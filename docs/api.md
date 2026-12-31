@@ -27,7 +27,7 @@ keys so a newer agent cannot break an older control plane.
 | Surface | Path | Authentication |
 |---|---|---|
 | Dashboard API | `/api/v1/...` | `Authorization: Bearer <access token>` — HS256 JWT, 15-minute TTL, `sub` the user id and `role` the granted role |
-| Dashboard WebSockets | `/api/v1/stream`, `/api/v1/terminals/{session_id}`, `/api/v1/hosts/{id}/containers/{cid}/logs`, `/api/v1/logs/tail` | Single-use `?ticket=` minted by `POST /api/v1/stream/tickets` (or by the terminal session-creation call, bound to that session) — 60-second TTL. The ticket `resource` enum is closed to `stream`, `logs` and `containers` |
+| Dashboard WebSockets | `/api/v1/stream`, `/api/v1/terminals/{session_id}`, `/api/v1/hosts/{id}/containers/{cid}/logs`, `/api/v1/logs/tail`, `/api/v1/deployments/{id}/stream` | Single-use `?ticket=` minted by `POST /api/v1/stream/tickets`, or — for a terminal — by the session-creation call as a `stream`-resource ticket carrying that `session_id`; 60-second TTL. The ticket `resource` enum is closed to `stream`, `logs` and `containers` |
 | Agent ingest and control channel | `/api/v1/agent/reports`, `/api/v1/agent/logs`, `/api/v1/agent/channel` | `Authorization: Bearer <agent token>` plus `X-Fleetview-Host-Id: <host_id>` |
 | Readiness probe | `GET /healthz` | None |
 
@@ -152,9 +152,9 @@ the terminal session.
 | `GET /api/v1/hosts/{id}/metrics` | Chart series; the server picks the resolution and accepts no client `step` | `?family=cpu\|mem\|disk\|net&from=&to=` | `{resolution, series: [{tag, points: [[ts, value]]}]}` | viewer+ |
 | `GET /api/v1/hosts/{id}/containers` | Container inventory | `?all=true` | `[{id, name, image, state, status, ports, labels}]` | viewer+ |
 | `POST /api/v1/hosts/{id}/containers/{cid}/actions` | Lifecycle action | `{action: start\|stop\|restart}` | `{container, audit_id}` | operator+ |
-| `POST /api/v1/hosts/{id}/images/pull` | Pull an image | `{reference}` | stream of progress frames | operator+ |
+| `POST /api/v1/hosts/{id}/images/pull` | Pull an image | `{reference}` | `200` `application/x-ndjson` body: one `ImagePullFrame` JSON object per line, ending with exactly one terminal frame | operator+ |
 | `WS /api/v1/hosts/{id}/containers/{cid}/logs` | Container log stream; ticket from `POST /api/v1/stream/tickets` with `resource=containers` | `?tail=200&follow=true&ticket=` | `{type:"log", line}` frames, a `{type:"log", dropped}` notice carrying no `line`, and `{type:"end", line: null, reason}` | operator+ |
-| `POST /api/v1/hosts/{id}/terminal/sessions` | Open a shell session and mint the ticket its socket presents | `{cols, rows}` | `{session_id, ws_url, ticket, expires_at}` | operator+ |
+| `POST /api/v1/hosts/{id}/terminal/sessions` | Open a shell session — at most two concurrent per host, a third refused `409 conflict` — and mint the ticket its socket presents | `{cols, rows}` | `201` `{session_id, ws_url, ticket, expires_at}` | operator+ |
 | `WS /api/v1/terminals/{session_id}` | Terminal transport; ticket from the session-creation call, bound to that session | `?ticket=` then `{type:"input"\|"resize"\|"pause"\|"resume"\|"close"}` | `{type:"data"\|"exit"\|"closed", …}` | session owner |
 | `GET /api/v1/logs` | Search stored lines, ordered `ts DESC, id DESC`; `cursor` is the opaque `(ts, id)` of the previous page's last row | `?host_id=&source_id=&q=&level=&from=&to=&limit=&cursor=` | `{items: [{id, ts, host_id, source, level, message}], next_cursor}` | viewer+ |
 | `GET /api/v1/hosts/{id}/log-sources` | List configured log sources | — | `[{id, name, path, allowed_root, enabled, last_seen_size}]` | viewer+ |
@@ -316,10 +316,13 @@ TS `MetricResponse`):
 {"resolution": "5m", "series": [{"field": "usage_idle", "tag": {"cpu": "cpu-total"}, "points": [["2026-05-04T10:15:30Z", 41.2]]}]}
 ```
 
-- `resolution` is `raw`, `5m` or `1h`, chosen by the server from the window's width:
-  at most 6 hours reads `raw` (30-second samples), at most 30 days reads `5m`, longer
-  reads `1h`. The query carries `family`, `from` and `to` and nothing else — there is no
-  client-supplied `step` or `bucket`.
+- `resolution` is `raw`, `5m` or `1h`, chosen by the server from the window's width by
+  the rule `docs/architecture.md` states once (its "Read path: charts and the resolution
+  rule" section) and echoed here so a chart can label the density it was given. The query
+  carries `family`, `from` and `to` and nothing else: there is no `step`, `bucket`,
+  `interval` or `resolution` parameter, and one supplied anyway is discarded rather than
+  honoured, so a caller cannot pull a wider window at a finer density than the rule
+  allows.
 - `series[].field` is the InfluxDB `_field` the series carries (`usage_idle` of cpu,
   `used_percent` of mem, …). Records are grouped per field as well as per tag tuple, so
   this is the member that tells one cpu field from another under the one `cpu=cpu-total`
@@ -346,7 +349,9 @@ daemon's state (`running`, `exited`, …) so an unknown daemon state cannot brea
 and `ports` is `[{private_port, public_port, type, ip}]`.
 `POST /api/v1/hosts/{id}/containers/{cid}/actions` answers `{container, audit_id}`, where
 `audit_id` is the `host_actions` row recording who acted and for how long.
-`POST /api/v1/hosts/{id}/images/pull` streams `ImagePullFrame` frames
+`POST /api/v1/hosts/{id}/images/pull` answers `200` with an `application/x-ndjson` body:
+one `ImagePullFrame` JSON object per line, a member the frame did not set left out of its
+line, and the body ending after the single terminal frame
 (`app.schemas.containers`; TS `ImagePullFrame`). `type` is one of three values:
 `{type: "progress", id?, status?, progress?}` for each layer step the daemon reports, with
 `id` the daemon's layer id, `status` its phase and `progress` its own progress text for
@@ -367,10 +372,13 @@ stable code (for example `invalid_reference`), and the pull's `host_actions` row
 completed with result `error`.
 
 `TerminalSessionRequest` (`app.schemas.terminals`; TS `TerminalSessionRequest`) is
-`{cols, rows}` with `cols` 20–500 and `rows` 5–200. `TerminalSessionResponse` is
-`{session_id, ws_url, ticket, expires_at}`: `session_id` is a ULID bound to the creating
-user, the host and an expiry, and `ticket` is single-use, valid 60 seconds, bound to that
-`session_id`.
+`{cols, rows}` with `cols` 20–500 and `rows` 5–200. `TerminalSessionResponse`, answered
+`201`, is `{session_id, ws_url, ticket, expires_at}`: `session_id` is a ULID bound to the
+creating user, the host and an expiry, and `ticket` is a `stream`-resource ticket, single
+use, valid 60 seconds, carrying that `session_id` — so a generic `stream` ticket minted by
+`POST /api/v1/stream/tickets` cannot join the shell and is refused `4403`. A host already
+holding two live sessions refuses a third with `409 conflict` and
+`details: {"max_sessions": 2}`.
 
 `TerminalClientFrame` is one browser frame: `{type, data?, cols?, rows?}` where `type` is
 `input` (requires `data`, carries no `cols`/`rows`), `resize` (requires both `cols` and
@@ -484,6 +492,8 @@ An alert instance (`GET /api/v1/alerts`, `{instance}`) is `AlertInstance`
 | `breach_count` | integer \| null | The count of consecutive breaching evaluations the evaluator recorded for this instance's `(host_id, rule_id, target)` triple: filled by the service from `alert_rule_state.breach_count` while the instance is open (plan 0.4.6), and `null` when the instance is resolved — the recovery that closed it reset the count to 0 — or when no state row exists; not an `alert_instances` column — see [Additive contract members](#additive-contract-members) |
 
 `GET /api/v1/alerts` answers `[{instance, rule, host}]` where `host` is a `HostSummary`.
+The list is a flat array with no pagination: at most 2,000 instances are returned, newest
+first (`app.services.alerting.MAX_ALERTS`), so the ceiling bounds what one request reads.
 `POST /alerts/{id}/silence` takes `{until, reason}`: `until` must be in the future and
 `reason` is stored in `silence_reason`. `ack` and `resolve` take an optional `{note?}`.
 
@@ -610,7 +620,8 @@ restart a service twice, and no request id is stored on the `deployments` row.
 
 The interval list is a flat array with no pagination, so one answer carries at most
 `app.services.uptime.MAX_INTERVALS` (5,000) intervals: a window holding more — a fleet
-whose hosts flapped across the 400-day retention — is refused `422 invalid_range` with
+whose hosts flapped across the whole retention window (`docs/operations.md`) — is refused
+`422 invalid_range` with
 `details: {"max_intervals": 5000}` rather than truncated, because a shortened list would
 understate availability while the totals summed from it agreed with the shortened list. An
 accepted answer therefore always carries every interval of its window and the totals beside
@@ -657,13 +668,14 @@ a named `to` is the six hours every other ranged read gets.
 The report's window is capped at 400 days: a wider one is `422 invalid_range` with
 `details: {"max_days": 400}`, and an empty or inverted one is the same code — the
 availability and incident figures are read from `host_status_events` and the alert tables,
-which are retained that long (plan 0.4.4). Its `incidents` array is the same merge the
+whose retention is the window `docs/operations.md` states, so a wider report could only be
+answered from rows that no longer exist. Its `incidents` array is the same merge the
 timeline endpoint publishes — one projection in `app.services.sla` answers both — and it
 is bounded by that timeline's own ceiling: for a report window at most 180 days wide the
 array is exactly what `GET /api/v1/incidents` answers for the same window, and a wider
 report carries the timeline of its newest 180 days only — the span every timeline source
-is retained for — while `per_host` and `fleet` availability, `incident_count` and
-`incident_downtime_seconds` cover the whole 400-day window.
+is retained for (`docs/operations.md`) — while `per_host` and `fleet` availability,
+`incident_count` and `incident_downtime_seconds` cover the whole 400-day window.
 
 An incident row (`GET /api/v1/incidents` and `SlaReportResponse.incidents`) is
 `IncidentRead` (`app.schemas.reports.IncidentRead`; TS `Incident`):
@@ -681,12 +693,12 @@ An incident row (`GET /api/v1/incidents` and `SlaReportResponse.incidents`) is
 The timeline merges three sources: host availability boundaries (`host_status_events` —
 every `down` interval, and an `up` interval only when it recovers from a `down` one), alert
 transitions (`alert_events`) and failed deployments (`deployments` rows whose `finished_at`,
-falling back to `started_at`, falls in the window). Each source is retained for its own
-window (plan 0.4.4): `host_status_events`, `alert_instances` and `alert_events` for 400
-days, `deployments` for 180 days. `GET /api/v1/incidents` therefore refuses a window wider
-than **180 days** — the shortest of the three, so a wider one could only be answered with a
-timeline silently missing its failed deployments, which reads as a complete one — with `422
-invalid_range` and `details: {"max_days": 180}`. A window of exactly 180 days is accepted.
+falling back to `started_at`, falls in the window). Each source has its own retention
+window, stated in `docs/operations.md`, and deployments are kept for the shortest of the
+three: `GET /api/v1/incidents` therefore refuses a window wider than **180 days** — a wider
+one could only be answered with a timeline silently missing its failed deployments, which
+reads as a complete one — with `422 invalid_range` and `details: {"max_days": 180}`. A
+window of exactly 180 days is accepted.
 
 The timeline is also bounded in rows: both `GET /api/v1/incidents` and
 `SlaReportResponse.incidents` answer at most `app.services.sla.MAX_INCIDENTS` (1,000) rows
@@ -699,8 +711,9 @@ should not take it for every event of the window: an event older than the newest
 is not in the answer.
 
 `deployment_failed` is the one kind whose reach is shorter than the rest: it comes from
-`deployments`, retained 180 days, so such a row exists only for an event inside the 180-day
-window, while the host and alert kinds come from the 400-day tables.
+`deployments`, kept for the shortest window (`docs/operations.md`), so such a row exists
+only for an event inside the 180-day ceiling, while the host and alert kinds come from the
+longer-retained tables.
 
 ### Host-action audit trail
 
@@ -765,6 +778,7 @@ mirror).
 | 24 | `HostSummary.token_created_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.created_at` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). When the host's current token was created — rotation rewrites the row and its creation time (§0.4.2) — so the Settings screen can show the token's "created" value (§0.7.5); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
 | 25 | `HostSummary.token_revoked_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.revoked_at` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). The instant the host's token was revoked, `null` while it is live — creation and rotation both leave it `null` (§0.4.2) — so the Settings screen can show the token's "revoked" value (§0.7.5); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
 | 26 | `SlaHostReport.incident_downtime_seconds` and `SlaFleetReport.incident_downtime_seconds` | number, default `0.0` | `app.schemas.reports.SlaHostReport`, `app.schemas.reports.SlaFleetReport` · backend-only: no dashboard type carries it | Additive to the plan's SLA report shape. §0.4.6 derives the report's downtime "from `alert_instances` overlapping the window", while the contractual `downtime_seconds` stays interval-derived (§0.4.4: contractual uptime is computed from `host_status_events`, and a host down with a silenced or absent alert still counts its downtime). This carries the alert-instance-derived figure beside it: per host, the seconds each counted, overlapping instance covers inside the window (`started_at` to `resolved_at` or the window end, clipped at both ends); on the fleet row, the sum of the per-host figures. Backend-only — the dashboard type is not changed and the screen keeps rendering `downtime_seconds` |
+| 27 | `LogSourceRead.allowed_root` | required `string` | `app.schemas.hosts.LogSourceRead` · TS `LogSource` | `log_sources.allowed_root` in the column contract (§0.7.2); omitted from the plan's literal log-source row (§0.7.3, which lists `{id, name, path, enabled, last_seen_size}`). The root `app.security.allowlist.validate_log_path` confines `path` to and the agent re-checks before opening a file; echoed on the wire because the dashboard's edit form shows the root a source is saved against. Not a secret — the create request body carries the same value — and no response member is derived from it |
 
 ### Notes on individual members
 
@@ -823,39 +837,70 @@ mirror).
 
 ### Pydantic contract to dashboard type
 
-The mapping from each pydantic model to the dashboard type that consumes it:
+The mapping from each pydantic model to the dashboard type that consumes it. Types named
+`…Response` without a module in the right-hand column — `UserResponse`, `HostResponse`,
+`LogSourceResponse`, `ServiceCheckResponse`, `AlertRuleResponse`,
+`AlertRuleOverrideResponse`, `AlertInstanceResponse` — are the single-object wrappers the
+dashboard declares in `frontend/src/api/queries.ts`; every other dashboard type lives in
+`frontend/src/api/types.ts`.
 
-| Pydantic model (`backend/app/schemas/`) | Dashboard type (`frontend/src/api/types.ts`) |
+| Pydantic model (`backend/app/schemas/`) | Dashboard type (`frontend/src/api/types.ts`, wrappers in `queries.ts`) |
 |---|---|
-| `users.UserRead` | `User` |
-| `system.HealthReport`, `system.WorkersHealth`, `system.WorkerStatus` | `HealthReport`, `WorkersHealth`, `WorkerStatus` |
-| `system.ChannelStatus`, `system.EmailChannelStatus`, `system.SlackChannelStatus` | `ChannelStatus`, `EmailChannelStatus`, `SlackChannelStatus` |
+| `auth.LoginRequest`, `auth.TokenResponse`, `auth.MeResponse` | `LoginRequest`, `LoginResponse`, `AuthUser` |
+| `auth.TicketResource`, `auth.TicketRequest`, `auth.TicketResponse` | `TicketResource`, the `{resource, params}` body (`params: TicketParams`), `StreamTicket` |
+| `auth.StreamEnvelope`, `auth.SubscribeMessage` | `StreamEnvelope`, `StreamClientMessage` |
+| `users.UserRead`, `users.UserCreate`, `users.UserUpdate`, `users.UserResponse` | `User`, `UserCreateRequest`, `UserUpdateRequest`, `UserResponse` |
+| `hosts.HostRead`, `hosts.HostCreate`, `hosts.HostUpdate`, `hosts.HostResponse` | `HostSummary`, `HostCreateRequest`, `HostUpdateRequest`, `HostResponse` |
+| `hosts.HostDetail`, `hosts.HostLatestMetrics`, `hosts.HostCreated`, `hosts.AgentTokenResponse` | `HostDetailResponse`, `HostLatestMetrics`, `HostCreated`, `AgentTokenResponse` |
+| `hosts.LogSourceRead`, `hosts.LogSourceCreate`, `hosts.LogSourceUpdate`, `hosts.LogSourceResponse` | `LogSource`, `LogSourceCreateRequest`, `LogSourceUpdateRequest`, `LogSourceResponse` |
+| `hosts.ServiceCheckRead`, `hosts.ServiceCheckCreate`, `hosts.ServiceCheckUpdate`, `hosts.ServiceCheckResponse` | `ServiceCheck`, `ServiceCheckCreateRequest`, `ServiceCheckUpdateRequest`, `ServiceCheckResponse` |
+| `metrics.MetricResponse`, `metrics.MetricSeries` | `MetricResponse`, `MetricSeries` |
+| `containers.ContainerPort`, `containers.ContainerRead`, `containers.ContainerActionRequest`, `containers.ContainerActionResponse` | `ContainerPort`, `Container`, `ContainerAction`, `ContainerActionResponse` |
+| `containers.ImagePullRequest`, `containers.ImagePullFrame`, `containers.ContainerLogFrame` | the `{reference}` pull body (`queries.ts`), `ImagePullFrame`, `ContainerLogFrame` |
+| `logs.LogEntryRead`, `logs.LogSearchResponse`, `logs.LogTailFrame` | `LogEntry`, `LogSearchResponse`, `LogTailFrame` |
+| `alerts.ChannelConfig`, `alerts.AlertRuleCreate`, `alerts.AlertRuleUpdate`, `alerts.AlertRuleRead` | `ChannelConfig`, `AlertRuleCreateRequest`, `AlertRuleUpdateRequest`, `AlertRule` |
+| `alerts.AlertRuleResponse`, `alerts.AlertRuleWithOverrides` | `AlertRuleResponse`, `AlertRuleWithOverrides` |
+| `alerts.AlertRuleOverridePut`, `alerts.AlertRuleOverrideRead`, `alerts.AlertRuleOverrideResponse` | `AlertRuleOverridePutRequest`, `AlertRuleOverride`, `AlertRuleOverrideResponse` |
+| `alerts.AlertInstanceRead`, `alerts.AlertInstanceResponse`, `alerts.AlertWithContext` | `AlertInstance`, `AlertInstanceResponse`, `AlertWithContext` |
+| `alerts.AlertAckRequest`, `alerts.AlertResolveRequest`, `alerts.AlertSilenceRequest` | `AlertAckRequest`, `AlertResolveRequest`, `AlertSilenceRequest` |
+| `services.ServiceRead`, `services.ServiceWithStatus`, `services.ServiceHealthResponse` | `Service`, `ServiceWithStatus`, `ServiceHealthResponse` |
+| `services.ServiceHealthEventRead`, `services.ServiceProbeResult` | `ServiceHealthEvent`, `ServiceProbeResult` |
+| `topology.TopologyResponse`, `topology.TopologyNode`, `topology.TopologyLink` | `TopologySnapshot`, `TopologyNode`, `TopologyLink` |
+| `deployments.DeploymentTargetCreate`, `deployments.DeploymentTargetRead` | `DeploymentTargetCreateRequest`, `DeploymentTarget` |
+| `deployments.DeploymentCreate`, `deployments.DeploymentRead`, `deployments.DeploymentAccepted` | `DeploymentCreateRequest`, `Deployment`, `DeploymentAccepted` |
+| `deployments.RollbackRequest`, `deployments.RollbackResponse`, `deployments.DeploymentStreamFrame` | `RollbackRequest`, `RollbackResponse`, `DeploymentStreamFrame` |
+| `uptime.UptimeResponse`, `uptime.UptimeTotals`, `uptime.AvailabilityIntervalRead` | `UptimeResponse`, `UptimeTotals`, `AvailabilityInterval` |
 | `reports.IncidentRead` | `Incident` |
 | `reports.SlaReportResponse`, `reports.SlaHostReport`, `reports.SlaFleetReport`, `reports.SlaWindow` | `SlaReportResponse`, `SlaHostReport`, `SlaFleetReport`, `SlaWindow` |
-| `services.ServiceRead`, `services.ServiceWithStatus`, `services.ServiceHealthResponse` | `Service`, `ServiceWithStatus`, `ServiceHealthResponse` |
-| `topology.TopologyResponse`, `topology.TopologyNode`, `topology.TopologyLink` | `TopologySnapshot`, `TopologyNode`, `TopologyLink` |
-| `uptime.UptimeResponse`, `uptime.UptimeTotals`, `uptime.AvailabilityIntervalRead` | `UptimeResponse`, `UptimeTotals`, `AvailabilityInterval` |
-| `metrics.MetricResponse`, `metrics.MetricSeries` | `MetricResponse`, `MetricSeries` |
-| `containers.ImagePullFrame` | `ImagePullFrame` |
+| `system.HealthReport`, `system.WorkersHealth`, `system.WorkerStatus` | `HealthReport`, `WorkersHealth`, `WorkerStatus` |
+| `system.ChannelStatus`, `system.EmailChannelStatus`, `system.SlackChannelStatus` | `ChannelStatus`, `EmailChannelStatus`, `SlackChannelStatus` |
+| `audit.HostActionRead` | `HostAction` |
 | `terminals.TerminalSessionRequest`, `terminals.TerminalSessionResponse` | `TerminalSessionRequest`, `TerminalSession` |
 | `terminals.TerminalClientFrame`, `terminals.TerminalServerFrame` | `TerminalClientFrame`, `TerminalServerFrame` |
-| `audit.HostActionRead` | `HostAction` |
 | `common.ErrorEnvelope`, `common.ErrorDetail` | `ApiErrorEnvelope`, `ApiErrorBody` |
 | `common.HealthComponent` | `HealthComponent` |
+| `common.Paginated` | the `{items, next_cursor}` page body the dashboard types as `LogSearchResponse` |
+| `deployments.DeploymentTargetResponse` | none: the dashboard reads targets and never creates one, so no dashboard type consumes the wrapper |
+| `agent.*` (report, log batch, frame envelope and inventory models) | none: the agent's own contract, read by the Go agent (`agent/internal/collector`, `agent/internal/channel/frames.go`) |
 
 ## Streaming endpoints
 
-The four dashboard sockets below authenticate with a single-use `?ticket=` (a browser
-cannot set a request header); the agent control channel authenticates with its agent
-token. Heartbeats and close codes are fixed per surface:
+The routers publish six WebSocket routes in all: the agent control channel, the four
+dashboard sockets tabulated here, and the deployment progress socket described after the
+table. (Plan §0.3.3 counts "four browser WebSocket endpoints (0.7.3 lists five …)" while
+§0.7.3's own endpoint table also lists `/api/v1/deployments/{id}/stream`; this section
+documents every WebSocket route the routers implement — six — so the count is settled
+here.) The dashboard sockets authenticate with a single-use `?ticket=` (a browser cannot
+set a request header); the agent control channel authenticates with its agent token.
+Heartbeats and close codes are fixed per surface:
 
 | Endpoint | Transport | Inbound messages | Outbound messages | Heartbeat | Close semantics |
 |---|---|---|---|---|---|
-| `/api/v1/agent/channel` | WSS, agent-initiated, Bearer agent token + `X-Fleetview-Host-Id` | `hello`, `ping`, `response`, `stream.data`, `stream.end`, `stream.error` | `request`, `stream.open`, `stream.ack`, `config.sync`, `pong` | Server pings at the WebSocket protocol level every 20 s and closes the socket when the agent has not answered within 10 s; at the application layer the agent's `ping` is answered with `pong` | `1001` on backend shutdown (agent reconnects with backoff), `1008` on auth failure (agent stops and logs, no retry storm), `1011` on protocol error |
-| `/api/v1/stream` | WSS, dashboard, `?ticket=` | `subscribe`, `unsubscribe`, `ping` | Envelope below | Server ping 25 s | `1000` on user logout, `1012` on backend restart (client reconnects and resubscribes), `4401` on a missing, expired or already-used ticket, `4403` when the ticket was minted for another user |
-| `/api/v1/terminals/{session_id}` | WSS, dashboard | `input`, `resize`, `pause`, `resume`, `close` | `data`, `exit`, `closed` | Server ping 20 s; the agent reaps a PTY after 30 s without frames | `1000` on normal exit, `1001` when the host or agent restarts, `4408` on session expiry, `4401` on an invalid or used ticket, `4403` when the ticket or session belongs to another user |
-| `/api/v1/hosts/{id}/containers/{cid}/logs` | WSS, dashboard | `pause`, `resume`, `close` | `log` frames, `end` | 20 s | `1000` on container stop or client close |
-| `/api/v1/logs/tail` | WSS, dashboard | `pause`, `resume` | `log` batches | 20 s | `1000` on client close or source removal |
+| `/api/v1/agent/channel` | WSS, agent-initiated, `Authorization: Bearer <agent_token>` + `X-Fleetview-Host-Id` | `hello`, `ping`, `response`, `stream.data`, `stream.end`, `stream.error` | `request`, `stream.open`, `stream.ack`, `config.sync`, `pong` | Server pings at the WebSocket protocol level every 20 s and closes the socket when the agent has not answered within 10 s; at the application layer the agent's `ping` is answered with `pong` | `1001` on backend shutdown (agent reconnects with backoff), `1008` on auth failure (agent stops and logs, no retry storm), `1011` on protocol error |
+| `/api/v1/stream` | WSS, dashboard, `?ticket=` | `subscribe`, `unsubscribe`, `ping` | Envelope below | Server ping 25 s (the ASGI server's protocol-level ping; the writer's 25 s wait is a wake-up cadence and sends no frame of its own) | `1000` on user logout, `1012` on backend restart (client reconnects and resubscribes), `4401` on a missing, expired or already-used ticket, `4403` when the ticket was minted for another user |
+| `/api/v1/terminals/{session_id}` | WSS, dashboard | `input`, `resize`, `pause`, `resume`, `close` | `data`, `exit`, `closed` | uvicorn's protocol-level ping every 20 s; the agent reaps a PTY after 30 s without frames | `1000` on normal exit, `1001` when the host or agent restarts, `4408` on session expiry, `4401` on an invalid or used ticket, `4403` when the ticket or session belongs to another user, `1011` on an agent error the browser can do nothing about |
+| `/api/v1/hosts/{id}/containers/{cid}/logs` | WSS, dashboard | `pause`, `resume`, `close` | `log` frames, `end` | uvicorn's protocol-level ping every 20 s | `1000` on stream end, container stop or client close, `1001` when the agent goes away, `1011` on an unexpected failure |
+| `/api/v1/logs/tail` | WSS, dashboard | `pause`, `resume` | `log` batches | uvicorn's protocol-level ping every 20 s | `1000` on client close or source removal, `1011` on an unexpected failure |
 
 The deployment progress socket, `WS /api/v1/deployments/{id}/stream` (`operator+`, in the
 endpoint table above), carries `{type: "output", line, stream: "stdout"|"stderr"}` and
@@ -961,7 +1006,8 @@ total_bytes, inodes_free}`; `net` is `NetMetrics[]` `{interface, recv_bps, sent_
 recv_errors, sent_errors}`.
 
 `InventoryBlock`: `hostname`, `fqdn`, `os`, `kernel`, `arch`, `boot_time`,
-`uptime_seconds`, `interfaces[]` (`InterfaceInfo`), `listening_ports[]`
+`uptime_seconds`, `load1`, `load5`, `load15` (the host's load averages, defaulting to
+`0.0` when the agent omits them), `interfaces[]` (`InterfaceInfo`), `listening_ports[]`
 (`ListeningPort` `{protocol, address, port, pid?, process?}`), `connections[]`
 (`ConnectionInfo` `{protocol, local_address, local_port, remote_address, remote_port,
 state, pid?, process?}`), `processes[]` (`ProcessInfo`), `units[]` (`SystemdUnit`),

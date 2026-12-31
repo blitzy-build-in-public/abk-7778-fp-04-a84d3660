@@ -360,18 +360,22 @@ within one report interval.
 
 ## Uninstalling
 
-`deploy/agent/uninstall.sh` stops and disables the unit, removes the unit file, reloads systemd
-and removes the binary. Every removal tolerates the thing already being absent, so a second run,
-or a run on a partly removed host, succeeds.
+`deploy/agent/uninstall.sh` stops and then disables the unit, removes the unit file, reloads
+systemd, clears any failed state the unit had left and removes the binary. Every removal tolerates
+the thing already being absent, so a second run, or a run on a partly removed host, succeeds. The
+script is prompts-free and exits 2 on an option it refuses, 1 on a host condition it cannot meet
+(not root, no running systemd).
 
 ```
-$ sudo ./uninstall.sh            # stop, disable, remove the unit and the binary
-$ sudo ./uninstall.sh --purge    # ... and the configuration, token, state and account
+$ sudo ./uninstall.sh              # stop, disable, remove the unit and the binary
+$ sudo ./uninstall.sh --purge      # ... and the configuration, token, state and account
+$ ./uninstall.sh --no-systemd      # host without systemd: the installed files alone
 ```
 
 | Option | Effect |
 | --- | --- |
 | `--purge` | Also remove `/etc/fleetview`, including the agent token, the state directory and the `fleetview` user and group. Without it those stay in place, which is what a reinstall or an upgrade picks up again |
+| `--no-systemd` | Do not touch systemd at all: no `systemctl` call is made and the unit file is left where it is, so the installed files alone are removed. Use it on a host that does not run systemd, such as the container image where `tini` supervises the agent |
 | `--state-dir PATH` | The state directory `--purge` removes (default `/var/lib/fleetview`). Pass the value `install.sh` was given if it was not the default |
 | `-h`, `--help` | Print the usage block and exit |
 
@@ -379,9 +383,14 @@ $ sudo ./uninstall.sh --purge    # ... and the configuration, token, state and a
 under `<dir>`, `systemctl` is not called and no user or group is deleted.
 
 `--purge` is not reversible. The token is deleted, so the host has to be enrolled again (a new
-host record with a new one-time token) to come back. On a host with no running systemd the
-script says so and removes the unit file and the binary, leaving whatever supervision started
-the process to the administrator.
+host record with a new one-time token) to come back. On a host with no running systemd the script
+refuses with exit 1 and points at `--no-systemd` instead of failing on `systemctl`'s own error;
+`--no-systemd` then removes the binary alone and leaves whatever supervision started the agent to
+the administrator.
+
+Deleting the unit and the binary does not revoke the host's credential. Whichever options are
+given, the last line the script prints reminds the operator to revoke or rotate the host's agent
+token in the dashboard (`POST /hosts/{id}/token`); the script never reads or prints the token.
 
 ## Troubleshooting
 

@@ -114,20 +114,37 @@ second stack on one host — `COMPOSE_PROJECT_NAME=fleetview-2 make up` with all
 host-port value that is not an integer from 1 to 65535 fails the run with an error naming the
 key.
 
-### What a skip means
+### What a skip means, and what a failure means
 
-The preflight in `tests/e2e/conftest.py` proves four things before any test runs, and skips the
-whole suite with a reason naming what is missing when one of them does not hold:
+The preflight in `tests/e2e/conftest.py` runs once per session, before any test, and the two
+ways it can stop a run are deliberately different.
 
-1. `GET /healthz` answers with both of its stores reachable,
-2. Mailpit's API and the Slack stub's `GET /_health` answer,
-3. the bootstrap administrator can sign in,
-4. the seed job's three simulated hosts have reported, which it waits up to 180 seconds for.
+**Nothing is running** is a precondition the suite cannot create for itself, so the whole suite
+skips with a reason naming what is missing: `GET /healthz` answers nothing within 60 seconds
+(polled every two seconds, so a backend still coming up is waited for), Mailpit or the Slack
+stub is unreachable, or the bootstrap administrator's credentials are unset.
+
+**Something is running and it is wrong** is a stack defect, so the suite fails with the
+observation rather than skipping past it:
+
+1. `GET /healthz` answers, but one of the components the suite needs — `database`, `influx`,
+   `agent_channels` or `workers` — is absent or reports `ok=false`. (`static_bundle` is reported
+   beside them and deliberately not required: the suite drives the HTTP and WebSocket contracts
+   only, so a native backend run with no built dashboard still passes.)
+2. Mailpit or the Slack stub is up and answers with an error, or `GET /_health` does not carry
+   `ok`.
+3. The bootstrap administrator's sign-in is refused. A `429` is waited out once by the server's
+   own `Retry-After` before the refusal is reported.
+4. The seed job's three simulated hosts have not all reported `up` within 180 seconds.
+5. The seeded fleet is missing what the modules read: a host whose reported cadence is outside
+   30 s +/- 1 s, a host with no deployment target, or one of the four seeded rule shapes
+   (`cpu.usage_total > 90`, `disk.used_percent > 85`, `mem.used_percent > 95`,
+   `process.present absent`).
 
 A module whose own seeded fixture is absent (a deployment target, a seeded alert rule, a log
 source) skips that module with its own reason. `-ra` prints the summary of those skips, which is
 why the suite is invoked with it. A skip is never a pass: a stack that is not up yet is a
-precondition the suite cannot create for itself.
+precondition the suite cannot create for itself, while a stack that is up and broken reads red.
 
 ## The acceptance matrix
 

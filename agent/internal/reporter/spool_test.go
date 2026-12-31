@@ -16,12 +16,13 @@ import (
 	"testing"
 )
 
-// openSpoolAt opens the spool kept in dir, failing the test if it cannot.
+// openSpoolAt opens the spool kept in dir with no logger of its own, so the spool's warnings
+// travel through slog.Default() — which captureLogs redirects for a test that asserts on them.
 func openSpoolAt(t *testing.T, dir string, maxBytes int64) *Spool {
 	t.Helper()
-	sp, err := OpenSpool(dir, maxBytes)
+	sp, err := OpenSpool(dir, maxBytes, nil)
 	if err != nil {
-		t.Fatalf("OpenSpool(%q, %d): %v", dir, maxBytes, err)
+		t.Fatalf("OpenSpool(%q, %d, nil): %v", dir, maxBytes, err)
 	}
 	return sp
 }
@@ -134,7 +135,8 @@ func wantOnlyFiles(t *testing.T, dir string, want ...string) {
 }
 
 // captureLogs redirects the default slog logger to a buffer for the duration of the test,
-// so a recovery warning is asserted rather than assumed.
+// so a recovery warning is asserted rather than assumed. A spool opened without a logger
+// falls back to slog.Default() as it logs, so it lands in the buffer too.
 func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	buf := &bytes.Buffer{}
@@ -612,7 +614,7 @@ func TestSpoolPartialLineRecovery(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		reopened, err := OpenSpool(dir, 0)
+		reopened, err := OpenSpool(dir, 0, nil)
 		if err != nil {
 			t.Fatalf("OpenSpool after a torn append: %v", err)
 		}
@@ -640,7 +642,7 @@ func TestSpoolPartialLineRecovery(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		sp, err := OpenSpool(dir, 0)
+		sp, err := OpenSpool(dir, 0, nil)
 		if err != nil {
 			t.Fatalf("OpenSpool on an unterminated line: %v", err)
 		}
@@ -770,7 +772,7 @@ func TestSpoolRecoversInterruptedRewrite(t *testing.T) {
 	}
 
 	buf := captureLogs(t)
-	sp, err := OpenSpool(dir, 0)
+	sp, err := OpenSpool(dir, 0, nil)
 	if err != nil {
 		t.Fatalf("OpenSpool after an interrupted rewrite: %v", err)
 	}
@@ -902,7 +904,7 @@ func TestSpoolCorruptDropCounter(t *testing.T) {
 			}
 
 			buf := captureLogs(t)
-			sp, err := OpenSpool(dir, 0)
+			sp, err := OpenSpool(dir, 0, nil)
 			if err != nil {
 				t.Fatalf("OpenSpool with a corrupt drop counter (%q): %v", content, err)
 			}
@@ -943,7 +945,7 @@ func TestSpoolRecoveryDiscardsUnreadableRecords(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		sp, err := OpenSpool(dir, 0)
+		sp, err := OpenSpool(dir, 0, nil)
 		if err != nil {
 			t.Fatalf("OpenSpool with blank lines: %v", err)
 		}
@@ -971,7 +973,7 @@ func TestSpoolRecoveryDiscardsUnreadableRecords(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		sp, err := OpenSpool(dir, 0)
+		sp, err := OpenSpool(dir, 0, nil)
 		if err != nil {
 			t.Fatalf("OpenSpool with an oversized record: %v", err)
 		}
@@ -1010,7 +1012,7 @@ func TestSpoolRecoveryDiscardsUnreadableRecords(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		sp, err := OpenSpool(dir, 0)
+		sp, err := OpenSpool(dir, 0, nil)
 		if err != nil {
 			t.Fatalf("OpenSpool with an oversized record and a pending drop count: %v", err)
 		}
@@ -1030,7 +1032,7 @@ func TestSpoolRecoveryDiscardsUnreadableRecords(t *testing.T) {
 // TestSpoolOpenRejectsUnusableState checks that a state directory the spool cannot use is
 // reported rather than turned into a spool that quietly loses reports.
 func TestSpoolOpenRejectsUnusableState(t *testing.T) {
-	if _, err := OpenSpool("", 0); err == nil {
+	if _, err := OpenSpool("", 0, nil); err == nil {
 		t.Error("OpenSpool with an empty directory succeeded, want an error")
 	} else if !strings.Contains(err.Error(), "directory is required") {
 		t.Errorf("OpenSpool(\"\") error = %q, want it to name the missing directory", err)
@@ -1041,7 +1043,7 @@ func TestSpoolOpenRejectsUnusableState(t *testing.T) {
 		if err := os.WriteFile(blocker, nil, spoolFileMode); err != nil {
 			t.Fatalf("write blocking file: %v", err)
 		}
-		if _, err := OpenSpool(filepath.Join(blocker, "state"), 0); err == nil {
+		if _, err := OpenSpool(filepath.Join(blocker, "state"), 0, nil); err == nil {
 			t.Error("OpenSpool below a regular file succeeded, want an error")
 		}
 	})
@@ -1051,7 +1053,7 @@ func TestSpoolOpenRejectsUnusableState(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(dir, spoolRecordsFile), spoolDirMode); err != nil {
 			t.Fatalf("put a directory at the records path: %v", err)
 		}
-		if _, err := OpenSpool(dir, 0); err == nil {
+		if _, err := OpenSpool(dir, 0, nil); err == nil {
 			t.Error("OpenSpool with a directory at the records path succeeded, want an error")
 		}
 	})
@@ -1061,7 +1063,7 @@ func TestSpoolOpenRejectsUnusableState(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(dir, spoolDroppedFile), spoolDirMode); err != nil {
 			t.Fatalf("put a directory at the drop counter path: %v", err)
 		}
-		if _, err := OpenSpool(dir, 0); err == nil {
+		if _, err := OpenSpool(dir, 0, nil); err == nil {
 			t.Error("OpenSpool with a directory at the drop counter path succeeded, want an error")
 		}
 	})
@@ -1292,17 +1294,23 @@ func TestSpoolAppendWriteFailuresRollBack(t *testing.T) {
 		mustAppend(t, sp, first)
 		wantSize := sp.Size()
 
+		truncErr := errors.New("injected truncate failure")
 		injectFaultFile(t, filepath.Join(dir, spoolRecordsFile), func(ff *faultFile) {
 			ff.onWrite = func(_ int, f *os.File, p []byte) (int, error) {
 				_, _ = f.Write(p[:len(p)/2])
 				return 0, writeErr
 			}
-			ff.truncErr = errors.New("injected truncate failure")
+			ff.truncErr = truncErr
 		})
 
 		err := sp.Append(second)
 		if !errors.Is(err, writeErr) {
 			t.Fatalf("Append with a failed write and a failed rollback = %v, want it to wrap the write error", err)
+		}
+		// Both causes stay reachable: a caller checking for a full disk can tell
+		// the write from the rollback that also failed.
+		if !errors.Is(err, truncErr) {
+			t.Fatalf("Append with a failed write and a failed rollback = %v, want it to wrap the truncate error %v", err, truncErr)
 		}
 		if msg := err.Error(); !strings.Contains(msg, "rollback truncate: injected truncate failure") {
 			t.Errorf("Append error = %q, want it to name the rollback truncate and why it failed", msg)
@@ -1678,7 +1686,7 @@ func TestSpoolOpenReportsRecoveryFailures(t *testing.T) {
 			ff.readErr = readErr
 		})
 
-		_, err := OpenSpool(dir, 0)
+		_, err := OpenSpool(dir, 0, nil)
 		if !errors.Is(err, readErr) {
 			t.Fatalf("OpenSpool with an unreadable records file = %v, want it to wrap the read error", err)
 		}
@@ -1703,7 +1711,7 @@ func TestSpoolOpenReportsRecoveryFailures(t *testing.T) {
 		}
 
 		buf := captureLogs(t)
-		_, err := OpenSpool(dir, 0)
+		_, err := OpenSpool(dir, 0, nil)
 		if err == nil || !strings.Contains(err.Error(), "spool open: compact records") {
 			t.Fatalf("OpenSpool with a torn tail and an unusable temporary path = %v, want it to name the compaction", err)
 		}
@@ -1724,7 +1732,7 @@ func TestSpoolOpenReportsRecoveryFailures(t *testing.T) {
 			t.Fatalf("put a directory at the temporary drop counter path: %v", err)
 		}
 
-		_, err := OpenSpool(dir, 0)
+		_, err := OpenSpool(dir, 0, nil)
 		if err == nil || !strings.Contains(err.Error(), "write drop counter") {
 			t.Fatalf("OpenSpool with an unpersistable drop count = %v, want it to name the drop counter", err)
 		}
@@ -1766,6 +1774,11 @@ func TestSpoolDropCounterCleanupFailureIsReported(t *testing.T) {
 	err := sp.AckDropped(1)
 	if !errors.Is(err, renameErr) {
 		t.Fatalf("AckDropped with an unreplaceable counter = %v, want it to wrap the rename error", err)
+	}
+	// The cleanup failure is wrapped too, so a caller can tell a leftover
+	// temporary file from the failed replace beside it.
+	if !errors.Is(err, removeErr) {
+		t.Fatalf("AckDropped with an unreplaceable counter = %v, want it to wrap the cleanup error %v", err, removeErr)
 	}
 	if msg := err.Error(); !strings.Contains(msg, "replace drop counter") || !strings.Contains(msg, "cleanup: "+removeErr.Error()) {
 		t.Errorf("AckDropped error = %q, want it to name the replace and the failed cleanup", msg)
@@ -1853,4 +1866,110 @@ func TestSpoolRewriteWithoutRecordsFile(t *testing.T) {
 			t.Errorf("records file = %q, want %q", got, want)
 		}
 	})
+}
+
+// spoolLogRecord is one record a JSON handler wrote for the spool, decoded the way a log
+// collector reads it: the level and message as the agent's log contract names them, plus the
+// attributes the cap drop carries.
+type spoolLogRecord struct {
+	Level          string `json:"level"`
+	Msg            string `json:"msg"`
+	RecordsDropped int    `json:"records_dropped"`
+	MaxBytes       int64  `json:"max_bytes"`
+}
+
+// TestSpoolLogsThroughTheLoggerItWasGiven checks the spool's log seam: a spool opened with a
+// logger writes its warnings through that logger — the agent's JSON handler on stderr — and
+// leaves the package-level default untouched. The caller's handler is what makes the agent's log
+// JSON and what --log-level governs, so a record that bypassed it would reach the journal in Go's
+// text format at a level the operator did not choose (docs/agent.md: "Logs are JSON on stderr",
+// AAP §0.14.1).
+func TestSpoolLogsThroughTheLoggerItWasGiven(t *testing.T) {
+	var injected bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&injected, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	defaults := captureLogs(t)
+
+	recordBytes := onDiskBytes(reportRecord(0))
+	sp, err := OpenSpool(t.TempDir(), 2*recordBytes, logger)
+	if err != nil {
+		t.Fatalf("OpenSpool: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		mustAppend(t, sp, reportRecord(i))
+	}
+
+	if got := defaults.String(); got != "" {
+		t.Errorf("the package default logger received %q, want nothing: the spool logs through the logger it was given", got)
+	}
+	if got := sp.PendingDropped(); got != 1 {
+		t.Errorf("PendingDropped = %d, want 1: the cap drop still happened", got)
+	}
+	var record spoolLogRecord
+	if err := json.Unmarshal(injected.Bytes(), &record); err != nil {
+		t.Fatalf("the spool's log record is not one JSON object (%q): %v", injected.String(), err)
+	}
+	if record.Level != "WARN" {
+		t.Errorf("record level = %q, want WARN", record.Level)
+	}
+	if want := "spool: dropped the oldest reports to stay within the spool cap"; record.Msg != want {
+		t.Errorf("record msg = %q, want %q", record.Msg, want)
+	}
+	if record.RecordsDropped != 1 || record.MaxBytes != 2*recordBytes {
+		t.Errorf("record = %+v, want one record dropped at a cap of %d bytes", record, 2*recordBytes)
+	}
+}
+
+// TestSpoolWarningsObeyTheInjectedLogLevel checks that the level the agent configured reaches
+// the spool's records: a JSON handler set to error suppresses the WARN the spool emits, and the
+// spool still does the work that warning describes.
+func TestSpoolWarningsObeyTheInjectedLogLevel(t *testing.T) {
+	var injected bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&injected, &slog.HandlerOptions{Level: slog.LevelError}))
+	defaults := captureLogs(t)
+
+	recordBytes := onDiskBytes(reportRecord(0))
+	dir := t.TempDir()
+	sp, err := OpenSpool(dir, 2*recordBytes, logger)
+	if err != nil {
+		t.Fatalf("OpenSpool: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		mustAppend(t, sp, reportRecord(i))
+	}
+
+	if got := injected.String(); got != "" {
+		t.Errorf("a handler at error level logged %q, want the WARN suppressed", got)
+	}
+	if got := defaults.String(); got != "" {
+		t.Errorf("the package default logger received %q, want nothing", got)
+	}
+	if got := sp.PendingDropped(); got != 1 {
+		t.Errorf("PendingDropped = %d, want 1: suppressing the record does not suppress the drop", got)
+	}
+	if got, want := recordsFile(t, dir), joinRecords(reportRecord(1), reportRecord(2)); !bytes.Equal(got, want) {
+		t.Errorf("records file = %q, want %q", got, want)
+	}
+}
+
+// TestSpoolFallsBackToTheDefaultLoggerWhenNoneIsGiven checks the nil-logger fallback: a spool
+// opened without a logger logs through slog.Default(), so a caller that installed its handler
+// with slog.SetDefault still receives the spool's warnings rather than losing them.
+func TestSpoolFallsBackToTheDefaultLoggerWhenNoneIsGiven(t *testing.T) {
+	defaults := captureLogs(t)
+
+	recordBytes := onDiskBytes(reportRecord(0))
+	sp, err := OpenSpool(t.TempDir(), 2*recordBytes, nil)
+	if err != nil {
+		t.Fatalf("OpenSpool: %v", err)
+	}
+	if sp.log() != slog.Default() {
+		t.Errorf("log did not fall back to slog.Default()")
+	}
+	for i := 0; i < 3; i++ {
+		mustAppend(t, sp, reportRecord(i))
+	}
+
+	if got := defaults.String(); !strings.Contains(got, "dropped the oldest reports to stay within the spool cap") {
+		t.Errorf("the default logger received %q, want the spool's warning about the spool cap", got)
+	}
 }

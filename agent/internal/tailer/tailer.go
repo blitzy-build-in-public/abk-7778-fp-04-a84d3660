@@ -118,10 +118,12 @@ const (
 
 	// errorCauseBytes bounds the transport error text a record carries. What
 	// http.Client hands back is a *url.Error: its text names the operation and
-	// the backend URL, and carries no credential because the agent token travels
-	// in the Authorization header, which no error text repeats. It is bounded
-	// anyway, so a deeply wrapped chain cannot bloat or fragment the agent's own
-	// log (AAP §0.14.1).
+	// the backend URL, and a proxy or a transport that echoed the Authorization
+	// header could put the agent token into it. The text is therefore scrubbed
+	// of the token through reporter.RedactToken before it is bounded, and the
+	// bound runs last: a cut landing inside the token would leave a prefix that
+	// no longer matches the whole-token scrub. The bound keeps a deeply wrapped
+	// chain from bloating or fragmenting the agent's own log (AAP §0.14.1).
 	errorCauseBytes = 200
 
 	// fingerprintProbeBytes and fingerprintHexLength give the first-line
@@ -361,6 +363,17 @@ func (t *Tailer) log() *slog.Logger {
 		return t.logger
 	}
 	return slog.Default()
+}
+
+// redact removes the agent token from text that came from outside this package,
+// so a control-plane message or a proxy's error page that echoed the
+// Authorization header can never put the credential into the agent's log (AAP
+// §0.14.1: agent logs are always safe to paste). It is the same scrub the
+// reporter applies to its own outbound-derived text: both packages call
+// reporter.RedactToken, so the agent's two HTTP clients treat the credential
+// identically.
+func (t *Tailer) redact(text string) string {
+	return reporter.RedactToken(t.opts.Token, text)
 }
 
 // clampPollInterval applies the default and the [minPollInterval,
@@ -1104,7 +1117,7 @@ func (t *Tailer) ship(ctx context.Context, f *follower) error {
 		f.nextShipAt = t.clock().Add(delay)
 		t.log().Warn("tailer: log batch was not delivered; retrying",
 			"source", f.src.ID, "lines", len(batch), "attempt", f.backoff.Attempts(), "retry_in", delay,
-			"error", errText(postErr))
+			"error", t.errText(postErr))
 		return nil
 
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
@@ -1192,8 +1205,11 @@ func (t *Tailer) encodeBatch(f *follower, lines []Line) ([]byte, error) {
 // only. A validation error can echo fragments of the lines the agent just
 // submitted, and the agent's own log has to stay safe to paste (AAP §0.14.1),
 // so details and the raw body are never logged. The agent token travels in the
-// Authorization header and is never logged, never formatted into an error and
-// never echoed into a record.
+// Authorization header and is never logged or formatted into an error; a
+// control-plane message or a proxy's error page that echoed the header is
+// scrubbed of it through reporter.RedactToken before the envelope's code and
+// message are bounded and logged, so the credential cannot reach the record
+// even then.
 func (t *Tailer) post(ctx context.Context, body []byte) (int, error) {
 	attemptCtx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
@@ -1225,8 +1241,8 @@ func (t *Tailer) post(ctx context.Context, body []byte) (int, error) {
 		attrs := []any{"status", resp.StatusCode}
 		if code, message, ok := parseErrorEnvelope(preview); ok {
 			attrs = append(attrs,
-				"code", capMessage(code, errorCodeBytes),
-				"message", capMessage(message, errorMessageBytes))
+				"code", capMessage(t.redact(code), errorCodeBytes),
+				"message", capMessage(t.redact(message), errorMessageBytes))
 		}
 		t.log().Debug("tailer: log ingest response", attrs...)
 	}
@@ -1422,7 +1438,7 @@ func resolveAllowedPath(src Source, path string) (string, error) {
 				// fails with ENOENT for the caller to log and retry.
 				return lexical, nil
 			}
-			return "", fmt.Errorf("%w: log path %q cannot be resolved: %v", errSourceNotAllowed, path, dirErr)
+			return "", fmt.Errorf("%w: log path %q cannot be resolved: %w", errSourceNotAllowed, path, dirErr)
 		}
 		candidate := filepath.Join(dir, filepath.Base(lexical))
 		if _, err := containedPath(candidate, roots); err != nil {
@@ -1432,7 +1448,7 @@ func resolveAllowedPath(src Source, path string) (string, error) {
 		return candidate, nil
 
 	default:
-		return "", fmt.Errorf("%w: log path %q cannot be resolved: %v", errSourceNotAllowed, path, err)
+		return "", fmt.Errorf("%w: log path %q cannot be resolved: %w", errSourceNotAllowed, path, err)
 	}
 }
 
@@ -1566,17 +1582,21 @@ func levelOf(text string) string {
 	return levelInfo
 }
 
-// errText renders an error for a log attribute: one line of its text, bounded
-// to errorCauseBytes. Whitespace runs are collapsed so a wrapped error that
-// carries newlines cannot split one record into several, and nothing secret is
-// in it — the agent token travels in the Authorization header, which no error
-// text repeats. It is what makes a transport failure's cause safe to paste
-// (AAP §0.14.1).
-func errText(err error) string {
+// errText renders an error for a log attribute: one line of its text, scrubbed
+// of the agent token and bounded to errorCauseBytes. Whitespace runs are
+// collapsed so a wrapped error that carries newlines cannot split one record
+// into several. The text is outbound-derived — a proxy or a transport that
+// echoed the Authorization header can repeat the credential in it — so it is
+// scrubbed through reporter.RedactToken before the bound, the way the reporter
+// renders its own outbound-derived text: a bound applied first would cut the
+// token mid-value and leave a prefix that no longer matches the whole-token
+// scrub. It is what makes a transport failure's cause safe to paste (AAP
+// §0.14.1).
+func (t *Tailer) errText(err error) string {
 	if err == nil {
 		return ""
 	}
-	return capMessage(strings.Join(strings.Fields(err.Error()), " "), errorCauseBytes)
+	return capMessage(t.redact(strings.Join(strings.Fields(err.Error()), " ")), errorCauseBytes)
 }
 
 // capMessage applies a bound to text — a log line's message or a diagnostic

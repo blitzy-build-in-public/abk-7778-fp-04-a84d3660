@@ -4,7 +4,7 @@
  * The route element `router.tsx` mounts inside `AppShell` and `RequireAuth`. It
  * owns the three report parameters — the window, the host scope and the
  * availability target — the export action that serialises the SLA table, and
- * the three on-demand report queries; the panels it composes (`UptimeSummary`,
+ * the two on-demand report queries; the panels it composes (`UptimeSummary`,
  * `SlaReportTable`, `IncidentTimeline`) are presentational and receive
  * everything as props. Every dashboard role may read this screen (`viewer+`,
  * plan 0.7.3), so no role gate is rendered here, and the page renders no shell,
@@ -12,13 +12,22 @@
  *
  * The rules the screen keeps:
  *
- * - **Reports are per-query (plan 0.4.5).** `useUptime`, `useSlaReport` and
- *   `useIncidents` are called with their own parameter objects and no interval
- *   is configured: this file adds no `refetchInterval`, no `useStream`
- *   subscription, no timer and no refresh control. A parameter change is what
- *   re-runs a report. Only the SLA table keeps its previous rows on screen while
- *   the next report loads (`keepPrevious`), because that panel marks itself
- *   `Updating…` and `aria-busy` instead of blanking.
+ * - **Reports are per-query (plan 0.4.5).** `useUptime` and `useSlaReport` are
+ *   called with their own parameter objects and no interval is configured: this
+ *   file adds no `refetchInterval`, no `useStream` subscription, no timer and no
+ *   refresh control. A parameter change is what re-runs a report. Both queries
+ *   keep their previous rows on screen while the next report loads: the SLA
+ *   table marks itself `Updating…` and `aria-busy` instead of blanking, and the
+ *   timeline keeps its rows under `aria-busy` the same way, because both read
+ *   the one SLA report that holds its previous report (`keepPrevious`).
+ * - **The incident timeline is read from the SLA report.** The report's
+ *   `incidents` come from the same `_collect_incidents` builder, over the same
+ *   window and host selection, that `GET /api/v1/incidents` answers with, and
+ *   this screen's widest range is 30 days (`RANGE_OPTIONS`), inside the
+ *   report's 180-day timeline span. The page therefore issues no separate
+ *   `/incidents` request — one `_collect_incidents` read per page load — and
+ *   the timeline renders the report's own rows. `GET /api/v1/incidents` stays
+ *   for consumers that need the timeline alone.
  * - **The window comes from the dashboard's one range control (plan 0.6.4 gap
  *   2).** `useMetricRange` turns the selected range into the `from`/`to` pair
  *   the reports are requested over. No `step`, `bucket`, `resolution` or
@@ -28,10 +37,10 @@
  *   hook's anchor timer is off (`slideWindow: false`), so `from`/`to` change
  *   only when a range is chosen — the reports are per-query (plan 0.4.5).
  * - **A parameter only re-runs what depends on it.** `target` enters the SLA
- *   query alone; the host filter enters all three and is omitted entirely when
- *   no host is selected (`host_id` on `/uptime` and `/incidents`, `host_ids` as
- *   a one-element array on `/reports/sla`). Changing the target therefore
- *   cannot re-issue the availability summary or the incident timeline.
+ *   query alone; the host filter enters both and is omitted entirely when no
+ *   host is selected (`host_id` on `/uptime`, `host_ids` as a one-element array
+ *   on `/reports/sla`). Changing the target therefore cannot re-issue the
+ *   availability summary.
  * - **The incident count has one source.** `GET /api/v1/uptime`'s `totals`
  *   carries only `total_seconds`, `up_seconds`, `down_seconds` and
  *   `availability_percent`, so the summary's incident count is read from the
@@ -60,7 +69,7 @@ import { useId, useState } from 'react';
 import type { ChangeEvent, CSSProperties, KeyboardEvent, ReactElement } from 'react';
 
 import { ApiRequestError } from '../../api/client';
-import { useIncidents, useSlaReport, useUptime } from '../../api/queries';
+import { useSlaReport, useUptime } from '../../api/queries';
 import type { TimeWindow } from '../../api/queries';
 import type { Incident, SlaReportResponse } from '../../api/types';
 import { TimeRangePicker } from '../../components/charts/TimeRangePicker';
@@ -289,12 +298,12 @@ function parseTargetPercent(raw: string): number | null {
 /**
  * The display name of the selected host, or `undefined` for the whole fleet.
  *
- * Both the SLA report and the incident timeline are asked for this one host and
- * both name it, so the name is read from the rows already on screen rather than
- * from a second `useHosts` call — the selector beside the reports already holds
- * the fleet list. Until either report answers, the selector itself labels an
- * unresolved host option with its id, and this line does the same rather than
- * claiming the whole fleet.
+ * The SLA report is asked for this one host and names it in its per-host row
+ * and in the timeline rows it carries, so the name is read from the report
+ * already on screen rather than from a second `useHosts` call — the selector
+ * beside the reports already holds the fleet list. Until the report answers,
+ * the selector itself labels an unresolved host option with its id, and this
+ * line does the same rather than claiming the whole fleet.
  */
 function selectedHostLabel(
   hostId: string | null,
@@ -430,9 +439,9 @@ const ERROR_DETAIL_STYLE: CSSProperties = {
  *
  * The page holds the committed parameters and the target draft in local state
  * and nothing else — every figure on screen comes straight from a query result
- * (plan 0.14.1). Its one page-level state is the failure of all three reports
- * at once; otherwise a failed report degrades its own panel and the other two
- * stay usable.
+ * (plan 0.14.1). Its one page-level state is the failure of both reports at
+ * once, which leaves every panel without data; otherwise a failed report
+ * degrades the panels that read it and the rest stay usable.
  */
 export function UptimePage(): ReactElement {
   const windowLabelId = useId();
@@ -441,13 +450,13 @@ export function UptimePage(): ReactElement {
   // The window: the dashboard's one range control, with no `initialRange` so
   // the one-hour default the acceptance walkthrough uses stays the default.
   // The window is fixed — `slideWindow: false` leaves the anchor timer off, so
-  // `from`/`to` re-anchor only when a range is chosen and the three per-query
+  // `from`/`to` re-anchor only when a range is chosen and the two per-query
   // reports re-run only on a parameter change (plan 0.4.5).
   const { range, setRange, from, to } = useMetricRange({ slideWindow: false });
   const requestedWindow: TimeWindow = { from, to };
 
-  // The host scope: controlled, so this page owns the one value all three
-  // reports and the header line are read against.
+  // The host scope: controlled, so this page owns the one value both reports
+  // and the header line are read against.
   const [scope, setScope] = useState<FleetHostScope>(EMPTY_FLEET_HOST_SCOPE);
   const hostId = scope.hostId;
 
@@ -466,9 +475,6 @@ export function UptimePage(): ReactElement {
       ? { ...requestedWindow, target }
       : { ...requestedWindow, host_ids: [hostId], target },
     { keepPrevious: true },
-  );
-  const incidentsQuery = useIncidents(
-    hostId === null ? requestedWindow : { ...requestedWindow, host_id: hostId },
   );
 
   const commitDraft = (): void => {
@@ -496,7 +502,8 @@ export function UptimePage(): ReactElement {
   };
 
   // The summary carries the incident count from the SLA report, so its retry
-  // re-runs both queries; the table and the timeline retry their own.
+  // re-runs both queries; the table and the timeline both render the SLA report,
+  // so they share its retry.
   const retrySummary = (): void => {
     void uptimeQuery.refetch();
     void slaQuery.refetch();
@@ -504,15 +511,6 @@ export function UptimePage(): ReactElement {
 
   const retrySla = (): void => {
     void slaQuery.refetch();
-  };
-
-  const retryIncidents = (): void => {
-    void incidentsQuery.refetch();
-  };
-
-  const retryAll = (): void => {
-    retrySummary();
-    void incidentsQuery.refetch();
   };
 
   // The export writes the report on screen and nothing else: the rows are
@@ -526,7 +524,7 @@ export function UptimePage(): ReactElement {
   };
 
   const targetError = draftError ?? serverTargetMessage(slaQuery.error);
-  const hostLabel = selectedHostLabel(hostId, slaQuery.data, incidentsQuery.data);
+  const hostLabel = selectedHostLabel(hostId, slaQuery.data, slaQuery.data?.incidents);
   const scopeLabel = hostLabel ?? FLEET_LABEL;
   const windowText = formatWindow(requestedWindow);
   const contextText =
@@ -536,9 +534,8 @@ export function UptimePage(): ReactElement {
 
   const uptimeError = errorText(uptimeQuery.error);
   const slaError = errorText(slaQuery.error);
-  const incidentsError = errorText(incidentsQuery.error);
-  const firstError = uptimeError ?? slaError ?? incidentsError;
-  const allFailed = uptimeQuery.isError && slaQuery.isError && incidentsQuery.isError;
+  const firstError = uptimeError ?? slaError;
+  const allFailed = uptimeQuery.isError && slaQuery.isError;
 
   // What blocks the export, in precedence order: a failed report, a report
   // still in flight (a refetch over visible rows included — the window may have
@@ -612,10 +609,10 @@ export function UptimePage(): ReactElement {
       </div>
 
       {allFailed ? (
-        // Every report failed, so there is no working panel to degrade to: one
-        // page-level surface states it and retries all three. A single failed
-        // report is left to its own panel below.
-        <StateMessage kind="error" message={ALL_FAILED_MESSAGE} onRetry={retryAll}>
+        // Both reports failed, so there is no working panel to degrade to: one
+        // page-level surface states it and retries both. A single failed report
+        // is left to the panels that read it below.
+        <StateMessage kind="error" message={ALL_FAILED_MESSAGE} onRetry={retrySummary}>
           {firstError === null ? null : <p style={ERROR_DETAIL_STYLE}>{firstError}</p>}
         </StateMessage>
       ) : (
@@ -639,15 +636,21 @@ export function UptimePage(): ReactElement {
           />
 
           <IncidentTimeline
-            incidents={incidentsQuery.data}
-            loading={incidentsQuery.isLoading}
-            error={incidentsError}
-            onRetry={retryIncidents}
-            // The window the timeline's query was issued for. The SLA report's
-            // own `window` is not used here: that query keeps its previous
-            // report on screen while a new window loads, and its window would
-            // then name the previous window rather than the one the rows cover.
-            window={requestedWindow}
+            // The timeline's rows are the SLA report's own `incidents`: the same
+            // `_collect_incidents` builder and the same window that
+            // `GET /api/v1/incidents` answers with, so this page issues no
+            // separate incidents request.
+            incidents={slaQuery.data?.incidents}
+            loading={slaQuery.isFetching}
+            error={slaError}
+            onRetry={retrySla}
+            // The report's own resolved window names the rows on screen. The SLA
+            // query keeps its previous report while a new window loads
+            // (`keepPrevious: true`), so its `window` is the previous window
+            // until the new report arrives — which is exactly the window the
+            // rows still on screen cover. The requested window is the fallback
+            // until the first report answers.
+            window={slaQuery.data?.window ?? requestedWindow}
           />
         </>
       )}

@@ -27,7 +27,7 @@
  *   panel for each token's last four, created and revoked values, and plan 0.7.2
  *   stores them on `host_tokens`. `HostSummary` publishes the stored
  *   `last_four` and the row's `created_at`/`revoked_at` as additive members of
- *   `GET /api/v1/hosts` (plan 0.7.3; docs/api.md "Additive contract members"),
+ *   `GET /api/v1/hosts` (plan 0.7.3; docs/api.md "Member provenance"),
  *   so the three columns render those values and an em dash where the host has
  *   no token row. The argon2id digest is a member of no response, so nothing
  *   here can show it.

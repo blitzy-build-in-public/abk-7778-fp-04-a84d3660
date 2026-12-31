@@ -27,12 +27,20 @@
  *   shell rather than a blank document, so a mistyped deep link says what
  *   happened and offers the way back (plan 0.14.1).
  *
- * The table is eager rather than lazy: the bundle's chunk split (vite.config.ts)
- * already separates the terminal, charts and graph vendors, and an eager table
- * is what lets the error boundary and the guards decide before any screen
- * renders.
+ * Four screens load on demand through `React.lazy`: the fleet overview (`/`),
+ * the host metrics section (`/hosts/:id` and `/hosts/:id/metrics`), the
+ * terminal section (`/hosts/:id/terminal`) and `/topology`. They are the only
+ * screens that reach the three heavy vendor chunks `vite.config.ts` splits out
+ * — Recharts, xterm.js and react-force-graph-2d — so splitting them is what
+ * keeps that weight off the initial request: a visitor who only signs in at
+ * `/login` downloads none of it. The guards, the shell, the sign-in form, the
+ * host detail layout and the not-found state keep eager imports, so the guard,
+ * the role gate and the not-found rule decide what an address may render
+ * before any screen does; the shell's suspense boundary only holds the matched
+ * child route while its chunk arrives.
  */
 import type { CSSProperties, ReactElement } from 'react';
+import { Suspense, lazy } from 'react';
 import { Link, Outlet, Route, Routes } from 'react-router';
 
 import { AppShell } from './components/ui/AppShell';
@@ -43,19 +51,36 @@ import { RequireAuth } from './features/auth/RequireAuth';
 import { RoleGate } from './features/auth/RoleGate';
 import { DeploymentsPage } from './features/deployments/DeploymentsPage';
 import { AlertBanner } from './features/fleet/AlertBanner';
-import { FleetOverviewPage } from './features/fleet/FleetOverviewPage';
 import { ContainersTab } from './features/host/ContainersTab';
 import { DeploymentsTab } from './features/host/DeploymentsTab';
 import { HostDetailPage } from './features/host/HostDetailPage';
 import { LogsTab } from './features/host/LogsTab';
-import { MetricsTab } from './features/host/MetricsTab';
 import { ServicesTab } from './features/host/ServicesTab';
-import { TerminalTab } from './features/host/TerminalTab';
 import { LogsPage } from './features/logs/LogsPage';
 import { SettingsPage } from './features/settings/SettingsPage';
-import { TopologyPage } from './features/topology/TopologyPage';
 import { UptimePage } from './features/uptime/UptimePage';
 import { colors, fonts, fontSizes, lineHeight } from './theme';
+
+/* ============================================================================
+ * Lazily loaded screens — the four that own the heavy vendor chunks
+ *
+ * Each screen below is the only path to a vendor chunk `vite.config.ts` splits
+ * out, so each is imported on demand rather than in the entry bundle: the
+ * fleet overview and the host metrics section both draw Recharts charts, the
+ * terminal section mounts xterm.js and `/topology` mounts react-force-graph-2d.
+ * ========================================================================== */
+
+/** The fleet overview (`/`): its host table and distribution bars draw Recharts charts. */
+const FleetOverviewPage = lazy(() => import('./features/fleet/FleetOverviewPage'));
+
+/** The host metrics section (`/hosts/:id`, `/hosts/:id/metrics`): four Recharts metric charts. */
+const MetricsTab = lazy(() => import('./features/host/MetricsTab'));
+
+/** The host terminal section (`/hosts/:id/terminal`): the xterm.js terminal and its stylesheet. */
+const TerminalTab = lazy(() => import('./features/host/TerminalTab'));
+
+/** The topology screen (`/topology`): the react-force-graph-2d force graph. */
+const TopologyPage = lazy(() => import('./features/topology/TopologyPage'));
 
 /* ============================================================================
  * Wording and route constants — copy, not design values (plan 0.6.5)
@@ -111,11 +136,18 @@ const NOT_FOUND_LINK_STYLE: CSSProperties = {
  * The firing-alert banner is handed to `AppShell`'s `alertBanner` slot here
  * rather than imported inside the shell, so the shell's own dependency surface
  * stays at the primitives it renders.
+ *
+ * The matched child route sits inside a `Suspense` boundary whose fallback is
+ * the loading state: the four lazy screens resolve their chunk through it, so
+ * the shell and the banner stay mounted while a chunk arrives and the operator
+ * reads the loading sentence in the shell's own content area.
  */
 function ShellLayout(): ReactElement {
   return (
     <AppShell alertBanner={<AlertBanner />}>
-      <Outlet />
+      <Suspense fallback={<StateMessage kind="loading" />}>
+        <Outlet />
+      </Suspense>
     </AppShell>
   );
 }

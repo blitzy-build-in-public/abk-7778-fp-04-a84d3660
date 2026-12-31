@@ -152,24 +152,35 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		slog.String("version", version),
 	)
 
-	cfg, err := loadConfig(*configPath, logger)
+	cfg, err := loadConfig(*configPath)
 	if err != nil {
+		// The configuration is loaded before the token is read, so there is no
+		// credential to scrub yet; the rendering still bounds the text, so a file
+		// that echoes a long value cannot flood the log (AAP §0.14.1: agent logs
+		// are always safe to paste).
 		logger.Error("the agent configuration could not be loaded",
 			slog.String("path", *configPath),
-			slog.String("error", err.Error()),
+			slog.String("error", reporter.SafeErrorText("", err)),
 		)
 		return 1
 	}
 
 	token, err := readToken(cfg.TokenFile)
 	if err != nil {
-		// The path is named, never the value: the token is a credential.
+		// The path is named, never the value: the token is a credential. The
+		// token could not be read, so there is none to scrub from the rendering.
 		logger.Error("the agent token could not be read",
 			slog.String("path", cfg.TokenFile),
-			slog.String("error", err.Error()),
+			slog.String("error", reporter.SafeErrorText("", err)),
 		)
 		return 1
 	}
+
+	// The effective configuration a previous config.sync push persisted is
+	// reconciled only now, with the token in hand: the records that path can
+	// produce name the effective file under state_dir, a path that can carry the
+	// credential, so both attributes take the same scrub.
+	cfg = adoptEffectiveConfig(cfg, token, logger)
 
 	var synth *synthetic.Source
 	if cfg.Synthetic != nil {
@@ -177,7 +188,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			logger.Error("the synthetic scenario could not be loaded",
 				slog.String("scenario", cfg.Synthetic.Scenario),
-				slog.String("error", err.Error()),
+				slog.String("error", reporter.SafeErrorText(token, err)),
 			)
 			return 1
 		}
@@ -191,7 +202,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	a, err := newAgent(cfg, token, synth, logger)
 	if err != nil {
-		logger.Error("the agent could not be started", slog.String("error", err.Error()))
+		// The failure wraps a collaborator's error, which names a path under the
+		// state directory — a path that can carry the token — and runs long, so
+		// it takes the same bound and redaction as the running agent's error
+		// records (AAP §0.14.1: agent logs are always safe to paste).
+		logger.Error("the agent could not be started", slog.String("error", reporter.SafeErrorText(token, err)))
 		return 1
 	}
 	return a.runWithContext(ctx)
@@ -213,7 +228,15 @@ func parseLogLevel(raw string) (slog.Level, error) {
 	}
 }
 
-// loadConfig reads the YAML configuration and reconciles it with the effective
+// loadConfig reads and validates the YAML configuration file the host
+// administrator wrote. It parses that file and nothing else: the effective
+// configuration a previous config.sync push persisted is reconciled separately,
+// by adoptEffectiveConfig, once the token has been read.
+func loadConfig(path string) (*config.Config, error) {
+	return config.Load(path)
+}
+
+// adoptEffectiveConfig reconciles the local configuration with the effective
 // configuration a previous config.sync push persisted.
 //
 // The effective file can only narrow the pushed lists against the local file's
@@ -221,35 +244,37 @@ func parseLogLevel(raw string) (slog.Level, error) {
 // grant). A missing effective file is the ordinary state of a host that has
 // never been edited; a corrupt one is logged and ignored, because a bad state
 // file must never stop the agent from starting.
-func loadConfig(path string, logger *slog.Logger) (*config.Config, error) {
-	cfg, err := config.Load(path)
-	if err != nil {
-		return nil, err
-	}
+//
+// It runs after readToken because both records it can write name the effective
+// file under state_dir, and state_dir's path can carry the agent token: the
+// path attribute is scrubbed as well as the error text, so neither can put the
+// credential into the journal (AAP §0.14.1: agent logs are always safe to
+// paste).
+func adoptEffectiveConfig(cfg *config.Config, token string, logger *slog.Logger) *config.Config {
 	payload, err := config.LoadEffective(cfg.StateDir)
 	if err != nil {
 		if !errors.Is(err, config.ErrNoEffectiveConfig) {
 			logger.Warn("ignoring an unreadable effective configuration",
-				slog.String("path", config.EffectivePath(cfg.StateDir)),
-				slog.String("error", err.Error()),
+				slog.String("path", reporter.RedactToken(token, config.EffectivePath(cfg.StateDir))),
+				slog.String("error", reporter.SafeErrorText(token, err)),
 			)
 		}
-		return cfg, nil
+		return cfg
 	}
 	next, err := cfg.ApplyManaged(payload)
 	if err != nil {
 		logger.Warn("ignoring an effective configuration this agent no longer accepts",
-			slog.String("path", config.EffectivePath(cfg.StateDir)),
-			slog.String("error", err.Error()),
+			slog.String("path", reporter.RedactToken(token, config.EffectivePath(cfg.StateDir))),
+			slog.String("error", reporter.SafeErrorText(token, err)),
 		)
-		return cfg, nil
+		return cfg
 	}
 	logger.Info("resumed from the persisted effective configuration",
 		slog.Int("log_sources", len(next.LogSources)),
 		slog.Int("deployment_targets", len(next.DeploymentTargets)),
 		slog.Int("service_checks", len(next.ServiceChecks)),
 	)
-	return next, nil
+	return next
 }
 
 // readToken reads the host's agent token from its file. The file holds the token
@@ -355,7 +380,7 @@ func newAgent(cfg *config.Config, token string, synth *synthetic.Source, logger 
 	var lister collector.ContainerLister
 	if dockerClient, err := docker.New(cfg.Docker); err != nil {
 		logger.Warn("the container inventory is unavailable: the Docker client could not be built",
-			slog.String("error", err.Error()),
+			slog.String("error", reporter.SafeErrorText(token, err)),
 		)
 	} else {
 		lister = dockerClient
@@ -408,7 +433,7 @@ func newAgent(cfg *config.Config, token string, synth *synthetic.Source, logger 
 	dockerOp, err := channel.NewDockerOperator(ctx, cfg.Docker, logger)
 	if err != nil {
 		logger.Warn("container operations are unavailable on the control channel",
-			slog.String("error", err.Error()),
+			slog.String("error", reporter.SafeErrorText(token, err)),
 		)
 		dockerOp = nil
 	}
@@ -496,11 +521,11 @@ func (a *agent) runWithContext(ctx context.Context) int {
 		case errors.Is(err, channel.ErrAuthFailed):
 			authFailed.Store(true)
 			a.logger.Error("the control plane refused this host's credentials; stopping",
-				slog.String("error", err.Error()),
+				slog.String("error", a.reporter.SafeError(err)),
 			)
 			cancel()
 		default:
-			a.logger.Error("the control channel stopped", slog.String("error", err.Error()))
+			a.logger.Error("the control channel stopped", slog.String("error", a.reporter.SafeError(err)))
 		}
 	}()
 
@@ -572,7 +597,7 @@ func (a *agent) adopt(next *config.Config) {
 	col, err := collector.New(next, collector.Deps{Containers: a.lister})
 	if err != nil {
 		a.logger.Error("the pushed configuration could not build a collector; keeping the running one",
-			slog.String("error", err.Error()),
+			slog.String("error", a.reporter.SafeError(err)),
 		)
 	} else {
 		a.mu.Lock()
@@ -653,7 +678,7 @@ func (a *agent) follow(ctx context.Context, src config.LogSource) {
 	if err := a.tailer.Follow(ctx, src); err != nil && ctx.Err() == nil {
 		a.logger.Warn("the log source could not be followed",
 			slog.String("source_id", src.ID),
-			slog.String("error", err.Error()),
+			slog.String("error", a.reporter.SafeError(err)),
 		)
 	}
 }
@@ -731,10 +756,14 @@ func (a *agent) reportLoop(ctx context.Context) {
 	}
 }
 
-// sendReport runs one collection and one report delivery and logs the outcome.
-// It never returns an error: a failed report is either spooled or refused by the
-// control plane, and both are logged and counted for the next cycle, not
-// something that stops the loop.
+// sendReport runs one collection and one report delivery. The reporter logs
+// every delivery outcome itself — accepted and duplicate at DEBUG, the spooled
+// and dropped ones at WARN, a refused credential at ERROR — so this function
+// logs only the report that could neither be delivered nor spooled, the one
+// failure the reporter's outcome records do not cover. It never returns an
+// error: a failed report is either spooled or refused by the control plane, and
+// both are logged and counted for the next cycle, not something that stops the
+// loop.
 func (a *agent) sendReport(ctx context.Context, cycle time.Time, used time.Duration) {
 	if ctx.Err() != nil {
 		return
@@ -752,7 +781,7 @@ func (a *agent) sendReport(ctx context.Context, cycle time.Time, used time.Durat
 	cancel()
 	if err != nil {
 		a.logger.Warn("the host could not be collected for this report",
-			slog.String("error", err.Error()),
+			slog.String("error", a.reporter.SafeError(err)),
 		)
 		return
 	}
@@ -767,11 +796,10 @@ func (a *agent) sendReport(ctx context.Context, cycle time.Time, used time.Durat
 	}
 
 	reportCtx, cancelReport := context.WithTimeout(context.WithoutCancel(ctx), shutdownDrain)
-	result, reportErr := a.reporter.Report(reportCtx, snap)
+	_, reportErr := a.reporter.Report(reportCtx, snap)
 	cancelReport()
 
-	switch {
-	case reportErr != nil:
+	if reportErr != nil {
 		// The returned error names the state directory path and a filesystem
 		// message, so it can be long and can carry the token that path holds.
 		// The reporter owns both the bound and the redaction, so the rendering is
@@ -780,25 +808,6 @@ func (a *agent) sendReport(ctx context.Context, cycle time.Time, used time.Durat
 		a.logger.Error("the report could not be delivered",
 			slog.Time("collected_at", snap.CollectedAt),
 			slog.String("error", a.reporter.SafeError(reportErr)),
-		)
-	case result.Outcome == reporter.OutcomeAuthFailure:
-		a.logger.Error("the control plane refused this host's agent token; rotate it in the dashboard",
-			slog.Time("collected_at", snap.CollectedAt),
-		)
-	case result.Outcome == reporter.OutcomeRejected:
-		a.logger.Error("the control plane refused the report; it was dropped",
-			slog.Time("collected_at", snap.CollectedAt),
-		)
-	case result.Spooled:
-		a.logger.Warn("the report was spooled for a later attempt",
-			slog.Time("collected_at", snap.CollectedAt),
-			slog.String("outcome", string(result.Outcome)),
-		)
-	default:
-		a.logger.Debug("report delivered",
-			slog.Time("collected_at", snap.CollectedAt),
-			slog.String("outcome", string(result.Outcome)),
-			slog.Bool("duplicate", result.Duplicate),
 		)
 	}
 }

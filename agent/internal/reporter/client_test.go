@@ -2279,7 +2279,16 @@ func TestReportErrorOnlyWhenUndeliverable(t *testing.T) {
 		}
 		removeErr := errors.New("device or resource busy")
 		temp := filepath.Join(rep.stateDir, sequenceTempName)
+		// The real rename failure is captured through the seam so the test can
+		// assert it stays reachable beside the cleanup failure rather than
+		// restating the error the OS is expected to return.
+		var renameErr error
 		patchSpoolFS(t, func(fs *spoolFilesystem) {
+			rename := fs.rename
+			fs.rename = func(oldpath, newpath string) error {
+				renameErr = rename(oldpath, newpath)
+				return renameErr
+			}
 			remove := fs.remove
 			fs.remove = func(name string) error {
 				if name == temp {
@@ -2301,6 +2310,17 @@ func TestReportErrorOnlyWhenUndeliverable(t *testing.T) {
 		}
 		if msg := err.Error(); !strings.Contains(msg, removeErr.Error()) {
 			t.Errorf("error = %q, want it to name the cleanup failure %q", msg, removeErr.Error())
+		}
+		// Both causes are wrapped, so errors.Is reaches the replace failure and
+		// the cleanup failure alike (AAP §0.14.1).
+		if renameErr == nil {
+			t.Fatal("the replace succeeded although the blocker directory should have refused it")
+		}
+		if !errors.Is(err, renameErr) {
+			t.Errorf("error = %v, want it to wrap the replace failure %v", err, renameErr)
+		}
+		if !errors.Is(err, removeErr) {
+			t.Errorf("error = %v, want it to wrap the cleanup failure %v", err, removeErr)
 		}
 		if result != (Result{}) {
 			t.Errorf("a failed Report returned a Result: %+v", result)
@@ -2828,6 +2848,162 @@ func TestSafeErrorRendersBoundedRedactedText(t *testing.T) {
 			}
 			if tc.wantRedacted && !strings.Contains(got, "[redacted]") {
 				t.Errorf("the token in the error was not marked as redacted: %q", got)
+			}
+		})
+	}
+}
+
+// roundTripFunc adapts a function to http.RoundTripper, so a test can make a
+// delivery attempt fail at the transport layer with an error text of its own
+// choosing: a proxy's mangled response or a broken handshake carries wording no
+// reachable test server produces on demand.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestReporterRedactsTheTokenStraddlingEveryLogBound checks the reporter's log
+// records for the text it takes from outside the agent — the control plane's
+// error code and message, and a transport error's cause — when the agent token
+// sits across the bound each of them is cut to.
+//
+// The redaction runs before the bound, because a credential straddling the cut
+// is truncated mid-value and a cut token is no longer a whole-token match: it
+// would survive as a prefix of itself, and a prefix of a 32-byte token is still
+// the credential's secret (AAP §0.14.1: agent logs are always safe to paste).
+// Each case places the token so that its first bytes fall inside the bound and
+// the rest outside it, so a rendering that bounded first would leave those bytes
+// in the record and this test would see them.
+func TestReporterRedactsTheTokenStraddlingEveryLogBound(t *testing.T) {
+	t.Run("a rejection envelope past the code and message bounds", func(t *testing.T) {
+		// Both values put the token's first bytes inside the bound: the code
+		// starts it 54 bytes into the 64-byte code bound and the message 150
+		// bytes into the 160-byte message bound.
+		code := strings.Repeat("c", maxErrorCodeBytes-len("[redacted]")) + testToken
+		message := strings.Repeat("m", maxErrorMessageBytes-len("[redacted]")) + testToken + strings.Repeat("t", 40)
+		ts := newTestServer(t, func(w http.ResponseWriter, _ int, _ recordedRequest) {
+			writeEnvelope(w, http.StatusBadRequest, code, message)
+		})
+		logs := &syncBuffer{}
+		rep := newTestReporter(t, ts, "", withLogger(logs))
+
+		if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+
+		out := logs.String()
+		if !strings.Contains(out, "the report was rejected and dropped") {
+			t.Fatalf("the rejection was not logged: %s", out)
+		}
+		if got := strings.Count(out, "[redacted]"); got != 2 {
+			t.Errorf("the record carries %d redaction marks, want one for the code and one for the message: %s", got, out)
+		}
+		if strings.Contains(out, testToken) {
+			t.Errorf("the agent token survived into the log record: %s", out)
+		}
+		if strings.Contains(out, testToken[:8]) {
+			t.Errorf("a prefix of the agent token survived into the log record: %s", out)
+		}
+	})
+
+	t.Run("a transport error past the cause bound", func(t *testing.T) {
+		ts := newTestServer(t, acceptAll)
+		logs := &syncBuffer{}
+		// http.Client puts `Post "<url>": ` in front of the transport's error, so
+		// the padding is measured against that prefix: the token starts where the
+		// replacement fits exactly inside the bound, which is the one placement
+		// that both straddles the cut and leaves the marker whole.
+		transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			prefix := len(fmt.Sprintf("Post %q: ", req.URL.String()))
+			pad := maxErrorCauseBytes - len("[redacted]") - prefix
+			if pad < 0 {
+				t.Fatalf("the transport error's prefix is %d bytes, leaving no room before the %d-byte bound", prefix, maxErrorCauseBytes)
+			}
+			return nil, errors.New(strings.Repeat("x", pad) + testToken + strings.Repeat("y", 40))
+		})
+		rep := newTestReporter(t, ts, "", func(cfg *config.Config, opts *Options) {
+			withLogger(logs)(cfg, opts)
+			opts.HTTPClient = &http.Client{Transport: transport}
+		})
+
+		if _, err := rep.Report(context.Background(), testSnapshot()); err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+
+		out := logs.String()
+		if !strings.Contains(out, "the control plane could not be reached") {
+			t.Fatalf("the unreachable outcome was not logged: %s", out)
+		}
+		if !strings.Contains(out, "[redacted]") {
+			t.Errorf("the transport cause was logged without redacting the token: %s", out)
+		}
+		if strings.Contains(out, testToken) {
+			t.Errorf("the agent token survived into the log record: %s", out)
+		}
+		if strings.Contains(out, testToken[:8]) {
+			t.Errorf("a prefix of the agent token survived into the log record: %s", out)
+		}
+	})
+}
+
+// TestSafeErrorTextRendersBoundedRedactedText checks the exported rendering a
+// caller outside this package reaches for when it logs an error: the token it
+// passes is scrubbed before the bound, a caller without a token still gets the
+// bound, and a nil error renders as the empty string.
+func TestSafeErrorTextRendersBoundedRedactedText(t *testing.T) {
+	cases := []struct {
+		name         string
+		token        string
+		err          error
+		wantCut      bool
+		wantRedacted bool
+		wantKept     string
+	}{
+		{
+			name:  "a nil error renders as the empty string",
+			token: testToken,
+		},
+		{
+			name:         "a token straddling the bound is redacted rather than left as a prefix",
+			token:        testToken,
+			err:          errors.New(strings.Repeat("x", maxErrorCauseBytes-len("[redacted]")) + testToken + strings.Repeat("y", 40)),
+			wantCut:      true,
+			wantRedacted: true,
+			wantKept:     "x[redacted]",
+		},
+		{
+			// The agent's startup path logs an error before it holds the token,
+			// so it passes "": nothing is scrubbed and the text is still bounded.
+			name:     "a caller with no token yet still gets the bound",
+			token:    "",
+			err:      errors.New("tailer: ship batch: " + testToken + strings.Repeat("z", 400)),
+			wantCut:  true,
+			wantKept: "tailer: ship batch: ",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SafeErrorText(tc.token, tc.err)
+			if tc.err == nil {
+				if got != "" {
+					t.Errorf("SafeErrorText(nil) = %q, want the empty string", got)
+				}
+				return
+			}
+			if len(got) > maxErrorCauseBytes+len("...") {
+				t.Errorf("SafeErrorText returned %d bytes, want at most %d", len(got), maxErrorCauseBytes+len("..."))
+			}
+			if tc.wantCut && !strings.HasSuffix(got, "...") {
+				t.Errorf("SafeErrorText did not mark the truncation: %q", got)
+			}
+			if !strings.Contains(got, tc.wantKept) {
+				t.Errorf("SafeErrorText = %q, want it to carry %q", got, tc.wantKept)
+			}
+			if tc.wantRedacted && strings.Contains(got, testToken[:8]) {
+				t.Errorf("a prefix of the agent token survived the rendering: %q", got)
+			}
+			if !tc.wantRedacted && !strings.Contains(got, testToken) {
+				t.Errorf("SafeErrorText redacted a token it was never given: %q", got)
 			}
 		})
 	}

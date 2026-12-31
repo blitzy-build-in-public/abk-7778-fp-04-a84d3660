@@ -2238,9 +2238,10 @@ func TestTransportFailureIsRetriedThroughBackoff(t *testing.T) {
 // TestTransportFailureRecordCarriesTheCause covers the record an undelivered
 // batch leaves behind: it names the cause as well as the source, the line count,
 // the attempt and the delay, so a refused dial, a TLS failure and a DNS failure
-// are distinguishable in the agent's log. The cause is bounded, and it carries
-// no credential — the agent token travels in the Authorization header, which no
-// error text repeats.
+// are distinguishable in the agent's log. The cause is bounded and scrubbed of
+// the agent token: a proxy that echoed the Authorization header is scrubbed out
+// of the outbound-derived text before the bound is applied, so the credential
+// cannot reach the record (AAP §0.14.1).
 func TestTransportFailureRecordCarriesTheCause(t *testing.T) {
 	const retryWarn = "tailer: log batch was not delivered; retrying"
 	maxCause := errorCauseBytes + len(truncationMarker)
@@ -2326,6 +2327,255 @@ func TestTransportFailureRecordCarriesTheCause(t *testing.T) {
 		if !strings.Contains(cause, "tls: handshake-failure-detail") {
 			t.Fatalf("the bounded cause does not carry the error text: %q", cause)
 		}
+	})
+}
+
+// straddleToken assembles a token shaped like the control plane's — 32 random
+// bytes rendered by token_urlsafe, around 43 characters — so a case can place a
+// credential across a bound. It is built from parts rather than written as one
+// literal, and its leading characters ("agent-token-") are distinctive enough
+// that finding them in a log is finding the credential.
+func straddleToken() string {
+	return "agent-" + "token-" + strings.Repeat("0123456789", 4)
+}
+
+// TestOutboundDerivedTextIsScrubbedOfTheToken covers the one class of secret a
+// transport error or a failing response can repeat: the agent token the tailer
+// itself sent in the Authorization header. A reverse proxy that echoes the
+// header, or a control-plane message that quotes it, puts the host's whole
+// identity into text the tailer logs, so the tailer applies the reporter's own
+// scrub (reporter.RedactToken) to every outbound-derived string. The scrub runs
+// before the bound: a cut applied first would truncate the token mid-value, so
+// it would no longer match the whole-token scrub and its leading characters
+// would survive in the record (AAP §0.14.1: agent logs are always safe to
+// paste).
+func TestOutboundDerivedTextIsScrubbedOfTheToken(t *testing.T) {
+	const (
+		retryWarn   = "tailer: log batch was not delivered; retrying"
+		ingestDebug = "tailer: log ingest response"
+		redacted    = "[redacted]"
+	)
+	maxCause := errorCauseBytes + len(truncationMarker)
+	maxMessage := errorMessageBytes + len(truncationMarker)
+
+	// assertScrubbed fails when any record the logger kept carries the token or
+	// its leading characters, which is what a bound applied before the scrub
+	// leaves behind in the record.
+	assertScrubbed := func(t *testing.T, logger *recordLogger, token string) {
+		t.Helper()
+		logged := logger.text()
+		for _, forbidden := range []string{token, token[:len(token)/2], token[:8]} {
+			if strings.Contains(logged, forbidden) {
+				t.Fatalf("the agent log carries the credential fragment %q:\n%s", forbidden, logged)
+			}
+		}
+	}
+
+	t.Run("transport_cause_carrying_the_token_is_scrubbed", func(t *testing.T) {
+		logger := newRecordLogger()
+		h := newHarness(t, func(o *Options) {
+			o.Logger = logger.logger()
+			o.HTTPClient = &http.Client{Transport: &scriptedTransport{
+				base:     o.HTTPClient.Transport,
+				failures: 1,
+				err:      errors.New("proxy echoed header: Authorization: Bearer " + testToken),
+			}}
+		})
+
+		src := testSource(t, t.TempDir())
+		writeCorpusLines(t, src.Path, 1, 1)
+		f := h.tailer.newFollower(src)
+
+		h.pollNow(f)
+
+		rec, ok := logger.find(slog.LevelWarn, retryWarn)
+		if !ok {
+			t.Fatalf("no warn record for an undelivered batch; kept %q", logger.messages())
+		}
+		cause, ok := rec.attr("error")
+		if !ok {
+			t.Fatalf("the retry warning carries no error attribute: %v", rec.attrs)
+		}
+		if !strings.Contains(cause, "Authorization: Bearer "+redacted) {
+			t.Fatalf("the retry warning's error attribute is %q, want the token replaced by %s", cause, redacted)
+		}
+		if len(cause) > maxCause {
+			t.Fatalf("the error attribute is %d bytes, want at most %d: %q", len(cause), maxCause, cause)
+		}
+		assertScrubbed(t, logger, testToken)
+	})
+
+	t.Run("transport_cause_token_across_the_bound_is_scrubbed", func(t *testing.T) {
+		token := straddleToken()
+		logger := newRecordLogger()
+		h := newHarness(t, func(o *Options) {
+			o.Logger = logger.logger()
+			o.Token = token
+		})
+
+		// http.Client renders the transport cause as `Post "<url>": <cause>`, so
+		// the cause is padded until the token begins where the replacement ends
+		// the 200-byte bound: a bound applied first would cut the token inside
+		// the credential and leave its leading characters in the record.
+		rendered := fmt.Sprintf("Post %q: ", h.tailer.logsURL)
+		pad := errorCauseBytes - len(redacted) - len(rendered)
+		if pad < 0 {
+			t.Fatalf("the rendered transport prefix is %d bytes, too long to place a token across the %d-byte bound",
+				len(rendered), errorCauseBytes)
+		}
+		h.tailer.client.Transport = &scriptedTransport{
+			base:     h.tailer.client.Transport,
+			failures: 1,
+			err:      errors.New(strings.Repeat("a", pad) + token + strings.Repeat("b", 64)),
+		}
+
+		src := testSource(t, t.TempDir())
+		writeCorpusLines(t, src.Path, 1, 1)
+		f := h.tailer.newFollower(src)
+
+		h.pollNow(f)
+
+		rec, ok := logger.find(slog.LevelWarn, retryWarn)
+		if !ok {
+			t.Fatalf("no warn record for an undelivered batch; kept %q", logger.messages())
+		}
+		cause, ok := rec.attr("error")
+		if !ok {
+			t.Fatalf("the retry warning carries no error attribute: %v", rec.attrs)
+		}
+		if !strings.Contains(cause, redacted) {
+			t.Fatalf("a token across the %d-byte bound produced %q, want it scrubbed to %s",
+				errorCauseBytes, cause, redacted)
+		}
+		if !strings.HasSuffix(cause, truncationMarker) {
+			t.Fatalf("the bounded cause does not end with the truncation marker: %q", cause)
+		}
+		if len(cause) > maxCause {
+			t.Fatalf("the error attribute is %d bytes, want at most %d: %q", len(cause), maxCause, cause)
+		}
+		assertScrubbed(t, logger, token)
+	})
+
+	t.Run("envelope_message_echoing_the_token_is_scrubbed", func(t *testing.T) {
+		const want = "Bearer " + redacted + " was rejected by the proxy"
+		envelope := `{"error":{"code":"bad_gateway","message":"Bearer ` + testToken +
+			` was rejected by the proxy"}}`
+
+		logger := newRecordLogger()
+		h := newHarness(t, func(o *Options) { o.Logger = logger.logger() })
+		h.rec.setErrorBody(envelope)
+		h.rec.setStatuses(http.StatusBadGateway, http.StatusAccepted)
+
+		src := testSource(t, t.TempDir())
+		writeCorpusLines(t, src.Path, 1, 1)
+		f := h.tailer.newFollower(src)
+
+		h.pollNow(f)
+
+		rec, ok := logger.find(slog.LevelDebug, ingestDebug)
+		if !ok {
+			t.Fatalf("no debug record for a failing response; kept %q", logger.messages())
+		}
+		if message, ok := rec.attr("message"); !ok || message != want {
+			t.Fatalf("the debug record names message %q (present=%v), want %q", message, ok, want)
+		}
+		assertScrubbed(t, logger, testToken)
+	})
+
+	t.Run("long_envelope_message_is_scrubbed_and_bounded", func(t *testing.T) {
+		message := "Bearer " + testToken + " " + strings.Repeat("rejected-batch-detail ", 20)
+		envelope := fmt.Sprintf(`{"error":{"code":"validation_error","message":%q}}`, message)
+
+		logger := newRecordLogger()
+		h := newHarness(t, func(o *Options) { o.Logger = logger.logger() })
+		h.rec.setErrorBody(envelope)
+		h.rec.setStatuses(http.StatusUnprocessableEntity, http.StatusAccepted)
+
+		src := testSource(t, t.TempDir())
+		writeCorpusLines(t, src.Path, 1, 1)
+		f := h.tailer.newFollower(src)
+
+		h.pollNow(f)
+
+		rec, ok := logger.find(slog.LevelDebug, ingestDebug)
+		if !ok {
+			t.Fatalf("no debug record for a failing response; kept %q", logger.messages())
+		}
+		got, ok := rec.attr("message")
+		if !ok {
+			t.Fatalf("the debug record carries no message attribute: %v", rec.attrs)
+		}
+		if !strings.HasPrefix(got, "Bearer "+redacted+" rejected-batch-detail") {
+			t.Fatalf("the debug record's message = %q, want the token scrubbed to %s", got, redacted)
+		}
+		if len(got) > maxMessage || !strings.HasSuffix(got, truncationMarker) {
+			t.Fatalf("the message attribute is %d bytes (:%q), want at most %d and the truncation marker",
+				len(got), got, maxMessage)
+		}
+		assertScrubbed(t, logger, testToken)
+	})
+
+	t.Run("envelope_message_token_across_the_bound_is_scrubbed", func(t *testing.T) {
+		token := straddleToken()
+		message := strings.Repeat("m", errorMessageBytes-len(redacted)) + token + strings.Repeat("z", 64)
+		envelope := fmt.Sprintf(`{"error":{"code":"validation_error","message":%q}}`, message)
+
+		logger := newRecordLogger()
+		h := newHarness(t, func(o *Options) {
+			o.Logger = logger.logger()
+			o.Token = token
+		})
+		h.rec.setErrorBody(envelope)
+		h.rec.setStatuses(http.StatusUnprocessableEntity, http.StatusAccepted)
+
+		src := testSource(t, t.TempDir())
+		writeCorpusLines(t, src.Path, 1, 1)
+		f := h.tailer.newFollower(src)
+
+		h.pollNow(f)
+
+		rec, ok := logger.find(slog.LevelDebug, ingestDebug)
+		if !ok {
+			t.Fatalf("no debug record for a failing response; kept %q", logger.messages())
+		}
+		got, ok := rec.attr("message")
+		if !ok {
+			t.Fatalf("the debug record carries no message attribute: %v", rec.attrs)
+		}
+		if !strings.Contains(got, redacted) {
+			t.Fatalf("a token across the %d-byte bound produced %q, want it scrubbed to %s",
+				errorMessageBytes, got, redacted)
+		}
+		if len(got) > maxMessage || !strings.HasSuffix(got, truncationMarker) {
+			t.Fatalf("the message attribute is %d bytes (:%q), want at most %d and the truncation marker",
+				len(got), got, maxMessage)
+		}
+		assertScrubbed(t, logger, token)
+	})
+
+	t.Run("envelope_code_carrying_the_token_is_scrubbed", func(t *testing.T) {
+		const want = redacted + "_rejected"
+		envelope := `{"error":{"code":"` + testToken + `_rejected","message":"bad batch"}}`
+
+		logger := newRecordLogger()
+		h := newHarness(t, func(o *Options) { o.Logger = logger.logger() })
+		h.rec.setErrorBody(envelope)
+		h.rec.setStatuses(http.StatusUnprocessableEntity, http.StatusAccepted)
+
+		src := testSource(t, t.TempDir())
+		writeCorpusLines(t, src.Path, 1, 1)
+		f := h.tailer.newFollower(src)
+
+		h.pollNow(f)
+
+		rec, ok := logger.find(slog.LevelDebug, ingestDebug)
+		if !ok {
+			t.Fatalf("no debug record for a failing response; kept %q", logger.messages())
+		}
+		if code, ok := rec.attr("code"); !ok || code != want {
+			t.Fatalf("the debug record names code %q (present=%v), want %q", code, ok, want)
+		}
+		assertScrubbed(t, logger, testToken)
 	})
 }
 
@@ -2722,13 +2972,25 @@ func TestResolveAllowedPathGuard(t *testing.T) {
 	if err := os.Symlink(loopA, loopB); err != nil {
 		t.Fatalf("symlink %s: %v", loopB, err)
 	}
-	if _, err := resolveAllowedPath(src, loopA); !errors.Is(err, errSourceNotAllowed) {
+	// The cause stays reachable beside the refusal, so a caller can tell a loop
+	// from a permission failure without parsing the message (AAP §0.14.1).
+	// filepath.EvalSymlinks reports a loop as a plain error rather than an errno
+	// ("EvalSymlinks: too many links"), so reachability is checked on the wrap
+	// chain the second %w verb makes: the refusal sentinel first, the
+	// EvalSymlinks cause second.
+	_, err = resolveAllowedPath(src, loopA)
+	if !errors.Is(err, errSourceNotAllowed) {
 		t.Fatalf("resolveAllowedPath for a symlink loop = %v, want errSourceNotAllowed", err)
 	}
+	multi, ok := err.(interface{ Unwrap() []error })
+	if !ok || len(multi.Unwrap()) != 2 || !strings.Contains(multi.Unwrap()[1].Error(), "EvalSymlinks: too many links") {
+		t.Fatalf("resolveAllowedPath for a symlink loop = %v, want errSourceNotAllowed wrapping the EvalSymlinks cause", err)
+	}
 
-	// A path through a regular file cannot be resolved either.
-	if _, err := resolveAllowedPath(src, filepath.Join(inside, "child.log")); !errors.Is(err, errSourceNotAllowed) {
-		t.Fatalf("resolveAllowedPath through a regular file = %v, want errSourceNotAllowed", err)
+	// A path through a regular file cannot be resolved either; EvalSymlinks
+	// answers ENOTDIR there, which stays reachable as an errno.
+	if _, err := resolveAllowedPath(src, filepath.Join(inside, "child.log")); !errors.Is(err, errSourceNotAllowed) || !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("resolveAllowedPath through a regular file = %v, want errSourceNotAllowed wrapping ENOTDIR", err)
 	}
 
 	// A root that is itself a symlink admits the paths it names.

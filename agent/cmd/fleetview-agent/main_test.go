@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -322,6 +325,170 @@ func TestLooseTokenModeStopsStartupBeforeAnyConnection(t *testing.T) {
 	}
 }
 
+// maxLoggedErrorBytes is the reporter's maxErrorCauseBytes bound plus the
+// ellipsis capText marks a cut text with: no error attribute the agent logs may
+// exceed it.
+const maxLoggedErrorBytes = 200 + len("...")
+
+// decodeJSONLogRecord parses one line of the agent's JSON log output. The
+// binary writes every record as JSON on stderr (docs/agent.md: "Logs are JSON
+// on stderr"), so a test reads a value out of a record by parsing it, and a
+// line that is not JSON fails the test that read it.
+func decodeJSONLogRecord(t *testing.T, line string) map[string]any {
+	t.Helper()
+	var record map[string]any
+	if err := json.Unmarshal([]byte(line), &record); err != nil {
+		t.Fatalf("stderr line is not a JSON log record: %v: %s", err, line)
+	}
+	return record
+}
+
+// TestStartupFailureLogsTheErrorBoundedAndRedacted drives the startup path that
+// used to print err.Error() raw: building the collaborators fails with a
+// filesystem message naming a state directory whose path holds the agent token,
+// and the ERROR record the agent logs must carry the reporter's redaction and
+// bound rather than the raw text (AAP §0.14.1: agent logs are always safe to
+// paste).
+func TestStartupFailureLogsTheErrorBoundedAndRedacted(t *testing.T) {
+	const token = "agent-token-must-not-leak"
+
+	dir := t.TempDir()
+	// The token is a component of the state directory's path, and the padding
+	// makes the filesystem message built from that path run well past the bound
+	// even after the token has been replaced, so the record proves the truncation
+	// as well as the scrubbing.
+	stateDir := filepath.Join(dir, token, strings.Repeat("padding-", 30), "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("create the state directory: %v", err)
+	}
+	// A regular file where the spool directory belongs makes reporter.New fail
+	// with a message naming the state directory's path — the startup failure the
+	// finding names. The state directory itself exists, so the effective
+	// configuration is simply absent and its reconciliation logs nothing.
+	if err := os.WriteFile(filepath.Join(stateDir, "spool"), []byte("not a directory\n"), 0o600); err != nil {
+		t.Fatalf("write the obstructing file: %v", err)
+	}
+
+	tokenPath := filepath.Join(dir, "agent.token")
+	if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	// WriteFile's mode is masked by the process umask, so set it explicitly:
+	// readToken refuses anything readable beyond its owner.
+	if err := os.Chmod(tokenPath, 0o600); err != nil {
+		t.Fatalf("chmod token: %v", err)
+	}
+
+	path := filepath.Join(dir, "agent.yaml")
+	body := "backend_url: http://127.0.0.1:1\n" +
+		"host_id: 01ARZ3NDEKTSV4RRFFQ69G5FAV\n" +
+		"state_dir: " + stateDir + "\n" +
+		"token_file: " + tokenPath + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"--config", path}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stderr: %s)", code, stderr.String())
+	}
+
+	out := stderr.String()
+	if strings.Contains(out, token) {
+		t.Fatalf("the agent token reached the agent's log: %s", out)
+	}
+	if strings.Contains(out, token[:16]) {
+		t.Fatalf("a prefix of the agent token reached the agent's log: %s", out)
+	}
+
+	var (
+		value string
+		found bool
+	)
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
+		}
+		record := decodeJSONLogRecord(t, line)
+		if record["msg"] != "the agent could not be started" {
+			continue
+		}
+		attr, ok := record["error"].(string)
+		if !ok {
+			t.Fatalf("the startup failure record carries no error attribute: %s", line)
+		}
+		value, found = attr, true
+	}
+	if !found {
+		t.Fatalf("no record reported the startup failure: %s", out)
+	}
+	if len(value) > maxLoggedErrorBytes {
+		t.Errorf("the logged error attribute is %d bytes, want at most %d: %q", len(value), maxLoggedErrorBytes, value)
+	}
+	if !strings.HasSuffix(value, "...") {
+		t.Errorf("the logged error attribute was not marked as truncated: %q", value)
+	}
+	if !strings.Contains(value, "[redacted]") {
+		t.Errorf("the token in the logged error attribute was not redacted: %q", value)
+	}
+}
+
+// TestConfigurationLoadFailureLogsTheErrorBounded covers the sites that run
+// before the token is read: there is no credential to scrub yet, but the text a
+// broken configuration file echoes — here a long value the file supplied — is
+// still bounded rather than printed whole (AAP §0.14.1: agent logs are always
+// safe to paste).
+func TestConfigurationLoadFailureLogsTheErrorBounded(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.yaml")
+	// A relative token_file is refused, and the refusal quotes the value the
+	// file supplied, so the raw error text runs past the bound.
+	longValue := strings.Repeat("x", 300)
+	body := "backend_url: http://127.0.0.1:8000\n" +
+		"host_id: 01ARZ3NDEKTSV4RRFFQ69G5FAV\n" +
+		"token_file: " + longValue + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"--config", path}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stderr: %s)", code, stderr.String())
+	}
+
+	out := stderr.String()
+	var (
+		value string
+		found bool
+	)
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
+		}
+		record := decodeJSONLogRecord(t, line)
+		if record["msg"] != "the agent configuration could not be loaded" {
+			continue
+		}
+		attr, ok := record["error"].(string)
+		if !ok {
+			t.Fatalf("the configuration failure record carries no error attribute: %s", line)
+		}
+		value, found = attr, true
+	}
+	if !found {
+		t.Fatalf("no record reported the configuration failure: %s", out)
+	}
+	if len(value) > maxLoggedErrorBytes {
+		t.Errorf("the logged error attribute is %d bytes, want at most %d: %q", len(value), maxLoggedErrorBytes, value)
+	}
+	if !strings.HasSuffix(value, "...") {
+		t.Errorf("the logged error attribute was not marked as truncated: %q", value)
+	}
+	if strings.Contains(value, longValue) {
+		t.Errorf("the configuration value was logged whole: %q", value)
+	}
+}
+
 // TestRunningLoopsNamesWhatHeldTheProcessOpen pins the names the drain timeout
 // line carries, so a shutdown that outlived its deadline says which loop was
 // still executing rather than only that something was.
@@ -402,12 +569,7 @@ func TestDropProcessesRemovesTheNamedOnes(t *testing.T) {
 // message naming the full path, credential included, several hundred bytes long
 // (AAP §0.14.1: agent logs are always safe to paste).
 func TestSendReportLogsTheReportErrorBoundedAndRedacted(t *testing.T) {
-	const (
-		token = "agent-token-must-not-leak"
-		// The reporter's maxErrorCauseBytes bound, plus the ellipsis capText
-		// marks a cut text with: the attribute the agent logs may not exceed it.
-		maxLoggedErrorBytes = 200 + len("...")
-	)
+	const token = "agent-token-must-not-leak"
 
 	// A closed loopback port stands in for the control plane, so no report can
 	// be delivered and the spool append is the call that fails below.
@@ -495,6 +657,119 @@ func TestSendReportLogsTheReportErrorBoundedAndRedacted(t *testing.T) {
 	}
 }
 
+// newReportTestAgent assembles the agent sendReport needs against backendURL:
+// a reporter and a collector over a fresh writable state directory, and the
+// text log their records are written to so a test can count them.
+func newReportTestAgent(t *testing.T, backendURL, token string) (*agent, *bytes.Buffer) {
+	t.Helper()
+	cfg := &config.Config{
+		BackendURL:    backendURL,
+		HostID:        "01JQ8Z6T9K4M2X5V7B1C3D5E7F",
+		StateDir:      filepath.Join(t.TempDir(), "state"),
+		SpoolMaxBytes: config.DefaultSpoolMaxBytes,
+	}
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	rep, err := reporter.New(cfg, reporter.Options{Token: token, AgentVersion: version, Logger: logger})
+	if err != nil {
+		t.Fatalf("reporter.New: %v", err)
+	}
+	t.Cleanup(func() { _ = rep.Close() })
+
+	col, err := collector.New(cfg, collector.Deps{})
+	if err != nil {
+		t.Fatalf("collector.New: %v", err)
+	}
+	return &agent{logger: logger, reporter: rep, collector: col}, &logs
+}
+
+// countLogRecords counts the non-empty text log lines recorded at level that
+// contain text, so a test can assert how many records one event earned there.
+func countLogRecords(out, level, text string) int {
+	n := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "level="+level) && strings.Contains(line, text) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestSendReportLogsAnUnreachableOutcomeOnce pins the delivery outcome to one
+// record: the reporter logs the unreachable-and-spooled outcome itself, and
+// sendReport no longer logs a second record for the same cycle.
+func TestSendReportLogsAnUnreachableOutcomeOnce(t *testing.T) {
+	const token = "agent-token-must-not-leak"
+
+	// A closed loopback port stands in for a control plane that is down, so the
+	// report cannot be delivered and is spooled.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen on a loopback port: %v", err)
+	}
+	backendURL := "http://" + ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close the listener: %v", err)
+	}
+
+	a, logs := newReportTestAgent(t, backendURL, token)
+	a.sendReport(context.Background(), time.Now(), 30*time.Second)
+
+	out := logs.String()
+	if strings.Contains(out, token) {
+		t.Fatalf("the agent token reached the agent's log: %s", out)
+	}
+	const reporterRecord = "reporter: the control plane could not be reached and the report was spooled"
+	if got := countLogRecords(out, "WARN", reporterRecord); got != 1 {
+		t.Errorf("WARN records reporting the unreachable, spooled outcome = %d, want exactly 1: %s", got, out)
+	}
+	if got := strings.Count(out, "the report was spooled for a later attempt"); got != 0 {
+		t.Errorf("sendReport logged the spooled outcome %d time(s) of its own, want none: %s", got, out)
+	}
+	if got := countLogRecords(out, "ERROR", ""); got != 0 {
+		t.Errorf("ERROR records for a spooled report = %d, want none: %s", got, out)
+	}
+}
+
+// TestSendReportLogsARefusedCredentialOnce pins the auth-failure outcome to one
+// record: the reporter logs the refused token itself, and sendReport no longer
+// logs a second ERROR for the same cycle.
+func TestSendReportLogsARefusedCredentialOnce(t *testing.T) {
+	const token = "agent-token-must-not-leak"
+
+	// The control plane answering a report POST with the 401 an unknown agent
+	// token earns.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":"unauthorized","message":"unknown agent token"}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	a, logs := newReportTestAgent(t, srv.URL, token)
+	a.sendReport(context.Background(), time.Now(), 30*time.Second)
+
+	out := logs.String()
+	if strings.Contains(out, token) {
+		t.Fatalf("the agent token reached the agent's log: %s", out)
+	}
+	if got := countLogRecords(out, "ERROR", "the agent token was rejected"); got != 1 {
+		t.Errorf("ERROR records reporting the refused credential = %d, want exactly 1: %s", got, out)
+	}
+	if got := strings.Count(out, "the control plane refused this host's agent token"); got != 0 {
+		t.Errorf("sendReport logged the refused credential %d time(s) of its own, want none: %s", got, out)
+	}
+	if got := countLogRecords(out, "ERROR", ""); got != 1 {
+		t.Errorf("ERROR records for one refused report = %d, want exactly 1: %s", got, out)
+	}
+}
+
 func TestJitterStaysInsideTheBound(t *testing.T) {
 	for _, interval := range []time.Duration{30 * time.Second, 8 * time.Second, 2 * time.Second, 100 * time.Millisecond, time.Second} {
 		limit := reportJitterFor(interval)
@@ -532,5 +807,99 @@ func TestIntervalSecondsIsWholeAndClamped(t *testing.T) {
 		if got := intervalSeconds(tc.used); got != tc.want {
 			t.Errorf("intervalSeconds(%s) = %d, want %d", tc.used, got, tc.want)
 		}
+	}
+}
+
+// TestEffectiveConfigReconciliationScrubsTheTokenFromItsRecords covers the two
+// WARN records the reconciliation of the persisted effective configuration can
+// write. The records name the effective file under state_dir, and a state
+// directory's path can carry the agent token, so both the path attribute and
+// the error attribute take the token scrub — which is why reconciliation runs
+// only after readToken (AAP §0.14.1: agent logs are always safe to paste).
+func TestEffectiveConfigReconciliationScrubsTheTokenFromItsRecords(t *testing.T) {
+	const token = "agent-token-must-not-leak"
+
+	cases := []struct {
+		name string
+		// content is what the persisted effective file holds.
+		content string
+		// wantMsg is the record the reconciliation owes for that content.
+		wantMsg string
+		// errorNamesPath is true when the error text itself quotes the file's
+		// path, so the error attribute must be redacted as well as the path one.
+		errorNamesPath bool
+	}{
+		{
+			// A corrupt file fails the decode, whose message names the path.
+			name:           "an unreadable effective configuration",
+			content:        "not json at all\n",
+			wantMsg:        "ignoring an unreadable effective configuration",
+			errorNamesPath: true,
+		},
+		{
+			// A valid payload naming a log source the local file never granted
+			// is refused by ApplyManaged; the refusal names the source, and the
+			// record's path attribute still names the file under state_dir.
+			name: "an effective configuration this agent no longer accepts",
+			content: `{"log_sources":[{"id":"9","path":"/var/log/pushed.log",` +
+				`"allowed_roots":["/var/log"]}]}`,
+			wantMsg: "ignoring an effective configuration this agent no longer accepts",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stateDir := filepath.Join(dir, token, "state")
+			if err := os.MkdirAll(stateDir, 0o700); err != nil {
+				t.Fatalf("create the state directory: %v", err)
+			}
+			effective := filepath.Join(stateDir, config.EffectiveConfigFileName)
+			if err := os.WriteFile(effective, []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write the effective configuration: %v", err)
+			}
+
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			cfg := &config.Config{StateDir: stateDir}
+			if got := adoptEffectiveConfig(cfg, token, logger); got != cfg {
+				t.Errorf("adoptEffectiveConfig adopted a configuration it should have ignored")
+			}
+
+			out := logs.String()
+			if strings.Contains(out, token) {
+				t.Fatalf("the agent token reached the agent's log: %s", out)
+			}
+			if strings.Contains(out, token[:16]) {
+				t.Fatalf("a prefix of the agent token reached the agent's log: %s", out)
+			}
+
+			var record map[string]any
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				if line == "" {
+					continue
+				}
+				parsed := decodeJSONLogRecord(t, line)
+				if parsed["msg"] == tc.wantMsg {
+					record = parsed
+				}
+			}
+			if record == nil {
+				t.Fatalf("no %q record was logged: %s", tc.wantMsg, out)
+			}
+			attrs := []string{"path"}
+			if tc.errorNamesPath {
+				attrs = append(attrs, "error")
+			}
+			for _, attr := range attrs {
+				value, ok := record[attr].(string)
+				if !ok {
+					t.Fatalf("the record carries no %s attribute: %v", attr, record)
+				}
+				if !strings.Contains(value, "[redacted]") {
+					t.Errorf("the %s attribute was not redacted: %q", attr, value)
+				}
+			}
+		})
 	}
 }

@@ -321,7 +321,7 @@ func New(cfg *config.Config, opts Options) (*Reporter, error) {
 		return nil, fmt.Errorf("reporter: state directory %s is not a directory", cfg.StateDir)
 	}
 
-	spool, err := OpenSpool(filepath.Join(cfg.StateDir, spoolDirName), cfg.SpoolMaxBytes)
+	spool, err := OpenSpool(filepath.Join(cfg.StateDir, spoolDirName), cfg.SpoolMaxBytes, opts.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("reporter: open the spool in %s: %w", cfg.StateDir, err)
 	}
@@ -443,7 +443,7 @@ func (r *Reporter) nextSequence() (int64, error) {
 	if err := r.persistSequence(next); err != nil {
 		r.log().Error("reporter: the report sequence could not be persisted; the report was not sent",
 			"sequence", next,
-			"error", r.redact(capText(err.Error(), maxErrorCauseBytes)),
+			"error", r.redactedText(err.Error(), maxErrorCauseBytes),
 		)
 		return 0, err
 	}
@@ -489,7 +489,7 @@ func (r *Reporter) persistSequence(sequence int64) error {
 	}
 	if err := spoolFS.rename(temp, r.sequencePath); err != nil {
 		if rerr := spoolFS.remove(temp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return fmt.Errorf("reporter: replace sequence file %s: %w (the temporary file could not be removed: %v)",
+			return fmt.Errorf("reporter: replace sequence file %s: %w (the temporary file could not be removed: %w)",
 				r.sequencePath, err, rerr)
 		}
 		return fmt.Errorf("reporter: replace sequence file %s: %w", r.sequencePath, err)
@@ -646,7 +646,7 @@ func (r *Reporter) conclude(sequence, dropped int64, body []byte, attempt attemp
 			if err := r.spool.AckDropped(dropped); err != nil {
 				r.log().Warn("reporter: the accepted report's spool drop count could not be recorded",
 					"sequence", sequence,
-					"error", r.redact(capText(err.Error(), maxErrorCauseBytes)),
+					"error", r.redactedText(err.Error(), maxErrorCauseBytes),
 				)
 			}
 		}
@@ -662,7 +662,7 @@ func (r *Reporter) conclude(sequence, dropped int64, body []byte, attempt attemp
 		if err := r.spool.Append(body); err != nil {
 			r.log().Error("reporter: the report could not be delivered or spooled",
 				"sequence", sequence, "outcome", string(attempt.outcome),
-				"error", r.redact(capText(err.Error(), maxErrorCauseBytes)))
+				"error", r.redactedText(err.Error(), maxErrorCauseBytes))
 			return Result{}, fmt.Errorf("reporter: spool report sequence %d: %w", sequence, err)
 		}
 		result.Spooled = true
@@ -695,7 +695,7 @@ func (r *Reporter) spoolLiveAfterFlushFailure(body []byte, sequence, dropped int
 		if err := r.spool.Append(body); err != nil {
 			r.log().Error("reporter: the report could not be spooled behind the backlog",
 				"sequence", sequence,
-				"error", r.redact(capText(err.Error(), maxErrorCauseBytes)))
+				"error", r.redactedText(err.Error(), maxErrorCauseBytes))
 			return Result{}, fmt.Errorf("reporter: spool report sequence %d: %w", sequence, err)
 		}
 		result.Spooled = true
@@ -786,7 +786,7 @@ func (r *Reporter) flushLocked(ctx context.Context) (flushCycle, error) {
 				if derr := r.spool.AckDropped(carried); derr != nil {
 					r.log().Warn("reporter: the accepted spooled report's spool drop count could not be recorded",
 						"sequence", sequence,
-						"error", r.redact(capText(derr.Error(), maxErrorCauseBytes)),
+						"error", r.redactedText(derr.Error(), maxErrorCauseBytes),
 					)
 				}
 			}
@@ -960,7 +960,7 @@ func (r *Reporter) post(ctx context.Context, body []byte) attempt {
 			outcome:  OutcomeUnreachable,
 			attempts: 1,
 			latency:  time.Since(started),
-			cause:    r.redact(capText(err.Error(), maxErrorCauseBytes)),
+			cause:    r.redactedText(err.Error(), maxErrorCauseBytes),
 		}
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -986,7 +986,7 @@ func (r *Reporter) post(ctx context.Context, body []byte) attempt {
 		// unreachable rather than accepted: spooling a report that may already
 		// have been ingested costs one duplicate the control plane skips, while
 		// accepting one that was not leaves a gap in the host's charts.
-		got.cause = r.redact(capText(rerr.Error(), maxErrorCauseBytes))
+		got.cause = r.redactedText(rerr.Error(), maxErrorCauseBytes)
 		got.outcome = classifyBodyless(resp.StatusCode)
 		r.fillEnvelope(&got, preview)
 		return got
@@ -1040,8 +1040,8 @@ func (r *Reporter) classifyAccept(got *attempt, body []byte) {
 	if hasJSONValue(wire.Error) {
 		got.outcome = OutcomePartial
 		code, message := decodeErrorValue(wire.Error)
-		got.code = r.redact(capText(code, maxErrorCodeBytes))
-		got.message = r.redact(capText(message, maxErrorMessageBytes))
+		got.code = r.redactedText(code, maxErrorCodeBytes)
+		got.message = r.redactedText(message, maxErrorMessageBytes)
 		return
 	}
 	switch {
@@ -1081,8 +1081,8 @@ func (r *Reporter) fillEnvelope(got *attempt, body []byte) {
 	if envelope.Error.Code == "" && envelope.Error.Message == "" {
 		return
 	}
-	got.code = r.redact(capText(envelope.Error.Code, maxErrorCodeBytes))
-	got.message = r.redact(capText(envelope.Error.Message, maxErrorMessageBytes))
+	got.code = r.redactedText(envelope.Error.Code, maxErrorCodeBytes)
+	got.message = r.redactedText(envelope.Error.Message, maxErrorMessageBytes)
 }
 
 // classifyBodyless decides how a response whose body never arrived counts.
@@ -1291,15 +1291,47 @@ func (r *Reporter) log() *slog.Logger {
 	return slog.Default()
 }
 
+// RedactToken removes the agent token from text that came from outside this
+// package, so a control-plane message or a proxy's error page that echoed a
+// header can never put the credential into the agent's log or into a returned
+// error (AAP §0.14.1: agent logs are always safe to paste).
+//
+// It is the one token-scrubbing rule the agent's packages share: the reporter
+// applies it to every response-derived string it logs, and internal/tailer
+// applies the same call to the text it logs from its own outbound requests, so
+// neither a control-plane message nor a proxy's error page can put the
+// credential into the agent's log whichever package writes the record. An empty
+// token scrubs nothing, because there is no secret to look for, and text that
+// does not carry the token is returned unchanged.
+func RedactToken(token, text string) string {
+	if token == "" || !strings.Contains(text, token) {
+		return text
+	}
+	return strings.ReplaceAll(text, token, "[redacted]")
+}
+
 // redact removes the agent token from text that came from outside this package,
 // so a control-plane message or a proxy's error page that echoed a header can
 // never put the credential into the agent's log or into a returned error
-// (AAP §0.14.1: agent logs are always safe to paste).
+// (AAP §0.14.1: agent logs are always safe to paste). The rule itself is
+// RedactToken, which internal/tailer applies to its own outbound-derived text,
+// so both packages scrub the credential the same way.
 func (r *Reporter) redact(text string) string {
-	if r.token == "" || !strings.Contains(text, r.token) {
-		return text
-	}
-	return strings.ReplaceAll(text, r.token, "[redacted]")
+	return RedactToken(r.token, text)
+}
+
+// redactedText removes the agent token from text and then bounds it to limit
+// bytes: the one rendering every response-derived string takes on its way into
+// a log record or into a returned error's fields.
+//
+// The redaction runs first and the bound is applied last. A credential sitting
+// across the cut would otherwise survive as a prefix of itself — cutting the
+// text to limit bytes truncates the token mid-value, so it is no longer a
+// whole-token match for RedactToken — and a prefix of a 32-byte token is still
+// a secret. The bound is applied last, so the result stays inside the limit even
+// when the replacement lengthens the text.
+func (r *Reporter) redactedText(text string, limit int) string {
+	return capText(r.redact(text), limit)
 }
 
 // SafeError renders err for an agent log line: with the agent token removed
@@ -1317,19 +1349,40 @@ func (r *Reporter) redact(text string) string {
 // so it still bounds the text rather than panicking, the way clock and log fall
 // back to their defaults.
 //
-// The token is scrubbed before the text is bounded, and the bound is applied
-// last: a credential sitting across the cut would otherwise survive as a prefix
-// of itself, because a cut token is no longer a match for redact — and a prefix
-// of a 32-byte token is still a secret. Bounding the redacted text keeps the
-// result inside maxErrorCauseBytes even when a replacement lengthens it.
+// The rendering itself is SafeErrorText, which scrubs the token before the text
+// is bounded, and the bound is applied last: a credential sitting across the cut
+// would otherwise survive as a prefix of itself, because a cut token is no
+// longer a match for RedactToken — and a prefix of a 32-byte token is still a
+// secret. Bounding the redacted text keeps the result inside maxErrorCauseBytes
+// even when a replacement lengthens it.
 func (r *Reporter) SafeError(err error) string {
+	if r == nil {
+		return SafeErrorText("", err)
+	}
+	return SafeErrorText(r.token, err)
+}
+
+// SafeErrorText renders err for an agent log line: with the agent token removed
+// and the text bounded to maxErrorCauseBytes, which is the bound and the
+// redaction the reporter's own ERROR records apply to the error text they log.
+//
+// It is the rendering every agent error log attribute takes, so an error that
+// names a path under the state directory or repeats text from outside the agent
+// reaches stderr neither in the clear nor unbounded (AAP §0.14.1: agent logs are
+// always safe to paste). A nil error renders as the empty string.
+//
+// The token is scrubbed before the text is bounded, for the same reason
+// redactedText orders it that way: a credential sitting across the cut would
+// otherwise survive as a prefix of itself, because a cut token is no longer a
+// match for RedactToken — and a prefix of a 32-byte token is still a secret.
+// Bounding the redacted text keeps the result inside maxErrorCauseBytes even
+// when a replacement lengthens it. A caller that has no token yet passes "": it
+// then scrubs nothing and still gets the bound.
+func SafeErrorText(token string, err error) string {
 	if err == nil {
 		return ""
 	}
-	if r == nil {
-		return capText(err.Error(), maxErrorCauseBytes)
-	}
-	return capText(r.redact(err.Error()), maxErrorCauseBytes)
+	return capText(RedactToken(token, err.Error()), maxErrorCauseBytes)
 }
 
 // capText bounds text that came from outside the agent. The cut lands on a rune

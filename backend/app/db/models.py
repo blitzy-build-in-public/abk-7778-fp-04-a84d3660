@@ -713,6 +713,20 @@ class AlertEvent(Base):
     __table_args__ = (
         # The timeline is ordered on created_at.
         sa.Index("ix_alert_events_created_at", "created_at"),
+        # The incident count of the SLA report (app.services.sla) asks, for each alert
+        # instance overlapping its window, whether that instance ever fired: the probe
+        # reads the instance's events by instance_id, and the row is the index it is
+        # answered from rather than a scan of the 400-day event history (plan 0.4.6).
+        # It is also the index PostgreSQL's referential trigger needs to delete this
+        # table's rows when the hourly retention worker removes their parent
+        # ``alert_instances`` row (plan 0.7.4): ``ON DELETE CASCADE`` runs one
+        # ``DELETE ... WHERE instance_id = $1`` per deleted parent row, so a 10,000-row
+        # batch would otherwise sequential-scan the retained history 10,000 times.
+        sa.Index("ix_alert_events_instance_id", "instance_id"),
+        # Every firing check filters on the type of a transition (``firing``,
+        # ``alert_acknowledged``, ``alert_resolved``); this is the column a reader of one
+        # transition type leads with.
+        sa.Index("ix_alert_events_event_type", "event_type"),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)
@@ -778,6 +792,12 @@ class NotificationDelivery(Base):
         # The 30-day retention batch delete (plan 0.4.4) filters sent_at < cutoff; a NULL
         # sent_at is never deleted by the window and is simply absent from the index.
         sa.Index("ix_notification_deliveries_sent_at", "sent_at"),
+        # Deleting an expired ``alert_instances`` row cascades here (plan 0.4.4): the
+        # hourly retention worker deletes those parents in 10,000-row batches and
+        # PostgreSQL's ``ON DELETE CASCADE`` trigger runs one
+        # ``DELETE ... WHERE instance_id = $1`` per deleted parent row, so without this
+        # index one batch is 10,000 sequential scans of the delivery audit log.
+        sa.Index("ix_notification_deliveries_instance_id", "instance_id"),
     )
 
     id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(), primary_key=True)

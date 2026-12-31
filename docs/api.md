@@ -9,16 +9,18 @@ response shape of each.
 response body can carry a field they do not declare. The dashboard consumes them through
 the typed contract in `frontend/src/api/types.ts`, and the persistence layer is
 `backend/app/db/models.py`. Where the three agree, this document states the shape once;
-where the plan's literal response list names fewer members than the implementation
-carries, the member is kept and recorded in
-[Additive contract members](#additive-contract-members), so the specification, the
-pydantic contract and the dashboard type state the same shape.
+each member whose value comes from somewhere other than the returned row's own columns —
+joined from another table, computed at read time or echoed from the request — or whose
+column carries a rule a reader needs beside the type is recorded, with its provenance, in
+[Member provenance](#member-provenance), so this reference, the pydantic contract and the
+dashboard type state the same shape.
 
 **Request shapes** are stated as fixed: a dashboard request model is closed
 (`extra="forbid"`), so a field this document does not name is rejected rather than
-ignored. The two additive request members (`request_id` on deploy and rollback) are
-recorded in the same section. Agent ingest models are the exception: they ignore unknown
-keys so a newer agent cannot break an older control plane.
+ignored. The two request members that serve only as idempotency keys (`request_id` on
+deploy and rollback) are recorded in the same section. Agent ingest models are the
+exception: they ignore unknown keys so a newer agent cannot break an older control
+plane.
 
 ## Conventions
 
@@ -208,7 +210,7 @@ the server may send as `null`.
 | `email` | string | Validated account address, echoed verbatim (trimmed, never case-normalised); a reserved-domain address such as `admin@fleetview.local` is accepted because the seed writes the configured bootstrap address into the row |
 | `role` | `admin` \| `operator` \| `viewer` | The single role vocabulary (`app.schemas.users.Role`) |
 | `is_active` | boolean | A deactivated account cannot authenticate |
-| `created_at` | `UtcDatetime` | Additive to the plan's literal user list — see [Additive contract members](#additive-contract-members) |
+| `created_at` | `UtcDatetime` | `users.created_at` in `backend/app/db/models.py` — see [Member provenance](#member-provenance) |
 | `last_login_at` | `UtcDatetime \| null` | `null` until the account's first successful login |
 
 `UserCreate` is `{email, role, password}` with `password` 12–256 characters;
@@ -233,12 +235,12 @@ pagination, so the ceiling bounds what one request reads.
 | `last_report_at` | `UtcDatetime \| null` | Backend **receipt** time of the latest accepted report |
 | `report_interval_seconds` | integer | The interval the agent reported it actually used; default 30 |
 | `clock_offset_ms` | integer \| null | Host clock offset; an offset beyond 60 s drives the `clock_skew` warning at read time |
-| `agent_version` | string \| null | Additive to the plan's literal fleet-list shape — see [Additive contract members](#additive-contract-members) |
-| `token_last_four` | string \| null | Additive to the plan's literal fleet-list shape: the stored `host_tokens.last_four`, never the digest — see [Additive contract members](#additive-contract-members) |
-| `token_created_at` | `UtcDatetime \| null` | Additive to the plan's literal fleet-list shape: `host_tokens.created_at`, `null` when the host has no token row — see [Additive contract members](#additive-contract-members) |
-| `token_revoked_at` | `UtcDatetime \| null` | Additive to the plan's literal fleet-list shape: `host_tokens.revoked_at`, `null` while the token is live — see [Additive contract members](#additive-contract-members) |
+| `agent_version` | string \| null | `hosts.agent_version`, reported in every agent report (`backend/app/schemas/agent.py`) — see [Member provenance](#member-provenance) |
+| `token_last_four` | string \| null | The stored `host_tokens.last_four`, never the digest — see [Member provenance](#member-provenance) |
+| `token_created_at` | `UtcDatetime \| null` | `host_tokens.created_at`, `null` when the host has no token row — see [Member provenance](#member-provenance) |
+| `token_revoked_at` | `UtcDatetime \| null` | `host_tokens.revoked_at`, `null` while the token is live — see [Member provenance](#member-provenance) |
 | `open_alerts` | integer | Alert instances for the host in a state other than `resolved` |
-| `labels` | `Record<string, string>` | Additive to the plan's literal fleet-list shape, read from `host_labels` — see [Additive contract members](#additive-contract-members) |
+| `labels` | `Record<string, string>` | Read from `host_labels` (`backend/app/db/models.py`) — see [Member provenance](#member-provenance) |
 
 `GET /api/v1/hosts?label=` filters on `host_labels` and `?status=` on `hosts.status`, so
 the list, the filter and the host scope selector read one value.
@@ -273,32 +275,33 @@ accepted again once the host is re-enabled.
 | `influx` | `HealthComponent` | Time-series reachability; `ok=false` with `detail="storage_unavailable"` when the store is unreachable or a bucket or rollup task could not be ensured |
 | `agent_channels` | `HealthComponent` | Control-channel registry; `detail` may carry a count such as `"3 connected"` |
 | `workers` | `WorkersHealth` | The background jobs — see below |
-| `static_bundle` | `HealthComponent` | Additive to the plan's literal health shape — see [Additive contract members](#additive-contract-members) |
+| `static_bundle` | `HealthComponent` | Whether the built dashboard bundle was found at the path the backend serves it from (`backend/app/static_bundle.py`) — see [Member provenance](#member-provenance) |
 
 `WorkersHealth` (`app.schemas.system.WorkersHealth`; TS
 `HealthComponent & { jobs: WorkerStatus[] }`) is a `HealthComponent` whose `ok` is `false`
-whenever any job's `last_error` is set, plus `jobs: WorkerStatus[]` — additive to the
-plan's literal shape, see [Additive contract members](#additive-contract-members). Each
-`WorkerStatus` is `{job, last_run_at, last_error}`: `job` is the job name — the eight
-scheduled loops `liveness`, `evaluation`, `topology`, `log_partitions`, `retention`,
-`influx_tasks`, `agent_channels`, `housekeeping`, the two ingest stages
-`ingest_evaluation` and `ingest_discovery` that run inside each accepted report rather
-than on a tick, and `notifications` for the continuous notification dispatcher that
-`app.workers.scheduler.status()` publishes beside them from
-`app.services.notifications.health()`. For a loop, `last_run_at` is its last successful
-tick and `last_error` its last failure text with credentials already redacted. For an
+whenever any job's `last_error` is set, plus `jobs: WorkerStatus[]` — see
+[Member provenance](#member-provenance). Each `WorkerStatus` is `{job, last_run_at,
+last_error}`: `job` is the job name — the eight scheduled loops `liveness`, `evaluation`,
+`topology`, `log_partitions`, `retention`, `influx_tasks`, `agent_channels`,
+`housekeeping`, the two ingest stages `ingest_evaluation` and `ingest_discovery` that run
+inside each accepted report rather than on a tick, and `notifications` for the
+continuous notification dispatcher that `app.workers.scheduler.status()` publishes
+beside them from `app.services.notifications.health()`. For a loop, `last_run_at` is its
+last successful tick and `last_error` its last failure text with credentials already
+redacted. For an
 ingest stage, `last_run_at` is the last report that stage completed and `last_error` is
 the redacted, 300-character-bounded text of its last savepoint failure, published for
 three minutes after that failure and `null` once that window has passed — a failure
-inside either savepoint is swallowed so the report is still accepted (§0.4.6), so this
-entry beside the `ingest_<stage>` `job_runs` row and the log's `ERROR` record is how the
-failure becomes visible (§0.14.2). For `notifications`, which is a queue consumer with no
+inside either savepoint is swallowed so the report is still accepted
+(`backend/app/services/ingest.py`), so this entry beside the `ingest_<stage>` `job_runs`
+row and the log's `ERROR` record is how the failure becomes visible in
+`GET /api/v1/system/health`. For `notifications`, which is a queue consumer with no
 tick, `last_run_at` is the dispatcher's most recent failure time (`null` until the first
 failure) and `last_error` is the report's `detail` sentence whenever the report is not
 `ok` — it names an enabled channel with no running worker, an open circuit breaker and a
 failed delivery — so a dispatcher failure turns `workers.ok` `false` with
-`failing jobs: notifications` in `detail` (§0.14.2). `name` is accepted as a validation
-alias for `job`; the wire always carries `job`.
+`failing jobs: notifications` in `detail`. `name` is accepted as a validation alias for
+`job`; the wire always carries `job`.
 
 `GET /api/v1/settings/channels` answers `ChannelStatus`
 (`app.schemas.system.ChannelStatus`; TS `ChannelStatus`):
@@ -326,9 +329,9 @@ TS `MetricResponse`):
 - `series[].field` is the InfluxDB `_field` the series carries (`usage_idle` of cpu,
   `used_percent` of mem, …). Records are grouped per field as well as per tag tuple, so
   this is the member that tells one cpu field from another under the one `cpu=cpu-total`
-  tag: a cpu read answers up to five series, one per field. It is additive to the plan's
-  literal `{tag, points}` series shape — see
-  [Additive contract members](#additive-contract-members).
+  tag: a cpu read answers up to five series, one per field. `MetricSeries` in
+  `backend/app/schemas/metrics.py` declares it beside `tag` and `points` — see
+  [Member provenance](#member-provenance).
 - `series[].tag` holds only the family's own InfluxDB tag columns: `cpu=cpu-total` on
   cpu, `device`/`path`/`fstype` on disk, `interface` on net; memory is one whole-host
   series with `{}`. `host_id` is left out because the read is already scoped to one host
@@ -362,10 +365,12 @@ failure). There is no `status` frame type and no `message` member: a failure's t
 its `error`. Every member but `type` may arrive omitted or `null`.
 
 The pull's validation boundary is split between the two processes. Its `reference` must
-match the grammar of §0.4.3: a malformed reference is refused with `validation_error`
-and the action is audited `denied` before any frame is sent. The registry allowlist is
-not a control-plane setting: it is the host's `docker.registry_allowlist` in the agent's
-own configuration (§0.4.2), default `docker.io` and widened per host by an
+match the image-reference grammar in `backend/app/security/allowlist.py`
+(`IMAGE_REFERENCE_RE`, `validate_image_reference`): a malformed reference is refused
+with `validation_error` and the action is audited `denied` before any frame is sent. The
+registry allowlist is not a control-plane setting: it is the host's
+`docker.registry_allowlist` in the agent's own configuration
+(`agent/internal/config/config.go`), default `docker.io` and widened per host by an
 administrator, so the agent enforces it before any daemon call. A refusal there reaches
 the browser as the stream's terminal `{type: "error", error}` frame carrying the agent's
 stable code (for example `invalid_reference`), and the pull's `host_actions` row is
@@ -417,7 +422,7 @@ discarded lines under backpressure — the same "N lines dropped" count the log 
 reports — and `{type: "end", line: null, reason}` when the container stopped or the
 daemon's log stream closed; the socket closes with code `1000` after the `end` frame, and
 `reason` is what the drawer words its close sentence from (see
-[Additive contract members](#additive-contract-members)).
+[Member provenance](#member-provenance)).
 
 ### Alerts
 
@@ -487,9 +492,9 @@ An alert instance (`GET /api/v1/alerts`, `{instance}`) is `AlertInstance`
 | `acknowledged_by` | integer \| null | Acting user |
 | `resolved_at` | `UtcDatetime \| null` | Recovery or manual resolve |
 | `silenced_until` | `UtcDatetime \| null` | Orthogonal to `state`: a silenced instance stays visible and sends nothing |
-| `silence_reason` | string \| null | Recorded from the `reason` that `POST /api/v1/alerts/{id}/silence` accepts; an `alert_instances` column of the column contract (§0.7.2) that the entity summary omits — see [Additive contract members](#additive-contract-members) |
-| `value` | number \| null | The observed value: filled by the service from `alert_rule_state.last_value`, the breaching value while the instance is open, and `null` when the instance is resolved and the state row has moved on; not an `alert_instances` column — see [Additive contract members](#additive-contract-members) |
-| `breach_count` | integer \| null | The count of consecutive breaching evaluations the evaluator recorded for this instance's `(host_id, rule_id, target)` triple: filled by the service from `alert_rule_state.breach_count` while the instance is open (plan 0.4.6), and `null` when the instance is resolved — the recovery that closed it reset the count to 0 — or when no state row exists; not an `alert_instances` column — see [Additive contract members](#additive-contract-members) |
+| `silence_reason` | string \| null | Recorded from the `reason` that `POST /api/v1/alerts/{id}/silence` accepts; the `alert_instances.silence_reason` column in `backend/app/db/models.py` — see [Member provenance](#member-provenance) |
+| `value` | number \| null | The observed value: filled by the service from `alert_rule_state.last_value`, the breaching value while the instance is open, and `null` when the instance is resolved and the state row has moved on; not an `alert_instances` column — see [Member provenance](#member-provenance) |
+| `breach_count` | integer \| null | The count of consecutive breaching evaluations the evaluator recorded for this instance's `(host_id, rule_id, target)` triple: filled by the service from `alert_rule_state.breach_count` while the instance is open (`backend/app/services/alerting.py`), and `null` when the instance is resolved — the recovery that closed it reset the count to 0 — or when no state row exists; not an `alert_instances` column — see [Member provenance](#member-provenance) |
 
 `GET /api/v1/alerts` answers `[{instance, rule, host}]` where `host` is a `HostSummary`.
 The list is a flat array with no pagination: at most 2,000 instances are returned, newest
@@ -500,14 +505,15 @@ first (`app.services.alerting.MAX_ALERTS`), so the ceiling bounds what one reque
 Every alert transition appends an `alert_events` row — `alert_firing`,
 `alert_acknowledged`, `alert_resolved` or `alert_silenced`, carrying its type, value, actor
 and timestamp — and those rows plus `host_status_events` are the incident timeline
-(plan 0.4.6). The one stated exemption is the opening of a `pending` instance on the first
-breaching evaluation: it writes no `alert_events` row and is announced on the `alerts` topic
-by the `alert.state` envelope alone, because the incident vocabulary `IncidentKind`
-(`app.schemas.reports.IncidentKind`, the `kind` values listed under [Uptime, SLA reports and
-incidents](#uptime-sla-reports-and-incidents)) has no `pending` member, and a pending row
-would put a value outside that vocabulary into the timeline for a single-sample spike that
-never fired. The instance is visible on `GET /api/v1/alerts` from its opening, with `state`
-`pending`, and its `alert_firing` row is written when the breach count promotes it to
+(`backend/app/services/sla.py` merges it). The one stated exemption is the opening of a
+`pending` instance on the first breaching evaluation: it writes no `alert_events` row and
+is announced on the `alerts` topic by the `alert.state` envelope alone, because the
+incident vocabulary `IncidentKind` (`app.schemas.reports.IncidentKind`, the `kind` values
+listed under [Uptime, SLA reports and incidents](#uptime-sla-reports-and-incidents)) has
+no `pending` member, and a pending row would put a value outside that vocabulary into the
+timeline for a single-sample spike that never fired. The instance is visible on
+`GET /api/v1/alerts` from its opening, with `state` `pending`, and its `alert_firing` row
+is written when the breach count promotes it to
 `firing`; a pending instance closed by recovery or by a manual resolve records its
 `alert_resolved` row like any other open instance.
 
@@ -525,8 +531,8 @@ never fired. The instance is visible on `GET /api/v1/alerts` from its opening, w
 | `unit` | string \| null | Systemd unit, `null` on a host without systemd; the table's `UNIQUE NULLS NOT DISTINCT (host_id, signature, unit)` keeps one row per service there |
 | `first_seen_at` | `UtcDatetime` | First discovery |
 | `last_seen_at` | `UtcDatetime` | Latest report that still saw the service |
-| `status` | `ok` \| `degraded` \| `down` \| `unknown` | Additive to the plan's literal services row — see [Additive contract members](#additive-contract-members) |
-| `ports` | integer[] | Additive to the plan's literal services row — see [Additive contract members](#additive-contract-members) |
+| `status` | `ok` \| `degraded` \| `down` \| `unknown` | Read from the service's latest `services_health_events` row — see [Member provenance](#member-provenance) |
+| `ports` | integer[] | The listening sockets the agent reported for the service; not a stored column — see [Member provenance](#member-provenance) |
 
 `status` is repeated at the `ServiceWithStatus` level from the service's latest health
 event, and `last_check` is that event's `created_at` (`null` before the first probe).
@@ -553,10 +559,11 @@ TS `TopologySnapshot`) — `{nodes, links, generated_at, stale}`:
 - `links` is a list of `TopologyLink` `{source, target, ports, established_count}` — node
   ids from the same snapshot, the remote ports observed, and how many established
   connections collapsed into the edge.
-- `generated_at` is when the in-memory snapshot was last rebuilt (the refresh worker runs
-  every 30 s) and `stale` is additive to the plan's literal snapshot shape — see
-  [Additive contract members](#additive-contract-members). An empty `nodes` list with
-  `stale=false` is the legitimate answer for a fleet that has not reported yet.
+- `generated_at` is when the in-memory snapshot was last rebuilt (the
+  `backend/app/workers/topology_worker.py` refresh runs every 30 s) and `stale` is the
+  `TopologyResponse.stale` member declared in `backend/app/schemas/topology.py` — see
+  [Member provenance](#member-provenance). An empty `nodes` list with `stale=false` is
+  the legitimate answer for a fleet that has not reported yet.
 
 ### Deployments
 
@@ -566,12 +573,12 @@ A deployment target (`GET /api/v1/hosts/{id}/deployment-targets`, `{target}`) is
 | Field | Type | Notes |
 |---|---|---|
 | `id` | integer | `deployment_targets.id` |
-| `repo_path` | string | Absolute, normalised path of the checkout on the host (no `..` segment, no NUL byte). Only this shape is validated at save time; the agent's deploy runner checks that the checkout exists on the host before any `git` invocation, because the control plane never operates on a host (plan §0.7.2, §0.4.3) |
+| `repo_path` | string | Absolute, normalised path of the checkout on the host (no `..` segment, no NUL byte). Only this shape is validated at save time; the agent's deploy runner checks that the checkout exists on the host before any `git` invocation, because the control plane never operates on a host (the column is `deployment_targets.repo_path` in `backend/app/db/models.py`; the agent re-checks the target in `agent/internal/channel/deploy.go`) |
 | `remote` | string | Git remote name the agent fetches |
 | `branch` | string | Branch the target tracks |
 | `service_kind` | `systemd` \| `compose` | Which restart argv the agent uses |
 | `service_name` | string | Unit name or compose service name |
-| `compose_file` | string \| null | Additive to the plan's literal target list — see [Additive contract members](#additive-contract-members) |
+| `compose_file` | string \| null | `deployment_targets.compose_file`; the file the compose restart argv names — see [Member provenance](#member-provenance) |
 
 A deployment row (`GET /api/v1/deployments`, `{deployment}`) is `Deployment`:
 `{id, host_id, target_id, requested_by, kind, from_sha, to_sha, status, started_at,
@@ -582,7 +589,7 @@ finished_at, output_excerpt}` — `kind` is `deploy` or `rollback`, `from_sha`/`
 
 `POST /api/v1/deployments` takes `DeploymentCreateRequest` `{host_id, target_id, ref?,
 request_id}` and answers `{deployment_id, status}`. `request_id` is required — see
-[Additive contract members](#additive-contract-members): it is the idempotency key.
+[Member provenance](#member-provenance): it is the deploy's idempotency key.
 `POST /api/v1/deployments/{id}/rollback` takes `RollbackRequest` `{request_id?}` (the body
 may be omitted or empty) and answers `{deployment_id}`; when `request_id` is absent the
 backend derives one deterministically from `rollback:<id>`
@@ -602,8 +609,9 @@ restart a service twice, and no request id is stored on the `deployments` row.
 - `intervals` is a list of `AvailabilityIntervalRead` (TS `AvailabilityInterval`)
   `{id, host_id, status, started_at, ended_at, reason}`: `status` is `up` or `down` only
   (`degraded` is a host display state and never reaches SLA arithmetic), `ended_at` is
-  `null` while the interval is open, and `reason` is a short recorded cause
-  (`agent_silent`, `agent_restarted`, `backend_restart`, `recovered`) or `null`.
+  `null` while the interval is open, and `reason` is a short recorded cause drawn from
+  the controlled vocabulary `app.services.uptime.OPEN_REASONS` — `report`, `silence`,
+  `agent_disconnected`, `auth_failed`, `host_down` and `closed` — or `null`.
 - `totals` is the required closed `UptimeTotals` (`app.schemas.uptime.UptimeTotals`; TS
   `UptimeTotals`) carrying `up_seconds`, `down_seconds`, `total_seconds` and
   `availability_percent` — always all four keys; `availability_percent` is
@@ -631,30 +639,31 @@ them describe the same rows.
 (`app.schemas.reports.SlaReportResponse`; TS `SlaReportResponse`) — `{per_host, fleet,
 incidents, window, target}`. `window` is the required closed `SlaWindow`
 (`app.schemas.reports.SlaWindow`) carrying the resolved `from` and `to`; `window` and
-`target` are additive to the plan's literal report shape — see
-[Additive contract members](#additive-contract-members).
+`target` are echoed members of `SlaReportResponse` (`backend/app/schemas/reports.py`) —
+see [Member provenance](#member-provenance).
 
 A `SlaHostReport` row is `{host_id, host_name, available_seconds, total_seconds,
 downtime_seconds, availability_percent, incident_count, incident_downtime_seconds,
 mtta_seconds, mttr_seconds, reconciled_sample_count, meets_target}`: availability is
 interval-derived from `host_status_events`; `total_seconds` is the window clipped to the
 host's `registered_at`; `downtime_seconds` is the rest of the window (the contractual
-figure, §0.4.4) and `incident_downtime_seconds` is the alert-instance-derived downtime
-published beside it (§0.4.6) — the seconds each counted `alert_instances` row overlapping
-the window covers inside it; `incident_count` is the number of those counted instances,
-the synthetic `host_down` instance the liveness sweep opens for a `down` interval
-included, so one silence is one incident and carries its incident downtime. Only an
-instance that has fired is counted: its firing `alert_events` row exists (`alert_firing`,
-or the bare `firing` earlier rows carry) and its state is not `pending`, so an instance
-the evaluator is still breaching toward a rule's `consecutive_breaches` — or one the next
-healthy evaluation resolved without ever firing — is neither an incident nor incident
-downtime (§0.10.2 #4). An instance that fired stays counted once acknowledged, silenced
-or resolved (§0.4.8, §0.10.2 #9); `mtta_seconds` and
-`mttr_seconds` are `null` when nothing was acknowledged or resolved in the window (never
-`0`); `reconciled_sample_count` is the optional InfluxDB `count()` of `cpu` points at 1 h
-resolution, `null` when the store is unavailable, shown beside the contractual figure and
-never in its place; `meets_target` compares `availability_percent` with the report's
-`target`. `SlaFleetReport` is `{available_seconds, total_seconds, downtime_seconds,
+figure: contractual uptime is computed from the `host_status_events` intervals) and
+`incident_downtime_seconds` is the alert-instance-derived downtime published beside it
+(`backend/app/services/sla.py`) — the seconds each counted `alert_instances` row
+overlapping the window covers inside it; `incident_count` is the number of those counted
+instances, the synthetic `host_down` instance the liveness sweep opens for a `down`
+interval included, so one silence is one incident and carries its incident downtime.
+Only an instance that has fired is counted: its firing `alert_events` row exists
+(`alert_firing`, or the bare `firing` earlier rows carry) and its state is not `pending`,
+so an instance the evaluator is still breaching toward a rule's `consecutive_breaches` —
+or one the next healthy evaluation resolved without ever firing — is neither an incident
+nor incident downtime. An instance that fired stays counted once acknowledged, silenced
+or resolved; `mtta_seconds` and `mttr_seconds` are `null` when nothing was acknowledged or
+resolved in the window (never `0`); `reconciled_sample_count` is the optional InfluxDB
+`count()` of `cpu` points at 1 h resolution, `null` when the store is unavailable, shown
+beside the contractual figure and never in its place; `meets_target` compares
+`availability_percent` with the report's `target`. `SlaFleetReport` is
+`{available_seconds, total_seconds, downtime_seconds,
 availability_percent, incident_count, incident_downtime_seconds, host_count,
 hosts_below_target, mtta_seconds, mttr_seconds}`, its availability time-weighted rather
 than a mean of percentages and both of its downtime figures sums of the per-host rows.
@@ -684,9 +693,9 @@ An incident row (`GET /api/v1/incidents` and `SlaReportResponse.incidents`) is
 |---|---|---|
 | `at` | `UtcDatetime` | When the event happened |
 | `kind` | string | Emitted today: `host_down`, `host_up`, `alert_firing`, `alert_acknowledged`, `alert_resolved`, `alert_silenced`, `deployment_failed`; a plain string so a new kind cannot break an older client |
-| `host_id` | `ULID \| null` | Additive to the plan's literal incident row — see [Additive contract members](#additive-contract-members) |
-| `host_name` | string \| null | Additive to the plan's literal incident row — see [Additive contract members](#additive-contract-members) |
-| `host` | string \| null | The computed mirror of `host_name`: the spelling the plan's incident shape and the dashboard `Incident` type use |
+| `host_id` | `ULID \| null` | `hosts.id` of the event's host, so the timeline can be filtered per host; `null` for an event naming no single host — see [Member provenance](#member-provenance) |
+| `host_name` | string \| null | The stored `hosts.name` the incident names; `null` for an event naming no single host — see [Member provenance](#member-provenance) |
+| `host` | string \| null | The computed mirror of `host_name`: the spelling the dashboard `Incident` type uses |
 | `summary` | string | One human sentence assembled server-side; carries no credential or raw alert payload |
 | `alert_id` | integer \| null | The alert instance the row links to, `null` for rows that did not come from an alert |
 
@@ -733,60 +742,58 @@ while the action is still running. `result` is `ok`, `error` or
 `denied`, where `denied` records a refusal by the host-side allowlist — the proof the
 control held rather than a failure of it.
 
-## Additive contract members
+## Member provenance
 
-The endpoint table in the plan fixes each response's literal members, and the persistence
-contract fixes each table's columns. The implementation carries a number of members that
-are additive to those literal lists. They are **kept**, not trimmed, because the
-dashboard contract consumes them or because an endpoint cannot honour its own request
-body without them — the silence reason, the deploy and rollback idempotency keys. This
-section is their record: each row names the pydantic model or ORM column and the
-dashboard type (`frontend/src/api/types.ts`) that carry the member, so the plan's shape,
-the pydantic contract and the dashboard type state the same member under the same name
-and type.
+This section states, member by member, the provenance and purpose of the response members
+whose value comes from somewhere other than the returned row's own columns — joined from
+another table, computed at read time or echoed from the request — and of the members
+whose column carries a rule a reader needs beside the type. Each row names the pydantic
+model or ORM column that declares the member and, where one consumes it, the dashboard
+type (`frontend/src/api/types.ts`), so the pydantic contract (`backend/app/schemas/`),
+the persistence layer (`backend/app/db/models.py`) and the dashboard type state the same
+member under the same name and type.
 
-No additive member replaces or renames a member the plan names. Where the plan and the
-implementation use two spellings of one value, both are emitted from the one stored value
-and the relation is stated below (`IncidentRead.host_name` with its computed `host`
-mirror).
+No member in this table replaces or renames a member documented above. Where one stored
+value is emitted under two spellings, both come from that value and the relation is
+stated below (`IncidentRead.host_name` with its computed `host` mirror).
 
-| # | Additive member | Wire type | Declared in | Provenance and why it is kept |
+| # | Member | Wire type | Declared in | Provenance and why it is kept |
 |---|---|---|---|---|
-| 1 | `HealthReport.static_bundle` | required `HealthComponent` `{ok, detail}` | `app.schemas.system.HealthReport` · TS `HealthReport` | Additive to the plan's four-component health shape. Reports whether the built dashboard bundle was found at the path the backend serves it from, so an operator reads an API that answers while the SPA is missing. The backend serves the SPA's production build (plan §0.3.1, §0.5.5) without the plan naming it as a health component |
-| 2 | `UserRead.created_at` | required `UtcDatetime` | `app.schemas.users.UserRead` · TS `User` | `users.created_at` in the column contract; omitted from the plan's literal user row. Shown as the account's creation time in user administration |
-| 3 | `IncidentRead.host_id` | `ULID \| null` | `app.schemas.reports.IncidentRead` · TS `Incident` | Additive to the plan's `{at, kind, host, summary, alert_id}`. Ties a timeline row to `hosts.id` so the timeline can be filtered per host |
-| 4 | `IncidentRead.host_name` | `string \| null` | `app.schemas.reports.IncidentRead` · TS `Incident` | Additive to the plan's incident row; the stored `hosts.name` the incident names. The model also emits the computed `host` mirror — the spelling the plan's shape uses — from this one value, so the two spellings cannot drift; the dashboard type declares both |
-| 5 | `ServiceRead.status` | `ok` \| `degraded` \| `down` \| `unknown`, default `unknown` | `app.schemas.services.ServiceRead` · TS `Service` | Additive inside the nested service object; the plan's services row places `status` at the outer level only, and the service table renders the nested object alone. Read from the service's latest `services_health_events` row; `ServiceWithStatus.status` repeats the same value from the same read |
-| 6 | `ServiceRead.ports` | `integer[]` (each a listening port, 0–65535, as the report's `ListeningPort.port` validates it), default `[]` | `app.schemas.services.ServiceRead` · TS `Service` | Additive to the plan's literal service shape. The listening sockets the agent reported for the service, taken from the report's `listening_ports` inventory (§0.4.2); not a stored column, because a stored copy would outlive the process that held the socket |
-| 7 | `SlaReportResponse.window` | required closed `SlaWindow` `{from, to}` of `UtcDatetime` | `app.schemas.reports.SlaWindow` · TS `SlaWindow` | Additive to the plan's `{per_host, fleet, incidents}`. Echoes the window exactly as the server resolved it, so a relative request is answered with concrete instants the client can display and re-request; a report that named no window is rejected rather than serialised as an empty object |
-| 8 | `SlaReportResponse.target` | number, default `99.9` | `app.schemas.reports.SlaReportResponse` · TS `SlaReportResponse` | Additive to the plan's report shape. Echoes the `target` the request named (the endpoint's own query parameter); `hosts_below_target` and each host row's `meets_target` are judged against it |
-| 9 | `TopologyResponse.stale` | boolean, default `false` | `app.schemas.topology.TopologyResponse` · TS `TopologySnapshot` | Additive to the plan's `{nodes, links, generated_at}`. True when the 30-second refresh failed and the previous in-memory snapshot is being served, so the screen says so instead of showing an empty fleet (§0.7.4). Distinct from `TopologyNode.stale`, which marks one host that stopped reporting |
-| 10 | `WorkersHealth.jobs` | `WorkerStatus[]`, default `[]`; each `{job, last_run_at, last_error}` | `app.schemas.system.WorkersHealth` · TS `WorkersHealth` | Additive to the plan's `workers` component. Every background job's last outcome — the eight scheduled loops, the two ingest stages (`ingest_evaluation`, `ingest_discovery`) and the `notifications` dispatcher job — so every job's failure is visible in `GET /api/v1/system/health` (§0.7.4, §0.14.2). `workers.ok` is `false` whenever any job's `last_error` is set. For `notifications`, `last_error` is the dispatcher's detail sentence when its report is not `ok` and `last_run_at` is its most recent failure time; for an ingest stage it is the redacted text of its last savepoint failure, published for three minutes after that failure. The field is `job` on the wire; `name` is accepted as a validation alias |
-| 11 | `HostSummary.labels` | `Record<string, string>` | TS `HostSummary` · `models.py` `HostLabel` (`host_labels`) | The column contract's only home for host labels; omitted from the plan's literal fleet-list row. The host scope selector, the label chips and the `?label=` filter all read this one table |
-| 12 | `HostSummary.agent_version` | `string \| null` | TS `HostSummary` · `models.py` `Host.agent_version` | `hosts.agent_version` in the column contract, reported in every agent report (§0.4.2); omitted from the plan's literal fleet-list row. Shows the agent build each host runs |
-| 13 | `DeploymentTarget.compose_file` | `string \| null` | TS `DeploymentTarget` · `models.py` `DeploymentTarget.compose_file` | `deployment_targets.compose_file` in the column contract; omitted from the plan's literal target list. The file the compose restart argv names: `docker compose -f <compose_file> up -d --no-deps <service>` (§0.4.3). `DeploymentTargetCreateRequest.compose_file` is optional |
-| 14 | `AlertInstance.silence_reason` | `string \| null` | TS `AlertInstance` · `models.py` `AlertInstance.silence_reason` | `alert_instances.silence_reason` in the column contract (§0.7.2); the entity summary in §0.4.4 omits it. Without it `POST /api/v1/alerts/{id}/silence` could not persist the `reason` its own request body carries, and the instance could not return it |
-| 15 | `job_runs.id` | bigint identity primary key — persistence only, no endpoint exposes it | `models.py` `JobRun.id` | Additive to the plan's `job_runs (job, run_key unique, started_at, finished_at, result)`. Gives the retention worker a single-column key for its bounded `DELETE … WHERE id IN (SELECT id … LIMIT 10000)` batches; `(job, run_key)` stays unique as the idempotency key |
-| 16 | `DeploymentCreateRequest.request_id` | required string | TS `DeploymentCreateRequest` | Additive to the plan's `{host_id, target_id, ref?}`. The idempotency key deploy is required to have (§0.1.1): a caller generates it once per submit and reuses it on retry, so a retried request cannot restart a service twice. Recorded in `job_runs` (`job='deployment'`, `run_key=<request_id>`) |
-| 17 | `RollbackRequest.request_id` | optional string | TS `RollbackRequest` | Additive to the plan's empty rollback request. The same idempotency key for a rollback; when the field or the whole body is omitted the backend derives `rollback:<id>` from the deployment being rolled back, so the endpoint still accepts an empty body |
-| 18 | `MetricSeries.field` | required `string` | `app.schemas.metrics.MetricSeries` · TS `MetricSeries` | Additive to the plan's literal `{tag, points}` series shape (§0.7.3). The InfluxDB `_field` the series was grouped by, echoed on the wire: one tag tuple answers one series per field, so the five fields of a cpu read (`usage_user`, `usage_system`, `usage_idle`, `usage_iowait`, `usage_steal`) would otherwise share the identical `{"cpu": "cpu-total"}` tag with nothing to tell them apart. `tag` keeps only the family's tag columns, `host_id` stays out, and the series ordering (field, then tag values) is unchanged |
-| 19 | `ContainerLogFrame.reason` | `string \| null`, default `null` | `app.schemas.containers.ContainerLogFrame` · TS `ContainerLogFrame` | Additive to the plan's `{type: "log", line}` frame shape (§0.7.3). Says why an `end` frame closed the stream, mirroring `LogTailFrame.reason` on `WS /api/v1/logs/tail`; the dashboard's end variant declares `reason: string` and `ContainerLogDrawer` words its close sentence from it, falling back to the generic sentence when it is absent |
-| 20 | `AlertInstance.value` | `number \| null` | `app.schemas.alerts.AlertInstanceRead` · TS `AlertInstance` | `alert_rule_state.last_value` is the only stored copy — `alert_instances` has no `value` column — and the service fills the instance's `value` from it: the breaching value while the alert is open, `null` when the instance was resolved and the state row has moved on to a later evaluation. Kept because the plan's alert shape and the dashboard type carry the observed value (§0.4.6, §0.10.2) |
-| 21 | `ContainerLogFrame.dropped` | `integer \| null`, default `null` | `app.schemas.containers.ContainerLogFrame` · TS `ContainerLogFrame` | Additive to the plan's `{type: "log", line}` frame shape (§0.7.3). The "N lines dropped" notice the plan's backpressure rule requires (§0.4.5): a `log` frame carrying `dropped` and no `line`, emitted ahead of the next line — or of the `end` frame — for the lines the host stream's bounded queue discarded while the browser was paused, mirroring `LogTailFrame.dropped` on `WS /api/v1/logs/tail`. `ContainerLogDrawer` adds the count to the tally its notice renders for the lines its own buffer trim discarded, so one notice accounts for both; an `end` frame excludes the member |
-| 22 | `AlertInstance.breach_count` | `integer \| null` | `app.schemas.alerts.AlertInstanceRead` · TS `AlertInstance` | `alert_rule_state.breach_count` is the only stored copy — `alert_instances` has no `breach_count` column — and the service fills the instance's `breach_count` from it: the consecutive breaching evaluations the evaluator counted for the instance's `(host_id, rule_id, target)` triple while the alert is open (§0.4.6, §0.7.2), `null` when the instance was resolved — recovery resets the count to 0 — or when no state row exists, never a fabricated `0`. Kept because the alert queue shows a per-instance breach count and the dashboard type carries the member beside `value` |
-| 23 | `HostSummary.token_last_four` | `string \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.last_four` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). The last four characters of the host's agent token, which the Settings screen shows as "host tokens (last four, created, revoked)" (§0.7.5). Never the argon2id digest and never the plaintext token; `null` when the host has no `host_tokens` row or the response's projection does not read the table |
-| 24 | `HostSummary.token_created_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.created_at` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). When the host's current token was created — rotation rewrites the row and its creation time (§0.4.2) — so the Settings screen can show the token's "created" value (§0.7.5); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
-| 25 | `HostSummary.token_revoked_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.revoked_at` in the column contract (§0.7.2); omitted from the plan's literal fleet-list row (§0.7.3). The instant the host's token was revoked, `null` while it is live — creation and rotation both leave it `null` (§0.4.2) — so the Settings screen can show the token's "revoked" value (§0.7.5); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
-| 26 | `SlaHostReport.incident_downtime_seconds` and `SlaFleetReport.incident_downtime_seconds` | number, default `0.0` | `app.schemas.reports.SlaHostReport`, `app.schemas.reports.SlaFleetReport` · backend-only: no dashboard type carries it | Additive to the plan's SLA report shape. §0.4.6 derives the report's downtime "from `alert_instances` overlapping the window", while the contractual `downtime_seconds` stays interval-derived (§0.4.4: contractual uptime is computed from `host_status_events`, and a host down with a silenced or absent alert still counts its downtime). This carries the alert-instance-derived figure beside it: per host, the seconds each counted, overlapping instance covers inside the window (`started_at` to `resolved_at` or the window end, clipped at both ends); on the fleet row, the sum of the per-host figures. Backend-only — the dashboard type is not changed and the screen keeps rendering `downtime_seconds` |
-| 27 | `LogSourceRead.allowed_root` | required `string` | `app.schemas.hosts.LogSourceRead` · TS `LogSource` | `log_sources.allowed_root` in the column contract (§0.7.2); omitted from the plan's literal log-source row (§0.7.3, which lists `{id, name, path, enabled, last_seen_size}`). The root `app.security.allowlist.validate_log_path` confines `path` to and the agent re-checks before opening a file; echoed on the wire because the dashboard's edit form shows the root a source is saved against. Not a secret — the create request body carries the same value — and no response member is derived from it |
+| 1 | `HealthReport.static_bundle` | required `HealthComponent` `{ok, detail}` | `app.schemas.system.HealthReport` · TS `HealthReport` | Reports whether the built dashboard bundle was found at the path the backend serves it from (`backend/app/static_bundle.py`: `/app/static` in the image or the checkout's `frontend/dist`), so an operator reads an API that answers while the SPA is missing; `backend/Dockerfile` builds the SPA and copies it to the image's `/app/static` |
+| 2 | `UserRead.created_at` | required `UtcDatetime` | `app.schemas.users.UserRead` · TS `User` | `users.created_at` (`backend/app/db/models.py`); shown as the account's creation time in user administration |
+| 3 | `IncidentRead.host_id` | `ULID \| null` | `app.schemas.reports.IncidentRead` · TS `Incident` | `hosts.id` of the event's host; ties a timeline row to the host so the timeline can be filtered per host |
+| 4 | `IncidentRead.host_name` | `string \| null` | `app.schemas.reports.IncidentRead` · TS `Incident` | The stored `hosts.name` the incident names (`backend/app/db/models.py`). The model also emits the computed `host` mirror from this one value, so the two spellings cannot drift; the dashboard type declares both |
+| 5 | `ServiceRead.status` | `ok` \| `degraded` \| `down` \| `unknown`, default `unknown` | `app.schemas.services.ServiceRead` · TS `Service` | Read from the service's latest `services_health_events` row; the service table renders the nested object alone, and `ServiceWithStatus.status` repeats the same value from the same read |
+| 6 | `ServiceRead.ports` | `integer[]` (each a listening port, 0–65535, as the report's `ListeningPort.port` validates it), default `[]` | `app.schemas.services.ServiceRead` · TS `Service` | The listening sockets the agent reported for the service, taken from the report's `listening_ports` inventory (`backend/app/schemas/agent.py`); not a stored column, because a stored copy would outlive the process that held the socket |
+| 7 | `SlaReportResponse.window` | required closed `SlaWindow` `{from, to}` of `UtcDatetime` | `app.schemas.reports.SlaWindow` · TS `SlaWindow` | Echoes the window exactly as the server resolved it, so a relative request is answered with concrete instants the client can display and re-request; a report that named no window is rejected rather than serialised as an empty object |
+| 8 | `SlaReportResponse.target` | number, default `99.9` | `app.schemas.reports.SlaReportResponse` · TS `SlaReportResponse` | Echoes the `target` the request named (the endpoint's own query parameter); `hosts_below_target` and each host row's `meets_target` are judged against it |
+| 9 | `TopologyResponse.stale` | boolean, default `false` | `app.schemas.topology.TopologyResponse` · TS `TopologySnapshot` | True when the 30-second refresh (`backend/app/workers/topology_worker.py`) failed and the previous in-memory snapshot is being served, so the screen says so instead of showing an empty fleet. Distinct from `TopologyNode.stale`, which marks one host that stopped reporting |
+| 10 | `WorkersHealth.jobs` | `WorkerStatus[]`, default `[]`; each `{job, last_run_at, last_error}` | `app.schemas.system.WorkersHealth` · TS `WorkersHealth` | Every background job's last outcome — the eight scheduled loops, the two ingest stages (`ingest_evaluation`, `ingest_discovery`) and the `notifications` dispatcher job (`backend/app/workers/scheduler.py`) — so every job's failure is visible in `GET /api/v1/system/health`. `workers.ok` is `false` whenever any job's `last_error` is set. For `notifications`, `last_error` is the dispatcher's detail sentence when its report is not `ok` and `last_run_at` is its most recent failure time; for an ingest stage it is the redacted text of its last savepoint failure, published for three minutes after that failure. The field is `job` on the wire; `name` is accepted as a validation alias |
+| 11 | `HostSummary.labels` | `Record<string, string>` | TS `HostSummary` · `models.py` `HostLabel` (`host_labels`) | `host_labels`, the only home for host labels (`backend/app/db/models.py`). The host scope selector, the label chips and the `?label=` filter all read this one table |
+| 12 | `HostSummary.agent_version` | `string \| null` | TS `HostSummary` · `models.py` `Host.agent_version` | `hosts.agent_version` (`backend/app/db/models.py`), reported in every agent report (`backend/app/schemas/agent.py`). Shows the agent build each host runs |
+| 13 | `DeploymentTarget.compose_file` | `string \| null` | TS `DeploymentTarget` · `models.py` `DeploymentTarget.compose_file` | `deployment_targets.compose_file` (`backend/app/db/models.py`). The file the compose restart argv names: `docker compose -f <compose_file> up -d --no-deps <service>` (`agent/internal/channel/deploy.go`). `DeploymentTargetCreateRequest.compose_file` is optional |
+| 14 | `AlertInstance.silence_reason` | `string \| null` | TS `AlertInstance` · `models.py` `AlertInstance.silence_reason` | `alert_instances.silence_reason` (`backend/app/db/models.py`). Without it `POST /api/v1/alerts/{id}/silence` could not persist the `reason` its own request body carries, and the instance could not return it |
+| 15 | `job_runs.id` | bigint identity primary key — persistence only, no endpoint exposes it | `models.py` `JobRun.id` | The row's own single-column key (`backend/app/db/models.py`), which gives the retention worker (`backend/app/workers/retention.py`) a bounded `DELETE … WHERE id IN (SELECT id … LIMIT 10000)` batch; `(job, run_key)` stays unique as the idempotency key |
+| 16 | `DeploymentCreateRequest.request_id` | required string | `app.schemas.deployments.DeploymentCreate` · TS `DeploymentCreateRequest` | The deploy idempotency key: the request is `{host_id, target_id, ref?, request_id}`, and a caller generates the key once per submit and reuses it on retry, so a retried request cannot restart a service twice. Recorded in `job_runs` (`job='deployment'`, `run_key=<request_id>`) |
+| 17 | `RollbackRequest.request_id` | optional string | `app.schemas.deployments.RollbackRequest` · TS `RollbackRequest` | The same idempotency key for a rollback; when the field or the whole body is omitted the backend derives `rollback:<id>` from the deployment being rolled back, so the endpoint still accepts an empty body |
+| 18 | `MetricSeries.field` | required `string` | `app.schemas.metrics.MetricSeries` · TS `MetricSeries` | The InfluxDB `_field` the series was grouped by, echoed on the wire: one tag tuple answers one series per field, so the five fields of a cpu read (`usage_user`, `usage_system`, `usage_idle`, `usage_iowait`, `usage_steal`) would otherwise share the identical `{"cpu": "cpu-total"}` tag with nothing to tell them apart. `tag` keeps only the family's tag columns (`backend/app/schemas/metrics.py`), `host_id` stays out, and the series ordering (field, then tag values) is unchanged |
+| 19 | `ContainerLogFrame.reason` | `string \| null`, default `null` | `app.schemas.containers.ContainerLogFrame` · TS `ContainerLogFrame` | Says why an `end` frame closed the stream, mirroring `LogTailFrame.reason` on `WS /api/v1/logs/tail`; the dashboard's end variant declares `reason: string` and `ContainerLogDrawer` (`frontend/src/features/containers/ContainerLogDrawer.tsx`) words its close sentence from it, falling back to the generic sentence when it is absent |
+| 20 | `AlertInstance.value` | `number \| null` | `app.schemas.alerts.AlertInstanceRead` · TS `AlertInstance` | `alert_rule_state.last_value` (`backend/app/db/models.py`) is the only stored copy — `alert_instances` has no `value` column — and `backend/app/services/alerting.py` fills the instance's `value` from it: the breaching value while the alert is open, `null` when the instance was resolved and the state row has moved on to a later evaluation. Kept because the alert queue and the dashboard type carry the observed value |
+| 21 | `ContainerLogFrame.dropped` | `integer \| null`, default `null` | `app.schemas.containers.ContainerLogFrame` · TS `ContainerLogFrame` | The "N lines dropped" notice under backpressure (`backend/app/api/routes_containers.py`): a `log` frame carrying `dropped` and no `line`, emitted ahead of the next line — or of the `end` frame — for the lines the host stream's bounded queue (`app.agent_hub.registry.StreamHandle`) discarded while the browser was paused, mirroring `LogTailFrame.dropped` on `WS /api/v1/logs/tail`. `ContainerLogDrawer` adds the count to the tally its notice renders for the lines its own buffer trim discarded, so one notice accounts for both; an `end` frame excludes the member |
+| 22 | `AlertInstance.breach_count` | `integer \| null` | `app.schemas.alerts.AlertInstanceRead` · TS `AlertInstance` | `alert_rule_state.breach_count` (`backend/app/db/models.py`) is the only stored copy — `alert_instances` has no `breach_count` column — and `backend/app/services/alerting.py` fills the instance's `breach_count` from it: the consecutive breaching evaluations the evaluator counted for the instance's `(host_id, rule_id, target)` triple while the alert is open, `null` when the instance was resolved — recovery resets the count to 0 — or when no state row exists, never a fabricated `0`. Kept because the alert queue shows a per-instance breach count and the dashboard type carries the member beside `value` |
+| 23 | `HostSummary.token_last_four` | `string \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.last_four` (`backend/app/db/models.py`). The last four characters of the host's agent token, which the Settings screen shows as "host tokens (last four, created, revoked)" (`frontend/src/features/settings/HostTokensPanel.tsx`). Never the argon2id digest and never the plaintext token; `null` when the host has no `host_tokens` row or the response's projection does not read the table |
+| 24 | `HostSummary.token_created_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.created_at` (`backend/app/db/models.py`). When the host's current token was created — rotation rewrites the row and its creation time (`backend/app/api/routes_hosts.py`) — so the Settings screen can show the token's "created" value (`frontend/src/features/settings/HostTokensPanel.tsx`); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
+| 25 | `HostSummary.token_revoked_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.revoked_at` (`backend/app/db/models.py`). The instant the host's token was revoked, `null` while it is live — creation and rotation both leave it `null` (`backend/app/api/routes_hosts.py`) — so the Settings screen can show the token's "revoked" value (`frontend/src/features/settings/HostTokensPanel.tsx`); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
+| 26 | `SlaHostReport.incident_downtime_seconds` and `SlaFleetReport.incident_downtime_seconds` | number, default `0.0` | `app.schemas.reports.SlaHostReport`, `app.schemas.reports.SlaFleetReport` · backend-only: no dashboard type carries it | The contractual `downtime_seconds` stays interval-derived from `host_status_events` (`backend/app/services/uptime.py`), and a host down with a silenced or absent alert still counts its downtime. This member carries the alert-instance-derived figure beside it (`backend/app/services/sla.py`): per host, the seconds each counted, overlapping instance covers inside the window (`started_at` to `resolved_at` or the window end, clipped at both ends); on the fleet row, the sum of the per-host figures. Backend-only — the dashboard type is not changed and the screen keeps rendering `downtime_seconds` |
+| 27 | `LogSourceRead.allowed_root` | required `string` | `app.schemas.hosts.LogSourceRead` · TS `LogSource` | `log_sources.allowed_root` (`backend/app/db/models.py`). The root `app.security.allowlist.validate_log_path` confines `path` to and the agent re-checks before opening a file; echoed on the wire because the dashboard's edit form shows the root a source is saved against. Not a secret — the create request body carries the same value — and no response member is derived from it |
 
 ### Notes on individual members
 
-- **`IncidentRead.host_name` and `host`.** The plan's incident row spells the display name
-  `host`; the pydantic model names the stored value `host_name` for symmetry with
-  `SlaHostReport.host_name` and emits `host` as a computed mirror of it. A client reading
-  either spelling gets the same value, and the two cannot disagree because one value is
-  stored. The dashboard's `Incident` type declares `host_id`, `host_name` and `host`.
+- **`IncidentRead.host_name` and `host`.** `IncidentRead` spells the stored display name
+  `host_name` (for symmetry with `SlaHostReport.host_name`) and emits `host` as a computed
+  mirror of it; the dashboard's `Incident` type declares `host_id`, `host_name` and
+  `host`. A client reading either spelling gets the same value, and the two cannot
+  disagree because one value is stored.
 - **`ServiceRead.status` and `ServiceWithStatus.status`.** Both are filled from one read
   of the service's latest health event, so the nested and outer values cannot disagree.
 - **`WorkersHealth.jobs`.** `GET /api/v1/system/health` must build `workers` as a
@@ -826,7 +833,8 @@ mirror).
   excludes the member so its published `{type, line: null, reason}` shape is unchanged.
 - **`HostSummary.token_last_four`, `token_created_at` and `token_revoked_at`.** The three
   are read as correlated scalar subqueries over the host's one `host_tokens` row
-  (`host_id` is unique, §0.7.2), so `GET /api/v1/hosts`, `GET /api/v1/hosts/{id}` and
+  (`host_tokens.host_id` is unique in `backend/app/db/models.py`), so
+  `GET /api/v1/hosts`, `GET /api/v1/hosts/{id}` and
   `PATCH /api/v1/hosts/{id}` each stay a single statement with no N+1, and `POST
   /api/v1/hosts` answers the values it wrote on the row — the minted token's last four,
   the instant written to `created_at`, and a `null` revocation. They carry the stored last
@@ -885,13 +893,15 @@ dashboard declares in `frontend/src/api/queries.ts`; every other dashboard type 
 
 ## Streaming endpoints
 
-The routers publish six WebSocket routes in all: the agent control channel, the four
-dashboard sockets tabulated here, and the deployment progress socket described after the
-table. (Plan §0.3.3 counts "four browser WebSocket endpoints (0.7.3 lists five …)" while
-§0.7.3's own endpoint table also lists `/api/v1/deployments/{id}/stream`; this section
-documents every WebSocket route the routers implement — six — so the count is settled
-here.) The dashboard sockets authenticate with a single-use `?ticket=` (a browser cannot
-set a request header); the agent control channel authenticates with its agent token.
+The routers publish six WebSocket routes in all: the agent control channel
+(`backend/app/api/routes_agent.py`), the four dashboard sockets tabulated here, and the
+deployment progress socket described after the table. Each route is declared by one
+`@router.websocket` handler under `backend/app/api/` — `routes_system.py` for `/stream`,
+`routes_terminals.py` for `/terminals/{session_id}`, `routes_containers.py` for the
+container log stream, `routes_logs.py` for `/logs/tail` and `routes_deployments.py` for
+the deployment progress socket — and this section documents every one of them. The
+dashboard sockets authenticate with a single-use `?ticket=` (a browser cannot set a
+request header); the agent control channel authenticates with its agent token.
 Heartbeats and close codes are fixed per surface:
 
 | Endpoint | Transport | Inbound messages | Outbound messages | Heartbeat | Close semantics |
@@ -904,7 +914,7 @@ Heartbeats and close codes are fixed per surface:
 
 The deployment progress socket, `WS /api/v1/deployments/{id}/stream` (`operator+`, in the
 endpoint table above), carries `{type: "output", line, stream: "stdout"|"stderr"}` and
-`{type: "status", status, to_sha?}` frames. The plan fixes no ticket `resource` for it, so
+`{type: "status", status, to_sha?}` frames. No ticket `resource` is bound to it, so
 it authenticates with a ticket minted for `resource: "stream"` and re-checks the `operator`
 role at the handshake — a viewer's ticket is refused `4403`. A missing, spent or expired
 ticket is refused `4401`; an id that names no deployment closes the accepted socket with
@@ -1015,7 +1025,7 @@ state, pid?, process?}`), `processes[]` (`ProcessInfo`), `units[]` (`SystemdUnit
 on a host without systemd, whose unit list is then empty), and `container_runtime_error`
 (the stable code `runtime_unavailable` when the agent could not reach the host's Docker
 daemon, `null` or absent otherwise — including a host with no containers — so a reader
-can tell an unreachable daemon from an empty host; plan 0.3.3).
+can tell an unreachable daemon from an empty host).
 
 `ServiceSignalIn` is `{signature, unit?, state, ports[], checks[]}` where each check is a
 `ServiceCheckResult` `{name, status?, latency_ms?, detail?}`: `status` is `ok`,

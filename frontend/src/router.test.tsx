@@ -26,6 +26,9 @@
  *   `HostDetailPage`, `ContainerList`): `/hosts/:id` renders the layout with the
  *   index Metrics section, and `/hosts/:id/containers` renders the Containers
  *   card with the route's host id in the request path.
+ * - **A lazily loaded screen** (code splitting in `router.tsx`): `/topology`
+ *   resolves through the shell's suspense boundary and renders inside the
+ *   shell once its chunk arrives.
  * - **Unknown addresses** (0.14.1): a path no route names renders the not-found
  *   state inside the shell rather than a blank document.
  * - **The error boundary** (`App.tsx`): a render failure is named through
@@ -53,6 +56,8 @@ import type {
   HostSummary,
   MetricResponse,
   StreamTicket,
+  TopologyNode,
+  TopologySnapshot,
 } from './api/types';
 import { App, AppErrorBoundary } from './App';
 import { resetAuthForTests } from './hooks/useAuth';
@@ -174,6 +179,41 @@ const CHANNELS: ChannelStatus = {
   slack: { enabled: false },
 };
 
+/** One managed host in the topology snapshot the lazy Topology screen reads. */
+const TOPOLOGY_HOST_NODE: TopologyNode = {
+  id: 'host-a',
+  kind: 'host',
+  label: 'sim-host-a',
+  status: 'up',
+  ports: [8080],
+  stale: false,
+};
+
+/** The external leaf that host connected to. */
+const TOPOLOGY_EXTERNAL_NODE: TopologyNode = {
+  id: 'external-1',
+  kind: 'external',
+  label: '203.0.113.7',
+  status: null,
+  ports: [],
+  stale: false,
+};
+
+/** The snapshot `GET /api/v1/topology` answers with: the host, its leaf and their link. */
+const TOPOLOGY_SNAPSHOT: TopologySnapshot = {
+  nodes: [TOPOLOGY_HOST_NODE, TOPOLOGY_EXTERNAL_NODE],
+  links: [
+    {
+      source: TOPOLOGY_HOST_NODE.id,
+      target: TOPOLOGY_EXTERNAL_NODE.id,
+      ports: [443],
+      established_count: 2,
+    },
+  ],
+  generated_at: '2026-05-04T10:15:00.000Z',
+  stale: false,
+};
+
 /** The `401` an absent refresh cookie produces: the normal anonymous cold start. */
 const UNAUTHORIZED: StubResponse = {
   status: 401,
@@ -216,6 +256,12 @@ const CONTAINERS_EMPTY = 'No containers on this host.';
 /** The not-found state's copy. */
 const NOT_FOUND_MESSAGE = 'This screen does not exist.';
 const NOT_FOUND_LINK_LABEL = 'Back to the fleet';
+
+/** The lazily loaded Topology screen's title: its level-1 heading and its nav link's name. */
+const TOPOLOGY_TITLE = 'Topology';
+
+/** Accessible name of the Topology screen's node list table. */
+const TOPOLOGY_NODE_LIST_CAPTION = 'Nodes in this snapshot';
 
 /** The error boundary's copy and the witness its guarded child renders once healthy. */
 const RENDER_FAILED_MESSAGE = 'This screen could not be rendered.';
@@ -527,6 +573,42 @@ describe('AppRoutes: the host detail layout and its sections', () => {
     expect(
       containerCalls.every((call) => call.path === `/api/v1/hosts/${HOST_ID}/containers`),
     ).toBe(true);
+  });
+});
+
+/* ============================================================================
+ * The lazily loaded screens
+ * ========================================================================== */
+
+describe('AppRoutes: a screen split out of the initial bundle', () => {
+  it('resolves /topology through the shell suspense boundary and renders it inside the shell', async () => {
+    const stub = installStub({
+      ...sessionHandlers(OPERATOR),
+      ...SHELL_HANDLERS,
+      'GET /api/v1/topology': () => ({ body: TOPOLOGY_SNAPSHOT }),
+    });
+
+    mountRoutes('/topology');
+
+    // The shell is eager, so it is on screen while the screen's chunk loads;
+    // the lazy screen lands in its main landmark once the chunk has arrived.
+    const nav = await screen.findByRole('navigation', { name: PRIMARY_NAV_LABEL });
+    expect(within(nav).getByRole('link', { name: TOPOLOGY_TITLE })).toHaveAttribute(
+      'href',
+      '/topology',
+    );
+
+    const main = screen.getByRole('main');
+    expect(
+      await within(main).findByRole('heading', { level: 1, name: TOPOLOGY_TITLE }),
+    ).toBeInTheDocument();
+
+    // The screen's own read ran and its node list shows the snapshot's nodes.
+    const nodeList = await within(main).findByRole('table', { name: TOPOLOGY_NODE_LIST_CAPTION });
+    expect(await within(nodeList).findByText(TOPOLOGY_HOST_NODE.label)).toBeInTheDocument();
+    expect(within(nodeList).getByText(TOPOLOGY_EXTERNAL_NODE.label)).toBeInTheDocument();
+    expect(callsForOrThrow(stub, '/api/v1/topology').length).toBeGreaterThan(0);
+    expect(screen.getByTestId(LOCATION_TEST_ID)).toHaveTextContent('/topology');
   });
 });
 

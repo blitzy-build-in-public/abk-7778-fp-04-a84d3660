@@ -16,8 +16,12 @@
  *   with their overrides, `useAlerts(filters)` the instance queue under the
  *   filters held below, and a single `useHosts()` the fleet list that the host
  *   filter, `AlertTable` and `OverrideEditor` all share — no child fetches the
- *   fleet again. Server state stays in TanStack Query (plan 0.14.1): this page
- *   holds only the view, the filters, which dialog is open and the one toast.
+ *   fleet again. The linked-alert selection adds one more `useAlerts` call, the
+ *   unfiltered lookup that finds the row the URL names; its query key is the
+ *   Active view's own default key, so it adds a second request only when that
+ *   row is resolved and the History view also asks for `state=resolved`. Server
+ *   state stays in TanStack Query (plan 0.14.1): this page holds only the view,
+ *   the filters, which dialog is open and the one toast.
  * - **"Active" is the open queue and "History" the resolved history, over one
  *   query key.** `GET /api/v1/alerts` takes a single `state` parameter and
  *   matches it exactly over the four machine states (plan 0.7.3), so there is
@@ -30,6 +34,20 @@
  *   offer can be one the view would then hide. The chronological event timeline
  *   is `GET /api/v1/incidents` (plan 0.4.6) and belongs to the uptime screens;
  *   this page does not call it.
+ * - **The screen lands on the instance an incident link names.** The incident
+ *   timeline's "View alert #N" link carries `?alert=<id>` (`GET /incidents`
+ *   returns `alert_id`, plan 0.7.3), and this screen is the reader of that
+ *   parameter: a positive integer id selects that instance — the Active view
+ *   when it is open, History when it is resolved — and the queue shows that row
+ *   alone with a note naming it and a "Show all alerts" control that drops the
+ *   parameter. An id the list does not hold is stated in place of the table
+ *   rather than shown as an empty queue, and any view or filter change drops
+ *   the selection so the whole view returns. A malformed or absent value
+ *   selects nothing and the screen behaves exactly as it does without one. The
+ *   row is looked up through the same `GET /api/v1/alerts` read and its view
+ *   and default filter are derived from its state rather than written into
+ *   state, so the screen follows the data in the same render and no effect has
+ *   to catch up.
  * - **Push invalidates; this page reads no payload.** The page holds the
  *   `alerts` topic for its lifetime through `useStream`; the hook invalidates
  *   the `['alerts']` query root on `alert.state` and `alert.event` envelopes
@@ -68,6 +86,7 @@
  */
 import { useEffect, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
+import { useSearchParams } from 'react-router';
 
 import type { AlertFilters } from '../../api/queries';
 import { useAlertRules, useAlerts, useHosts } from '../../api/queries';
@@ -157,6 +176,15 @@ const ACTIVE_STATE_SCOPE: AlertStateScope = {
  */
 const INITIAL_FILTERS: AlertFilters = {};
 
+/**
+ * The filters the linked-alert lookup runs with: none at all. `GET
+ * /api/v1/alerts` with no `state` returns every instance, open and resolved,
+ * so the row the URL names is found whatever state it is in. The key is the one
+ * the Active view uses by default, so an open linked instance adds no request
+ * beyond the queue's own.
+ */
+const LINKED_LOOKUP_FILTERS: AlertFilters = {};
+
 /** Narrows a `Tabs` callback value to a view this page renders. */
 function isAlertsView(value: string): value is AlertsView {
   return value === 'rules' || value === 'active' || value === 'history';
@@ -171,6 +199,17 @@ function withoutState(filters: AlertFilters): AlertFilters {
   const next: AlertFilters = { ...filters };
   delete next.state;
   return next;
+}
+
+/**
+ * The filters with an instance view's default `state` applied — History asks
+ * the API for `resolved`, the Active view drops the key — leaving the object
+ * that was passed untouched. Both a tab switch and the linked alert's view use
+ * it, so the two cannot drift apart.
+ */
+function withViewDefaultState(filters: AlertFilters, view: InstanceView): AlertFilters {
+  const defaultState = INSTANCE_VIEW_DEFAULT_STATE[view];
+  return defaultState === null ? withoutState(filters) : { ...filters, state: defaultState };
 }
 
 /**
@@ -206,6 +245,51 @@ const OVERRIDE_RULE_LABEL = 'Override';
 const EMPTY_RULES_MESSAGE = 'No alert rules yet.';
 const RULES_ERROR_FALLBACK = 'The alert rules could not be loaded.';
 const ALERTS_ERROR_FALLBACK = 'The alerts could not be loaded.';
+
+/**
+ * The query parameter the incident timeline's "View alert #N" link carries:
+ * `IncidentTimeline` builds `/alerts?alert=<id>` from `Incident['alert_id']`
+ * (plan 0.7.3), and this screen is its reader.
+ */
+const LINKED_ALERT_PARAM = 'alert';
+
+/** Control that drops the linked-alert selection and returns to the whole view. */
+const SHOW_ALL_ALERTS_LABEL = 'Show all alerts';
+
+/** The only shape a usable linked alert id takes: digits, with no sign or decimal part. */
+const LINKED_ALERT_ID_PATTERN = /^[0-9]+$/;
+
+/**
+ * The alert id the URL names, or `null` when it names none this screen can
+ * select: the parameter absent, a value that is not digits, or a number that
+ * is not a positive safe integer (`0`, a negative id, an id beyond
+ * `Number.MAX_SAFE_INTEGER`). A `null` leaves the screen exactly as it is
+ * without the parameter.
+ */
+function parseLinkedAlertId(raw: string | null): number | null {
+  if (raw === null) {
+    return null;
+  }
+  const digits = raw.trim();
+  if (!LINKED_ALERT_ID_PATTERN.test(digits)) {
+    return null;
+  }
+  const id = Number(digits);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+/** The note above the queue while it is narrowed to the instance the URL named. */
+function linkedAlertNote(id: number): string {
+  return `Showing alert #${id}.`;
+}
+
+/**
+ * What the instance card says when the URL names an id the alert list does not
+ * hold: a sentence, not an empty table that would read as "no alerts at all".
+ */
+function linkedAlertMissing(id: number): string {
+  return `Alert #${id} is not in the alert list.`;
+}
 
 const COLUMN_HEADERS = {
   name: 'Name',
@@ -675,6 +759,34 @@ const INTRO_STYLE: CSSProperties = {
   overflowWrap: 'break-word',
 };
 
+/**
+ * The sentence naming the instance the URL selected: the muted body text the
+ * page intro uses, so the note reads as an annotation on the queue beneath it
+ * rather than as a second heading.
+ */
+const LINKED_BANNER_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+};
+
+/**
+ * Body wrapper of the two instance views. It repeats `AlertTable`'s own
+ * container rhythm (`space[3]` between its filters and its table) so the
+ * linked-alert note sits above the queue at the spacing the table already uses
+ * between its children, and it is no scroll container: the `Table` primitive
+ * stays the only scroll region.
+ */
+const INSTANCE_BODY_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[3],
+  minWidth: 0,
+};
+
 /** Digits that do not shift the layout as they change: the breach count and the repeat interval. */
 const NUMERIC_STYLE: CSSProperties = {
   fontFamily: fonts.mono,
@@ -711,10 +823,16 @@ interface ToastState {
  * ========================================================================== */
 
 /**
- * The `/alerts` route: the three views over one rule query and one instance
- * query, the two admin-gated dialogs and the single toast. Takes no props — the
- * router mounts it as the route element — and reads every role decision through
- * `RoleGate`.
+ * The `/alerts` route: the three views over one rule query and the instance
+ * queue's query — plus the unfiltered lookup that finds the alert the URL
+ * names — the two admin-gated dialogs and the single toast. Takes no props —
+ * the router mounts it as the route element — and reads every role decision
+ * through `RoleGate`. It also consumes the `alert` query parameter the incident
+ * timeline's "View alert #N" link carries: the named instance is landed on —
+ * Active when it is open, History when it is resolved — shown alone with a note
+ * and a "Show all alerts" control, reported as absent when the list does not
+ * hold it, and dropped from the selection by any view or filter change. A value
+ * that is not a positive integer id selects nothing.
  */
 export function AlertsPage(): ReactElement {
   const [view, setView] = useState<AlertsView>(DEFAULT_VIEW);
@@ -723,8 +841,58 @@ export function AlertsPage(): ReactElement {
   const [overrideDialog, setOverrideDialog] = useState<AlertRuleWithOverrides | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
+  /*
+   * The link contract with the uptime screen: `IncidentTimeline` builds
+   * `/alerts?alert=<id>` with `Link`, and this screen is the only reader of
+   * that parameter. A value that is not a positive integer id selects nothing,
+   * so a hand-edited or truncated URL leaves the queue exactly as it is without
+   * the parameter.
+   */
+  const [searchParams, setSearchParams] = useSearchParams();
+  const linkedAlertId = parseLinkedAlertId(searchParams.get(LINKED_ALERT_PARAM));
+
   const rulesQuery = useAlertRules();
-  const alertsQuery = useAlerts(filters);
+
+  /*
+   * The instance the URL names, looked up in the unfiltered list: `GET
+   * /api/v1/alerts` with no `state` returns every instance, open and resolved,
+   * so the linked row is found whatever state it is in, through the one
+   * instance endpoint the screen already calls. The lookup runs only while the
+   * URL names an alert, and its key is the Active view's own default key, so an
+   * open linked instance costs no request beyond the queue's.
+   */
+  const linkedLookupQuery = useAlerts(LINKED_LOOKUP_FILTERS, {
+    enabled: linkedAlertId !== null,
+  });
+  const linkedRow =
+    linkedAlertId === null
+      ? undefined
+      : linkedLookupQuery.data?.find((row) => row.instance.id === linkedAlertId);
+
+  /*
+   * The view the screen shows and the filters its query runs under. A linked
+   * instance decides the view: an open one (`pending`, `firing` or
+   * `acknowledged`, plan 0.4.6) is an Active-view row and a resolved one belongs
+   * to History; without a linked row the operator's own view stands. Both are
+   * derived from the row rather than written into state, so the view follows
+   * the data in the same render, nothing has to catch up in an effect, and a
+   * refetch cannot loop. While the derived view differs from the operator's,
+   * the query runs under that view's default `state` filter — History asks for
+   * `resolved` — exactly as a tab switch would set it.
+   */
+  const linkedView: InstanceView | null =
+    linkedRow === undefined
+      ? null
+      : linkedRow.instance.state === 'resolved'
+        ? 'history'
+        : 'active';
+  const activeView: AlertsView = linkedView ?? view;
+  const effectiveFilters: AlertFilters =
+    linkedView !== null && linkedView !== view
+      ? withViewDefaultState(filters, linkedView)
+      : filters;
+
+  const alertsQuery = useAlerts(effectiveFilters);
   const hostsQuery = useHosts();
 
   /*
@@ -748,7 +916,12 @@ export function AlertsPage(): ReactElement {
   const hostNameFor = (hostId: string): string => hostNames.get(hostId) ?? hostId;
 
   const rulesError = messageOf(rulesQuery.error, RULES_ERROR_FALLBACK);
-  const alertsError = messageOf(alertsQuery.error, ALERTS_ERROR_FALLBACK);
+  // Either instance read failing fails the card: the queue's own read, or the
+  // lookup that decides which row the URL names.
+  const alertsError = messageOf(
+    alertsQuery.error ?? linkedLookupQuery.error,
+    ALERTS_ERROR_FALLBACK,
+  );
 
   const showToast = (message: string, tone: ToastTone): void => {
     setToast({ tone, message });
@@ -760,6 +933,41 @@ export function AlertsPage(): ReactElement {
 
   const retryAlerts = (): void => {
     void alertsQuery.refetch();
+    if (linkedAlertId !== null) {
+      void linkedLookupQuery.refetch();
+    }
+  };
+
+  /*
+   * Dropping the linked-alert selection rewrites the URL in place: `replace` so
+   * Back returns to where the operator came from (the incident timeline, say)
+   * instead of stepping through the queue's own selection states, and the
+   * functional updater so the deletion is applied to the parameters in force
+   * when the update runs rather than to the ones this render read.
+   */
+  const clearLinkedAlert = (): void => {
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.delete(LINKED_ALERT_PARAM);
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
+  /*
+   * Leaving a linked selection keeps the operator in the view the linked
+   * instance opened: a resolved instance widens into the whole resolved history
+   * rather than jumping to the open queue, so that view and its default `state`
+   * filter are committed to state before the URL parameter goes.
+   */
+  const showAllAlerts = (): void => {
+    if (linkedView !== null && linkedView !== view) {
+      setView(linkedView);
+      setFilters(effectiveFilters);
+    }
+    clearLinkedAlert();
   };
 
   /*
@@ -767,20 +975,40 @@ export function AlertsPage(): ReactElement {
    * the host and window the operator already chose: History asks the API for
    * `resolved`, while the Active view drops the key so the request carries no
    * `state` at all. The Rules view reads a different query, so it leaves the
-   * filters alone for the return trip.
+   * filters alone for the return trip. Any view change drops the linked-alert
+   * selection: the selection belongs to the view it landed on, and an operator
+   * who leaves that view has asked for the whole one.
    */
   const handleViewChange = (value: string): void => {
     if (!isAlertsView(value)) {
       return;
     }
+    if (linkedAlertId !== null) {
+      clearLinkedAlert();
+    }
     setView(value);
     if (value === 'rules') {
       return;
     }
-    const defaultState = INSTANCE_VIEW_DEFAULT_STATE[value];
-    setFilters((current) =>
-      defaultState === null ? withoutState(current) : { ...current, state: defaultState },
-    );
+    setFilters((current) => withViewDefaultState(current, value));
+  };
+
+  /*
+   * A filter change is the operator asking for a different slice of the queue,
+   * so it drops the linked-alert selection before applying the new filters: a
+   * single row kept on screen under filters the operator just changed would
+   * answer a different question than the one asked. The view the linked
+   * instance opened stays, so a filter chosen in the resolved history is read
+   * in the resolved history rather than in the queue the state would hide.
+   */
+  const handleFiltersChange = (next: AlertFilters): void => {
+    if (linkedAlertId !== null) {
+      if (linkedView !== null && linkedView !== view) {
+        setView(linkedView);
+      }
+      clearLinkedAlert();
+    }
+    setFilters(next);
   };
 
   const openCreateRule = (): void => {
@@ -825,6 +1053,25 @@ export function AlertsPage(): ReactElement {
 
   const ruleColumns = buildRuleColumns(hostNameFor, openEditRule, openOverrideEditor);
 
+  /*
+   * What the instance views show for the URL's selection. The missing sentence
+   * is produced only once the lookup has settled: a row that has not arrived
+   * yet is loading, and a failed read keeps the table's own error surface with
+   * its retry rather than claiming the id is not in the list.
+   */
+  const linkedMissingMessage =
+    linkedAlertId !== null &&
+    linkedRow === undefined &&
+    !linkedLookupQuery.isLoading &&
+    alertsError === null
+      ? linkedAlertMissing(linkedAlertId)
+      : null;
+
+  const linkedBanner =
+    linkedAlertId !== null && linkedRow !== undefined ? (
+      <p style={LINKED_BANNER_STYLE}>{linkedAlertNote(linkedAlertId)}</p>
+    ) : null;
+
   return (
     <>
       <div style={PAGE_STYLE}>
@@ -835,12 +1082,12 @@ export function AlertsPage(): ReactElement {
 
         <Tabs
           items={VIEW_TAB_ITEMS}
-          value={view}
+          value={activeView}
           onChange={handleViewChange}
           aria-label={VIEW_TAB_LIST_LABEL}
         />
 
-        {view === 'rules' ? (
+        {activeView === 'rules' ? (
           <Card
             title={RULES_CARD_TITLE}
             actions={
@@ -869,24 +1116,62 @@ export function AlertsPage(): ReactElement {
             )}
           </Card>
         ) : (
-          <Card title={view === 'active' ? ACTIVE_CARD_TITLE : HISTORY_CARD_TITLE}>
-            <AlertTable
-              rows={viewAlertRows(view, alertsQuery.data ?? [])}
-              loading={alertsQuery.isLoading}
-              error={alertsError}
-              onRetry={retryAlerts}
-              filters={filters}
-              onFiltersChange={setFilters}
-              hosts={hostOptions}
-              caption={ALERTS_TABLE_CAPTION}
-              // The Active view keeps only the open states, so its State
-              // filter offers those alone under "All open"; History passes no
-              // scope and keeps the default four-state filter.
-              stateScope={view === 'active' ? ACTIVE_STATE_SCOPE : undefined}
-              // A resolved instance has nothing left to acknowledge, so the
-              // History view passes no actions at all and the column is absent.
-              actions={view === 'active' ? renderAlertActions : undefined}
-            />
+          <Card
+            title={activeView === 'active' ? ACTIVE_CARD_TITLE : HISTORY_CARD_TITLE}
+            actions={
+              // The linked-alert selection is the only thing "Show all alerts"
+              // clears, so the control exists only while a selection stands.
+              linkedAlertId === null ? undefined : (
+                <Button variant="secondary" size="sm" onClick={showAllAlerts}>
+                  {SHOW_ALL_ALERTS_LABEL}
+                </Button>
+              )
+            }
+          >
+            {linkedMissingMessage !== null ? (
+              /*
+               * The id the URL names is not in the alert list: a sentence in
+               * place of the table, because an empty table would read as "no
+               * alerts at all" rather than "not this one".
+               */
+              <StateMessage kind="empty" message={linkedMissingMessage} />
+            ) : (
+              <div style={INSTANCE_BODY_STYLE}>
+                {linkedBanner}
+                <AlertTable
+                  // The rows the view renders: its own rows without a
+                  // selection, and the linked row alone with one.
+                  rows={
+                    linkedAlertId === null
+                      ? viewAlertRows(activeView, alertsQuery.data ?? [])
+                      : linkedRow === undefined
+                        ? []
+                        : [linkedRow]
+                  }
+                  // Either instance read still in flight is the loading
+                  // surface: the queue's own read, or the lookup that decides
+                  // which row the URL names.
+                  loading={alertsQuery.isLoading || linkedLookupQuery.isLoading}
+                  error={alertsError}
+                  onRetry={retryAlerts}
+                  // The filters in force, so the State control reads the view's
+                  // default (`resolved` in the resolved history) and the host
+                  // and window the operator chose.
+                  filters={effectiveFilters}
+                  onFiltersChange={handleFiltersChange}
+                  hosts={hostOptions}
+                  caption={ALERTS_TABLE_CAPTION}
+                  // The Active view keeps only the open states, so its State
+                  // filter offers those alone under "All open"; History passes
+                  // no scope and keeps the default four-state filter.
+                  stateScope={activeView === 'active' ? ACTIVE_STATE_SCOPE : undefined}
+                  // A resolved instance has nothing left to acknowledge, so the
+                  // History view passes no actions at all and the column is
+                  // absent.
+                  actions={activeView === 'active' ? renderAlertActions : undefined}
+                />
+              </div>
+            )}
           </Card>
         )}
       </div>

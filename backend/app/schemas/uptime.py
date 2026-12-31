@@ -49,9 +49,10 @@ class AvailabilityIntervalRead(BaseModel):
     status: UptimeStatus
     started_at: UtcDatetime
     ended_at: UtcDatetime | None = None
-    # A short recorded cause chosen by the control plane — `agent_silent`,
-    # `agent_restarted`, `backend_restart` or `recovered` — never free text
-    # from a user or a host, so it can be displayed and filtered on as it is.
+    # A short recorded cause chosen by the control plane — `report`, `silence`,
+    # `agent_disconnected`, `auth_failed`, `host_down`, `closed`
+    # (`app.services.uptime.OPEN_REASONS`) — never free text from a user or a
+    # host, so it can be displayed and filtered on as it is.
     reason: str | None = None
 
 

@@ -6,26 +6,31 @@
  * The screen's actions are all driven through the real component and the real
  * query layer over the fetch stub in `src/test/render.tsx`:
  *
- * - Choose the window (the `TimeRangePicker` buttons) — all three reports
- *   re-issue over the new `from`/`to`.
- * - Choose the host scope (`HostScopeSelector`) — all three reports carry the
- *   host (`host_id` on `/uptime` and `/incidents`, `host_ids` as a one-element
- *   array on `/reports/sla`) and the summary names it.
+ * - Choose the window (the `TimeRangePicker` buttons) — both reports re-issue
+ *   over the new `from`/`to`.
+ * - Choose the host scope (`HostScopeSelector`) — both reports carry the host
+ *   (`host_id` on `/uptime`, `host_ids` as a one-element array on
+ *   `/reports/sla`) and the summary names it.
  * - Set the availability target (`Field` + `TextInput`, committed on Enter or
  *   blur) — only the SLA report re-issues, with the new `target`; an invalid
  *   draft shows the field message and requests nothing.
- * - Retry a failed report from its panel, and retry all three from the
- *   page-level error state when every report failed.
+ * - Retry a failed report from its panel, and retry both from the page-level
+ *   error state when both reports failed.
  * - Export the SLA table (`Export CSV`) — the report already on screen is
  *   serialised to CSV in the browser and named from the report's window,
  *   issuing no request; the control states why it is disabled while the report
  *   failed, is still loading, or carries no host in scope.
  *
- * Three rules the cases pin beyond the actions themselves:
+ * Four rules the cases pin beyond the actions themselves:
  *
  * - The reports are per-query (AAP 0.4.5): the page passes `slideWindow: false`
  *   to `useMetricRange`, so the 30-second report interval never re-anchors the
- *   window and never re-issues `/uptime`, `/reports/sla` or `/incidents`.
+ *   window and never re-issues `/uptime` or `/reports/sla`.
+ * - The page issues no third report request: the incident timeline renders the
+ *   SLA report's own `incidents`, the rows `_collect_incidents` builds for the
+ *   same window and host selection that `GET /api/v1/incidents` answers with,
+ *   so a page load issues one `/uptime`, one `/reports/sla` and no `/incidents`
+ *   request at all.
  * - The summary's Downtime figure and the SLA table's fleet roll-up state one
  *   number for one window: the judged window's unavailable time (its total
  *   minus its up seconds), the rule the report's `downtime_seconds` uses. A
@@ -81,7 +86,10 @@ const DEFAULT_TARGET = 99.9;
 /** The inline message a draft outside `(0, 100]` produces. */
 const TARGET_ERROR = 'Enter a percentage greater than 0 and at most 100';
 
-/** The page-level sentence when all three reports failed. */
+/**
+ * The page-level sentence when both reports failed: it names the three panels,
+ * which all lose their data when the two reports fail at once.
+ */
 const ALL_FAILED_MESSAGE =
   'The availability summary, SLA report and the incident timeline could not be loaded.';
 
@@ -385,14 +393,14 @@ function slaReportFor(call: FetchCall): SlaReportResponse {
 
 /**
  * The handlers every case starts from: the fleet list the scope selector reads
- * and the three reports the page requests. A case overrides a key to fail or
+ * and the two reports the page requests. A case overrides a key to fail or
  * narrow one endpoint; a later key in `handlers` replaces the default's value.
+ * No handler answers `GET /api/v1/incidents`: the page must not ask for it.
  */
 const DEFAULT_HANDLERS: FetchStubHandlers = {
   'GET /api/v1/hosts': () => ({ body: HOSTS }),
   'GET /api/v1/uptime': () => ({ body: UPTIME_RESPONSE }),
   'GET /api/v1/reports/sla': (call) => ({ body: slaReportFor(call) }),
-  'GET /api/v1/incidents': () => ({ body: INCIDENTS }),
 };
 
 /** Installs a fetch stub for one case; `unstubGlobals` restores it afterwards. */
@@ -515,7 +523,7 @@ afterEach(() => {
 });
 
 describe('UptimePage — the default view', () => {
-  it('renders the three reports over the default one-hour window and the 99.9 target', async () => {
+  it('renders both reports over the default one-hour window and the 99.9 target', async () => {
     const stub = installStub();
     renderWithProviders(<UptimePage />);
 
@@ -557,16 +565,23 @@ describe('UptimePage — the default view', () => {
     expect(within(timeline).getByText('Host web-1 stopped reporting')).toBeInTheDocument();
     expect(within(timeline).getByText('CPU above 90% is firing for web-1')).toBeInTheDocument();
     expect(within(timeline).getByRole('link', { name: 'View alert #42' })).toBeInTheDocument();
+    // The alert link's contract: the row links to the alert itself, which the
+    // Alerts page reads from its `alert` search parameter.
+    expect(within(timeline).getByRole('link', { name: 'View alert #42' })).toHaveAttribute(
+      'href',
+      '/alerts?alert=42',
+    );
     const timelineRows = within(timeline).getAllByRole('listitem');
     expect(timelineRows).toHaveLength(2);
     expect(timelineRows[0]).toHaveTextContent('Alert firing');
     expect(timelineRows[1]).toHaveTextContent('Host down');
 
     // Exactly one request per report, carrying the default one-hour window;
-    // the target rides on the SLA report alone.
+    // the target rides on the SLA report alone, and the timeline's rows came
+    // from that report, so `/incidents` is never asked for.
     expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(1);
     expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(1);
-    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
     expect(stub.callsFor('GET', '/api/v1/hosts')).toHaveLength(1);
 
     const uptimeCall = callAt(stub.callsFor('GET', '/api/v1/uptime'), 0);
@@ -579,11 +594,6 @@ describe('UptimePage — the default view', () => {
     expect(paramsOf(slaCall).get('from')).toBe(FROM_ONE_HOUR);
     expect(paramsOf(slaCall).get('to')).toBe(NOW_ISO);
     expect(paramsOf(slaCall).get('target')).toBe('99.9');
-
-    const incidentsCall = callAt(stub.callsFor('GET', '/api/v1/incidents'), 0);
-    expect(paramNamesOf(incidentsCall)).toEqual(['from', 'to']);
-    expect(paramsOf(incidentsCall).get('from')).toBe(FROM_ONE_HOUR);
-    expect(paramsOf(incidentsCall).get('to')).toBe(NOW_ISO);
   });
 });
 
@@ -615,7 +625,7 @@ describe('UptimePage — the reports stay per-query (AAP 0.4.5)', () => {
     await settle();
     await settle();
 
-    // The three reports have rendered over the default window.
+    // Both reports have rendered over the default window.
     expect(within(summaryPanel()).getByText('99.75%')).toBeInTheDocument();
     expect(within(slaPanel()).getByText('Target 99.9%')).toBeInTheDocument();
     expect(within(timelinePanel()).getByText('Host down')).toBeInTheDocument();
@@ -630,7 +640,7 @@ describe('UptimePage — the reports stay per-query (AAP 0.4.5)', () => {
     expect(Date.now()).toBe(NOW + REPORT_INTERVAL_MS * 3);
     expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(1);
     expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(1);
-    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
 
     // The clock really advanced: the host selector's 15 s fallback poll ran.
     expect(stub.callsFor('GET', '/api/v1/hosts').length).toBeGreaterThan(1);
@@ -646,7 +656,7 @@ describe('UptimePage — the reports stay per-query (AAP 0.4.5)', () => {
 });
 
 describe('UptimePage — the report parameters', () => {
-  it('re-issues all three reports over the new window when a range is chosen', async () => {
+  it('re-issues both reports over the new window when a range is chosen', async () => {
     const stub = installStub();
     renderWithProviders(<UptimePage />);
     await within(summaryPanel()).findByText('99.75%');
@@ -656,7 +666,8 @@ describe('UptimePage — the report parameters', () => {
 
     await waitFor(() => expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(2));
     await waitFor(() => expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(2));
-    await waitFor(() => expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(2));
+    // The timeline came along with the SLA report it renders, in one request.
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
     expect(stub.callsFor('GET', '/api/v1/hosts')).toHaveLength(1);
 
     const uptimeCall = callAt(stub.callsFor('GET', '/api/v1/uptime'), 1);
@@ -669,11 +680,6 @@ describe('UptimePage — the report parameters', () => {
     expect(paramsOf(slaCall).get('from')).toBe(FROM_SIX_HOURS);
     expect(paramsOf(slaCall).get('to')).toBe(NOW_ISO);
     expect(paramsOf(slaCall).get('target')).toBe('99.9');
-
-    const incidentsCall = callAt(stub.callsFor('GET', '/api/v1/incidents'), 1);
-    expect(paramNamesOf(incidentsCall)).toEqual(['from', 'to']);
-    expect(paramsOf(incidentsCall).get('from')).toBe(FROM_SIX_HOURS);
-    expect(paramsOf(incidentsCall).get('to')).toBe(NOW_ISO);
 
     expect(screen.getByRole('button', { name: 'Last 6 hours' })).toHaveAttribute(
       'aria-pressed',
@@ -708,7 +714,7 @@ describe('UptimePage — the report parameters', () => {
     await within(slaPanel()).findByText('Target 99.5%');
     expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(2);
     expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(1);
-    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
 
     const slaCall = callAt(stub.callsFor('GET', '/api/v1/reports/sla'), 1);
     expect(paramsOf(slaCall).get('target')).toBe('99.5');
@@ -770,7 +776,7 @@ describe('UptimePage — the report parameters', () => {
       // The previously committed target stays in use and nothing is requested.
       expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(1);
       expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(1);
-      expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+      expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
       expect(contextLine().textContent).toBe(
         expectedContext('Fleet', FROM_ONE_HOUR, NOW_ISO, '99.9%'),
       );
@@ -781,7 +787,7 @@ describe('UptimePage — the report parameters', () => {
     },
   );
 
-  it('scopes all three reports to the chosen host and names it on the summary', async () => {
+  it('scopes both reports to the chosen host and names it on the summary', async () => {
     const stub = installStub();
     renderWithProviders(<UptimePage />);
     await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
@@ -794,7 +800,9 @@ describe('UptimePage — the report parameters', () => {
 
     await waitFor(() => expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(2));
     await waitFor(() => expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(2));
-    await waitFor(() => expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(2));
+    // The timeline is scoped through the report it renders, with no request of
+    // its own.
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
 
     const uptimeCall = callAt(stub.callsFor('GET', '/api/v1/uptime'), 1);
     expect(paramNamesOf(uptimeCall)).toEqual(['from', 'host_id', 'to']);
@@ -809,12 +817,6 @@ describe('UptimePage — the report parameters', () => {
     expect(paramsOf(slaCall).get('from')).toBe(FROM_ONE_HOUR);
     expect(paramsOf(slaCall).get('to')).toBe(NOW_ISO);
 
-    const incidentsCall = callAt(stub.callsFor('GET', '/api/v1/incidents'), 1);
-    expect(paramNamesOf(incidentsCall)).toEqual(['from', 'host_id', 'to']);
-    expect(paramsOf(incidentsCall).get('host_id')).toBe(WEB_HOST.id);
-    expect(paramsOf(incidentsCall).get('from')).toBe(FROM_ONE_HOUR);
-    expect(paramsOf(incidentsCall).get('to')).toBe(NOW_ISO);
-
     await waitFor(() =>
       expect(contextLine().textContent).toBe(
         expectedContext('web-1', FROM_ONE_HOUR, NOW_ISO, '99.9%'),
@@ -826,36 +828,44 @@ describe('UptimePage — the report parameters', () => {
 });
 
 describe('UptimePage — failure and retry', () => {
-  it('degrades only the timeline when /incidents fails and retries that request alone', async () => {
-    let incidentsAttempts = 0;
+  it('shows an SLA failure on every panel; the timeline Retry re-issues it alone', async () => {
+    let slaAttempts = 0;
     const stub = installStub({
-      'GET /api/v1/incidents': () => {
-        incidentsAttempts += 1;
-        return incidentsAttempts === 1
-          ? errorEnvelope(500, 'internal_error', 'The incident timeline is unavailable.')
-          : { body: INCIDENTS };
+      'GET /api/v1/reports/sla': (call) => {
+        slaAttempts += 1;
+        return slaAttempts === 1
+          ? errorEnvelope(500, 'internal_error', 'The SLA report is unavailable.')
+          : { body: slaReportFor(call) };
       },
     });
     renderWithProviders(<UptimePage />);
 
+    // The timeline renders the report's own `incidents`, so the report's
+    // failure is the timeline's failure too — as it is the summary's, which
+    // reads its incident count from the same report.
     const timeline = timelinePanel();
-    const alert = await within(timeline).findByRole('alert');
-    expect(alert).toHaveTextContent('The incident timeline is unavailable.');
-    // The other two panels keep their content and there is no page-level error.
-    await within(summaryPanel()).findByText('99.75%');
-    await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+    const timelineAlert = await within(timeline).findByRole('alert');
+    expect(timelineAlert).toHaveTextContent('The SLA report is unavailable.');
+    await within(slaPanel()).findByRole('alert');
+    await within(summaryPanel()).findByRole('alert');
+    // One report failed, not both: the panels stay and no page-level error
+    // replaces them.
     expect(screen.queryByText(ALL_FAILED_MESSAGE)).toBeNull();
 
     fireEvent.click(within(timeline).getByRole('button', { name: 'Retry' }));
 
+    // The timeline panel's Retry re-issues the SLA report alone: the uptime
+    // summary's request is not repeated and no incidents request is ever made.
     await within(timeline).findByText('Host down');
     expect(within(timeline).queryByRole('alert')).toBeNull();
-    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(2);
+    await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+    await within(summaryPanel()).findByText('99.75%');
+    expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(2);
     expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(1);
-    expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
   });
 
-  it('degrades the SLA report when /reports/sla fails and retries that request alone', async () => {
+  it('fails the table and timeline on an SLA error; the table Retry recovers both', async () => {
     let slaAttempts = 0;
     const stub = installStub({
       'GET /api/v1/reports/sla': (call) => {
@@ -870,19 +880,23 @@ describe('UptimePage — failure and retry', () => {
     const sla = slaPanel();
     const alert = await within(sla).findByRole('alert');
     expect(alert).toHaveTextContent('The SLA report is unavailable.');
-    // The timeline is unaffected; the summary carries the same failure because
+    // The timeline is not unaffected: it renders the report's own `incidents`,
+    // so the same failure is its failure. The summary carries it too because
     // it reads its incident count from the SLA report.
-    await within(timelinePanel()).findByText('Host down');
+    await within(timelinePanel()).findByRole('alert');
     await within(summaryPanel()).findByRole('alert');
+    expect(screen.queryByText(ALL_FAILED_MESSAGE)).toBeNull();
 
     fireEvent.click(within(sla).getByRole('button', { name: 'Retry' }));
 
     await within(sla).findByRole('table', { name: /SLA report by host/ });
+    await within(timelinePanel()).findByText('Host down');
     await within(summaryPanel()).findByText('99.75%');
     expect(within(sla).queryByRole('alert')).toBeNull();
+    expect(within(timelinePanel()).queryByRole('alert')).toBeNull();
     expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(2);
     expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(1);
-    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
   });
 
   it('degrades only the summary when /uptime fails, and its Retry re-runs the SLA report too', async () => {
@@ -912,11 +926,11 @@ describe('UptimePage — failure and retry', () => {
     expect(within(summary).queryByRole('alert')).toBeNull();
     expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(2);
     expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(2);
-    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
   });
 
-  it('shows one page-level error when all three reports fail and retries all three', async () => {
-    const attempts = { uptime: 0, sla: 0, incidents: 0 };
+  it('shows one page-level error when both reports fail and retries both', async () => {
+    const attempts = { uptime: 0, sla: 0 };
     const stub = installStub({
       'GET /api/v1/uptime': () => {
         attempts.uptime += 1;
@@ -929,12 +943,6 @@ describe('UptimePage — failure and retry', () => {
         return attempts.sla === 1
           ? errorEnvelope(503, 'unavailable', 'The SLA report is unavailable.')
           : { body: slaReportFor(call) };
-      },
-      'GET /api/v1/incidents': () => {
-        attempts.incidents += 1;
-        return attempts.incidents === 1
-          ? errorEnvelope(503, 'unavailable', 'Incidents are unavailable.')
-          : { body: INCIDENTS };
       },
     });
     renderWithProviders(<UptimePage />);
@@ -958,7 +966,7 @@ describe('UptimePage — failure and retry', () => {
     expect(screen.queryByText(ALL_FAILED_MESSAGE)).toBeNull();
     expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(2);
     expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(2);
-    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(2);
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
   });
 
   it('shows a server 422 that names the target on the field', async () => {
@@ -1012,10 +1020,15 @@ describe('UptimePage — an empty window', () => {
         } satisfies UptimeResponse,
       }),
       'GET /api/v1/reports/sla': (call) => ({
-        // No host in scope: an empty per-host list and the roll-up it implies.
-        body: { ...slaReportFor(call), per_host: [], fleet: fleetRollup([]) },
+        // No host in scope and no incidents in the window: an empty per-host
+        // list, the roll-up it implies and an empty timeline the report carries.
+        body: {
+          ...slaReportFor(call),
+          per_host: [],
+          fleet: fleetRollup([]),
+          incidents: [],
+        },
       }),
-      'GET /api/v1/incidents': () => ({ body: [] }),
     });
     renderWithProviders(<UptimePage />);
 
@@ -1033,11 +1046,12 @@ describe('UptimePage — an empty window', () => {
     expect(await within(sla).findByText(EMPTY_SLA)).toBeInTheDocument();
     expect(within(sla).getByText('Target 99.9%')).toBeInTheDocument();
 
-    // No incidents: the timeline states it rather than rendering an empty list.
+    // No incidents: the timeline states it rather than rendering an empty list,
+    // and the empty rows came from the report, with no incidents request made.
     const timeline = timelinePanel();
     expect(await within(timeline).findByText(EMPTY_TIMELINE)).toBeInTheDocument();
     expect(within(timeline).queryByRole('list')).toBeNull();
-    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
   });
 });
 
@@ -1185,7 +1199,7 @@ describe('UptimePage — the SLA table export', () => {
     // The rows were already on screen: the export asked the server for nothing.
     expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(1);
     expect(stub.callsFor('GET', '/api/v1/uptime')).toHaveLength(1);
-    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(1);
+    expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
   });
 
   it('is disabled with its reason while the SLA report is still loading', () => {

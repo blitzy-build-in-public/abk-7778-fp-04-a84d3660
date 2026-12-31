@@ -118,7 +118,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Final, NoReturn
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, literal, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -587,18 +587,40 @@ async def _incidents_by_host(
     cannot produce a negative mean.
     """
     keys = [host.host_id for host in hosts]
-    fired = select(AlertEvent.instance_id).where(AlertEvent.event_type.in_(_FIRING_EVENT_TYPES))
-    statement = select(
-        AlertInstance.host_id,
-        AlertInstance.started_at,
-        AlertInstance.acknowledged_at,
-        AlertInstance.resolved_at,
-    ).where(
-        AlertInstance.host_id.in_(keys),
-        AlertInstance.state != AlertState.pending.value,
-        AlertInstance.id.in_(fired),
-        AlertInstance.started_at < end,
-        or_(AlertInstance.resolved_at.is_(None), AlertInstance.resolved_at > begin),
+    # Whether an instance ever fired is asked per candidate instance, as a lateral probe
+    # into ``alert_events`` by ``instance_id`` — the column ``ix_alert_events_instance_id``
+    # leads with — rather than as an uncorrelated ``id IN (SELECT instance_id ...)``: that
+    # form resolves the set of every instance that ever fired across the whole 400-day
+    # retained event history (plan 0.4.4) before the window predicates can exclude a single
+    # row, so the report would scan the whole history instead of reading the events of the
+    # instances the window already selected.
+    fired_event = (
+        select(literal(1).label("fired"))
+        .where(
+            AlertEvent.instance_id == AlertInstance.id,
+            AlertEvent.event_type.in_(_FIRING_EVENT_TYPES),
+        )
+        .limit(1)
+        .correlate(AlertInstance)
+        .lateral("fired_event")
+    )
+    statement = (
+        select(
+            AlertInstance.host_id,
+            AlertInstance.started_at,
+            AlertInstance.acknowledged_at,
+            AlertInstance.resolved_at,
+        )
+        .select_from(AlertInstance)
+        # One row at most per instance (the probe's LIMIT 1), so this is the firing
+        # requirement and never a multiplier of the incident rows.
+        .join(fired_event, true())
+        .where(
+            AlertInstance.host_id.in_(keys),
+            AlertInstance.state != AlertState.pending.value,
+            AlertInstance.started_at < end,
+            or_(AlertInstance.resolved_at.is_(None), AlertInstance.resolved_at > begin),
+        )
     )
     per_host = {key: _HostIncidents() for key in keys}
     for host_id, started_at, acknowledged_at, resolved_at in (

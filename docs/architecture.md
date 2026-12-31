@@ -189,8 +189,7 @@ and is bridged to the agent as `pty.data` frames on the host's control channel. 
 experience is an SSH-grade shell; the transport is the agent's already-authenticated outbound
 channel rather than a second inbound path to the host. A managed host therefore needs no
 inbound port, and the control plane stores no SSH private key, no host password and no
-certificate. The reasoning behind that reading of the requirement is recorded in plan section
-0.1.2, and the operation's constraints in section 0.4.3.
+certificate.
 
 ## Data flows
 

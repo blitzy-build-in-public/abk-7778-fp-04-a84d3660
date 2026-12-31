@@ -1075,6 +1075,7 @@ linear chain:
 | `0008` | `0008_retention_and_alert_indexes.py` | the seven indexes the retention deletes and `list_alerts` read by: `ix_alert_instances_started`, `ix_alert_instances_host_started`, the partial `ix_alert_instances_resolved_at`, `ix_notification_deliveries_sent_at`, `ix_notification_state_last_sent_at`, `ix_services_health_events_created_at` and `ix_job_runs_started_at` |
 | `0009` | `0009_host_alive_metric.py` | widens `ck_alert_rules_metric_allowed` to admit the system-owned `host.alive` metric the synthetic `host_down` alert rule is stored under |
 | `0010` | `0010_host_status_events_ended_at.py` | the partial `ix_host_status_events_ended_at` on `host_status_events (ended_at) WHERE ended_at IS NOT NULL`, which the `host_status_events` retention delete now reads by |
+| `0011` | `0011_alert_event_and_delivery_indexes.py` | `ix_alert_events_instance_id` and `ix_alert_events_event_type` on `alert_events`, plus `ix_notification_deliveries_instance_id` on `notification_deliveries`: the `instance_id` indexes the `alert_instances` retention cascade deletes by and the SLA report's per-instance firing probe reads by |
 
 A change to either table is a new Alembic migration — editing a model without a
 matching revision (or a revision without the matching model) is caught by

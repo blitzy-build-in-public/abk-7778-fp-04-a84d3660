@@ -96,6 +96,13 @@ var spoolFS = spoolFilesystem{
 //
 // Every exported method takes the spool's mutex and the package starts no goroutines, so the
 // reporting loop and the recovery flush can share one *Spool safely.
+//
+// The records it warns about — a torn append repaired, an oversized record discarded, the cap
+// exceeded, an unreadable drop counter, a stale temporary file — are the events an operator
+// needs, so they travel through the logger the agent configured rather than through the
+// package-level default. The agent's log is JSON on stderr and --log-level governs it
+// (docs/agent.md), and only a record written through that handler reaches the journal in the
+// shape and at the level the operator asked for.
 type Spool struct {
 	mu sync.Mutex
 
@@ -103,6 +110,7 @@ type Spool struct {
 	recordsPath string
 	droppedPath string
 	maxBytes    int64
+	logger      *slog.Logger
 
 	size    int64 // bytes the records file occupies on disk
 	count   int   // complete records in the records file
@@ -116,15 +124,25 @@ type Spool struct {
 
 // OpenSpool opens the spool kept in dir, creating the directory (0o700) and, when they are
 // absent, the records file (0o600). A maxBytes of zero or less selects DefaultSpoolMaxBytes.
+// A nil logger selects slog.Default(), so a caller that has not configured logging still
+// gets the warnings through the one handler the process installed.
+//
+// The logger is a parameter rather than slog.Default() read at the point of use because the
+// agent installs its own JSON handler on stderr with a level the --log-level flag sets, and
+// never installs it as the default: a spool that logged through the package-level default
+// would write Go's text format at the default handler's level, bypassing both the JSON
+// contract docs/agent.md publishes and the level the operator asked for. The caller's logger
+// is what keeps these records in the same stream and at the same level as the rest of the
+// agent's (AAP §0.14.1).
 //
 // Configuration reaches the spool as primitives rather than as a *config.Config so a test can
 // build a spool from t.TempDir() without fabricating a whole agent configuration; the caller
-// holds the configuration and passes StateDir and SpoolMaxBytes.
+// holds the configuration and passes StateDir, SpoolMaxBytes and the agent's logger.
 //
 // Opening repairs what a killed process leaves behind: a record without its trailing '\n' is
 // a torn append and is removed, as is a record longer than maxRecordBytes. At most one report
 // is lost, and the next collection replaces it within one report interval.
-func OpenSpool(dir string, maxBytes int64) (*Spool, error) {
+func OpenSpool(dir string, maxBytes int64, logger *slog.Logger) (*Spool, error) {
 	if dir == "" {
 		return nil, errors.New("spool open: directory is required")
 	}
@@ -139,6 +157,7 @@ func OpenSpool(dir string, maxBytes int64) (*Spool, error) {
 		recordsPath: filepath.Join(dir, spoolRecordsFile),
 		droppedPath: filepath.Join(dir, spoolDroppedFile),
 		maxBytes:    maxBytes,
+		logger:      logger,
 	}
 	s.removeStaleTemps()
 	// The pending drop count is read before the records file is repaired: recovery adds the
@@ -152,6 +171,16 @@ func OpenSpool(dir string, maxBytes int64) (*Spool, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// log returns the logger the spool's records go through, falling back to the default one when
+// the spool was opened without a logger — the same fallback Reporter.log makes, so a spool
+// built without one still reports what it repaired rather than panicking.
+func (s *Spool) log() *slog.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return slog.Default()
 }
 
 // recoverRecords measures the records file and compacts it if the previous process died
@@ -183,10 +212,10 @@ func (s *Spool) recoverRecords() error {
 
 	if stats.tornTail || stats.oversized > 0 || stats.blank > 0 {
 		if stats.tornTail {
-			slog.Warn("spool: discarded a report torn by an interrupted append", "path", s.recordsPath)
+			s.log().Warn("spool: discarded a report torn by an interrupted append", "path", s.recordsPath)
 		}
 		if stats.blank > 0 {
-			slog.Warn("spool: discarded empty lines in the records file", "path", s.recordsPath, "lines", stats.blank)
+			s.log().Warn("spool: discarded empty lines in the records file", "path", s.recordsPath, "lines", stats.blank)
 		}
 		size, count, _, err = s.rewrite(0)
 		if err != nil {
@@ -194,7 +223,7 @@ func (s *Spool) recoverRecords() error {
 		}
 	}
 	if stats.oversized > 0 {
-		slog.Warn("spool: discarded records over the per-record read limit",
+		s.log().Warn("spool: discarded records over the per-record read limit",
 			"path", s.recordsPath, "records", stats.oversized, "limit_bytes", maxRecordBytes)
 		s.dropped += int64(stats.oversized)
 		if err := s.persistDropped(); err != nil {
@@ -270,7 +299,7 @@ func (s *Spool) Append(batch []byte) error {
 	}
 	if dropped > 0 {
 		s.dropped += int64(dropped)
-		slog.Warn("spool: dropped the oldest reports to stay within the spool cap",
+		s.log().Warn("spool: dropped the oldest reports to stay within the spool cap",
 			"records_dropped", dropped, "pending_dropped", s.dropped, "max_bytes", s.maxBytes)
 		// The rewrite has already put the new record in place, so a failure to persist the
 		// counter does not undo the append: the in-memory count stays correct and the next
@@ -302,7 +331,7 @@ func (s *Spool) appendLocked(batch []byte) error {
 		// Rolling the file back to the size the queue had before this call keeps every line
 		// in the file a whole record even when the disk is full.
 		if terr := f.Truncate(s.size); terr != nil {
-			werr = fmt.Errorf("%w (rollback truncate: %v)", werr, terr)
+			werr = fmt.Errorf("%w (rollback truncate: %w)", werr, terr)
 		}
 		_ = f.Close() // the write error is the one worth reporting
 		return fmt.Errorf("spool append: write record: %w", werr)
@@ -589,7 +618,7 @@ func (s *Spool) persistDropped() error {
 	}
 	if err := spoolFS.rename(tmp, s.droppedPath); err != nil {
 		if rerr := spoolFS.remove(tmp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return fmt.Errorf("replace drop counter: %w (cleanup: %v)", err, rerr)
+			return fmt.Errorf("replace drop counter: %w (cleanup: %w)", err, rerr)
 		}
 		return fmt.Errorf("replace drop counter: %w", err)
 	}
@@ -614,7 +643,7 @@ func (s *Spool) loadDropped() error {
 	n, perr := strconv.ParseInt(text, 10, 64)
 	if perr != nil || n < 0 {
 		// The file's content is deliberately not logged: a corrupt counter may hold anything.
-		slog.Warn("spool: drop counter is unreadable, treating it as zero", "path", s.droppedPath)
+		s.log().Warn("spool: drop counter is unreadable, treating it as zero", "path", s.droppedPath)
 		return nil
 	}
 	s.dropped = n
@@ -630,10 +659,10 @@ func (s *Spool) removeStaleTemps() {
 		err := spoolFS.remove(path)
 		switch {
 		case err == nil:
-			slog.Warn("spool: removed a temporary file left by an interrupted rewrite", "path", path)
+			s.log().Warn("spool: removed a temporary file left by an interrupted rewrite", "path", path)
 		case errors.Is(err, os.ErrNotExist):
 		default:
-			slog.Warn("spool: could not remove a temporary file", "path", path, "error", err)
+			s.log().Warn("spool: could not remove a temporary file", "path", path, "error", err)
 		}
 	}
 }

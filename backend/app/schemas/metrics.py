@@ -75,8 +75,7 @@ class MetricSeries(BaseModel):
     the ``{tag, points}`` shape plan 0.7.3 prints: the plan's members keep their
     names and shapes, and ``field`` is carried beside them. Every series knows
     the field it was grouped by, so the member is required rather than
-    defaulted. ``docs/api.md`` records it in the additive-contract-members
-    table.
+    defaulted. ``docs/api.md`` records it in the Member provenance table.
 
     ``tag`` maps an InfluxDB tag name to its tag value and holds the family's
     own tag columns only (plan 0.4.4): ``{"cpu": "cpu-total"}`` for cpu,

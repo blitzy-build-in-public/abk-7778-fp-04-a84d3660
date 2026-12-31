@@ -2,12 +2,15 @@
  * Incident timeline — the merged, day-grouped event list of the Uptime & SLA
  * screen (AAP 0.7.3, 0.7.5, 0.4.6).
  *
- * `GET /api/v1/incidents` returns host status changes interleaved with alert
- * transitions, acknowledgements, resolutions and failed deployments in one
- * flat array. This component is presentational: the page owns the query and
- * passes the rows, the loading flag, the failure message and the resolved
- * window down, so nothing here polls, subscribes or re-derives the range (AAP
- * 0.4.5 — uptime, SLA and incidents are per-query by design).
+ * The rows are the flat array the control plane builds for the window — host
+ * status changes interleaved with alert transitions, acknowledgements,
+ * resolutions and failed deployments — which `GET /api/v1/incidents` answers
+ * with and which `GET /api/v1/reports/sla` carries as its `incidents`; the
+ * Uptime & SLA page reads the report's own rows so one window costs one
+ * timeline query, not two. This component is presentational: the page owns the
+ * query and passes the rows, the loading flag, the failure message and the
+ * resolved window down, so nothing here polls, subscribes or re-derives the
+ * range (AAP 0.4.5 — uptime, SLA and incidents are per-query by design).
  *
  * The rules the rendering keeps:
  *
@@ -19,8 +22,12 @@
  *   absolute time, never "3 minutes ago".
  * - A row is the time, the host, a kind label, the summary and — only when
  *   the row came from an alert — a link to it. The host name links to
- *   `/hosts/{host_id}`, the route that exists; a row with no `alert_id` shows
- *   no link rather than a dead one (AAP 0.7.5 — the panel states its own gaps).
+ *   `/hosts/{host_id}`, the route that exists. The alert link carries
+ *   `?alert=<id>` from `Incident['alert_id']`: `AlertsPage` reads that
+ *   parameter and lands on the instance it names, so the destination detail
+ *   the link promises is delivered rather than left to the operator to find.
+ *   A row with no `alert_id` shows no link rather than a dead one (AAP 0.7.5 —
+ *   the panel states its own gaps).
  * - A kind is a vocabulary label, not a status: colour means host or alert
  *   status (AAP 0.7.5), so no kind is tinted. `Incident['kind']` is a plain
  *   string on the wire so a new backend event cannot break an older bundle
@@ -362,6 +369,11 @@ const SUMMARY_STYLE: CSSProperties = {
 
 /*
  * The alert link keeps the global anchor tone — it is an action, not a status.
+ *
+ * Its destination is `/alerts?alert=<id>`, the parameters `AlertsPage` reads to
+ * land on that instance: the `alert` parameter is a live contract between the
+ * two screens, not decoration, so a change to either side's spelling would
+ * break the link.
  *
  * The `a` rule in `tokens.css` paints anchors with `--fv-color-link`
  * (`colors.link`), the brand hue lightened until it clears the WCAG AA 4.5:1

@@ -186,7 +186,7 @@ agent/                  Go data-plane agent (module github.com/fleetview/fleetvi
 backend/                FastAPI control plane (one uvicorn process)
   app/                  main.py, settings.py, cli.py; db/, influx/, api/, agent_hub/,
                         services/, workers/, security/, schemas/
-  alembic/              Schema migrations (versions/0001 .. 0010)
+  alembic/              Schema migrations (versions/0001 .. 0011)
   tests/                unit/ and integration/ suites
   Dockerfile            Node build stage for the SPA, Python 3.12 runtime
   pyproject.toml        ruff, mypy, pytest and coverage configuration

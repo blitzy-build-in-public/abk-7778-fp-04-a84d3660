@@ -723,9 +723,12 @@ async def test_the_alert_instance_statement_requires_a_fired_instance_in_sql(
     no ``alert_events`` row and sends nothing, and one the next healthy evaluation closes
     resolves with only an ``alert_resolved`` event, so neither has fired: counting either
     would report an incident and its downtime for a single-sample spike (plan 0.10.2 #4).
-    Both the state and the firing-event subquery — ``alert_firing`` and the bare ``firing``
-    spelling the earlier rows carry — are SQL predicates; the statement still selects the
-    four columns the report reads.
+    Both the state and the firing check — ``alert_firing`` and the bare ``firing``
+    spelling the earlier rows carry — are SQL predicates, and the check is a lateral probe
+    per candidate instance on ``alert_events.instance_id`` (the column
+    ``ix_alert_events_instance_id`` leads with) rather than an uncorrelated subquery that
+    would resolve every firing instance across the whole retained history; the statement
+    still selects the four columns the report reads.
     """
 
     session = _StatementSession(_window_data())
@@ -739,8 +742,10 @@ async def test_the_alert_instance_statement_requires_a_fired_instance_in_sql(
 
     assert re.search(r"alert_instances\.state != 'pending'", sql)
     assert (
-        "alert_instances.id IN (SELECT alert_events.instance_id FROM alert_events "
-        "WHERE alert_events.event_type IN ('firing', 'alert_firing'))"
+        "JOIN LATERAL (SELECT 1 AS fired FROM alert_events "
+        "WHERE alert_events.instance_id = alert_instances.id "
+        "AND alert_events.event_type IN ('firing', 'alert_firing') LIMIT 1) "
+        "AS fired_event ON true"
     ) in sql
     assert list(statement.selected_columns.keys()) == [
         "host_id",

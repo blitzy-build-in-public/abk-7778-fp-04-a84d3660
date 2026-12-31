@@ -26,8 +26,9 @@ drive it without writing a byte into the checkout:
   additive ``0004_query_indexes`` and ``0005_hosts_ulid_check``, then
   ``0006_fleet_read_indexes`` and ``0007_agent_version_width``, then
   ``0008_retention_and_alert_indexes`` and ``0009_host_alive_metric``, then
-  ``0010_host_status_events_ended_at`` — and ``alembic -c alembic.ini history`` from
-  the real checkout still reports ``0010`` as head with no ``FLEETVIEW_*`` variable set.
+  ``0010_host_status_events_ended_at`` and ``0011_alert_event_and_delivery_indexes`` —
+  and ``alembic -c alembic.ini history`` from the real checkout still reports ``0011``
+  as head with no ``FLEETVIEW_*`` variable set.
 """
 
 from __future__ import annotations
@@ -43,9 +44,10 @@ import pytest
 # The revisions the chain ships today: 0001-0003 from AAP 0.4.4, 0004 for the query
 # indexes, 0005 for the hosts ULID check, 0006 for the fleet-wide read indexes, 0007 for
 # the hosts.agent_version width, 0008 for the retention and alert-list indexes, 0009 for
-# the host.alive metric in the alert-rule check and 0010 for the host_status_events
-# ended_at retention index. Nothing this suite runs may add another file to the
-# checkout's own versions directory.
+# the host.alive metric in the alert-rule check, 0010 for the host_status_events ended_at
+# retention index and 0011 for the alert_events and notification_deliveries instance
+# indexes. Nothing this suite runs may add another file to the checkout's own versions
+# directory.
 _COMMITTED_REVISIONS = (
     "0001_initial.py",
     "0002_log_partitions.py",
@@ -57,6 +59,7 @@ _COMMITTED_REVISIONS = (
     "0008_retention_and_alert_indexes.py",
     "0009_host_alive_metric.py",
     "0010_host_status_events_ended_at.py",
+    "0011_alert_event_and_delivery_indexes.py",
 )
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -113,8 +116,8 @@ def _scratch_script_copy(tmp_path: Path) -> tuple[Path, Path]:
         pytest.param(
             [],
             [
-                'revision: str = "0011"',
-                'down_revision: str | Sequence[str] | None = "0010"',
+                'revision: str = "0012"',
+                'down_revision: str | Sequence[str] | None = "0011"',
                 "branch_labels: str | Sequence[str] | None = None",
                 "depends_on: str | Sequence[str] | None = None",
             ],
@@ -123,8 +126,8 @@ def _scratch_script_copy(tmp_path: Path) -> tuple[Path, Path]:
         pytest.param(
             ["--branch-label", "alpha", "--depends-on", "0001", "--depends-on", "0002"],
             [
-                'revision: str = "0011"',
-                'down_revision: str | Sequence[str] | None = "0010"',
+                'revision: str = "0012"',
+                'down_revision: str | Sequence[str] | None = "0011"',
                 'branch_labels: str | Sequence[str] | None = ("alpha",)',
                 'depends_on: str | Sequence[str] | None = ("0001", "0002")',
             ],
@@ -138,13 +141,13 @@ def test_revision_renders_an_empty_revision_outside_the_checkout(
     """``alembic revision`` exits 0 with only ``PATH`` set and renders valid Python."""
     work_dir, ini = _scratch_script_copy(tmp_path)
     result = _run_alembic(
-        ["-c", str(ini), "revision", "-m", "probe", "--rev-id", "0011", *extra_arguments],
+        ["-c", str(ini), "revision", "-m", "probe", "--rev-id", "0012", *extra_arguments],
         cwd=work_dir,
         env={"PATH": os.environ.get("PATH", "")},
     )
 
     assert result.returncode == 0, result.stderr
-    generated = work_dir / "alembic" / "versions" / "0011_probe.py"
+    generated = work_dir / "alembic" / "versions" / "0012_probe.py"
     assert generated.is_file(), sorted(path.name for path in generated.parent.iterdir())
     text = generated.read_text(encoding="utf-8")
 
@@ -161,16 +164,16 @@ def test_revision_renders_an_empty_revision_outside_the_checkout(
     assert 'def downgrade() -> None:\n    """Downgrade schema."""\n    pass\n' in text
     assert compile(text, str(generated), "exec") is not None
 
-    # The run wrote into the copy alone: no 0011 leaked into the checkout.
-    assert not (_VERSIONS_DIR / "0011_probe.py").exists()
+    # The run wrote into the copy alone: no 0012 leaked into the checkout.
+    assert not (_VERSIONS_DIR / "0012_probe.py").exists()
 
 
 def test_the_checkout_versions_directory_holds_only_the_committed_revisions() -> None:
-    """``backend/alembic/versions`` is exactly 0001-0010 after any run."""
+    """``backend/alembic/versions`` is exactly 0001-0011 after any run."""
     assert sorted(path.name for path in _VERSIONS_DIR.glob("*.py")) == list(_COMMITTED_REVISIONS)
 
 
-def test_history_reports_0010_as_head_without_any_environment() -> None:
+def test_history_reports_0011_as_head_without_any_environment() -> None:
     """``alembic -c alembic.ini history`` answers from the real checkout with no settings."""
     result = _run_alembic(
         ["-c", "alembic.ini", "history"],
@@ -180,7 +183,8 @@ def test_history_reports_0010_as_head_without_any_environment() -> None:
 
     assert result.returncode == 0, result.stderr
     output = result.stdout + result.stderr
-    assert "0009 -> 0010 (head)" in output
+    assert "0010 -> 0011 (head)" in output
+    assert "0009 -> 0010" in output
     assert "0008 -> 0009" in output
     assert "0007 -> 0008" in output
     assert "0006 -> 0007" in output

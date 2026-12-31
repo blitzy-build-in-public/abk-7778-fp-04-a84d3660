@@ -536,12 +536,12 @@ retry cannot advance a breach count twice.
 
 | What happens | What the agent does | What the operator sees |
 | --- | --- | --- |
-| Connection refused, a DNS failure, or any transport error with no response | The report is appended to the spool under its original `(host_id, sequence)`; the next cycle retries it with backoff — 1 s before the first retry, doubling to a 60 s ceiling, ±20 % jitter | `the report was spooled for a later attempt` in the journal with the outcome; `<state_dir>/spool/spool.ndjson` grows; the control plane marks the host `degraded` and then `down` |
+| Connection refused, a DNS failure, or any transport error with no response | The report is appended to the spool under its original `(host_id, sequence)`; the next cycle retries it with backoff — 1 s before the first retry, doubling to a 60 s ceiling, ±20 % jitter | `reporter: the control plane could not be reached and the report was spooled` at warn level in the journal, with the sequence, the attempt count, the transport cause and the next backoff; `<state_dir>/spool/spool.ndjson` grows; the control plane marks the host `degraded` and then `down` |
 | No response inside the 10 s request budget | The same spool path: a slow response and a refused connection are the same failure to a report | As above |
-| A `202` that carries an `error` field, or that does not acknowledge the report | Retried once immediately; if that attempt also fails, the payload is spooled | `the report was only partially accepted` in the journal, then the spool lines above |
-| Any `5xx`, including a storage outage | Spooled — a failed write never discards a report, and the samples arrive on the retry at their original `collected_at` | `the report was spooled for a later attempt` with outcome `server_error`; the control plane answers `503` so the agent knows to spool |
-| A `4xx` other than `401`, or an unexpected `3xx` | Dropped: not spooled and not retried, because an unchanged body cannot succeed | `the control plane refused the report; it was dropped` |
-| A `401` — the token was refused | Dropped and never spooled, since a bad token would otherwise fill the 64 MB spool with data that can never be sent; the report loop logs the refusal on every cycle | `the control plane refused this host's agent token; rotate it in the dashboard`. The same refusal on the next control-channel handshake ends the process, and the host shows `auth_failed` — see the troubleshooting table |
+| A `202` that carries an `error` field, or that does not acknowledge the report | Retried once immediately; if that attempt also fails, the payload is spooled | `reporter: the report was only partially accepted and was spooled for a later attempt` at warn level, then the spool lines above |
+| Any `5xx`, including a storage outage | Spooled — a failed write never discards a report, and the samples arrive on the retry at their original `collected_at` | `reporter: the control plane failed to accept the report and it was spooled` at warn level, with the status and the control plane's error code; the control plane answers `503` so the agent knows to spool |
+| A `4xx` other than `401`, or an unexpected `3xx` | Dropped: not spooled and not retried, because an unchanged body cannot succeed | `reporter: the report was rejected and dropped; it will not be retried` at warn level, with the status and the control plane's error code and message, and `retry_after` for a `429` |
+| A `401` — the token was refused | Dropped and never spooled, since a bad token would otherwise fill the 64 MB spool with data that can never be sent; the report loop logs the refusal on every cycle | `reporter: the agent token was rejected; rotate it in the dashboard` at error level, with the host id and the control plane's error code. The same refusal on the next control-channel handshake ends the process, and the host shows `auth_failed` — see the troubleshooting table |
 
 The log tailer takes the same retry shape for its batches: a transport error, a 429 or a 5xx keeps
 the batch in the source's ring and backs off, a 401 or 403 is logged once and the agent keeps
@@ -564,8 +564,8 @@ If only the control channel is down, metrics and log batches keep flowing over H
 operator actions — the terminal, container operations, deploys — are unavailable. If only ingest
 is down, those actions keep working and the reports spool. Say which one is broken before
 suspecting the other: `agent channel connected` absent from the journal is the first case,
-`the report was spooled for a later attempt` the second. The control-plane playbook for both is in
-[docs/operations.md](operations.md).
+`reporter: the control plane could not be reached and the report was spooled` the second. The
+control-plane playbook for both is in [docs/operations.md](operations.md).
 
 ### Control channel close codes
 
@@ -696,10 +696,10 @@ $ sudo systemctl restart fleetview-agent
 | Container surfaces say `runtime unavailable` | The Docker socket is unreachable, the daemon is not running, or the `fleetview` user is not in the `docker` group | `sudo -u fleetview docker ps` — a permission error means group membership, a connect error means the daemon or `docker.socket_path`; `journalctl -u fleetview-agent` names a socket that could not be reached | `sudo usermod -aG docker fleetview` when the group exists, correct `docker.socket_path` if the socket is elsewhere, then `sudo systemctl restart fleetview-agent` |
 | A deployment fails with `systemd_unavailable` | The host has no booted systemd and the target is configured `service_kind: systemd` | `systemctl is-system-running` reports `offline`, or `systemctl` is absent; the deployment record carries the code | Configure the target as `service_kind: compose` with `compose_file` and `service_name` where the host has a compose project, or run the deployment on a systemd host |
 | Logs do not appear in the dashboard | The path is outside the source's `allowed_roots`, the file is unreadable by the `fleetview` user, or the source is disabled | `sudo -u fleetview test -r <path> && echo readable`; `journalctl -u fleetview-agent` carries `the log source could not be followed` with the source id and the reason; check the source's `enabled` flag and its `allowed_roots` in `/etc/fleetview/agent.yaml` | Grant read access and directory traversal — usually by adding `fleetview` to the `adm` group — and correct `allowed_roots` in `agent.yaml`, which a dashboard push can narrow but never widen. Restart the unit after editing `agent.yaml` |
-| The state directory keeps growing | The spool is filling because the control plane is unreachable or refusing writes | `du -sh /var/lib/fleetview` and `wc -l /var/lib/fleetview/spool/spool.ndjson`; the journal carries `the report was spooled for a later attempt` | Restore reachability to `backend_url`. The spool cannot grow past `spool_max_bytes` — the oldest report is dropped at the cap and the count is carried as `spool_dropped` — so deleting it by hand only destroys the reports it holds, including the samples for windows the control plane has not stored |
+| The state directory keeps growing | The spool is filling because the control plane is unreachable or refusing writes | `du -sh /var/lib/fleetview` and `wc -l /var/lib/fleetview/spool/spool.ndjson`; the journal carries `reporter: the control plane could not be reached and the report was spooled`, or the `5xx` spool record when the control plane answers with an error | Restore reachability to `backend_url`. The spool cannot grow past `spool_max_bytes` — the oldest report is dropped at the cap and the count is carried as `spool_dropped` — so deleting it by hand only destroys the reports it holds, including the samples for windows the control plane has not stored |
 | The dashboard shows a clock-skew warning on a host | The host clock differs from the control plane's by more than 60 seconds, derived at read time from the row's `clock_offset_ms` | Compare `date -u` on the host with the `Date` header from `curl -sSI <backend_url>/healthz` | Correct the host's time synchronisation (`timedatectl status` or `chronyc tracking`). A skewed clock never creates a false gap or a false alert window, because liveness and alert evaluation use the control plane's receipt time |
 | Resident memory stays above the 50 MB target | The Go runtime is working above `GOMEMLIMIT`, typically after a burst on a busy log source or a long terminal session | `systemctl show fleetview-agent -p MemoryCurrent` | The ceiling is the `GOMEMLIMIT=48MiB` the unit sets. Look for what grew — a `log_sources` list or a `pty.max_sessions` larger than the host needs — and shrink that. Raising the limit is a deliberate decision about the host, not a fix |
-| Reports stop arriving while the host is otherwise up | Ingest is failing while the control channel works: a storage outage on the control plane, or a blocked request path | The journal carries `the report was spooled for a later attempt` with the outcome; `curl -sS <backend_url>/healthz` reports the store's state | Work the control-plane playbook in [docs/operations.md](operations.md). The agent spools and recovers on its own once ingest answers again, and the `spool_dropped` count on the next accepted report says whether anything was lost |
+| Reports stop arriving while the host is otherwise up | Ingest is failing while the control channel works: a storage outage on the control plane, or a blocked request path | The journal carries `reporter: the control plane failed to accept the report and it was spooled`, or the unreachable spool record when no response arrives at all; `curl -sS <backend_url>/healthz` reports the store's state | Work the control-plane playbook in [docs/operations.md](operations.md). The agent spools and recovers on its own once ingest answers again, and the `spool_dropped` count on the next accepted report says whether anything was lost |
 | A deploy or rollback failed | The `fleetview` user cannot write the checkout, the host's git cannot authenticate to the remote, the branch cannot be reset, or the restart failed | The deployment record holds the step and its output; `journalctl -u fleetview-agent` shows the git or restart lines | Fix the host-side cause with the host's own git credentials and file permissions. A failed restart marks the deployment failed and keeps the previous commit as the rollback target. The playbook is in [docs/operations.md](operations.md) |
 | A host is shown `down` | No report has arrived for three of the host's report intervals — 90 seconds at the default cadence — measured from the control plane's receipt time | `GET /api/v1/hosts` shows `last_report_at` and its age; `systemctl status fleetview-agent` and the journal show whether the agent is alive | Wake the agent or restore its path to `backend_url`. The outage is already recorded: the status interval and the incident timeline carry it from the moment the status changed |
 
@@ -756,20 +756,23 @@ buffered and re-ships what it had already shipped.
 
 ### What the agent never does
 
-- **Open an inbound port.** Both channels are outbound; nothing the control plane does opens a
-  connection to the host (plan 0.3.2).
+- **Open an inbound port.** Both channels are outbound (`agent/internal/reporter/client.go` for
+  HTTPS ingest, `agent/internal/channel/client.go` for the control channel); nothing the control
+  plane does opens a connection to the host.
 - **Run an arbitrary command.** Every external action is an argv array built from configuration,
-  never a shell string: the deploy runner runs git verbs and one configured restart, and the
-  terminal's input goes only into a PTY's stdin (plan 0.4.3).
-- **Transfer files.** There is no upload, download or file-browse path (plan 0.9.2).
+  never a shell string: the deploy runner runs git verbs and one configured restart
+  (`agent/internal/channel/deploy.go`), and the terminal's input goes only into a PTY's stdin
+  (`agent/internal/channel/pty.go`).
+- **Transfer files.** There is no upload, download or file-browse path.
 - **Create, exec into or remove a container.** The Docker surface is seven daemon calls, compiled
-  in; `exec`, `create`, `attach`, `copy` and `remove` have no code path (plan 0.4.3).
+  in (`agent/internal/docker/allowlist.go`); `exec`, `create`, `attach`, `copy` and `remove` have
+  no code path.
 - **Log a keystroke.** The audit row records the terminal session — actor, host, duration — and
-  not its content (plan 0.4.3).
+  not its content.
 - **Update itself.** There is no auto-update; the binary changes only when an administrator runs
-  `install.sh --upgrade` (plan 0.9.2).
-- **Run anywhere but Linux.** Windows, macOS and BSD are out of scope (plan 0.9.2).
+  `install.sh --upgrade` (`deploy/agent/install.sh`).
+- **Run anywhere but Linux.** Windows, macOS and BSD are out of scope.
 - **Write to PostgreSQL or InfluxDB.** It holds no store credential: reports and log batches go to
-  the control plane's HTTP API and nowhere else (plan 0.4.7).
+  the control plane's HTTP API and nowhere else.
 - **Read a path the host did not grant.** A `config.sync` push can only narrow the log roots the
-  local configuration granted, never widen or add one (plan 0.4.3).
+  local configuration granted, never widen or add one (`agent/internal/config/config.go`).

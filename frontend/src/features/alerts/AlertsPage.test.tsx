@@ -37,6 +37,13 @@
  * - **Nothing is silently empty or silently failed** (0.14.1): an empty rule
  *   list and an empty queue say so, and a failed read shows the server's own
  *   message with a retry that re-runs the query.
+ * - **The incident link's `?alert=<id>` lands on its instance** (0.7.3
+ *   `GET /incidents` returns `alert_id`, 0.7.5 "work the queue"): the id in the
+ *   URL selects that instance — Active when it is open, History when it is
+ *   resolved — shows that row alone with its note and a "Show all alerts"
+ *   control, states an id the list does not hold, selects nothing for a value
+ *   that is not a positive integer id, and is dropped by any view or filter
+ *   change so the whole view returns.
  * - **Roles come from `RoleGate` and nowhere else** (0.7.3, 0.7.5): a viewer
  *   reads both tables and is told which role each control would need.
  * - **Push invalidates, the screen reads no payload** (0.4.5): the screen holds
@@ -412,6 +419,7 @@ const ACTIVE_CARD_TITLE = 'Active alerts';
 const HISTORY_CARD_TITLE = 'Resolved alerts';
 const EMPTY_RULES_MESSAGE = 'No alert rules yet.';
 const EMPTY_QUEUE_MESSAGE = 'No alerts match these filters.';
+const SHOW_ALL_ALERTS = 'Show all alerts';
 const ADMIN_REASON = 'Requires the admin role';
 const OPERATOR_REASON = 'Requires the operator role';
 
@@ -482,6 +490,43 @@ function mountPage(extra: FetchStubHandlers = {}, user: AuthUser = OPERATOR): Fe
   renderWithProviders(<AlertsPage />);
   return stub;
 }
+
+/**
+ * The same mount at a route: for the cases that exercise the `alert` query
+ * parameter the incident timeline's "View alert #N" link carries, so the page
+ * opens on the URL the link builds.
+ */
+function mountPageAt(
+  route: string,
+  extra: FetchStubHandlers = {},
+  user: AuthUser = OPERATOR,
+): FetchStub {
+  const stub = installStub(extra, user);
+  renderWithProviders(<AlertsPage />, { route });
+  return stub;
+}
+
+/**
+ * Answers `GET /api/v1/alerts` the way the control plane does: every instance
+ * when no `state` is sent, otherwise the exact state asked for.
+ */
+function answerByState(state: string | null): AlertWithContext[] {
+  if (state === null) {
+    return [...ALL_STATE_ROWS];
+  }
+  return ALL_STATE_ROWS.filter((row) => row.instance.state === state);
+}
+
+/**
+ * The alerts stub a linked-alert case installs: `GET /api/v1/alerts` answers
+ * by the `state` parameter the screen sends, so a view switch re-reads the
+ * slice it asked for rather than the fixture it started on.
+ */
+const ALERTS_BY_STATE: FetchStubHandlers = {
+  'GET /api/v1/alerts': (call) => ({
+    body: answerByState(new URL(call.url).searchParams.get('state')),
+  }),
+};
 
 /** Types `value` into the control its label names. */
 function setField(label: string, value: string): void {
@@ -786,17 +831,6 @@ describe('AlertsPage: the tables own their scroll regions', () => {
  * ========================================================================== */
 
 describe('AlertsPage: the Active view and the open states', () => {
-  /**
-   * Answers `GET /api/v1/alerts` the way the control plane does: every
-   * instance when no `state` is sent, otherwise the exact state asked for.
-   */
-  function answerByState(state: string | null): AlertWithContext[] {
-    if (state === null) {
-      return [...ALL_STATE_ROWS];
-    }
-    return ALL_STATE_ROWS.filter((row) => row.instance.state === state);
-  }
-
   /** The labels the State filter offers, in the order it lists them. */
   function stateOptions(): (string | null)[] {
     return within(screen.getByLabelText('State'))
@@ -881,6 +915,149 @@ describe('AlertsPage: the Active view and the open states', () => {
     expect(await screen.findByText(EMPTY_QUEUE_MESSAGE)).toBeInTheDocument();
     expect(screen.queryByText(LOW_MEMORY_RULE.name)).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+/* ============================================================================
+ * The incident link's `alert` query parameter
+ * ========================================================================== */
+
+describe('AlertsPage: the incident link lands on its instance', () => {
+  it('lands on the open instance the URL names, shows its row alone and widens back on Show all alerts', async () => {
+    const stub = mountPageAt('/alerts?alert=42', ALERTS_BY_STATE);
+
+    // #42 is firing, so it is an Active-view row and the screen stays on Active.
+    const table = within(await screen.findByRole('table', { name: ALERTS_TABLE_CAPTION }));
+    await table.findByText(CPU_RULE.name);
+
+    // The lookup runs under the Active view's own query key, so landing on an
+    // open instance costs no request beyond the queue's single read.
+    expect(stub.callsFor('GET', '/api/v1/alerts')).toHaveLength(1);
+
+    expect(screen.getByRole('tab', { name: 'Active' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('heading', { level: 2, name: ACTIVE_CARD_TITLE })).toBeInTheDocument();
+    expect(screen.getByText('Showing alert #42.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: SHOW_ALL_ALERTS })).toBeInTheDocument();
+
+    // The queue is narrowed to the linked instance: the other open rows (the
+    // pending and acknowledged instances) and the resolved one are not shown.
+    expect(table.queryByText(MEMORY_RULE.name)).toBeNull();
+    expect(table.queryByText(DISK_RULE.name)).toBeNull();
+    expect(table.queryByText(LOW_MEMORY_RULE.name)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: SHOW_ALL_ALERTS }));
+
+    // Dropping the parameter widens the queue back to every open instance and
+    // takes the note and the control with it.
+    const widened = within(await screen.findByRole('table', { name: ALERTS_TABLE_CAPTION }));
+    expect(await widened.findByText(MEMORY_RULE.name)).toBeInTheDocument();
+    expect(widened.getByText(CPU_RULE.name)).toBeInTheDocument();
+    expect(widened.getByText(DISK_RULE.name)).toBeInTheDocument();
+    expect(widened.queryByText(LOW_MEMORY_RULE.name)).toBeNull();
+    expect(screen.queryByText('Showing alert #42.')).toBeNull();
+    expect(screen.queryByRole('button', { name: SHOW_ALL_ALERTS })).toBeNull();
+  });
+
+  it('moves to the History view for a resolved instance and re-reads it with state=resolved', async () => {
+    const stub = mountPageAt('/alerts?alert=46', ALERTS_BY_STATE);
+
+    // #46 is resolved, so the resolved history is where it lives: the screen
+    // switches views and asks the API for the resolved slice.
+    expect(
+      await screen.findByRole('heading', { level: 2, name: HISTORY_CARD_TITLE }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'History' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('state')).toBe('resolved');
+    });
+    // Two reads and no more: the unfiltered lookup that found the row, then the
+    // resolved slice the History view asks for.
+    expect(
+      stub
+        .callsFor('GET', '/api/v1/alerts')
+        .map((call) => new URL(call.url).searchParams.get('state')),
+    ).toEqual([null, 'resolved']);
+
+    const table = within(await screen.findByRole('table', { name: ALERTS_TABLE_CAPTION }));
+    await table.findByText(LOW_MEMORY_RULE.name);
+    expect(screen.getByText('Showing alert #46.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: SHOW_ALL_ALERTS })).toBeInTheDocument();
+    expect(table.queryByText(CPU_RULE.name)).toBeNull();
+    expect(table.queryByText(MEMORY_RULE.name)).toBeNull();
+    expect(table.queryByText(DISK_RULE.name)).toBeNull();
+  });
+
+  it('states an id the alert list does not hold instead of showing an empty queue', async () => {
+    mountPageAt('/alerts?alert=999', ALERTS_BY_STATE);
+
+    expect(await screen.findByText('Alert #999 is not in the alert list.')).toBeInTheDocument();
+    expect(screen.queryByRole('table', { name: ALERTS_TABLE_CAPTION })).toBeNull();
+    expect(screen.queryByText(EMPTY_QUEUE_MESSAGE)).toBeNull();
+    expect(screen.queryByText(/^Showing alert #/u)).toBeNull();
+
+    // The control still returns the operator to the whole open queue.
+    fireEvent.click(screen.getByRole('button', { name: SHOW_ALL_ALERTS }));
+    const table = await findAlertTable();
+    expect(within(table).getByText(MEMORY_RULE.name)).toBeInTheDocument();
+    expect(screen.queryByText('Alert #999 is not in the alert list.')).toBeNull();
+  });
+
+  it.each(['abc', '0', '-3', '42.5', '99999999999999999999'])(
+    'selects nothing for the malformed id %s',
+    async (raw) => {
+      mountPageAt(`/alerts?alert=${raw}`, ALERTS_BY_STATE);
+
+      // The plain Active queue, exactly as it renders without the parameter: no
+      // selection, no note and no Show all alerts control.
+      const table = within(await screen.findByRole('table', { name: ALERTS_TABLE_CAPTION }));
+      expect(await table.findByText(CPU_RULE.name)).toBeInTheDocument();
+      expect(table.getByText(MEMORY_RULE.name)).toBeInTheDocument();
+      expect(table.getByText(DISK_RULE.name)).toBeInTheDocument();
+      expect(table.queryByText(LOW_MEMORY_RULE.name)).toBeNull();
+      expect(screen.queryByText(/^Showing alert #/u)).toBeNull();
+      expect(screen.queryByRole('button', { name: SHOW_ALL_ALERTS })).toBeNull();
+    },
+  );
+
+  it('drops the selection when the operator switches views', async () => {
+    mountPageAt('/alerts?alert=46', ALERTS_BY_STATE);
+
+    // The resolved instance lands on History with its row alone...
+    expect(await screen.findByText('Showing alert #46.')).toBeInTheDocument();
+    const linked = within(await screen.findByRole('table', { name: ALERTS_TABLE_CAPTION }));
+    await linked.findByText(LOW_MEMORY_RULE.name);
+
+    // ...and leaving that view asks for the whole one: the selection does not
+    // follow the operator and narrow the open queue to a row it would hide.
+    openView('Active');
+    const whole = within(await screen.findByRole('table', { name: ALERTS_TABLE_CAPTION }));
+    expect(await whole.findByText(CPU_RULE.name)).toBeInTheDocument();
+    expect(whole.getByText(MEMORY_RULE.name)).toBeInTheDocument();
+    expect(whole.getByText(DISK_RULE.name)).toBeInTheDocument();
+    expect(whole.queryByText(LOW_MEMORY_RULE.name)).toBeNull();
+    expect(screen.queryByText('Showing alert #46.')).toBeNull();
+    expect(screen.queryByRole('button', { name: SHOW_ALL_ALERTS })).toBeNull();
+  });
+
+  it('drops the selection when the operator changes a filter', async () => {
+    const stub = mountPageAt('/alerts?alert=42', ALERTS_BY_STATE);
+    expect(await screen.findByText('Showing alert #42.')).toBeInTheDocument();
+
+    setField('State', 'pending');
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('state')).toBe('pending');
+    });
+
+    // The filter the operator just chose rules the view: the whole pending slice
+    // renders and the linked selection is gone.
+    const table = within(await screen.findByRole('table', { name: ALERTS_TABLE_CAPTION }));
+    expect(await table.findByText(MEMORY_RULE.name)).toBeInTheDocument();
+    expect(table.queryByText(CPU_RULE.name)).toBeNull();
+    expect(screen.queryByText('Showing alert #42.')).toBeNull();
+    expect(screen.queryByRole('button', { name: SHOW_ALL_ALERTS })).toBeNull();
   });
 });
 

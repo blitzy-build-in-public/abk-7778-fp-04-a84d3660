@@ -218,11 +218,11 @@ def _validated_reason(reason: str) -> str:
 
     The column is ``sa.String(255)`` with no check constraint and its value is displayed
     and filtered on, so the service holds the vocabulary instead: a reason is a
-    lower-case snake_case token. :data:`OPEN_REASONS` lists the ones this module writes
-    itself, and the alternate spellings the API documents (``agent_silent``,
-    ``agent_restarted``, ``backend_restart``, ``recovered``) are of the same shape. Free
-    text from a request is refused here, which is what keeps a sentence out of the
-    timeline and out of anything a filter reads (plan 0.4.3).
+    lower-case snake_case token. :data:`OPEN_REASONS` is the vocabulary this module
+    records and the set the refusal advertises in ``details["allowed"]``; ``docs/api.md``
+    publishes that same vocabulary. Free text from a request is refused here, which is
+    what keeps a sentence out of the timeline and out of anything a filter reads
+    (plan 0.4.3).
     """
     if not isinstance(reason, str) or _REASON_PATTERN.fullmatch(reason) is None:
         _fail(

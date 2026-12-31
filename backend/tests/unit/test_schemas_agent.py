@@ -197,6 +197,146 @@ _MINIMAL_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
     (SystemdUnit, {"name": "nginx.service", "active_state": "active"}),
 ]
 
+
+def _items(item: Callable[[int], object]) -> Callable[[int], list[object]]:
+    return lambda count: [item(index) for index in range(count)]
+
+
+# Every collection the ingest contract carries: the model, the smallest valid payload
+# around it, the field, the bound and a builder for that many entries. The numbers are
+# pinned as literals rather than read from ``app.schemas.agent`` so a silent change to a
+# cap fails this test; each mirrors an agent cap (agent/internal/collector and
+# agent/internal/config) except the container and interface-address bounds, which the
+# agent itself does not cap.
+_COLLECTION_BOUNDS = [
+    pytest.param(
+        MetricsBlock, {"mem": _mem()}, "disk", 64, _items(lambda _: _disk()), id="metrics-disk"
+    ),
+    pytest.param(
+        MetricsBlock, {"mem": _mem()}, "net", 64, _items(lambda _: _net()), id="metrics-net"
+    ),
+    pytest.param(
+        InterfaceInfo,
+        {"name": "eth0"},
+        "addresses",
+        256,
+        _items(lambda index: f"10.0.0.{index}"),
+        id="interface-addresses",
+    ),
+    pytest.param(
+        ContainerInfo,
+        {"id": "a1b2c3d4e5f6", "name": "web-1", "image": "nginx:1.26", "state": "running"},
+        "ports",
+        1024,
+        _items(lambda index: {"PrivatePort": 8000 + index, "Type": "tcp"}),
+        id="container-ports",
+    ),
+    pytest.param(
+        ContainerInfo,
+        {"id": "a1b2c3d4e5f6", "name": "web-1", "image": "nginx:1.26", "state": "running"},
+        "labels",
+        256,
+        lambda count: {f"label-{index}": "value" for index in range(count)},
+        id="container-labels",
+    ),
+    pytest.param(
+        InventoryBlock,
+        _inventory(),
+        "interfaces",
+        64,
+        _items(lambda index: {"name": f"eth{index}"}),
+        id="inventory-interfaces",
+    ),
+    pytest.param(
+        InventoryBlock,
+        _inventory(),
+        "listening_ports",
+        1024,
+        _items(lambda index: {"protocol": "tcp", "address": "127.0.0.1", "port": index}),
+        id="inventory-listening-ports",
+    ),
+    pytest.param(
+        InventoryBlock,
+        _inventory(),
+        "connections",
+        2048,
+        _items(lambda _: _connection()),
+        id="inventory-connections",
+    ),
+    pytest.param(
+        InventoryBlock,
+        _inventory(),
+        "processes",
+        1024,
+        _items(lambda index: {"pid": index + 1, "name": "systemd"}),
+        id="inventory-processes",
+    ),
+    pytest.param(
+        InventoryBlock,
+        _inventory(),
+        "units",
+        512,
+        _items(lambda index: {"name": f"unit-{index}.service", "active_state": "active"}),
+        id="inventory-units",
+    ),
+    pytest.param(
+        InventoryBlock,
+        _inventory(),
+        "containers",
+        256,
+        _items(
+            lambda index: {
+                "id": f"c{index}",
+                "name": f"web-{index}",
+                "image": "nginx:1.26",
+                "state": "running",
+            }
+        ),
+        id="inventory-containers",
+    ),
+    pytest.param(
+        InventoryBlock,
+        _inventory(),
+        "log_sources",
+        128,
+        _items(lambda index: {"id": str(index + 1), "path": "/var/log/syslog"}),
+        id="inventory-log-sources",
+    ),
+    pytest.param(
+        ServiceSignalIn,
+        {"signature": "nginx"},
+        "ports",
+        1024,
+        _items(lambda index: index + 1),
+        id="service-ports",
+    ),
+    pytest.param(
+        ServiceSignalIn,
+        {"signature": "nginx"},
+        "checks",
+        1152,
+        _items(lambda index: {"name": f"check-{index}"}),
+        id="service-checks",
+    ),
+    pytest.param(
+        AgentReport,
+        _report(),
+        "services",
+        64,
+        _items(lambda index: {"signature": f"svc-{index}"}),
+        id="report-services",
+    ),
+    pytest.param(
+        AgentLogBatch,
+        {"host_id": ULID, "source_id": 1},
+        "lines",
+        1000,
+        _items(lambda index: {"ts": "2026-05-04T10:15:30Z", "message": f"line {index}"}),
+        id="log-batch-lines",
+    ),
+]
+
+
 _EXPECTED_FIELDS: list[tuple[type[BaseModel], tuple[str, ...]]] = [
     (AgentFrameEnvelope, ("id", "type", "stream_id", "seq", "payload", "error")),
     (
@@ -1451,7 +1591,7 @@ def test_agent_log_batch_accepts_the_agents_full_envelope() -> None:
 
 
 def test_agent_log_batch_defaults_lines_and_requires_source_id() -> None:
-    batch = AgentLogBatch.model_validate({"host_id": ULID, "source_id": 0})
+    batch = AgentLogBatch.model_validate({"host_id": ULID, "source_id": 1})
     assert batch.lines == []
     assert (batch.schema_version, batch.sent_at, batch.dropped) == (1, None, 0)
 
@@ -1469,6 +1609,33 @@ def test_agent_log_batch_refuses_a_non_numeric_source_id(source_id: str) -> None
     assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [
         ("int_parsing", ("source_id",))
     ]
+
+
+@pytest.mark.parametrize("source_id", [1, 2**63 - 1])
+def test_agent_log_batch_accepts_every_bigint_source_id(source_id: int) -> None:
+    """``log_sources.id`` is a BIGINT identity, so 1..2**63-1 is the whole id space."""
+    batch = AgentLogBatch.model_validate({"host_id": ULID, "source_id": source_id})
+
+    assert batch.source_id == source_id
+
+
+@pytest.mark.parametrize(
+    ("source_id", "error_type"),
+    [(0, "greater_than_equal"), (-1, "greater_than_equal"), (2**63, "less_than_equal")],
+)
+def test_agent_log_batch_refuses_a_source_id_outside_the_bigint_range(
+    source_id: int, error_type: str
+) -> None:
+    """An id no ``log_sources`` row can hold is refused before the BIGINT bind.
+
+    ``log_entries.source_id`` is a ``BIGINT`` and the store binds this value into it,
+    so an out-of-range id used to fail that bind and answer ``500 internal_error``
+    instead of this ``422`` validation envelope.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        AgentLogBatch.model_validate({"host_id": ULID, "source_id": source_id})
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [(error_type, ("source_id",))]
 
 
 @pytest.mark.parametrize("version", [0, 2, -1, 99])
@@ -1498,6 +1665,30 @@ def test_agent_log_batch_refuses_a_negative_dropped_count(dropped: int) -> None:
 def test_agent_log_batch_rejects_a_naive_sent_at() -> None:
     with pytest.raises(ValidationError, match="timezone-aware"):
         AgentLogBatch.model_validate({"host_id": ULID, "source_id": 7, "sent_at": NAIVE_TIMESTAMP})
+
+
+@pytest.mark.parametrize(("model", "payload", "field", "bound", "collection"), _COLLECTION_BOUNDS)
+def test_every_ingest_collection_is_bounded_at_its_cap(
+    model: type[BaseModel],
+    payload: dict[str, object],
+    field: str,
+    bound: int,
+    collection: Callable[[int], object],
+) -> None:
+    """A collection at its cap validates; one entry past it is refused at the boundary.
+
+    The cap is what keeps one authenticated-agent request from becoming an unbounded
+    bulk INSERT (log lines) or an unbounded topology cache entry (the inventory
+    collections), so each is pinned to the number the agent itself caps at — or to the
+    documented generous bound where the agent has no cap.
+    """
+    at_bound = model.model_validate({**payload, field: collection(bound)})
+    assert len(getattr(at_bound, field)) == bound
+
+    with pytest.raises(ValidationError) as excinfo:
+        model.model_validate({**payload, field: collection(bound + 1)})
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [("too_long", (field,))]
 
 
 @pytest.mark.parametrize(("accepted", "duplicate"), [(True, False), (True, True), (False, False)])

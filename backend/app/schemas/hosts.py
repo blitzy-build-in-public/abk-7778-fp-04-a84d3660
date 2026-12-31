@@ -258,8 +258,8 @@ class HostRead(BaseModel):
     ``token_last_four``, ``token_created_at`` and ``token_revoked_at`` are the
     additive host-token metadata plan 0.7.5's Settings screen shows ("host
     tokens (last four, created, revoked)"); plan 0.7.3's literal ``GET /hosts``
-    row omits them, and ``docs/api.md`` records them under "Additive contract
-    members". They carry only the stored ``host_tokens.last_four`` characters and
+    row omits them, and ``docs/api.md`` records them in the Member provenance
+    table. They carry only the stored ``host_tokens.last_four`` characters and
     the row's two timestamps (plan 0.7.2) — never ``token_hash`` and never a
     plaintext token — and each is ``None`` when the projection a response is
     built from did not read ``host_tokens``.

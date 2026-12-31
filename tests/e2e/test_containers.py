@@ -514,7 +514,9 @@ def test_restart_keeps_container_running_and_is_audited(admin: Any) -> None:
 
 
 def test_image_pull_streams_progress_and_reports_the_digest(admin: Any) -> None:
-    """A pull streams ``progress`` frames, ends in one ``done`` frame with a digest, and is audited."""
+    """A pull streams ``progress`` frames, ends in one ``done`` frame with a digest,
+    and is audited.
+    """
     host = _seeded_host(admin)
     before = _audit_ids(admin, host["id"], "image.pull")
     started = time.monotonic()

@@ -9,10 +9,6 @@ The negative cases the row names: killing the connection removes the edge on the
 refresh, and a host that stopped reporting is drawn as ``down`` and keeps its last known
 ports with a staleness marker.
 
-Row 5's evidence names this module for its services assertion, so
-:func:`test_discovered_service_ports_are_the_ports_its_host_node_lists` ties the two
-together: the ports a discovered service holds are the ports its host node exposes.
-
 How the fixture is compared. ``fixtures/topology-expected.json`` is read with the standard
 library only and states the wire shape itself: nodes are ``{id, kind, label, status, ports,
 stale}`` matched on ``label`` (the host name ``GET /api/v1/hosts`` reports), links are
@@ -21,23 +17,50 @@ invariants name the exact key sets, the per-host port set equality, the external
 shape and four forbidden cases. ULID ids are minted by the seed job, so the fixture never
 states them and neither does this module.
 
+Readings taken where the row cannot be carried literally
+--------------------------------------------------------
+* **A port carries no protocol and no socket address on the wire.** ``TopologyNode.ports``
+  is a list of port numbers: the snapshot drops UDP listeners while it is built (Docker's
+  embedded resolver on 127.0.0.11:53 inside every container) and a port bound to the
+  canonical loopback — redis on 127.0.0.1:6379 — reads exactly like one bound to every
+  address — nginx on 8080. The port *set* is therefore what is compared, and the bind
+  class the fixture records as context is printed as a reading rather than asserted.
+* **A discovered service exposes no process name.** ``ServiceRead`` is ``{id, signature,
+  display_name, unit, first_seen_at, last_seen_at, status, ports}``, so the ports on the
+  listing are its evidence of what the process listens on, and the host node's ports are
+  the same agent inventory read the other way.
+* **Row 5's remaining assertions live in** ``tests/e2e/test_services.py``: the listing with
+  ``unit: null`` and ``status: ok``, the transition to ``down`` with the health event it
+  appends and the port it drops, and the empty-list negative. Row 5's evidence names this
+  module for the services assertion, so
+  :func:`test_discovered_service_ports_are_the_ports_its_host_node_lists` ties the two
+  together: the ports a discovered service holds are the ports its host node exposes.
+
 The connection-kill case cannot reach into a simulated host's network namespace, so it is
 played over the public ingest contract on two hosts this module enrols: both report an
 address on the documentation range ``203.0.113.0/24`` — an address no Docker network hands
 out — the first reports an established connection to the second, and then stops reporting
 it. The edge appears and disappears in the API's own snapshot, which is the behaviour the
 row asserts. Both hosts are deleted when the test ends.
+
+Timing. The snapshot is rebuilt every 30 s and the liveness sweep ticks every 15 s (plan
+0.7.4), so every wait below is polled and its observed duration printed on a ``MEASURE``
+line beside the bound it was given: plan 0.10.2 records the measurement instead of
+restating the cadence.
 """
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from support import (
     DOWN_AFTER_INTERVALS,
     REPORT_INTERVAL_SECONDS,
     TOPOLOGY_EXPECTED,
+    parse_iso,
     read_json,
+    utc_now,
     wait_for,
 )
 
@@ -102,11 +125,16 @@ def test_topology_matches_the_expected_fixture(admin: Any) -> None:
         snapshot = _snapshot(admin)
         return snapshot if _host_labels(snapshot) == expected_labels else None
 
+    started = time.monotonic()
     snapshot = wait_for(
         settled,
         timeout=REFRESH_BOUND_SECONDS,
         interval=5.0,
         what=f"the topology snapshot to hold exactly {sorted(expected_labels)} as host nodes",
+    )
+    print(
+        f"MEASURE the snapshot settled on {sorted(expected_labels)} in "
+        f"{time.monotonic() - started:.1f}s (bound {REFRESH_BOUND_SECONDS:.0f}s)"
     )
 
     assert snapshot["stale"] is False, "the snapshot reports itself stale"
@@ -224,6 +252,14 @@ def test_topology_matches_the_expected_fixture(admin: Any) -> None:
         f"MEASURE topology: {len(host_nodes)} host nodes, {len(externals)} external leaves, "
         f"{len(snapshot['links'])} links"
     )
+    expected_ports = {node["label"]: sorted(node["ports"]) for node in expected_hosts}
+    print(
+        "NOTE ports are bare numbers on the wire — no protocol and no socket address — so "
+        f"the compared set per host is {expected_ports} and the fixture's bind class (nginx "
+        "on every address, redis on loopback) is simulator context this response cannot "
+        "carry back, recorded as a note in fixtures/topology-expected.json rather than "
+        "asserted here"
+    )
 
 
 def test_discovered_service_ports_are_the_ports_its_host_node_lists(admin: Any) -> None:
@@ -232,6 +268,7 @@ def test_discovered_service_ports_are_the_ports_its_host_node_lists(admin: Any) 
     services = admin.get("/services", params={"host_id": host["id"]})
     assert services, "sim-host-a reports no discovered service"
 
+    started = time.monotonic()
     snapshot = wait_for(
         lambda: (
             node if (node := _node_by_label(_snapshot(admin), "sim-host-a")) is not None else None
@@ -240,6 +277,7 @@ def test_discovered_service_ports_are_the_ports_its_host_node_lists(admin: Any) 
         interval=5.0,
         what="sim-host-a's topology node to be present",
     )
+    print(f"MEASURE sim-host-a's node was present in {time.monotonic() - started:.1f}s")
     node_ports = {int(port) for port in snapshot["ports"]}
     for entry in services:
         service = entry["service"]
@@ -291,11 +329,17 @@ def test_an_established_connection_is_an_edge_until_the_host_stops_reporting_it(
                 return dict(link)
         return None
 
+    started = time.monotonic()
     link = wait_for(
         lambda: edge_between((client.name, server.name)),
         timeout=REFRESH_BOUND_SECONDS,
         interval=4.0,
         what=f"an edge from {client.name} to {server.name}",
+    )
+    print(
+        f"MEASURE the {client.name} -> {server.name} edge appeared in "
+        f"{time.monotonic() - started:.1f}s (bound {REFRESH_BOUND_SECONDS:.0f}s), ports "
+        f"{link['ports']}, established_count {link['established_count']}"
     )
     assert EDGE_PORT in link["ports"], (
         f"the edge carries ports {link['ports']}, not the listening {EDGE_PORT}"
@@ -310,12 +354,18 @@ def test_an_established_connection_is_an_edge_until_the_host_stops_reporting_it(
         listening_ports=[],
         connections=[],
     )
+    started = time.monotonic()
     assert wait_for(
         lambda: edge_between((client.name, server.name)) is None,
         timeout=REFRESH_BOUND_SECONDS,
         interval=4.0,
         what="the edge to disappear once the connection is no longer reported",
     ), f"the edge survived the connection closing: {edge_between((client.name, server.name))!r}"
+    print(
+        f"MEASURE the edge was withdrawn in {time.monotonic() - started:.1f}s "
+        f"(bound {REFRESH_BOUND_SECONDS:.0f}s); links now "
+        f"{len(_snapshot(admin)['links'])}"
+    )
 
 
 def test_a_host_that_stopped_reporting_stays_down_with_its_ports(
@@ -325,6 +375,7 @@ def test_a_host_that_stopped_reporting_stays_down_with_its_ports(
     agent = scripted_host("e2e-stale-host")
     agent.report(hostname=agent.name, listening_ports=[STALE_HOST_PORT])
 
+    started = time.monotonic()
     node = wait_for(
         lambda: (
             node
@@ -336,10 +387,16 @@ def test_a_host_that_stopped_reporting_stays_down_with_its_ports(
         interval=4.0,
         what=f"{agent.name}'s node to carry port {STALE_HOST_PORT}",
     )
+    print(
+        f"MEASURE {agent.name}'s node carried port {STALE_HOST_PORT} in "
+        f"{time.monotonic() - started:.1f}s"
+    )
     assert node["status"] == "up", f"a reporting host is drawn {node['status']!r}"
     assert node["stale"] is False, "a reporting host is drawn stale"
 
+    last_report = parse_iso(str(admin.get(f"/hosts/{agent.host_id}")["host"]["last_report_at"]))
     bound = STALE_AFTER_SECONDS + REFRESH_BOUND_SECONDS
+    started = time.monotonic()
     stale_node = wait_for(
         lambda: (
             node
@@ -352,10 +409,17 @@ def test_a_host_that_stopped_reporting_stays_down_with_its_ports(
         interval=5.0,
         what=f"{agent.name} to be drawn down and stale once its agent stopped reporting",
     )
+    silence = (utc_now() - last_report).total_seconds()
     assert STALE_HOST_PORT in stale_node["ports"], (
         f"the silent host lost its last known port: {stale_node['ports']}"
     )
     print(
-        f"MEASURE {agent.name} drawn down and stale after {STALE_AFTER_SECONDS}s of silence, "
-        f"keeping ports {stale_node['ports']}"
+        f"MEASURE {agent.name} drawn down and stale {silence:.0f}s after its last report "
+        f"(bound {bound:.0f}s = {STALE_AFTER_SECONDS}s of silence plus one "
+        f"{REFRESH_BOUND_SECONDS:.0f}s refresh allowance; polled for "
+        f"{time.monotonic() - started:.0f}s), keeping ports {stale_node['ports']}"
+    )
+    assert silence <= bound, (
+        f"{agent.name} was drawn down and stale {silence:.0f}s after its last report, past "
+        f"the {bound:.0f}s bound"
     )

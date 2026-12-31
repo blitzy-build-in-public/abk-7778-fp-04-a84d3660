@@ -182,9 +182,9 @@ public ingest contract through `support.ScriptedAgent` and deletes it afterwards
 
 The suite opens the session with `POST /api/v1/hosts/{id}/terminal/sessions` and connects to
 `WS /api/v1/terminals/{session_id}` with the single-use ticket and the account's refresh cookie.
-The identity command is wrapped in a marker built from a random token, because a PTY echoes what
-is typed: a marker appearing in the command text would be matched by the echo rather than by the
-shell's answer.
+Every command is bracketed by two sentinel lines printed from a fresh random token, because a PTY
+echoes what is typed: inside the echoed command line a sentinel is never a line of its own, so
+only the shell's answer matches it.
 
 ### Row 3: container management
 
@@ -341,7 +341,7 @@ MEASURE <label>: n=<count> mean=<x>s p95=<x>s min=<x>s max=<x>s bound=<bound>
 | --- | --- | --- |
 | Report inter-arrival (`test_ingest.py`) | Gaps between the sample timestamps `GET /api/v1/hosts/{id}/metrics` returns, at least four comparable intervals per host | Mean within 30 s +/-2 s; p95 at most 35 s |
 | Alert latency (`test_alerting.py`) | The first breaching sample to the `alert_events.created_at` of the `firing` transition | At most 2 report intervals plus one 15 s evaluation tick (75 s) |
-| Terminal round trip (`test_terminal.py`) | Every command's `input` frame to its first `data` frame | p95 at most 2.0 s |
+| Terminal round trip (`test_terminal.py`) | Every probe's `input` frame to the first `data` frame that carries that probe's answer | Mean at most 0.5 s; p95 at most 2.0 s |
 | Log tail delay (`test_logs.py`) | An ingested line to its arrival on the open tail socket | p95 at most 2.0 s |
 | Rotation line accounting (`test_logs.py`) | The `evt` numbers the tail delivered over a 75-second window that spans a rotation | At least eight follow-on lines, all distinct, forming the consecutive even run `loggen` writes, so nothing was lost or duplicated |
 | Container stop elapsed (`test_containers.py`) | The action request to the `exited` state | Bounded by the agent's own 10-second stop grace |

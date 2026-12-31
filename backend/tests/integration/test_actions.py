@@ -9,10 +9,15 @@ the way out, and that an error text carrying a credential is stored in its redac
 form. None of that can be observed against a fake session, which is why the suite
 runs against a real PostgreSQL 17.12 instance.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is
-unset, so a unit-only run needs no database. Each test gets a throwaway schema built
-from ``Base.metadata`` and dropped afterwards, so no test sees another test's rows
-and the schema of ``app.db.models`` is exercised exactly as it stands.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build and it is truncated around every test, the hosts and accounts come from
+``make_host``/``make_user``, and the agent is conftest's ``fake_registry`` at the control
+channel boundary — a host is connected once registered and its requests are scripted with
+``expect`` / ``expect_error`` / ``script_stream``. ``app_instance`` installs the service's
+``session_scope`` replacement over the test session, which is what lets a deferred audit
+completion land in the rows the test reads back. The refusal and failure cases drive the
+real ``app.db.session.get_session`` dependency over a sessionmaker on the test engine, so
+the rollback a request runs on the way out is the production transaction boundary.
 
 The agent itself is a fake: this suite is about what the control plane persists for a
 host action, not about the host doing anything (the agent's own behaviour is Go
@@ -21,224 +26,98 @@ unit-tested in ``agent/internal/**``).
 
 from __future__ import annotations
 
-import os
-import uuid
-from collections.abc import AsyncIterator
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.agent_hub.protocol import Frame, FrameType
-from app.db import session as db_session
-from app.db.models import Base, Host, HostAction, User
+from app.db import session as db_session_module
+from app.db.models import Host, HostAction, User
 from app.schemas.common import AppError, ErrorCode
 from app.services import actions
+from tests.conftest import FakeAgentRegistry
 
 pytestmark = pytest.mark.integration
 
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
 NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
+HOST_NAME = "web-1"
 CONTAINER_A = "a3f0" * 16
 CONTAINER_MISSING = "b4e1" * 16
 DIGEST = "sha256:" + "b" * 64
+HOSTILE_REFERENCE = "nginx; rm -rf /"
+
+# The one container the host's listing carries: the readable shape the agent contract
+# (:class:`app.schemas.agent.ContainerInfo`) expects.
+CONTAINER_ENTRY = {
+    "id": CONTAINER_A,
+    "name": "app",
+    "image": "nginx:1.27",
+    "state": "running",
+    "status": "Up 3 hours",
+}
 
 
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the action-audit tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
+def _stopped_entry() -> dict[str, Any]:
+    """Return the container as a stopped lifecycle answer reports it."""
+    return {
+        "id": CONTAINER_A,
+        "name": "app",
+        "image": "nginx:1.27",
+        "state": "exited",
+        "status": None,
+    }
 
 
-class _FakeStream:
-    """A stream handle with a scripted sequence of frames."""
-
-    def __init__(self, *items: Any) -> None:
-        self.items: list[Any] = list(items)
-        self.closes: list[bool] = []
-
-    async def recv(self) -> Frame | None:
-        if not self.items:
-            return None
-        item = self.items.pop(0)
-        if isinstance(item, BaseException):
-            raise item
-        return item
-
-    async def aclose(self, *, notify_agent: bool = True) -> None:
-        self.closes.append(notify_agent)
-
-
-def _offline(host_id: str) -> AppError:
-    """The failure the registry raises when a host has no control channel."""
-    return AppError(
-        code=ErrorCode.agent_offline,
-        message="agent offline",
-        status_code=503,
-        details={"host_id": host_id},
-    )
-
-
-class _FakeRegistry:
-    """The agent registry: one container on the host and a scripted stream."""
-
-    def __init__(self) -> None:
-        self.ops: list[Any] = []
-        self.stream = _FakeStream()
-        self.offline: bool = False
-        self.request_errors: dict[Any, AppError] = {}
-        self.stream_error: AppError | None = None
-
-    def is_connected(self, host_id: str) -> bool:
-        return not self.offline
-
-    async def request(
-        self,
-        host_id: str,
-        frame: Frame,
-        # The registry's own contract carries a per-call deadline under this name
-        # (see AgentRegistry.request), so the stand-in accepts it unchanged.
-        timeout: float = 30.0,  # noqa: ASYNC109
-    ) -> Frame:
-        op = frame.payload.get("op")
-        self.ops.append(op)
-        if self.offline:
-            raise _offline(host_id)
-        if op in self.request_errors:
-            raise self.request_errors[op]
-        if op == "docker.list":
-            return Frame(
-                type=FrameType.RESPONSE,
-                id="answer",
-                payload={
-                    "containers": [
-                        {
-                            "id": CONTAINER_A,
-                            "name": "app",
-                            "image": "nginx:1.27",
-                            "state": "running",
-                            "status": "Up 3 hours",
-                        }
-                    ]
-                },
-            )
-        return Frame(
-            type=FrameType.RESPONSE,
-            id="answer",
-            payload={
-                "container": {
-                    "id": CONTAINER_A,
-                    "name": "app",
-                    "image": "nginx:1.27",
-                    "state": "exited",
-                    "status": None,
-                }
-            },
-        )
-
-    def open_stream(self, host_id: str, frame: Frame) -> _FakeStream:
-        self.ops.append(frame.payload.get("op"))
-        if self.offline:
-            raise _offline(host_id)
-        if self.stream_error is not None:
-            raise self.stream_error
-        return self.stream
-
-
-@pytest.fixture
-async def factory() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    """Yield a sessionmaker bound to a private schema holding the whole ORM metadata."""
-    dsn = _database_url()
-    schema_name = f"actions_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            yield async_sessionmaker(bind=engine, expire_on_commit=False)
-        finally:
-            await engine.dispose()
-    finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
-
-
-@pytest.fixture
-async def db(factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[AsyncSession]:
-    """Yield one session bound to the private schema holding the whole ORM metadata."""
-    async with factory() as session:
-        yield session
-
-
-@pytest.fixture
-def fake_registry(monkeypatch: pytest.MonkeyPatch) -> _FakeRegistry:
-    """Install a fake agent registry and forget any module state between tests."""
-    fake = _FakeRegistry()
+@pytest.fixture(autouse=True)
+def _fresh_actions_state() -> None:
+    """Forget in-flight terminal sessions between tests, as a fresh process would."""
     actions.reset_actions_state()
-    monkeypatch.setattr(actions, "registry", fake)
-    return fake
 
 
 @pytest.fixture
-def scoped(monkeypatch: pytest.MonkeyPatch, db: AsyncSession) -> None:
-    """Let a deferred audit completion write through the test's own session.
-
-    In production that call opens a transaction of its own; here the throwaway
-    schema is only reachable from this session, so the scope is handed the session
-    the assertions read back through.
-    """
-
-    @asynccontextmanager
-    async def _scope() -> AsyncIterator[AsyncSession]:
-        yield db
-
-    monkeypatch.setattr(actions, "session_scope", lambda: _scope())
+async def host(make_host: Callable[..., Any]) -> Any:
+    """The monitored host every action is audited against."""
+    created, _token = await make_host(name=HOST_NAME)
+    return created
 
 
-async def _seed(db: AsyncSession) -> tuple[User, Host]:
-    """Insert the operator and the host every test acts through."""
-    user = User(email="operator@fleetview.local", role="operator", password_hash="stub")
-    host = Host(name="web-1")
-    db.add_all([user, host])
-    await db.flush()
-    return user, host
+@pytest.fixture
+def factory(db_engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    """A sessionmaker on the test engine, for a case that needs its own transaction."""
+    return async_sessionmaker(bind=db_engine, expire_on_commit=False)
 
 
-async def _rows(db: AsyncSession) -> list[HostAction]:
-    """Return every audit row, oldest first."""
-    result = await db.execute(sa.select(HostAction).order_by(HostAction.id))
-    return list(result.scalars())
+async def _rows(session: AsyncSession) -> list[HostAction]:
+    """Return every audit row, oldest first, re-read from the database."""
+    statement = (
+        sa.select(HostAction).order_by(HostAction.id).execution_options(populate_existing=True)
+    )
+    return list((await session.execute(statement)).scalars().all())
+
+
+def _listing(fake_registry: FakeAgentRegistry, host_id: str) -> None:
+    """Register the host's channel and script its one container listing."""
+    fake_registry.register(host_id)
+    fake_registry.expect("docker.list", {"containers": [CONTAINER_ENTRY]})
 
 
 async def test_terminal_session_row_is_opened_then_completed_with_its_reason(
-    db: AsyncSession, fake_registry: _FakeRegistry, scoped: None
+    db_session: AsyncSession,
+    app_instance: Any,
+    fake_registry: FakeAgentRegistry,
+    host: Any,
+    make_user: Callable[..., Any],
 ) -> None:
     """One row covers the session, opened with NULL duration and closed with the span."""
-    user, host = await _seed(db)
+    user = await make_user("operator")
+    fake_registry.register(host.id)
 
-    response = await actions.open_terminal(db, host, user, 80, 24, now=NOW)
-    opened = await _rows(db)
+    response = await actions.open_terminal(db_session, host, user, 80, 24, now=NOW)
+    opened = await _rows(db_session)
     assert len(opened) == 1
     assert opened[0].action == "terminal.session"
     assert opened[0].result == "ok"
@@ -247,7 +126,7 @@ async def test_terminal_session_row_is_opened_then_completed_with_its_reason(
 
     await actions.close_terminal(response.session_id, "idle_timeout", now=NOW)
 
-    rows = await _rows(db)
+    rows = await _rows(db_session)
     assert len(rows) == 1
     completed = rows[0]
     assert completed.result == "ok"
@@ -259,14 +138,21 @@ async def test_terminal_session_row_is_opened_then_completed_with_its_reason(
 
 
 async def test_container_action_writes_one_ok_row_and_one_denied_row(
-    db: AsyncSession, fake_registry: _FakeRegistry
+    db_session: AsyncSession,
+    fake_registry: FakeAgentRegistry,
+    host: Any,
+    make_user: Callable[..., Any],
 ) -> None:
     """An action the host confirmed is ``ok``; one naming a missing container is not."""
-    user, host = await _seed(db)
+    user = await make_user("operator")
+    _listing(fake_registry, host.id)
+    fake_registry.expect("docker.stop", {"container": _stopped_entry()})
 
-    result = await actions.container_action(db, host, CONTAINER_A[:12], "stop", user, now=NOW)
-    await db.commit()
-    row = await db.get(HostAction, result.audit_id)
+    result = await actions.container_action(
+        db_session, host, CONTAINER_A[:12], "stop", user, now=NOW
+    )
+    await db_session.commit()
+    row = await db_session.get(HostAction, result.audit_id)
     assert row is not None
     assert row.action == "container.stop"
     assert row.result == "ok"
@@ -275,27 +161,33 @@ async def test_container_action_writes_one_ok_row_and_one_denied_row(
     assert result.container.status == "exited"
 
     with pytest.raises(AppError) as refused:
-        await actions.container_action(db, host, CONTAINER_MISSING[:12], "stop", user, now=NOW)
+        await actions.container_action(
+            db_session, host, CONTAINER_MISSING[:12], "stop", user, now=NOW
+        )
     assert refused.value.code is ErrorCode.not_found
 
-    rows = await _rows(db)
+    rows = await _rows(db_session)
     assert [row.result for row in rows] == ["ok", "denied"]
     assert rows[1].error == "container_not_on_host"
     assert rows[1].duration_ms == 0
 
 
 async def test_container_action_stores_no_credential_shaped_argument(
-    db: AsyncSession, fake_registry: _FakeRegistry
+    db_session: AsyncSession,
+    fake_registry: FakeAgentRegistry,
+    host: Any,
+    make_user: Callable[..., Any],
 ) -> None:
     """A denied id is digested and its summary bounded; nothing else is stored."""
-    user, host = await _seed(db)
+    user = await make_user("operator")
+    fake_registry.register(host.id)
     hostile = "abc; rm -rf / https://hooks.slack.com/services/T0/B0/xyz"
 
     with pytest.raises(AppError) as refused:
-        await actions.container_action(db, host, hostile, "stop", user, now=NOW)
+        await actions.container_action(db_session, host, hostile, "stop", user, now=NOW)
 
     assert refused.value.code is ErrorCode.validation_error
-    rows = await _rows(db)
+    rows = await _rows(db_session)
     assert len(rows) == 1
     assert rows[0].result == "denied"
     assert rows[0].error == "invalid_container_id"
@@ -305,20 +197,25 @@ async def test_container_action_stores_no_credential_shaped_argument(
 
 
 async def test_container_log_stream_row_is_completed_inside_the_callers_transaction(
-    db: AsyncSession, fake_registry: _FakeRegistry
+    db_session: AsyncSession,
+    fake_registry: FakeAgentRegistry,
+    host: Any,
+    make_user: Callable[..., Any],
 ) -> None:
-    user, host = await _seed(db)
+    user = await make_user("operator")
+    _listing(fake_registry, host.id)
+    fake_registry.script_stream("docker.logs", [{"line": "web-1 started"}])
 
-    logs = await actions.open_container_logs(
-        db, host, CONTAINER_A[:12], tail=50, follow=False, actor=user, now=NOW
+    logs_session = await actions.open_container_logs(
+        db_session, host, CONTAINER_A[:12], tail=50, follow=False, actor=user, now=NOW
     )
-    opened = await db.get(HostAction, logs.audit_id)
+    opened = await db_session.get(HostAction, logs_session.audit_id)
     assert opened is not None and opened.duration_ms is None
 
-    await logs.aclose("container_stopped", session=db)
-    await db.commit()
+    await logs_session.aclose("container_stopped", session=db_session)
+    await db_session.commit()
 
-    completed = await db.get(HostAction, logs.audit_id)
+    completed = await db_session.get(HostAction, logs_session.audit_id)
     assert completed is not None
     assert completed.result == "ok"
     assert completed.duration_ms is not None
@@ -327,27 +224,29 @@ async def test_container_log_stream_row_is_completed_inside_the_callers_transact
 
 
 async def test_a_failed_pull_is_recorded_with_a_redacted_error_and_its_digest(
-    db: AsyncSession, fake_registry: _FakeRegistry, scoped: None
+    db_session: AsyncSession,
+    app_instance: Any,
+    fake_registry: FakeAgentRegistry,
+    host: Any,
+    make_user: Callable[..., Any],
 ) -> None:
     """The pull's single row ends with the digest and a redacted failure message."""
-    user, host = await _seed(db)
-    fake_registry.stream = _FakeStream(
-        AppError(
-            code=ErrorCode.agent_error,
-            message=(
-                "daemon refused the pull using https://hooks.slack.com/services/T0/B0/xyz "
-                + "x" * 600
-            ),
-            status_code=502,
-        )
+    user = await make_user("operator")
+    fake_registry.register(host.id)
+    fake_registry.script_stream(
+        "docker.pull",
+        [],
+        error=(
+            "daemon refused the pull using https://hooks.slack.com/services/T0/B0/xyz " + "x" * 600
+        ),
     )
 
-    pull = await actions.pull_image(db, host, "nginx:1.27", user, now=NOW)
+    pull = await actions.pull_image(db_session, host, "nginx:1.27", user, now=NOW)
     frames = [frame async for frame in pull]
-    await db.commit()
+    await db_session.commit()
 
     assert [frame.type for frame in frames] == ["error"]
-    rows = await _rows(db)
+    rows = await _rows(db_session)
     assert len(rows) == 1
     row = rows[0]
     assert row.action == "image.pull"
@@ -361,24 +260,22 @@ async def test_a_failed_pull_is_recorded_with_a_redacted_error_and_its_digest(
 
 
 async def test_a_pull_that_reports_a_digest_completes_its_row_with_it(
-    db: AsyncSession, fake_registry: _FakeRegistry, scoped: None
+    db_session: AsyncSession,
+    app_instance: Any,
+    fake_registry: FakeAgentRegistry,
+    host: Any,
+    make_user: Callable[..., Any],
 ) -> None:
-    user, host = await _seed(db)
-    fake_registry.stream = _FakeStream(
-        Frame(
-            type=FrameType.STREAM_DATA,
-            stream_id="stream-1",
-            seq=1,
-            payload={"digest": DIGEST},
-        )
-    )
+    user = await make_user("operator")
+    fake_registry.register(host.id)
+    fake_registry.script_stream("docker.pull", [{"digest": DIGEST}])
 
-    pull = await actions.pull_image(db, host, "nginx:1.27", user, now=NOW)
+    pull = await actions.pull_image(db_session, host, "nginx:1.27", user, now=NOW)
     frames = [frame async for frame in pull]
-    await db.commit()
+    await db_session.commit()
 
     assert [frame.type for frame in frames] == ["done"]
-    rows = await _rows(db)
+    rows = await _rows(db_session)
     assert len(rows) == 1
     assert rows[0].result == "ok"
     assert rows[0].duration_ms is not None
@@ -427,7 +324,7 @@ FAILURES = [
 async def _seed_actor(session: AsyncSession, role: str) -> tuple[User, Host]:
     """Insert an acting user of ``role`` and the host every request acts on."""
     user = User(email=f"{role}@fleetview.local", role=role, password_hash="stub")
-    host = Host(name="web-1")
+    host = Host(name=HOST_NAME)
     session.add_all([user, host])
     await session.flush()
     return user, host
@@ -457,7 +354,7 @@ async def _refuse(case: str, session: AsyncSession, host: Host, actor: User) -> 
                 session, host, CONTAINER_MISSING[:12], "stop", actor, now=NOW
             )
         case "pull_image_invalid_reference":
-            await actions.pull_image(session, host, "nginx; rm -rf /", actor, now=NOW)
+            await actions.pull_image(session, host, HOSTILE_REFERENCE, actor, now=NOW)
         case "open_container_logs_invalid_id":
             await actions.open_container_logs(
                 session, host, "not-a-container-id", actor=actor, now=NOW
@@ -474,19 +371,56 @@ async def _refuse(case: str, session: AsyncSession, host: Host, actor: User) -> 
             raise AssertionError(f"unknown refusal case: {case}")
 
 
-def _script_failure(case: str, registry: _FakeRegistry, host_id: str) -> None:
+def _script_refusal(case: str, registry: FakeAgentRegistry, host_id: str) -> None:
+    """Make the fake registry answer the refusal path named ``case``."""
+    registry.register(host_id)
+    if case in {
+        "container_action_container_not_on_host",
+        "open_container_logs_container_not_on_host",
+    }:
+        registry.expect("docker.list", {"containers": [CONTAINER_ENTRY]})
+
+
+def _lose_the_channel(
+    registry: FakeAgentRegistry, monkeypatch: pytest.MonkeyPatch, host_id: str
+) -> None:
+    """Fail the host's stream open as a channel that dropped between request and open does."""
+
+    def _offline(_host_id: str, _frame: Any) -> Any:
+        raise AppError(
+            code=ErrorCode.agent_offline,
+            message="agent offline",
+            status_code=503,
+            details={"host_id": host_id},
+        )
+
+    monkeypatch.setattr(registry, "open_stream", _offline)
+
+
+def _script_failure(
+    case: str, registry: FakeAgentRegistry, host_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Make the fake registry answer the failure path named ``case``."""
     match case:
         case "container_action_listing" | "open_container_logs_listing" | "open_terminal_offline":
-            registry.offline = True
+            registry.expect_offline(host_id)
         case "container_action_verb":
-            registry.request_errors["docker.stop"] = AppError(
-                code=ErrorCode.agent_error,
-                message="daemon refused the stop for https://hooks.slack.com/services/T0/B0/xyz",
-                status_code=502,
+            registry.register(host_id)
+            registry.expect("docker.list", {"containers": [CONTAINER_ENTRY]})
+            registry.expect_error(
+                "docker.stop",
+                "daemon refused the stop for https://hooks.slack.com/services/T0/B0/xyz",
             )
-        case "pull_image_stream" | "open_container_logs_stream" | "open_terminal_stream":
-            registry.stream_error = _offline(host_id)
+        case "pull_image_stream":
+            registry.register(host_id)
+            _lose_the_channel(registry, monkeypatch, host_id)
+        case "open_container_logs_stream":
+            registry.register(host_id)
+            registry.expect("docker.list", {"containers": [CONTAINER_ENTRY]})
+            _lose_the_channel(registry, monkeypatch, host_id)
+        case "open_terminal_stream":
+            registry.register(host_id)
+            _lose_the_channel(registry, monkeypatch, host_id)
         case _:
             raise AssertionError(f"unknown failure case: {case}")
 
@@ -513,7 +447,7 @@ async def _fail(case: str, session: AsyncSession, host: Host, actor: User) -> No
 )
 async def test_a_refusal_is_committed_before_the_error_propagates(
     factory: async_sessionmaker[AsyncSession],
-    fake_registry: _FakeRegistry,
+    fake_registry: FakeAgentRegistry,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
     action: str,
@@ -524,11 +458,13 @@ async def test_a_refusal_is_committed_before_the_error_propagates(
     async with factory() as seed:
         actor, host = await _seed_actor(seed, role)
         await seed.commit()
+        fake_registry.register(host.id)
         await _prepare_refusal(case, factory, host, actor)
 
-    monkeypatch.setattr(db_session, "get_sessionmaker", lambda: factory)
+    _script_refusal(case, fake_registry, host.id)
+    monkeypatch.setattr(db_session_module, "get_sessionmaker", lambda: factory)
     with pytest.raises(AppError) as refused:
-        async with asynccontextmanager(db_session.get_session)() as request_session:
+        async with asynccontextmanager(db_session_module.get_session)() as request_session:
             await _refuse(case, request_session, host, actor)
     assert refused.value.status_code in {400, 403, 404, 409}
 
@@ -551,7 +487,7 @@ async def test_a_refusal_is_committed_before_the_error_propagates(
 )
 async def test_a_failure_is_committed_before_the_error_propagates(
     factory: async_sessionmaker[AsyncSession],
-    fake_registry: _FakeRegistry,
+    fake_registry: FakeAgentRegistry,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
     action: str,
@@ -562,10 +498,10 @@ async def test_a_failure_is_committed_before_the_error_propagates(
         actor, host = await _seed_actor(seed, "operator")
         await seed.commit()
 
-    _script_failure(case, fake_registry, host.id)
-    monkeypatch.setattr(db_session, "get_sessionmaker", lambda: factory)
+    _script_failure(case, fake_registry, host.id, monkeypatch)
+    monkeypatch.setattr(db_session_module, "get_sessionmaker", lambda: factory)
     with pytest.raises(AppError) as failed:
-        async with asynccontextmanager(db_session.get_session)() as request_session:
+        async with asynccontextmanager(db_session_module.get_session)() as request_session:
             await _fail(case, request_session, host, actor)
     assert failed.value.status_code >= 500
 

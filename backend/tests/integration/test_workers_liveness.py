@@ -15,30 +15,23 @@ channel — while a degraded transition opens neither an interval nor an alert a
 writes a ``job_runs`` row. A report landing between the candidate SELECT and the
 savepoint leaves the host alone entirely.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is
-unset, so a unit-only run needs no database. Every test works in its own throwaway
-schema holding the whole ORM metadata, dropped on the way out.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build and it is truncated around every test, the notification channel settings
+come from the shared session environment and ``reset_singletons`` clears the realtime hub
+between tests.
 """
 
 from __future__ import annotations
 
-import os
-import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import (
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.db.models import (
     AlertEvent,
@@ -59,40 +52,9 @@ from app.workers.liveness import SweepReport
 
 pytestmark = pytest.mark.integration
 
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
-
 NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
 INTERVAL = 30
 THRESHOLD = timedelta(seconds=3 * INTERVAL)
-
-
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the liveness integration tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
-
-
-class _CollectingSocket:
-    """The two methods the hub's ``WebSocketLike`` protocol needs, and nothing else."""
-
-    def __init__(self) -> None:
-        self.sent: list[str] = []
-
-    async def send_text(self, data: str) -> None:
-        self.sent.append(data)
-
-    async def close(self, code: int = 1000, reason: str | None = None) -> None:
-        return None
 
 
 @dataclass
@@ -112,57 +74,32 @@ class _Database:
 
 
 @pytest.fixture(autouse=True)
-def _notification_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Let ``notifications.enqueue`` run without the process's own configuration.
+def _notification_state() -> Iterator[None]:
+    """Start and end each case with no notification queue or breaker left behind.
 
-    The synthetic host_down alert delivers on both channels, and loading the real
-    settings needs every ``FLEETVIEW_*`` key, which an integration run of this module
-    does not carry. The stub enables both channels and supplies a public URL, and the
-    module-level notification state is reset on both sides so no queued job leaks.
+    The synthetic host_down alert queues one delivery per configured channel, and
+    ``reset_notifications`` replaces both queues — an ``asyncio.Queue`` binds its waiters
+    to the loop that first waited on it, so a queue carried over from an earlier test
+    raises on this one.
     """
-    stub = SimpleNamespace(
-        email_channel_enabled=True,
-        slack_channel_enabled=True,
-        public_url="http://127.0.0.1:20000",
-    )
-    monkeypatch.setattr(notifications, "get_settings", lambda: stub)
     notifications.reset_notifications()
-    yield
-    notifications.reset_notifications()
+    try:
+        yield
+    finally:
+        notifications.reset_notifications()
 
 
 @pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema holding the whole ORM metadata."""
-    dsn = _database_url()
-    schema_name = f"liveness_test_{uuid.uuid4().hex[:12]}"
-    realtime.reset_hub()
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                hub = realtime.hub
-                subscriber = hub.register(_CollectingSocket(), 1, "operator", now=NOW)
-                subscribed = await hub.subscribe(subscriber, [realtime.TOPIC_FLEET])
-                assert subscribed == [realtime.TOPIC_FLEET]
-                yield _Database(session=session, factory=factory, subscriber=subscriber)
-        finally:
-            await engine.dispose()
-    finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
-        realtime.reset_hub()
+async def database(db_session: AsyncSession, db_engine: AsyncEngine) -> _Database:
+    """The shared session over the migrated schema, a session factory and a fleet subscriber."""
+    hub = realtime.hub
+    subscriber = hub.register(object(), 1, "operator", now=NOW)
+    assert await hub.subscribe(subscriber, [realtime.TOPIC_FLEET]) == [realtime.TOPIC_FLEET]
+    return _Database(
+        session=db_session,
+        factory=async_sessionmaker(bind=db_engine, expire_on_commit=False),
+        subscriber=subscriber,
+    )
 
 
 # --------------------------------------------------------------------------- helpers

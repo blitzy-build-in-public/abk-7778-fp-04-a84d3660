@@ -14,32 +14,27 @@ decision is taken on the host row re-read under ``FOR UPDATE``, so a report arri
 while the transaction is deciding waits on that row lock, commits only after the down
 interval opens, and lifts the host back up and resolves the alert it was just given.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is
-unset, so a unit-only run needs no database. Every test works in its own throwaway
-schema holding the whole ORM metadata, dropped on the way out.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build and it is truncated around every test, ``app_instance`` installs the
+application's own session wiring and ``reset_singletons`` clears the realtime hub between
+tests. The listener's ``session_scope`` is pointed at a fresh session on the test engine so
+its writes land in their own transaction on their own connection — that is what makes the
+``FOR UPDATE`` row lock a real lock and not a no-op on a shared session.
 """
 
 from __future__ import annotations
 
 import asyncio
-import os
-import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import (
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.db import session as db_session_module
 from app.db.models import (
     AlertEvent,
     AlertInstance,
@@ -57,124 +52,59 @@ from app.services import alerting, notifications, presence, realtime, uptime
 
 pytestmark = pytest.mark.integration
 
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
-
 NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
 INTERVAL = 30
 
 
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the presence integration tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
-
-
-class _CollectingSocket:
-    """The two methods the hub's ``WebSocketLike`` protocol needs, and nothing else."""
-
-    def __init__(self) -> None:
-        self.sent: list[str] = []
-
-    async def send_text(self, data: str) -> None:
-        self.sent.append(data)
-
-    async def close(self, code: int = 1000, reason: str | None = None) -> None:
-        return None
-
-
-@dataclass
-class _Database:
-    """The session, the session factory and the fleet subscriber one test works with."""
-
-    session: AsyncSession
-    factory: async_sessionmaker[AsyncSession]
-    subscriber: realtime.Subscriber
-
-    def published(self) -> list[tuple[str, str, dict[str, Any]]]:
-        """Return and clear the envelopes published on the ``fleet`` topic."""
-        return [
-            (envelope.topic, envelope.type, dict(envelope.data))
-            for envelope in self.subscriber.drain()
-        ]
-
-
 @pytest.fixture(autouse=True)
-def _notification_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Let ``notifications.enqueue`` run without the process's own configuration.
+def _notification_state() -> Iterator[None]:
+    """Start and end each case with no notification queue or breaker left behind.
 
-    The synthetic host_down alert delivers on both channels, and loading the real
-    settings needs every ``FLEETVIEW_*`` key, which an integration run of this module
-    does not carry. The stub enables both channels and supplies a public URL, and the
-    module-level notification state is reset on both sides so no queued job leaks.
+    The synthetic host_down alert queues one delivery per configured channel, and
+    ``reset_notifications`` replaces both queues — an ``asyncio.Queue`` binds its waiters
+    to the loop that first waited on it, so a queue carried over from an earlier test
+    raises on this one.
     """
-    stub = SimpleNamespace(
-        email_channel_enabled=True,
-        slack_channel_enabled=True,
-        public_url="http://127.0.0.1:20000",
-    )
-    monkeypatch.setattr(notifications, "get_settings", lambda: stub)
     notifications.reset_notifications()
-    yield
-    notifications.reset_notifications()
-
-
-@pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema holding the whole ORM metadata."""
-    dsn = _database_url()
-    schema_name = f"presence_test_{uuid.uuid4().hex[:12]}"
-    realtime.reset_hub()
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
     try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                hub = realtime.hub
-                subscriber = hub.register(_CollectingSocket(), 1, "operator", now=NOW)
-                subscribed = await hub.subscribe(subscriber, [realtime.TOPIC_FLEET])
-                assert subscribed == [realtime.TOPIC_FLEET]
-                yield _Database(session=session, factory=factory, subscriber=subscriber)
-        finally:
-            await engine.dispose()
+        yield
     finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
-        realtime.reset_hub()
+        notifications.reset_notifications()
 
 
 @pytest.fixture
-def scoped_sessions(database: _Database, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Point the listener's ``session_scope`` at the test schema's sessionmaker.
+def factory(db_engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    """A sessionmaker on the test engine, for a transaction of its own."""
+    return async_sessionmaker(bind=db_engine, expire_on_commit=False)
+
+
+@pytest.fixture
+async def fleet_subscriber() -> realtime.Subscriber:
+    """A subscriber on the ``fleet`` topic, collecting what the listener publishes."""
+    subscriber = realtime.hub.register(object(), 1, "operator", now=NOW)
+    assert await realtime.hub.subscribe(subscriber, [realtime.TOPIC_FLEET]) == [
+        realtime.TOPIC_FLEET
+    ]
+    return subscriber
+
+
+@pytest.fixture
+def scoped_sessions(
+    app_instance: Any,
+    factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Point the listener's ``session_scope`` at a fresh session on the test engine.
 
     :func:`app.db.session.session_scope` commits on a clean exit, rolls the transaction
-    back on an exception and closes the session on both paths; this mirrors that over
-    the fixture's factory so the listener's own transaction commits to the throwaway
-    schema.
+    back on an exception and closes the session on both paths; this mirrors that over the
+    test engine's factory so the listener's own transaction commits on its own connection,
+    and the row lock the disconnect decision takes is the one a report must wait on.
     """
 
     @asynccontextmanager
     async def session_scope() -> AsyncIterator[AsyncSession]:
-        async with database.factory() as session:
+        async with factory() as session:
             try:
                 yield session
                 await session.commit()
@@ -182,30 +112,15 @@ def scoped_sessions(database: _Database, monkeypatch: pytest.MonkeyPatch) -> Non
                 await session.rollback()
                 raise
 
-    monkeypatch.setattr(presence.db_session, "session_scope", session_scope)
+    monkeypatch.setattr(db_session_module, "session_scope", session_scope)
+
+
+def _published(subscriber: realtime.Subscriber) -> list[tuple[str, str, dict[str, Any]]]:
+    """Return and clear the envelopes published on the ``fleet`` topic."""
+    return [(envelope.topic, envelope.type, dict(envelope.data)) for envelope in subscriber.drain()]
 
 
 # --------------------------------------------------------------------------- helpers
-
-
-async def _host(
-    session: AsyncSession,
-    name: str,
-    *,
-    status: str = HostStatus.up.value,
-    last_report_at: datetime | None = NOW,
-    interval: int = INTERVAL,
-) -> Host:
-    """Insert one host row with explicit liveness columns and return it."""
-    host = Host(
-        name=name,
-        status=status,
-        last_report_at=last_report_at,
-        report_interval_seconds=interval,
-    )
-    session.add(host)
-    await session.flush()
-    return host
 
 
 async def _open_up_interval(session: AsyncSession, host: Host, started_at: datetime) -> None:
@@ -230,11 +145,12 @@ async def _host_status(session: AsyncSession, host_id: str) -> str:
 
 
 async def _events(session: AsyncSession, host_id: str) -> list[HostStatusEvent]:
-    """Return ``host_id``'s availability intervals, oldest first."""
+    """Return ``host_id``'s availability intervals, oldest first, re-read from the table."""
     result = await session.execute(
         sa.select(HostStatusEvent)
         .where(HostStatusEvent.host_id == host_id)
         .order_by(HostStatusEvent.started_at, HostStatusEvent.id)
+        .execution_options(populate_existing=True)
     )
     return list(result.scalars().all())
 
@@ -245,8 +161,10 @@ async def _count(session: AsyncSession, model: type[Base]) -> int:
 
 
 async def _rows(session: AsyncSession, model: type[Base]) -> list[Any]:
-    """Return every row of ``model``, oldest id first."""
-    result = await session.execute(sa.select(model).order_by(model.id))
+    """Return every row of ``model``, oldest id first, re-read from the table."""
+    result = await session.execute(
+        sa.select(model).order_by(model.id).execution_options(populate_existing=True)
+    )
     return list(result.scalars().all())
 
 
@@ -254,12 +172,18 @@ async def _rows(session: AsyncSession, model: type[Base]) -> list[Any]:
 
 
 async def test_a_disconnect_past_the_silence_threshold_marks_down_and_opens_the_host_down_alert(
-    database: _Database,
+    db_session: AsyncSession,
+    make_host: Callable[..., Any],
+    fleet_subscriber: realtime.Subscriber,
     scoped_sessions: None,
 ) -> None:
-    session = database.session
+    session = db_session
     last_report = NOW - timedelta(seconds=120)
-    host = await _host(session, "sim-host-a", last_report_at=last_report)
+    host, _token = await make_host(
+        name="sim-host-a",
+        last_report_at=last_report,
+        report_interval_seconds=INTERVAL,
+    )
     await _open_up_interval(session, host, last_report)
     await session.commit()
 
@@ -274,7 +198,7 @@ async def test_a_disconnect_past_the_silence_threshold_marks_down_and_opens_the_
         ("up", "report", last_report, NOW),
         ("down", presence.AGENT_DISCONNECTED_REASON, NOW, None),
     ]
-    assert database.published() == [
+    assert _published(fleet_subscriber) == [
         (
             "fleet",
             "host.status",
@@ -290,7 +214,7 @@ async def test_a_disconnect_past_the_silence_threshold_marks_down_and_opens_the_
         for row in instances
     ] == [(host.id, "firing", "", "critical", NOW, None)]
     instance = instances[0]
-    rule = await session.get(AlertRule, instance.rule_id)
+    rule = await session.get(AlertRule, instance.rule_id, populate_existing=True)
     assert rule is not None
     assert (rule.name, rule.metric, rule.comparison, rule.threshold, rule.unit, rule.target) == (
         "Host down",
@@ -320,12 +244,19 @@ async def test_a_disconnect_past_the_silence_threshold_marks_down_and_opens_the_
 
 
 async def test_a_report_committed_before_the_disconnect_keeps_the_host_up(
-    database: _Database,
+    db_session: AsyncSession,
+    factory: async_sessionmaker[AsyncSession],
+    make_host: Callable[..., Any],
+    fleet_subscriber: realtime.Subscriber,
     scoped_sessions: None,
 ) -> None:
-    session = database.session
+    session = db_session
     last_report = NOW - timedelta(seconds=120)
-    host = await _host(session, "sim-host-a", last_report_at=last_report)
+    host, _token = await make_host(
+        name="sim-host-a",
+        last_report_at=last_report,
+        report_interval_seconds=INTERVAL,
+    )
     await _open_up_interval(session, host, last_report)
     await session.commit()
     host_id = host.id
@@ -333,7 +264,7 @@ async def test_a_report_committed_before_the_disconnect_keeps_the_host_up(
     # An accepted report commits a fresh receipt time just before the control socket
     # drops: the host is reporting, so the disconnect must leave it alone.
     report_at = NOW - timedelta(seconds=5)
-    async with database.factory() as other:
+    async with factory() as other:
         await other.execute(
             sa.update(Host).where(Host.id == host_id).values(last_report_at=report_at)
         )
@@ -351,22 +282,28 @@ async def test_a_report_committed_before_the_disconnect_keeps_the_host_up(
     assert await _count(session, AlertRule) == 0
     assert await _count(session, AlertEvent) == 0
     assert await _count(session, NotificationDelivery) == 0
-    assert database.published() == []
+    assert _published(fleet_subscriber) == []
 
 
 async def test_a_second_disconnect_for_a_host_already_down_writes_nothing(
-    database: _Database,
+    db_session: AsyncSession,
+    make_host: Callable[..., Any],
+    fleet_subscriber: realtime.Subscriber,
     scoped_sessions: None,
 ) -> None:
-    session = database.session
+    session = db_session
     last_report = NOW - timedelta(seconds=120)
-    host = await _host(session, "sim-host-a", last_report_at=last_report)
+    host, _token = await make_host(
+        name="sim-host-a",
+        last_report_at=last_report,
+        report_interval_seconds=INTERVAL,
+    )
     await _open_up_interval(session, host, last_report)
     await session.commit()
 
     listener = presence.UptimePresenceListener(clock=lambda: NOW)
     await listener.on_disconnected(host.id, "connection_error")
-    database.published()
+    _published(fleet_subscriber)
     before = [
         (event.status, event.reason, event.started_at, event.ended_at)
         for event in await _events(session, host.id)
@@ -386,11 +323,13 @@ async def test_a_second_disconnect_for_a_host_already_down_writes_nothing(
     assert await _count(session, AlertInstance) == 1
     assert await _count(session, AlertEvent) == 1
     assert await _count(session, NotificationDelivery) == 2
-    assert database.published() == []
+    assert _published(fleet_subscriber) == []
 
 
 async def test_a_report_arriving_during_the_disconnect_transition_waits_on_the_row_lock(
-    database: _Database,
+    db_session: AsyncSession,
+    factory: async_sessionmaker[AsyncSession],
+    make_host: Callable[..., Any],
     scoped_sessions: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -403,9 +342,13 @@ async def test_a_report_arriving_during_the_disconnect_transition_waits_on_the_r
     and resolve the alert. A plain read would let the report commit in between and be
     overwritten by a down transition that just missed it.
     """
-    session = database.session
+    session = db_session
     last_report = NOW - timedelta(seconds=120)
-    host = await _host(session, "sim-host-a", last_report_at=last_report)
+    host, _token = await make_host(
+        name="sim-host-a",
+        last_report_at=last_report,
+        report_interval_seconds=INTERVAL,
+    )
     await _open_up_interval(session, host, last_report)
     await session.commit()
     host_id = host.id
@@ -435,11 +378,11 @@ async def test_a_report_arriving_during_the_disconnect_transition_waits_on_the_r
     report_at = NOW + timedelta(seconds=2)
 
     async def report() -> None:
-        async with database.factory() as other:
+        async with factory() as other:
             await other.execute(
                 sa.update(Host).where(Host.id == host_id).values(last_report_at=report_at)
             )
-            recovered = await other.get(Host, host_id)
+            recovered = await other.get(Host, host_id, populate_existing=True)
             assert recovered is not None
             await uptime.mark_up(other, recovered, now=report_at)
             await alerting.host_up(other, recovered, now=report_at)

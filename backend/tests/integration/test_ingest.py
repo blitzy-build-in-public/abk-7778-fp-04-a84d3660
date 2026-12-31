@@ -8,20 +8,19 @@ duplicate skips evaluation and discovery while its samples land at the original
 ``collected_at``, and a defect in the evaluator or in discovery costs only that part of
 the report because each runs in its own savepoint.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` — the one environment key the backend
-reads its database from — and the run is skipped when it is unset, so a unit-only run
-needs no database. Every test works in its own throwaway schema holding the whole ORM
-metadata and dropped on the way out, and the time-series store is a recording fake: no
-test touches InfluxDB.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build — the partial open-alert index, the partitioned ``log_entries`` parent
+with ``ensure_log_partition`` and the ``tsvector`` trigger are the migration's own — and it
+is truncated around every test, the host is one bare row inserted through the shared
+session, and the time-series boundary is conftest's ``fake_influx``: no test touches
+InfluxDB.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import sys
-import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -29,19 +28,12 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.db.models import (
     AlertInstance,
     AlertRule,
     AlertRuleState,
-    Base,
     Host,
     HostAction,
     HostStatusEvent,
@@ -52,11 +44,9 @@ from app.db.models import (
 from app.schemas.agent import AgentReport, InventoryBlock, ListeningPort, ProcessInfo, ReportAck
 from app.schemas.common import AppError, ErrorCode
 from app.services import ingest, realtime, topology
+from tests.conftest import FakeInflux
 
 pytestmark = pytest.mark.integration
-
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
 
 HOST_NAME = "web-1"
 COLLECTED_AT = datetime(2026, 5, 4, 10, 15, 0, tzinfo=UTC)
@@ -129,39 +119,18 @@ _NETS: tuple[dict[str, Any], ...] = (
 )
 
 
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the ingest integration tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
+class _RecordingStore:
+    """The time-series store as ingest sees it: conftest's ``fake_influx`` plus a tally.
 
+    ``fake_influx`` records every accepted batch and can fail with
+    ``storage_unavailable``. Ingest's contract also needs the attempt count — a report
+    whose write failed still reached the store — and a scripted ``AppError`` of the
+    test's own, so a 503 outage and a 422 rejection can be told apart; both are added
+    here around that one shared boundary double.
+    """
 
-class _CollectingSocket:
-    """The two methods the hub's ``WebSocketLike`` protocol needs, and nothing else."""
-
-    def __init__(self) -> None:
-        self.sent: list[str] = []
-
-    async def send_text(self, data: str) -> None:
-        self.sent.append(data)
-
-    async def close(self, code: int = 1000, reason: str | None = None) -> None:
-        return None
-
-
-class _FakeStore:
-    """The time-series store as ingest sees it: records each batch, fails when told to."""
-
-    def __init__(self) -> None:
-        self.calls: list[list[Any]] = []
+    def __init__(self, inner: FakeInflux) -> None:
+        self._inner = inner
         self.attempts: list[int] = []
         self.failure: AppError | None = None
 
@@ -170,7 +139,12 @@ class _FakeStore:
         self.attempts.append(len(batch))
         if self.failure is not None:
             raise self.failure
-        self.calls.append(batch)
+        await self._inner.write_samples(batch)
+
+    @property
+    def calls(self) -> list[list[Any]]:
+        """The batches the store accepted, in order."""
+        return self._inner.batches
 
     @property
     def written_points(self) -> int:
@@ -248,53 +222,41 @@ def _clean_module_state() -> Iterator[None]:
 
 
 @pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema with one pending host and a fleet subscriber."""
-    dsn = _database_url()
-    schema_name = f"ingest_test_{uuid.uuid4().hex[:12]}"
-    realtime.reset_hub()
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                host = Host(name=HOST_NAME)
-                session.add(host)
-                await session.commit()
-                hub = realtime.hub
-                subscriber = hub.register(_CollectingSocket(), 1, "operator", now=NOW)
-                assert await hub.subscribe(subscriber, [realtime.TOPIC_FLEET]) == [
-                    realtime.TOPIC_FLEET
-                ]
-                yield _Database(
-                    session=session,
-                    factory=factory,
-                    engine=engine,
-                    host=host,
-                    subscriber=subscriber,
-                )
-        finally:
-            await engine.dispose()
-    finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
-        realtime.reset_hub()
+async def database(db_session: AsyncSession, db_engine: AsyncEngine) -> _Database:
+    """The shared session and engine over the migrated schema, with one pending host.
+
+    The host is one bare ``hosts`` row — ingest is the write path this module exercises,
+    so nothing else is seeded — and the subscriber collects what the report publishes on
+    the ``fleet`` topic.
+    """
+    host = Host(name=HOST_NAME)
+    db_session.add(host)
+    await db_session.commit()
+    hub = realtime.hub
+    subscriber = hub.register(object(), 1, "operator", now=NOW)
+    assert await hub.subscribe(subscriber, [realtime.TOPIC_FLEET]) == [realtime.TOPIC_FLEET]
+    return _Database(
+        session=db_session,
+        factory=async_sessionmaker(bind=db_engine, expire_on_commit=False),
+        engine=db_engine,
+        host=host,
+        subscriber=subscriber,
+    )
 
 
 @pytest.fixture
-def store(monkeypatch: pytest.MonkeyPatch) -> _FakeStore:
-    """Install a recording fake time-series store in place of InfluxDB."""
-    fake = _FakeStore()
+def store(fake_influx: FakeInflux, monkeypatch: pytest.MonkeyPatch) -> _RecordingStore:
+    """Install the recording store around conftest's ``fake_influx`` in place of InfluxDB.
+
+    ``fake_influx`` is requested before ``monkeypatch`` on purpose. The binding replaced
+    here is the one ``fake_influx`` installed on ``app.services.ingest``, and pytest
+    finalizes a fixture's dependencies last-in first-out: undone in this order the fake is
+    put back first and the conftest patcher then restores the real
+    ``app.influx.client.get_influx``. The other order would hand ``monkeypatch`` the
+    fake's own lambda as the value to restore, leaving every later module in the session
+    writing its samples into a finished test's fake.
+    """
+    fake = _RecordingStore(fake_influx)
     monkeypatch.setattr(ingest, "get_influx", lambda: fake)
     return fake
 
@@ -454,7 +416,7 @@ def _summaries(published: list[tuple[str, str, dict[str, Any]]]) -> list[dict[st
 async def test_an_accepted_report_acks_updates_the_host_and_opens_an_up_interval(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """One report commits the ack's side effects and every column it owns, on the fleet clock."""
     report = _report(database.host.id, sequence=11)
@@ -480,7 +442,7 @@ async def test_an_accepted_report_acks_updates_the_host_and_opens_an_up_interval
 async def test_an_offset_past_sixty_seconds_is_stored_verbatim(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """Ingest applies no skew threshold: the warning is the read path's, over this column."""
     await ingest.ingest_report(
@@ -496,7 +458,7 @@ async def test_an_offset_past_sixty_seconds_is_stored_verbatim(
 async def test_a_naive_receipt_time_is_read_as_utc(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """A caller that forgot its zone cannot place the receipt hours from the moment it meant."""
     naive = datetime(2026, 5, 4, 10, 15, 30)
@@ -514,7 +476,7 @@ async def test_a_naive_receipt_time_is_read_as_utc(
 
 async def test_a_report_with_no_test_hook_evaluates_through_the_real_alerting_module(
     database: _Database,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """With no hook installed, ingest resolves ``app.services.alerting.evaluate_report``."""
     ack = await ingest.ingest_report(
@@ -534,7 +496,7 @@ async def test_a_report_with_no_test_hook_evaluates_through_the_real_alerting_mo
 async def test_a_report_lifts_a_degraded_host_back_to_up_without_a_second_interval(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """A host the liveness sweep marked degraded is up again on its next report, one interval."""
     await ingest.ingest_report(
@@ -563,7 +525,7 @@ async def test_a_report_lifts_a_degraded_host_back_to_up_without_a_second_interv
 async def test_a_host_the_admin_path_owns_is_never_lifted_back_to_up_by_a_report(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
     status: str,
 ) -> None:
     """``disabled`` and ``auth_failed`` are the admin path's to lift; a report leaves them."""
@@ -590,7 +552,7 @@ async def test_a_host_the_admin_path_owns_is_never_lifted_back_to_up_by_a_report
 async def test_a_report_carrying_spool_dropped_is_accepted_and_logged(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The agent's spool drop count is accepted and surfaced in the outcome record, never lost.
@@ -623,7 +585,7 @@ async def test_a_report_carrying_spool_dropped_is_accepted_and_logged(
 async def test_a_spool_drop_logs_one_warning_and_is_never_audited_as_an_action(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A dropped spool batch warns once with the count, and records no ``host_actions`` row.
@@ -658,7 +620,7 @@ async def test_a_spool_drop_logs_one_warning_and_is_never_audited_as_an_action(
 async def test_a_64_character_agent_version_is_stored_whole_and_a_blank_one_keeps_the_known(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """A 64-character version is stored whole; a blank one keeps the known version."""
     long_version = "1.0.0-" + "a" * 58
@@ -685,7 +647,7 @@ async def test_a_64_character_agent_version_is_stored_whole_and_a_blank_one_keep
 async def test_discovery_creates_the_service_row_for_a_reported_nginx_signature(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """A report's inventory and signals reach discovery, which upserts the row and its event."""
     await ingest.ingest_report(
@@ -715,7 +677,7 @@ async def test_discovery_creates_the_service_row_for_a_reported_nginx_signature(
 async def test_the_inventory_and_the_host_meta_reach_the_topology_cache(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """The topology cache gets the inventory and the host's state as it is after mark_up."""
     report = _report(database.host.id, sequence=15)
@@ -735,7 +697,7 @@ async def test_the_inventory_and_the_host_meta_reach_the_topology_cache(
 async def test_the_metric_summary_is_published_on_the_fleet_topic(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """Once the samples landed, the six headline members go out on ``fleet``."""
     await ingest.ingest_report(
@@ -762,7 +724,7 @@ async def test_the_metric_summary_is_published_on_the_fleet_topic(
 async def test_a_report_without_filesystems_publishes_a_null_disk_percent(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """A host that reported no filesystem has no fullest one: the member is null, not zero."""
     await ingest.ingest_report(
@@ -781,7 +743,7 @@ async def test_a_report_without_filesystems_publishes_a_null_disk_percent(
 
 async def test_a_report_with_no_cpu_member_is_accepted_without_storing_or_alerting_cpu(
     database: _Database,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """An unmeasured CPU cycle passes through ingest as no CPU figure at all.
 
@@ -812,7 +774,7 @@ async def test_a_report_with_no_cpu_member_is_accepted_without_storing_or_alerti
 async def test_an_accepted_report_makes_the_hosts_topic_subscribable(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """The hub learns the host from the report, so ``host:<id>`` can be subscribed to after it."""
     topic = f"host:{database.host.id}"
@@ -836,7 +798,7 @@ async def test_an_accepted_report_makes_the_hosts_topic_subscribable(
 async def test_a_duplicate_sequence_skips_evaluation_and_discovery_and_still_writes_samples(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A retried sequence is acknowledged as a duplicate, unscored, and its samples still land."""
@@ -875,7 +837,7 @@ async def test_a_duplicate_sequence_skips_evaluation_and_discovery_and_still_wri
 async def test_the_dedupe_window_evicts_the_oldest_sequence_and_the_oldest_host(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Both bounds hold: a sequence past the per-host window, and a host past the host cap."""
@@ -916,7 +878,7 @@ async def test_the_dedupe_window_evicts_the_oldest_sequence_and_the_oldest_host(
 async def test_a_sequence_whose_report_failed_before_commit_is_scored_again_on_retry(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Nothing durable came of the failed attempt, so the retry is evaluated, not deduped."""
@@ -950,7 +912,7 @@ async def test_a_sequence_whose_report_failed_before_commit_is_scored_again_on_r
 async def test_a_failing_evaluator_rolls_back_its_writes_and_the_report_is_still_accepted(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The evaluator's savepoint rolls its rows back, and the report lands and acks anyway.
@@ -1016,7 +978,7 @@ async def test_a_failing_evaluator_rolls_back_its_writes_and_the_report_is_still
 async def test_a_failing_discovery_leaves_the_report_accepted(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1071,7 +1033,7 @@ async def test_a_failing_discovery_leaves_the_report_accepted(
 async def test_failures_inside_one_burst_record_one_error_and_one_row_and_a_minute_later_a_new_one(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A burst is one ERROR record and one ``job_runs`` row; the next minute opens another.
@@ -1130,7 +1092,7 @@ async def test_failures_inside_one_burst_record_one_error_and_one_row_and_a_minu
 
 async def test_a_missing_alerting_module_is_loud_and_writes_nothing(
     database: _Database,
-    store: _FakeStore,
+    store: _RecordingStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """No evaluator is never silently skipped: a missing module refuses the report outright."""
@@ -1158,7 +1120,7 @@ async def test_a_missing_alerting_module_is_loud_and_writes_nothing(
 async def test_a_storage_outage_propagates_after_the_host_row_and_interval_are_committed(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """A 503 leaves alert state and the host durable; the retry is a duplicate that writes."""
     outage = AppError(
@@ -1200,7 +1162,7 @@ async def test_a_storage_outage_propagates_after_the_host_row_and_interval_are_c
 async def test_a_permanent_store_rejection_propagates_unchanged(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """A 422 reaches the agent untouched, so it drops the report instead of spooling it."""
     rejected = AppError(
@@ -1230,7 +1192,7 @@ async def test_a_permanent_store_rejection_propagates_unchanged(
 async def test_a_report_naming_another_host_is_refused_and_writes_nothing(
     database: _Database,
     evaluator: _Evaluator,
-    store: _FakeStore,
+    store: _RecordingStore,
 ) -> None:
     """A body naming another host is a 403 answered before any row is read or written."""
     other = Host(name="web-2")

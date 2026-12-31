@@ -1,4 +1,4 @@
-"""Integration tests for ``app.api.routes_auth`` against a real PostgreSQL 17 instance.
+"""Integration tests for ``app.api.routes_auth`` over the shared fixture layer.
 
 Three contracts meet on these routes and are held here, each against a live database:
 
@@ -21,54 +21,37 @@ Three contracts meet on these routes and are held here, each against a live data
   cookie and answers ``204`` again on a second call and with no cookie at all — idempotent,
   as plan 0.7.3's ``session`` role for the route requires.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset, so
-a unit-only run needs no database. Every test works in its own throwaway schema holding the
-whole ORM metadata, dropped on the way out, and nothing here reaches InfluxDB or a control
-channel.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build (the session table, its unique ``refresh_hash`` index and every constraint
+are production's), it is truncated around every test, the application is
+``app.main.create_app`` driven through ``httpx.ASGITransport`` over its own lifespan, and
+every access token is minted by the real ``create_access_token`` against the conftest
+environment. The two network peers the fixture layer doubles — InfluxDB and the agent
+control channel — are not reached by these routes at all.
 
-The harness follows ``tests/integration/test_routes_hosts.py``: a small FastAPI application
-carrying the router under ``/api/v1``, the project's ``AppError`` handler rendered as the
-uniform envelope at the error's status code, access tokens minted with the real
-``create_access_token`` against a stubbed signing key, and requests issued through
-``httpx.ASGITransport``. ``get_session`` is overridden with a dependency that opens one
-session per request from the test's own sessionmaker, so the two requests of the concurrency
-case each hold their own connection and transaction, exactly as two uvicorn requests do.
+The concurrency case is the one exception to the shared per-request session override: it
+opens one session per request from the test engine, so the two requests hold their own
+connections and transactions exactly as two uvicorn requests do.
 """
 
 from __future__ import annotations
 
 import asyncio
-import os
 import secrets
-import uuid
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from http.cookies import SimpleCookie
-from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
-import sqlalchemy as sa
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-import app.api.deps as deps_module
-import app.settings as settings_module
-from app.api import routes_auth
-from app.db.models import Base, User
+import app.db.session as db_session_module
 from app.db.models import Session as SessionRow
-from app.db.session import get_session
-from app.schemas.common import AppError
-from app.security import jwt as jwt_module
+from app.db.models import User
 from app.security.jwt import (
     REFRESH_COOKIE_NAME,
     REFRESH_TTL,
@@ -77,17 +60,8 @@ from app.security.jwt import (
     parse_refresh_cookie,
 )
 from app.security.passwords import hash_password, verify_password
-from app.security.ratelimit import Limiter
-from app.services import realtime
 
 pytestmark = pytest.mark.integration
-
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
-
-# Assembled at run time so no credential-shaped literal sits in this file; this is a test
-# signing key, never a deployed secret.
-SECRET = "integration-auth" + "-secret" * 8
 
 EMAIL = "operator@fleetview.test"
 # The account's password and the one every test logs in with; a fixture, not a secret.
@@ -107,169 +81,56 @@ REFRESH_LIFETIME_SECONDS = int(REFRESH_TTL.total_seconds())
 INVALID_SESSION_MESSAGE = "the refresh session is not valid"
 
 
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the auth route tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
+def _cookie_header(cookie_value: str) -> dict[str, str]:
+    """Return the ``Cookie`` header presenting ``cookie_value`` as the refresh cookie.
 
-
-@dataclass
-class _Database:
-    """The sessionmaker and the one account every test signs in as."""
-
-    factory: async_sessionmaker[AsyncSession]
-    engine: AsyncEngine
-    user_id: int
-
-
-@pytest.fixture(autouse=True)
-def _process_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bind the configuration the access-token helpers read to a stub, never the environment.
-
-    ``app.security.jwt`` binds ``get_settings`` at import, so it is patched on that module
-    too; the stub carries only the signing key every token in this suite is minted under.
+    Stated per request rather than left to the client's cookie jar: these tests present a
+    specific cookie, and a jar that kept an earlier ``Set-Cookie`` would replace it.
     """
-    stub = SimpleNamespace(jwt_secret=SECRET)
-    monkeypatch.setattr(settings_module, "get_settings", lambda: stub)
-    monkeypatch.setattr(jwt_module, "get_settings", lambda: stub)
-
-
-@pytest.fixture(autouse=True)
-def _fresh_login_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give every test its own login bucket, so one test cannot spend another's 5/min.
-
-    ``rate_limit`` reads the module-level ``limiter`` from ``app.api.deps`` at call time,
-    so replacing that name is what resets the budget for the route under test.
-    """
-    monkeypatch.setattr(deps_module, "limiter", Limiter())
-
-
-@pytest.fixture(autouse=True)
-def _fresh_realtime_hub() -> AsyncIterator[None]:
-    """Start and leave each test with an empty realtime hub, as logout closes its sockets."""
-    realtime.reset_hub()
-    yield
-    realtime.reset_hub()
-
-
-@pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a sessionmaker in a private schema holding the whole ORM metadata."""
-    dsn = _database_url()
-    schema_name = f"routes_auth_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
-    digest = hash_password(PASSWORD)
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                user = User(
-                    email=EMAIL,
-                    password_hash=digest,
-                    role="operator",
-                    is_active=True,
-                )
-                session.add(user)
-                await session.commit()
-                user_id = user.id
-            yield _Database(factory=factory, engine=engine, user_id=user_id)
-        finally:
-            await engine.dispose()
-    finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
-
-
-# --------------------------------------------------------------------------- harness
-
-
-async def _app_error_response(_request: Request, error: AppError) -> JSONResponse:
-    """Render an ``AppError`` as the uniform envelope at its status code, as ``app.main`` does."""
-    return JSONResponse(
-        status_code=error.status_code,
-        content=error.envelope().model_dump(mode="json"),
-    )
-
-
-def _build_app(factory: async_sessionmaker[AsyncSession]) -> FastAPI:
-    """Build a FastAPI app carrying the router, the error handler and a per-request session."""
-    app = FastAPI()
-    app.include_router(routes_auth.router, prefix="/api/v1")
-    app.add_exception_handler(AppError, _app_error_response)
-
-    async def _session() -> AsyncIterator[AsyncSession]:
-        """Yield one session per request, rolled back on any exception as ``get_session`` does."""
-        async with factory() as session:
-            try:
-                yield session
-            except BaseException:
-                await session.rollback()
-                raise
-
-    app.dependency_overrides[get_session] = _session
-    return app
+    return {"cookie": f"{REFRESH_COOKIE_NAME}={cookie_value}"}
 
 
 async def _post_login(
-    app: FastAPI,
+    client: httpx.AsyncClient,
     *,
     email: str = EMAIL,
     password: str = PASSWORD,
 ) -> httpx.Response:
-    """Issue one ``POST /api/v1/auth/login`` over ASGI, opening no socket."""
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as client:
-        return await client.post(
-            "/api/v1/auth/login",
-            json={"email": email, "password": password},
-            headers={"user-agent": USER_AGENT},
-        )
+    """Issue one ``POST /api/v1/auth/login`` and leave the client's cookie jar empty."""
+    response = await client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+        headers={"user-agent": USER_AGENT},
+    )
+    client.cookies.clear()
+    return response
 
 
-async def _post_refresh(app: FastAPI, cookie_value: str | None) -> httpx.Response:
+async def _post_refresh(client: httpx.AsyncClient, cookie_value: str | None) -> httpx.Response:
     """Issue one ``POST /api/v1/auth/refresh`` presenting ``cookie_value``, if any."""
-    transport = httpx.ASGITransport(app=app)
-    headers = {"user-agent": USER_AGENT}
+    headers: dict[str, str] = {"user-agent": USER_AGENT}
     if cookie_value is not None:
-        headers["cookie"] = f"{REFRESH_COOKIE_NAME}={cookie_value}"
-    async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as client:
-        return await client.post("/api/v1/auth/refresh", headers=headers)
+        headers.update(_cookie_header(cookie_value))
+    response = await client.post("/api/v1/auth/refresh", headers=headers)
+    client.cookies.clear()
+    return response
 
 
 async def _post_logout(
-    app: FastAPI,
+    client: httpx.AsyncClient,
     *,
     access_token: str | None,
     cookie_value: str | None,
 ) -> httpx.Response:
     """Issue one ``POST /api/v1/auth/logout`` with the supplied bearer token and cookie."""
-    transport = httpx.ASGITransport(app=app)
     headers: dict[str, str] = {"user-agent": USER_AGENT}
     if access_token is not None:
         headers["authorization"] = f"Bearer {access_token}"
     if cookie_value is not None:
-        headers["cookie"] = f"{REFRESH_COOKIE_NAME}={cookie_value}"
-    async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as client:
-        return await client.post("/api/v1/auth/logout", headers=headers)
+        headers.update(_cookie_header(cookie_value))
+    response = await client.post("/api/v1/auth/logout", headers=headers)
+    client.cookies.clear()
+    return response
 
 
 def _refresh_cookie_morsel(response: httpx.Response) -> SimpleCookie[str].Morsel:
@@ -301,7 +162,8 @@ def _assert_cookie_attributes(morsel: SimpleCookie[str].Morsel) -> None:
 
 
 async def _open_session(
-    database: _Database,
+    session: AsyncSession,
+    user_id: int,
     *,
     user_agent: str | None = USER_AGENT,
     ip: str | None = SESSION_IP,
@@ -309,65 +171,78 @@ async def _open_session(
     """Insert one live ``sessions`` row and return its id with the cookie that presents it."""
     secret = secrets.token_urlsafe(32)
     now = datetime.now(tz=UTC)
-    async with database.factory() as session:
-        row = SessionRow(
-            user_id=database.user_id,
-            refresh_hash=hash_password(secret),
-            issued_at=now,
-            expires_at=now + REFRESH_TTL,
-            user_agent=user_agent,
-            ip=ip,
-        )
-        session.add(row)
-        await session.commit()
-        return row.id, format_refresh_cookie(row.id, secret)
+    row = SessionRow(
+        user_id=user_id,
+        refresh_hash=hash_password(secret),
+        issued_at=now,
+        expires_at=now + REFRESH_TTL,
+        user_agent=user_agent,
+        ip=ip,
+    )
+    session.add(row)
+    await session.commit()
+    return row.id, format_refresh_cookie(row.id, secret)
 
 
-async def _sessions(database: _Database) -> list[SessionRow]:
-    """Return every session row of the test account, oldest first."""
-    async with database.factory() as session:
-        rows = await session.execute(
-            select(SessionRow).where(SessionRow.user_id == database.user_id).order_by(SessionRow.id)
-        )
-        return list(rows.scalars().all())
+async def _sessions(session: AsyncSession, user_id: int) -> list[SessionRow]:
+    """Return every session row of the test account, oldest first, re-read from the database.
+
+    ``populate_existing`` makes the statement overwrite whatever the shared session holds
+    in its identity map, so a rotation's revoke written by a route is what the assertion
+    reads rather than the snapshot the test loaded a moment earlier.
+    """
+    statement = (
+        select(SessionRow)
+        .where(SessionRow.user_id == user_id)
+        .order_by(SessionRow.id)
+        .execution_options(populate_existing=True)
+    )
+    return list((await session.execute(statement)).scalars().all())
+
+
+async def _stored_user(session: AsyncSession, user_id: int) -> User:
+    """Return the ``users`` row of ``user_id`` re-read from the database."""
+    statement = select(User).where(User.id == user_id).execution_options(populate_existing=True)
+    found: User = (await session.execute(statement)).scalar_one()
+    return found
 
 
 # ------------------------------------------------------------------------- rotation
 
 
 async def test_refresh_rotation_revokes_the_presented_row_and_mints_one_successor(
-    database: _Database,
+    client: httpx.AsyncClient, db_session: AsyncSession, make_user: Callable[..., Any]
 ) -> None:
     """A rotation revokes the presented row, mints one live successor and refuses a replay."""
-    app = _build_app(database.factory)
-    presented_id, cookie = await _open_session(database)
+    user = await make_user("operator", email=EMAIL, password=PASSWORD)
+    presented_id, cookie = await _open_session(db_session, user.id)
 
-    rotated = await _post_refresh(app, cookie)
+    rotated = await _post_refresh(client, cookie)
 
     assert rotated.status_code == 200
     body = rotated.json()
     assert list(body) == ["access_token", "expires_in"]
     assert body["expires_in"] == ACCESS_LIFETIME_SECONDS
     claims = decode_token(body["access_token"])
-    assert (claims.user_id, claims.role) == (database.user_id, "operator")
+    assert (claims.user_id, claims.role) == (user.id, "operator")
 
     morsel = _refresh_cookie_morsel(rotated)
     _assert_cookie_attributes(morsel)
     successor_id, successor_secret = parse_refresh_cookie(morsel.value)
     assert successor_id != presented_id
 
-    rows = await _sessions(database)
+    rows = await _sessions(db_session, user.id)
     assert [row.id for row in rows] == [presented_id, successor_id]
     presented, successor = rows
     assert presented.revoked_at is not None
     assert successor.revoked_at is None
-    assert successor.user_id == database.user_id
+    assert successor.user_id == user.id
     assert successor.user_agent == USER_AGENT
     assert successor.ip == SESSION_IP
     assert successor.expires_at - successor.issued_at == REFRESH_TTL
     assert verify_password(successor_secret, successor.refresh_hash) is True
 
-    replayed = await _post_refresh(app, cookie)
+    replayed = await _post_refresh(client, cookie)
     assert replayed.status_code == 401
     assert replayed.json() == {
         "error": {
@@ -376,38 +251,43 @@ async def test_refresh_rotation_revokes_the_presented_row_and_mints_one_successo
             "details": {},
         }
     }
-    assert [row.id for row in await _sessions(database)] == [presented_id, successor_id]
+    assert [row.id for row in await _sessions(db_session, user.id)] == [presented_id, successor_id]
 
     # The refusal left the successor untouched: its own cookie still rotates.
-    again = await _post_refresh(app, morsel.value)
+    again = await _post_refresh(client, morsel.value)
     assert again.status_code == 200
-    rows = await _sessions(database)
+    rows = await _sessions(db_session, user.id)
     assert len(rows) == 3
     assert rows[1].revoked_at is not None
     assert rows[2].revoked_at is None
 
 
 async def test_refresh_with_a_wrong_secret_is_refused_without_revoking(
-    database: _Database,
+    client: httpx.AsyncClient, db_session: AsyncSession, make_user: Callable[..., Any]
 ) -> None:
     """A cookie naming a live row with the wrong secret answers 401 and mints nothing."""
-    app = _build_app(database.factory)
-    session_id, cookie = await _open_session(database)
+    user = await make_user("operator", email=EMAIL, password=PASSWORD)
+    session_id, cookie = await _open_session(db_session, user.id)
     cookie_session_id, _secret = parse_refresh_cookie(cookie)
     assert cookie_session_id == session_id
 
-    refused = await _post_refresh(app, format_refresh_cookie(session_id, secrets.token_urlsafe(32)))
+    refused = await _post_refresh(
+        client, format_refresh_cookie(session_id, secrets.token_urlsafe(32))
+    )
 
     assert refused.status_code == 401
     assert refused.json()["error"]["code"] == "unauthorized"
     assert refused.json()["error"]["message"] == INVALID_SESSION_MESSAGE
-    rows = await _sessions(database)
+    rows = await _sessions(db_session, user.id)
     assert [row.id for row in rows] == [session_id]
     assert rows[0].revoked_at is None
 
 
 async def test_two_concurrent_refreshes_of_one_cookie_mint_exactly_one_successor(
-    database: _Database,
+    app_instance: FastAPI,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    make_user: Callable[..., Any],
 ) -> None:
     """The same cookie presented twice at once: one 200, one 401, one successor row.
 
@@ -415,14 +295,32 @@ async def test_two_concurrent_refreshes_of_one_cookie_mint_exactly_one_successor
     each has its own database session and connection — so a rotation whose claim on the
     presented row is not conditional on ``revoked_at IS NULL`` lets both read a live row,
     both insert a successor and both answer 200.
-    """
-    app = _build_app(database.factory)
-    presented_id, cookie = await _open_session(database)
 
-    first, second = await asyncio.gather(
-        _post_refresh(app, cookie),
-        _post_refresh(app, cookie),
-    )
+    The shared application points its request-scoped session at the test's single session;
+    this case replaces that override with one session per request, opened from the test
+    engine, which is what puts the two requests on separate connections.
+    """
+    user = await make_user("operator", email=EMAIL, password=PASSWORD)
+    presented_id, cookie = await _open_session(db_session, user.id)
+
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False)
+
+    async def _per_request_session() -> AsyncIterator[AsyncSession]:
+        """Yield one session per request, rolled back on any exception as ``get_session``."""
+        async with factory() as session:
+            try:
+                yield session
+            except BaseException:
+                await session.rollback()
+                raise
+
+    app_instance.dependency_overrides[db_session_module.get_session] = _per_request_session
+    transport = httpx.ASGITransport(app=app_instance)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        first, second = await asyncio.gather(
+            http_client.post("/api/v1/auth/refresh", headers=_cookie_header(cookie)),
+            http_client.post("/api/v1/auth/refresh", headers=_cookie_header(cookie)),
+        )
 
     statuses = sorted([first.status_code, second.status_code])
     assert statuses == [200, 401], (
@@ -433,7 +331,7 @@ async def test_two_concurrent_refreshes_of_one_cookie_mint_exactly_one_successor
     assert refused.json()["error"]["code"] == "unauthorized"
     assert refused.json()["error"]["message"] == INVALID_SESSION_MESSAGE
 
-    rows = await _sessions(database)
+    rows = await _sessions(db_session, user.id)
     assert len(rows) == 2, f"expected the presented row and one successor, got {len(rows)}"
     presented, successor = rows
     assert presented.id == presented_id
@@ -449,26 +347,26 @@ async def test_two_concurrent_refreshes_of_one_cookie_mint_exactly_one_successor
 
 
 async def test_login_issues_an_access_token_and_a_refresh_cookie(
-    database: _Database,
+    client: httpx.AsyncClient, db_session: AsyncSession, make_user: Callable[..., Any]
 ) -> None:
     """Login returns the token pair, persists one session and stamps ``last_login_at``."""
-    app = _build_app(database.factory)
+    user = await make_user("operator", email=EMAIL, password=PASSWORD)
     before = datetime.now(tz=UTC)
 
-    response = await _post_login(app)
+    response = await _post_login(client)
 
     assert response.status_code == 200
     body = response.json()
     assert list(body) == ["access_token", "expires_in"]
     assert body["expires_in"] == ACCESS_LIFETIME_SECONDS
     claims = decode_token(body["access_token"])
-    assert (claims.user_id, claims.role) == (database.user_id, "operator")
+    assert (claims.user_id, claims.role) == (user.id, "operator")
 
     morsel = _refresh_cookie_morsel(response)
     _assert_cookie_attributes(morsel)
     session_id, secret = parse_refresh_cookie(morsel.value)
 
-    rows = await _sessions(database)
+    rows = await _sessions(db_session, user.id)
     assert [row.id for row in rows] == [session_id]
     row = rows[0]
     assert row.revoked_at is None
@@ -477,46 +375,44 @@ async def test_login_issues_an_access_token_and_a_refresh_cookie(
     assert row.expires_at - row.issued_at == REFRESH_TTL
     assert verify_password(secret, row.refresh_hash) is True
 
-    async with database.factory() as session:
-        user = await session.get(User, database.user_id)
-        assert user is not None
-        assert user.last_login_at is not None
-        assert before - timedelta(seconds=1) <= user.last_login_at <= datetime.now(tz=UTC)
+    stored = await _stored_user(db_session, user.id)
+    assert stored.last_login_at is not None
+    assert before - timedelta(seconds=1) <= stored.last_login_at <= datetime.now(tz=UTC)
 
 
 async def test_logout_revokes_the_presented_session_and_is_idempotent(
-    database: _Database,
+    client: httpx.AsyncClient, db_session: AsyncSession, make_user: Callable[..., Any]
 ) -> None:
     """Logout revokes the row, clears the cookie and answers 204 on every later call."""
-    app = _build_app(database.factory)
-    login = await _post_login(app)
-    access_token = login.json()["access_token"]
-    cookie = _refresh_cookie_morsel(login).value
+    user = await make_user("operator", email=EMAIL, password=PASSWORD)
+    signed_in = await _post_login(client)
+    access_token = signed_in.json()["access_token"]
+    cookie = _refresh_cookie_morsel(signed_in).value
     session_id, _secret = parse_refresh_cookie(cookie)
 
-    first = await _post_logout(app, access_token=access_token, cookie_value=cookie)
+    first = await _post_logout(client, access_token=access_token, cookie_value=cookie)
 
     assert first.status_code == 204
     assert first.content == b""
     cleared = _refresh_cookie_morsel(first)
     assert cleared.value == ""
     assert cleared["max-age"] == "0"
-    rows = await _sessions(database)
+    rows = await _sessions(db_session, user.id)
     assert [row.id for row in rows] == [session_id]
     assert rows[0].revoked_at is not None
 
     # A second logout with the same (now revoked) cookie and a third with no cookie at all
     # both answer 204: the route is idempotent in the cookie's state.
-    second = await _post_logout(app, access_token=access_token, cookie_value=cookie)
+    second = await _post_logout(client, access_token=access_token, cookie_value=cookie)
     assert second.status_code == 204
-    third = await _post_logout(app, access_token=access_token, cookie_value=None)
+    third = await _post_logout(client, access_token=access_token, cookie_value=None)
     assert third.status_code == 204
-    assert [row.id for row in await _sessions(database)] == [session_id]
+    assert [row.id for row in await _sessions(db_session, user.id)] == [session_id]
 
     # The revoked session no longer rotates, and logout without a bearer token is refused.
-    refused = await _post_refresh(app, cookie)
+    refused = await _post_refresh(client, cookie)
     assert refused.status_code == 401
     assert refused.json()["error"]["message"] == INVALID_SESSION_MESSAGE
-    unauthenticated = await _post_logout(app, access_token=None, cookie_value=cookie)
+    unauthenticated = await _post_logout(client, access_token=None, cookie_value=cookie)
     assert unauthenticated.status_code == 401
     assert unauthenticated.json()["error"]["code"] == "unauthorized"

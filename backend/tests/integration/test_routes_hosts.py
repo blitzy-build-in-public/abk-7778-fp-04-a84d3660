@@ -33,20 +33,15 @@ same read still propagates.
 The host routes also keep the realtime hub's known-host cache in step with the rows they
 touch, because a browser subscribes to ``host:<id>`` and the hub will not accept an id it
 has not been told exists. Listing, reading and creating a host mark it there and deleting
-one forgets it, asserted through the hub's own ``unknown_host_ids`` gate with
-``realtime.reset_hub`` around each test so no cache entry crosses a test boundary.
+one forgets it, asserted through the hub's own ``unknown_host_ids`` gate, and
+``reset_singletons`` clears the cache around each test so no entry crosses a test boundary.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset, so
-a unit-only run needs no database. Every test works in its own throwaway schema holding the
-whole ORM metadata, dropped on the way out, and nothing here reaches InfluxDB or a control
-channel: ``push_config_sync`` answers ``False`` for a host with no agent connection, which
-is the stored-but-not-yet-applied case plan 0.4.2 publishes.
-
-The harness follows ``tests/integration/test_routes_services.py``: a small FastAPI
-application carrying the router under ``/api/v1``, the project's ``AppError`` handler
-rendered as the uniform envelope at the error's status code, ``get_session`` overridden
-with the test's session, access tokens minted with the real ``create_access_token`` against
-a stubbed signing key, and requests issued through ``httpx.ASGITransport``.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build and it is truncated around every test, the requests go through the real
+application with the shared bearer headers, and nothing here reaches InfluxDB or a control
+channel — conftest's ``fake_influx`` answers the reads and its ``fake_registry`` answers
+``config.sync`` with ``False`` for a host with no agent connection, which is the
+stored-but-not-yet-applied case plan 0.4.2 publishes.
 """
 
 from __future__ import annotations
@@ -54,46 +49,29 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
-import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 import sqlalchemy as sa
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-import app.settings as settings_module
-from app.api import routes_hosts
-from app.db.models import Base, Deployment, DeploymentTarget, Host, User
+from app.db.models import Base, Deployment, DeploymentTarget, Host
 from app.db.session import get_session
 from app.schemas.agent import InventoryBlock, LogSourceInfo
-from app.schemas.common import AppError, ErrorCode
+from app.schemas.common import ErrorCode
 from app.schemas.logs import LogTailFrame
-from app.security import jwt as jwt_module
-from app.security import tokens as tokens_module
-from app.security.jwt import create_access_token
 from app.security.tokens import auth_failures
 from app.services import logs as logs_service
 from app.services import realtime, topology
+from tests.conftest import FakeAgentRegistry
 
 pytestmark = pytest.mark.integration
-
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
 
 NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
 HOST_NAME = "sim-host-a"
@@ -101,164 +79,58 @@ HOST_NAME = "sim-host-a"
 # The size the agent's inventory reports for the configured source.
 REPORTED_SIZE = 48_213
 
-# Assembled at run time so no credential-shaped literal sits in this file; these are test
-# signing values, never deployed secrets.
-SECRET = "integration-hosts" + "-secret" * 8
-TOKEN_PEPPER = "integration-hosts" + "-pepper" * 8
-
-
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the hosts route tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
-
 
 @dataclass
 class _Database:
-    """The session, host and two callers one test works with."""
+    """The session, host and engine one test works with."""
 
     session: AsyncSession
     factory: async_sessionmaker[AsyncSession]
     engine: AsyncEngine
     host_id: str
-    admin_id: int
-    viewer_id: int
 
 
 @pytest.fixture(autouse=True)
-def _process_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bind the configuration the token helpers read to a stub, never the environment.
+def _fresh_topology() -> Iterator[None]:
+    """Start and end each test with no cached inventory or remembered host ports."""
+    topology.reset_topology()
+    yield
+    topology.reset_topology()
 
-    ``app.security.jwt`` and ``app.security.tokens`` each bind ``get_settings`` at
-    import, so it is patched on those modules too; the stub carries only the signing
-    key every access token in this suite is minted under, the pepper the rotation
-    route hashes a fresh agent token with, and the three bucket names
-    ``metric_query`` renders through ``bucket_for`` for the host-detail read.
-    """
-    stub = SimpleNamespace(
-        jwt_secret=SECRET,
-        agent_token_pepper=TOKEN_PEPPER,
-        influx_buckets={"raw": "fleetview_raw", "5m": "fleetview_5m", "1h": "fleetview_1h"},
-    )
-    monkeypatch.setattr(settings_module, "get_settings", lambda: stub)
-    monkeypatch.setattr(jwt_module, "get_settings", lambda: stub)
-    monkeypatch.setattr(tokens_module, "get_settings", lambda: stub)
+
+@pytest.fixture(autouse=True)
+def _clean_log_store_module_state() -> Iterator[None]:
+    """Start every test with no tail subscriber and no recorded partition gap."""
+    logs_service._tail_subscribers.clear()
+    logs_service._last_partition_gap = None
+    yield
+    logs_service._tail_subscribers.clear()
+    logs_service._last_partition_gap = None
 
 
 @pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema holding the whole ORM metadata."""
-    dsn = _database_url()
-    schema_name = f"routes_hosts_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
-    host_id = ""
-    # The realtime hub is module state: start every test from an empty known-host cache
-    # and leave none behind, so one test's marked hosts cannot decide another's outcome.
-    realtime.reset_hub()
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                host = Host(name=HOST_NAME)
-                admin = User(
-                    email="admin@fleetview.test",
-                    password_hash="not-a-password-digest",
-                    role="admin",
-                    is_active=True,
-                )
-                viewer = User(
-                    email="viewer@fleetview.test",
-                    password_hash="not-a-password-digest",
-                    role="viewer",
-                    is_active=True,
-                )
-                session.add_all([host, admin, viewer])
-                await session.commit()
-                host_id = host.id
-                yield _Database(
-                    session=session,
-                    factory=factory,
-                    engine=engine,
-                    host_id=host_id,
-                    admin_id=admin.id,
-                    viewer_id=viewer.id,
-                )
-        finally:
-            if host_id:
-                topology.forget_host(host_id)
-            topology.reset_topology()
-            realtime.reset_hub()
-            await engine.dispose()
-    finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
+async def database(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+) -> _Database:
+    """The shared session and engine over the migrated schema, with the one host they manage.
 
-
-# --------------------------------------------------------------------------- harness
-
-
-async def _app_error_response(_request: Request, error: AppError) -> JSONResponse:
-    """Render an ``AppError`` as the uniform envelope at its status code, as ``app.main`` does."""
-    return JSONResponse(
-        status_code=error.status_code,
-        content=error.envelope().model_dump(mode="json"),
+    The host is inserted with no ``host_tokens`` row, which is the state the token
+    metadata reads null in: ``POST /hosts`` and rotation are the only writers of that row.
+    """
+    host_id = str(
+        await db_session.scalar(sa.insert(Host).values(name=HOST_NAME).returning(Host.id))
+    )
+    await db_session.commit()
+    return _Database(
+        session=db_session,
+        factory=async_sessionmaker(bind=db_engine, expire_on_commit=False),
+        engine=db_engine,
+        host_id=host_id,
     )
 
 
-def _build_app(session: AsyncSession) -> FastAPI:
-    """Build a FastAPI app carrying the router, the error handler and the session override."""
-    app = FastAPI()
-    app.include_router(routes_hosts.router, prefix="/api/v1")
-    app.add_exception_handler(AppError, _app_error_response)
-    app.dependency_overrides[get_session] = lambda: session
-    return app
-
-
-async def _request(
-    app: FastAPI,
-    method: str,
-    path: str,
-    *,
-    payload: dict[str, object] | None = None,
-    headers: dict[str, str] | None = None,
-) -> httpx.Response:
-    """Issue one request against the test app over ASGI, opening no socket."""
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.request(method, path, json=payload, headers=headers)
-
-
-def _bearer(user_id: int, role: str) -> dict[str, str]:
-    """Return the ``Authorization`` header carrying a live access token for ``role``."""
-    token, _expires_in = create_access_token(user_id=user_id, role=role)
-    return {"Authorization": f"Bearer {token}"}
-
-
-def _admin(database: _Database) -> dict[str, str]:
-    return _bearer(database.admin_id, "admin")
-
-
-def _viewer(database: _Database) -> dict[str, str]:
-    return _bearer(database.viewer_id, "viewer")
+# --------------------------------------------------------------------------- helpers
 
 
 def _inventory(source_id: int, path: str) -> InventoryBlock:
@@ -279,16 +151,19 @@ def _inventory(source_id: int, path: str) -> InventoryBlock:
 # ------------------------------------------------------------------------------ hosts
 
 
-async def test_patch_host_answers_the_host_wrapper(database: _Database) -> None:
+async def test_patch_host_answers_the_host_wrapper(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    database: _Database,
+) -> None:
     """``PATCH /hosts/{id}`` answers ``{host}``, as plan 0.7.3 publishes the edit."""
-    app = _build_app(database.session)
 
-    patched = await _request(
-        app,
+    patched = await client.request(
         "PATCH",
         f"/api/v1/hosts/{database.host_id}",
-        payload={"name": "sim-host-b", "labels": {"env": "prod"}, "disabled": True},
-        headers=_admin(database),
+        json={"name": "sim-host-b", "labels": {"env": "prod"}, "disabled": True},
+        headers=admin_headers,
     )
 
     assert patched.status_code == 200
@@ -320,7 +195,7 @@ async def test_patch_host_answers_the_host_wrapper(database: _Database) -> None:
     assert host["token_created_at"] is None
     assert host["token_revoked_at"] is None
 
-    listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    listed = await client.request("GET", "/api/v1/hosts", headers=viewer_headers)
     assert listed.status_code == 200
     assert [row["name"] for row in listed.json()] == ["sim-host-b"]
 
@@ -334,17 +209,18 @@ def _utc_instant(value: object) -> datetime:
 
 
 async def test_a_created_host_publishes_its_token_metadata_on_create_and_in_the_fleet_list(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
     database: _Database,
 ) -> None:
     """The token's last four, creation instant and null revocation reach every host read."""
-    app = _build_app(database.session)
 
-    created = await _request(
-        app,
+    created = await client.request(
         "POST",
         "/api/v1/hosts",
-        payload={"name": "sim-host-token", "labels": {"env": "prod"}},
-        headers=_admin(database),
+        json={"name": "sim-host-token", "labels": {"env": "prod"}},
+        headers=admin_headers,
     )
 
     assert created.status_code == 201
@@ -355,7 +231,7 @@ async def test_a_created_host_publishes_its_token_metadata_on_create_and_in_the_
     created_at = _utc_instant(created_host["token_created_at"])
     assert created_host["token_revoked_at"] is None
 
-    listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    listed = await client.request("GET", "/api/v1/hosts", headers=viewer_headers)
     assert listed.status_code == 200
     listed_host = {row["id"]: row for row in listed.json()}[created_host["id"]]
     assert listed_host["token_last_four"] == agent_token[-4:]
@@ -370,30 +246,24 @@ async def test_a_created_host_publishes_its_token_metadata_on_create_and_in_the_
 
 
 async def test_the_host_detail_carries_the_same_token_metadata_as_the_fleet_list(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    database: _Database,
 ) -> None:
     """``GET /hosts/{id}`` reads the token metadata in its own single statement."""
 
-    class _EmptyMetricStore:
-        """Answers each Flux read with no records, so the detail needs no InfluxDB."""
-
-        async def query(self, _flux: str) -> list[object]:
-            return []
-
-    monkeypatch.setattr(routes_hosts, "get_influx", lambda: _EmptyMetricStore())
-    app = _build_app(database.session)
-    created = await _request(
-        app,
+    created = await client.request(
         "POST",
         "/api/v1/hosts",
-        payload={"name": "sim-host-detail", "labels": {}},
-        headers=_admin(database),
+        json={"name": "sim-host-detail", "labels": {}},
+        headers=admin_headers,
     )
     assert created.status_code == 201
     agent_token = created.json()["agent_token"]
     host_id = created.json()["host"]["id"]
 
-    detail = await _request(app, "GET", f"/api/v1/hosts/{host_id}", headers=_viewer(database))
+    detail = await client.request("GET", f"/api/v1/hosts/{host_id}", headers=viewer_headers)
 
     assert detail.status_code == 200
     host = detail.json()["host"]
@@ -407,16 +277,17 @@ async def test_the_host_detail_carries_the_same_token_metadata_as_the_fleet_list
 
 
 async def test_rotating_the_agent_token_changes_the_listed_token_metadata(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
     database: _Database,
 ) -> None:
     """Rotation rewrites the host's one token row; the fleet list shows the new metadata."""
-    app = _build_app(database.session)
-    created = await _request(
-        app,
+    created = await client.request(
         "POST",
         "/api/v1/hosts",
-        payload={"name": "sim-host-rotated", "labels": {}},
-        headers=_admin(database),
+        json={"name": "sim-host-rotated", "labels": {}},
+        headers=admin_headers,
     )
     assert created.status_code == 201
     created_body = created.json()
@@ -424,20 +295,18 @@ async def test_rotating_the_agent_token_changes_the_listed_token_metadata(
     first_token = created_body["agent_token"]
     first_created_at = _utc_instant(created_body["host"]["token_created_at"])
 
-    listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    listed = await client.request("GET", "/api/v1/hosts", headers=viewer_headers)
     before = {row["id"]: row for row in listed.json()}[host_id]
     assert before["token_last_four"] == first_token[-4:]
     assert _utc_instant(before["token_created_at"]) == first_created_at
     assert before["token_revoked_at"] is None
 
-    rotated = await _request(
-        app, "POST", f"/api/v1/hosts/{host_id}/token", headers=_admin(database)
-    )
+    rotated = await client.request("POST", f"/api/v1/hosts/{host_id}/token", headers=admin_headers)
     assert rotated.status_code == 200
     assert list(rotated.json()) == ["agent_token"]
     second_token = rotated.json()["agent_token"]
 
-    listed_again = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    listed_again = await client.request("GET", "/api/v1/hosts", headers=viewer_headers)
     assert listed_again.status_code == 200
     after = {row["id"]: row for row in listed_again.json()}[host_id]
     # The metadata is the rotated token's rather than a stale copy of the first one:
@@ -453,20 +322,22 @@ async def test_rotating_the_agent_token_changes_the_listed_token_metadata(
 # ------------------------------------------------------------------------ log sources
 
 
-async def test_post_log_source_answers_the_source_wrapper(database: _Database) -> None:
+async def test_post_log_source_answers_the_source_wrapper(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    database: _Database,
+) -> None:
     """201 with ``{"source": {...}}`` and no flat member at the top level."""
-    app = _build_app(database.session)
 
-    response = await _request(
-        app,
+    response = await client.request(
         "POST",
         f"/api/v1/hosts/{database.host_id}/log-sources",
-        payload={
+        json={
             "name": "nginx-error",
             "path": "/var/log/nginx/error.log",
             "allowed_root": "/var/log",
         },
-        headers=_admin(database),
+        headers=admin_headers,
     )
 
     assert response.status_code == 201
@@ -485,17 +356,17 @@ async def test_post_log_source_answers_the_source_wrapper(database: _Database) -
 
 
 async def test_patch_log_source_answers_the_wrapper_with_the_reported_size(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
     database: _Database,
 ) -> None:
     """The wrapper carries the agent-reported inventory size, read through the accessor."""
-    app = _build_app(database.session)
     source_path = "/var/log/nginx/access.log"
-    created = await _request(
-        app,
+    created = await client.request(
         "POST",
         f"/api/v1/hosts/{database.host_id}/log-sources",
-        payload={"name": "nginx-access", "path": source_path, "allowed_root": "/var/log"},
-        headers=_admin(database),
+        json={"name": "nginx-access", "path": source_path, "allowed_root": "/var/log"},
+        headers=admin_headers,
     )
     assert created.status_code == 201
     source_id = created.json()["source"]["id"]
@@ -508,12 +379,11 @@ async def test_patch_log_source_answers_the_wrapper_with_the_reported_size(
         last_report_at=NOW,
     )
 
-    updated = await _request(
-        app,
+    updated = await client.request(
         "PATCH",
         f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}",
-        payload={"enabled": False},
-        headers=_admin(database),
+        json={"enabled": False},
+        headers=admin_headers,
     )
 
     assert updated.status_code == 200
@@ -529,27 +399,29 @@ async def test_patch_log_source_answers_the_wrapper_with_the_reported_size(
     }
 
 
-async def test_list_log_sources_answers_the_flat_array(database: _Database) -> None:
+async def test_list_log_sources_answers_the_flat_array(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    database: _Database,
+) -> None:
     """The list route is not wrapped: a viewer reads the rows of the flat array."""
-    app = _build_app(database.session)
-    created = await _request(
-        app,
+    created = await client.request(
         "POST",
         f"/api/v1/hosts/{database.host_id}/log-sources",
-        payload={
+        json={
             "name": "nginx-error",
             "path": "/var/log/nginx/error.log",
             "allowed_root": "/var/log",
         },
-        headers=_admin(database),
+        headers=admin_headers,
     )
     source_id = created.json()["source"]["id"]
 
-    listed = await _request(
-        app,
+    listed = await client.request(
         "GET",
         f"/api/v1/hosts/{database.host_id}/log-sources",
-        headers=_viewer(database),
+        headers=viewer_headers,
     )
 
     assert listed.status_code == 200
@@ -566,9 +438,10 @@ async def test_list_log_sources_answers_the_flat_array(database: _Database) -> N
 
 
 async def test_a_duplicate_log_source_name_is_a_conflict_and_leaves_one_row(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
     database: _Database,
 ) -> None:
-    app = _build_app(database.session)
     path = f"/api/v1/hosts/{database.host_id}/log-sources"
     payload = {
         "name": "nginx-error",
@@ -576,27 +449,27 @@ async def test_a_duplicate_log_source_name_is_a_conflict_and_leaves_one_row(
         "allowed_root": "/var/log",
     }
 
-    first = await _request(app, "POST", path, payload=payload, headers=_admin(database))
-    second = await _request(app, "POST", path, payload=payload, headers=_admin(database))
+    first = await client.request("POST", path, json=payload, headers=admin_headers)
+    second = await client.request("POST", path, json=payload, headers=admin_headers)
 
     assert first.status_code == 201
     assert second.status_code == 409
     assert second.json()["error"]["code"] == "conflict"
-    listed = await _request(app, "GET", path, headers=_admin(database))
+    listed = await client.request("GET", path, headers=admin_headers)
     assert [row["name"] for row in listed.json()] == ["nginx-error"]
 
 
 async def test_patching_a_log_source_that_does_not_exist_is_not_found(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
     database: _Database,
 ) -> None:
-    app = _build_app(database.session)
 
-    response = await _request(
-        app,
+    response = await client.request(
         "PATCH",
         f"/api/v1/hosts/{database.host_id}/log-sources/999999",
-        payload={"enabled": False},
-        headers=_admin(database),
+        json={"enabled": False},
+        headers=admin_headers,
     )
 
     assert response.status_code == 404
@@ -606,23 +479,26 @@ async def test_patching_a_log_source_that_does_not_exist_is_not_found(
 # --------------------------------------------------------------------- service checks
 
 
-async def test_service_checks_are_wrapped_on_write_and_flat_on_list(database: _Database) -> None:
+async def test_service_checks_are_wrapped_on_write_and_flat_on_list(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    database: _Database,
+) -> None:
     """POST and PATCH answer ``{check}``, GET answers the flat array and DELETE ``204``."""
-    app = _build_app(database.session)
     path = f"/api/v1/hosts/{database.host_id}/service-checks"
 
-    created = await _request(
-        app,
+    created = await client.request(
         "POST",
         path,
-        payload={
+        json={
             "kind": "http",
             "target": "127.0.0.1",
             "port": 80,
             "path": "/health",
             "interval_seconds": 30,
         },
-        headers=_admin(database),
+        headers=admin_headers,
     )
 
     assert created.status_code == 201
@@ -640,26 +516,25 @@ async def test_service_checks_are_wrapped_on_write_and_flat_on_list(database: _D
     }
     check_id = check["id"]
 
-    updated = await _request(
-        app,
+    updated = await client.request(
         "PATCH",
         f"{path}/{check_id}",
-        payload={"interval_seconds": 120},
-        headers=_admin(database),
+        json={"interval_seconds": 120},
+        headers=admin_headers,
     )
 
     assert updated.status_code == 200
     assert updated.json() == {"check": {**check, "interval_seconds": 120}}
 
-    listed = await _request(app, "GET", path, headers=_viewer(database))
+    listed = await client.request("GET", path, headers=viewer_headers)
     assert listed.status_code == 200
     assert listed.json() == [{**check, "interval_seconds": 120}]
 
-    deleted = await _request(app, "DELETE", f"{path}/{check_id}", headers=_admin(database))
+    deleted = await client.request("DELETE", f"{path}/{check_id}", headers=admin_headers)
     assert deleted.status_code == 204
     assert deleted.content == b""
 
-    emptied = await _request(app, "GET", path, headers=_admin(database))
+    emptied = await client.request("GET", path, headers=admin_headers)
     assert emptied.status_code == 200
     assert emptied.json() == []
 
@@ -683,17 +558,20 @@ async def test_service_checks_are_wrapped_on_write_and_flat_on_list(database: _D
     ],
 )
 async def test_a_viewer_is_forbidden_on_a_host_config_write(
-    database: _Database, suffix: str, payload: dict[str, object]
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+    database: _Database,
+    suffix: str,
+    payload: dict[str, object],
 ) -> None:
     """The admin-only role of both create routes is unchanged by the wrapper, and writes nothing."""
-    app = _build_app(database.session)
     path = f"/api/v1/hosts/{database.host_id}/{suffix}"
 
-    response = await _request(app, "POST", path, payload=payload, headers=_viewer(database))
+    response = await client.request("POST", path, json=payload, headers=viewer_headers)
 
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "forbidden"
-    listed = await _request(app, "GET", path, headers=_viewer(database))
+    listed = await client.request("GET", path, headers=viewer_headers)
     assert listed.json() == []
 
 
@@ -713,12 +591,14 @@ async def test_a_viewer_is_forbidden_on_a_host_config_write(
     ],
 )
 async def test_a_host_config_write_without_a_bearer_token_is_unauthorized(
-    database: _Database, suffix: str, payload: dict[str, object]
+    client: httpx.AsyncClient,
+    database: _Database,
+    suffix: str,
+    payload: dict[str, object],
 ) -> None:
-    app = _build_app(database.session)
     path = f"/api/v1/hosts/{database.host_id}/{suffix}"
 
-    response = await _request(app, "POST", path, payload=payload)
+    response = await client.request("POST", path, json=payload)
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthorized"
@@ -762,20 +642,20 @@ async def _live_tail(
 
 
 async def _create_log_source(
-    app: FastAPI,
+    client: httpx.AsyncClient,
     database: _Database,
+    headers: dict[str, str],
     *,
     name: str,
     path: str,
     allowed_root: str = "/var/log",
 ) -> int:
     """Create one log source through the API and return its id."""
-    created = await _request(
-        app,
+    created = await client.request(
         "POST",
         f"/api/v1/hosts/{database.host_id}/log-sources",
-        payload={"name": name, "path": path, "allowed_root": allowed_root},
-        headers=_admin(database),
+        json={"name": name, "path": path, "allowed_root": allowed_root},
+        headers=headers,
     )
     assert created.status_code == 201
     return int(created.json()["source"]["id"])
@@ -787,22 +667,27 @@ def _notify_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]
 
 
 async def test_disabling_a_log_source_ends_its_tail_stream_with_source_removed(
-    database: _Database, caplog: pytest.LogCaptureFixture
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    database: _Database,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """``PATCH ... {"enabled": false}`` ends the open tail and logs how many it told."""
-    app = _build_app(database.session)
     source_id = await _create_log_source(
-        app, database, name="nginx-access", path="/var/log/nginx/access.log"
+        client,
+        database,
+        admin_headers,
+        name="nginx-access",
+        path="/var/log/nginx/access.log",
     )
 
     with caplog.at_level(logging.INFO, logger="app.api.routes_hosts"):
         async with _live_tail(database.host_id, source_id) as (stream, reader):
-            patched = await _request(
-                app,
+            patched = await client.request(
                 "PATCH",
                 f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}",
-                payload={"enabled": False},
-                headers=_admin(database),
+                json={"enabled": False},
+                headers=admin_headers,
             )
             assert patched.status_code == 200
             assert patched.json()["source"]["enabled"] is False
@@ -822,19 +707,21 @@ async def test_disabling_a_log_source_ends_its_tail_stream_with_source_removed(
 
 
 async def test_repointing_a_log_source_ends_its_tail_stream_with_source_removed(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
     database: _Database,
 ) -> None:
     """A path change inside the allowed root is a removal for anyone tailing the source."""
-    app = _build_app(database.session)
-    source_id = await _create_log_source(app, database, name="app", path="/var/log/app.log")
+    source_id = await _create_log_source(
+        client, database, admin_headers, name="app", path="/var/log/app.log"
+    )
 
     async with _live_tail(database.host_id, source_id) as (stream, reader):
-        patched = await _request(
-            app,
+        patched = await client.request(
             "PATCH",
             f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}",
-            payload={"path": "/var/log/other.log"},
-            headers=_admin(database),
+            json={"path": "/var/log/other.log"},
+            headers=admin_headers,
         )
         assert patched.status_code == 200
         assert patched.json()["source"]["path"] == "/var/log/other.log"
@@ -847,15 +734,25 @@ async def test_repointing_a_log_source_ends_its_tail_stream_with_source_removed(
 
 
 async def test_deleting_a_host_ends_the_tail_streams_of_its_log_sources(
-    database: _Database, caplog: pytest.LogCaptureFixture
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    database: _Database,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """``DELETE /hosts/{id}`` tells every source's streams and logs each returned count."""
-    app = _build_app(database.session)
     first = await _create_log_source(
-        app, database, name="nginx-access", path="/var/log/nginx/access.log"
+        client,
+        database,
+        admin_headers,
+        name="nginx-access",
+        path="/var/log/nginx/access.log",
     )
     second = await _create_log_source(
-        app, database, name="nginx-error", path="/var/log/nginx/error.log"
+        client,
+        database,
+        admin_headers,
+        name="nginx-error",
+        path="/var/log/nginx/error.log",
     )
 
     with caplog.at_level(logging.INFO, logger="app.api.routes_hosts"):
@@ -863,11 +760,10 @@ async def test_deleting_a_host_ends_the_tail_streams_of_its_log_sources(
             _live_tail(database.host_id, first) as (first_stream, first_reader),
             _live_tail(database.host_id, second) as (second_stream, second_reader),
         ):
-            deleted = await _request(
-                app,
+            deleted = await client.request(
                 "DELETE",
                 f"/api/v1/hosts/{database.host_id}",
-                headers=_admin(database),
+                headers=admin_headers,
             )
             assert deleted.status_code == 204
             assert deleted.content == b""
@@ -890,22 +786,23 @@ async def test_deleting_a_host_ends_the_tail_streams_of_its_log_sources(
 
 
 async def test_a_patch_that_neither_disables_nor_repoints_leaves_the_tail_open(
-    database: _Database, caplog: pytest.LogCaptureFixture
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    database: _Database,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Re-enabling an enabled source, or repeating its path, ends no live stream."""
-    app = _build_app(database.session)
     path = "/var/log/app.log"
-    source_id = await _create_log_source(app, database, name="app", path=path)
+    source_id = await _create_log_source(client, database, admin_headers, name="app", path=path)
 
     with caplog.at_level(logging.INFO, logger="app.api.routes_hosts"):
         async with _live_tail(database.host_id, source_id) as (_stream, reader):
             for payload in ({"enabled": True}, {"path": path}):
-                patched = await _request(
-                    app,
+                patched = await client.request(
                     "PATCH",
                     f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}",
-                    payload=payload,
-                    headers=_admin(database),
+                    json=payload,
+                    headers=admin_headers,
                 )
                 assert patched.status_code == 200
                 await asyncio.sleep(0)
@@ -925,51 +822,47 @@ async def test_a_patch_that_neither_disables_nor_repoints_leaves_the_tail_open(
 
 
 @pytest.mark.parametrize(
-    ("code", "message", "status_code", "warns"),
+    ("code", "message", "warns"),
     [
         pytest.param(
             ErrorCode.agent_error,
             "agent did not answer within 10.0s",
-            502,
             True,
             id="agent-error",
         ),
-        pytest.param(ErrorCode.agent_offline, "agent offline", 503, False, id="agent-offline"),
+        pytest.param(ErrorCode.agent_offline, "agent offline", False, id="agent-offline"),
     ],
 )
 async def test_a_stored_log_source_stands_when_the_config_sync_push_fails(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
     database: _Database,
-    monkeypatch: pytest.MonkeyPatch,
+    fake_registry: FakeAgentRegistry,
     caplog: pytest.LogCaptureFixture,
     code: ErrorCode,
     message: str,
-    status_code: int,
     warns: bool,
 ) -> None:
     """201 with the stored source whatever the push did, warning only off-line excluded."""
-    app = _build_app(database.session)
-
-    async def _failing_push(*_args: object, **_kwargs: object) -> object:
-        raise AppError(code=code, message=message, status_code=status_code)
-
-    monkeypatch.setattr(routes_hosts.registry, "request", _failing_push)
+    if code is ErrorCode.agent_offline:
+        fake_registry.expect_offline(database.host_id)
+    else:
+        fake_registry.expect_error("config.sync", message)
 
     with caplog.at_level(logging.WARNING, logger="app.api.routes_hosts"):
-        response = await _request(
-            app,
+        response = await client.request(
             "POST",
             f"/api/v1/hosts/{database.host_id}/log-sources",
-            payload={"name": "app", "path": "/var/log/app.log", "allowed_root": "/var/log"},
-            headers=_admin(database),
+            json={"name": "app", "path": "/var/log/app.log", "allowed_root": "/var/log"},
+            headers=admin_headers,
         )
 
     assert response.status_code == 201
     assert response.json()["source"]["name"] == "app"
-    listed = await _request(
-        app,
+    listed = await client.request(
         "GET",
         f"/api/v1/hosts/{database.host_id}/log-sources",
-        headers=_admin(database),
+        headers=admin_headers,
     )
     assert [row["name"] for row in listed.json()] == ["app"]
 
@@ -996,21 +889,21 @@ async def test_a_stored_log_source_stands_when_the_config_sync_push_fails(
 
 
 async def test_rotating_the_agent_token_clears_the_accumulated_failure_count(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
     database: _Database,
 ) -> None:
     """Four failures counted against the old token do not count against the new one."""
-    app = _build_app(database.session)
     auth_failures.reset(database.host_id)
     try:
         for _ in range(4):
             auth_failures.record_failure(database.host_id)
         assert auth_failures.is_revoked(database.host_id) is False
 
-        rotated = await _request(
-            app,
+        rotated = await client.request(
             "POST",
             f"/api/v1/hosts/{database.host_id}/token",
-            headers=_admin(database),
+            headers=admin_headers,
         )
 
         assert rotated.status_code == 200
@@ -1032,7 +925,11 @@ async def test_rotating_the_agent_token_clears_the_accumulated_failure_count(
     ],
 )
 async def test_rotating_the_agent_token_lifts_only_the_auth_failed_status(
-    database: _Database, starting_status: str, expected_status: str
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    database: _Database,
+    starting_status: str,
+    expected_status: str,
 ) -> None:
     """Rotation returns an ``auth_failed`` host to ``pending``; ``disabled`` stands.
 
@@ -1042,25 +939,23 @@ async def test_rotating_the_agent_token_lifts_only_the_auth_failed_status(
     is the administrator's to re-enable through ``PATCH /hosts/{id}``, so the rotation
     leaves that status exactly as it found it.
     """
-    app = _build_app(database.session)
     await database.session.execute(
         sa.update(Host).where(Host.id == database.host_id).values(status=starting_status)
     )
     await database.session.commit()
 
-    rotated = await _request(
-        app,
+    rotated = await client.request(
         "POST",
         f"/api/v1/hosts/{database.host_id}/token",
-        headers=_admin(database),
+        headers=admin_headers,
     )
 
     assert rotated.status_code == 200
     assert list(rotated.json()) == ["agent_token"]
     assert rotated.json()["agent_token"]
 
-    listed = await _request(
-        app, "GET", f"/api/v1/hosts?status={expected_status}", headers=_admin(database)
+    listed = await client.request(
+        "GET", f"/api/v1/hosts?status={expected_status}", headers=admin_headers
     )
     assert listed.status_code == 200
     assert [(row["id"], row["status"]) for row in listed.json()] == [
@@ -1076,22 +971,25 @@ async def test_rotating_the_agent_token_lifts_only_the_auth_failed_status(
     ],
 )
 async def test_only_re_enabling_a_host_clears_its_agent_failure_count(
-    database: _Database, payload: dict[str, object], expected_failures: int
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    database: _Database,
+    payload: dict[str, object],
+    expected_failures: int,
 ) -> None:
     """``disabled: false`` clears the count; an edit that does not re-enable keeps it."""
-    app = _build_app(database.session)
     path = f"/api/v1/hosts/{database.host_id}"
     auth_failures.reset(database.host_id)
     try:
-        disabled = await _request(
-            app, "PATCH", path, payload={"disabled": True}, headers=_admin(database)
+        disabled = await client.request(
+            "PATCH", path, json={"disabled": True}, headers=admin_headers
         )
         assert disabled.status_code == 200
         assert disabled.json()["host"]["status"] == "disabled"
         for _ in range(4):
             auth_failures.record_failure(database.host_id)
 
-        patched = await _request(app, "PATCH", path, payload=payload, headers=_admin(database))
+        patched = await client.request("PATCH", path, json=payload, headers=admin_headers)
 
         assert patched.status_code == 200
         assert auth_failures.failures(database.host_id) == expected_failures
@@ -1115,10 +1013,11 @@ async def _row_count(database: _Database, model: type[Base]) -> int:
 
 
 async def test_deleting_a_host_with_deployment_history_removes_its_rows(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
     database: _Database,
 ) -> None:
     """``DELETE /hosts/{id}`` answers an empty ``204`` and leaves no host-scoped row behind."""
-    app = _build_app(database.session)
     target_id = (
         await database.session.execute(
             sa.insert(DeploymentTarget)
@@ -1142,11 +1041,10 @@ async def test_deleting_a_host_with_deployment_history_removes_its_rows(
     assert await _row_count(database, Deployment) == 1
     assert await _row_count(database, DeploymentTarget) == 1
 
-    deleted = await _request(
-        app,
+    deleted = await client.request(
         "DELETE",
         f"/api/v1/hosts/{database.host_id}",
-        headers=_admin(database),
+        headers=admin_headers,
     )
 
     assert deleted.status_code == 204
@@ -1171,39 +1069,33 @@ def _host_topic(host_id: str) -> str:
 
 
 async def test_the_host_routes_mark_the_hosts_they_return_known_to_the_hub(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    database: _Database,
 ) -> None:
     """The fleet list, the detail read and the create route each mark the host they answer."""
 
-    class _EmptyMetricStore:
-        """Answers each Flux read with no records, so the detail needs no InfluxDB."""
-
-        async def query(self, _flux: str) -> list[object]:
-            return []
-
-    monkeypatch.setattr(routes_hosts, "get_influx", lambda: _EmptyMetricStore())
-    app = _build_app(database.session)
     topic = _host_topic(database.host_id)
     assert realtime.hub.unknown_host_ids([topic]) == [database.host_id]
 
-    listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    listed = await client.request("GET", "/api/v1/hosts", headers=viewer_headers)
     assert listed.status_code == 200
     assert realtime.hub.unknown_host_ids([topic]) == []
 
     realtime.reset_hub()
-    detail = await _request(
-        app, "GET", f"/api/v1/hosts/{database.host_id}", headers=_viewer(database)
+    detail = await client.request(
+        "GET", f"/api/v1/hosts/{database.host_id}", headers=viewer_headers
     )
     assert detail.status_code == 200
     assert realtime.hub.unknown_host_ids([topic]) == []
 
     realtime.reset_hub()
-    created = await _request(
-        app,
+    created = await client.request(
         "POST",
         "/api/v1/hosts",
-        payload={"name": "sim-host-known", "labels": {}},
-        headers=_admin(database),
+        json={"name": "sim-host-known", "labels": {}},
+        headers=admin_headers,
     )
 
     assert created.status_code == 201
@@ -1211,16 +1103,20 @@ async def test_the_host_routes_mark_the_hosts_they_return_known_to_the_hub(
     assert realtime.hub.unknown_host_ids([_host_topic(created_id)]) == []
 
 
-async def test_deleting_a_host_forgets_it_from_the_realtime_hub(database: _Database) -> None:
+async def test_deleting_a_host_forgets_it_from_the_realtime_hub(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    database: _Database,
+) -> None:
     """``DELETE /hosts/{id}`` leaves the hub no longer accepting the deleted host's topic."""
-    app = _build_app(database.session)
     topic = _host_topic(database.host_id)
-    listed = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    listed = await client.request("GET", "/api/v1/hosts", headers=viewer_headers)
     assert listed.status_code == 200
     assert realtime.hub.unknown_host_ids([topic]) == []
 
-    deleted = await _request(
-        app, "DELETE", f"/api/v1/hosts/{database.host_id}", headers=_admin(database)
+    deleted = await client.request(
+        "DELETE", f"/api/v1/hosts/{database.host_id}", headers=admin_headers
     )
 
     assert deleted.status_code == 204
@@ -1259,13 +1155,23 @@ class _OutageSession:
 
 
 async def test_a_dashboard_route_answers_storage_unavailable_while_postgres_is_unreachable(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
     database: _Database,
+    app_instance: FastAPI,
 ) -> None:
     """``GET /hosts`` during an outage answers the 503 envelope, not 500 internal_error."""
     session = _OutageSession(database.session, ConnectionRefusedError(111, "Connection refused"))
-    app = _build_app(session)
+    healthy_override = app_instance.dependency_overrides[get_session]
 
-    response = await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    async def _outage_session() -> AsyncIterator[AsyncSession]:
+        yield session
+
+    app_instance.dependency_overrides[get_session] = _outage_session
+    try:
+        response = await client.request("GET", "/api/v1/hosts", headers=viewer_headers)
+    finally:
+        app_instance.dependency_overrides[get_session] = healthy_override
 
     assert session.gets == 1, "the credential check is the one store read that runs"
     assert response.status_code == 503
@@ -1276,11 +1182,23 @@ async def test_a_dashboard_route_answers_storage_unavailable_while_postgres_is_u
 
 
 async def test_a_defect_on_the_dashboard_credential_read_is_not_reported_as_an_outage(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
     database: _Database,
+    app_instance: FastAPI,
 ) -> None:
     """A programming defect from the same read is not turned into a 503."""
     session = _OutageSession(database.session, RuntimeError("boom"))
-    app = _build_app(session)
+    healthy_override = app_instance.dependency_overrides[get_session]
 
-    with pytest.raises(RuntimeError):
-        await _request(app, "GET", "/api/v1/hosts", headers=_viewer(database))
+    async def _outage_session() -> AsyncIterator[AsyncSession]:
+        yield session
+
+    app_instance.dependency_overrides[get_session] = _outage_session
+    try:
+        with pytest.raises(RuntimeError):
+            await client.request("GET", "/api/v1/hosts", headers=viewer_headers)
+    finally:
+        app_instance.dependency_overrides[get_session] = healthy_override
+
+    assert session.gets == 1, "the credential check is the one store read that runs"

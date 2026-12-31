@@ -15,21 +15,24 @@ close code ``1008``: the socket is accepted and then closed, because a close cod
 reaches the peer only on an established WebSocket. A body naming a
 host other than the one the token authenticates is refused ``403`` and writes nothing.
 
-The harness follows ``tests/integration/test_routes_hosts.py``: a small FastAPI
-application carrying the router under ``/api/v1``, the project's ``AppError`` handler
-rendered as the uniform envelope at the error's status code, ``get_session`` overridden
-with the test's session, agent tokens minted with the real ``mint_agent_token`` under a
-stubbed pepper, and HTTP requests issued through ``httpx.ASGITransport``. The control
-channel is driven by calling the application's ASGI callable directly with a websocket
-scope, so the message sequence itself is asserted on the test's own event loop.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build and it is truncated around every test, the application is
+``app.main.create_app`` driven through ``httpx.ASGITransport`` — the router under
+``/api/v1`` with the application's own error envelope — and the hosts come from
+``make_host``, which mints each agent token with the real ``mint_agent_token`` under the
+configured pepper. The credentials are presented through ``agent_headers``. The
+time-series boundary is conftest's ``fake_influx``, so nothing here reaches InfluxDB, and
+the alert evaluator is a recorder installed through
+``app.services.ingest.set_evaluator`` so the test observes what ingest hands the evaluator
+without needing a rule set; when no recorder is installed, ingest resolves
+``app.services.alerting.evaluate_report``.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset,
-so a unit-only run needs no database. Every test works in its own throwaway schema
-holding the whole ORM metadata, dropped on the way out, and nothing here reaches
-InfluxDB: the store is faked at ``app.services.ingest.get_influx`` and the alert
-evaluator is a recorder installed through ``app.services.ingest.set_evaluator`` so the
-test observes what ingest hands the evaluator without needing a rule set; when no
-recorder is installed, ingest resolves ``app.services.alerting.evaluate_report``.
+The control channel is driven through ``run_ws_handler`` and ``FakeWebSocket``: the real
+``agent_channel`` coroutine runs on the test's own event loop against the doubled socket,
+so the handshake, the ``1008`` refusal, the ``pong`` and the registry's bookkeeping are
+the route's and the registry's own. The log batch's day partition is the one
+``app.services.logs.ensure_partition`` — the migration's ``ensure_log_partition`` —
+creates, and it is dropped again on the way out.
 """
 
 from __future__ import annotations
@@ -37,58 +40,41 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
-import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
 import sqlalchemy as sa
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
+from fastapi.routing import APIWebSocketRoute
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from starlette.exceptions import WebSocketException
 
-import app.settings as settings_module
 from app.agent_hub import registry as hub_registry
 from app.agent_hub.protocol import CLOSE_AUTH_FAILED
 from app.api import deps as deps_module
 from app.api import routes_agent
 from app.api.deps import AGENT_HOST_HEADER, AGENT_LOGS_LIMIT, AGENT_REPORTS_LIMIT
-from app.db.models import (
-    Base,
-    Host,
-    HostStatusEvent,
-    HostToken,
-    JobRun,
-    LogEntry,
-    LogSource,
-    Service,
-    User,
-)
+from app.db.models import Host, HostStatusEvent, HostToken, JobRun, LogEntry, Service
 from app.db.session import get_session
-from app.schemas.common import AppError, ErrorCode
-from app.security import jwt as jwt_module
-from app.security import tokens as tokens_module
+from app.schemas.common import ErrorCode
 from app.security.jwt import create_access_token
-from app.security.ratelimit import Limiter, reset_limiter
-from app.security.tokens import auth_failures, mint_agent_token
-from app.services import ingest, realtime, topology
+from app.security.ratelimit import Limiter
+from app.security.tokens import auth_failures
+from app.services import ingest, logs, topology
+from tests.conftest import (
+    FakeInflux,
+    FakeWebSocket,
+    agent_headers,
+    run_ws_handler,
+    wrong_agent_headers,
+)
 
 pytestmark = pytest.mark.integration
-
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
 
 NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
 HOST_NAME = "sim-host-a"
@@ -99,30 +85,10 @@ SOURCE_ROOT = "/var/log"
 DISABLED_SOURCE_NAME = "nginx-error"
 DISABLED_SOURCE_PATH = "/var/log/nginx/error.log"
 
-# Assembled at run time so no credential-shaped literal sits in this file; these are test
-# signing values, never deployed secrets.
-SECRET = "integration-agent" + "-secret" * 8
-TOKEN_PEPPER = "integration-agent" + "-pepper" * 8
-
 # The report the tests post, as the agent's own JSON (plan 0.4.2).
 REPORT_AGENT_VERSION = "1.0.0"
 REPORT_CLOCK_OFFSET_MS = 1_250
 REPORT_INTERVAL_SECONDS = 30
-
-
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the agent route tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
 
 
 @dataclass
@@ -138,17 +104,6 @@ class _Database:
     source_id: int
     disabled_source_id: int
     user_id: int
-
-
-class _RecordingInflux:
-    """Stands in for ``app.influx.client.InfluxStore`` at the one method ingest calls."""
-
-    def __init__(self) -> None:
-        self.writes: list[list[Any]] = []
-
-    async def write_samples(self, points: list[Any]) -> None:
-        """Record the batch the report produced, as the store would send it."""
-        self.writes.append(list(points))
 
 
 class _RecordingEvaluator:
@@ -172,181 +127,71 @@ class _RecordingEvaluator:
 
 
 @pytest.fixture(autouse=True)
-def _process_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bind the configuration the token helpers read to a stub, never the environment."""
-    stub = SimpleNamespace(jwt_secret=SECRET, agent_token_pepper=TOKEN_PEPPER)
-    monkeypatch.setattr(settings_module, "get_settings", lambda: stub)
-    monkeypatch.setattr(jwt_module, "get_settings", lambda: stub)
-    monkeypatch.setattr(tokens_module, "get_settings", lambda: stub)
-
-
-@pytest.fixture(autouse=True)
 def _clean_process_state() -> Iterator[None]:
-    """Clear every process-wide table these routes touch around each test."""
-    reset_limiter()
-    auth_failures.reset_all()
-    hub_registry.reset_registry()
-    realtime.reset_hub()
+    """Clear the process-wide state these routes touch that the shared reset leaves."""
     topology.reset_topology()
-    ingest.reset_ingest_state()
     ingest.set_evaluator(None)
     yield
-    reset_limiter()
-    auth_failures.reset_all()
-    hub_registry.reset_registry()
-    realtime.reset_hub()
     topology.reset_topology()
-    ingest.reset_ingest_state()
     ingest.set_evaluator(None)
 
 
 @pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema holding the whole ORM metadata and its rows."""
-    dsn = _database_url()
-    schema_name = f"routes_agent_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
+async def database(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    make_host: Callable[..., Any],
+    make_log_source: Callable[..., Any],
+    make_user: Callable[..., Any],
+) -> AsyncIterator[_Database]:
+    """The shared session and engine over the migrated schema, with the rows one test needs.
+
+    Both hosts are enrolled through ``make_host``, so each agent token is minted by the
+    real ``mint_agent_token`` under the configured pepper and only its digest and last
+    four characters are stored. The host carries one enabled and one disabled log source,
+    and the day partition the batch's timestamps fall in is the one
+    ``app.services.logs.ensure_partition`` creates: the ingest path never creates a
+    partition itself, and the migration only pre-creates today's.
+    """
+    host, host_token = await make_host(
+        name=HOST_NAME, status="pending", clock_offset_ms=None, agent_version=None
+    )
+    other, other_token = await make_host(
+        name=OTHER_HOST_NAME, status="pending", clock_offset_ms=None, agent_version=None
+    )
+    source = await make_log_source(
+        host, name=SOURCE_NAME, path=SOURCE_PATH, allowed_root=SOURCE_ROOT
+    )
+    disabled = await make_log_source(
+        host,
+        name=DISABLED_SOURCE_NAME,
+        path=DISABLED_SOURCE_PATH,
+        allowed_root=SOURCE_ROOT,
+        enabled=False,
+    )
+    user = await make_user(role="admin", email="admin@fleetview.test")
+    migrated = set(await logs.partition_names(db_session))
+    await logs.ensure_partition(db_session, NOW.date())
+    await db_session.commit()
     try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
+        yield _Database(
+            session=db_session,
+            engine=db_engine,
+            host_id=host.id,
+            host_token=host_token,
+            other_host_id=other.id,
+            other_host_token=other_token,
+            source_id=int(source.id),
+            disabled_source_id=int(disabled.id),
+            user_id=int(user.id),
         )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                host = Host(name=HOST_NAME)
-                other = Host(name=OTHER_HOST_NAME)
-                user = User(
-                    email="admin@fleetview.test",
-                    password_hash="not-a-password-digest",
-                    role="admin",
-                    is_active=True,
-                )
-                session.add_all([host, other, user])
-                await session.flush()
-                first = mint_agent_token(pepper=TOKEN_PEPPER)
-                second = mint_agent_token(pepper=TOKEN_PEPPER)
-                session.add_all(
-                    [
-                        HostToken(
-                            host_id=host.id,
-                            token_hash=first.token_hash,
-                            last_four=first.last_four,
-                        ),
-                        HostToken(
-                            host_id=other.id,
-                            token_hash=second.token_hash,
-                            last_four=second.last_four,
-                        ),
-                    ]
-                )
-                source = LogSource(
-                    host_id=host.id,
-                    name=SOURCE_NAME,
-                    path=SOURCE_PATH,
-                    allowed_root=SOURCE_ROOT,
-                    enabled=True,
-                )
-                disabled = LogSource(
-                    host_id=host.id,
-                    name=DISABLED_SOURCE_NAME,
-                    path=DISABLED_SOURCE_PATH,
-                    allowed_root=SOURCE_ROOT,
-                    enabled=False,
-                )
-                session.add_all([source, disabled])
-                await session.commit()
-                await _create_log_partition(session, NOW.date())
-                yield _Database(
-                    session=session,
-                    engine=engine,
-                    host_id=host.id,
-                    host_token=first.token,
-                    other_host_id=other.id,
-                    other_host_token=second.token,
-                    source_id=int(source.id),
-                    disabled_source_id=int(disabled.id),
-                    user_id=int(user.id),
-                )
-        finally:
-            await engine.dispose()
     finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
-
-
-async def _create_log_partition(session: AsyncSession, day: date) -> None:
-    """Create the ``log_entries`` day partition for ``day``, as migration 0002 does.
-
-    ``app.services.logs.store`` refuses to rewrite a line's timestamp into a partition
-    that does not exist, so the route's success path needs one; the trigger that fills
-    ``ts_search`` is irrelevant here, because nothing in this suite searches the text.
-    """
-    name = f"log_entries_{day:%Y%m%d}"
-    start = datetime(day.year, day.month, day.day, tzinfo=UTC)
-    stop = start + timedelta(days=1)
-    await session.execute(
-        sa.text(
-            f'CREATE TABLE IF NOT EXISTS "{name}" PARTITION OF log_entries '
-            f"FOR VALUES FROM ('{start.isoformat()}') TO ('{stop.isoformat()}')"
-        )
-    )
-    await session.commit()
-
-
-# --------------------------------------------------------------------------- harness
-
-
-async def _app_error_response(_request: Request, error: AppError) -> JSONResponse:
-    """Render an ``AppError`` as the uniform envelope at its status code, as ``app.main`` does.
-
-    ``AppError.http_response`` is what puts ``Retry-After`` on a ``429``: the limiter
-    carries the wait in ``details["retry_after"]`` and the API promises it as a header, so
-    a harness that built the body itself would hide the header the routes rely on.
-    """
-    rendered = error.http_response()
-    return JSONResponse(
-        status_code=rendered.status_code,
-        content=rendered.body,
-        headers=rendered.headers,
-    )
-
-
-def _build_app(session: AsyncSession) -> FastAPI:
-    """Build a FastAPI app carrying the router, the error handler and the session override."""
-    app = FastAPI()
-    app.include_router(routes_agent.router, prefix="/api/v1")
-    app.add_exception_handler(AppError, _app_error_response)
-    app.dependency_overrides[get_session] = lambda: session
-    return app
-
-
-async def _request(
-    app: FastAPI,
-    method: str,
-    path: str,
-    *,
-    payload: dict[str, object] | None = None,
-    headers: dict[str, str] | None = None,
-) -> httpx.Response:
-    """Issue one request against the test app over ASGI, opening no socket."""
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.request(method, path, json=payload, headers=headers)
-
-
-def _agent_headers(database: _Database, *, token: str | None = None) -> dict[str, str]:
-    """Return the headers an agent presents on every ingest request (plan 0.4.2)."""
-    return {
-        "Authorization": f"Bearer {token if token is not None else database.host_token}",
-        AGENT_HOST_HEADER: database.host_id,
-    }
+        # Only a partition this module created is dropped: a day the migration already
+        # pre-created (today) belongs to the migrated catalog and stays attached.
+        for name in await logs.partition_names(db_session):
+            if name not in migrated:
+                await db_session.execute(sa.text(f'DROP TABLE IF EXISTS "{name}"'))
+        await db_session.commit()
 
 
 def _report(
@@ -413,25 +258,23 @@ def _log_batch(host_id: str, source_id: int, *, dropped: int = 0) -> dict[str, A
 
 
 async def test_a_report_is_accepted_and_moves_the_hosts_last_seen_state(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    fake_influx: FakeInflux,
 ) -> None:
     """``202`` with ``{"accepted": true, "duplicate": false}`` and the host row updated."""
-    influx = _RecordingInflux()
-    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
     ingest.set_evaluator(_RecordingEvaluator())
-    app = _build_app(database.session)
 
-    response = await _request(
-        app,
+    response = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.host_id, 41),
-        headers=_agent_headers(database),
+        json=_report(database.host_id, 41),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert response.status_code == 202
     assert response.json() == {"accepted": True, "duplicate": False}
-    assert len(influx.writes) == 1
+    assert len(fake_influx.batches) == 1
     host = await database.session.get(Host, database.host_id)
     assert host is not None
     assert host.last_report_at is not None
@@ -453,7 +296,9 @@ async def test_a_report_is_accepted_and_moves_the_hosts_last_seen_state(
 
 
 async def test_a_clock_offset_outside_int32_is_refused_422_and_writes_nothing(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    fake_influx: FakeInflux,
 ) -> None:
     """A value ``hosts.clock_offset_ms`` cannot hold is ``422``, never a ``500`` at commit.
 
@@ -462,18 +307,14 @@ async def test_a_clock_offset_outside_int32_is_refused_422_and_writes_nothing(
     same way. The schema now refuses the value before any write, so the host row keeps
     its pre-report state and no interval opens.
     """
-    influx = _RecordingInflux()
-    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
     evaluator = _RecordingEvaluator()
     ingest.set_evaluator(evaluator)
-    app = _build_app(database.session)
 
-    response = await _request(
-        app,
+    response = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.host_id, 51, clock_offset_ms=2**31),
-        headers=_agent_headers(database),
+        json=_report(database.host_id, 51, clock_offset_ms=2**31),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert response.status_code == 422
@@ -483,7 +324,7 @@ async def test_a_clock_offset_outside_int32_is_refused_422_and_writes_nothing(
     assert host.clock_offset_ms is None
     assert host.last_report_at is None
     assert host.status == "pending"
-    assert influx.writes == []
+    assert fake_influx.batches == []
     assert evaluator.calls == []
     events = (
         (
@@ -498,7 +339,9 @@ async def test_a_clock_offset_outside_int32_is_refused_422_and_writes_nothing(
 
 
 async def test_a_service_unit_past_its_column_is_refused_422_and_writes_nothing(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    fake_influx: FakeInflux,
 ) -> None:
     """A ``unit`` longer than ``services.unit``'s ``VARCHAR(255)`` is ``422``, not a failed upsert.
 
@@ -509,32 +352,30 @@ async def test_a_service_unit_past_its_column_is_refused_422_and_writes_nothing(
     failed the identical way, freezing its discovered-service inventory. The schema now
     refuses the value before any write, so the report leaves no trace at all.
     """
-    influx = _RecordingInflux()
-    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
     evaluator = _RecordingEvaluator()
     ingest.set_evaluator(evaluator)
-    app = _build_app(database.session)
     payload = _report(database.host_id, 52)
     payload["services"] = [{"signature": "nginx", "unit": "u" * 300}]
 
-    response = await _request(
-        app,
+    response = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=payload,
-        headers=_agent_headers(database),
+        json=payload,
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert response.status_code == 422
-    assert [(error["type"], error["loc"]) for error in response.json()["detail"]] == [
-        ("string_too_long", ["body", "services", 0, "unit"])
-    ]
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.validation_error.value
+    # The envelope names the offending field: the last member of the loc, as
+    # ``app.main.handle_validation_error`` reports every invalid field.
+    assert set(error["details"]["fields"]) == {"unit"}
     host = await database.session.get(Host, database.host_id)
     assert host is not None
     await database.session.refresh(host)
     assert host.last_report_at is None
     assert host.status == "pending"
-    assert influx.writes == []
+    assert fake_influx.batches == []
     assert evaluator.calls == []
     job_runs = (
         (
@@ -555,28 +396,25 @@ async def test_a_service_unit_past_its_column_is_refused_422_and_writes_nothing(
 
 
 async def test_a_retried_sequence_is_a_duplicate_and_skips_evaluation(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    fake_influx: FakeInflux,
 ) -> None:
     """The second post of one sequence is a duplicate, evaluated once, written twice."""
-    influx = _RecordingInflux()
-    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
     evaluator = _RecordingEvaluator()
     ingest.set_evaluator(evaluator)
-    app = _build_app(database.session)
 
-    first = await _request(
-        app,
+    first = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.host_id, 7),
-        headers=_agent_headers(database),
+        json=_report(database.host_id, 7),
+        headers=agent_headers(database.host_id, database.host_token),
     )
-    second = await _request(
-        app,
+    second = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.host_id, 7),
-        headers=_agent_headers(database),
+        json=_report(database.host_id, 7),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert first.status_code == 202
@@ -584,20 +422,21 @@ async def test_a_retried_sequence_is_a_duplicate_and_skips_evaluation(
     assert second.status_code == 202
     assert second.json() == {"accepted": True, "duplicate": True}
     assert evaluator.calls == [(database.host_id, 7)]
-    assert len(influx.writes) == 2
+    assert len(fake_influx.batches) == 2
 
 
-async def test_a_report_naming_another_host_is_refused_403(database: _Database) -> None:
+async def test_a_report_naming_another_host_is_refused_403(
+    client: httpx.AsyncClient,
+    database: _Database,
+) -> None:
     """A body that names a host other than the authenticated one writes nothing."""
     ingest.set_evaluator(_RecordingEvaluator())
-    app = _build_app(database.session)
 
-    response = await _request(
-        app,
+    response = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.other_host_id, 1),
-        headers=_agent_headers(database),
+        json=_report(database.other_host_id, 1),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert response.status_code == 403
@@ -609,30 +448,28 @@ async def test_a_report_naming_another_host_is_refused_403(database: _Database) 
 
 
 async def test_a_missing_dashboard_or_wrong_agent_credential_is_refused_401(
+    client: httpx.AsyncClient,
     database: _Database,
 ) -> None:
     """No header, a dashboard JWT and a wrong token are the one ``401`` of the agent scheme."""
-    app = _build_app(database.session)
     body = _report(database.host_id, 1)
     access_token, _expires_in = create_access_token(user_id=database.user_id, role="admin")
 
-    missing = await _request(app, "POST", "/api/v1/agent/reports", payload=body)
-    dashboard = await _request(
-        app,
+    missing = await client.request("POST", "/api/v1/agent/reports", json=body)
+    dashboard = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=body,
+        json=body,
         headers={
             "Authorization": f"Bearer {access_token}",
             AGENT_HOST_HEADER: database.host_id,
         },
     )
-    wrong = await _request(
-        app,
+    wrong = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=body,
-        headers=_agent_headers(database, token="not-the-hosts-token"),
+        json=body,
+        headers=agent_headers(database.host_id, "not-the-hosts-token"),
     )
 
     for response in (missing, dashboard, wrong):
@@ -644,29 +481,27 @@ async def test_a_missing_dashboard_or_wrong_agent_credential_is_refused_401(
 
 
 async def test_the_report_limit_is_ten_per_minute_per_host(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The eleventh report of one minute is ``429`` with ``Retry-After``."""
-    monkeypatch.setattr(ingest, "get_influx", lambda: _RecordingInflux())
     ingest.set_evaluator(_RecordingEvaluator())
-    app = _build_app(database.session)
 
     for sequence in range(10):
-        accepted = await _request(
-            app,
+        accepted = await client.request(
             "POST",
             "/api/v1/agent/reports",
-            payload=_report(database.host_id, sequence),
-            headers=_agent_headers(database),
+            json=_report(database.host_id, sequence),
+            headers=agent_headers(database.host_id, database.host_token),
         )
         assert accepted.status_code == 202
 
-    throttled = await _request(
-        app,
+    throttled = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.host_id, 10),
-        headers=_agent_headers(database),
+        json=_report(database.host_id, 10),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert throttled.status_code == 429
@@ -688,7 +523,9 @@ def _freeze_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def test_a_host_at_its_report_ceiling_still_ships_its_log_batches(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Spending the report allowance leaves the log-batch allowance intact (plan 0.7.3).
 
@@ -696,63 +533,57 @@ async def test_a_host_at_its_report_ceiling_still_ships_its_log_batches(
     60 log batches/min — so a host refused its eleventh report is still accepted on its
     next log batch rather than drawing both from one bucket.
     """
-    monkeypatch.setattr(ingest, "get_influx", lambda: _RecordingInflux())
     ingest.set_evaluator(_RecordingEvaluator())
     _freeze_limiter(monkeypatch)
-    app = _build_app(database.session)
 
     for sequence in range(AGENT_REPORTS_LIMIT[0]):
-        accepted = await _request(
-            app,
+        accepted = await client.request(
             "POST",
             "/api/v1/agent/reports",
-            payload=_report(database.host_id, sequence),
-            headers=_agent_headers(database),
+            json=_report(database.host_id, sequence),
+            headers=agent_headers(database.host_id, database.host_token),
         )
         assert accepted.status_code == 202
-    throttled = await _request(
-        app,
+    throttled = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.host_id, AGENT_REPORTS_LIMIT[0]),
-        headers=_agent_headers(database),
+        json=_report(database.host_id, AGENT_REPORTS_LIMIT[0]),
+        headers=agent_headers(database.host_id, database.host_token),
     )
     assert throttled.status_code == 429
 
-    batch = await _request(
-        app,
+    batch = await client.request(
         "POST",
         "/api/v1/agent/logs",
-        payload=_log_batch(database.host_id, database.source_id),
-        headers=_agent_headers(database),
+        json=_log_batch(database.host_id, database.source_id),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert batch.status_code == 202
 
 
 async def test_the_log_batch_limit_is_enforced_on_its_own_budget(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Sixty log batches in a minute pass; the sixty-first is ``429`` with ``Retry-After``."""
     _freeze_limiter(monkeypatch)
-    app = _build_app(database.session)
 
     for _ in range(AGENT_LOGS_LIMIT[0]):
-        accepted = await _request(
-            app,
+        accepted = await client.request(
             "POST",
             "/api/v1/agent/logs",
-            payload=_log_batch(database.host_id, database.source_id),
-            headers=_agent_headers(database),
+            json=_log_batch(database.host_id, database.source_id),
+            headers=agent_headers(database.host_id, database.host_token),
         )
         assert accepted.status_code == 202
 
-    throttled = await _request(
-        app,
+    throttled = await client.request(
         "POST",
         "/api/v1/agent/logs",
-        payload=_log_batch(database.host_id, database.source_id),
-        headers=_agent_headers(database),
+        json=_log_batch(database.host_id, database.source_id),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert throttled.status_code == 429
@@ -761,59 +592,57 @@ async def test_the_log_batch_limit_is_enforced_on_its_own_budget(
 
 
 async def test_a_host_that_spent_its_log_batches_can_still_report(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    fake_influx: FakeInflux,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Draining the log-batch allowance leaves the report allowance untouched."""
-    influx = _RecordingInflux()
-    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
     ingest.set_evaluator(_RecordingEvaluator())
     _freeze_limiter(monkeypatch)
-    app = _build_app(database.session)
 
     for _ in range(AGENT_LOGS_LIMIT[0]):
-        accepted = await _request(
-            app,
+        accepted = await client.request(
             "POST",
             "/api/v1/agent/logs",
-            payload=_log_batch(database.host_id, database.source_id),
-            headers=_agent_headers(database),
+            json=_log_batch(database.host_id, database.source_id),
+            headers=agent_headers(database.host_id, database.host_token),
         )
         assert accepted.status_code == 202
-    throttled = await _request(
-        app,
+    throttled = await client.request(
         "POST",
         "/api/v1/agent/logs",
-        payload=_log_batch(database.host_id, database.source_id),
-        headers=_agent_headers(database),
+        json=_log_batch(database.host_id, database.source_id),
+        headers=agent_headers(database.host_id, database.host_token),
     )
     assert throttled.status_code == 429
 
-    report = await _request(
-        app,
+    report = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.host_id, 1),
-        headers=_agent_headers(database),
+        json=_report(database.host_id, 1),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert report.status_code == 202
     assert report.json() == {"accepted": True, "duplicate": False}
-    assert len(influx.writes) == 1
+    assert len(fake_influx.batches) == 1
 
 
 # ------------------------------------------------------------------------------ logs
 
 
-async def test_a_log_batch_is_accepted_with_no_body(database: _Database) -> None:
+async def test_a_log_batch_is_accepted_with_no_body(
+    client: httpx.AsyncClient,
+    database: _Database,
+) -> None:
     """``202`` with an empty body, and the lines are in ``log_entries`` for the host."""
-    app = _build_app(database.session)
 
-    response = await _request(
-        app,
+    response = await client.request(
         "POST",
         "/api/v1/agent/logs",
-        payload=_log_batch(database.host_id, database.source_id, dropped=3),
-        headers=_agent_headers(database),
+        json=_log_batch(database.host_id, database.source_id, dropped=3),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert response.status_code == 202
@@ -830,24 +659,22 @@ async def test_a_log_batch_is_accepted_with_no_body(database: _Database) -> None
 
 
 async def test_a_log_batch_for_a_disabled_or_unknown_source_is_refused_404(
+    client: httpx.AsyncClient,
     database: _Database,
 ) -> None:
     """A source the host does not have, or one an administrator disabled, stores nothing."""
-    app = _build_app(database.session)
 
-    disabled = await _request(
-        app,
+    disabled = await client.request(
         "POST",
         "/api/v1/agent/logs",
-        payload=_log_batch(database.host_id, database.disabled_source_id),
-        headers=_agent_headers(database),
+        json=_log_batch(database.host_id, database.disabled_source_id),
+        headers=agent_headers(database.host_id, database.host_token),
     )
-    unknown = await _request(
-        app,
+    unknown = await client.request(
         "POST",
         "/api/v1/agent/logs",
-        payload=_log_batch(database.host_id, 987_654),
-        headers=_agent_headers(database),
+        json=_log_batch(database.host_id, 987_654),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     for response in (disabled, unknown):
@@ -859,16 +686,17 @@ async def test_a_log_batch_for_a_disabled_or_unknown_source_is_refused_404(
     assert stored == 0
 
 
-async def test_a_log_batch_naming_another_host_is_refused_403(database: _Database) -> None:
+async def test_a_log_batch_naming_another_host_is_refused_403(
+    client: httpx.AsyncClient,
+    database: _Database,
+) -> None:
     """A batch carrying another host's id cannot write into that host's source."""
-    app = _build_app(database.session)
 
-    response = await _request(
-        app,
+    response = await client.request(
         "POST",
         "/api/v1/agent/logs",
-        payload=_log_batch(database.other_host_id, database.source_id),
-        headers=_agent_headers(database),
+        json=_log_batch(database.other_host_id, database.source_id),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert response.status_code == 403
@@ -880,58 +708,16 @@ async def test_a_log_batch_naming_another_host_is_refused_403(database: _Databas
 
 
 # --------------------------------------------------------------------------- channel
+#
+# The control channel is driven through ``run_ws_handler``: the real ``agent_channel``
+# coroutine runs on the test's own event loop against ``FakeWebSocket``, which presents the
+# upgrade headers the route authenticates from. A refusal reaches the peer as the
+# ``WebSocketException`` Starlette's middleware turns into the close frame — the handshake
+# is accepted first, because a close code reaches the peer only on an established socket —
+# and an accepted host is held by the process registry, which reads the socket's frames.
 
 
-class _ChannelPeer:
-    """An ASGI websocket peer that feeds inbound messages and records what is sent."""
-
-    def __init__(self) -> None:
-        self.inbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        self.sent: list[dict[str, Any]] = []
-        self.accepted = asyncio.Event()
-
-    async def receive(self) -> dict[str, Any]:
-        """Return the next inbound ASGI message a test pushed."""
-        return await self.inbound.get()
-
-    async def send(self, message: dict[str, Any]) -> None:
-        """Record one outbound ASGI message and note the handshake's acceptance."""
-        self.sent.append(message)
-        if message["type"] == "websocket.accept":
-            self.accepted.set()
-
-    async def push(self, message: dict[str, Any]) -> None:
-        """Hand one inbound ASGI message to the application."""
-        await self.inbound.put(message)
-
-
-def _channel_scope(host_id: str | None, token: str | None) -> dict[str, Any]:
-    """Return the websocket scope one agent's upgrade request arrives in."""
-    headers = [
-        (b"host", b"testserver"),
-        (b"connection", b"upgrade"),
-        (b"sec-websocket-version", b"13"),
-    ]
-    if host_id is not None:
-        headers.append((AGENT_HOST_HEADER.lower().encode(), host_id.encode()))
-    if token is not None:
-        headers.append((b"authorization", f"Bearer {token}".encode()))
-    return {
-        "type": "websocket",
-        "asgi": {"version": "3.0", "spec_version": "2.4"},
-        "http_version": "1.1",
-        "scheme": "ws",
-        "path": "/api/v1/agent/channel",
-        "raw_path": b"/api/v1/agent/channel",
-        "root_path": "",
-        "query_string": b"",
-        "headers": headers,
-        "client": ("127.0.0.1", 50000),
-        "server": ("testserver", 80),
-        "subprotocols": [],
-        "state": {},
-        "extensions": {},
-    }
+CHANNEL_PATH = "/api/v1/agent/channel"
 
 
 async def _wait_for(predicate: Callable[[], bool], *, budget_ms: int = 5_000) -> None:
@@ -943,83 +729,73 @@ async def _wait_for(predicate: Callable[[], bool], *, budget_ms: int = 5_000) ->
         await asyncio.sleep(0.005)
 
 
-def _texts(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return the JSON payloads of every ``websocket.send`` message, in order."""
-    return [json.loads(message["text"]) for message in sent if message["type"] == "websocket.send"]
-
-
 async def test_an_unauthenticated_channel_is_closed_with_1008(
     database: _Database,
+    fake_websocket: Callable[..., FakeWebSocket],
 ) -> None:
     """No credential is an accept followed by plan 0.7.3's ``1008``, nothing registered."""
-    app = _build_app(database.session)
-    peer = _ChannelPeer()
-    await peer.push({"type": "websocket.connect"})
+    websocket = fake_websocket(headers={AGENT_HOST_HEADER: database.host_id}, path=CHANNEL_PATH)
 
-    await app(_channel_scope(database.host_id, None), peer.receive, peer.send)
+    with pytest.raises(WebSocketException) as refused:
+        await run_ws_handler(routes_agent.agent_channel, websocket, session=database.session)
 
-    assert [message["type"] for message in peer.sent] == ["websocket.accept", "websocket.close"]
-    assert peer.sent[1]["code"] == CLOSE_AUTH_FAILED
-    assert peer.sent[1]["reason"] == "agent authentication failed"
+    assert websocket.accepted is True
+    assert refused.value.code == CLOSE_AUTH_FAILED
+    assert refused.value.reason == "agent authentication failed"
     assert hub_registry.registry.stats()["connected"] == 0
     assert not hub_registry.registry.is_connected(database.host_id)
 
 
 async def test_an_authenticated_channel_registers_answers_ping_and_unregisters(
     database: _Database,
+    fake_websocket: Callable[..., FakeWebSocket],
 ) -> None:
     """The channel joins the registry, answers a ``ping`` with a ``pong`` and leaves it."""
-    app = _build_app(database.session)
-    peer = _ChannelPeer()
-    await peer.push({"type": "websocket.connect"})
+    ping_id = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
+    websocket = fake_websocket(
+        headers=agent_headers(database.host_id, database.host_token),
+        inbound=[json.dumps({"id": ping_id, "type": "ping", "payload": {}})],
+        path=CHANNEL_PATH,
+        hold_open=True,
+    )
 
     task = asyncio.create_task(
-        app(_channel_scope(database.host_id, database.host_token), peer.receive, peer.send)
+        run_ws_handler(routes_agent.agent_channel, websocket, session=database.session)
     )
     try:
-        await asyncio.wait_for(peer.accepted.wait(), timeout=5)
         await _wait_for(lambda: hub_registry.registry.stats()["connected"] == 1)
+        assert websocket.accepted is True
         assert hub_registry.registry.is_connected(database.host_id)
 
-        await peer.push(
-            {
-                "type": "websocket.receive",
-                "text": json.dumps(
-                    {"id": "01JQ8Z6T9K4M2X5V7B1C3D5E7F", "type": "ping", "payload": {}}
-                ),
-            }
-        )
-        await _wait_for(lambda: bool(_texts(peer.sent)))
-        assert _texts(peer.sent)[0] == {
-            "id": "01JQ8Z6T9K4M2X5V7B1C3D5E7F",
-            "type": "pong",
-            "payload": {},
-        }
+        await _wait_for(lambda: bool(websocket.sent))
+        assert websocket.sent[0] == {"id": ping_id, "type": "pong", "payload": {}}
 
-        await peer.push({"type": "websocket.disconnect", "code": 1000})
+        websocket.disconnect()
         await asyncio.wait_for(task, timeout=5)
     finally:
         if not task.done():
             # End the socket the way a peer does instead of cancelling the handler: a
             # cancellation inside its transaction would leave the shared test session in
             # a half-rolled-back state for the fixture's teardown.
-            await peer.push({"type": "websocket.disconnect", "code": 1000})
+            websocket.disconnect()
             with contextlib.suppress(asyncio.TimeoutError, Exception):
                 await asyncio.wait_for(task, timeout=5)
     assert hub_registry.registry.stats()["connected"] == 0
 
 
-async def test_a_channel_with_a_wrong_token_is_closed_with_1008(database: _Database) -> None:
+async def test_a_channel_with_a_wrong_token_is_closed_with_1008(
+    database: _Database,
+    fake_websocket: Callable[..., FakeWebSocket],
+) -> None:
     """A wrong agent token opens no channel: the socket closes ``1008`` and the failure counts."""
-    app = _build_app(database.session)
-    peer = _ChannelPeer()
-    await peer.push({"type": "websocket.connect"})
+    websocket = fake_websocket(headers=wrong_agent_headers(database.host_id), path=CHANNEL_PATH)
 
-    await app(_channel_scope(database.host_id, "not-the-hosts-token"), peer.receive, peer.send)
+    with pytest.raises(WebSocketException) as refused:
+        await run_ws_handler(routes_agent.agent_channel, websocket, session=database.session)
 
-    assert [message["type"] for message in peer.sent] == ["websocket.accept", "websocket.close"]
-    assert peer.sent[1]["code"] == CLOSE_AUTH_FAILED
-    assert peer.sent[1]["reason"] == "agent authentication failed"
+    assert websocket.accepted is True
+    assert refused.value.code == CLOSE_AUTH_FAILED
+    assert refused.value.reason == "agent authentication failed"
     assert hub_registry.registry.stats()["connected"] == 0
     assert not hub_registry.registry.is_connected(database.host_id)
     assert auth_failures.failures(database.host_id) == 1
@@ -1063,34 +839,31 @@ def _uniform_refusal() -> dict[str, Any]:
 
 
 async def test_a_disabled_host_is_refused_401_on_both_ingest_routes(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    fake_influx: FakeInflux,
 ) -> None:
     """A disabled host's valid token stores nothing on either route and counts no failure."""
-    influx = _RecordingInflux()
-    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
     ingest.set_evaluator(_RecordingEvaluator())
     await _set_host_status(database, "disabled")
-    app = _build_app(database.session)
 
-    report = await _request(
-        app,
+    report = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.host_id, 1),
-        headers=_agent_headers(database),
+        json=_report(database.host_id, 1),
+        headers=agent_headers(database.host_id, database.host_token),
     )
-    batch = await _request(
-        app,
+    batch = await client.request(
         "POST",
         "/api/v1/agent/logs",
-        payload=_log_batch(database.host_id, database.source_id),
-        headers=_agent_headers(database),
+        json=_log_batch(database.host_id, database.source_id),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     for response in (report, batch):
         assert response.status_code == 401
         assert response.json() == _uniform_refusal()
-    assert influx.writes == [], "no report reached the time-series store"
+    assert fake_influx.batches == [], "no report reached the time-series store"
     stored = (
         await database.session.execute(select(func.count()).select_from(LogEntry))
     ).scalar_one()
@@ -1103,18 +876,22 @@ async def test_a_disabled_host_is_refused_401_on_both_ingest_routes(
     assert host.last_report_at is None
 
 
-async def test_a_disabled_hosts_channel_is_closed_with_1008(database: _Database) -> None:
+async def test_a_disabled_hosts_channel_is_closed_with_1008(
+    database: _Database,
+    fake_websocket: Callable[..., FakeWebSocket],
+) -> None:
     """A disabled host's valid token opens no channel: the accept then the ``1008`` close."""
     await _set_host_status(database, "disabled")
-    app = _build_app(database.session)
-    peer = _ChannelPeer()
-    await peer.push({"type": "websocket.connect"})
+    websocket = fake_websocket(
+        headers=agent_headers(database.host_id, database.host_token), path=CHANNEL_PATH
+    )
 
-    await app(_channel_scope(database.host_id, database.host_token), peer.receive, peer.send)
+    with pytest.raises(WebSocketException) as refused:
+        await run_ws_handler(routes_agent.agent_channel, websocket, session=database.session)
 
-    assert [message["type"] for message in peer.sent] == ["websocket.accept", "websocket.close"]
-    assert peer.sent[1]["code"] == CLOSE_AUTH_FAILED
-    assert peer.sent[1]["reason"] == "agent authentication failed"
+    assert websocket.accepted is True
+    assert refused.value.code == CLOSE_AUTH_FAILED
+    assert refused.value.reason == "agent authentication failed"
     assert hub_registry.registry.stats()["connected"] == 0
     assert not hub_registry.registry.is_connected(database.host_id)
     assert auth_failures.failures(database.host_id) == 0
@@ -1122,37 +899,34 @@ async def test_a_disabled_hosts_channel_is_closed_with_1008(database: _Database)
 
 
 async def test_re_enabling_a_host_resumes_the_same_agent_token(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    fake_influx: FakeInflux,
 ) -> None:
     """The token refused while the host was disabled is accepted again once it is restored."""
-    influx = _RecordingInflux()
-    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
     ingest.set_evaluator(_RecordingEvaluator())
-    app = _build_app(database.session)
     await _set_host_status(database, "disabled")
 
-    refused = await _request(
-        app,
+    refused = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.host_id, 1),
-        headers=_agent_headers(database),
+        json=_report(database.host_id, 1),
+        headers=agent_headers(database.host_id, database.host_token),
     )
     assert refused.status_code == 401
     assert refused.json() == _uniform_refusal()
 
     await _set_host_status(database, "up")
-    accepted = await _request(
-        app,
+    accepted = await client.request(
         "POST",
         "/api/v1/agent/reports",
-        payload=_report(database.host_id, 1),
-        headers=_agent_headers(database),
+        json=_report(database.host_id, 1),
+        headers=agent_headers(database.host_id, database.host_token),
     )
 
     assert accepted.status_code == 202
     assert accepted.json() == {"accepted": True, "duplicate": False}
-    assert len(influx.writes) == 1
+    assert len(fake_influx.batches) == 1
     host = await database.session.get(Host, database.host_id)
     assert host is not None
     assert host.status == "up"
@@ -1163,27 +937,24 @@ async def test_re_enabling_a_host_resumes_the_same_agent_token(
 
 
 async def test_the_router_publishes_the_agent_paths(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    database: _Database,
+    app_instance: FastAPI,
 ) -> None:
     """The two ingest paths are in the OpenAPI document and the channel is a route."""
-    monkeypatch.setattr(ingest, "get_influx", lambda: _RecordingInflux())
-    app = _build_app(database.session)
 
-    paths = app.openapi()["paths"]
+    paths = app_instance.openapi()["paths"]
 
-    assert set(paths) == {"/api/v1/agent/reports", "/api/v1/agent/logs"}
     assert set(paths["/api/v1/agent/reports"]) == {"post"}
     assert set(paths["/api/v1/agent/logs"]) == {"post"}
     assert "202" in paths["/api/v1/agent/reports"]["post"]["responses"]
     assert "202" in paths["/api/v1/agent/logs"]["post"]["responses"]
     assert "503" in paths["/api/v1/agent/reports"]["post"]["responses"]
     assert "503" in paths["/api/v1/agent/logs"]["post"]["responses"]
-    channel = [
-        route
-        for route in routes_agent.router.routes
-        if getattr(route, "path", None) == "/agent/channel"
+    sockets = [
+        route for route in routes_agent.router.routes if isinstance(route, APIWebSocketRoute)
     ]
-    assert len(channel) == 1
+    assert [route.path for route in sockets] == ["/agent/channel"]
+    assert app_instance.url_path_for("agent_channel") == "/api/v1/agent/channel"
 
 
 # ------------------------------------------------------------------- store outage
@@ -1270,23 +1041,45 @@ async def _stored_log_lines(database: _Database) -> int:
     return (await database.session.execute(select(func.count()).select_from(LogEntry))).scalar_one()
 
 
+@contextlib.contextmanager
+def _unreachable_store(app_instance: FastAPI, session: _OutageSession) -> Iterator[None]:
+    """Answer every request from ``session`` for the duration, as a dead store would.
+
+    The shared application hands each request the test's one session through
+    ``get_session``, so overriding that dependency is the seam that puts the failing
+    double in its place; the override the application installed is back on the way out.
+    """
+    healthy = app_instance.dependency_overrides[get_session]
+
+    async def _dependency() -> AsyncIterator[AsyncSession]:
+        yield session
+
+    app_instance.dependency_overrides[get_session] = _dependency
+    try:
+        yield
+    finally:
+        app_instance.dependency_overrides[get_session] = healthy
+
+
 async def test_an_unreachable_database_during_authentication_answers_503(
+    client: httpx.AsyncClient,
     database: _Database,
+    app_instance: FastAPI,
 ) -> None:
     """The credential lookup is the first store touch: its outage is ``503``, not ``500``.
 
     No authentication failure is counted and no token is revoked: a refused connection
     says nothing about the credential the agent presented.
     """
-    app = _build_app(_OutageSession(database.session, _connection_refused()))
+    session = _OutageSession(database.session, _connection_refused())
 
-    response = await _request(
-        app,
-        "POST",
-        "/api/v1/agent/logs",
-        payload=_log_batch(database.host_id, database.source_id),
-        headers=_agent_headers(database),
-    )
+    with _unreachable_store(app_instance, session):
+        response = await client.request(
+            "POST",
+            "/api/v1/agent/logs",
+            json=_log_batch(database.host_id, database.source_id),
+            headers=agent_headers(database.host_id, database.host_token),
+        )
 
     _assert_storage_unavailable(response)
     assert await _stored_log_lines(database) == 0
@@ -1303,86 +1096,92 @@ async def test_an_unreachable_database_during_authentication_answers_503(
     ids=["operational-error", "connection-refused"],
 )
 async def test_a_database_outage_during_the_log_store_answers_503(
-    database: _Database, error: Exception
+    client: httpx.AsyncClient,
+    database: _Database,
+    app_instance: FastAPI,
+    error: Exception,
 ) -> None:
     """Authentication passes; the handler's own store call is the failure, and nothing lands."""
-    app = _build_app(_OutageSession(database.session, error, allow_executes=1))
+    session = _OutageSession(database.session, error, allow_executes=1)
 
-    response = await _request(
-        app,
-        "POST",
-        "/api/v1/agent/logs",
-        payload=_log_batch(database.host_id, database.source_id),
-        headers=_agent_headers(database),
-    )
+    with _unreachable_store(app_instance, session):
+        response = await client.request(
+            "POST",
+            "/api/v1/agent/logs",
+            json=_log_batch(database.host_id, database.source_id),
+            headers=agent_headers(database.host_id, database.host_token),
+        )
 
     _assert_storage_unavailable(response)
     assert await _stored_log_lines(database) == 0
 
 
 async def test_a_database_outage_at_commit_answers_503_and_stores_no_log_row(
+    client: httpx.AsyncClient,
     database: _Database,
+    app_instance: FastAPI,
 ) -> None:
     """The insert ran inside the transaction; the dead link at commit answers ``503``."""
     session = _OutageSession(database.session, _connection_lost("COMMIT"), fail_commit=True)
-    app = _build_app(session)
 
-    response = await _request(
-        app,
-        "POST",
-        "/api/v1/agent/logs",
-        payload=_log_batch(database.host_id, database.source_id),
-        headers=_agent_headers(database),
-    )
+    with _unreachable_store(app_instance, session):
+        response = await client.request(
+            "POST",
+            "/api/v1/agent/logs",
+            json=_log_batch(database.host_id, database.source_id),
+            headers=agent_headers(database.host_id, database.host_token),
+        )
 
     _assert_storage_unavailable(response)
     assert await _stored_log_lines(database) == 0
 
 
 async def test_a_defect_during_the_log_store_is_re_raised_not_answered_503(
+    client: httpx.AsyncClient,
     database: _Database,
+    app_instance: FastAPI,
 ) -> None:
     """An error that is not a connectivity failure propagates unchanged, never as an outage."""
-    app = _build_app(
-        _OutageSession(database.session, RuntimeError("bad statement"), allow_executes=1)
-    )
+    session = _OutageSession(database.session, RuntimeError("bad statement"), allow_executes=1)
 
-    with pytest.raises(RuntimeError, match="bad statement"):
-        await _request(
-            app,
+    with (
+        _unreachable_store(app_instance, session),
+        pytest.raises(RuntimeError, match="bad statement"),
+    ):
+        await client.request(
             "POST",
             "/api/v1/agent/logs",
-            payload=_log_batch(database.host_id, database.source_id),
-            headers=_agent_headers(database),
+            json=_log_batch(database.host_id, database.source_id),
+            headers=agent_headers(database.host_id, database.host_token),
         )
 
     assert await _stored_log_lines(database) == 0
 
 
 async def test_a_database_outage_during_report_ingest_answers_503(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    database: _Database,
+    fake_influx: FakeInflux,
+    app_instance: FastAPI,
 ) -> None:
     """The report route answers the same ``503`` and never reaches the time-series store."""
-    influx = _RecordingInflux()
-    monkeypatch.setattr(ingest, "get_influx", lambda: influx)
     ingest.set_evaluator(_RecordingEvaluator())
     session = _OutageSession(
         database.session,
         _connection_lost("UPDATE hosts SET last_report_at = now() WHERE id = $1"),
         allow_executes=1,
     )
-    app = _build_app(session)
 
-    response = await _request(
-        app,
-        "POST",
-        "/api/v1/agent/reports",
-        payload=_report(database.host_id, 61),
-        headers=_agent_headers(database),
-    )
+    with _unreachable_store(app_instance, session):
+        response = await client.request(
+            "POST",
+            "/api/v1/agent/reports",
+            json=_report(database.host_id, 61),
+            headers=agent_headers(database.host_id, database.host_token),
+        )
 
     _assert_storage_unavailable(response)
-    assert influx.writes == []
+    assert fake_influx.batches == []
     # The harness holds one session for the test, so the transaction the failed request left
     # behind is rolled back here as ``get_session`` does in production before it closes.
     await database.session.rollback()

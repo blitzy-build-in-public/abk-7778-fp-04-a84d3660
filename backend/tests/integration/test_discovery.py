@@ -9,16 +9,14 @@ once rather than per report, a ``service.health`` envelope published only on a
 change, and a database error inside ``apply_inventory`` rolling back to the
 caller's savepoint so the surrounding transaction still commits.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is
-unset, so a unit-only run needs no database. Every test works in its own throwaway
-schema holding the whole ORM metadata, dropped on the way out.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build and it is truncated around every test, the host comes from ``make_host``,
+and ``reset_singletons`` clears the realtime hub between tests.
 """
 
 from __future__ import annotations
 
-import os
-import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -27,15 +25,9 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy import event
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.db.models import Base, Host, Service, ServiceHealthEvent
+from app.db.models import Host, Service, ServiceHealthEvent
 from app.schemas.agent import (
     InventoryBlock,
     ListeningPort,
@@ -49,39 +41,8 @@ from app.services import discovery, realtime
 
 pytestmark = pytest.mark.integration
 
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
-
 NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
 HOST_NAME = "sim-host-a"
-
-
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the discovery integration tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
-
-
-class _CollectingSocket:
-    """The two methods the hub's ``WebSocketLike`` protocol needs, and nothing else."""
-
-    def __init__(self) -> None:
-        self.sent: list[str] = []
-
-    async def send_text(self, data: str) -> None:
-        self.sent.append(data)
-
-    async def close(self, code: int = 1000, reason: str | None = None) -> None:
-        return None
 
 
 @dataclass
@@ -99,48 +60,33 @@ class _Database:
         return [(envelope.type, dict(envelope.data)) for envelope in self.subscriber.drain()]
 
 
+@pytest.fixture(autouse=True)
+def _fresh_discovery_state() -> Iterator[None]:
+    """Forget the per-host port cache between tests, as a fresh process would."""
+    discovery._ports_by_host.clear()
+    yield
+    discovery._ports_by_host.clear()
+
+
 @pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema holding the whole ORM metadata."""
-    dsn = _database_url()
-    schema_name = f"discovery_test_{uuid.uuid4().hex[:12]}"
-    realtime.reset_hub()
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                host = Host(name=HOST_NAME)
-                session.add(host)
-                await session.commit()
-                hub = realtime.hub
-                hub.mark_host_known(host.id)
-                subscriber = hub.register(_CollectingSocket(), 1, "operator", now=NOW)
-                subscribed = await hub.subscribe(subscriber, [f"host:{host.id}"])
-                assert subscribed == [f"host:{host.id}"]
-                yield _Database(
-                    session=session,
-                    factory=factory,
-                    engine=engine,
-                    host=host,
-                    subscriber=subscriber,
-                )
-        finally:
-            await engine.dispose()
-    finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
-        realtime.reset_hub()
+async def database(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    make_host: Callable[..., Any],
+) -> _Database:
+    """The shared session over the migrated schema, its host and this host's hub subscription."""
+    host, _token = await make_host(name=HOST_NAME)
+    hub = realtime.hub
+    hub.mark_host_known(host.id)
+    subscriber = hub.register(object(), 1, "operator", now=NOW)
+    assert await hub.subscribe(subscriber, [f"host:{host.id}"]) == [f"host:{host.id}"]
+    return _Database(
+        session=db_session,
+        factory=async_sessionmaker(bind=db_engine, expire_on_commit=False),
+        engine=db_engine,
+        host=host,
+        subscriber=subscriber,
+    )
 
 
 # --------------------------------------------------------------------------- fixtures

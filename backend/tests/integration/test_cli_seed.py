@@ -5,9 +5,9 @@ what it must produce cannot be proved without a real PostgreSQL: the unique cons
 ``hosts.name``, ``host_tokens.host_id`` and ``alert_rules.name``, the JSONB
 ``channel_config`` column, the text-array ``channels`` column and the ULID check on
 ``hosts.id`` are all the database's. Every test therefore runs the CLI's own ``main``
-against a throwaway database holding the whole ``Base.metadata`` schema, dropped on the way
-out; the CLI is pointed at it through ``FLEETVIEW_DATABASE_URL`` and the rest of the
-settings it reads, and each run goes through the real settings load and the real engine.
+against the migrated test schema of ``tests/conftest.py``, truncated around every test; the
+CLI is pointed at it through ``FLEETVIEW_DATABASE_URL`` and the rest of the settings it
+reads, and each run goes through the real settings load and the real engine.
 
 What is asserted here:
 
@@ -33,10 +33,12 @@ What is asserted here:
   lifts a host left ``auth_failed`` back to ``pending`` while every other status stands.
 * An unwritable seed directory fails cleanly, non-zero, before any row is inserted.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset,
-so a unit-only run needs no database. Every test creates its own throwaway database, sets
-its own environment, clears the settings cache and restores the process-global logging
-state on both sides, so no test depends on another's order or on the host environment.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build and it is truncated before every test, and conftest's session environment
+supplies the configuration the CLI's settings load validates. Each test sets the bootstrap
+administrator pair, the signing key and the token pepper, clears the settings cache and
+restores the process-global logging state on both sides, so no test depends on another's
+order or on the host environment.
 """
 
 from __future__ import annotations
@@ -44,27 +46,22 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
-import os
 import re
 import stat
 import sys
-import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 import app.cli as cli
 import app.settings as settings_module
-from app.db import session as session_module
 from app.db.models import (
     AlertRule,
-    Base,
     DeploymentTarget,
     Host,
     HostToken,
@@ -78,42 +75,17 @@ from app.settings import reset_settings_cache
 
 pytestmark = pytest.mark.integration
 
-# The environment key the backend reads its PostgreSQL DSN from (plan 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
-
 # A host id is a 26-character uppercase Crockford ULID (app.schemas.common.new_ulid).
 ULID_PATTERN = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 
 # Credential-shaped values are assembled at run time so no literal secret sits in this
-# file; these are test values for a throwaway database, never deployed secrets.
+# file; these are test values for one test run, never deployed secrets.
 _JWT_SECRET = "cli-seed-" + "jwt-" + "x" * 32
 _PEPPER = "cli-seed-" + "pepper-" + "x" * 32
 _ADMIN_EMAIL = "admin@fleetview.local"
 _ADMIN_PASSWORD = "cli-seed-" + "admin-pw"
 _USER_PASSWORD = "cli-seed-" + "user-pw"
 _STDIN_PASSWORD = "cli-seed-" + "stdin-pw"
-
-# Clone-local ports only: the settings validator wants absolute URLs, and nothing listens
-# on them in this suite.
-_INFLUX_URL = "http://127.0.0.1:20062"
-_PUBLIC_URL = "http://127.0.0.1:20060"
-
-# Every optional key is cleared before a test sets its own, so a value in the ambient
-# environment cannot change what the settings model accepts.
-_CLEARED_KEYS = (
-    "FLEETVIEW_SMTP_HOST",
-    "FLEETVIEW_SMTP_PORT",
-    "FLEETVIEW_SMTP_STARTTLS",
-    "FLEETVIEW_SMTP_USERNAME",
-    "FLEETVIEW_SMTP_PASSWORD",
-    "FLEETVIEW_SMTP_FROM",
-    "FLEETVIEW_SLACK_WEBHOOK_URL",
-    "FLEETVIEW_CORS_ORIGINS",
-    "FLEETVIEW_LOG_RETENTION_DAYS",
-    "FLEETVIEW_INFLUX_BUCKET_RAW",
-    "FLEETVIEW_INFLUX_BUCKET_5M",
-    "FLEETVIEW_INFLUX_BUCKET_1H",
-)
 
 # The five alert rules the seed run ensures, in name order: the four operator rules the
 # request and plan 0.4.6 state, plus the system-owned rule behind the synthetic
@@ -192,32 +164,12 @@ _EXPECTED_RULES: tuple[tuple[object, ...], ...] = (
 )
 
 
-def _database_url() -> str:
-    """Return the async DSN of the test server, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the CLI integration tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
-
-
-def _with_database(dsn: str, database: str) -> str:
-    """Return ``dsn`` pointed at another database on the same server."""
-    return make_url(dsn).set(database=database).render_as_string(hide_password=False)
-
-
 # ------------------------------------------------------------------------------- harness
 
 
 @dataclass
 class _Database:
-    """The throwaway database one test's CLI runs against."""
+    """The test schema's DSN and the seed volume one test's CLI runs against."""
 
     dsn: str
     seed_dir: Path
@@ -234,26 +186,6 @@ class _Snapshot:
     checks: tuple[tuple[str, str, str, int | None, str | None, int], ...]
     targets: tuple[tuple[str, str, str, str, str, str, str | None], ...]
     log_sources: tuple[tuple[int, str, str, str, str, bool], ...]
-
-
-async def _admin_statement(dsn: str, statement: str) -> None:
-    """Run one database-level statement (CREATE/DROP DATABASE) in autocommit."""
-    engine = create_async_engine(dsn, poolclass=NullPool, isolation_level="AUTOCOMMIT")
-    try:
-        async with engine.connect() as connection:
-            await connection.execute(sa.text(statement))
-    finally:
-        await engine.dispose()
-
-
-async def _create_schema(dsn: str) -> None:
-    """Build the whole ORM metadata into the throwaway database."""
-    engine = create_async_engine(dsn, poolclass=NullPool)
-    try:
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
-    finally:
-        await engine.dispose()
 
 
 async def _snapshot(dsn: str) -> _Snapshot:
@@ -396,48 +328,33 @@ def _restore_logging_state() -> Iterator[None]:
 
 
 @pytest.fixture
-def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Database]:
-    """Create a throwaway database with the full schema and point the CLI's settings at it.
+def database(
+    db_session: AsyncSession,
+    test_database_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[_Database]:
+    """The migrated test schema, a seed volume and the environment the CLI reads.
 
-    The database is created from the maintenance ``postgres`` database, built with
-    ``Base.metadata.create_all`` and dropped with ``FORCE`` afterwards. The settings cache
-    and the shared engine are both reset around the test, so the CLI's first call builds
-    its engine against this database and no other test inherits either state.
+    The schema is the one the Alembic migrations build and ``db_session`` puts it and its
+    truncation in this fixture's closure, so every CLI test starts from empty tables. The
+    CLI loads its own settings from the process environment and opens its own engine, so the
+    keys it depends on are set here: the DSN of that schema, the signing key and token
+    pepper the assertions verify against, and the bootstrap administrator pair the seed
+    creates. The settings cache is cleared on both sides so no test inherits either state.
     """
-    server_dsn = _database_url()
-    database_name = f"fleetview_cli_test_{uuid.uuid4().hex[:12]}"
-    maintenance_dsn = _with_database(server_dsn, "postgres")
-    asyncio.run(_admin_statement(maintenance_dsn, f'CREATE DATABASE "{database_name}"'))
-    test_dsn = _with_database(server_dsn, database_name)
-    asyncio.run(_create_schema(test_dsn))
-
-    for key in _CLEARED_KEYS:
-        monkeypatch.delenv(key, raising=False)
-    for key, value in {
-        "FLEETVIEW_JWT_SECRET": _JWT_SECRET,
-        "FLEETVIEW_AGENT_TOKEN_PEPPER": _PEPPER,
-        "FLEETVIEW_DATABASE_URL": test_dsn,
-        "FLEETVIEW_INFLUX_URL": _INFLUX_URL,
-        "FLEETVIEW_INFLUX_TOKEN": "cli-seed-influx-token",
-        "FLEETVIEW_INFLUX_ORG": "fleetview",
-        "FLEETVIEW_PUBLIC_URL": _PUBLIC_URL,
-        "FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL": _ADMIN_EMAIL,
-        "FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD": _ADMIN_PASSWORD,
-    }.items():
-        monkeypatch.setenv(key, value)
+    del db_session
+    monkeypatch.setenv("FLEETVIEW_DATABASE_URL", test_database_url)
+    monkeypatch.setenv("FLEETVIEW_JWT_SECRET", _JWT_SECRET)
+    monkeypatch.setenv("FLEETVIEW_AGENT_TOKEN_PEPPER", _PEPPER)
+    monkeypatch.setenv("FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL", _ADMIN_EMAIL)
+    monkeypatch.setenv("FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD", _ADMIN_PASSWORD)
     reset_settings_cache()
-    asyncio.run(session_module.dispose_engine())
     try:
-        yield _Database(dsn=test_dsn, seed_dir=tmp_path / "seed")
+        yield _Database(dsn=test_database_url, seed_dir=tmp_path / "seed")
     finally:
-        asyncio.run(session_module.dispose_engine())
         monkeypatch.undo()
         reset_settings_cache()
-        asyncio.run(
-            _admin_statement(
-                maintenance_dsn, f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'
-            )
-        )
 
 
 def _seed(database: _Database) -> int:

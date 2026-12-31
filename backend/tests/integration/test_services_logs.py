@@ -8,48 +8,35 @@ table, the partition drop that leaves every configuration table intact, the live
 tail delivery that follows a real commit and skips a real rollback, and the
 partition gap ``partition_health`` reports until the next insert lands.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` — the one environment key the
-backend reads its database from — and the run is skipped when it is unset, so a
-unit-only run needs no database. Every test works in its own throwaway schema
-holding the whole ORM metadata and the statements migration ``0002`` defines, which
-the fixture installs from the revision module itself; partitions are created and
-enumerated through the product's own statements, and the schema is dropped on the
-way out.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build, so the ``ts_search`` trigger, the partition-name and partition-creation
+helpers and the GIN index are the objects migration ``0002`` installs, and every test starts
+from truncated tables. Because that schema is shared by every module of the run, the day
+partitions in its catalog are emptied before each test, the corpus day is attached through
+the product's ``ensure_log_partition``, and the migrated catalog is put back afterwards.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import os
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from app.db.models import Base, Host, LogEntry, LogSource
+from app.db.models import Host, LogEntry, LogSource
 from app.schemas.common import AppError, ErrorCode
 from app.schemas.logs import LogEntryRead, LogLineIn
 from app.services import logs
 
 pytestmark = pytest.mark.integration
-
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
 
 # The fixture corpus every search assertion is counted against.
 CORPUS_PATH = Path(__file__).resolve().parents[3] / "fixtures" / "log-corpus.ndjson"
@@ -60,54 +47,6 @@ CORPUS_INSTANT = datetime(2026, 5, 4, 12, 0, tzinfo=UTC)
 # records carry it (fixtures/log-corpus.ndjson).
 SEARCH_PHRASE = "payment-gateway"
 SEARCH_PHRASE_HITS = 6
-
-# Migration 0002 owns the trigger function, the trigger and the partition helpers the
-# fixture installs. The revision module is loaded from its own file and its statement
-# constants are run verbatim, in the order `upgrade()` runs them — the name function
-# before the helper that calls it, the trigger function before the trigger — because
-# the service never writes `ts_search` and never creates a partition itself, and a
-# hand-kept copy of this SQL drifts from the migration without any test noticing.
-# Loading the module defines constants and functions only; it runs no DDL.
-MIGRATION_0002_PATH = (
-    Path(__file__).resolve().parents[2] / "alembic" / "versions" / "0002_log_partitions.py"
-)
-
-
-def _load_migration_0002() -> ModuleType:
-    """Return revision ``0002_log_partitions`` loaded from its own file on disk."""
-    spec = importlib.util.spec_from_file_location(
-        "fleetview_0002_log_partitions", MIGRATION_0002_PATH
-    )
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load migration 0002 from {MIGRATION_0002_PATH}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_MIGRATION_0002 = _load_migration_0002()
-
-_MIGRATION_0002_STATEMENTS = (
-    _MIGRATION_0002.LOG_PARTITION_NAME_FUNCTION,
-    _MIGRATION_0002.ENSURE_LOG_PARTITION_FUNCTION,
-    _MIGRATION_0002.TS_SEARCH_FUNCTION,
-    _MIGRATION_0002.TS_SEARCH_TRIGGER,
-)
-
-
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the log store integration tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
 
 
 @dataclass
@@ -127,79 +66,69 @@ def _ensure_partition_statement(day: date) -> sa.TextClause:
     """Return the product's own statement that creates ``day``'s day partition.
 
     ``logs._ENSURE_PARTITION_SQL`` is the statement ``logs.ensure_partition`` runs, so
-    the fixture and the tests that add a day call migration 0002's
-    ``ensure_log_partition`` — the one place that names a partition and places it in the
-    parent's own schema — instead of repeating that DDL here.
+    the tests that add a day call migration 0002's ``ensure_log_partition`` — the one
+    place that names a partition and places it in the parent's own schema — instead of
+    repeating that DDL here.
     """
     return sa.text(logs._ENSURE_PARTITION_SQL).bindparams(
         sa.bindparam("day", value=day, type_=sa.Date)
     )
 
 
-async def _seed_source(session: AsyncSession, host_name: str) -> tuple[str, int]:
-    """Insert one host and one enabled log source, and return their identifiers."""
-    host_id = str(
-        (
-            await session.execute(sa.insert(Host).values(name=host_name).returning(Host.id))
-        ).scalar_one()
-    )
-    source_id = int(
-        (
-            await session.execute(
-                sa.insert(LogSource)
-                .values(
-                    host_id=host_id,
-                    name="app",
-                    path="/var/log/fleetview/app.log",
-                    allowed_root="/var/log/fleetview",
-                )
-                .returning(LogSource.id)
-            )
-        ).scalar_one()
-    )
-    return host_id, source_id
+@pytest.fixture
+async def _daily_partitions(db_session: AsyncSession) -> AsyncIterator[None]:
+    """Start each test with only the corpus day attached, and restore the migrated catalog.
+
+    The shared schema already carries the day partition the migration created for the
+    current date, and a case that asserts the exact catalog a store or a drop leaves behind
+    needs a known starting set. Every partition present on entry is dropped before the test
+    runs, the corpus day is attached through production's ``ensure_log_partition``, and on
+    the way out the catalog is returned to what the migrations and the earlier modules of
+    the run left.
+    """
+    migrated = list(await logs.partition_names(db_session))
+    for name in migrated:
+        await db_session.execute(sa.text(f'DROP TABLE IF EXISTS "{name}"'))
+    await db_session.commit()
+    await logs.ensure_partition(db_session, CORPUS_DAY)
+    await db_session.commit()
+    try:
+        yield
+    finally:
+        await db_session.rollback()
+        attached = set(await logs.partition_names(db_session))
+        for name in attached - set(migrated):
+            await db_session.execute(sa.text(f'DROP TABLE IF EXISTS "{name}"'))
+        for name in migrated:
+            if name not in attached:
+                day = datetime.strptime(name.removeprefix("log_entries_"), "%Y%m%d").date()
+                await logs.ensure_partition(db_session, day)
+        await db_session.commit()
 
 
 @pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema holding the metadata, migration 0002 and a day."""
-    dsn = _database_url()
-    schema_name = f"logs_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-                for statement in _MIGRATION_0002_STATEMENTS:
-                    await connection.execute(sa.text(statement))
-                await connection.execute(_ensure_partition_statement(CORPUS_DAY))
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                host_id, source_id = await _seed_source(session, "web-1")
-                other_host_id, other_source_id = await _seed_source(session, "web-2")
-                await session.commit()
-                yield _Database(
-                    session=session,
-                    engine=engine,
-                    schema_name=schema_name,
-                    host_id=host_id,
-                    source_id=source_id,
-                    other_host_id=other_host_id,
-                    other_source_id=other_source_id,
-                )
-        finally:
-            await engine.dispose()
-    finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
+async def database(
+    _daily_partitions: None,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    make_host: Callable[..., Any],
+    make_log_source: Callable[..., Any],
+) -> _Database:
+    """The shared session and engine over the migrated schema, with two hosts and their sources."""
+    host, _token = await make_host(name="web-1")
+    source = await make_log_source(host)
+    other_host, _other_token = await make_host(name="web-2")
+    other_source = await make_log_source(other_host)
+    schema_name = str(await db_session.scalar(sa.text("SELECT current_schema()")))
+    return _Database(
+        session=db_session,
+        engine=db_engine,
+        schema_name=schema_name,
+        host_id=str(host.id),
+        source_id=int(source.id),
+        other_host_id=str(other_host.id),
+        other_source_id=int(other_source.id),
+    )
 
 
 @pytest.fixture(autouse=True)

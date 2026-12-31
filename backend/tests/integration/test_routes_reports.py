@@ -22,100 +22,45 @@ The seeded scenario (all instants fixed, never the wall clock):
 * A failed deploy and a failed rollback inside the window, plus a succeeded deploy and a
   failed deploy dated exactly at the window end, neither of which may appear.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset, so
-a unit-only run needs no database. Every test works in its own throwaway schema holding the
-whole ORM metadata, dropped on the way out. No InfluxDB is reached: an autouse fixture
-replaces ``app.influx.client.get_influx`` with a fake store whose records or failure the
-test chooses, which is also how the reconciliation figure and its ``null`` on an outage are
-exercised.
-
-The harness follows ``tests/integration/test_routes_services.py``: a small FastAPI
-application carrying the router under ``/api/v1``, the project's ``AppError`` handler and
-its request-validation handler rendered as the uniform envelope, ``get_session`` overridden
-with the test's session, access tokens minted with the real ``create_access_token`` against
-a stubbed signing key (and stubbed bucket names for ``availability_query``), and requests
-issued through ``httpx.ASGITransport``.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build and it is truncated around every test, the request goes through the real
+application with a viewer's bearer header, and the InfluxDB boundary is conftest's
+``fake_influx`` — which is how the reconciliation figure and its ``null`` on an outage are
+exercised without a real store.
 """
 
 from __future__ import annotations
 
-import os
-import uuid
-from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 
 import httpx
 import pytest
-import sqlalchemy as sa
-from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
-import app.settings as settings_module
-from app.api import routes_reports
 from app.db.models import (
     AlertEvent,
     AlertInstance,
     AlertRule,
-    Base,
     Deployment,
     DeploymentTarget,
     Host,
     HostStatusEvent,
-    User,
 )
-from app.db.session import get_session
-from app.influx import client as influx_client
-from app.main import handle_validation_error
 from app.schemas.common import AppError, ErrorCode
-from app.security import jwt as jwt_module
-from app.security.jwt import create_access_token
+from tests.conftest import FakeInflux
 
 pytestmark = pytest.mark.integration
-
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
 
 # One hour wide, so a full availability row reads 3600 seconds.
 START = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 STOP = START + timedelta(hours=1)
-
-# Assembled at run time so no credential-shaped literal sits in this file; this is a test
-# signing key, never a deployed secret.
-SECRET = "integration-reports" + "-secret" * 8
-
-# The bucket names ``availability_query`` renders from, never read from the environment.
-BUCKETS = {"raw": "fleetview_raw", "5m": "fleetview_5m", "1h": "fleetview_1h"}
 
 # A host id in the canonical 26-character ULID shape that names no row in the test schema.
 UNKNOWN_HOST_ID = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
 
 # The value seeded on the firing alert events: it must never appear in a timeline summary.
 CANARY_VALUE = 123.5
-
-
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the reports route tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
 
 
 def _iso(moment: datetime) -> str:
@@ -128,9 +73,6 @@ class _Seeded:
     """The session and the ids of the rows one test works with."""
 
     session: AsyncSession
-    factory: async_sessionmaker[AsyncSession]
-    engine: AsyncEngine
-    user_id: int
     web1_id: str
     web2_id: str
     instance1_id: int
@@ -138,103 +80,34 @@ class _Seeded:
     instance3_id: int
 
 
-class _FakeInfluxStore:
-    """A store double answering the report's one grouped reconciliation query.
+@pytest.fixture
+def influx_store(fake_influx: FakeInflux, monkeypatch: pytest.MonkeyPatch) -> FakeInflux:
+    """The shared Influx fake, with its probe counted so a report's one ping is assertable."""
+    original_ping = fake_influx.ping
+    pings = 0
 
-    ``records`` maps a host id to the records the grouped query returns for it, each
-    carrying its host id in the ``host_id`` column as InfluxDB's grouping returns it, and a
-    query answers every host whose id rides in its filter set. ``failure``, when set, is
-    raised by the query, which is how the ``storage_unavailable`` path is exercised;
-    ``answering`` is what ``ping`` reports, which is how the path where the store does not
-    answer its probe at all is exercised.
-    """
+    async def _ping() -> bool:
+        nonlocal pings
+        pings += 1
+        fake_influx.pings = pings  # type: ignore[attr-defined]
+        return await original_ping()
 
-    def __init__(self) -> None:
-        self.records: dict[str, list[object]] = {}
-        self.failure: BaseException | None = None
-        self.answering = True
-        self.pings = 0
-        self.queries: list[str] = []
-
-    async def ping(self) -> bool:
-        self.pings += 1
-        return self.answering
-
-    async def query(self, flux: str) -> list[object]:
-        self.queries.append(flux)
-        if self.failure is not None:
-            raise self.failure
-        return [
-            record
-            for host_id, records in self.records.items()
-            if f'"{host_id}"' in flux
-            for record in records
-        ]
-
-
-@pytest.fixture(autouse=True)
-def _process_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bind the configuration the token helpers and Flux builders read to a stub.
-
-    ``app.security.jwt`` binds ``get_settings`` at import, so it is patched on that module
-    too; ``app.influx.queries.bucket_for`` imports the provider inside its own body, so the
-    patch on ``app.settings`` takes effect at the call.
-    """
-    stub = SimpleNamespace(jwt_secret=SECRET, influx_buckets=BUCKETS)
-    monkeypatch.setattr(settings_module, "get_settings", lambda: stub)
-    monkeypatch.setattr(jwt_module, "get_settings", lambda: stub)
-
-
-@pytest.fixture(autouse=True)
-def influx_store(monkeypatch: pytest.MonkeyPatch) -> _FakeInfluxStore:
-    """Replace ``app.influx.client.get_influx`` so no test reaches a real InfluxDB."""
-    fake = _FakeInfluxStore()
-    monkeypatch.setattr(influx_client, "get_influx", lambda: fake)
-    return fake
+    fake_influx.pings = 0  # type: ignore[attr-defined]
+    monkeypatch.setattr(fake_influx, "ping", _ping)
+    return fake_influx
 
 
 @pytest.fixture
-async def seeded() -> AsyncIterator[_Seeded]:
-    """Yield the seeded scenario in a private schema holding the whole ORM metadata."""
-    dsn = _database_url()
-    schema_name = f"routes_reports_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                yield await _seed(session, factory, engine)
-        finally:
-            await engine.dispose()
-    finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
+async def seeded(db_session: AsyncSession) -> _Seeded:
+    """Seed the fixed scenario in the shared migrated schema and return the ids it names."""
+    return await _seed(db_session)
 
 
-async def _seed(
-    session: AsyncSession,
-    factory: async_sessionmaker[AsyncSession],
-    engine: AsyncEngine,
-) -> _Seeded:
+async def _seed(session: AsyncSession) -> _Seeded:
     """Insert the fixed scenario and return the ids the assertions name."""
-    viewer = User(
-        email="viewer@fleetview.test",
-        password_hash="not-a-password-digest",
-        role="viewer",
-    )
     web1 = Host(name="web-1", registered_at=START - timedelta(days=30), status="up")
     web2 = Host(name="web-2", registered_at=START + timedelta(minutes=10), status="down")
-    session.add_all([viewer, web1, web2])
+    session.add_all([web1, web2])
     await session.flush()
 
     cpu_rule = AlertRule(
@@ -423,55 +296,12 @@ async def _seed(
     await session.commit()
     return _Seeded(
         session=session,
-        factory=factory,
-        engine=engine,
-        user_id=viewer.id,
         web1_id=web1.id,
         web2_id=web2.id,
         instance1_id=instance1.id,
         instance2_id=instance2.id,
         instance3_id=instance3.id,
     )
-
-
-# --------------------------------------------------------------------------- harness
-
-
-async def _app_error_response(_request: Request, error: AppError) -> JSONResponse:
-    """Render an ``AppError`` as the uniform envelope at its status code, as ``app.main`` does."""
-    return JSONResponse(
-        status_code=error.status_code,
-        content=error.envelope().model_dump(mode="json"),
-    )
-
-
-def _build_app(session: AsyncSession) -> FastAPI:
-    """Build a FastAPI app carrying the router, both error handlers and the session override."""
-    app = FastAPI()
-    app.include_router(routes_reports.router, prefix="/api/v1")
-    app.add_exception_handler(AppError, _app_error_response)
-    app.add_exception_handler(RequestValidationError, handle_validation_error)  # type: ignore[arg-type]
-    app.dependency_overrides[get_session] = lambda: session
-    return app
-
-
-async def _get(
-    app: FastAPI,
-    path: str,
-    *,
-    params: dict[str, str] | list[tuple[str, str]] | None = None,
-    headers: dict[str, str] | None = None,
-) -> httpx.Response:
-    """Issue one ``GET`` against the test app over ASGI, opening no socket."""
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.get(path, params=params, headers=headers)
-
-
-def _bearer(seeded: _Seeded) -> dict[str, str]:
-    """Return the ``Authorization`` header carrying a live viewer access token."""
-    token, _expires_in = create_access_token(user_id=seeded.user_id, role="viewer")
-    return {"Authorization": f"Bearer {token}"}
 
 
 def _params(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -486,15 +316,15 @@ def _params(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 async def test_report_returns_the_seeded_numbers_timeline_and_window(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
     seeded: _Seeded,
 ) -> None:
-    app = _build_app(seeded.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params=_params({"target": "80"}),
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -596,7 +426,11 @@ async def test_report_returns_the_seeded_numbers_timeline_and_window(
     assert all("123.5" not in row["summary"] for row in incidents)
 
 
-async def test_a_pending_instance_is_not_counted_as_an_incident(seeded: _Seeded) -> None:
+async def test_a_pending_instance_is_not_counted_as_an_incident(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
     """Only fired instances count: a pending or never-fired resolved row adds nothing.
 
     A ``pending`` instance is opened on breach 1 under the rule's ``consecutive_breaches``
@@ -686,13 +520,10 @@ async def test_a_pending_instance_is_not_counted_as_an_incident(seeded: _Seeded)
     )
     await seeded.session.commit()
 
-    app = _build_app(seeded.session)
-
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params=_params(),
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -708,14 +539,16 @@ async def test_a_pending_instance_is_not_counted_as_an_incident(seeded: _Seeded)
     assert body["fleet"]["incident_downtime_seconds"] == pytest.approx(8100.0)
 
 
-async def test_relative_look_back_is_echoed_as_concrete_timestamps(seeded: _Seeded) -> None:
-    app = _build_app(seeded.session)
+async def test_relative_look_back_is_echoed_as_concrete_timestamps(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params={"from": "-7d"},
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -727,13 +560,16 @@ async def test_relative_look_back_is_echoed_as_concrete_timestamps(seeded: _Seed
     assert [row["host_name"] for row in body["per_host"]] == ["web-1", "web-2"]
 
 
-async def test_a_bare_request_reports_the_last_seven_days(seeded: _Seeded) -> None:
+async def test_a_bare_request_reports_the_last_seven_days(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
     # A report naming neither end covers a week, not the six-hour width a chart read
     # defaults to, and the response echoes the instants it resolved the window to.
-    app = _build_app(seeded.session)
 
     before = datetime.now(tz=UTC)
-    response = await _get(app, "/api/v1/reports/sla", headers=_bearer(seeded))
+    response = await client.get("/api/v1/reports/sla", headers=viewer_headers)
     after = datetime.now(tz=UTC)
 
     assert response.status_code == 200
@@ -745,17 +581,19 @@ async def test_a_bare_request_reports_the_last_seven_days(seeded: _Seeded) -> No
     assert [row["host_name"] for row in body["per_host"]] == ["web-1", "web-2"]
 
 
-async def test_a_named_window_end_keeps_the_shared_six_hour_width(seeded: _Seeded) -> None:
+async def test_a_named_window_end_keeps_the_shared_six_hour_width(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
     # Only a bare request takes the report default; naming an end leaves the window to
     # parse_window, whose width anchored at a named end is the six hours it gives every
     # other ranged read.
-    app = _build_app(seeded.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params={"to": _iso(STOP)},
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -767,40 +605,36 @@ async def test_a_named_window_end_keeps_the_shared_six_hour_width(seeded: _Seede
 
 
 async def test_repeated_host_ids_select_a_subset_and_a_blank_one_selects_all(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
     seeded: _Seeded,
 ) -> None:
-    app = _build_app(seeded.session)
-    headers = _bearer(seeded)
-
-    one = await _get(
-        app,
+    one = await client.get(
         "/api/v1/reports/sla",
         params=[*_params().items(), ("host_ids", seeded.web1_id)],
-        headers=headers,
+        headers=viewer_headers,
     )
     assert one.status_code == 200
     assert [row["host_name"] for row in one.json()["per_host"]] == ["web-1"]
     assert one.json()["fleet"]["host_count"] == 1
 
-    both = await _get(
-        app,
+    both = await client.get(
         "/api/v1/reports/sla",
         params=[
             *_params().items(),
             ("host_ids", seeded.web2_id),
             ("host_ids", seeded.web1_id),
         ],
-        headers=headers,
+        headers=viewer_headers,
     )
     assert both.status_code == 200
     # Host rows follow the name ordering whatever order the query keys arrived in.
     assert [row["host_name"] for row in both.json()["per_host"]] == ["web-1", "web-2"]
 
-    blank = await _get(
-        app,
+    blank = await client.get(
         "/api/v1/reports/sla",
         params=_params({"host_ids": "   "}),
-        headers=headers,
+        headers=viewer_headers,
     )
     assert blank.status_code == 200
     assert [row["host_name"] for row in blank.json()["per_host"]] == ["web-1", "web-2"]
@@ -809,23 +643,27 @@ async def test_repeated_host_ids_select_a_subset_and_a_blank_one_selects_all(
 # --------------------------------------------------------------------------- errors
 
 
-async def test_missing_bearer_token_is_unauthorized(seeded: _Seeded) -> None:
-    app = _build_app(seeded.session)
+async def test_missing_bearer_token_is_unauthorized(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+) -> None:
 
-    response = await _get(app, "/api/v1/reports/sla", params=_params())
+    response = await client.get("/api/v1/reports/sla", params=_params())
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthorized"
 
 
-async def test_malformed_host_ids_is_invalid_host_id(seeded: _Seeded) -> None:
-    app = _build_app(seeded.session)
+async def test_malformed_host_ids_is_invalid_host_id(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params=_params({"host_ids": "not-a-ulid"}),
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 422
@@ -835,14 +673,16 @@ async def test_malformed_host_ids_is_invalid_host_id(seeded: _Seeded) -> None:
     assert "not-a-ulid" not in error["message"]
 
 
-async def test_unknown_host_id_is_not_found(seeded: _Seeded) -> None:
-    app = _build_app(seeded.session)
+async def test_unknown_host_id_is_not_found(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params=_params({"host_ids": UNKNOWN_HOST_ID}),
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 404
@@ -851,14 +691,16 @@ async def test_unknown_host_id_is_not_found(seeded: _Seeded) -> None:
     assert error["details"] == {"host_ids": [UNKNOWN_HOST_ID]}
 
 
-async def test_inverted_window_is_invalid_range(seeded: _Seeded) -> None:
-    app = _build_app(seeded.session)
+async def test_inverted_window_is_invalid_range(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params={"from": _iso(STOP), "to": _iso(START)},
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 422
@@ -867,14 +709,16 @@ async def test_inverted_window_is_invalid_range(seeded: _Seeded) -> None:
     assert "ends before it starts" in error["message"]
 
 
-async def test_look_back_beyond_the_store_retention_is_invalid_range(seeded: _Seeded) -> None:
-    app = _build_app(seeded.session)
+async def test_look_back_beyond_the_store_retention_is_invalid_range(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params={"from": "-800d"},
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 422
@@ -882,15 +726,15 @@ async def test_look_back_beyond_the_store_retention_is_invalid_range(seeded: _Se
 
 
 async def test_window_wider_than_the_interval_retention_is_invalid_range(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
     seeded: _Seeded,
 ) -> None:
-    app = _build_app(seeded.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params={"from": _iso(STOP - timedelta(days=401)), "to": _iso(STOP)},
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 422
@@ -900,14 +744,16 @@ async def test_window_wider_than_the_interval_retention_is_invalid_range(
     assert error["details"] == {"max_days": 400}
 
 
-async def test_target_above_the_bound_is_a_validation_error_envelope(seeded: _Seeded) -> None:
-    app = _build_app(seeded.session)
+async def test_target_above_the_bound_is_a_validation_error_envelope(
+    seeded: _Seeded,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params=_params({"target": "101"}),
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 422
@@ -920,20 +766,24 @@ async def test_target_above_the_bound_is_a_validation_error_envelope(seeded: _Se
 
 
 async def test_unavailable_store_leaves_the_reconciliation_null(
-    seeded: _Seeded, influx_store: _FakeInfluxStore
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+    seeded: _Seeded,
+    influx_store: FakeInflux,
 ) -> None:
-    influx_store.failure = AppError(
-        code=ErrorCode.storage_unavailable,
-        message="time-series store unavailable while querying: connection refused",
-        status_code=503,
+    influx_store.queue_error(
+        "",
+        AppError(
+            code=ErrorCode.storage_unavailable,
+            message="time-series store unavailable while querying: connection refused",
+            status_code=503,
+        ),
     )
-    app = _build_app(seeded.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params=_params(),
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -947,17 +797,18 @@ async def test_unavailable_store_leaves_the_reconciliation_null(
 
 
 async def test_store_that_does_not_answer_its_ping_is_never_queried(
-    seeded: _Seeded, influx_store: _FakeInfluxStore
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+    seeded: _Seeded,
+    influx_store: FakeInflux,
 ) -> None:
     """One failed probe answers for the whole report instead of one timeout per host."""
-    influx_store.answering = False
-    app = _build_app(seeded.session)
+    influx_store.healthy = False
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params=_params(),
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -971,20 +822,24 @@ async def test_store_that_does_not_answer_its_ping_is_never_queried(
 
 
 async def test_store_count_records_become_the_reconciled_sample_count(
-    seeded: _Seeded, influx_store: _FakeInfluxStore
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+    seeded: _Seeded,
+    influx_store: FakeInflux,
 ) -> None:
-    influx_store.records[seeded.web1_id] = [
-        {"host_id": seeded.web1_id, "_value": 2.0},
-        {"host_id": seeded.web1_id, "_value": 3.0},
-    ]
-    influx_store.records[seeded.web2_id] = [{"host_id": seeded.web2_id, "_value": 4.0}]
-    app = _build_app(seeded.session)
+    influx_store.queue_response(
+        "",
+        [
+            {"host_id": seeded.web1_id, "_value": 2.0},
+            {"host_id": seeded.web1_id, "_value": 3.0},
+            {"host_id": seeded.web2_id, "_value": 4.0},
+        ],
+    )
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/reports/sla",
         params=_params(),
-        headers=_bearer(seeded),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200

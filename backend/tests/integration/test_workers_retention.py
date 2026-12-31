@@ -7,17 +7,17 @@ a failing table leaves the others pruned, the ``job_runs`` upsert that makes a s
 in the same hour a refresh rather than a unique-constraint error, and the whole-partition
 drop delegated to ``app.services.logs``.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` — the one environment key the backend
-reads its database from — and the run is skipped when it is unset, so a unit-only run
-needs no database. Every test works in its own throwaway schema holding the whole ORM
-metadata and one day partition, and the schema is dropped on the way out.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build, with the ``log_entries`` partition helper migration ``0002`` installs, and
+every test starts from truncated tables. Because that schema is shared by every module of
+the run, the day partitions in its catalog are emptied before each test, the day the cases
+work in is attached through production's ``ensure_log_partition``, the migrated catalog is
+put back afterwards, and the refusal triggers a case installs are dropped on the way out.
 """
 
 from __future__ import annotations
 
-import os
-import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -26,13 +26,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.db.models import (
     AlertEvent,
@@ -40,7 +34,6 @@ from app.db.models import (
     AlertRule,
     AlertRuleOverride,
     AlertRuleState,
-    Base,
     Deployment,
     DeploymentTarget,
     Host,
@@ -60,14 +53,11 @@ from app.db.models import (
     User,
 )
 from app.services import deployments as deployments_service
-from app.settings import reset_settings_cache
+from app.services import logs
 from app.workers import retention
 from app.workers.retention import BATCH_SIZE, enforce, run
 
 pytestmark = pytest.mark.integration
-
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
 
 # The instant every window is measured from, and the day partition the fixture attaches.
 NOW = datetime(2026, 5, 4, 12, 0, tzinfo=UTC)
@@ -76,6 +66,15 @@ TODAY = date(2026, 5, 4)
 # A day old enough to fall outside the default 14-day log window (cutoff 2026-04-20).
 OLD_LOG_DAY = date(2026, 4, 1)
 
+# Every database object a case installs to make one prune fail, dropped again afterwards so
+# the shared schema keeps no trigger of a finished test.
+_DROPPED_TEST_OBJECTS = (
+    "DROP TRIGGER IF EXISTS refuse_delete_job_runs ON job_runs",
+    "DROP FUNCTION IF EXISTS refuse_delete()",
+    "DROP TRIGGER IF EXISTS refuse_retention_alert_events_row ON job_runs",
+    "DROP FUNCTION IF EXISTS refuse_retention_progress_row()",
+)
+
 # One day past each window's cutoff, for the rows a run must delete.
 _PAST_400 = timedelta(days=401)
 _PAST_180 = timedelta(days=181)
@@ -83,31 +82,6 @@ _PAST_30 = timedelta(days=31)
 _INSIDE_400 = timedelta(days=399)
 _INSIDE_180 = timedelta(days=179)
 _INSIDE_30 = timedelta(days=29)
-
-
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the retention integration tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
-
-
-def _partition_sql(day: date) -> str:
-    """Return the SQL that attaches ``day``'s partition, named as migration 0002 names it."""
-    start = datetime(day.year, day.month, day.day, tzinfo=UTC)
-    end = start + timedelta(days=1)
-    return (
-        f"CREATE TABLE log_entries_{day:%Y%m%d} PARTITION OF log_entries "
-        f"FOR VALUES FROM ('{start.isoformat()}') TO ('{end.isoformat()}')"
-    )
 
 
 @dataclass
@@ -129,100 +103,94 @@ async def _insert(session: AsyncSession, model: type[Any], **values: Any) -> int
 
 
 @pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema holding the metadata, one host and one partition."""
-    dsn = _database_url()
-    schema_name = f"retention_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
+async def _retention_partitions(db_session: AsyncSession) -> AsyncIterator[None]:
+    """Start each test with only the working day attached, and restore the migrated catalog.
+
+    The shared schema already carries the day partition the migration created for the
+    current date; a case that asserts the exact catalog a retention run leaves behind needs
+    a known starting set. Every partition present on entry is dropped before the test runs,
+    ``TODAY`` is attached through production's ``ensure_log_partition``, and on the way out
+    the catalog is returned to what the migrations and the earlier modules of the run left.
+    """
+    migrated = list(await logs.partition_names(db_session))
+    for name in migrated:
+        await db_session.execute(sa.text(f'DROP TABLE IF EXISTS "{name}"'))
+    await db_session.commit()
+    await logs.ensure_partition(db_session, TODAY)
+    await db_session.commit()
     try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-                await connection.execute(sa.text(_partition_sql(TODAY)))
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                host_id = str(
-                    (
-                        await session.execute(
-                            sa.insert(Host).values(name="web-1").returning(Host.id)
-                        )
-                    ).scalar_one()
-                )
-                user_id = await _insert(
-                    session,
-                    User,
-                    email="ops@example.com",
-                    password_hash="$argon2id$fixture",
-                    role="admin",
-                )
-                rule_id = await _insert(
-                    session,
-                    AlertRule,
-                    name="cpu-high",
-                    metric="cpu.usage_total",
-                    comparison="gt",
-                    threshold=90,
-                    unit="percent",
-                    severity="critical",
-                )
-                target_id = await _insert(
-                    session,
-                    DeploymentTarget,
-                    host_id=host_id,
-                    repo_path="/srv/app",
-                    remote="origin",
-                    branch="main",
-                    service_kind="systemd",
-                    service_name="app",
-                )
-                await session.commit()
-                yield _Database(
-                    session=session,
-                    engine=engine,
-                    host_id=host_id,
-                    user_id=user_id,
-                    rule_id=rule_id,
-                    target_id=target_id,
-                )
-        finally:
-            await engine.dispose()
+        yield
     finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
+        await db_session.rollback()
+        attached = set(await logs.partition_names(db_session))
+        for name in attached - set(migrated):
+            await db_session.execute(sa.text(f'DROP TABLE IF EXISTS "{name}"'))
+        for name in migrated:
+            if name not in attached:
+                day = datetime.strptime(name.removeprefix("log_entries_"), "%Y%m%d").date()
+                await logs.ensure_partition(db_session, day)
+        await db_session.commit()
 
 
 @pytest.fixture(autouse=True)
-def _configured_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Give the worker a complete configuration so ``logs.drop_expired`` can read its window.
+async def _dropped_test_objects(db_session: AsyncSession) -> AsyncIterator[None]:
+    """Drop the refusal triggers and functions a case installs on ``job_runs``."""
+    try:
+        yield
+    finally:
+        await db_session.rollback()
+        for statement in _DROPPED_TEST_OBJECTS:
+            await db_session.execute(sa.text(statement))
+        await db_session.commit()
 
-    The log window of plan 0.4.7 is a setting, so the tick delegates with no explicit
-    number: the settings object must be loadable from the environment for any test that
-    runs the whole tick. The cache is cleared on both sides so no other test inherits
-    this module's values.
+
+@pytest.fixture
+async def database(
+    _retention_partitions: None,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    make_user: Callable[..., Any],
+) -> _Database:
+    """The shared session and engine over the migrated schema with the rows the windows keep.
+
+    The host is inserted bare, without ``make_host``'s one-time agent token: the cases seed
+    their own ``host_tokens`` row to prove that table is never pruned.
     """
-    values = {
-        "FLEETVIEW_JWT_SECRET": "retention-" + "jwt-" + "x" * 32,
-        "FLEETVIEW_AGENT_TOKEN_PEPPER": "retention-" + "pepper-" + "x" * 32,
-        "FLEETVIEW_DATABASE_URL": _database_url(),
-        "FLEETVIEW_INFLUX_URL": "http://127.0.0.1:20152",
-        "FLEETVIEW_INFLUX_TOKEN": "retention-influx-token",
-        "FLEETVIEW_INFLUX_ORG": "fleetview",
-        "FLEETVIEW_PUBLIC_URL": "http://127.0.0.1:20150",
-    }
-    for key, value in values.items():
-        monkeypatch.setenv(key, value)
-    reset_settings_cache()
-    yield
-    monkeypatch.undo()
-    reset_settings_cache()
+    host_id = str(
+        (
+            await db_session.execute(sa.insert(Host).values(name="web-1").returning(Host.id))
+        ).scalar_one()
+    )
+    user = await make_user("admin", email="ops@example.test")
+    rule_id = await _insert(
+        db_session,
+        AlertRule,
+        name="cpu-high",
+        metric="cpu.usage_total",
+        comparison="gt",
+        threshold=90,
+        unit="percent",
+        severity="critical",
+    )
+    target_id = await _insert(
+        db_session,
+        DeploymentTarget,
+        host_id=host_id,
+        repo_path="/srv/app",
+        remote="origin",
+        branch="main",
+        service_kind="systemd",
+        service_name="app",
+    )
+    await db_session.commit()
+    return _Database(
+        session=db_session,
+        engine=db_engine,
+        host_id=host_id,
+        user_id=int(user.id),
+        rule_id=rule_id,
+        target_id=target_id,
+    )
 
 
 async def _count(session: AsyncSession, model: type[Any]) -> int:
@@ -972,7 +940,7 @@ async def test_an_expired_log_partition_is_dropped_whole_and_sources_survive(
 ) -> None:
     """The log window is enforced by dropping a day, delegated to the logs service."""
     session = database.session
-    await session.execute(sa.text(_partition_sql(OLD_LOG_DAY)))
+    await logs.ensure_partition(session, OLD_LOG_DAY)
     source_id = await _insert(
         session,
         LogSource,

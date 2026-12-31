@@ -7,27 +7,23 @@ and a declaratively partitioned table whose day partition can be dropped while e
 configuration table stays untouched. None of that can be observed against SQLite or a
 mock, so the suite runs against a real PostgreSQL 17.12 instance.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` — the one environment key the backend
-reads its database from — and the run is skipped when it is unset, so a unit-only run
-needs no database. Every test creates a throwaway schema, builds the whole metadata into
-it and drops the schema afterwards: the tables created here are the ones from
-``Base.metadata``, so a schema change in ``models.py`` is exercised immediately and no
-test sees another test's rows.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build, every test starts from truncated tables, and the partition helper, the
+partial indexes and the trigger these cases assert are the ones production has. Only the
+throwaway 2026-03-01 day partition a case attaches is created and dropped here, through
+production's own ``ensure_log_partition``.
 """
 
 from __future__ import annotations
 
-import os
 import re
-import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import DBAPIError, IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
     AlertEvent,
@@ -54,60 +50,40 @@ from app.db.models import (
 
 pytestmark = pytest.mark.integration
 
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
-
 # The Crockford base32 alphabet a ULID is written in (app.schemas.common.new_ulid).
 ULID_PATTERN = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 
-
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the model-constraint tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
+# The throwaway day the partition cases attach and drop, in the spelling production's
+# ``log_partition_name`` gives a day partition: ``log_entries_`` plus the UTC day in YYYYMMDD.
+DAY_PARTITION = "log_entries_20260301"
 
 
 @pytest.fixture
-async def db() -> AsyncIterator[AsyncSession]:
-    """Yield a session bound to a private schema holding the whole ORM metadata.
+def db(db_session: AsyncSession) -> AsyncSession:
+    """The shared session over the schema the Alembic migrations build.
 
-    Every connection of the session opens with ``search_path`` set to the throwaway
-    schema, so ``create_all`` lands there, the day partitions created by a test belong to
-    the same schema, and no other database user sees any of it. The schema is dropped
-    with ``CASCADE`` on the way out, whatever the test did to it.
+    ``db_session`` is ``tests/conftest.py``'s fixture: the tables, constraints, indexes,
+    partition helper and trigger under test are the ones the migrations created, every test
+    starts from truncated tables, and the session's transaction is the boundary the
+    savepoints below nest in.
     """
-    dsn = _database_url()
-    schema_name = f"models_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
+    return db_session
+
+
+@pytest.fixture(autouse=True)
+async def _dropped_day_partition(db_session: AsyncSession) -> AsyncIterator[None]:
+    """Leave the shared schema without the throwaway 2026-03-01 day partition.
+
+    The migrated schema belongs to every module of the run, so a partition a case attached
+    is dropped on the way out whatever the test did to it: the parent table and the day
+    partition the migration created stay exactly as the migrations left them.
+    """
     try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                yield session
-        finally:
-            await engine.dispose()
+        yield
     finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
+        await db_session.rollback()
+        await db_session.execute(sa.text(f"DROP TABLE IF EXISTS {DAY_PARTITION}"))
+        await db_session.commit()
 
 
 async def _accepted(session: AsyncSession, statement: sa.Executable) -> sa.Result[sa.Any]:
@@ -194,13 +170,8 @@ async def _deployment_target(session: AsyncSession, host_id: str) -> int:
 
 
 async def _add_day_partition(session: AsyncSession) -> None:
-    """Attach the 2026-03-01 day partition to the partitioned log_entries table."""
-    await session.execute(
-        sa.text(
-            "CREATE TABLE log_entries_2026_03_01 PARTITION OF log_entries "
-            "FOR VALUES FROM ('2026-03-01 00:00:00+00') TO ('2026-03-02 00:00:00+00')"
-        )
-    )
+    """Attach the 2026-03-01 day partition through production's own helper."""
+    await session.execute(sa.text("SELECT ensure_log_partition(DATE '2026-03-01')"))
 
 
 async def test_services_null_unit_is_unique_per_host_and_signature(db: AsyncSession) -> None:
@@ -622,14 +593,12 @@ async def test_dropping_a_log_entries_day_partition_leaves_configuration_intact(
     )
     assert await _count(db, LogEntry) == 1
 
-    await db.execute(sa.text("DROP TABLE log_entries_2026_03_01"))
+    await db.execute(sa.text("DROP TABLE log_entries_20260301"))
 
     # The day's lines are gone and the parent partitioned table remains for the next day.
     assert await _count(db, LogEntry) == 0
     assert (await db.scalar(sa.text("SELECT to_regclass('log_entries') IS NOT NULL"))) is True
-    assert (
-        await db.scalar(sa.text("SELECT to_regclass('log_entries_2026_03_01') IS NULL"))
-    ) is True
+    assert (await db.scalar(sa.text("SELECT to_regclass('log_entries_20260301') IS NULL"))) is True
 
     # Every configuration table keeps its rows: hosts, rules, log sources and deploy targets.
     assert await _count(db, Host) == 1

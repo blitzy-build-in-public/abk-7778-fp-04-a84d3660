@@ -1,497 +1,163 @@
-"""Integration tests for ``app.api.routes_deployments`` against a real PostgreSQL 17 instance.
+"""Integration tests for ``app.api.routes_deployments`` over the shared fixture layer.
 
-What is asserted here is the wire contract of the six deployment routes plan 0.7.3
-publishes: the two target routes, the history list with its four filters, the deploy and
-rollback writes, and the progress socket's registration. The rows behind those answers are
-written and read through a real database because the service the router delegates to —
+What is asserted here is the route-level edge contract of the six deployment routes plan
+0.7.3 publishes: the two target routes, the history list with its four filters, the deploy
+and rollback writes, and the progress socket's registration. The rows behind those answers
+are written and read through a real database because the service the router delegates to —
 ``app.services.deployments`` — commits its deployment row, its audit row and its
 ``job_runs`` idempotency key inside the request's own transaction, so a fake session could
 not tell an idempotent retry from a second row.
 
+**The shared deployment wire contract lives in ``tests/integration/test_deployments.py``.**
+That module asserts the six routes over the real routers, the recorded history row, the
+frame payloads, the audit trail, the progress socket and the newest-first history with its
+host, status and window filters, and it owns the cases this module used to repeat: the
+target list and its creation, the admin-only target write, the deploy's ``202`` with its
+idempotent retry and its recorded shas, the foreign-host target refusal, the offline-agent
+refusal, the viewer's ``403`` on the target and deploy writes, the anonymous ``401`` on the
+deploy write, and the rollback without a recorded previous revision. What stays here are the
+route-level edges that module does not cover: the refusals of the writes it does not
+exercise, the read routes' ``401``, the validation of every filter value, the signed 64-bit
+bounds of the path and body models, the three rollback body shapes, the route table, the
+push failure that still stores the target once, and the host-action rate limit ahead of the
+handler.
+
 Three contracts shape the cases below:
 
-* **Role enforcement is the dependency's.** A viewer reads the targets and the history and
-  is refused ``403`` on every write; an operator deploys and rolls back but may not add a
-  target, which is admin-only; a request with no bearer token is ``401``. Neither refusal
-  leaves a row behind.
+* **Role enforcement is the dependency's.** A request with no bearer token is ``401`` on
+  both reads and on the target and rollback writes, a viewer is refused ``403`` on the
+  rollback write, and neither refusal leaves a row behind.
 * **Filter validation is the API's.** A status outside the lifecycle vocabulary and an
   unparseable or inverted ``from``/``to`` window answer ``422`` in the uniform envelope,
   the rejected text is never echoed, and a naive timestamp is read as UTC. ``from`` also
   takes the relative look-backs (``-1h``) ``app.influx.queries.parse_window`` owns, resolved
   against the wall clock, so the suite proves the narrowing through the real store.
-* **Idempotency and id resolution are the service's.** A repeated ``request_id`` returns
-  the deployment the first call created and opens one stream; a rollback accepts an
-  omitted body, ``{}`` or an explicit key, and the derived key collapses two bodyless
-  clicks on one deployment into one rollback. An unknown host, an unknown target, a target
-  of another host and an unknown deployment are each ``404 not_found``, while a deployment
-  id outside the signed 64-bit range ``deployments.id`` holds is ``422 validation_error``
-  from FastAPI's path validation before the handler runs. The deploy body's ``target_id``
-  is bounded the same way by the request model, so an id ``deployment_targets.id`` cannot
-  hold is ``422`` before the handler runs while the inclusive maximum reaches the handler
-  and answers ``404 not_found``.
+* **Id resolution and the rate limit.** An unknown host, an unknown target and an unknown
+  deployment are each ``404 not_found``, while a deployment id outside the signed 64-bit
+  range ``deployments.id`` holds is ``422 validation_error`` from FastAPI's path validation
+  before the handler runs. The deploy body's ``target_id`` is bounded the same way by the
+  request model, so an id ``deployment_targets.id`` cannot hold is ``422`` before the
+  handler runs while the inclusive maximum reaches the handler and answers ``404
+  not_found``. A rollback accepts an omitted body, ``{}`` or an explicit key, and the
+  thirty-first host action in a minute is ``429`` before any row is read.
 
-The harness follows ``tests/integration/test_routes_hosts.py``: a small FastAPI
-application carrying the router under ``/api/v1``, the project's ``AppError`` handler
-rendered as the uniform envelope at the error's status code, ``get_session`` overridden
-with the test's session, access tokens minted with the real ``create_access_token``
-against a stubbed signing key, and requests issued through ``httpx.ASGITransport``. The
-agent is the fake registry ``tests/integration/test_deployments.py`` uses, so "the stream
-was opened once" is an assertion about a list.
+**Harness.** Everything comes from ``tests/conftest.py``. The schema is the one the Alembic
+migrations build — so the partial alert index, the partition helper and the ``tsvector``
+trigger are production's — and it is truncated around every test. The application is
+``app.main.create_app`` driven through ``httpx.ASGITransport`` over its own lifespan, so the
+uniform error envelope and the ``Retry-After`` header come from the application's own
+handlers rather than a copy of them, and every access token is minted by the real
+``create_access_token`` against the conftest environment. The request session and
+``session_scope()`` are the test's session, so a run's own write lands where the assertion
+reads it, and ``fake_registry`` is the agent at the channel boundary, so a scripted stream
+is a list of frames the service actually built. ``app.services.deployments`` keeps its
+in-flight tasks and per-deployment broadcasts in process memory, which the conftest
+singleton reset does not cover, so a module-local autouse fixture clears that state around
+every test and cancels anything a failing test left in flight.
 
-The progress socket is not driven here: a valid ticket cannot be produced without faking
-the ticket store. What is asserted instead is that the socket is registered at the
-documented path under ``/api/v1``. The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the
-run is skipped when it is unset, so a unit-only run needs no database.
+The progress socket is driven in ``tests/integration/test_deployments.py``, which owns its
+contract; what is asserted here is that the socket is registered at the documented path
+under ``/api/v1``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
-import sqlalchemy as sa
-from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
 from fastapi.routing import APIWebSocketRoute
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
-import app.api.deps as deps_module
-import app.settings as settings_module
-from app.agent_hub.protocol import Frame, FrameType
+from app.agent_hub.protocol import FrameType
 from app.api import routes_deployments, routes_hosts
-from app.db.models import Base, Deployment, DeploymentTarget, Host, JobRun, User
-from app.db.session import get_session
-from app.schemas.common import AppError, ErrorCode, new_ulid
-from app.security import jwt as jwt_module
-from app.security.jwt import create_access_token
-from app.security.ratelimit import Limiter
-from app.services import deployments, realtime
+from app.api.deps import HOST_ACTION_LIMIT, rate_limit_key
+from app.db import models
+from app.schemas.common import new_ulid
+from app.security.ratelimit import limiter
+from app.services import deployments
+from tests.conftest import TEST_JWT_SECRET, FakeAgentRegistry
 
 pytestmark = pytest.mark.integration
 
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
-
 NOW = datetime(2026, 5, 4, 10, 15, 30, tzinfo=UTC)
-HOST_NAME = "sim-host-a"
-OTHER_HOST_NAME = "sim-host-b"
 
-# The idempotency keys the deploy requests carry: a ULID and a UUID v4, the only two shapes
-# ``app.schemas.deployments`` accepts.
+# The idempotency keys a deployment write carries: a ULID and a UUID v4, the only two
+# shapes ``app.schemas.deployments`` accepts.
 REQUEST_ID = "01JQ8Z6T9K4M2X5V7B1C3D5E7H"
-OTHER_REQUEST_ID = "01JQ8Z6T9K4M2X5V7B1C3D5E7J"
 EXPLICIT_REQUEST_ID = "6f1a2b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b"
 
 COMMIT_ONE = "1" * 40
 COMMIT_TWO = "2" * 40
 
-# Assembled at run time so no credential-shaped literal sits in this file; this is a test
-# signing key, never a deployed secret.
-SECRET = "integration-deployments" + "-secret" * 8
-
-# The field name a validation error with no string location element is reported under,
-# matching ``app.main``'s handler.
-_ROOT_FIELD = "body"
+# The two deployment writes whose anonymous ``401`` tests/integration/test_deployments.py
+# does not assert: it refuses the anonymous deploy write itself, so only the target write
+# and the rollback write are held here.
+_UNAUTHENTICATED_WRITES = ("post-target", "post-rollback")
 
 
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the deployment route tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
+# ---------------------------------------------------------------------- module fixtures
 
 
-# ------------------------------------------------------------------------------- fakes
+@pytest.fixture(autouse=True)
+async def _fresh_deployment_state(app_instance: FastAPI) -> AsyncIterator[None]:
+    """Start and end every test with no run in flight and no broadcast left over.
+
+    ``app.services.deployments`` keeps its runs' tasks and per-deployment broadcasts in
+    process memory, which ``tests/conftest.py``'s singleton reset does not cover, and
+    ``db_clean`` truncates with ``RESTART IDENTITY``, so a deployment id is reused by the
+    next test. A broadcast left behind would answer a later deployment's subscriber with a
+    run that no longer exists, so the state is cleared around every test and anything still
+    in flight is cancelled through the module's own shutdown hook. ``app_instance`` is
+    requested so the session factory that hook opens is still the test's while the teardown
+    runs.
+    """
+    deployments.reset_deployments_state()
+    try:
+        yield
+    finally:
+        if deployments.running_deployments():
+            await deployments.cancel_all()
+        deployments.reset_deployments_state()
 
 
-class _FakeStream:
-    """A stream handle with a scripted sequence of frames and a record of closes."""
-
-    def __init__(self, *items: Any) -> None:
-        self.items: list[Any] = list(items)
-        self.closes: list[bool] = []
-
-    async def recv(self) -> Frame | None:
-        if not self.items:
-            return None
-        item = self.items.pop(0)
-        if isinstance(item, BaseException):
-            raise item
-        return item
-
-    async def aclose(self, *, notify_agent: bool = True) -> None:
-        self.closes.append(notify_agent)
+# ------------------------------------------------------------------------------- helpers
 
 
-class _FakeRegistry:
-    """The agent registry the service reads a host's connection and stream from."""
-
-    def __init__(self) -> None:
-        self.connected: set[str] = set()
-        self.streams_opened: list[tuple[str, Frame]] = []
-        self.stream: _FakeStream | None = None
-
-    def is_connected(self, host_id: str) -> bool:
-        return host_id in self.connected
-
-    def open_stream(self, host_id: str, frame: Frame) -> _FakeStream:
-        self.streams_opened.append((host_id, frame))
-        if host_id not in self.connected:
-            raise AppError(
-                code=ErrorCode.agent_offline,
-                message="agent offline",
-                status_code=503,
-                details={"host_id": host_id},
-            )
-        if self.stream is None:
-            self.stream = _FakeStream()
-        return self.stream
-
-
-def _stream_data(payload: dict[str, Any], *, seq: int = 1) -> Frame:
-    """Return one stream-data frame carrying ``payload``."""
-    return Frame(type=FrameType.STREAM_DATA, stream_id="stream-1", seq=seq, payload=payload)
-
-
-def _result_frame(
-    status: str,
-    *,
-    from_sha: str | None = None,
-    to_sha: str | None = None,
-) -> Frame:
-    """Return the agent's terminal result frame for a run."""
+def _result_payload(
+    status: str, *, from_sha: str | None = None, to_sha: str | None = None
+) -> dict[str, Any]:
+    """Return the agent's terminal result payload for a run."""
     payload: dict[str, Any] = {"status": status}
     if from_sha is not None:
         payload["from_sha"] = from_sha
     if to_sha is not None:
         payload["to_sha"] = to_sha
-    return _stream_data(payload)
+    return payload
 
 
-# ------------------------------------------------------------------------------- fixtures
-
-
-@dataclass
-class _Database:
-    """The session, hosts, targets and callers one test works with."""
-
-    session: AsyncSession
-    factory: async_sessionmaker[AsyncSession]
-    engine: AsyncEngine
-    host_id: str
-    other_host_id: str
-    target_id: int
-    other_target_id: int
-    admin_id: int
-    operator_id: int
-    viewer_id: int
-
-
-@pytest.fixture(autouse=True)
-def _process_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bind the configuration the access-token helpers read to a stub, never the environment.
-
-    ``app.security.jwt`` binds ``get_settings`` at import, so it is patched on that module
-    too; the stub carries only the signing key every token in this suite is minted under.
-    """
-    stub = SimpleNamespace(jwt_secret=SECRET)
-    monkeypatch.setattr(settings_module, "get_settings", lambda: stub)
-    monkeypatch.setattr(jwt_module, "get_settings", lambda: stub)
-
-
-@pytest.fixture(autouse=True)
-def _fresh_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give every test its own token buckets, so no test spends another's host actions.
-
-    ``app.api.deps.rate_limit`` reads the module-level ``limiter`` of ``app.api.deps`` at
-    call time, so replacing that name is what resets the budget for the routes under test.
-    It matters here because each test's private schema restarts user ids at 1: a shared
-    limiter would let one test's operator spend a later test's thirty host actions.
-    """
-    monkeypatch.setattr(deps_module, "limiter", Limiter())
-
-
-@pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema holding the whole ORM metadata."""
-    dsn = _database_url()
-    schema_name = f"routes_deployments_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                host = Host(name=HOST_NAME)
-                other_host = Host(name=OTHER_HOST_NAME)
-                admin = User(
-                    email="admin@fleetview.test",
-                    password_hash="not-a-password-digest",
-                    role="admin",
-                    is_active=True,
-                )
-                operator = User(
-                    email="operator@fleetview.test",
-                    password_hash="not-a-password-digest",
-                    role="operator",
-                    is_active=True,
-                )
-                viewer = User(
-                    email="viewer@fleetview.test",
-                    password_hash="not-a-password-digest",
-                    role="viewer",
-                    is_active=True,
-                )
-                session.add_all([host, other_host, admin, operator, viewer])
-                await session.flush()
-                target = DeploymentTarget(
-                    host_id=host.id,
-                    repo_path="/srv/app",
-                    remote="origin",
-                    branch="main",
-                    service_kind="compose",
-                    service_name="app",
-                    compose_file="/srv/app/docker-compose.yml",
-                )
-                other_target = DeploymentTarget(
-                    host_id=other_host.id,
-                    repo_path="/srv/other",
-                    remote="origin",
-                    branch="main",
-                    service_kind="systemd",
-                    service_name="fleetview-demo.service",
-                )
-                session.add_all([target, other_target])
-                await session.commit()
-                yield _Database(
-                    session=session,
-                    factory=factory,
-                    engine=engine,
-                    host_id=host.id,
-                    other_host_id=other_host.id,
-                    target_id=int(target.id),
-                    other_target_id=int(other_target.id),
-                    admin_id=int(admin.id),
-                    operator_id=int(operator.id),
-                    viewer_id=int(viewer.id),
-                )
-        finally:
-            await engine.dispose()
-    finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
-
-
-@pytest.fixture(autouse=True)
-async def _deployment_process_state(
-    monkeypatch: pytest.MonkeyPatch, database: _Database
-) -> AsyncIterator[None]:
-    """Point the run task's own session at the test schema and clear in-process state.
-
-    A run's task opens its own session through ``app.db.session.session_scope``, which
-    would otherwise reach the configured database rather than this test's throwaway
-    schema. The agent registry is replaced with the fake so no test needs a live channel.
-    """
-    deployments.reset_deployments_state()
-    realtime.reset_hub()
-
-    @asynccontextmanager
-    async def _scope() -> AsyncIterator[AsyncSession]:
-        async with database.factory() as scoped:
-            try:
-                yield scoped
-                await scoped.commit()
-            except BaseException:
-                await scoped.rollback()
-                raise
-
-    monkeypatch.setattr(deployments, "session_scope", lambda: _scope())
-    monkeypatch.setattr(deployments, "registry", _FakeRegistry())
-    yield
-    deployments.reset_deployments_state()
-    realtime.reset_hub()
-
-
-@pytest.fixture
-def fake_registry() -> _FakeRegistry:
-    """Return the fake agent registry the autouse fixture installed for this test."""
-    registry = deployments.registry
-    assert isinstance(registry, _FakeRegistry)
-    return registry
-
-
-# --------------------------------------------------------------------------- harness
-
-
-async def _app_error_response(_request: Request, error: AppError) -> JSONResponse:
-    """Render an ``AppError`` as ``app.main`` does: the envelope plus any error headers.
-
-    Both halves come from :meth:`AppError.http_response`, so a ``429``'s ``Retry-After``
-    reaches the test client exactly as the application's own handler sends it.
-    """
-    rendered = error.http_response()
-    return JSONResponse(
-        status_code=rendered.status_code,
-        content=rendered.body,
-        headers=rendered.headers,
-    )
-
-
-async def _validation_error_response(
-    _request: Request, error: RequestValidationError
-) -> JSONResponse:
-    """Render a rejected path, query or body value the way ``app.main`` does.
-
-    Copied in shape from ``app.main.handle_validation_error``: only pydantic's message
-    survives, keyed by the last string element of its location, so a test can assert both
-    the status and the field name the dashboard reads from ``details["fields"]``.
-    """
-    fields: dict[str, str] = {}
-    for entry in error.errors():
-        parts = [part for part in entry.get("loc", ()) if isinstance(part, (str, int))]
-        if (
-            parts
-            and isinstance(parts[0], str)
-            and parts[0] in {"body", "query", "path", "header", "cookie"}
-        ):
-            parts = parts[1:]
-        name = next((part for part in reversed(parts) if isinstance(part, str)), _ROOT_FIELD)
-        fields.setdefault(name, str(entry.get("msg", "invalid value")))
-    return JSONResponse(
-        status_code=422,
-        content={
-            "error": {
-                "code": "validation_error",
-                "message": "the request failed validation",
-                "details": {"fields": fields},
-            }
-        },
-    )
-
-
-def _build_app(session: AsyncSession) -> FastAPI:
-    """Build a FastAPI app carrying the router, the error handlers and the session override."""
-    app = FastAPI()
-    app.include_router(routes_deployments.router, prefix="/api/v1")
-    app.add_exception_handler(AppError, _app_error_response)
-    app.add_exception_handler(RequestValidationError, _validation_error_response)
-    app.dependency_overrides[get_session] = lambda: session
-    return app
-
-
-async def _request(
-    app: FastAPI,
-    method: str,
-    path: str,
+def _deployment_row(
+    host: models.Host,
+    target: models.DeploymentTarget,
     *,
-    payload: dict[str, object] | None = None,
-    headers: dict[str, str] | None = None,
-) -> httpx.Response:
-    """Issue one request against the test app over ASGI, opening no socket."""
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.request(method, path, json=payload, headers=headers)
-
-
-def _bearer(user_id: int, role: str) -> dict[str, str]:
-    """Return the ``Authorization`` header carrying a live access token for ``role``."""
-    token, _expires_in = create_access_token(user_id=user_id, role=role)
-    return {"Authorization": f"Bearer {token}"}
-
-
-def _admin(database: _Database) -> dict[str, str]:
-    return _bearer(database.admin_id, "admin")
-
-
-def _operator(database: _Database) -> dict[str, str]:
-    return _bearer(database.operator_id, "operator")
-
-
-def _viewer(database: _Database) -> dict[str, str]:
-    return _bearer(database.viewer_id, "viewer")
-
-
-def _deployment_write(database: _Database, kind: str) -> tuple[str, str, dict[str, object] | None]:
-    """Return the method, path and body one deployment write of ``kind`` sends."""
-    if kind == "post-target":
-        return (
-            "POST",
-            f"/api/v1/hosts/{database.host_id}/deployment-targets",
-            {
-                "repo_path": "/srv/app",
-                "remote": "origin",
-                "branch": "main",
-                "service_kind": "systemd",
-                "service_name": "fleetview-demo.service",
-            },
-        )
-    if kind == "post-deployment":
-        return (
-            "POST",
-            "/api/v1/deployments",
-            {
-                "host_id": database.host_id,
-                "target_id": database.target_id,
-                "request_id": REQUEST_ID,
-            },
-        )
-    return ("POST", "/api/v1/deployments/999999/rollback", None)
-
-
-_WRITES = ("post-target", "post-deployment", "post-rollback")
-
-
-def _deployment(
-    database: _Database,
-    *,
-    host_id: str | None = None,
-    target_id: int | None = None,
+    requested_by: int,
     status: str = "succeeded",
     started_at: datetime = NOW,
     from_sha: str | None = COMMIT_ONE,
     to_sha: str | None = COMMIT_TWO,
     kind: str = "deploy",
-) -> Deployment:
-    """Return a deployment row for ``database``'s host, ready to be added to a session."""
-    return Deployment(
-        host_id=host_id or database.host_id,
-        target_id=target_id or database.target_id,
-        requested_by=database.operator_id,
+) -> models.Deployment:
+    """Return a deployment row for ``host``'s ``target``, ready to add to a session."""
+    return models.Deployment(
+        host_id=host.id,
+        target_id=int(target.id),
+        requested_by=requested_by,
         kind=kind,
         from_sha=from_sha,
         to_sha=to_sha,
@@ -502,23 +168,45 @@ def _deployment(
     )
 
 
-async def _stored_deployments(database: _Database) -> list[Deployment]:
-    """Read every deployment row through a fresh session, ordered by id."""
-    async with database.factory() as check:
-        result = await check.execute(select(Deployment).order_by(Deployment.id))
-        return list(result.scalars())
+async def _stored_deployments(session: AsyncSession) -> list[models.Deployment]:
+    """Read every deployment row, ordered by id, re-read from the database.
+
+    ``populate_existing`` makes the statement overwrite whatever the shared session holds
+    in its identity map, so a run task's commit is what the assertion reads rather than the
+    snapshot the test loaded a moment earlier.
+    """
+    statement = (
+        select(models.Deployment)
+        .order_by(models.Deployment.id)
+        .execution_options(populate_existing=True)
+    )
+    return list((await session.execute(statement)).scalars())
 
 
-async def _stored_run_keys(database: _Database) -> list[str]:
+async def _stored_run_keys(session: AsyncSession) -> list[str]:
     """Read the idempotency keys the deployment runs claimed, ordered by id."""
-    async with database.factory() as check:
-        result = await check.execute(
-            select(JobRun.run_key).where(JobRun.job == deployments.JOB_NAME).order_by(JobRun.id)
-        )
-        return list(result.scalars())
+    statement = (
+        select(models.JobRun.run_key)
+        .where(models.JobRun.job == deployments.JOB_NAME)
+        .order_by(models.JobRun.id)
+    )
+    return list((await session.execute(statement)).scalars())
 
 
-async def _drain_deployment_tasks() -> None:
+async def _stored_deployment_targets(
+    session: AsyncSession, host_id: str
+) -> list[models.DeploymentTarget]:
+    """Read one host's deployment targets, ordered by id, re-read from the database."""
+    statement = (
+        select(models.DeploymentTarget)
+        .where(models.DeploymentTarget.host_id == host_id)
+        .order_by(models.DeploymentTarget.id)
+        .execution_options(populate_existing=True)
+    )
+    return list((await session.execute(statement)).scalars())
+
+
+async def _settle_runs() -> None:
     """Await every in-flight run task, so its outcome has landed."""
     for _ in range(100):
         pending = [task for task in deployments._tasks.values() if not task.done()]
@@ -528,174 +216,24 @@ async def _drain_deployment_tasks() -> None:
     raise AssertionError("a deployment task never finished")
 
 
-def _scripted_success(fake_registry: _FakeRegistry, database: _Database) -> None:
-    """Connect ``database``'s host and script one successful run on its agent."""
-    fake_registry.connected.add(database.host_id)
-    fake_registry.stream = _FakeStream(
-        _stream_data({"line": "fetch origin"}),
-        _stream_data({"line": "reset --hard"}),
-        _result_frame("succeeded", from_sha=COMMIT_ONE, to_sha=COMMIT_TWO),
-    )
+def _deployment_write(host_id: str, kind: str) -> tuple[str, str, dict[str, object] | None]:
+    """Return the method, path and body one deployment write of ``kind`` sends."""
+    if kind == "post-target":
+        return (
+            "POST",
+            f"/api/v1/hosts/{host_id}/deployment-targets",
+            {
+                "repo_path": "/srv/app",
+                "remote": "origin",
+                "branch": "main",
+                "service_kind": "systemd",
+                "service_name": "fleetview-demo.service",
+            },
+        )
+    return ("POST", "/api/v1/deployments/999999/rollback", None)
 
 
-# ------------------------------------------------------------------ deployment targets
-
-
-async def test_a_viewer_reads_the_hosts_deployment_targets(database: _Database) -> None:
-    """``GET /hosts/{id}/deployment-targets`` answers the host's own targets, ordered by id."""
-    app = _build_app(database.session)
-
-    response = await _request(
-        app,
-        "GET",
-        f"/api/v1/hosts/{database.host_id}/deployment-targets",
-        headers=_viewer(database),
-    )
-
-    assert response.status_code == 200
-    assert response.json() == [
-        {
-            "id": database.target_id,
-            "repo_path": "/srv/app",
-            "remote": "origin",
-            "branch": "main",
-            "service_kind": "compose",
-            "service_name": "app",
-            "compose_file": "/srv/app/docker-compose.yml",
-        }
-    ]
-
-
-async def test_get_deployment_targets_for_an_unknown_host_is_not_found(
-    database: _Database,
-) -> None:
-    """An id that names no host is ``404 not_found``, not an empty list."""
-    app = _build_app(database.session)
-    unknown = new_ulid()
-
-    response = await _request(
-        app,
-        "GET",
-        f"/api/v1/hosts/{unknown}/deployment-targets",
-        headers=_viewer(database),
-    )
-
-    assert response.status_code == 404
-    assert response.json()["error"]["code"] == "not_found"
-    assert response.json()["error"]["details"] == {"host_id": unknown}
-
-
-async def test_an_admin_adds_a_deployment_target_and_it_reads_back(database: _Database) -> None:
-    """``POST /hosts/{id}/deployment-targets`` answers ``201`` and stores the target.
-
-    No agent is connected in this test, so the ``config.sync`` push answers ``False`` and
-    the request still succeeds: the target is stored and the agent applies it on reconnect
-    (plan 0.4.2).
-    """
-    app = _build_app(database.session)
-
-    created = await _request(
-        app,
-        "POST",
-        f"/api/v1/hosts/{database.host_id}/deployment-targets",
-        payload={
-            "repo_path": "/srv/app",
-            "remote": "upstream",
-            "branch": "release",
-            "service_kind": "systemd",
-            "service_name": "fleetview-demo.service",
-        },
-        headers=_admin(database),
-    )
-
-    assert created.status_code == 201
-    body = created.json()
-    assert list(body) == ["target"]
-    target = body["target"]
-    assert list(target) == [
-        "id",
-        "repo_path",
-        "remote",
-        "branch",
-        "service_kind",
-        "service_name",
-        "compose_file",
-    ]
-    assert isinstance(target["id"], int)
-    assert {key: value for key, value in target.items() if key != "id"} == {
-        "repo_path": "/srv/app",
-        "remote": "upstream",
-        "branch": "release",
-        "service_kind": "systemd",
-        "service_name": "fleetview-demo.service",
-        "compose_file": None,
-    }
-
-    listed = await _request(
-        app,
-        "GET",
-        f"/api/v1/hosts/{database.host_id}/deployment-targets",
-        headers=_viewer(database),
-    )
-    assert listed.status_code == 200
-    assert [row["id"] for row in listed.json()] == [database.target_id, target["id"]]
-
-
-# ------------------------------------------------------------------------- role matrix
-
-
-@pytest.mark.parametrize("write", _WRITES)
-async def test_a_viewer_is_forbidden_on_every_deployment_write(
-    database: _Database, write: str
-) -> None:
-    """Every write route refuses a viewer ``403`` and leaves no row behind."""
-    app = _build_app(database.session)
-    method, path, payload = _deployment_write(database, write)
-
-    response = await _request(app, method, path, payload=payload, headers=_viewer(database))
-
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "forbidden"
-    assert await _stored_deployments(database) == []
-    listed = await _request(
-        app,
-        "GET",
-        f"/api/v1/hosts/{database.host_id}/deployment-targets",
-        headers=_viewer(database),
-    )
-    assert [row["id"] for row in listed.json()] == [database.target_id]
-
-
-async def test_an_operator_may_not_add_a_deployment_target(database: _Database) -> None:
-    """Adding a target is admin-only: an operator is refused ``403`` and nothing is stored."""
-    app = _build_app(database.session)
-    method, path, payload = _deployment_write(database, "post-target")
-
-    response = await _request(app, method, path, payload=payload, headers=_operator(database))
-
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "forbidden"
-    listed = await _request(
-        app,
-        "GET",
-        f"/api/v1/hosts/{database.host_id}/deployment-targets",
-        headers=_viewer(database),
-    )
-    assert [row["id"] for row in listed.json()] == [database.target_id]
-
-
-@pytest.mark.parametrize("write", _WRITES)
-async def test_a_deployment_write_without_a_bearer_token_is_unauthorized(
-    database: _Database, write: str
-) -> None:
-    """No credential is one ``401 unauthorized`` refusal, never a write."""
-    app = _build_app(database.session)
-    method, path, payload = _deployment_write(database, write)
-
-    response = await _request(app, method, path, payload=payload)
-
-    assert response.status_code == 401
-    assert response.json()["error"]["code"] == "unauthorized"
+# -------------------------------------------------------------------------- read refusals
 
 
 @pytest.mark.parametrize(
@@ -706,135 +244,117 @@ async def test_a_deployment_write_without_a_bearer_token_is_unauthorized(
     ],
 )
 async def test_a_deployment_read_without_a_bearer_token_is_unauthorized(
-    database: _Database, path: str
+    client: httpx.AsyncClient, make_host: Any, path: str
 ) -> None:
     """Both reads are authenticated: a caller with no token is refused ``401``."""
-    app = _build_app(database.session)
+    host, _token = await make_host()
 
-    response = await _request(app, "GET", path.format(host_id=database.host_id))
+    response = await client.get(path.format(host_id=host.id))
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthorized"
 
 
-# -------------------------------------------------------------------------- history
+# ------------------------------------------------------------------------- write refusals
 
 
-async def test_a_viewer_reads_the_history_newest_first(database: _Database) -> None:
-    """``GET /deployments`` answers every deployment, newest ``started_at`` first."""
-    app = _build_app(database.session)
-    older = _deployment(database, status="failed", started_at=NOW - timedelta(hours=2), to_sha=None)
-    newer = _deployment(database, status="succeeded", started_at=NOW)
-    database.session.add_all([older, newer])
-    await database.session.commit()
+async def test_a_viewer_is_forbidden_on_the_rollback_write(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    viewer_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+) -> None:
+    """A viewer is refused ``403`` on the rollback write and leaves no row behind.
 
-    response = await _request(app, "GET", "/api/v1/deployments", headers=_viewer(database))
+    The viewer's ``403`` on the target write and on the deploy write is asserted in
+    ``tests/integration/test_deployments.py``; the rollback write is the third write the
+    role matrix refuses and the one that module does not exercise.
+    """
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    method, path, payload = _deployment_write(host.id, "post-rollback")
 
-    assert response.status_code == 200
-    rows = response.json()
-    assert [row["id"] for row in rows] == [int(newer.id), int(older.id)]
-    assert list(rows[0]) == [
-        "id",
-        "host_id",
-        "target_id",
-        "requested_by",
-        "kind",
-        "from_sha",
-        "to_sha",
-        "status",
-        "started_at",
-        "finished_at",
-        "output_excerpt",
-    ]
-    assert rows[0]["status"] == "succeeded"
-    assert rows[1]["status"] == "failed"
+    response = await client.request(method, path, json=payload, headers=viewer_headers)
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "forbidden"
+    assert await _stored_deployments(db_session) == []
+    targets = await _stored_deployment_targets(db_session, host.id)
+    assert [int(row.id) for row in targets] == [int(target.id)]
+
+
+@pytest.mark.parametrize("write", _UNAUTHENTICATED_WRITES)
+async def test_a_deployment_write_without_a_bearer_token_is_unauthorized(
+    client: httpx.AsyncClient, make_host: Any, write: str
+) -> None:
+    """No credential is one ``401 unauthorized`` refusal, never a write."""
+    host, _token = await make_host()
+    method, path, payload = _deployment_write(host.id, write)
+
+    response = await client.request(method, path, json=payload)
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"
+
+
+# ------------------------------------------------------------------------------- history
 
 
 async def test_the_history_filters_by_status_and_refuses_an_unknown_one(
-    database: _Database,
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    viewer_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    users: Any,
 ) -> None:
     """``?status=`` filters the page and a status outside the vocabulary is ``422``."""
-    app = _build_app(database.session)
-    database.session.add_all(
+    operator = await users.operator()
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    db_session.add_all(
         [
-            _deployment(database, status="succeeded"),
-            _deployment(database, status="failed", to_sha=None),
-            _deployment(database, status="running", to_sha=None),
+            _deployment_row(host, target, requested_by=operator.id, status="succeeded"),
+            _deployment_row(host, target, requested_by=operator.id, status="failed", to_sha=None),
+            _deployment_row(host, target, requested_by=operator.id, status="running", to_sha=None),
         ]
     )
-    await database.session.commit()
+    await db_session.commit()
 
-    filtered = await _request(
-        app,
-        "GET",
-        "/api/v1/deployments?status=failed",
-        headers=_viewer(database),
-    )
+    filtered = await client.get("/api/v1/deployments?status=failed", headers=viewer_headers)
     assert filtered.status_code == 200
     assert [row["status"] for row in filtered.json()] == ["failed"]
 
-    refused = await _request(
-        app,
-        "GET",
-        "/api/v1/deployments?status=bogus",
-        headers=_viewer(database),
-    )
+    refused = await client.get("/api/v1/deployments?status=bogus", headers=viewer_headers)
     assert refused.status_code == 422
     assert refused.json()["error"]["code"] == "validation_error"
     assert "bogus" not in refused.text
 
 
-async def test_the_history_filters_by_host_and_start_window(database: _Database) -> None:
-    """``host_id`` and an ISO-8601 ``from``/``to`` window narrow the page inclusively."""
-    app = _build_app(database.session)
-    earlier = _deployment(database, started_at=NOW - timedelta(hours=3))
-    inside = _deployment(database, started_at=NOW)
-    later = _deployment(database, started_at=NOW + timedelta(hours=3))
-    other_host = _deployment(
-        database,
-        host_id=database.other_host_id,
-        target_id=database.other_target_id,
-        started_at=NOW,
-    )
-    database.session.add_all([earlier, inside, later, other_host])
-    await database.session.commit()
-
-    by_host = await _request(
-        app,
-        "GET",
-        f"/api/v1/deployments?host_id={database.other_host_id}",
-        headers=_viewer(database),
-    )
-    assert by_host.status_code == 200
-    assert [row["id"] for row in by_host.json()] == [int(other_host.id)]
-
-    window = await _request(
-        app,
-        "GET",
-        "/api/v1/deployments"
-        f"?host_id={database.host_id}"
-        "&from=2026-05-04T07:15:30Z&to=2026-05-04T05:15:30-05:00",
-        headers=_viewer(database),
-    )
-    assert window.status_code == 200
-    assert [row["id"] for row in window.json()] == [int(inside.id), int(earlier.id)]
-
-
-async def test_a_relative_from_look_back_narrows_the_history(database: _Database) -> None:
+async def test_a_relative_from_look_back_narrows_the_history(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    viewer_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    users: Any,
+) -> None:
     """``from=-1h`` bounds the window an hour before now, so only the recent row is returned."""
-    app = _build_app(database.session)
+    operator = await users.operator()
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
     now = datetime.now(UTC)
-    older = _deployment(database, started_at=now - timedelta(hours=3))
-    recent = _deployment(database, started_at=now - timedelta(minutes=10))
-    database.session.add_all([older, recent])
-    await database.session.commit()
-
-    response = await _request(
-        app,
-        "GET",
-        "/api/v1/deployments?from=-1h",
-        headers=_viewer(database),
+    older = _deployment_row(
+        host, target, requested_by=operator.id, started_at=now - timedelta(hours=3)
     )
+    recent = _deployment_row(
+        host, target, requested_by=operator.id, started_at=now - timedelta(minutes=10)
+    )
+    db_session.add_all([older, recent])
+    await db_session.commit()
+
+    response = await client.get("/api/v1/deployments?from=-1h", headers=viewer_headers)
 
     assert response.status_code == 200
     assert [row["id"] for row in response.json()] == [int(recent.id)]
@@ -864,17 +384,14 @@ async def test_a_relative_from_look_back_narrows_the_history(database: _Database
     ],
 )
 async def test_a_look_back_out_of_range_is_invalid_range(
-    database: _Database, rejected: str, message: str, details: dict[str, object]
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+    rejected: str,
+    message: str,
+    details: dict[str, object],
 ) -> None:
     """A look-back past the ceiling, zero, or in an unknown unit is ``422`` and never echoed."""
-    app = _build_app(database.session)
-
-    response = await _request(
-        app,
-        "GET",
-        f"/api/v1/deployments?from={rejected}",
-        headers=_viewer(database),
-    )
+    response = await client.get(f"/api/v1/deployments?from={rejected}", headers=viewer_headers)
 
     assert response.status_code == 422
     error = response.json()["error"]
@@ -884,44 +401,54 @@ async def test_a_look_back_out_of_range_is_invalid_range(
     assert rejected not in response.text
 
 
-async def test_a_naive_window_timestamp_is_read_as_utc(database: _Database) -> None:
+async def test_a_naive_window_timestamp_is_read_as_utc(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    viewer_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    users: Any,
+) -> None:
     """A bare local timestamp is UTC, the rule ``app.influx.queries.parse_window`` applies."""
-    app = _build_app(database.session)
-    row = _deployment(database, started_at=NOW)
-    database.session.add(row)
-    await database.session.commit()
+    operator = await users.operator()
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    row = _deployment_row(host, target, requested_by=operator.id, started_at=NOW)
+    db_session.add(row)
+    await db_session.commit()
 
-    before = await _request(
-        app,
-        "GET",
-        "/api/v1/deployments?from=2026-05-04T10:15:31",
-        headers=_viewer(database),
+    before = await client.get(
+        "/api/v1/deployments?from=2026-05-04T10:15:31", headers=viewer_headers
     )
     assert before.status_code == 200
     assert before.json() == []
 
-    exact = await _request(
-        app,
-        "GET",
+    exact = await client.get(
         "/api/v1/deployments?from=2026-05-04T10:15:30&to=2026-05-04T10:15:30",
-        headers=_viewer(database),
+        headers=viewer_headers,
     )
     assert exact.status_code == 200
     assert [item["id"] for item in exact.json()] == [int(row.id)]
 
 
-async def test_a_blank_filter_is_read_as_absent(database: _Database) -> None:
+async def test_a_blank_filter_is_read_as_absent(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    viewer_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    users: Any,
+) -> None:
     """``?host_id=&status=&from=&to=`` names no filter, so the whole page is answered."""
-    app = _build_app(database.session)
-    row = _deployment(database, status="succeeded")
-    database.session.add(row)
-    await database.session.commit()
+    operator = await users.operator()
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    row = _deployment_row(host, target, requested_by=operator.id, status="succeeded")
+    db_session.add(row)
+    await db_session.commit()
 
-    response = await _request(
-        app,
-        "GET",
-        "/api/v1/deployments?host_id=&status=&from=&to=",
-        headers=_viewer(database),
+    response = await client.get(
+        "/api/v1/deployments?host_id=&status=&from=&to=", headers=viewer_headers
     )
 
     assert response.status_code == 200
@@ -930,17 +457,13 @@ async def test_a_blank_filter_is_read_as_absent(database: _Database) -> None:
 
 @pytest.mark.parametrize("parameter", ["from", "to"])
 async def test_an_unparseable_window_parameter_is_invalid_range(
-    database: _Database, parameter: str
+    client: httpx.AsyncClient, viewer_headers: dict[str, str], parameter: str
 ) -> None:
     """A window end that is not a timestamp is ``422 invalid_range`` and never echoed."""
-    app = _build_app(database.session)
     rejected = "not-a-timestamp"
 
-    response = await _request(
-        app,
-        "GET",
-        f"/api/v1/deployments?{parameter}={rejected}",
-        headers=_viewer(database),
+    response = await client.get(
+        f"/api/v1/deployments?{parameter}={rejected}", headers=viewer_headers
     )
 
     assert response.status_code == 422
@@ -950,15 +473,13 @@ async def test_an_unparseable_window_parameter_is_invalid_range(
     assert rejected not in response.text
 
 
-async def test_an_inverted_window_is_invalid_range(database: _Database) -> None:
+async def test_an_inverted_window_is_invalid_range(
+    client: httpx.AsyncClient, viewer_headers: dict[str, str]
+) -> None:
     """A window that ends before it starts is refused, not answered with an empty page."""
-    app = _build_app(database.session)
-
-    response = await _request(
-        app,
-        "GET",
+    response = await client.get(
         "/api/v1/deployments?from=2026-05-05T00:00:00Z&to=2026-05-04T00:00:00Z",
-        headers=_viewer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 422
@@ -966,90 +487,27 @@ async def test_an_inverted_window_is_invalid_range(database: _Database) -> None:
     assert response.json()["error"]["message"] == "the requested window ends before it starts"
 
 
-# ---------------------------------------------------------------------------- deploys
+# ------------------------------------------------------------------------------- deploys
 
 
-async def test_an_operator_deploys_and_a_repeated_request_id_returns_one_row(
-    database: _Database, fake_registry: _FakeRegistry
+async def test_a_deploy_naming_an_unknown_target_is_not_found(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
 ) -> None:
-    """``POST /deployments`` answers ``202`` and a retry with the same key is idempotent."""
-    app = _build_app(database.session)
-    _scripted_success(fake_registry, database)
-    payload = {
-        "host_id": database.host_id,
-        "target_id": database.target_id,
-        "request_id": REQUEST_ID,
-    }
-
-    first = await _request(
-        app, "POST", "/api/v1/deployments", payload=payload, headers=_operator(database)
-    )
-    assert first.status_code == 202
-    accepted = first.json()
-    assert list(accepted) == ["deployment_id", "status"]
-    assert accepted["status"] == "running"
-    await _drain_deployment_tasks()
-
-    # A fresh request reads the row the run task settled, as a new session would.
-    database.session.expire_all()
-    retried = await _request(
-        app,
-        "POST",
-        "/api/v1/deployments",
-        payload=payload,
-        headers=_operator(database),
-    )
-    assert retried.status_code == 202
-    assert retried.json() == {"deployment_id": accepted["deployment_id"], "status": "succeeded"}
-
-    rows = await _stored_deployments(database)
-    assert [(row.id, row.kind, row.status) for row in rows] == [
-        (accepted["deployment_id"], "deploy", "succeeded")
-    ]
-    # Both shas are the agent's: it resolves the checkout's starting commit and lands the
-    # target revision (plan 0.4.8).
-    assert (rows[0].from_sha, rows[0].to_sha) == (COMMIT_ONE, COMMIT_TWO)
-    assert len(fake_registry.streams_opened) == 1
-
-
-async def test_a_deploy_for_an_offline_host_is_agent_offline_and_records_the_attempt(
-    database: _Database,
-) -> None:
-    """A host whose agent has no channel answers ``503`` and keeps a failed row."""
-    app = _build_app(database.session)
-
-    response = await _request(
-        app,
-        "POST",
-        "/api/v1/deployments",
-        payload={
-            "host_id": database.host_id,
-            "target_id": database.target_id,
-            "request_id": REQUEST_ID,
-        },
-        headers=_operator(database),
-    )
-
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "agent_offline"
-    rows = await _stored_deployments(database)
-    assert [(row.status, row.output_excerpt) for row in rows] == [("failed", "agent offline")]
-
-
-async def test_a_deploy_naming_an_unknown_target_is_not_found(database: _Database) -> None:
     """A target id that names no target is ``404 not_found`` with the id in the details."""
-    app = _build_app(database.session)
+    host, _token = await make_host()
+    await make_deployment_target(host)
 
-    response = await _request(
-        app,
-        "POST",
+    response = await client.post(
         "/api/v1/deployments",
-        payload={
-            "host_id": database.host_id,
+        json={
+            "host_id": host.id,
             "target_id": 9_999_999,
             "request_id": REQUEST_ID,
         },
-        headers=_operator(database),
+        headers=operator_headers,
     )
 
     assert response.status_code == 404
@@ -1057,21 +515,25 @@ async def test_a_deploy_naming_an_unknown_target_is_not_found(database: _Databas
     assert response.json()["error"]["details"] == {"target_id": 9_999_999}
 
 
-async def test_a_deploy_naming_an_unknown_host_is_not_found(database: _Database) -> None:
+async def test_a_deploy_naming_an_unknown_host_is_not_found(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+) -> None:
     """A host id that names no host is ``404 not_found`` with the id in the details."""
-    app = _build_app(database.session)
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
     unknown = new_ulid()
 
-    response = await _request(
-        app,
-        "POST",
+    response = await client.post(
         "/api/v1/deployments",
-        payload={
+        json={
             "host_id": unknown,
-            "target_id": database.target_id,
+            "target_id": int(target.id),
             "request_id": REQUEST_ID,
         },
-        headers=_operator(database),
+        headers=operator_headers,
     )
 
     assert response.status_code == 404
@@ -1079,31 +541,14 @@ async def test_a_deploy_naming_an_unknown_host_is_not_found(database: _Database)
     assert response.json()["error"]["details"] == {"host_id": unknown}
 
 
-async def test_a_deploy_of_another_hosts_target_is_not_found(database: _Database) -> None:
-    """A target of another host is refused ``404`` by the service and no run starts."""
-    app = _build_app(database.session)
-
-    response = await _request(
-        app,
-        "POST",
-        "/api/v1/deployments",
-        payload={
-            "host_id": database.host_id,
-            "target_id": database.other_target_id,
-            "request_id": REQUEST_ID,
-        },
-        headers=_operator(database),
-    )
-
-    assert response.status_code == 404
-    assert response.json()["error"]["code"] == "not_found"
-    assert response.json()["error"]["details"] == {"target_id": database.other_target_id}
-    assert await _stored_deployments(database) == []
-
-
 @pytest.mark.parametrize("target_id", [0, 1 << 63, 2**64])
 async def test_a_deploy_target_id_outside_the_signed_64_bit_range_is_refused_422(
-    database: _Database, target_id: int
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    operator_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    target_id: int,
 ) -> None:
     """A body id the ``deployment_targets.id`` bigint cannot hold is ``422 validation_error``.
 
@@ -1112,18 +557,17 @@ async def test_a_deploy_target_id_outside_the_signed_64_bit_range_is_refused_422
     rather than ``500``. No value names a row, none is echoed back, and no deployment row
     is written.
     """
-    app = _build_app(database.session)
+    host, _token = await make_host()
+    await make_deployment_target(host)
 
-    response = await _request(
-        app,
-        "POST",
+    response = await client.post(
         "/api/v1/deployments",
-        payload={
-            "host_id": database.host_id,
+        json={
+            "host_id": host.id,
             "target_id": target_id,
             "request_id": REQUEST_ID,
         },
-        headers=_operator(database),
+        headers=operator_headers,
     )
 
     assert response.status_code == 422
@@ -1132,11 +576,15 @@ async def test_a_deploy_target_id_outside_the_signed_64_bit_range_is_refused_422
     assert error["message"] == "the request failed validation"
     assert "target_id" in error["details"]["fields"]
     assert str(target_id) not in response.text
-    assert await _stored_deployments(database) == []
+    assert await _stored_deployments(db_session) == []
 
 
 async def test_a_deploy_target_id_at_the_signed_64_bit_maximum_reaches_the_handler(
-    database: _Database,
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    operator_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
 ) -> None:
     """The signed 64-bit maximum is inclusive: it is in range, so the handler answers ``404``.
 
@@ -1144,32 +592,37 @@ async def test_a_deploy_target_id_at_the_signed_64_bit_maximum_reaches_the_handl
     runs; the id names no target — the identity sequence is far below it — and the route
     answers ``404 not_found`` carrying the id rather than refusing it ``422``.
     """
-    app = _build_app(database.session)
+    host, _token = await make_host()
+    await make_deployment_target(host)
     max_id = (1 << 63) - 1
 
-    response = await _request(
-        app,
-        "POST",
+    response = await client.post(
         "/api/v1/deployments",
-        payload={
-            "host_id": database.host_id,
+        json={
+            "host_id": host.id,
             "target_id": max_id,
             "request_id": REQUEST_ID,
         },
-        headers=_operator(database),
+        headers=operator_headers,
     )
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
     assert response.json()["error"]["details"] == {"target_id": max_id}
-    assert await _stored_deployments(database) == []
+    assert await _stored_deployments(db_session) == []
 
 
-# -------------------------------------------------------------------------- rollbacks
+# ---------------------------------------------------------------------------- rollbacks
 
 
 async def test_a_rollback_accepts_an_omitted_body_an_empty_object_and_an_explicit_key(
-    database: _Database, fake_registry: _FakeRegistry
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    operator_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    users: Any,
+    fake_registry: FakeAgentRegistry,
 ) -> None:
     """All three documented body shapes answer ``202`` with the new rollback row's id.
 
@@ -1177,74 +630,71 @@ async def test_a_rollback_accepts_an_omitted_body_an_empty_object_and_an_explici
     the deployment it reverses keeps its own record (plan 0.7.2). Two bodyless clicks on one
     deployment derive the same key, so the second answers the row the first created.
     """
-    app = _build_app(database.session)
+    operator = await users.operator()
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
     rows = [
-        _deployment(database, started_at=NOW - timedelta(minutes=3)),
-        _deployment(database, started_at=NOW - timedelta(minutes=2)),
-        _deployment(database, started_at=NOW - timedelta(minutes=1)),
+        _deployment_row(
+            host, target, requested_by=operator.id, started_at=NOW - timedelta(minutes=3)
+        ),
+        _deployment_row(
+            host, target, requested_by=operator.id, started_at=NOW - timedelta(minutes=2)
+        ),
+        _deployment_row(
+            host, target, requested_by=operator.id, started_at=NOW - timedelta(minutes=1)
+        ),
     ]
-    database.session.add_all(rows)
-    await database.session.commit()
+    db_session.add_all(rows)
+    await db_session.commit()
     omitted, empty_body, explicit = (int(row.id) for row in rows)
-    fake_registry.connected.add(database.host_id)
+    fake_registry.register(host.id)
 
-    fake_registry.stream = _FakeStream(
-        _result_frame("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)
+    fake_registry.script_stream(
+        "deploy.rollback",
+        [_result_payload("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)],
     )
-    no_body = await _request(
-        app, "POST", f"/api/v1/deployments/{omitted}/rollback", headers=_operator(database)
-    )
-    await _drain_deployment_tasks()
+    no_body = await client.post(f"/api/v1/deployments/{omitted}/rollback", headers=operator_headers)
+    await _settle_runs()
     assert no_body.status_code == 202
     rollback_id = no_body.json()["deployment_id"]
     assert list(no_body.json()) == ["deployment_id"]
     assert rollback_id not in {omitted, empty_body, explicit}
 
-    fake_registry.stream = _FakeStream(
-        _result_frame("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)
+    fake_registry.script_stream(
+        "deploy.rollback",
+        [_result_payload("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)],
     )
-    first_empty = await _request(
-        app,
-        "POST",
-        f"/api/v1/deployments/{empty_body}/rollback",
-        payload={},
-        headers=_operator(database),
+    first_empty = await client.post(
+        f"/api/v1/deployments/{empty_body}/rollback", json={}, headers=operator_headers
     )
-    await _drain_deployment_tasks()
+    await _settle_runs()
     assert first_empty.status_code == 202
-    repeated_empty = await _request(
-        app,
-        "POST",
-        f"/api/v1/deployments/{empty_body}/rollback",
-        payload={},
-        headers=_operator(database),
+    repeated_empty = await client.post(
+        f"/api/v1/deployments/{empty_body}/rollback", json={}, headers=operator_headers
     )
     assert repeated_empty.status_code == 202
     assert repeated_empty.json() == first_empty.json()
 
-    fake_registry.stream = _FakeStream(
-        _result_frame("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)
+    fake_registry.script_stream(
+        "deploy.rollback",
+        [_result_payload("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)],
     )
-    first_explicit = await _request(
-        app,
-        "POST",
+    first_explicit = await client.post(
         f"/api/v1/deployments/{explicit}/rollback",
-        payload={"request_id": EXPLICIT_REQUEST_ID},
-        headers=_operator(database),
+        json={"request_id": EXPLICIT_REQUEST_ID},
+        headers=operator_headers,
     )
-    await _drain_deployment_tasks()
+    await _settle_runs()
     assert first_explicit.status_code == 202
-    repeated_explicit = await _request(
-        app,
-        "POST",
+    repeated_explicit = await client.post(
         f"/api/v1/deployments/{explicit}/rollback",
-        payload={"request_id": EXPLICIT_REQUEST_ID},
-        headers=_operator(database),
+        json={"request_id": EXPLICIT_REQUEST_ID},
+        headers=operator_headers,
     )
     assert repeated_explicit.status_code == 202
     assert repeated_explicit.json() == first_explicit.json()
 
-    stored = {int(row.id): row for row in await _stored_deployments(database)}
+    stored = {int(row.id): row for row in await _stored_deployments(db_session)}
     created = stored[rollback_id]
     assert created.kind == "rollback"
     assert (created.from_sha, created.to_sha) == (COMMIT_TWO, COMMIT_ONE)
@@ -1254,7 +704,7 @@ async def test_a_rollback_accepts_an_omitted_body_an_empty_object_and_an_explici
     assert (reversed_row.from_sha, reversed_row.to_sha) == (COMMIT_ONE, COMMIT_TWO)
     assert len(stored) == 6
     # The bodyless rollbacks claimed the derived key the docs publish, one per deployment.
-    run_keys = await _stored_run_keys(database)
+    run_keys = await _stored_run_keys(db_session)
     assert f"rollback:{omitted}" in run_keys
     assert f"rollback:{empty_body}" in run_keys
     assert EXPLICIT_REQUEST_ID in run_keys
@@ -1262,7 +712,10 @@ async def test_a_rollback_accepts_an_omitted_body_an_empty_object_and_an_explici
 
 @pytest.mark.parametrize("deployment_id", [0, 1 << 63])
 async def test_a_rollback_id_outside_the_signed_64_bit_range_is_refused_422(
-    database: _Database, deployment_id: int
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    operator_headers: dict[str, str],
+    deployment_id: int,
 ) -> None:
     """A path id the ``deployments.id`` bigint cannot hold is ``422 validation_error``.
 
@@ -1270,13 +723,8 @@ async def test_a_rollback_id_outside_the_signed_64_bit_range_is_refused_422(
     runs: the driver never sees a bind it would reject and the request answers ``422``
     rather than ``500``. Neither value names a row and none is echoed back.
     """
-    app = _build_app(database.session)
-
-    response = await _request(
-        app,
-        "POST",
-        f"/api/v1/deployments/{deployment_id}/rollback",
-        headers=_operator(database),
+    response = await client.post(
+        f"/api/v1/deployments/{deployment_id}/rollback", headers=operator_headers
     )
 
     assert response.status_code == 422
@@ -1285,25 +733,20 @@ async def test_a_rollback_id_outside_the_signed_64_bit_range_is_refused_422(
     assert error["message"] == "the request failed validation"
     assert set(error["details"]["fields"]) == {"id"}
     assert str(deployment_id) not in response.text
-    assert await _stored_deployments(database) == []
+    assert await _stored_deployments(db_session) == []
 
 
 @pytest.mark.parametrize("deployment_id", [999999, (1 << 63) - 1])
 async def test_rollback_of_an_unknown_deployment_is_not_found(
-    database: _Database, deployment_id: int
+    client: httpx.AsyncClient, operator_headers: dict[str, str], deployment_id: int
 ) -> None:
     """A deployment id that names no row is ``404 not_found`` with the id in the details.
 
     The signed 64-bit maximum is inclusive: it is in range for ``deployments.id``, so the
     handler runs and answers ``404`` rather than FastAPI refusing it ``422``.
     """
-    app = _build_app(database.session)
-
-    response = await _request(
-        app,
-        "POST",
-        f"/api/v1/deployments/{deployment_id}/rollback",
-        headers=_operator(database),
+    response = await client.post(
+        f"/api/v1/deployments/{deployment_id}/rollback", headers=operator_headers
     )
 
     assert response.status_code == 404
@@ -1311,33 +754,14 @@ async def test_rollback_of_an_unknown_deployment_is_not_found(
     assert response.json()["error"]["details"] == {"deployment_id": deployment_id}
 
 
-async def test_rollback_without_a_previous_revision_is_a_conflict(database: _Database) -> None:
-    """A deployment whose ``from_sha`` is unknown has nothing to roll back to: ``409``."""
-    app = _build_app(database.session)
-    row = _deployment(database, from_sha=None, to_sha=COMMIT_TWO)
-    database.session.add(row)
-    await database.session.commit()
-
-    response = await _request(
-        app,
-        "POST",
-        f"/api/v1/deployments/{int(row.id)}/rollback",
-        headers=_operator(database),
-    )
-
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "conflict"
-    assert response.json()["error"]["details"] == {"deployment_id": int(row.id)}
+# ------------------------------------------------------------------------------ openapi
 
 
-# ---------------------------------------------------------------------------- openapi
-
-
-async def test_openapi_lists_the_deployment_routes_and_the_socket(database: _Database) -> None:
+async def test_openapi_lists_the_deployment_routes_and_the_socket(
+    app_instance: FastAPI,
+) -> None:
     """The five HTTP operations and the progress socket are mounted under ``/api/v1``."""
-    app = _build_app(database.session)
-
-    paths = app.openapi()["paths"]
+    paths = app_instance.openapi()["paths"]
     expected = {
         "/api/v1/hosts/{id}/deployment-targets": {"get", "post"},
         "/api/v1/deployments": {"get", "post"},
@@ -1351,80 +775,47 @@ async def test_openapi_lists_the_deployment_routes_and_the_socket(database: _Dat
         route for route in routes_deployments.router.routes if isinstance(route, APIWebSocketRoute)
     ]
     assert [route.path for route in sockets] == ["/deployments/{id}/stream"]
-    assert app.url_path_for("stream_deployment", id=7) == "/api/v1/deployments/7/stream"
+    assert app_instance.url_path_for("stream_deployment", id=7) == "/api/v1/deployments/7/stream"
 
 
-# ------------------------------------------------- push failures never fail a store
-
-
-class _RefusingRegistry:
-    """A registry whose agent refuses a ``config.sync`` push or never answers it."""
-
-    def __init__(self) -> None:
-        self.pushed: list[tuple[str, Frame]] = []
-
-    async def request(
-        self,
-        host_id: str,
-        frame: Frame,
-        # The per-call deadline is part of the registry's contract, so the fake takes it
-        # too: the push passes one and a fake that refused the argument would not stand
-        # in for the real registry.
-        timeout: float = 10.0,  # noqa: ASYNC109
-    ) -> Frame:
-        """Raise the ``agent_error`` a push timeout or an agent refusal produces."""
-        self.pushed.append((host_id, frame))
-        raise AppError(
-            code=ErrorCode.agent_error,
-            message="agent did not answer within 5.0s",
-            status_code=502,
-            details={"host_id": host_id},
-        )
-
-
-async def _stored_deployment_targets(database: _Database, host_id: str) -> list[DeploymentTarget]:
-    """Read one host's deployment targets through a fresh session, ordered by id."""
-    async with database.factory() as check:
-        result = await check.execute(
-            select(DeploymentTarget)
-            .where(DeploymentTarget.host_id == host_id)
-            .order_by(DeploymentTarget.id)
-        )
-        return list(result.scalars())
+# ------------------------------------------------------------- push failures keep a store
 
 
 async def test_a_config_sync_push_failure_still_stores_the_target_once(
-    database: _Database,
-    monkeypatch: pytest.MonkeyPatch,
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
     caplog: pytest.LogCaptureFixture,
+    admin_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    fake_registry: FakeAgentRegistry,
 ) -> None:
     """A push the agent refuses or never answers leaves ``201`` and exactly one row.
 
-    The real ``app.api.routes_hosts.push_config_sync`` runs here; only the registry it
-    pushes through is replaced, with one whose ``request`` raises the ``agent_error`` a
-    push timeout or an agent refusal produces. The row is committed before the push, so
-    the request answers ``201`` with the stored target: a caller is never handed a failed
-    write for a target that exists, and a retry cannot insert a second identical row. The
-    failure reaches the log as one warning naming the host and the code, carrying neither
-    the pushed payload nor a token (plan 0.14.1, 0.4.2).
+    The real ``app.api.routes_hosts.push_config_sync`` runs here; the agent at the channel
+    boundary is scripted to refuse the push with the ``agent_error`` a push timeout or an
+    agent refusal produces. The row is committed before the push, so the request answers
+    ``201`` with the stored target: a caller is never handed a failed write for a target
+    that exists, and a retry cannot insert a second identical row. The failure reaches the
+    log as one warning naming the host and the code, carrying neither the pushed payload nor
+    a token (plan 0.14.1, 0.4.2).
     """
-    refusing = _RefusingRegistry()
-    monkeypatch.setattr(routes_hosts, "registry", refusing)
-    app = _build_app(database.session)
+    host, _token = await make_host()
+    existing = await make_deployment_target(host)
+    fake_registry.register(host.id)
+    fake_registry.expect_error("config.sync", "agent did not answer within 5.0s")
 
     with caplog.at_level(logging.WARNING):
-        created = await _request(
-            app,
-            "POST",
-            f"/api/v1/hosts/{database.host_id}/deployment-targets",
-            payload={
+        created = await client.post(
+            f"/api/v1/hosts/{host.id}/deployment-targets",
+            json={
                 "repo_path": "/srv/app-release",
                 "remote": "origin",
                 "branch": "main",
                 "service_kind": "systemd",
                 "service_name": "fleetview-demo.service",
             },
-            headers=_admin(database),
+            headers=admin_headers,
         )
 
     assert created.status_code == 201
@@ -1448,12 +839,12 @@ async def test_a_config_sync_push_failure_still_stores_the_target_once(
         "service_name": "fleetview-demo.service",
         "compose_file": None,
     }
-    assert [host_id for host_id, _frame in refusing.pushed] == [database.host_id]
-    assert [frame.type for _host_id, frame in refusing.pushed] == [FrameType.CONFIG_SYNC]
+    assert [host_id for host_id, _frame in fake_registry.sent] == [host.id]
+    assert [frame.type for _host_id, frame in fake_registry.sent] == [FrameType.CONFIG_SYNC]
 
-    stored = await _stored_deployment_targets(database, database.host_id)
-    assert [row.id for row in stored] == [database.target_id, target["id"]]
-    assert len([row for row in stored if row.id != database.target_id]) == 1
+    stored = await _stored_deployment_targets(db_session, host.id)
+    assert [int(row.id) for row in stored] == [int(existing.id), target["id"]]
+    assert len([row for row in stored if int(row.id) != int(existing.id)]) == 1
 
     warnings = [
         record
@@ -1462,19 +853,25 @@ async def test_a_config_sync_push_failure_still_stores_the_target_once(
     ]
     assert len(warnings) == 1
     message = warnings[0].getMessage()
-    assert database.host_id in message
+    assert host.id in message
     assert "agent_error" in message
     for pushed_value in ("/srv/app-release", "fleetview-demo.service", "repo_path"):
         assert pushed_value not in message
     assert "token" not in message.lower()
-    assert SECRET not in message
+    assert TEST_JWT_SECRET not in message
 
 
-# ------------------------------------------------- rollback host-action rate limit
+# ---------------------------------------------------- rollback host-action rate limit
 
 
 async def test_a_rollback_under_the_host_action_limit_is_accepted(
-    database: _Database, fake_registry: _FakeRegistry
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    operator_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    users: Any,
+    fake_registry: FakeAgentRegistry,
 ) -> None:
     """An operator inside their 30-a-minute budget still rolls back and gets ``202``.
 
@@ -1483,62 +880,79 @@ async def test_a_rollback_under_the_host_action_limit_is_accepted(
     ``kind='rollback'`` row whose id is the answer — is unchanged for a caller who has
     spent none of their budget.
     """
-    app = _build_app(database.session)
-    row = _deployment(database, started_at=NOW - timedelta(minutes=1))
-    database.session.add(row)
-    await database.session.commit()
+    operator = await users.operator()
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    row = _deployment_row(
+        host, target, requested_by=operator.id, started_at=NOW - timedelta(minutes=1)
+    )
+    db_session.add(row)
+    await db_session.commit()
     reversed_id = int(row.id)
-    fake_registry.connected.add(database.host_id)
-    fake_registry.stream = _FakeStream(
-        _result_frame("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)
+    fake_registry.register(host.id)
+    fake_registry.script_stream(
+        "deploy.rollback",
+        [_result_payload("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)],
     )
 
-    response = await _request(
-        app, "POST", f"/api/v1/deployments/{reversed_id}/rollback", headers=_operator(database)
+    response = await client.post(
+        f"/api/v1/deployments/{reversed_id}/rollback", headers=operator_headers
     )
-    await _drain_deployment_tasks()
+    await _settle_runs()
 
     assert response.status_code == 202
     rollback_id = response.json()["deployment_id"]
-    stored = {int(stored_row.id): stored_row for stored_row in await _stored_deployments(database)}
+    stored = {
+        int(stored_row.id): stored_row for stored_row in await _stored_deployments(db_session)
+    }
     assert set(stored) == {reversed_id, rollback_id}
     assert stored[rollback_id].kind == "rollback"
     assert (stored[rollback_id].from_sha, stored[rollback_id].to_sha) == (COMMIT_TWO, COMMIT_ONE)
     assert stored[reversed_id].kind == "deploy"
-    assert len(fake_registry.streams_opened) == 1
+    assert len(fake_registry.handles) == 1
 
 
 async def test_a_rollback_past_the_host_action_limit_is_rate_limited_before_any_row_is_read(
-    database: _Database, fake_registry: _FakeRegistry
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    operator_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    users: Any,
+    fake_registry: FakeAgentRegistry,
 ) -> None:
     """The thirty-first host action in a minute is ``429``; nothing is read or written.
 
     ``app.api.deps.rate_limit(key='user')`` spends the operator's host-action bucket,
-    ``deps.rate_limit_key('user', database.operator_id, *HOST_ACTION_LIMIT)``, so thirty
-    calls on that key are exactly the operator's own allowance. The refusal is the
-    uniform envelope with ``rate_limited``, the whole-second wait in
-    ``details['retry_after']`` and the same number in the ``Retry-After`` header; no
-    rollback row is written and an id that names no row is refused the same way, which is
-    what "before any row is read" means.
+    ``deps.rate_limit_key('user', operator.id, *HOST_ACTION_LIMIT)``, so thirty calls on
+    that key are exactly the operator's own allowance. The refusal is the uniform envelope
+    with ``rate_limited``, the whole-second wait in ``details['retry_after']`` and the same
+    number in the ``Retry-After`` header; no rollback row is written and an id that names no
+    row is refused the same way, which is what "before any row is read" means.
     """
-    app = _build_app(database.session)
-    row = _deployment(database, started_at=NOW - timedelta(minutes=1))
-    database.session.add(row)
-    await database.session.commit()
+    operator = await users.operator()
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    row = _deployment_row(
+        host, target, requested_by=operator.id, started_at=NOW - timedelta(minutes=1)
+    )
+    db_session.add(row)
+    await db_session.commit()
     reversed_id = int(row.id)
-    fake_registry.connected.add(database.host_id)
-    fake_registry.stream = _FakeStream(
-        _result_frame("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)
+    fake_registry.register(host.id)
+    fake_registry.script_stream(
+        "deploy.rollback",
+        [_result_payload("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)],
     )
-    limit, window = deps_module.HOST_ACTION_LIMIT
-    action_key = deps_module.rate_limit_key("user", database.operator_id, limit, window)
+    limit, window = HOST_ACTION_LIMIT
+    action_key = rate_limit_key("user", operator.id, limit, window)
     for _ in range(limit):
-        deps_module.limiter.check(action_key, limit, window)
+        limiter.check(action_key, limit, window)
 
-    response = await _request(
-        app, "POST", f"/api/v1/deployments/{reversed_id}/rollback", headers=_operator(database)
+    response = await client.post(
+        f"/api/v1/deployments/{reversed_id}/rollback", headers=operator_headers
     )
-    await _drain_deployment_tasks()
+    await _settle_runs()
 
     assert response.status_code == 429
     error = response.json()["error"]
@@ -1547,11 +961,11 @@ async def test_a_rollback_past_the_host_action_limit_is_rate_limited_before_any_
     assert isinstance(retry_after, int)
     assert retry_after >= 1
     assert response.headers["Retry-After"] == str(retry_after)
-    assert [stored_row.id for stored_row in await _stored_deployments(database)] == [reversed_id]
-    assert fake_registry.streams_opened == []
+    assert [int(stored_row.id) for stored_row in await _stored_deployments(db_session)] == [
+        reversed_id
+    ]
+    assert fake_registry.sent == []
 
-    unknown = await _request(
-        app, "POST", "/api/v1/deployments/999999/rollback", headers=_operator(database)
-    )
+    unknown = await client.post("/api/v1/deployments/999999/rollback", headers=operator_headers)
     assert unknown.status_code == 429
     assert unknown.json()["error"]["code"] == "rate_limited"

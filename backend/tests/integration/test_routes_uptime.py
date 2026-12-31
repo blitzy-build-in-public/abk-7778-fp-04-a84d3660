@@ -1,4 +1,4 @@
-"""Integration tests for ``app.api.routes_uptime`` against a real PostgreSQL 17 instance.
+"""Integration tests for ``app.api.routes_uptime`` over the shared migrated harness.
 
 Two reads plan 0.7.3 publishes for feature 9 and the tree did not serve until this module
 existed: ``GET /api/v1/uptime`` (availability intervals and their totals) and
@@ -43,77 +43,46 @@ asserted here is the contract a client sees over ASGI against the real tables:
 * **Who may read them.** A viewer token reaches both routes; a request with no bearer token
   is ``401 unauthorized`` from the real ``get_current_user``.
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` and the run is skipped when it is unset, so
-a unit-only run needs no database. Every test works in its own throwaway schema holding the
-whole ORM metadata, dropped on the way out; no InfluxDB is touched: both routes' reads are
-PostgreSQL-only by contract (plan 0.4.4), and the SLA report one test calls directly asks
-its optional reconciliation figure of the process-wide store from
-``app.influx.client.get_influx``, which this module replaces so no test builds a real async
-client whose ``aiohttp`` session would outlive the test's event loop.
-
-The harness follows ``tests/integration/test_routes_services.py``: a small FastAPI
-application carrying the router under ``/api/v1``, the project's ``AppError`` handler
-rendered as the uniform envelope at the error's status code, ``get_session`` overridden
-with the test's session, access tokens minted with the real ``create_access_token`` against
-a stubbed signing key, and requests issued through ``httpx.ASGITransport``.
+The tests run on the shared harness in ``tests/conftest.py``: the schema the Alembic
+migrations build, a truncated database per test, the real application with its own error
+handlers and ``get_current_user``, and access tokens minted by the shared fixtures. No
+InfluxDB is touched: both routes' reads are PostgreSQL-only by contract (plan 0.4.4), and
+the SLA report the two report cases call directly asks its optional reconciliation figure
+of the process-wide store from ``app.influx.client.get_influx``, which the shared
+``fake_influx`` stands in for.
 """
 
 from __future__ import annotations
 
-import os
-import uuid
-from collections.abc import AsyncIterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
 import sqlalchemy as sa
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 
-import app.settings as settings_module
-from app.api import routes_uptime
 from app.db.models import (
     AlertEvent,
     AlertInstance,
-    AlertRule,
-    Base,
     Deployment,
     DeploymentTarget,
     Host,
     HostStatusEvent,
-    User,
 )
-from app.db.session import get_session
-from app.influx import client as influx_client
 from app.schemas.common import AppError, ErrorCode
-from app.security import jwt as jwt_module
-from app.security.jwt import create_access_token
 from app.services import sla, uptime
+from tests.conftest import FakeInflux
 
 pytestmark = pytest.mark.integration
-
-# The environment key the backend reads its PostgreSQL DSN from (AAP 0.4.7).
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
 
 # Three canonical 26-character ULIDs, the shape `hosts.id` holds, and one that names no row.
 HOST_A = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
 HOST_B = "01JQ8Z6T9K4M2X5V7B1C3D5E7G"
 HOST_C = "01JQ8Z6T9K4M2X5V7B1C3D5E7H"
 UNKNOWN_HOST_ID = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
-
-# Assembled at run time so no credential-shaped literal sits in this file; this is a test
-# signing key, never a deployed secret.
-SECRET = "integration-uptime" + "-secret" * 8
 
 # A fixed past window: the clock is well past it, so an open interval's clipping and the
 # half-open window boundaries are exact rather than racing the wall clock.
@@ -136,179 +105,56 @@ def _at(seconds: int) -> datetime:
     return T0 + timedelta(seconds=seconds)
 
 
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the uptime route tests need a real PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
-
-
 @dataclass
 class _Database:
-    """The session, the two seeded hosts, the viewer and the rule one test works with."""
+    """The shared session, the two seeded hosts and the rule one test works with."""
 
     session: AsyncSession
-    factory: async_sessionmaker[AsyncSession]
-    engine: AsyncEngine
-    viewer_id: int
     rule_id: int
 
 
-class _OfflineInfluxStore:
-    """Stand in for ``app.influx.client.InfluxStore`` with a store that answers nothing.
+@pytest.fixture
+def influx_store(fake_influx: FakeInflux, monkeypatch: pytest.MonkeyPatch) -> FakeInflux:
+    """The shared Influx fake, reporting itself down and counting the pings it answers.
 
-    ``app.services.sla.report`` asks the process-wide store for each host's availability
-    reconciliation count and pings it first. The real store builds an ``aiohttp`` session
-    on first use, loop-bound and left open once the test's event loop closes, so the
-    module replaces the whole store: a store that reports itself down makes the report's
-    ``reconciled_sample_count`` ``None`` deterministically and touches no network.
+    ``app.services.sla.report`` pings the process-wide store for each host's availability
+    reconciliation count and answers ``None`` for a store that reports itself down, so the
+    down store keeps the report off the network deterministically.
     """
+    fake_influx.healthy = False
+    original_ping = fake_influx.ping
+    pings = 0
 
-    def __init__(self) -> None:
-        self.pings = 0
+    async def _ping() -> bool:
+        nonlocal pings
+        pings += 1
+        fake_influx.pings = pings  # type: ignore[attr-defined]
+        return await original_ping()
 
-    async def ping(self) -> bool:
-        """Report the store down, as an unreachable InfluxDB does."""
-        self.pings += 1
-        return False
-
-    async def query(self, flux: str) -> list[object]:
-        """Refuse to answer: a store that reported itself down is never queried."""
-        raise AssertionError(f"a store that does not answer must not be queried: {flux!r}")
-
-
-@pytest.fixture(autouse=True)
-def influx_store(monkeypatch: pytest.MonkeyPatch) -> _OfflineInfluxStore:
-    """Replace ``app.influx.client.get_influx`` so no test here builds a real store."""
-    fake = _OfflineInfluxStore()
-    monkeypatch.setattr(influx_client, "get_influx", lambda: fake)
-    return fake
-
-
-@pytest.fixture(autouse=True)
-def _process_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bind the configuration the access-token helpers read to a stub, never the environment.
-
-    ``app.security.jwt`` binds ``get_settings`` at import, so it is patched on that module
-    too; the stub carries only the signing key every token in this suite is minted under.
-    """
-    stub = SimpleNamespace(jwt_secret=SECRET)
-    monkeypatch.setattr(settings_module, "get_settings", lambda: stub)
-    monkeypatch.setattr(jwt_module, "get_settings", lambda: stub)
+    fake_influx.pings = 0  # type: ignore[attr-defined]
+    monkeypatch.setattr(fake_influx, "ping", _ping)
+    return fake_influx
 
 
 @pytest.fixture
-async def database() -> AsyncIterator[_Database]:
-    """Yield a session in a private schema holding the whole ORM metadata."""
-    dsn = _database_url()
-    schema_name = f"routes_uptime_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_async_engine(dsn, poolclass=NullPool)
-    try:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'CREATE SCHEMA "{schema_name}"'))
-        engine = create_async_engine(
-            dsn,
-            poolclass=NullPool,
-            connect_args={"server_settings": {"search_path": schema_name}},
-        )
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with factory() as session:
-                session.add_all(
-                    [
-                        Host(
-                            id=HOST_A,
-                            name="sim-host-a",
-                            status="up",
-                            registered_at=REGISTERED_AT,
-                        ),
-                        Host(
-                            id=HOST_B,
-                            name="sim-host-b",
-                            status="up",
-                            registered_at=REGISTERED_AT,
-                        ),
-                    ]
-                )
-                viewer = User(
-                    email="viewer@fleetview.test",
-                    password_hash="not-a-password-digest",
-                    role="viewer",
-                )
-                rule = AlertRule(
-                    name="CPU above 90%",
-                    metric="cpu.usage_total",
-                    comparison="gt",
-                    threshold=90.0,
-                    unit="%",
-                    target="",
-                    severity="critical",
-                    channels=[],
-                )
-                session.add_all([viewer, rule])
-                await session.commit()
-                yield _Database(
-                    session=session,
-                    factory=factory,
-                    engine=engine,
-                    viewer_id=viewer.id,
-                    rule_id=rule.id,
-                )
-        finally:
-            await engine.dispose()
-    finally:
-        async with admin_engine.begin() as connection:
-            await connection.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        await admin_engine.dispose()
+async def database(
+    db_session: AsyncSession,
+    make_alert_rule: Callable[..., Any],
+) -> _Database:
+    """Seed the two hosts and the rule this module's windows are judged against.
 
-
-# --------------------------------------------------------------------------- harness
-
-
-async def _app_error_response(_request: Request, error: AppError) -> JSONResponse:
-    """Render an ``AppError`` as the uniform envelope at its status code, as ``app.main`` does."""
-    return JSONResponse(
-        status_code=error.status_code,
-        content=error.envelope().model_dump(mode="json"),
+    The hosts carry the fixed ids and the enrolment instant the pinned windows name, so
+    every judged host-time is exact rather than read off the wall clock.
+    """
+    db_session.add_all(
+        [
+            Host(id=HOST_A, name="sim-host-a", status="up", registered_at=REGISTERED_AT),
+            Host(id=HOST_B, name="sim-host-b", status="up", registered_at=REGISTERED_AT),
+        ]
     )
-
-
-def _build_app(session: AsyncSession) -> FastAPI:
-    """Build a FastAPI app carrying the router, the error handler and the session override."""
-    app = FastAPI()
-    app.include_router(routes_uptime.router, prefix="/api/v1")
-    app.add_exception_handler(AppError, _app_error_response)
-    app.dependency_overrides[get_session] = lambda: session
-    return app
-
-
-async def _get(
-    app: FastAPI,
-    path: str,
-    *,
-    params: dict[str, str] | None = None,
-    headers: dict[str, str] | None = None,
-) -> httpx.Response:
-    """Issue one ``GET`` against the test app over ASGI, opening no socket."""
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.get(path, params=params, headers=headers)
-
-
-def _bearer(database: _Database) -> dict[str, str]:
-    """Return the ``Authorization`` header carrying a live viewer access token."""
-    token, _expires_in = create_access_token(user_id=database.viewer_id, role="viewer")
-    return {"Authorization": f"Bearer {token}"}
+    rule = await make_alert_rule(name="CPU above 90%")
+    await db_session.commit()
+    return _Database(session=db_session, rule_id=int(rule.id))
 
 
 def _assert_error_envelope(response: httpx.Response, code: str) -> dict[str, object]:
@@ -429,18 +275,18 @@ async def _deployment(
 # --------------------------------------------------------------------------- uptime
 
 
-async def test_uptime_returns_clipped_intervals_and_their_totals(database: _Database) -> None:
+async def test_uptime_returns_clipped_intervals_and_their_totals(
+    database: _Database, client: httpx.AsyncClient, viewer_headers: dict[str, str]
+) -> None:
     """One host's window carries its clipped intervals and the four interval-derived totals."""
     _status(database, HOST_A, "down", _at(60), ended_at=_at(180), reason="silence")
     _status(database, HOST_A, "up", _at(180), ended_at=WINDOW_END)
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -463,17 +309,17 @@ async def test_uptime_returns_clipped_intervals_and_their_totals(database: _Data
     }
 
 
-async def test_an_open_interval_is_clipped_to_the_window_end(database: _Database) -> None:
+async def test_an_open_interval_is_clipped_to_the_window_end(
+    database: _Database, client: httpx.AsyncClient, viewer_headers: dict[str, str]
+) -> None:
     """A window that closed in the past ends an open interval at the window's end."""
     _status(database, HOST_A, "up", _at(120), ended_at=None, reason="report")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -490,6 +336,8 @@ async def test_an_open_interval_is_clipped_to_the_window_end(database: _Database
 
 async def test_an_open_interval_stays_open_in_a_window_that_reaches_now(
     database: _Database,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """A window with no ``to`` reaches the present, so a still-open interval carries no end.
 
@@ -502,13 +350,11 @@ async def test_an_open_interval_stays_open_in_a_window_that_reaches_now(
     started = datetime.now(tz=UTC) - timedelta(minutes=5)
     _status(database, HOST_A, "down", started, ended_at=None, reason="silence")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, "from": "-1h"},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -524,18 +370,18 @@ async def test_an_open_interval_stays_open_in_a_window_that_reaches_now(
     assert body["totals"]["down_seconds"] > 0.0
 
 
-async def test_fleet_scope_totals_measure_host_time(database: _Database) -> None:
+async def test_fleet_scope_totals_measure_host_time(
+    database: _Database, client: httpx.AsyncClient, viewer_headers: dict[str, str]
+) -> None:
     """Without ``host_id`` the read covers the fleet and its totals are time-weighted."""
     _status(database, HOST_A, "up", T0, ended_at=WINDOW_END, reason="report")
     _status(database, HOST_B, "down", T0, ended_at=WINDOW_END, reason="silence")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    fleet = await _get(
-        app,
+    fleet = await client.get(
         "/api/v1/uptime",
         params={"from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert fleet.status_code == 200
@@ -551,20 +397,18 @@ async def test_fleet_scope_totals_measure_host_time(database: _Database) -> None
         "availability_percent": 50.0,
     }
 
-    blank = await _get(
-        app,
+    blank = await client.get(
         "/api/v1/uptime",
         params={"host_id": "  ", "from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
     assert blank.status_code == 200
     assert blank.json() == body
 
-    one_host = await _get(
-        app,
+    one_host = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
     assert one_host.status_code == 200
     assert one_host.json()["totals"] == {
@@ -577,18 +421,18 @@ async def test_fleet_scope_totals_measure_host_time(database: _Database) -> None
 
 async def test_a_host_enrolled_inside_the_window_is_charged_only_from_its_registration(
     database: _Database,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """A host enrolled mid-window has a share from its ``registered_at`` to the window end."""
     await _enrol(database, HOST_A, _at(120))
     _status(database, HOST_A, "up", _at(120), ended_at=WINDOW_END, reason="report")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -600,20 +444,20 @@ async def test_a_host_enrolled_inside_the_window_is_charged_only_from_its_regist
     }
 
 
-async def test_a_fleet_read_sums_each_hosts_clipped_width(database: _Database) -> None:
+async def test_a_fleet_read_sums_each_hosts_clipped_width(
+    database: _Database, client: httpx.AsyncClient, viewer_headers: dict[str, str]
+) -> None:
     """A fleet read adds every host's clipped share, not the nominal width times the fleet."""
     await _enrol(database, HOST_B, _at(300))
     _status(database, HOST_A, "up", T0, ended_at=WINDOW_END, reason="report")
     _status(database, HOST_B, "up", _at(300), ended_at=_at(420), reason="report")
     _status(database, HOST_B, "down", _at(420), ended_at=WINDOW_END, reason="silence")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -627,18 +471,18 @@ async def test_a_fleet_read_sums_each_hosts_clipped_width(database: _Database) -
 
 async def test_a_host_registered_after_the_window_closed_has_no_share(
     database: _Database,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """A host enrolled after the window closed contributes 0.0 and reads 100 %."""
     await _enrol(database, HOST_A, WINDOW_END + timedelta(days=30))
     _status(database, HOST_B, "up", T0, ended_at=WINDOW_END, reason="report")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    single = await _get(
-        app,
+    single = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert single.status_code == 200
@@ -652,11 +496,10 @@ async def test_a_host_registered_after_the_window_closed_has_no_share(
         },
     }
 
-    fleet = await _get(
-        app,
+    fleet = await client.get(
         "/api/v1/uptime",
         params={"from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert fleet.status_code == 200
@@ -670,17 +513,17 @@ async def test_a_host_registered_after_the_window_closed_has_no_share(
 
 async def test_uncovered_time_inside_a_hosts_share_counts_in_the_denominator(
     database: _Database,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """Time inside a host's share that no interval covers is neither up nor down but counts."""
     _status(database, HOST_A, "up", _at(300), ended_at=WINDOW_END, reason="report")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -694,6 +537,8 @@ async def test_uncovered_time_inside_a_hosts_share_counts_in_the_denominator(
 
 async def test_a_window_reaching_into_the_future_is_clipped_to_now(
     database: _Database,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """A host's share ends no later than ``now``, so a future window end charges no extra.
 
@@ -703,13 +548,11 @@ async def test_a_window_reaching_into_the_future_is_clipped_to_now(
     """
     before = datetime.now(tz=UTC)
     future_end = before + timedelta(days=1)
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, "from": "-1h", "to": _iso(future_end)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
     after = datetime.now(tz=UTC)
 
@@ -723,20 +566,20 @@ async def test_a_window_reaching_into_the_future_is_clipped_to_now(
     assert totals["availability_percent"] == 0.0
 
 
-async def test_an_unknown_host_answers_an_empty_window(database: _Database) -> None:
+async def test_an_unknown_host_answers_an_empty_window(
+    database: _Database, client: httpx.AsyncClient, viewer_headers: dict[str, str]
+) -> None:
     """A host id nothing matches answers 200 with no interval and no judged width.
 
     There is no ``registered_at`` to clip a share to, so the host contributes no host-time
     at all: ``total_seconds`` is ``0.0`` and availability reads ``100.0`` — the "nothing to
     judge" reading the SLA report gives a host judged over no time.
     """
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"host_id": UNKNOWN_HOST_ID, "from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -778,6 +621,8 @@ async def test_a_host_is_judged_from_its_registered_at(
     expected_up: float,
     expected_down: float,
     expected_percent: float,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """A host's judged window starts at its ``registered_at``, clipping both totals and rows."""
     await database.session.execute(
@@ -787,13 +632,11 @@ async def test_a_host_is_judged_from_its_registered_at(
     _status(database, HOST_A, "down", _at(300), ended_at=_at(390), reason="silence")
     _status(database, HOST_A, "up", _at(390), ended_at=WINDOW_END, reason="report")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -805,7 +648,9 @@ async def test_a_host_is_judged_from_its_registered_at(
     }
 
 
-async def test_fleet_totals_sum_each_hosts_clipped_width(database: _Database) -> None:
+async def test_fleet_totals_sum_each_hosts_clipped_width(
+    database: _Database, client: httpx.AsyncClient, viewer_headers: dict[str, str]
+) -> None:
     """A fleet read sums each host's clipped width and never counts an open interval past it."""
     database.session.add(
         Host(
@@ -821,13 +666,11 @@ async def test_fleet_totals_sum_each_hosts_clipped_width(database: _Database) ->
     _status(database, HOST_A, "up", T0, ended_at=WINDOW_END, reason="report")
     _status(database, HOST_B, "up", T0, ended_at=None, reason="report")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -867,7 +710,9 @@ async def test_a_window_reaching_into_the_future_is_cut_at_the_present_instant(
 
 async def test_fleet_totals_agree_with_the_sla_report_over_one_window(
     database: _Database,
-    influx_store: _OfflineInfluxStore,
+    influx_store: FakeInflux,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """Over one window the fleet totals equal ``sla.report``'s fleet figures key for key."""
     await database.session.execute(
@@ -877,13 +722,11 @@ async def test_fleet_totals_agree_with_the_sla_report_over_one_window(
     _status(database, HOST_B, "up", T0, ended_at=_at(300), reason="report")
     _status(database, HOST_B, "down", _at(300), ended_at=WINDOW_END, reason="silence")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
     report = await sla.report(database.session, start=T0, stop=WINDOW_END, now=WINDOW_END)
 
@@ -914,16 +757,17 @@ UPTIME_BAD_WINDOWS = [
 
 @pytest.mark.parametrize("window", UPTIME_BAD_WINDOWS)
 async def test_an_unusable_uptime_window_is_refused(
-    database: _Database, window: dict[str, str]
+    database: _Database,
+    window: dict[str, str],
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """An unparseable, inverted or over-wide window is 422 invalid_range, never empty data."""
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, **window},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 422
@@ -932,15 +776,15 @@ async def test_an_unusable_uptime_window_is_refused(
 
 async def test_uptime_accepts_a_relative_window_of_the_retention_width(
     database: _Database,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """A relative look-back inside the 400-day retention is answered, not refused."""
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"from": "-1h"},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -966,6 +810,8 @@ async def test_the_uptime_answer_is_bounded_to_max_intervals(
     monkeypatch: pytest.MonkeyPatch,
     interval_count: int,
     expected_status: int,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """Exactly ``uptime.MAX_INTERVALS`` intervals is answered; one more is refused, not cut."""
     ceiling = 2
@@ -974,13 +820,11 @@ async def test_the_uptime_answer_is_bounded_to_max_intervals(
         _status(database, HOST_A, "up", start, ended_at=start + timedelta(seconds=30))
     await database.session.commit()
     monkeypatch.setattr(uptime, "MAX_INTERVALS", ceiling)
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/uptime",
         params={"host_id": HOST_A, "from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == expected_status
@@ -1003,6 +847,9 @@ async def test_the_uptime_answer_is_bounded_to_max_intervals(
 
 async def test_incidents_merge_status_alerts_and_failed_deployments(
     database: _Database,
+    make_alert_rule: Callable[..., Any],
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """The timeline merges all three sources chronologically with deterministic tie-breaks."""
     # Host A: an enrolment up interval (not a recovery), an outage, then a recovery.
@@ -1017,18 +864,13 @@ async def test_incidents_merge_status_alerts_and_failed_deployments(
     _alert_event(database, cpu_instance, "resolved", _at(300))
     _alert_event(database, cpu_instance, "suppressed", _at(330))
 
-    disk_rule = AlertRule(
+    disk_rule = await make_alert_rule(
         name="Disk above 85%",
         metric="disk.used_percent",
-        comparison="gt",
         threshold=85.0,
-        unit="%",
         target="/var",
         severity="warning",
-        channels=[],
     )
-    database.session.add(disk_rule)
-    await database.session.flush()
     disk_instance = await _alert_instance(
         database, host_id=HOST_B, rule_id=int(disk_rule.id), target="/var"
     )
@@ -1075,13 +917,11 @@ async def test_incidents_merge_status_alerts_and_failed_deployments(
         finished_at=_at(700),
     )
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/incidents",
         params={"from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -1154,18 +994,18 @@ async def test_incidents_merge_status_alerts_and_failed_deployments(
 
 async def test_a_recovery_of_an_outage_that_began_before_the_window_is_a_host_up(
     database: _Database,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """The recovery is inside the window even though the outage started before it."""
     _status(database, HOST_A, "down", _at(-300), ended_at=_at(60), reason="silence")
     _status(database, HOST_A, "up", _at(60), ended_at=None, reason="report")
     await database.session.commit()
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/incidents",
         params={"from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -1179,6 +1019,8 @@ async def test_a_recovery_of_an_outage_that_began_before_the_window_is_a_host_up
 
 async def test_the_timeline_filters_by_host_and_a_blank_filter_reads_the_fleet(
     database: _Database,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """``?host_id=`` narrows the timeline; an empty value is no filter and an unknown id empty."""
     _status(database, HOST_A, "down", _at(60), ended_at=_at(180), reason="agent_disconnected")
@@ -1193,24 +1035,23 @@ async def test_the_timeline_filters_by_host_and_a_blank_filter_reads_the_fleet(
         finished_at=_at(120),
     )
     await database.session.commit()
-    app = _build_app(database.session)
     window = {"from": _iso(T0), "to": _iso(WINDOW_END)}
 
-    host_a = await _get(
-        app, "/api/v1/incidents", params={"host_id": HOST_A, **window}, headers=_bearer(database)
+    host_a = await client.get(
+        "/api/v1/incidents", params={"host_id": HOST_A, **window}, headers=viewer_headers
     )
     assert host_a.status_code == 200
     assert [row["kind"] for row in host_a.json()] == ["host_down"]
     assert host_a.json()[0]["summary"] == "sim-host-a went down (agent_disconnected)"
 
-    host_b = await _get(
-        app, "/api/v1/incidents", params={"host_id": HOST_B, **window}, headers=_bearer(database)
+    host_b = await client.get(
+        "/api/v1/incidents", params={"host_id": HOST_B, **window}, headers=viewer_headers
     )
     assert host_b.status_code == 200
     assert [row["kind"] for row in host_b.json()] == ["alert_firing", "deployment_failed"]
 
-    fleet = await _get(
-        app, "/api/v1/incidents", params={"host_id": "   ", **window}, headers=_bearer(database)
+    fleet = await client.get(
+        "/api/v1/incidents", params={"host_id": "   ", **window}, headers=viewer_headers
     )
     assert fleet.status_code == 200
     assert [row["kind"] for row in fleet.json()] == [
@@ -1219,41 +1060,39 @@ async def test_the_timeline_filters_by_host_and_a_blank_filter_reads_the_fleet(
         "deployment_failed",
     ]
 
-    unknown = await _get(
-        app,
+    unknown = await client.get(
         "/api/v1/incidents",
         params={"host_id": UNKNOWN_HOST_ID, **window},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
     assert unknown.status_code == 200
     assert unknown.json() == []
 
 
-async def test_the_timeline_window_is_half_open(database: _Database) -> None:
+async def test_the_timeline_window_is_half_open(
+    database: _Database, client: httpx.AsyncClient, viewer_headers: dict[str, str]
+) -> None:
     """An event exactly at ``from`` is included; an event exactly at ``to`` is excluded."""
     _status(database, HOST_A, "up", _at(0), ended_at=_at(60), reason="report")
     _status(database, HOST_A, "down", _at(60), ended_at=_at(120), reason="auth_failed")
     instance = await _alert_instance(database, host_id=HOST_B, rule_id=database.rule_id)
     _alert_event(database, instance, "firing", _at(0))
     await database.session.commit()
-    app = _build_app(database.session)
 
-    up_to_boundary = await _get(
-        app,
+    up_to_boundary = await client.get(
         "/api/v1/incidents",
         params={"from": _iso(_at(0)), "to": _iso(_at(60))},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
     assert up_to_boundary.status_code == 200
     assert [(row["kind"], datetime.fromisoformat(row["at"])) for row in up_to_boundary.json()] == [
         ("alert_firing", _at(0)),
     ]
 
-    after_boundary = await _get(
-        app,
+    after_boundary = await client.get(
         "/api/v1/incidents",
         params={"from": _iso(_at(1)), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
     assert after_boundary.status_code == 200
     rows = after_boundary.json()
@@ -1282,12 +1121,14 @@ INCIDENT_BAD_WINDOWS = [
 
 @pytest.mark.parametrize("window", INCIDENT_BAD_WINDOWS)
 async def test_an_unusable_incident_window_is_refused(
-    database: _Database, window: dict[str, str]
+    database: _Database,
+    window: dict[str, str],
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """An unparseable, inverted or over-wide window is 422 invalid_range."""
-    app = _build_app(database.session)
 
-    response = await _get(app, "/api/v1/incidents", params=window, headers=_bearer(database))
+    response = await client.get("/api/v1/incidents", params=window, headers=viewer_headers)
 
     assert response.status_code == 422
     _assert_error_envelope(response, "invalid_range")
@@ -1301,16 +1142,17 @@ INCIDENT_OVER_CEILING_SPANS = [
 
 @pytest.mark.parametrize("span", INCIDENT_OVER_CEILING_SPANS)
 async def test_a_timeline_window_wider_than_the_failed_deployment_retention_is_refused(
-    database: _Database, span: timedelta
+    database: _Database,
+    span: timedelta,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """A 181-400-day window is 422 invalid_range with the 180-day ceiling, never partial rows."""
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/incidents",
         params={"from": _iso(T0 - span), "to": _iso(T0)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 422
@@ -1319,15 +1161,15 @@ async def test_a_timeline_window_wider_than_the_failed_deployment_retention_is_r
     assert "180-day retention of the incident timeline" in error["message"]
 
 
-async def test_a_timeline_window_of_exactly_the_ceiling_is_accepted(database: _Database) -> None:
+async def test_a_timeline_window_of_exactly_the_ceiling_is_accepted(
+    database: _Database, client: httpx.AsyncClient, viewer_headers: dict[str, str]
+) -> None:
     """A window of exactly 180 days is inside the contract and answered, not refused."""
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/incidents",
         params={"from": _iso(T0 - timedelta(days=180)), "to": _iso(T0)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -1336,7 +1178,7 @@ async def test_a_timeline_window_of_exactly_the_ceiling_is_accepted(database: _D
 
 async def test_the_timeline_ceiling_is_enforced_in_the_service_and_leaves_the_report_uncapped(
     database: _Database,
-    influx_store: _OfflineInfluxStore,
+    influx_store: FakeInflux,
 ) -> None:
     """``sla.timeline`` and ``sla.incidents`` refuse > 180 days; ``sla.report`` keeps 400 days.
 
@@ -1368,7 +1210,10 @@ async def test_the_timeline_ceiling_is_enforced_in_the_service_and_leaves_the_re
 
 
 async def test_the_timeline_is_bounded_to_its_newest_rows(
-    database: _Database, monkeypatch: pytest.MonkeyPatch
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
 ) -> None:
     """At most ``sla.MAX_INCIDENTS`` rows come back: the newest of the window, oldest first."""
     instance = await _alert_instance(database, host_id=HOST_A, rule_id=database.rule_id)
@@ -1376,13 +1221,11 @@ async def test_the_timeline_is_bounded_to_its_newest_rows(
         _alert_event(database, instance, "firing", _at(second))
     await database.session.commit()
     monkeypatch.setattr(sla, "MAX_INCIDENTS", 3)
-    app = _build_app(database.session)
 
-    response = await _get(
-        app,
+    response = await client.get(
         "/api/v1/incidents",
         params={"from": _iso(T0), "to": _iso(WINDOW_END)},
-        headers=_bearer(database),
+        headers=viewer_headers,
     )
 
     assert response.status_code == 200
@@ -1395,17 +1238,18 @@ async def test_the_timeline_is_bounded_to_its_newest_rows(
 
 
 @pytest.mark.parametrize("path", ["/api/v1/uptime", "/api/v1/incidents"])
-async def test_both_reads_require_a_bearer_token(database: _Database, path: str) -> None:
+async def test_both_reads_require_a_bearer_token(
+    database: _Database, path: str, client: httpx.AsyncClient, viewer_headers: dict[str, str]
+) -> None:
     """No bearer token is 401 unauthorized in the uniform envelope; a viewer token is 200."""
-    app = _build_app(database.session)
 
-    anonymous = await _get(app, path)
+    anonymous = await client.get(path)
     assert anonymous.status_code == 401
     _assert_error_envelope(anonymous, "unauthorized")
 
-    forged = await _get(app, path, headers={"Authorization": "Bearer not-a-jwt"})
+    forged = await client.get(path, headers={"Authorization": "Bearer not-a-jwt"})
     assert forged.status_code == 401
     _assert_error_envelope(forged, "unauthorized")
 
-    viewer = await _get(app, path, headers=_bearer(database))
+    viewer = await client.get(path, headers=viewer_headers)
     assert viewer.status_code == 200

@@ -25,10 +25,12 @@ and httpx reads a 429's ``Retry-After``. The composed-stack e2e suite asserts
 the same delivery through Mailpit's API and the stub's ``/_recorded`` endpoint
 (plan 0.10.2 #4).
 
-The DSN is read from ``FLEETVIEW_DATABASE_URL`` — the one key the backend reads
-its database from — and every test is skipped when it is unset, so a unit-only
-run needs no database. Each test works in a throwaway schema holding the six
-tables this module touches, and the schema is dropped on the way out.
+The harness is the shared one in ``tests/conftest.py``: the schema is the one the Alembic
+migrations build and it is truncated around every test, the host comes from ``make_host``,
+and the configuration the workers read is a real :class:`app.settings.Settings` built by
+``settings_factory`` from the loopback sinks' ports. This module's own transactions come
+from a sessionmaker on the shared test engine, so a rollback, a savepoint and the row lock
+of a recording transaction are the real thing.
 """
 
 from __future__ import annotations
@@ -36,84 +38,36 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
-import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email import message_from_string, policy
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from sqlalchemy import delete, select
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.db.models import (
     AlertInstance,
     AlertRule,
-    AlertRuleOverride,
-    Base,
     DeliveryStatus,
     Host,
-    HostLabel,
-    JobRun,
     NotificationDelivery,
     NotificationState,
-    User,
 )
 from app.services import notifications
 from app.services.notifications import EMAIL, SLACK
+from app.settings import Settings
 from app.workers import retention
 
 pytestmark = pytest.mark.integration
 
-DSN_ENV = "FLEETVIEW_DATABASE_URL"
-
-HOST_ID = "01JQ8Z6T9K4M2X5V7B1C3D5E7F"
 RECIPIENT = "ops@example.com"
 PUBLIC_URL = "http://127.0.0.1:20180"
 NOW = datetime(2026, 5, 4, 10, 15, 0, tzinfo=UTC)
-
-# The tables this module reads and writes plus every table an eager read pulls
-# in: the alert instance needs its host and rule, its actor column needs users,
-# and `Host.labels` and `AlertRule.overrides` are loaded with `selectin`.
-# `job_runs` is the progress row the retention worker writes for the one window
-# the aging test runs.
-_TABLES = (
-    User.__table__,
-    Host.__table__,
-    HostLabel.__table__,
-    AlertRule.__table__,
-    AlertRuleOverride.__table__,
-    AlertInstance.__table__,
-    NotificationState.__table__,
-    NotificationDelivery.__table__,
-    JobRun.__table__,
-)
-
-
-def _database_url() -> str:
-    """Return the async DSN of the test database, or skip when none is configured."""
-    raw = os.environ.get(DSN_ENV, "").strip()
-    if raw == "":
-        pytest.skip(f"{DSN_ENV} is unset: the notification integration tests need PostgreSQL")
-    scheme, separator, remainder = raw.partition("://")
-    if separator == "" or remainder == "":
-        pytest.skip(f"{DSN_ENV} is not a PostgreSQL DSN: cannot run the integration suite")
-    if scheme == "postgresql+asyncpg":
-        return raw
-    if scheme in {"postgresql", "postgres"}:
-        return f"postgresql+asyncpg://{remainder}"
-    pytest.skip(f"{DSN_ENV} names another driver: the integration suite needs PostgreSQL")
 
 
 # ----------------------------------------------------------------------------- sinks
@@ -246,12 +200,12 @@ class _HttpSink:
 
 @dataclass
 class _Stack:
-    """One test's database sessionmaker, sinks and seeded identifiers."""
+    """One test's sessionmaker, sinks and seeded identifiers."""
 
     sessionmaker: async_sessionmaker[AsyncSession]
     smtp: _SmtpSink
     http: _HttpSink
-    settings: SimpleNamespace
+    settings: Settings
     host_id: str
     rule_id: int
     instance_id: int
@@ -283,97 +237,88 @@ async def _isolated() -> AsyncIterator[None]:
 
 
 @pytest.fixture
-async def stack(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Stack]:
-    """A throwaway schema, the tables this module touches, one instance, two sinks."""
-    dsn = _database_url()
-    schema = f"notif_it_{secrets.token_hex(6)}"
+async def stack(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    make_host: Callable[..., Any],
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[_Stack]:
+    """The shared schema with one host, rule, instance and the two loopback sinks.
+
+    ``notifications.session_scope`` opens its own session on the shared test engine — the
+    commit, rollback and row lock a recording transaction takes are therefore real — and
+    the worker's configuration is a real ``Settings`` whose SMTP host and Slack webhook are
+    the sinks' own ports.
+    """
     smtp = _SmtpSink()
     http = _HttpSink()
     await smtp.start()
     await http.start()
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False)
 
-    admin = create_async_engine(dsn, poolclass=NullPool)
-    async with admin.begin() as connection:
-        await connection.exec_driver_sql(f"CREATE SCHEMA {schema}")
-    engine: AsyncEngine = create_async_engine(
-        dsn,
-        poolclass=NullPool,
-        connect_args={"server_settings": {"search_path": schema}},
-    )
-    try:
-        async with engine.begin() as connection:
-            await connection.run_sync(lambda sync: Base.metadata.create_all(sync, tables=_TABLES))
-        factory = async_sessionmaker(bind=engine, expire_on_commit=False)
-
-        @asynccontextmanager
-        async def _scope() -> AsyncIterator[AsyncSession]:
-            async with factory() as session:
-                try:
-                    yield session
-                    await session.commit()
-                except BaseException:
-                    await session.rollback()
-                    raise
-
-        settings = SimpleNamespace(
-            smtp_host="127.0.0.1",
-            smtp_port=smtp.port,
-            smtp_starttls=False,
-            smtp_username=None,
-            smtp_password=None,
-            smtp_from="alerts@fleetview.local",
-            slack_webhook_url=f"http://127.0.0.1:{http.port}/webhook",
-            public_url=PUBLIC_URL,
-            email_channel_enabled=True,
-            slack_channel_enabled=True,
-        )
-        monkeypatch.setattr(notifications, "session_scope", _scope)
-        monkeypatch.setattr(notifications, "get_settings", lambda: settings)
-
+    @asynccontextmanager
+    async def _scope() -> AsyncIterator[AsyncSession]:
         async with factory() as session:
-            session.add(Host(id=HOST_ID, name="web-1", status="up"))
-            rule = AlertRule(
-                name="High CPU",
-                metric="cpu.usage_total",
-                comparison="gt",
-                threshold=90.0,
-                unit="%",
-                target="",
-                consecutive_breaches=2,
-                severity="critical",
-                channels=[EMAIL, SLACK],
-                channel_config={"recipients": [RECIPIENT]},
-                repeat_interval_seconds=3600,
-                enabled=True,
-            )
-            session.add(rule)
-            await session.flush()
-            instance = AlertInstance(
-                host_id=HOST_ID,
-                rule_id=rule.id,
-                target="",
-                state="firing",
-                severity="critical",
-            )
-            session.add(instance)
-            await session.commit()
-            seeded = _Stack(
-                sessionmaker=factory,
-                smtp=smtp,
-                http=http,
-                settings=settings,
-                host_id=HOST_ID,
-                rule_id=rule.id,
-                instance_id=instance.id,
-            )
-        yield seeded
+            try:
+                yield session
+                await session.commit()
+            except BaseException:
+                await session.rollback()
+                raise
+
+    settings = settings_factory(
+        smtp_host="127.0.0.1",
+        smtp_port=smtp.port,
+        smtp_starttls=False,
+        smtp_username=None,
+        smtp_password=None,
+        smtp_from="alerts@fleetview.local",
+        slack_webhook_url=f"http://127.0.0.1:{http.port}/webhook",
+        public_url=PUBLIC_URL,
+    )
+    monkeypatch.setattr(notifications, "session_scope", _scope)
+    monkeypatch.setattr(notifications, "get_settings", lambda: settings)
+
+    try:
+        host, _token = await make_host(name="web-1")
+        rule = AlertRule(
+            name="High CPU",
+            metric="cpu.usage_total",
+            comparison="gt",
+            threshold=90.0,
+            unit="%",
+            target="",
+            consecutive_breaches=2,
+            severity="critical",
+            channels=[EMAIL, SLACK],
+            channel_config={"recipients": [RECIPIENT]},
+            repeat_interval_seconds=3600,
+            enabled=True,
+        )
+        db_session.add(rule)
+        await db_session.flush()
+        instance = AlertInstance(
+            host_id=host.id,
+            rule_id=rule.id,
+            target="",
+            state="firing",
+            severity="critical",
+        )
+        db_session.add(instance)
+        await db_session.commit()
+        yield _Stack(
+            sessionmaker=factory,
+            smtp=smtp,
+            http=http,
+            settings=settings,
+            host_id=str(host.id),
+            rule_id=int(rule.id),
+            instance_id=int(instance.id),
+        )
     finally:
-        await engine.dispose()
         await smtp.stop()
         await http.stop()
-        async with admin.begin() as connection:
-            await connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-        await admin.dispose()
 
 
 # ---------------------------------------------------------------------------- helpers
@@ -789,7 +734,8 @@ async def test_stop_marks_queued_rows_failed_in_the_database(stack: _Stack) -> N
 async def test_a_disabled_channel_writes_no_row_and_the_other_still_delivers(
     stack: _Stack,
 ) -> None:
-    stack.settings.slack_channel_enabled = False
+    # A channel is enabled by its configuration alone: clearing the webhook disables Slack,
+    # which ``Settings.slack_channel_enabled`` reports from the field's own value.
     stack.settings.slack_webhook_url = None
     await notifications.start()
     ids = await _enqueue(stack)

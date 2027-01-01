@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fleetview/fleetview/agent/internal/config"
 )
@@ -3496,7 +3497,9 @@ func TestRingBufferKeepsTheNewestLines(t *testing.T) {
 }
 
 // TestCapMessageBounds covers the cap on one line's text, including the two
-// settings that mean "no cap".
+// settings that mean "no cap" and the multi-byte case where the cap would land
+// inside a rune: the cut backs up to the rune's start so the capped message
+// stays valid UTF-8.
 func TestCapMessageBounds(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -3509,11 +3512,163 @@ func TestCapMessageBounds(t *testing.T) {
 		{"over the cap is cut and marked", "abcdefghijklmnopq", 4, "abcd" + truncationMarker},
 		{"a zero cap leaves the text whole", "kept", 0, "kept"},
 		{"a negative cap leaves the text whole", "kept", -1, "kept"},
+		// "aé" is three bytes: "a" plus the two bytes of "é". A cap of two
+		// would land inside "é", so the cut backs up to "a".
+		{"a cap inside a multi-byte rune backs up to its start", "aé", len("a") + 1, "a" + truncationMarker},
+		// "é" alone is two bytes, so a cap of one leaves no whole rune.
+		{"a cap below the first rune's width leaves the marker alone", "é", len("é") - 1, truncationMarker},
+		// "aéx" is four bytes: cutting at three lands exactly on "x".
+		{"a cap on a rune boundary keeps the whole rune", "aéx", len("aé"), "aé" + truncationMarker},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := capMessage(tc.text, tc.maxBytes); got != tc.want {
+			got := capMessage(tc.text, tc.maxBytes)
+			if got != tc.want {
 				t.Fatalf("capMessage(%q, %d) = %q, want %q", tc.text, tc.maxBytes, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("capMessage(%q, %d) = %q, which is not valid UTF-8", tc.text, tc.maxBytes, got)
+			}
+		})
+	}
+}
+
+// hostileLine is one line's text carrying every byte class the sanitiser
+// refuses — a NUL, two invalid lead bytes and a CESU-8 encoded surrogate — plus
+// valid multi-byte text ("café") and a genuine U+FFFD that must survive
+// untouched. offendingBytes is the count of bytes that each become one U+FFFD:
+// the NUL, 0xFF, 0xFE and the three bytes of the surrogate.
+func hostileLine() (raw, want string, offendingBytes int) {
+	prefix := testLogTimestamp + " ERROR " + testSourceName + " "
+	raw = prefix + "nul:\x00 ff:\xff fe:\xfe surrogate:\xed\xa0\x80 caf\u00e9 genuine:\ufffd end"
+	want = prefix + "nul:\ufffd ff:\ufffd fe:\ufffd surrogate:\ufffd\ufffd\ufffd caf\u00e9 genuine:\ufffd end"
+	return raw, want, 6
+}
+
+// TestFollowSanitisesNulAndInvalidUTF8 covers the message contract on the
+// follow path: a line read from a log file ships with every NUL and every
+// invalid UTF-8 byte replaced by U+FFFD. PostgreSQL's text type refuses 0x00
+// and a batch the control plane answers with a 5xx is retried forever, so one
+// binary-ish line would otherwise poison that host's log pipeline. The level is
+// still parsed from the line and the read position still counts the raw file
+// bytes, so sanitisation neither loses the level nor makes the follower re-read
+// or skip a line.
+func TestFollowSanitisesNulAndInvalidUTF8(t *testing.T) {
+	h := newHarness(t, nil)
+	src := testSource(t, t.TempDir())
+	f := h.tailer.newFollower(src)
+
+	raw, want, offendingBytes := hostileLine()
+	appendRaw(t, src.Path, raw+"\n")
+
+	h.step(f)
+
+	delivered := h.rec.acceptedMessages()
+	if len(delivered) != 1 {
+		t.Fatalf("delivered %d lines for one hostile line, want 1", len(delivered))
+	}
+	message := delivered[0]
+	if message != want {
+		t.Fatalf("delivered message = %q, want %q", message, want)
+	}
+	if !utf8.ValidString(message) {
+		t.Fatalf("delivered message is not valid UTF-8: %q", message)
+	}
+	if strings.ContainsRune(message, 0) {
+		t.Fatalf("delivered message still carries a NUL byte: %q", message)
+	}
+	if got := strings.Count(message, "\ufffd"); got != offendingBytes+1 {
+		t.Fatalf("delivered message carries %d U+FFFD, want %d (one per offending byte plus the genuine character)",
+			got, offendingBytes+1)
+	}
+	req := h.rec.accepted()[0]
+	if got := req.Batch.Lines[0].Level; got != levelError {
+		t.Fatalf("level of the sanitised line is %q, want %q", got, levelError)
+	}
+	if strings.Contains(string(req.Body), `\u0000`) {
+		t.Fatalf("the posted batch body carries a \\u0000 escape: %s", req.Body)
+	}
+	if strings.ContainsRune(string(req.Body), 0) {
+		t.Fatalf("the posted batch body carries a raw NUL byte: %q", req.Body)
+	}
+	if got, wantOffset := h.tailer.Positions()[src.Path].Offset, fileSize(t, src.Path); got != wantOffset {
+		t.Fatalf("stored offset %d, want the raw file length %d", got, wantOffset)
+	}
+}
+
+// TestReadSinceSanitisesNulAndInvalidUTF8 covers the same message contract on
+// the backfill path: a line returned by logs.read carries the sanitised text,
+// not the raw bytes, because the control plane stores what the agent ships.
+// The next line's Offset still counts the hostile line's raw bytes.
+func TestReadSinceSanitisesNulAndInvalidUTF8(t *testing.T) {
+	h := newHarness(t, nil)
+	src := testSource(t, t.TempDir())
+
+	raw, want, offendingBytes := hostileLine()
+	appendRaw(t, src.Path, raw+"\n"+corpusLine(1)+"\n")
+
+	lines, err := h.tailer.ReadSince(h.ctx, src, 0, 0)
+	if err != nil {
+		t.Fatalf("ReadSince: %v", err)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("ReadSince returned %d lines, want 2", len(lines))
+	}
+	message := lines[0].Message
+	if message != want {
+		t.Fatalf("ReadSince message = %q, want %q", message, want)
+	}
+	if !utf8.ValidString(message) {
+		t.Fatalf("ReadSince message is not valid UTF-8: %q", message)
+	}
+	if strings.ContainsRune(message, 0) {
+		t.Fatalf("ReadSince message still carries a NUL byte: %q", message)
+	}
+	if got := strings.Count(message, "\ufffd"); got != offendingBytes+1 {
+		t.Fatalf("ReadSince message carries %d U+FFFD, want %d (one per offending byte plus the genuine character)",
+			got, offendingBytes+1)
+	}
+	if got := lines[0].Level; got != levelError {
+		t.Fatalf("level of the sanitised line is %q, want %q", got, levelError)
+	}
+	if got, wantOffset := lines[1].Offset, int64(len(raw)+1); got != wantOffset {
+		t.Fatalf("the line after the hostile one starts at %d, want %d raw bytes", got, wantOffset)
+	}
+	if got := lines[1].Message; got != corpusLine(1) {
+		t.Fatalf("the clean line after the hostile one reads %q, want it untouched", got)
+	}
+}
+
+// TestSanitizeMessage pins the replacement rules: valid UTF-8 passes through
+// unchanged — a genuine U+FFFD included — and every NUL byte and every invalid
+// UTF-8 byte becomes one U+FFFD.
+func TestSanitizeMessage(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want string
+	}{
+		{"valid ascii is unchanged", "plain ascii line", "plain ascii line"},
+		{"valid multi-byte utf-8 is unchanged", "caf\u00e9 \u2014 \u65e5\u672c\u8a9e", "caf\u00e9 \u2014 \u65e5\u672c\u8a9e"},
+		{"a genuine replacement character is preserved", "already \ufffd here", "already \ufffd here"},
+		{"a NUL byte becomes a replacement character", "a\x00b", "a\ufffdb"},
+		{"each NUL byte gets its own replacement character", "\x00\x00", "\ufffd\ufffd"},
+		{"an invalid single byte becomes a replacement character", "a\xffb", "a\ufffdb"},
+		{"each invalid byte gets its own replacement character", "a\xff\xfeb", "a\ufffd\ufffdb"},
+		{"a CESU-8 surrogate becomes one replacement character per byte", "a\xed\xa0\x80b", "a\ufffd\ufffd\ufffdb"},
+		{"valid multi-byte text survives beside hostile bytes", "caf\u00e9\x00\xff", "caf\u00e9\ufffd\ufffd"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeMessage(tc.text)
+			if got != tc.want {
+				t.Fatalf("sanitizeMessage(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("sanitizeMessage(%q) = %q, which is not valid UTF-8", tc.text, got)
+			}
+			if strings.ContainsRune(got, 0) {
+				t.Fatalf("sanitizeMessage(%q) = %q, which still carries a NUL byte", tc.text, got)
 			}
 		})
 	}

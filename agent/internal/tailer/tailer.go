@@ -11,7 +11,11 @@
 // an inode reused after the original was unlinked is recognised instead of
 // trusted (AAP §0.2.1). Third, its memory is bounded: at most 1,000 lines per
 // source in a ring, 8 KiB of text per line, and nothing spooled to disk — the
-// 64 MB on-disk spool belongs to reports (AAP N2).
+// 64 MB on-disk spool belongs to reports (AAP N2). Before a line's text is
+// capped, NUL bytes and invalid UTF-8 are replaced with U+FFFD: the control
+// plane's PostgreSQL text columns refuse a NUL, and a batch it answers with a
+// 5xx is kept and retried, so one binary-ish line would otherwise poison that
+// host's log pipeline for as long as the file held it.
 //
 // Lines reach the control plane as batches on POST /api/v1/agent/logs,
 // authenticated with the host's agent token. A batch the control plane cannot
@@ -40,6 +44,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fleetview/fleetview/agent/internal/config"
 	"github.com/fleetview/fleetview/agent/internal/reporter"
@@ -222,7 +227,8 @@ type Line struct {
 	TS time.Time `json:"ts"`
 	// Level is one of debug, info, warn, error, critical or fatal.
 	Level string `json:"level"`
-	// Message is the original line text, capped at MaxLineBytes with a marker.
+	// Message is the original line text with NUL and invalid UTF-8 bytes
+	// replaced by U+FFFD, capped at MaxLineBytes with a marker.
 	Message string `json:"message"`
 	// Offset is the byte position in the file where this line starts.
 	Offset int64 `json:"-"`
@@ -489,7 +495,7 @@ func (t *Tailer) ReadSince(ctx context.Context, src Source, offset int64, maxLin
 	// bytes the line consumed, and advances the read cursor past them.
 	add := func(text []byte, consumed int) {
 		seq++
-		message := string(text)
+		message := sanitizeMessage(string(text))
 		lines = append(lines, Line{
 			Seq:     seq,
 			TS:      t.clock().UTC(),
@@ -875,11 +881,12 @@ func (t *Tailer) consume(f *follower, frag []byte, complete bool) {
 // dropped and reported with the next accepted batch, never dropped silently.
 func (t *Tailer) emit(f *follower, text string, consumed int64) {
 	f.seq++
+	message := sanitizeMessage(text)
 	line := Line{
 		Seq:     f.seq,
 		TS:      t.clock().UTC(),
-		Level:   levelOf(text),
-		Message: capMessage(text, t.lineLimit()),
+		Level:   levelOf(message),
+		Message: capMessage(message, t.lineLimit()),
 		Offset:  f.pos.Offset,
 	}
 	f.pos.Offset += consumed
@@ -1720,12 +1727,54 @@ func (t *Tailer) errText(err error) string {
 // capMessage applies a bound to text — a log line's message or a diagnostic
 // attribute — appending the truncation marker when it has to cut, so anything
 // truncated is visibly truncated rather than silently shorter than what it came
-// from.
+// from. The cut backs up to a rune start, so a capped message never ends in a
+// split multi-byte character and stays valid UTF-8 within the cap.
 func capMessage(text string, maxBytes int) string {
 	if maxBytes <= 0 || len(text) <= maxBytes {
 		return text
 	}
-	return text[:maxBytes] + truncationMarker
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + truncationMarker
+}
+
+// sanitizeMessage makes a line's text safe to ship as the control plane's
+// message: every NUL byte and every byte that is not valid UTF-8 becomes the
+// Unicode replacement character U+FFFD. PostgreSQL's text type refuses 0x00,
+// and the control plane answers a batch that carries one with a 5xx — which
+// this tailer puts back in the ring and retries, so a single binary-ish line
+// would be refused forever and take that host's log pipeline with it.
+// Replacing the offending bytes rather than dropping them keeps the rest of the
+// line readable and leaves the read position, which counts raw file bytes,
+// untouched. Valid UTF-8 with no NUL — almost every line — is returned as it is,
+// with no allocation on the common path.
+func sanitizeMessage(text string) string {
+	if utf8.ValidString(text) && strings.IndexByte(text, 0) < 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); {
+		if text[i] == 0 {
+			b.WriteRune(utf8.RuneError)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			// One invalid byte, including each byte of a CESU-8 encoded
+			// surrogate (ED A0 80 and its like), becomes one U+FFFD; a
+			// genuine U+FFFD decodes with size 3 and is copied verbatim.
+			b.WriteRune(utf8.RuneError)
+			i++
+			continue
+		}
+		b.WriteString(text[i : i+size])
+		i += size
+	}
+	return b.String()
 }
 
 // trimTrailingCR drops the carriage return a CRLF line ends with, leaving the

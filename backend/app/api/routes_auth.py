@@ -258,8 +258,20 @@ def _refresh_refused(reason: str, *, session_id: int | None = None) -> AppError:
 def _client_ip(request: Request) -> str | None:
     """Return the peer address recorded on the session row, or ``None``.
 
-    Only ``request.client`` is read: the local stack runs no reverse proxy, so
-    ``X-Forwarded-For`` is free text any caller can write.
+    Only ``request.client`` is read: this code parses no header itself, because an
+    ``X-Forwarded-For`` value read here would be free text any caller could write.
+
+    That address is ``scope["client"]`` as the ASGI server set it, and the server is the
+    only thing that rewrites it. The image's command line runs uvicorn with
+    ``--proxy-headers`` (``backend/Dockerfile``), whose ``forwarded_allow_ips`` defaults
+    to the loopback addresses ``127.0.0.1, ::1``: for a peer in that list -- the
+    TLS-terminating proxy plan 0.9.2 puts outside this stack -- the server itself takes
+    the right-most address in ``X-Forwarded-For`` that is not a trusted proxy (the
+    left-most when every hop in the header is trusted) and replaces ``scope["client"]``
+    with it, so the ``sessions.ip`` value written here is that header's client address
+    rather than a socket address. The local stack runs no reverse proxy, and a header
+    from any other peer, the compose network's gateway included, is ignored by the
+    server before this code sees the request.
     """
     client = request.client
     if client is None:

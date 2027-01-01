@@ -34,6 +34,13 @@
  * and checks both that it plots no more than the cap and that it still reaches
  * its spike.
  *
+ * The sentence an empty window carries follows the resolution the server
+ * echoed (AAP 0.4.4, 0.7.5, N3): a raw window (≤ 6 h) is answered from the
+ * host's own samples and still says the host may have stopped reporting, while
+ * a `5m`/`1h` window is answered from a rollup bucket the aggregation task
+ * fills on its own schedule, so it names that resolution and the rollup and
+ * blames no host shown UP.
+ *
  * Every case drives the real component, the real query hooks and the
  * hand-written fetch double in `src/test/render.tsx` (AAP 0.5.4 pins no mocking
  * library). Recharts 3.11 lays out in jsdom from the fixed box
@@ -49,6 +56,7 @@ import type {
   AlertRule,
   AlertRuleOverride,
   AlertRuleWithOverrides,
+  MetricResolution,
   MetricResponse,
 } from '../../api/types';
 import type { MetricChartSeries } from '../../components/charts/MetricChart';
@@ -85,6 +93,15 @@ const MEM_METRICS: MetricResponse = {
 
 /** An empty family response: the chart says the window holds nothing to plot. */
 const EMPTY_METRICS: MetricResponse = { resolution: 'raw', series: [] };
+
+/**
+ * An empty family response as the server answers it at `resolution`: an empty
+ * rollup bucket (`5m`, `1h`) echoes the resolution it read, which is what the
+ * empty-window sentence is built from (AAP 0.4.4).
+ */
+function emptyMetrics(resolution: MetricResolution): MetricResponse {
+  return { resolution, series: [] };
+}
 
 /**
  * Disk as two filesystems answer it: one `used_percent` series per mount, each
@@ -607,5 +624,47 @@ describe('MetricsTab: the two network directions are distinguishable', () => {
     expect(
       curves.filter((curve) => curve.getAttribute('stroke-dasharray') === null),
     ).toHaveLength(1);
+  });
+});
+
+/* ============================================================================
+ * The empty-window sentence follows the answered bucket
+ * ========================================================================== */
+
+describe('MetricsTab: an empty window names the bucket that answered it', () => {
+  it.each([
+    { resolution: 'raw' as const, bucket: 'raw (30 s)', rollup: false },
+    { resolution: '5m' as const, bucket: '5-minute average', rollup: true },
+    { resolution: '1h' as const, bucket: '1-hour average', rollup: true },
+  ])('reads a $resolution empty window in its own terms', async ({ resolution, bucket, rollup }) => {
+    // All four families answer empty at one resolution, as they do for a range
+    // whose rollup bucket the aggregation task has not filled yet (AAP 0.4.4).
+    const empty = emptyMetrics(resolution);
+    installStub(tabHandlers([], { cpu: empty, mem: empty, disk: empty, net: empty }));
+    const { container } = renderMetricsTab();
+
+    const cpuCard = cardFor(container, 'CPU');
+    // The loading state is a status surface too, so wait for the sentence
+    // itself rather than for any status announcement.
+    await waitFor(() => {
+      expect(within(cpuCard).getByRole('status').textContent).toContain('No data in this window');
+    });
+    const sentence = within(cpuCard).getByRole('status').textContent ?? '';
+
+    if (rollup) {
+      // A rollup window names its resolution and the rollup, and says nothing
+      // about the host, which the header above still shows UP.
+      expect(sentence).toContain(`No data in this window at the ${bucket} resolution.`);
+      expect(sentence).toContain('rollup');
+      expect(sentence).not.toContain('stopped reporting');
+      expect(sentence.toLowerCase()).not.toContain('host');
+    } else {
+      // A raw window is the host's own samples, so the stopped-reporting notice
+      // stays (AAP N3, 0.10.2 feature 1) and no rollup is named.
+      expect(sentence).toBe(
+        'No data in this window. The host may have stopped reporting; check its status above.',
+      );
+      expect(sentence).not.toContain('rollup');
+    }
   });
 });

@@ -61,7 +61,7 @@ export interface HostHeaderProps {
 }
 
 /**
- * A gap wider than ten configured intervals is a host that was not reporting,
+ * A gap wider than ten declared intervals is a host that was not reporting,
  * not a cadence. While the control plane is away the agent spools its reports
  * and flushes them in sequence order on recovery (plan 0.4.2), so one outage in
  * the window would otherwise drag the measured interval far above the value the
@@ -70,7 +70,7 @@ export interface HostHeaderProps {
 const CADENCE_GAP_FACTOR = 10;
 
 /**
- * A gap narrower than a quarter of the configured interval is a duplicate or a
+ * A gap narrower than a quarter of the declared interval is a duplicate or a
  * spooled report landing twice — a retried window can arrive twice, which plan
  * 0.4.2 deduplicates for alerting but InfluxDB stores at its original
  * timestamp — and never a cadence a host reports at.
@@ -79,7 +79,7 @@ const CADENCE_TIGHT_FACTOR = 0.25;
 
 /**
  * Plan 0.10.2 measures the inter-report delta as 30 s ± 2 s, so a measured
- * interval further than 2 s from the configured one is drift worth showing.
+ * interval further than 2 s from the declared one is drift worth showing.
  */
 const CADENCE_TOLERANCE_SECONDS = 2;
 
@@ -155,11 +155,11 @@ export function formatReportAge(ms: number): string {
 
 /**
  * The *measured* report interval of a series, in seconds, rounded to one
- * decimal — derived from sample timestamps rather than from the configured
+ * decimal — derived from sample timestamps rather than from the declared
  * `report_interval_seconds`, so drift is observable instead of assumed (plan
  * 0.4.2, plan 0.10.2).
  *
- * The filters discard what is not a cadence. Gaps wider than 10× the configured
+ * The filters discard what is not a cadence. Gaps wider than 10× the declared
  * interval are host outages — or a spool flushing after one — and would pull the
  * median far above the real interval. Gaps narrower than 0.25× are duplicate or
  * replayed samples and would pull it far below. Gaps that survive are reduced
@@ -171,8 +171,8 @@ export function formatReportAge(ms: number): string {
  * reporting has no measurable cadence, and `measuring…` is the honest answer
  * rather than a fabricated number.
  */
-export function measureCadence(points: SeriesPoint[], configuredSeconds: number): number | null {
-  if (!Number.isFinite(configuredSeconds) || configuredSeconds <= 0) {
+export function measureCadence(points: SeriesPoint[], declaredSeconds: number): number | null {
+  if (!Number.isFinite(declaredSeconds) || declaredSeconds <= 0) {
     return null;
   }
 
@@ -192,8 +192,8 @@ export function measureCadence(points: SeriesPoint[], configuredSeconds: number)
   // response happened to serialise its points in.
   timestamps.sort((a, b) => a - b);
 
-  const minGapMs = configuredSeconds * 1_000 * CADENCE_TIGHT_FACTOR;
-  const maxGapMs = configuredSeconds * 1_000 * CADENCE_GAP_FACTOR;
+  const minGapMs = declaredSeconds * 1_000 * CADENCE_TIGHT_FACTOR;
+  const maxGapMs = declaredSeconds * 1_000 * CADENCE_GAP_FACTOR;
 
   const gaps: number[] = [];
   let previous: number | null = null;
@@ -229,7 +229,7 @@ export function measureCadence(points: SeriesPoint[], configuredSeconds: number)
 }
 /**
  * Seconds as a short quantity with its unit: `30 s`, `30.5 s`, `90 s`. The
- * measured cadence already carries one decimal, and a configured interval or a
+ * measured cadence already carries one decimal, and a declared interval or a
  * clock offset is a whole number of seconds, so a trailing `.0` is dropped.
  */
 function formatSeconds(seconds: number): string {
@@ -304,17 +304,17 @@ function selectCpuTotalSeries(series: readonly MetricSeries[]): MetricSeries | u
 }
 
 /**
- * The cadence line: the measured interval beside the configured one, or a
+ * The cadence line: the measured interval beside the declared one, or a
  * legible non-answer. `not measurable` means the metrics read failed;
  * `measuring…` means the window holds too few raw samples to measure yet; and a
  * window the server answered from a rollup has bucket spacing rather than
- * report spacing, so the configured interval is stated with the reason the
+ * report spacing, so the declared interval is stated with the reason the
  * cadence cannot be read there (plan 0.4.4, plan 0.10.2). None of them
  * fabricates a number (plan 0.4.2: drift is shown, never assumed).
  */
 function cadenceSummary(
   measured: number | null,
-  configuredSeconds: number,
+  declaredSeconds: number,
   failed: boolean,
   resolution: MetricResolution | null,
 ): string {
@@ -322,12 +322,12 @@ function cadenceSummary(
     return 'not measurable';
   }
   if (resolution !== null && resolution !== 'raw') {
-    return `configured ${configuredSeconds} s · not measurable at this range's ${RESOLUTION_LABELS[resolution]}`;
+    return `declared ${declaredSeconds} s · not measurable at this range's ${RESOLUTION_LABELS[resolution]}`;
   }
   if (measured === null) {
     return 'measuring…';
   }
-  return `measured ${formatSeconds(measured)} (configured ${configuredSeconds} s)`;
+  return `measured ${formatSeconds(measured)} (declared ${declaredSeconds} s)`;
 }
 
 /** What a non-healthy host announces: the state-message kind and its sentence. */

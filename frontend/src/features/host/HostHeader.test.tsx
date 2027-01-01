@@ -18,7 +18,7 @@
  * - **The cadence is measured from raw samples only.** A 5 m or 1 h rollup has
  *   bucket spacing rather than report spacing — 300 s or 3 600 s, which would
  *   read as a measured cadence and a drift badge no host reported — so the
- *   header states the configured interval and that the range cannot be measured
+ *   header states the declared interval and that the range cannot be measured
  *   instead (AAP 0.4.4, N3). A failed read and a window with too few raw
  *   samples keep their own legible non-answers.
  *
@@ -124,11 +124,11 @@ const SERVER_ERROR: StubResponse = {
 };
 
 /** The cadence line a raw window with report-spaced samples earns. */
-const MEASURED_30_S = 'measured 30 s (configured 30 s)';
+const MEASURED_30_S = 'measured 30 s (declared 30 s)';
 
 /** The sentence a rollup window earns instead of a fabricated cadence. */
 const FIVE_MINUTE_SENTENCE =
-  "configured 30 s · not measurable at this range's 5-minute average";
+  "declared 30 s · not measurable at this range's 5-minute average";
 
 /**
  * A chart screen's side of the page: it holds a range for this host through

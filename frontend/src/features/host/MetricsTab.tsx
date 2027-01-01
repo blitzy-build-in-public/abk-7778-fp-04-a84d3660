@@ -19,10 +19,16 @@
  *   hands them all to `MetricChart`, which draws one `ReferenceLine` per rule.
  *   A family with no rule, a disabled rule or a rule that has not loaded yet
  *   draws no line: no default threshold is invented here.
- * - **An empty window says so (plan 0.7.5, N3).** `MetricChart` renders its own
- *   `StateMessage` when a window holds no finite sample, so the tab draws no
- *   empty axis and stacks no second empty state on top of it; a failed read is
- *   an error state with a retry, never an empty chart.
+ * - **An empty window says so, in the terms of the bucket that answered it
+ *   (plan 0.7.5, N3, 0.4.4).** `MetricChart` renders its own `StateMessage`
+ *   when a window holds no finite sample, so the tab draws no empty axis and
+ *   stacks no second empty state on top of it; a failed read is an error state
+ *   with a retry, never an empty chart. The sentence follows the resolution the
+ *   server echoed: a raw window (≤ 6 h) is answered from the host's own
+ *   samples, so there "the host may have stopped reporting" is the truthful
+ *   possibility, while a `5m`/`1h` window is answered from a rollup bucket the
+ *   aggregation task fills on its own schedule and says so instead — a host
+ *   shown UP with a recent report is never blamed for a bucket still empty.
  *
  * Polling is `useHostMetrics`' own 30-second cadence, one report interval
  * (plan 0.4.5): this file starts no timer and overrides no interval. The poll
@@ -74,7 +80,7 @@ import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
-import { useSharedMetricRange } from '../../hooks/useMetricRange';
+import { RESOLUTION_LABELS, useSharedMetricRange } from '../../hooks/useMetricRange';
 import { chart, chartColors, colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 
 /* ============================================================================
@@ -129,9 +135,50 @@ const NET_SENT_KEY = 'net-sent';
 const FALLBACK_MOUNT_LABEL = 'filesystem';
 const FALLBACK_INTERFACE_LABEL = 'interface';
 
-/** The sentence an empty window carries (plan 0.7.5): a chart never shows a blank axis. */
-const EMPTY_WINDOW_MESSAGE =
+/**
+ * The sentence an empty raw window carries (plan 0.7.5, N3, 0.10.2 feature 1):
+ * a chart never shows a blank axis, and a raw window of at most 6 h is answered
+ * from the host's own samples, so "the host may have stopped reporting" is the
+ * truthful possibility there.
+ */
+const RAW_EMPTY_WINDOW_MESSAGE =
   'No data in this window. The host may have stopped reporting; check its status above.';
+
+/**
+ * The sentence an empty rollup window carries at `resolution` (plan 0.4.4,
+ * 0.7.5): a `5m` or `1h` window is answered from a bucket the Flux aggregation
+ * task fills on its own schedule (`raw_to_5m` every 5 minutes, `5m_to_1h` every
+ * hour), so a range wider than 6 h can hold no points while the host is
+ * reporting normally. The sentence names the resolution and the rollup and
+ * says nothing about the host's health (plan N3).
+ */
+function rollupEmptyWindowMessage(resolution: MetricResolution): string {
+  return `No data in this window at the ${RESOLUTION_LABELS[resolution]} resolution. This range is answered from the rollup, which fills as the aggregation task runs; a range of 6 hours or less reads the raw samples.`;
+}
+
+/**
+ * The empty-window sentence of every resolution the server echoes: one value
+ * per resolution, built once at module load, so the `emptyMessage` a chart is
+ * handed is one of three fixed strings for `MemoMetricChart`'s prop comparison
+ * rather than a sentence rebuilt on every render.
+ */
+const EMPTY_WINDOW_MESSAGES: Record<MetricResolution, string> = {
+  raw: RAW_EMPTY_WINDOW_MESSAGE,
+  '5m': rollupEmptyWindowMessage('5m'),
+  '1h': rollupEmptyWindowMessage('1h'),
+};
+
+/**
+ * The sentence a chart with nothing to plot says for the resolution the server
+ * echoed: the stopped-reporting sentence while no answer has arrived (`null`)
+ * or for a raw window, and the rollup sentence for a rollup window, so a
+ * healthy host shown UP is never blamed for a rollup bucket still empty (plan
+ * 0.7.5, N3, 0.4.4). Both are module constants, which keeps the memoised
+ * chart's props referentially stable.
+ */
+function emptyWindowMessage(resolution: MetricResolution | null): string {
+  return resolution === null ? RAW_EMPTY_WINDOW_MESSAGE : EMPTY_WINDOW_MESSAGES[resolution];
+}
 
 /** The backend's code for an unreachable metrics store (plan 0.3.3). */
 const STORAGE_UNAVAILABLE_CODE = 'storage_unavailable';
@@ -859,9 +906,9 @@ function DiskBreakdown({
  * the families whose data did not change. The props compared here are all
  * referentially stable while a family's response is unchanged: the series come
  * from a `useMemo` per query response (thinned inside it), the thresholds from
- * a `useMemo` per rules response, the y-domain, empty sentence and empty series
- * are module constants, and unit, title, loading and resolution label are
- * primitives compared by value.
+ * a `useMemo` per rules response, the y-domain, the empty sentence of each
+ * echoed resolution and the empty series are module constants, and unit, title,
+ * loading and resolution label are primitives compared by value.
  */
 const MemoMetricChart = memo(MetricChart);
 
@@ -1036,7 +1083,7 @@ export function MetricsTab(): ReactElement {
                 yDomain={PERCENT_DOMAIN}
                 thresholds={cpuThresholds}
                 loading={cpuQuery.isLoading}
-                emptyMessage={EMPTY_WINDOW_MESSAGE}
+                emptyMessage={emptyWindowMessage(cpuResolution ?? null)}
                 resolutionLabel={resolutionLabel}
               />
               <LatestValues values={cpuLatest} fields={CPU_LATEST_FIELDS} />
@@ -1061,7 +1108,7 @@ export function MetricsTab(): ReactElement {
                 yDomain={PERCENT_DOMAIN}
                 thresholds={memThresholds}
                 loading={memQuery.isLoading}
-                emptyMessage={EMPTY_WINDOW_MESSAGE}
+                emptyMessage={emptyWindowMessage(memResolution ?? null)}
                 resolutionLabel={resolutionLabel}
               />
               <LatestValues values={memLatest} fields={MEM_LATEST_FIELDS} />
@@ -1090,7 +1137,7 @@ export function MetricsTab(): ReactElement {
                   window={{ from, to }}
                   yDomain={PERCENT_DOMAIN}
                   loading={diskQuery.isLoading}
-                  emptyMessage={EMPTY_WINDOW_MESSAGE}
+                  emptyMessage={emptyWindowMessage(diskResolution ?? null)}
                   resolutionLabel={resolutionLabel}
                 />
               ) : (
@@ -1106,7 +1153,7 @@ export function MetricsTab(): ReactElement {
                     // so its chart carries no threshold to suggest otherwise.
                     thresholds={mount.tmpfs ? undefined : diskThresholds}
                     loading={diskQuery.isLoading}
-                    emptyMessage={EMPTY_WINDOW_MESSAGE}
+                    emptyMessage={emptyWindowMessage(diskResolution ?? null)}
                     resolutionLabel={resolutionLabel}
                   />
                 ))
@@ -1132,7 +1179,7 @@ export function MetricsTab(): ReactElement {
               unit="B/s"
               window={{ from, to }}
               loading={netQuery.isLoading}
-              emptyMessage={EMPTY_WINDOW_MESSAGE}
+              emptyMessage={emptyWindowMessage(netResolution ?? null)}
               resolutionLabel={resolutionLabel}
             />
           ) : (
@@ -1144,7 +1191,7 @@ export function MetricsTab(): ReactElement {
                 unit="B/s"
                 window={{ from, to }}
                 loading={netQuery.isLoading}
-                emptyMessage={EMPTY_WINDOW_MESSAGE}
+                emptyMessage={emptyWindowMessage(netResolution ?? null)}
                 resolutionLabel={resolutionLabel}
               />
             ))

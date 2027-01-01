@@ -35,7 +35,11 @@ The seven indexes are:
 * ``ix_notification_state_last_sent_at`` on ``notification_state (last_sent_at)`` — the
   30-day retention delete, which the composite primary key cannot serve.
 * ``ix_services_health_events_created_at`` on ``services_health_events (created_at)`` — the
-  30-day retention delete, which carries no ``service_id`` predicate.
+  30-day retention delete. That delete excludes each service's newest event through a
+  ``NOT IN`` subquery over a whole-table ``DISTINCT ON (service_id)`` select of ids, so its
+  only ``service_id`` reference is that anti-join and nothing bounds the range scan by
+  ``service_id``; the existing ``ix_services_health_events_service_created`` leads with
+  ``service_id`` and cannot serve it.
 * ``ix_job_runs_started_at`` on ``job_runs (started_at)`` — the 30-day retention delete,
   which the unique key on ``(job, run_key)`` cannot serve.
 

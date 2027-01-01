@@ -165,7 +165,7 @@ const CADENCE_METRICS: MetricResponse = {
 };
 
 /** The cadence line that raw series earns in the header. */
-const MEASURED_CADENCE = 'measured 30 s (configured 30 s)';
+const MEASURED_CADENCE = 'measured 30 s (declared 30 s)';
 
 /** The `401` an absent refresh cookie produces: the normal anonymous cold start. */
 const UNAUTHORIZED: StubResponse = {

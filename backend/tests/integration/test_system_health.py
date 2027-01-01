@@ -28,26 +28,24 @@ makes inside the scheduler is the registry of jobs itself, the same seam
 ``tests/unit/test_main_app.py`` uses to keep the loops from ticking: a ``Scheduler``
 holding two named jobs whose ticks this module chooses.
 
-Three **divergences from this module's brief** are asserted as the code behaves rather
-than as the brief described it, because the brief's wording and the delivered contract
-disagree:
+Three details of the delivered contract are asserted here, each as the product implements
+it:
 
-1. *Where the ``503`` comes from.* The brief asks for ``GET /api/v1/system/health`` to
-   answer ``503`` with the body naming ``database`` when PostgreSQL is unreachable. The
-   route's handler never answers ``503`` (``app/api/routes_system.py``): it reports
-   ``database.ok = False`` at ``200`` so the dashboard renders that component instead of an
-   error page, and the ``503`` an unreachable store does produce comes from the credential
-   gate, which fails first because this route authenticates. Both halves are asserted
-   below: ``503`` with ``storage_unavailable`` naming the relational store while the store
-   is unreachable at the credential read, and ``200`` with
-   ``database = {ok: false, detail: "database unreachable"}`` when the handler's own probe
-   fails. ``GET /healthz``, which needs no sign-in, is where the ``503`` gates the
+1. *Where the ``503`` comes from.* ``GET /api/v1/system/health`` answers ``503`` with
+   ``storage_unavailable`` naming the relational store while PostgreSQL is unreachable at
+   the credential read, because the credential gate fails first: the route authenticates.
+   The route's handler never answers ``503`` itself (``app/api/routes_system.py``): it
+   reports ``database.ok = False`` at ``200`` so the dashboard renders that component
+   instead of an error page. Both halves are asserted below: the ``503`` from the
+   credential gate, and ``200`` carrying
+   ``database = {ok: false, detail: "database unreachable"}`` when the handler's own
+   probe fails. ``GET /healthz``, which needs no sign-in, is where the ``503`` gates the
    container.
-2. *The job vocabulary.* The brief lists six job names; the report publishes the twelve
-   ``docs/api.md`` and ``app/schemas/system.py`` document — the nine scheduled loops,
-   the two ingest stages and the notification dispatcher. The six are asserted as a subset
-   and the set is asserted to be exactly the documented one, so an invented name still
-   fails.
+2. *The job vocabulary.* The report publishes the twelve job names ``docs/api.md`` and
+   ``app/schemas/system.py`` document — the nine scheduled loops, the two ingest stages
+   and the notification dispatcher. The set of reported names is asserted to be exactly
+   that documented set, so an invented name fails, and the six loops a report must always
+   carry are asserted as a subset of it.
 3. *What stamps ``last_run_at``.* The scheduler stamps a successful tick with
    ``datetime.now(UTC)`` rather than an injected clock — there is no ``now`` fixture in
    ``tests/conftest.py``. The worker cases therefore drive the scheduler the router
@@ -134,8 +132,9 @@ _DOCUMENTED_JOBS: frozenset[str] = frozenset(
     }
 )
 
-#: The six jobs the brief names as the least the report must carry (plan 0.7.4's worker
-#: table). Asserted as a subset of :data:`_DOCUMENTED_JOBS`.
+#: The six loops a report must always carry: the liveness sweep, alert evaluation, the
+#: topology refresh, log partition maintenance, retention and the Influx task sync.
+#: Asserted as a subset of :data:`_DOCUMENTED_JOBS`.
 _REQUIRED_JOBS: tuple[str, ...] = (
     scheduler_module.JOB_LIVENESS,
     scheduler_module.JOB_EVALUATION,
@@ -472,8 +471,8 @@ async def test_health_answers_503_while_postgres_is_unreachable_at_the_credentia
 
     The handler never answers 503 itself; the credential gate this route authenticates
     through fails first, and ``app.db.session.database_unavailable`` classifies the
-    driver's connectivity failure. The brief calls this the one case the endpoint fails,
-    and it is: a store or an agent outage must not take the health surface down with it.
+    driver's connectivity failure. It is the one case the endpoint fails, and it must be:
+    a store or an agent outage cannot take the health surface down with it.
     """
     outage = _OutageSession(db_session, ConnectionRefusedError(111, "Connection refused"))
     healthy_override = app_instance.dependency_overrides[get_session]
@@ -562,10 +561,11 @@ async def test_health_publishes_exactly_the_documented_jobs(
 
     The scheduler the router reports holds the real ``default_jobs()``, so this is the
     vocabulary both health endpoints publish beside the two ingest stages and the
-    notification dispatcher. The six the brief names are asserted separately, because
-    they are the loops plan 0.7.4's worker table fixes. The entry into the lifespan is
-    asserted too: the list is what the scheduler the application actually started runs,
-    not a list built by the test.
+    notification dispatcher. The six loops a report must always carry — ``liveness``,
+    ``evaluation``, ``topology``, ``log_partitions``, ``retention`` and ``influx_tasks`` —
+    are asserted separately as a subset. The entry into the lifespan is asserted too: the
+    list is what the scheduler the application actually started runs, not a list built by
+    the test.
     """
     jobs = _jobs(await _health(client, viewer_headers))
 

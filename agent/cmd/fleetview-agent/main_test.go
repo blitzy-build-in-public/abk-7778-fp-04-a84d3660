@@ -343,12 +343,14 @@ func decodeJSONLogRecord(t *testing.T, line string) map[string]any {
 	return record
 }
 
-// TestStartupFailureLogsTheErrorBoundedAndRedacted drives the startup path that
-// used to print err.Error() raw: building the collaborators fails with a
-// filesystem message naming a state directory whose path holds the agent token,
-// and the ERROR record the agent logs must carry the reporter's redaction and
-// bound rather than the raw text (AAP §0.14.1: agent logs are always safe to
-// paste).
+// TestStartupFailureLogsTheErrorBoundedAndRedacted pins the invariant the
+// startup ERROR record ("the agent could not be started") must hold: building
+// the collaborators fails with a filesystem message naming a state directory
+// whose path holds the agent token, and the record's error attribute carries
+// the reporter's redaction and bound rather than the raw text — no token or
+// token prefix, "[redacted]" in its place, at most maxLoggedErrorBytes bytes
+// and marked as truncated with "..." (AAP §0.14.1: agent logs are always safe
+// to paste).
 func TestStartupFailureLogsTheErrorBoundedAndRedacted(t *testing.T) {
 	const token = "agent-token-must-not-leak"
 
@@ -697,9 +699,10 @@ func countLogRecords(out, level, text string) int {
 	return n
 }
 
-// TestSendReportLogsAnUnreachableOutcomeOnce pins the delivery outcome to one
-// record: the reporter logs the unreachable-and-spooled outcome itself, and
-// sendReport no longer logs a second record for the same cycle.
+// TestSendReportLogsAnUnreachableOutcomeOnce pins the delivery outcome to
+// exactly one record per cycle: the reporter logs the unreachable-and-spooled
+// outcome itself as a WARN, sendReport contributes none of its own, and no
+// ERROR record is logged for a spooled report.
 func TestSendReportLogsAnUnreachableOutcomeOnce(t *testing.T) {
 	const token = "agent-token-must-not-leak"
 
@@ -733,9 +736,10 @@ func TestSendReportLogsAnUnreachableOutcomeOnce(t *testing.T) {
 	}
 }
 
-// TestSendReportLogsARefusedCredentialOnce pins the auth-failure outcome to one
-// record: the reporter logs the refused token itself, and sendReport no longer
-// logs a second ERROR for the same cycle.
+// TestSendReportLogsARefusedCredentialOnce pins the auth-failure outcome to
+// exactly one record per cycle: the reporter logs the refused token itself as
+// an ERROR, sendReport contributes none of its own, and no other ERROR record
+// is logged for that cycle.
 func TestSendReportLogsARefusedCredentialOnce(t *testing.T) {
 	const token = "agent-token-must-not-leak"
 

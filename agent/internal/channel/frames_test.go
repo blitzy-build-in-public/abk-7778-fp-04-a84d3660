@@ -749,7 +749,7 @@ func TestFrameTypeVocabulariesAreDisjoint(t *testing.T) {
 
 	// Operation names are payload vocabulary, not frame types: an op name that
 	// either predicate accepted would be routed as though a frame had arrived.
-	// docker.list is the one the prompt names, and the rest of the closed op
+	// docker.list is the representative op name; the rest of the closed op
 	// surface is checked beside it.
 	for _, op := range []string{
 		OpDockerList, OpDockerInspect, OpDockerLogs, OpDockerStart, OpDockerStop,

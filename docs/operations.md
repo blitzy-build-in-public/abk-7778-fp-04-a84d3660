@@ -309,12 +309,15 @@ and keeps`) is not in the dump either — a restore is a restart.
    its next accepted report takes it to `up` — while a `disabled` host stays `disabled`
    until `PATCH /api/v1/hosts/{id}` with `disabled: false`.
 2. Write the plaintext into the host's `/etc/fleetview/agent.token` (mode `0600`) with
-   whatever host-side tooling owns that file, and restart the agent
-   (`systemctl restart fleetview-agent`). In the composed stack a simulated host installs
-   its token from `/seed/<host-name>.token` in the `seed-data` volume, which is read-only
-   inside the container, so a token re-issued for a simulated host is minted and written
-   there in one run by the CLI in the `seed` service — the service that mounts the
-   volume — instead of by step 1:
+   whatever host-side tooling owns that file, then bring the agent back:
+   `systemctl reset-failed fleetview-agent && systemctl start fleetview-agent`. The agent
+   exited 1 on the refused token, so its crash loop has normally reached the unit's start
+   limit — 5 starts in 60 s — which a plain `systemctl restart` cannot pass until the
+   minute has elapsed; [docs/agent.md](agent.md) carries the same procedure. In the
+   composed stack a simulated host installs its token from `/seed/<host-name>.token` in
+   the `seed-data` volume, which is read-only inside the container, so a token re-issued
+   for a simulated host is minted and written there in one run by the CLI in the `seed`
+   service — the service that mounts the volume — instead of by step 1:
    `python -m app.cli rotate-token sim-host-a --seed-dir /seed`. Restart the host's
    container afterwards to install it; `### Rotate an agent token` carries both commands
    in full.
@@ -445,10 +448,14 @@ reads `auth_failed`.
 
 **Action.**
 1. Fix the host's reachability or the agent process and restart the agent
-   (`systemctl restart fleetview-agent`).
+   (`systemctl restart fleetview-agent`). A unit whose crash loop has already reached the
+   start limit refuses that restart, so clear the failed state first:
+   `systemctl reset-failed fleetview-agent && systemctl start fleetview-agent`.
 2. If the token was revoked or lost, re-issue it: `POST /api/v1/hosts/{id}/token` returns
-   the new `agent_token` once; write it to the host's `/etc/fleetview/agent.token` and
-   restart the agent.
+   the new `agent_token` once; write it to the host's `/etc/fleetview/agent.token`, then
+   `systemctl reset-failed fleetview-agent && systemctl start fleetview-agent`, because
+   the agent exits 1 on the refused token and its crash loop has normally reached the
+   start limit.
 3. The next accepted report marks the host `up`, closes the `down` interval and resolves
    the synthetic `host_down` alert instance, and its alert rules are evaluated again from
    that report: a silent host's metric alerts were left intact but not re-evaluated. A
@@ -886,6 +893,15 @@ placeholder and a comment:
 | SMTP credentials | `FLEETVIEW_SMTP_HOST`, `_PORT`, `_STARTTLS`, `_USERNAME`, `_PASSWORD`, `_FROM` | the backend |
 | Slack webhook | `FLEETVIEW_SLACK_WEBHOOK_URL` | the backend; the URL is itself the credential |
 | Bootstrap administrator | `FLEETVIEW_BOOTSTRAP_ADMIN_EMAIL`, `FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD` | the seed CLI only, never the server process |
+
+A value holding a `$` must be quoted in `.env`: compose's `--env-file` parser interpolates
+`$` in an unquoted or double-quoted value, so a generated JWT signing key, agent-token
+pepper, database password, InfluxDB token or SMTP password that contains one is rewritten
+— the text after the `$` is dropped with a "variable is not set" warning, or, if what
+remains is still 32 characters or longer, becomes a different key the backend starts on
+with no error to say so. Write such a value single-quoted (`FLEETVIEW_JWT_SECRET='…$…'`),
+which compose passes through exactly as written, or escape each `$` as `$$`, which
+arrives as one literal `$`.
 
 The one secret that lives on a managed host is the agent's own token, in
 `/etc/fleetview/agent.token` at mode `0600`; the control plane holds only its argon2id hash

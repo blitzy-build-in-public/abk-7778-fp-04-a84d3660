@@ -300,12 +300,11 @@ async def test_a_clock_offset_outside_int32_is_refused_422_and_writes_nothing(
     database: _Database,
     fake_influx: FakeInflux,
 ) -> None:
-    """A value ``hosts.clock_offset_ms`` cannot hold is ``422``, never a ``500`` at commit.
+    """A value ``hosts.clock_offset_ms`` cannot hold is ``422`` before any write.
 
-    The column is a 32-bit integer: an unbounded report reached the host row's UPDATE
-    and failed there, answering 500, and every later report from that host failed the
-    same way. The schema now refuses the value before any write, so the host row keeps
-    its pre-report state and no interval opens.
+    The column is a 32-bit integer, and the schema refuses a ``clock_offset_ms`` outside
+    that range at validation, so no statement runs: the host row keeps its pre-report
+    state and no status interval opens.
     """
     evaluator = _RecordingEvaluator()
     ingest.set_evaluator(evaluator)

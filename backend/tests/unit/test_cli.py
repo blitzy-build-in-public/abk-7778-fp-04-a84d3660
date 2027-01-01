@@ -15,6 +15,9 @@ store is asserted here:
 * **Validation before the database.** An invalid email, a short password, a blank host
   identifier and a password-prompt mismatch each exit non-zero with a message that names
   the field and never echoes the password — before any configuration is loaded.
+* **No password on argv.** ``create-user --password`` accepts only a source — ``-`` for
+  stdin and ``@PATH`` for a file — and a literal value is refused without being echoed,
+  because argv is readable in the process table and in shell history.
 * **``serve`` wiring.** uvicorn is started on ``app.main:app`` with the keepalive numbers
   from :mod:`app.agent_hub.protocol` (never hardcoded), no root log handler is installed,
   and a malformed environment is reported as one line naming the variable, not a
@@ -34,6 +37,7 @@ import ipaddress
 import logging
 import sys
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -375,9 +379,10 @@ def test_create_user_requires_an_email_and_a_known_role() -> None:
 
 
 def test_create_user_refuses_an_invalid_email_before_reading_settings(
-    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code = cli.main(["create-user", "--email", "not-an-email", "--password", _VALID_PASSWORD])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_VALID_PASSWORD + "\n"))
+    code = cli.main(["create-user", "--email", "not-an-email"])
     assert code == 1
     err = capsys.readouterr().err
     assert "email" in err
@@ -385,14 +390,80 @@ def test_create_user_refuses_an_invalid_email_before_reading_settings(
 
 
 def test_create_user_refuses_a_short_password_without_echoing_it(
-    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     short = "short-" + "pw"
-    code = cli.main(["create-user", "--email", "ops@fleetview.local", "--password", short])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(short + "\n"))
+    code = cli.main(["create-user", "--email", "ops@fleetview.local", "--password", "-"])
     assert code == 1
     err = capsys.readouterr().err
     assert "password" in err
     assert short not in err
+
+
+def test_create_user_refuses_a_literal_password_argument(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A password on argv would be readable in the process table for the command's life."""
+    literal = "literal-" + "argv-password"
+    code = cli.main(["create-user", "--email", "ops@fleetview.local", "--password", literal])
+    assert code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "command-line value" in captured.err
+    assert literal not in captured.out + captured.err
+
+
+def test_create_user_reads_the_password_from_the_stdin_source_on_a_terminal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An interactive ``--password -`` prompts once, without echo."""
+    monkeypatch.setattr(sys, "stdin", _Tty())
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": "tiny")
+    code = cli.main(["create-user", "--email", "ops@fleetview.local", "--password", "-"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "password" in err
+    assert "tiny" not in err
+
+
+def test_create_user_reads_the_password_from_a_file_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = tmp_path / "admin.pw"
+    secret.write_text("tiny\n", encoding="utf-8")
+    code = cli.main(["create-user", "--email", "ops@fleetview.local", "--password", f"@{secret}"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "password" in err
+    assert "tiny" not in err
+
+
+def test_create_user_reports_an_unreadable_password_file_without_its_content(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "absent.pw"
+    code = cli.main(["create-user", "--email", "ops@fleetview.local", "--password", f"@{missing}"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "cannot read the password file" in err
+    assert str(missing) in err
+
+    binary = tmp_path / "binary.pw"
+    binary.write_bytes(b"\xff\xfe\x00binary")
+    code = cli.main(["create-user", "--email", "ops@fleetview.local", "--password", f"@{binary}"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "cannot read the password file" in err
+    assert str(binary) in err
+
+
+def test_create_user_refuses_a_password_file_source_without_a_path(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = cli.main(["create-user", "--email", "ops@fleetview.local", "--password", "@"])
+    assert code == 1
+    assert "needs a file path" in capsys.readouterr().err
 
 
 def test_create_user_reads_the_password_from_a_non_interactive_stdin(

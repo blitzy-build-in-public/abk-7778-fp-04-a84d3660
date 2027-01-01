@@ -14,7 +14,10 @@
   control-plane row ids of that host's own log sources and deployment target. The
   compose seed job runs it on every ``make up``, so it is idempotent: a row that
   already exists is left untouched.
-* ``create-user`` creates one local dashboard account.
+* ``create-user`` creates one local dashboard account. Its password comes from an
+  interactive prompt, a non-interactive stdin or ``--password @PATH``; a literal password
+  is never accepted as a command-line value, because argv is readable in the process
+  table and in shell history for the life of the command.
 * ``rotate-token`` replaces one host's agent token, prints the plaintext once and,
   given ``--seed-dir``, rewrites that host's token file in the seed volume.
 
@@ -165,6 +168,13 @@ _DEFAULT_CONSECUTIVE_BREACHES: Final[int] = 2
 _DEFAULT_REPEAT_INTERVAL_SECONDS: Final[int] = 3600
 _ALERT_RECIPIENT: Final[str] = "ops@fleetview.local"
 _BOOTSTRAP_ADMIN_ROLE: Final[str] = "admin"
+
+# ``create-user --password`` names a password *source* and never carries the password
+# itself: a literal on argv is readable in the process table, in shell history and in every
+# `ps` listing for the life of the command (CWE-214). ``-`` reads one line from stdin and
+# ``@PATH`` reads the password from the file at PATH.
+_CREDENTIAL_SOURCE_STDIN: Final[str] = "-"
+_CREDENTIAL_SOURCE_FILE_PREFIX: Final[str] = "@"
 
 
 class _CliError(Exception):
@@ -412,9 +422,12 @@ def build_parser() -> argparse.ArgumentParser:
     create_user.add_argument(
         "--password",
         default=None,
+        metavar="SOURCE",
         help=(
-            "account password (12 characters or more); prompted for twice or read from a "
-            "non-interactive stdin when omitted"
+            "account password source (12 characters or more): '-' reads one line from stdin "
+            "and '@PATH' reads the file at PATH, since a literal password on the command line "
+            "would be visible in the process table and shell history; prompted for twice or "
+            "read from a non-interactive stdin when omitted"
         ),
     )
     create_user.set_defaults(handler=_create_user_command)
@@ -676,6 +689,10 @@ async def _seed_administrator(
     administrator exists, so it is a warning and a skipped row rather than a failure.
     An existing email is left exactly as it is — password digest and role included — so
     a later seed run cannot undo an administrator's password change.
+
+    The notes this adds to the summary name the account by role only: ``users.email`` is
+    personal data and the summary is the seed job's console output — the container log —
+    so the address never reaches it, on a creation or on a kept row either.
     """
     email = settings.bootstrap_admin_email
     password = settings.bootstrap_admin_password
@@ -692,12 +709,14 @@ async def _seed_administrator(
             "FLEETVIEW_BOOTSTRAP_ADMIN_PASSWORD"
         )
     payload = _user_create_payload(email, _BOOTSTRAP_ADMIN_ROLE, password)
-    existing = await session.scalar(
-        select(User.id).where(func.lower(User.email) == payload.email.lower())
+    existing_role = await session.scalar(
+        select(User.role).where(func.lower(User.email) == payload.email.lower())
     )
-    if existing is not None:
+    if existing_role is not None:
         summary.admins_kept += 1
-        summary.notes.append(f"administrator {payload.email} already exists: left unchanged")
+        summary.notes.append(
+            f"administrator account (role {existing_role}) already exists: left unchanged"
+        )
         return
     password_hash = await asyncio.to_thread(hash_password, payload.password)
     session.add(
@@ -709,7 +728,7 @@ async def _seed_administrator(
         )
     )
     summary.admins_created += 1
-    summary.notes.append(f"created administrator {payload.email}")
+    summary.notes.append(f"created the administrator account (role {payload.role})")
 
 
 async def _seed_host(
@@ -1173,6 +1192,55 @@ def _read_password() -> str:
     return first
 
 
+def _read_password_from_stdin() -> str:
+    """Return one password line from stdin, never echoed when stdin is a terminal.
+
+    This is the ``--password -`` source: the value is piped or typed, so unlike an argv
+    value it never appears in the process table or in shell history.
+    """
+    if sys.stdin is not None and not sys.stdin.isatty():
+        return sys.stdin.readline().rstrip("\r\n")
+    return getpass.getpass("Password: ")
+
+
+def _read_password_from_file(path: str) -> str:
+    """Return the account password held in ``path`` (the ``--password @PATH`` source).
+
+    The file's whole content is the password with only its trailing line break removed,
+    so a secret provisioned as a one-line file reads back exactly. A failure names the
+    path and the OS reason and never the content.
+    """
+    if not path:
+        raise _CliError(
+            "--password @PATH needs a file path, for example --password @/run/secrets/admin"
+        )
+    try:
+        content = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        reason = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+        raise _CliError(f"cannot read the password file {path}: {reason}") from None
+    return content.rstrip("\r\n")
+
+
+def _password_from_source(source: str) -> str:
+    """Resolve the ``create-user --password SOURCE`` argument to the password it names.
+
+    Only a source is accepted: ``-`` reads stdin and ``@PATH`` reads a file. A literal is
+    refused outright — accepting one would put the plaintext in the process table, in
+    shell history and in any ``ps`` record for the life of the command (CWE-214) — and the
+    refusal never repeats the value it was given.
+    """
+    if source == _CREDENTIAL_SOURCE_STDIN:
+        return _read_password_from_stdin()
+    if source.startswith(_CREDENTIAL_SOURCE_FILE_PREFIX):
+        return _read_password_from_file(source[len(_CREDENTIAL_SOURCE_FILE_PREFIX) :])
+    raise _CliError(
+        "a password must not be given as a command-line value: it would be visible in the "
+        "process table, shell history and ps output; pass --password - to read it from "
+        "stdin, --password @PATH to read it from a file, or omit --password to be prompted"
+    )
+
+
 async def _create_user(payload: UserCreate) -> int:
     """Insert one validated account, refusing an email that is already taken.
 
@@ -1210,10 +1278,13 @@ def _create_user_command(args: argparse.Namespace) -> int:
     The account is validated through :class:`UserCreate` before anything else, so a
     malformed address, an unknown role or a password outside 12..256 characters fails
     with the field's own message without opening a database connection. The plaintext
-    password is handed to :func:`app.security.passwords.hash_password` and never echoed
-    (plan 0.4.7).
+    password — read from a prompt, from stdin or from ``--password @PATH``, never from a
+    command-line value (CWE-214) — is handed to
+    :func:`app.security.passwords.hash_password` and never echoed (plan 0.4.7).
     """
-    password = str(args.password) if args.password is not None else _read_password()
+    password = (
+        _password_from_source(str(args.password)) if args.password is not None else _read_password()
+    )
     payload = _user_create_payload(str(args.email), str(args.role), password)
     _load_settings()
     return _run_in_loop(_create_user(payload))

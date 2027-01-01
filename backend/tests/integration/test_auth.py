@@ -44,23 +44,21 @@ window advances the ``clock`` fixture through the ``Limiter``'s documented injec
 clock. No test depends on another test's rows — ``db_clean`` truncates every application
 table before each database-backed test.
 
-**Three documented divergences from the brief this module was written against**, each
-recorded where the product's own contract says otherwise. None of them is edited here:
-the routes use the response models and the refusal the plan publishes.
+**Three contracts of this surface are easy to misread**, each asserted as the product
+implements it:
 
-1. *A deactivated account's login is ``401 unauthorized``, not ``403 forbidden``.*
-   ``app/api/routes_auth.py`` gives an unknown address, a wrong password and a deactivated
-   account one answer with one message so the form is not an account-enumeration oracle;
-   the refusal is asserted as implemented, and its message is compared against the
-   wrong-password message. A deactivated account's *existing* access token is ``403
-   forbidden``, which is ``app.api.deps.get_current_user``'s answer for a real identity
-   whose account is not allowed to act.
-2. *``GET /api/v1/users`` rows carry six keys, not five.* ``UserRead`` publishes
-   ``id, email, role, is_active, created_at, last_login_at`` — ``created_at`` is a
-   ``users`` column of plan 0.7.2 that the response model declares, so the exact key set
-   asserted here is the model's.
-3. *A duplicate email answers ``409`` with ``error.code == "conflict"``*, which is the
-   code ``app/schemas/common.py`` publishes for a collision with existing state.
+1. *A failed login gives one answer for three causes.* ``app/api/routes_auth.py`` answers
+   an unknown address, a wrong password and a deactivated account with one status
+   (``401 unauthorized``), one code and one message so the form is not an account-
+   enumeration oracle; the tests assert that single refusal and compare its message
+   against the wrong-password message. A deactivated account's *existing* access token is
+   ``403 forbidden``, which is ``app.api.deps.get_current_user``'s answer for a real
+   identity whose account is not allowed to act.
+2. *``GET /api/v1/users`` rows carry ``UserRead``'s six keys.* ``id, email, role,
+   is_active, created_at, last_login_at`` — ``created_at`` is a declared ``users`` column
+   the response model publishes, so the exact key set asserted here is the model's.
+3. *A duplicate email answers ``409`` with ``error.code == "conflict"``*, the code
+   ``app/schemas/common.py`` publishes for a collision with existing state.
 
 No user rules govern this folder (plan 0.12 records that none were provided).
 """
@@ -1070,9 +1068,9 @@ async def test_a_deactivated_account_cannot_log_in(
 
     ``app/api/routes_auth.py`` gives an unknown address, a wrong password and a
     deactivated account one status, one code and one message so the form cannot be used to
-    ask whether an address is registered. That is why the refusal here is ``401`` and not
-    the ``403`` the brief sketched: the caller is not yet authenticated, and a distinct
-    code would be the oracle the route avoids.
+    ask whether an address is registered. The caller is not yet authenticated, so the
+    refusal is ``401 unauthorized`` with that single message; the ``403`` belongs to a
+    real token whose account is deactivated, asserted beside this case.
     """
     deactivated = await make_user(
         "operator", email="deactivated@example.test", password=PASSWORD, is_active=False
@@ -1145,9 +1143,9 @@ def test_the_role_matrix_covers_every_published_dashboard_route(
 ) -> None:
     """Every dashboard route the application publishes is in this module's matrix.
 
-    This is the guard the brief asks for: a route added later without a role dependency
-    lands in the OpenAPI document and fails here until it is declared with the role it
-    requires, so no surface can reach production unclassified.
+    This guard fails until a new dashboard route is declared with the role it requires: a
+    route added without a role dependency lands in the OpenAPI document and fails here,
+    so no surface can reach production unclassified.
     """
     declared = (
         {(case.method, case.template) for case in ROLE_MATRIX}

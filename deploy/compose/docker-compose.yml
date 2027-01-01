@@ -14,14 +14,18 @@
 # documents, each falling back to the port plan 0.10.1 publishes, so a second
 # stack on one host moves its host ports from `.env` without editing this file.
 #
-# The substitutions are deliberately bare, with no `:?` required-variable
-# marker: `.env.example` documents that the bootstrap administrator's password
-# may be dropped from `.env` once the account exists, and a required marker on
-# any key would stop every compose command — `make down` included — from parsing
-# the file, instead of letting the process say which variable is missing.
-# `app/settings.py` validates every key when the process starts and refuses to
-# start naming the offending variable, so a blank value fails there, loudly and
-# by name (plan 0.4.7), and `make down` still works on a half-edited `.env`.
+# No substitution carries a `:?` required-variable marker: `.env.example`
+# documents that the bootstrap administrator's password may be dropped from
+# `.env` once the account exists, and a required marker on any key would stop
+# every compose command — `make down` included — from parsing the file, instead
+# of letting the process say which variable is missing. The required keys and
+# the keys whose documented default is blank stay bare, so a missing one reaches
+# `app/settings.py` as a blank value and the process refuses to start naming the
+# offending variable (plan 0.4.7); the keys whose documented default is
+# non-blank — the three bucket names, the SMTP port, the public URL, the log
+# retention window and the terminal session ceiling — carry a `:-default`
+# fallback instead, so dropping one from `.env` applies that default rather than
+# blanking it. `make down` still works on a half-edited `.env`.
 #
 # Bring-up order is expressed with conditions, not sleeps:
 #   postgres + influxdb healthy  ->  backend healthy  ->  seed exits 0  ->  sim hosts
@@ -75,19 +79,19 @@ x-backend-environment: &backend-environment
   FLEETVIEW_INFLUX_URL: ${FLEETVIEW_INFLUX_URL}
   FLEETVIEW_INFLUX_TOKEN: ${FLEETVIEW_INFLUX_TOKEN}
   FLEETVIEW_INFLUX_ORG: ${FLEETVIEW_INFLUX_ORG}
-  FLEETVIEW_INFLUX_BUCKET_RAW: ${FLEETVIEW_INFLUX_BUCKET_RAW}
-  FLEETVIEW_INFLUX_BUCKET_5M: ${FLEETVIEW_INFLUX_BUCKET_5M}
-  FLEETVIEW_INFLUX_BUCKET_1H: ${FLEETVIEW_INFLUX_BUCKET_1H}
+  FLEETVIEW_INFLUX_BUCKET_RAW: ${FLEETVIEW_INFLUX_BUCKET_RAW:-fleetview_raw}
+  FLEETVIEW_INFLUX_BUCKET_5M: ${FLEETVIEW_INFLUX_BUCKET_5M:-fleetview_5m}
+  FLEETVIEW_INFLUX_BUCKET_1H: ${FLEETVIEW_INFLUX_BUCKET_1H:-fleetview_1h}
   FLEETVIEW_SMTP_HOST: ${FLEETVIEW_SMTP_HOST}
-  FLEETVIEW_SMTP_PORT: ${FLEETVIEW_SMTP_PORT}
+  FLEETVIEW_SMTP_PORT: ${FLEETVIEW_SMTP_PORT:-1025}
   FLEETVIEW_SMTP_STARTTLS: ${FLEETVIEW_SMTP_STARTTLS}
   FLEETVIEW_SMTP_USERNAME: ${FLEETVIEW_SMTP_USERNAME}
   FLEETVIEW_SMTP_PASSWORD: ${FLEETVIEW_SMTP_PASSWORD}
   FLEETVIEW_SMTP_FROM: ${FLEETVIEW_SMTP_FROM}
   FLEETVIEW_SLACK_WEBHOOK_URL: ${FLEETVIEW_SLACK_WEBHOOK_URL}
-  FLEETVIEW_PUBLIC_URL: ${FLEETVIEW_PUBLIC_URL}
+  FLEETVIEW_PUBLIC_URL: ${FLEETVIEW_PUBLIC_URL:-http://localhost:8000}
   FLEETVIEW_CORS_ORIGINS: ${FLEETVIEW_CORS_ORIGINS}
-  FLEETVIEW_LOG_RETENTION_DAYS: ${FLEETVIEW_LOG_RETENTION_DAYS}
+  FLEETVIEW_LOG_RETENTION_DAYS: ${FLEETVIEW_LOG_RETENTION_DAYS:-14}
   FLEETVIEW_PTY_MAX_SESSION_SECONDS: ${FLEETVIEW_PTY_MAX_SESSION_SECONDS:-28800}
 
 # What the three simulated hosts have in common: the image built from

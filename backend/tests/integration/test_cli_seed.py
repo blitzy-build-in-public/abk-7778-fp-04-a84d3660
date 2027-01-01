@@ -95,6 +95,7 @@ _ADMIN_EMAIL = "admin@fleetview.local"
 _ADMIN_PASSWORD = "cli-seed-" + "admin-pw"
 _USER_PASSWORD = "cli-seed-" + "user-pw"
 _STDIN_PASSWORD = "cli-seed-" + "stdin-pw"
+_FILE_PASSWORD = "cli-seed-" + "file-pw"
 
 # The five alert rules the seed run ensures, in name order: the four operator rules the
 # request and plan 0.4.6 state, plus the system-owned rule behind the synthetic
@@ -537,6 +538,10 @@ def test_seed_creates_the_reference_data_and_is_idempotent(
     assert "service checks created=3 kept=0" in printed
     assert "deployment targets created=3 kept=0" in printed
     assert "log sources created=6 kept=0" in printed
+    # The administrator is named by role only: ``users.email`` is personal data and the
+    # seed job's console output is the seed container's log.
+    assert "created the administrator account (role admin)" in printed
+    assert _ADMIN_EMAIL not in printed
     assert _ADMIN_PASSWORD not in printed
     assert _PEPPER not in printed
     assert "$argon2id$" not in printed
@@ -735,8 +740,9 @@ def test_seed_leaves_an_existing_administrator_untouched(
     )
     assert _seed(database) == 0
     output = capsys.readouterr().out
-    assert "already exists: left unchanged" in output
+    assert "administrator account (role operator) already exists: left unchanged" in output
     assert "administrators created=0 kept=1" in output
+    assert _ADMIN_EMAIL not in output
     assert _read(database).users == ((_ADMIN_EMAIL, "operator", True, changed_hash),)
 
 
@@ -889,8 +895,11 @@ def test_seed_fails_cleanly_when_the_seed_directory_cannot_be_written(
 
 
 def test_create_user_creates_an_account_and_refuses_a_duplicate(
-    database: _Database, capsys: pytest.CaptureFixture[str]
+    database: _Database,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_USER_PASSWORD + "\n"))
     assert (
         cli.main(
             [
@@ -900,7 +909,7 @@ def test_create_user_creates_an_account_and_refuses_a_duplicate(
                 "--role",
                 "operator",
                 "--password",
-                _USER_PASSWORD,
+                "-",
             ]
         )
         == 0
@@ -916,6 +925,7 @@ def test_create_user_creates_an_account_and_refuses_a_duplicate(
     assert verify_password(_USER_PASSWORD, digest)
 
     # A duplicate address differing only in case is refused and adds no row.
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_USER_PASSWORD + "\n"))
     assert (
         cli.main(
             [
@@ -925,7 +935,7 @@ def test_create_user_creates_an_account_and_refuses_a_duplicate(
                 "--role",
                 "admin",
                 "--password",
-                _USER_PASSWORD,
+                "-",
             ]
         )
         == 1
@@ -935,6 +945,24 @@ def test_create_user_creates_an_account_and_refuses_a_duplicate(
     assert "already exists" in captured.err
     assert _USER_PASSWORD not in captured.err
     assert _read(database).users == snapshot.users
+
+
+def test_create_user_reads_the_password_from_a_file(
+    database: _Database, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--password @PATH`` provisions a password without putting it on argv."""
+    secret = tmp_path / "viewer.pw"
+    secret.write_text(_FILE_PASSWORD + "\n", encoding="utf-8")
+    assert (
+        cli.main(["create-user", "--email", "file@fleetview.local", "--password", f"@{secret}"])
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert "file@fleetview.local" in captured.out
+    assert _FILE_PASSWORD not in captured.out + captured.err
+    email, role, active, digest = _read(database).users[0]
+    assert (email, role, active) == ("file@fleetview.local", "viewer", True)
+    assert verify_password(_FILE_PASSWORD, digest)
 
 
 def test_create_user_defaults_to_viewer_and_reads_the_password_from_stdin(

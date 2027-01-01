@@ -1,8 +1,7 @@
 """Integration tests for ``app.api.routes_uptime`` over the shared migrated harness.
 
-Two reads plan 0.7.3 publishes for feature 9 and the tree did not serve until this module
-existed: ``GET /api/v1/uptime`` (availability intervals and their totals) and
-``GET /api/v1/incidents`` (the merged status, alert and deployment timeline). What is
+Two reads of feature 9: ``GET /api/v1/uptime`` (availability intervals and their totals)
+and ``GET /api/v1/incidents`` (the merged status, alert and deployment timeline). What is
 asserted here is the contract a client sees over ASGI against the real tables:
 
 * **Uptime, per host.** The intervals of a window are clipped to it, carry their recorded

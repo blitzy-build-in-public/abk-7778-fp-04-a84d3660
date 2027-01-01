@@ -74,7 +74,7 @@ import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
-import { useMetricRange } from '../../hooks/useMetricRange';
+import { useSharedMetricRange } from '../../hooks/useMetricRange';
 import { chart, chartColors, colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 
 /* ============================================================================
@@ -904,7 +904,10 @@ export function MetricsTab(): ReactElement {
   // or the poll cadence from the resolution, so this feedback cannot refetch
   // or loop (plan 0.4.4).
   const [serverResolution, setServerResolution] = useState<MetricResolution | undefined>(undefined);
-  const { range, setRange, from, to, resolutionLabel } = useMetricRange({
+  // The tab owns the range its four family reads use, so it publishes it for
+  // this host: the host header follows the same range and shares these cache
+  // entries instead of polling a window of its own (plan 0.4.5).
+  const { range, setRange, from, to, resolutionLabel } = useSharedMetricRange(hostId, {
     initialRange: '1h',
     resolution: serverResolution,
   });

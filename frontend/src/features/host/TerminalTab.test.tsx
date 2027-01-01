@@ -25,7 +25,7 @@
  */
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { Link, Route, Routes } from 'react-router';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
   AuthUser,
@@ -175,6 +175,99 @@ function terminalStage(container: HTMLElement): HTMLElement {
   return stage;
 }
 
+/**
+ * A `ResizeObserver` the case fires itself: it records the elements the panel
+ * observes and whether it has been disconnected, so one notification can be
+ * delivered on demand and the observed ancestors asserted. The vitest config's
+ * `unstubGlobals` restores the environment's own observer after each case.
+ */
+class ControlledResizeObserver implements ResizeObserver {
+  static instances: ControlledResizeObserver[] = [];
+
+  readonly observed: Element[] = [];
+  disconnected = false;
+  private readonly callback: ResizeObserverCallback;
+
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+    ControlledResizeObserver.instances.push(this);
+  }
+
+  observe(target: Element): void {
+    this.observed.push(target);
+  }
+
+  unobserve(target: Element): void {
+    const index = this.observed.indexOf(target);
+    if (index >= 0) {
+      this.observed.splice(index, 1);
+    }
+  }
+
+  disconnect(): void {
+    this.disconnected = true;
+    this.observed.length = 0;
+  }
+
+  /** Delivers one notification, as a browser does when an observed box resizes. */
+  notify(): void {
+    act(() => {
+      this.callback([], this);
+    });
+  }
+
+  /** Drops every observer a previous case left behind. */
+  static reset(): void {
+    ControlledResizeObserver.instances = [];
+  }
+}
+
+/** The live stage a case opened under the controlled observer. */
+interface LiveStage {
+  readonly stage: HTMLElement;
+  readonly socket: FakeWebSocket;
+  readonly unmount: () => void;
+  readonly stageObserver: ControlledResizeObserver;
+}
+
+/**
+ * Renders the route and opens one live session with the controlled observer
+ * installed, at the 1280x900 baseline where a stage 455px down the document
+ * leaves 421px above the fold. The returned `stageObserver` is the one that
+ * subscribed to the stage's ancestors — `Terminal` builds an observer of its own
+ * for the surface inside the stage, and that one is not the stage's.
+ */
+async function openLiveStage(): Promise<LiveStage> {
+  ControlledResizeObserver.reset();
+  vi.stubGlobal('ResizeObserver', ControlledResizeObserver);
+  installStub(terminalHandlers());
+  const registry = installSockets();
+  const { container, unmount } = renderTerminalRoute(`/hosts/${HOST_A_ID}/terminal`);
+  const openButton = await screen.findByRole('button', { name: OPEN_TERMINAL_LABEL });
+  const stage = terminalStage(container);
+  Object.defineProperty(stage, 'getBoundingClientRect', {
+    configurable: true,
+    value: () => ({ top: 455, width: 1048.92, height: 0 }) as DOMRect,
+  });
+  fireEvent.click(openButton);
+  await waitFor(() => {
+    expect(registry.instances).toHaveLength(1);
+  });
+  const socket = registry.last();
+  act(() => {
+    socket.emitOpen();
+  });
+  const observers = ControlledResizeObserver.instances.filter((observer) =>
+    observer.observed.some((element) => element !== stage && element.contains(stage)),
+  );
+  expect(observers).toHaveLength(1);
+  const stageObserver = observers[0];
+  if (stageObserver === undefined) {
+    throw new Error('TerminalTab subscribed no observer to the stage ancestors');
+  }
+  return { stage, socket, unmount, stageObserver };
+}
+
 /** The `{"error": {code, message, details}}` envelope the API answers with (AAP 0.7.3). */
 function errorEnvelope(code: string, message: string): object {
   return { error: { code, message, details: {} } };
@@ -190,6 +283,8 @@ afterEach(() => {
   resetStreamForTests();
   sockets?.uninstall();
   stub?.uninstall();
+  vi.unstubAllGlobals();
+  ControlledResizeObserver.reset();
   sockets = null;
   stub = null;
 });
@@ -416,6 +511,94 @@ describe('TerminalTab: the stage takes its height from the session and the viewp
       window.innerHeight = originalInnerHeight;
     }
   });
+});
+
+/* ============================================================================
+ * The live stage re-measures when content appears above it (AAP 0.10.2)
+ * ========================================================================== */
+
+interface StageObserverTeardownCase {
+  readonly label: string;
+  readonly teardown: (socket: FakeWebSocket, unmount: () => void) => Promise<void>;
+}
+
+/**
+ * The two ways the live stage stops existing: the session ends, or the panel
+ * unmounts. Both drop the effect that sized the stage, so its observer is
+ * disconnected and an ancestor resize can no longer measure a stage that is
+ * gone.
+ */
+const STAGE_OBSERVER_TEARDOWN_CASES: readonly StageObserverTeardownCase[] = [
+  {
+    label: 'the session ends',
+    teardown: async (socket) => {
+      act(() => {
+        socket.emitClose(1012, 'service restart');
+      });
+      expect(
+        await screen.findByText('The backend restarted, so the session ended.'),
+      ).toBeInTheDocument();
+    },
+  },
+  {
+    label: 'the panel unmounts',
+    teardown: (_socket, unmount) => {
+      unmount();
+      return Promise.resolve();
+    },
+  },
+];
+
+describe('TerminalTab: the live stage re-measures when content appears above it', () => {
+  it('re-measures the stage when an ancestor resizes, with no window resize', async () => {
+    const originalInnerHeight = window.innerHeight;
+    try {
+      window.innerHeight = 900;
+      const { stage, stageObserver } = await openLiveStage();
+      expect(stage.style.blockSize).toBe('421px');
+
+      // Every observed element is a strict ancestor of the stage — the boxes
+      // that grow when content appears above the card — never the stage itself.
+      expect(stageObserver.observed.length).toBeGreaterThan(0);
+      for (const element of stageObserver.observed) {
+        expect(element).not.toBe(stage);
+        expect(element.contains(stage)).toBe(true);
+      }
+
+      // The shell's alert banner and the stale-data notice push the stage 100px
+      // further down the document; no window resize is dispatched.
+      Object.defineProperty(stage, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => ({ top: 555, width: 1048.92, height: 0 }) as DOMRect,
+      });
+      stageObserver.notify();
+
+      // 900 − 555 − 24 = 321px above the fold, down from 421px.
+      expect(stage.style.blockSize).toBe('321px');
+      expect(stageObserver.disconnected).toBe(false);
+    } finally {
+      window.innerHeight = originalInnerHeight;
+    }
+  });
+
+  it.each(STAGE_OBSERVER_TEARDOWN_CASES)(
+    'disconnects the stage observer when $label',
+    async ({ teardown }) => {
+      const originalInnerHeight = window.innerHeight;
+      try {
+        window.innerHeight = 900;
+        const { socket, unmount, stageObserver } = await openLiveStage();
+        expect(stageObserver.disconnected).toBe(false);
+
+        await teardown(socket, unmount);
+
+        expect(stageObserver.disconnected).toBe(true);
+        expect(stageObserver.observed).toHaveLength(0);
+      } finally {
+        window.innerHeight = originalInnerHeight;
+      }
+    },
+  );
 });
 
 /* ============================================================================

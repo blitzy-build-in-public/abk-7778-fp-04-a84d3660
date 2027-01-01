@@ -4,7 +4,7 @@
  *
  * A Settings table sits in a card whose width follows the viewport, so the same
  * seven-column audit trail that fits a desktop cannot fit a tablet or a phone:
- * at 1280 the table region is 1049 px, at 768 it is 537 px and at 375 it is
+ * at 1280 the table region is 1032 px, at 768 it is 520 px and at 375 it is
  * 279 px. Rather than scrolling a fixed layout sideways inside the card (which
  * hides whole columns behind an unsignposted horizontal scroll), each panel
  * measures its own region and takes one of three tiers:
@@ -21,9 +21,13 @@
  * at which its tier actually fits, taken from the rendered tables rather than
  * estimated: the widest `wide` layout (the six-column host-token table, its
  * three one-line action buttons included) needs 1001 px, and the widest
- * `medium` layout (the five-column users table) needs 526 px. Choosing the next
- * step above each keeps every table inside its region at every width instead of
- * overflowing in the band between a threshold and the width its layout needs.
+ * `medium` layout (the audit trail's four columns) needs 472 px. Choosing a
+ * threshold above each keeps every table inside its region at every width
+ * instead of overflowing in the band between a threshold and the width its
+ * layout needs — and keeping the threshold clear of both ends leaves it slack:
+ * the medium floor sits 24 px above the widest medium table and 24 px below the
+ * region a 768 px viewport gives the card, so a tablet keeps the priority
+ * columns whether or not its browser reserves room for a vertical scrollbar.
  *
  * The tier is viewport state, never server state (plan 0.14.1): it is derived
  * from the element's measured inline size and holds nothing the API returned.
@@ -42,23 +46,24 @@ export type TableDensity = 'wide' | 'medium' | 'narrow';
 /**
  * Inline size at which the full column set fits — sixteen steps of the spacing
  * scale (1024 px), the first step above the 1001 px the widest wide table
- * needs. A 1280 px viewport gives its card's region 1049 px, so the desktop
+ * needs. A 1280 px viewport gives its card's region 1032 px, so the desktop
  * layout still shows every column.
  */
 export const WIDE_MIN_INLINE_SIZE: number = spacePx[8] * 16;
 
 /**
  * Inline size at which the priority column set fits — eight steps of the scale
- * plus one more (536 px), the first whole step above the 526 px the widest
- * medium table needs. A 768 px viewport gives its card's region 537 px, so the
- * tablet layout still shows the priority columns.
+ * less one 16 px step (496 px). The widest medium table needs 472 px, so the
+ * floor leaves 24 px above it, and the 520 px a 768 px viewport gives the card
+ * leaves 24 px above the floor: a classic scrollbar on that viewport still
+ * clears it, which a floor set at the region's own width would not.
  */
-export const MEDIUM_MIN_INLINE_SIZE: number = spacePx[8] * 8 + spacePx[5];
+export const MEDIUM_MIN_INLINE_SIZE: number = spacePx[8] * 8 - spacePx[4];
 
 /**
  * The tier a region of `inlineSize` pixels takes. Pure so the two boundaries
  * can be pinned without a DOM: `wide` at and above 1024, `medium` at and above
- * 536, `narrow` below it.
+ * 496, `narrow` below it.
  */
 export function tableDensity(inlineSize: number): TableDensity {
   if (inlineSize >= WIDE_MIN_INLINE_SIZE) {

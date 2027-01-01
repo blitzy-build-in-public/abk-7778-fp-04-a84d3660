@@ -5,9 +5,10 @@
  * Two seams are pinned here:
  *
  * 1. The pure tier function takes its two boundaries from the spacing scale
- *    (536 px and 1024 px) and answers `narrow` below the first, `medium` at and
+ *    (496 px and 1024 px) and answers `narrow` below the first, `medium` at and
  *    above it, and `wide` at and above the second — checked either side of both
- *    thresholds.
+ *    thresholds, and the medium floor checked against the region a 768 px
+ *    viewport gives the card with or without a classic scrollbar.
  * 2. The hook follows its element with a ResizeObserver, reports the tier from
  *    the observer's content width, reads the element's width once on attach so
  *    the first paint is not the wide layout, re-renders only when the tier
@@ -113,9 +114,9 @@ afterEach(() => {
 
 describe('tableDensity — the pure tier function', () => {
   it('composes both thresholds from the spacing scale (plan 0.6.5)', () => {
-    expect(MEDIUM_MIN_INLINE_SIZE).toBe(spacePx[8] * 8 + spacePx[5]);
+    expect(MEDIUM_MIN_INLINE_SIZE).toBe(spacePx[8] * 8 - spacePx[4]);
     expect(WIDE_MIN_INLINE_SIZE).toBe(spacePx[8] * 16);
-    expect(MEDIUM_MIN_INLINE_SIZE).toBe(536);
+    expect(MEDIUM_MIN_INLINE_SIZE).toBe(496);
     expect(WIDE_MIN_INLINE_SIZE).toBe(1024);
   });
 
@@ -123,17 +124,31 @@ describe('tableDensity — the pure tier function', () => {
     [0, 'narrow'],
     [279, 'narrow'],
     [448, 'narrow'],
-    [535, 'narrow'],
-    [536, 'medium'],
-    [537, 'medium'],
+    [495, 'narrow'],
+    [496, 'medium'],
+    [497, 'medium'],
+    [520, 'medium'],
     [895, 'medium'],
     [896, 'medium'],
     [1023, 'medium'],
     [1024, 'wide'],
-    [1049, 'wide'],
+    [1032, 'wide'],
     [1488, 'wide'],
   ])('reads %i px as the %s tier', (inlineSize, expected) => {
     expect(tableDensity(inlineSize)).toBe(expected);
+  });
+
+  it('keeps a 768 px viewport in the medium tier with room to spare', () => {
+    // A 768 px viewport gives the card's table region 520 px; a browser that
+    // reserves 15 px for a classic vertical scrollbar leaves it 505 px. The
+    // medium floor sits below both, so the tablet layout does not fall to the
+    // stacked narrow tier over a scrollbar.
+    expect(tableDensity(520)).toBe('medium');
+    expect(tableDensity(520 - 15)).toBe('medium');
+    // The widest medium table needs 472 px, which the floor clears by 24 px and
+    // that region by 33 px and 48 px.
+    expect(MEDIUM_MIN_INLINE_SIZE - 472).toBeGreaterThanOrEqual(20);
+    expect(505 - MEDIUM_MIN_INLINE_SIZE).toBeGreaterThanOrEqual(8);
   });
 });
 

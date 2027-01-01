@@ -284,15 +284,16 @@ const ROW_ACTIONS_NOWRAP_STYLE: CSSProperties = {
  * scale (plan 0.6.5): the host name and the agent version beneath it share one
  * 96 px cap (a 120 px column), which keeps the six wide columns — Host 120,
  * Status 97, Token last four 140, Token created 151, Token revoked 151 and
- * Actions 365 — inside the 1049 px region a 1280 px viewport gives the table.
+ * Actions 365 — inside the 1032 px region a 1280 px viewport gives the table.
  */
 const HOST_NAME_CAP = `calc(${space[8]} + ${space[6]})`;
 const AGENT_VERSION_CAP = HOST_NAME_CAP;
 
 /**
- * Upper bounds for the medium tier, where four columns share a 537 px region:
+ * Upper bounds for the medium tier, where four columns share a 520 px region:
  * the host name and version are capped at 88 px and each labelled token line at
- * 160 px, keeping the four columns' minimums inside 527 px.
+ * 160 px, which holds the four columns' minimum at 443 px — inside the 496 px
+ * medium floor and the region a 768 px viewport gives the card.
  */
 const MEDIUM_HOST_NAME_CAP = `calc(${space[8]} + ${space[5]})`;
 const MEDIUM_AGENT_VERSION_CAP = MEDIUM_HOST_NAME_CAP;
@@ -704,10 +705,10 @@ function TokenRevokedCell({ host }: { host: HostSummary }): ReactElement {
  *   Actions. Host names and timestamps stay on one line and the three row
  *   controls share one line, so nothing wraps mid-word or onto a second row at
  *   1280.
- * - `medium` (≥ 536 px): four columns — Host (name, then version), Status
+ * - `medium` (≥ 496 px): four columns — Host (name, then version), Status
  *   badge, Token (last four, created and revoked as labelled small lines) and
  *   Actions, which may wrap at this width.
- * - `narrow` (< 536 px): one column whose cell is a record of every field with
+ * - `narrow` (< 496 px): one column whose cell is a record of every field with
  *   the row's controls inside it, so the table, its caption and its empty-state
  *   cell span exactly the visible region.
  */

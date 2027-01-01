@@ -42,10 +42,10 @@
  *   `Toast`.
  * - **The table fits its card at every width** (plan 0.9.2). The table region
  *   is measured with `useTableDensity`, and the columns follow the resulting
- *   tier: wide shows all six columns, medium folds the two timestamps into one
- *   "Activity" cell, and narrow renders one "User" column of stacked
- *   label/value records — so no column is clipped and every field stays
- *   reachable without a horizontal scroll.
+ *   tier: wide shows all six columns, medium folds the account's active state
+ *   under its role and the two timestamps into one "Activity" cell, and narrow
+ *   renders one "User" column of stacked label/value records — so no column is
+ *   clipped and every field stays reachable without a horizontal scroll.
  * - **Every value comes from `theme.ts`** (plan 0.6.5). The only controls are
  *   the `Field`/`TextInput`/`Select`, `Button`, `Table`, `Modal`, `Toast`,
  *   `StateMessage`, `StatusBadge` and `Card` primitives; no colour, spacing,
@@ -1187,9 +1187,10 @@ function EditUserButton({
  * - **wide** — all six columns. The address is capped and truncating (the full
  *   address stays in `title`), the role and status are badges, and the two
  *   timestamps stay on one line so a date never breaks mid-month.
- * - **medium** — five columns: the two timestamps fold into one "Activity"
- *   cell, one small muted line each, so neither value is lost at a narrower
- *   width.
+ * - **medium** — four columns: the account's active state folds beneath its
+ *   role badge and the two timestamps into one "Activity" cell, one small muted
+ *   line each, so neither value is lost at a narrower width and the four
+ *   headers leave the region the slack the tier threshold is set below.
  * - **narrow** — one "User" column whose cell is a stacked label/value record
  *   carrying every field the wide table shows, Edit included.
  */
@@ -1222,25 +1223,24 @@ function usersColumns(density: TableDensity, onEdit: (user: User) => void): Tabl
     return [
       {
         key: 'email',
-        width: '22%',
+        width: '26%',
         header: COLUMN_EMAIL,
         render: (user) => <TruncatedText text={user.email} maxInlineSize={MEDIUM_EMAIL_CAP} />,
       },
       {
         key: 'role',
-        width: '19%',
+        width: '22%',
         header: COLUMN_ROLE,
-        render: (user) => <RoleBadge user={user} />,
-      },
-      {
-        key: 'status',
-        width: '17%',
-        header: COLUMN_STATUS,
-        render: (user) => <UserStatusBadge user={user} />,
+        render: (user) => (
+          <StackedLines>
+            <RoleBadge user={user} />
+            <UserStatusBadge user={user} />
+          </StackedLines>
+        ),
       },
       {
         key: 'activity',
-        width: '25%',
+        width: '30%',
         header: COLUMN_ACTIVITY,
         render: (user) => (
           <StackedLines>
@@ -1259,7 +1259,7 @@ function usersColumns(density: TableDensity, onEdit: (user: User) => void): Tabl
       },
       {
         key: 'actions',
-        width: '17%',
+        width: '22%',
         header: COLUMN_ACTIONS,
         align: 'right',
         render: (user) => <EditUserButton user={user} onEdit={onEdit} />,

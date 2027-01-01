@@ -33,6 +33,7 @@
  * timer (AAP 0.14.2).
  */
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import type { ReactElement } from 'react';
 import { Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -45,6 +46,7 @@ import type {
   StreamClientMessage,
 } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
+import { useSharedMetricRange } from '../../hooks/useMetricRange';
 import { resetStreamForTests } from '../../hooks/useStream';
 import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
 import type {
@@ -140,7 +142,30 @@ const NOT_FOUND_HEADING = 'Host not found';
 const METRICS_WITNESS = 'host metrics section witness';
 const LOGS_WITNESS = 'host logs section witness';
 const CONTAINER_WITNESS = 'container log view witness';
+const RANGE_WITNESS = 'host range section witness';
 const FLEET_WITNESS = 'fleet overview witness';
+
+/**
+ * Three raw samples one report interval apart: enough for the host header to
+ * measure the 30 s cadence the host reports at (AAP 0.10.2 row 1).
+ */
+const CADENCE_METRICS: MetricResponse = {
+  resolution: 'raw',
+  series: [
+    {
+      field: 'usage_idle',
+      tag: { cpu: 'cpu-total' },
+      points: [
+        ['2026-05-04T10:14:00.000Z', 88],
+        ['2026-05-04T10:14:30.000Z', 88],
+        ['2026-05-04T10:15:00.000Z', 88],
+      ],
+    },
+  ],
+};
+
+/** The cadence line that raw series earns in the header. */
+const MEASURED_CADENCE = 'measured 30 s (configured 30 s)';
 
 /** The `401` an absent refresh cookie produces: the normal anonymous cold start. */
 const UNAUTHORIZED: StubResponse = {
@@ -228,9 +253,20 @@ function installSockets(): WebSocketFakeRegistry {
 }
 
 /**
+ * A child section that holds a metric range for the host the way `MetricsTab`
+ * does, so a case can check that the page's header follows the range its
+ * section owns rather than keeping a window of its own (AAP 0.4.5).
+ */
+function RangeHoldingSection(): ReactElement {
+  const { range } = useSharedMetricRange(HOST_ID, { initialRange: '6h' });
+  return <p>{`${RANGE_WITNESS} ${range}`}</p>;
+}
+
+/**
  * The `/hosts/:id` route with the sections a case can land on — the index
- * (metrics), the logs section and one container's log view — plus the fleet
- * overview root the `404` state sends the visitor back to.
+ * (metrics), the logs section, one container's log view and a section that
+ * holds its own metric range — plus the fleet overview root the `404` state
+ * sends the visitor back to.
  */
 function renderHostPage(route: string): ReturnType<typeof renderWithProviders> {
   return renderWithProviders(
@@ -238,6 +274,7 @@ function renderHostPage(route: string): ReturnType<typeof renderWithProviders> {
       <Route path="/hosts/:id" element={<HostDetailPage />}>
         <Route index element={<p>{METRICS_WITNESS}</p>} />
         <Route path="logs" element={<p>{LOGS_WITNESS}</p>} />
+        <Route path="range" element={<RangeHoldingSection />} />
         <Route path="containers/:containerId" element={<p>{CONTAINER_WITNESS}</p>} />
       </Route>
       <Route path="/" element={<p>{FLEET_WITNESS}</p>} />
@@ -461,6 +498,41 @@ describe('HostDetailPage: the loaded host', () => {
     // header made its own one metrics read for the host.
     expect(within(panel).getByText(METRICS_WITNESS)).toBeInTheDocument();
     expect(installed.callsFor('GET', '/api/v1/hosts/:id/metrics')).toHaveLength(1);
+  });
+
+  it('reads the cpu range a routed section holds for the host, with one live cpu entry', async () => {
+    const installed = installStub({
+      ...anonymousHandlers(),
+      'GET /api/v1/hosts/:id': () => ({ body: HOST_DETAIL }),
+      'GET /api/v1/hosts/:id/metrics': () => ({ body: CADENCE_METRICS }),
+    });
+
+    const { queryClient } = renderHostPage(`/hosts/${HOST_ID}/range`);
+
+    const header = await screen.findByRole('region', { name: HEADER_REGION_LABEL });
+    expect(await within(header).findByText(MEASURED_CADENCE)).toBeInTheDocument();
+
+    // The child section holds six hours, and the header followed it: the cpu
+    // read for that window was made, and the one cpu cache entry anything
+    // observes is that window's entry (AAP 0.4.5).
+    const windowsHours = installed
+      .callsFor('GET', '/api/v1/hosts/:id/metrics')
+      .filter((call) => new URL(call.url).searchParams.get('family') === 'cpu')
+      .map((call) => {
+        const params = new URL(call.url).searchParams;
+        return (
+          (Date.parse(params.get('to') ?? '') - Date.parse(params.get('from') ?? '')) / 3_600_000
+        );
+      });
+    expect(windowsHours).toContain(6);
+
+    const observedCpuQueries = queryClient
+      .getQueryCache()
+      .findAll({ queryKey: ['host', HOST_ID, 'metrics', 'cpu'] })
+      .filter((query) => query.getObserversCount() > 0);
+    expect(observedCpuQueries.map((query) => query.queryKey)).toEqual([
+      ['host', HOST_ID, 'metrics', 'cpu', '6h'],
+    ]);
   });
 
   it('offers the fleet overview from a breadcrumb link above the host header', async () => {

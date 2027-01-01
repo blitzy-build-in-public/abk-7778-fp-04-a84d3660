@@ -245,25 +245,26 @@ const styles = {
   },
   /**
    * The window control's cell: a full line of its own (`flex-basis: 100%`), so
-   * `TimeRangePicker`'s five buttons sit on one line with the picker's own
-   * `space[2]` gap instead of wrapping into ragged rows beside the two selects.
-   * The cell also takes the card's trailing `space[5]` padding as its own: at
-   * 768 the padded content box is 531.6px wide while the five buttons need
-   * 536.3px, and a visible vertical scrollbar narrows that box further, so
-   * without the loan the last pill would drop onto a second line. The loan
-   * moves the cell's trailing edge only — the caption and the pills stay
-   * aligned with the fields above, and the pills end inside the cell's own box
-   * whichever way they wrap. `TimeRangePicker` is a group of buttons rather than
-   * a labelled form control, so it is not wrapped in `Field` — a `<label>`
-   * pointing at no control would be worse than none — and its caption is laid
-   * out to match a field's label above its control.
+   * `TimeRangePicker`'s five buttons sit on one line instead of wrapping into
+   * ragged rows beside the two selects. The picker is rendered `compact`, which
+   * is what keeps all five ranges on one row inside the card's own content box
+   * at 768px, with a 15px classic scrollbar included: the compact row measures
+   * 425.4px against that box's 520px with overlay scrollbars and 505px with the
+   * classic scrollbar, leaving 94.6px and 79.6px of headroom where the `sm`
+   * picker needed 536.3px and wrapped. Every length is a spacing-scale token
+   * (plan 0.6.5), so the cell ends on the table's own trailing edge and takes no
+   * padding from the card to make the fit — a wider pill has room to grow before
+   * the last one wraps.
+   * `TimeRangePicker` is a group of buttons rather than a labelled form control,
+   * so it is not wrapped in `Field` — a `<label>` pointing at no control would
+   * be worse than none — and its caption is laid out to match a field's label
+   * above its control.
    */
   windowField: {
     flex: '1 1 100%',
     display: 'flex',
     flexDirection: 'column',
     gap: space[1],
-    marginInlineEnd: `-${space[5]}`,
     minWidth: 0,
   },
   windowLabel: {
@@ -493,7 +494,7 @@ export function DeploymentsPage(): ReactElement {
               <span aria-hidden="true" style={styles.windowLabel}>
                 {WINDOW_FILTER_LABEL}
               </span>
-              <TimeRangePicker value={range} onChange={setRange} />
+              <TimeRangePicker value={range} onChange={setRange} compact />
             </div>
           </div>
 

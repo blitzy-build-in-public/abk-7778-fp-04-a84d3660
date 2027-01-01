@@ -1,4 +1,4 @@
-"""Unit tests for ``app.db.session``: the control plane's only PostgreSQL engine.
+"""Unit tests for ``app.db.session``: the control plane's PostgreSQL engines and sessions.
 
 ``app/db/session.py`` owns the async engine, the session factory and the two session access
 paths every router, service, worker and CLI command reaches PostgreSQL through. Its module
@@ -21,6 +21,13 @@ docstring is the contract this suite pins:
   redacted target and never the password. Both double-checked-lock branches are exercised
   deterministically by a lock double whose acquisition publishes what a concurrent winner
   would have built.
+* **The probe's own pool.** ``check_database`` reaches PostgreSQL through a second engine of
+  its own — two connections, no overflow, ``HEALTH_TIMEOUT`` as the checkout timeout and the
+  same pre-ping, recycle and application name as the application engine — so an ingest burst
+  holding every application connection cannot turn the readiness probe into a false
+  "PostgreSQL unreachable". It is built lazily from the same settings, is a distinct engine
+  from ``get_engine()``, and answers ``True`` even when the application engine cannot lend a
+  connection at all.
 * **The session contract.** ``get_session`` never commits and rolls back on any exception,
   cancellation included; ``session_scope`` commits once on a clean exit and rolls back on a
   failed block or a failed commit; a rollback that itself fails never masks the original
@@ -28,8 +35,8 @@ docstring is the contract this suite pins:
   connection details.
 * **The health probe and shutdown.** ``check_database`` answers ``True`` or ``False`` within
   ``HEALTH_TIMEOUT``, never raises, and logs a single WARNING naming the exception class and
-  the redacted message; ``dispose_engine`` clears both caches under the lock and is a no-op
-  when nothing was built.
+  the redacted message; ``dispose_engine`` clears both engine caches and the session factory
+  under the lock, disposes both engines, and is a no-op when nothing was built.
 * **PostgreSQL outage classification.** ``database_unavailable`` turns a connectivity
   failure — SQLAlchemy's ``OperationalError``, ``InterfaceError``, ``TimeoutError`` and
   ``DisconnectionError``, and the raw ``OSError`` subclasses the asyncpg dialect lets
@@ -39,10 +46,10 @@ docstring is the contract this suite pins:
 
 Nothing here opens a socket, touches a real PostgreSQL server or sleeps on the wall clock
 beyond the 0.01-second probe timeout. The engine constructor and the health probe's
-connection are replaced by doubles that record the calls they see, and the one real engine
-the suite builds points at a port nothing listens on — ``create_async_engine`` does not
-connect. An autouse fixture clears ``_engine`` and ``_sessionmaker`` around every test, so
-no test depends on another's order.
+connection are replaced by doubles that record the calls they see, and the two real engines
+the suite builds point at a port nothing listens on — ``create_async_engine`` does not
+connect. An autouse fixture clears ``_engine``, ``_probe_engine`` and ``_sessionmaker``
+around every test, so no test depends on another's order.
 """
 
 from __future__ import annotations
@@ -104,29 +111,45 @@ _POOL_KWARGS = {
     "connect_args": {"server_settings": {"application_name": "fleetview-backend"}},
 }
 
+# The probe pool's sizing: a couple of connections, no overflow, and the probe's own
+# timeout as the checkout budget, so a stalled connection is abandoned on schedule.
+_PROBE_POOL_KWARGS = {
+    "pool_size": 2,
+    "max_overflow": 0,
+    "pool_timeout": 2.0,
+    "pool_recycle": 1800,
+    "pool_pre_ping": True,
+    "echo": False,
+    "connect_args": {"server_settings": {"application_name": "fleetview-backend"}},
+}
+
 
 # --- Isolation and doubles ------------------------------------------------------
 
 
 async def _clear_caches() -> None:
-    """Clear both module caches, disposing a real engine on the loop that built it."""
+    """Clear every module cache, disposing a real engine on the loop that built it."""
     engine = session_module._engine
+    probe_engine = session_module._probe_engine
     session_module._engine = None
+    session_module._probe_engine = None
     session_module._sessionmaker = None
     if isinstance(engine, AsyncEngine):
         await engine.dispose()
+    if isinstance(probe_engine, AsyncEngine):
+        await probe_engine.dispose()
 
 
 @pytest.fixture(autouse=True)
 async def _reset_session_caches() -> AsyncIterator[None]:
-    """Contract item 11: no test inherits another's engine or session factory."""
+    """Contract item 11: no test inherits another's engine, probe engine or factory."""
     await _clear_caches()
     yield
     await _clear_caches()
 
 
 def _settings(configured: str = _ASYNC_DSN, safe: str = _SAFE_DSN) -> SimpleNamespace:
-    """Return the two settings attributes ``_build_engine`` reads."""
+    """Return the two settings attributes both engine builders read."""
     return SimpleNamespace(database_url=configured, database_url_safe=safe)
 
 
@@ -235,7 +258,7 @@ class _ConnectContext:
 
 
 class _ProbeEngine:
-    """The engine double the health probe reaches through ``get_engine``."""
+    """The engine double the health probe reaches through ``_get_probe_engine``."""
 
     def __init__(self, error: Exception | None = None) -> None:
         self.statements: list[str] = []
@@ -306,6 +329,7 @@ def test_import_needs_no_environment_and_builds_no_engine() -> None:
         "import app.db.session as session\n"
         "assert session.create_async_engine is _refuse, 'the module kept its own reference'\n"
         "assert session._engine is None, 'an engine was built at import'\n"
+        "assert session._probe_engine is None, 'a probe engine was built at import'\n"
         "assert session._sessionmaker is None, 'a session factory was built at import'\n"
         "assert 'fastapi' not in sys.modules, 'importing the module pulled in FastAPI'\n"
         "assert built == [], built\n"
@@ -490,6 +514,94 @@ def test_get_engine_returns_the_engine_a_concurrent_builder_published(
     monkeypatch.setattr(session_module, "_build_engine", _refuse)
 
     assert session_module.get_engine() is winner
+    assert lock.entries == 1
+
+
+# --- The probe engine: a pool of its own for the readiness probe ----------------
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected_dsn"),
+    [
+        (_ASYNC_DSN, _ASYNC_DSN),
+        (_PLAIN_DSN, _ASYNC_DSN),
+        (f"  {_PLAIN_DSN}  ", _ASYNC_DSN),
+    ],
+)
+def test_get_probe_engine_builds_one_engine_with_its_own_small_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    configured: str,
+    expected_dsn: str,
+) -> None:
+    """The probe engine is built lazily from the settings with the probe pool sizing."""
+    monkeypatch.setattr(session_module, "get_settings", lambda: _settings(configured))
+    engine = object()
+    calls = _record_engine_builds(monkeypatch, engine)
+    caplog.set_level(logging.INFO, logger="app.db.session")
+
+    built = session_module._get_probe_engine()
+
+    assert built is engine
+    assert calls == [(expected_dsn, _PROBE_POOL_KWARGS)]
+    assert session_module._get_probe_engine() is engine
+    assert len(calls) == 1
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.db.session" and record.levelno == logging.INFO
+    ]
+    assert messages == [
+        f"PostgreSQL health probe engine created: pool_size=2 max_overflow=0 target={_SAFE_DSN}"
+    ]
+    assert _DB_PASSWORD not in messages[0]
+
+
+async def test_get_probe_engine_returns_a_real_engine_distinct_from_the_application_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe pool is its own engine, sized so a saturated application pool cannot starve it."""
+    monkeypatch.setattr(
+        session_module,
+        "get_settings",
+        lambda: _settings(_UNREACHABLE_DSN, _UNREACHABLE_SAFE_DSN),
+    )
+
+    probe = session_module._get_probe_engine()
+    application = session_module.get_engine()
+
+    assert isinstance(probe, AsyncEngine)
+    assert probe is not application
+    pool = probe.pool
+    assert pool.size() == 2
+    assert pool._max_overflow == 0
+    assert pool._timeout == 2.0
+    assert pool._recycle == 1800
+    assert pool._pre_ping is True
+    assert pool.checkedout() == 0
+    assert session_module._get_probe_engine() is probe
+
+    await session_module.dispose_engine()
+    assert session_module._engine is None
+    assert session_module._probe_engine is None
+
+
+def test_get_probe_engine_returns_the_engine_a_concurrent_builder_published(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The re-check inside the lock returns the winner's probe engine without building one."""
+    winner = object()
+    lock = _RacingLock("_probe_engine", winner)
+    monkeypatch.setattr(session_module, "_lock", lock)
+
+    def _refuse() -> object:
+        raise AssertionError(
+            "_build_probe_engine ran after another thread published a probe engine"
+        )
+
+    monkeypatch.setattr(session_module, "_build_probe_engine", _refuse)
+
+    assert session_module._get_probe_engine() is winner
     assert lock.entries == 1
 
 
@@ -733,12 +845,12 @@ async def test_rollback_quietly_swallows_the_failure_and_logs_only_the_class(
 # --- Contract item 9: _select_one and check_database ----------------------------
 
 
-async def test_select_one_executes_select_1_on_a_pooled_connection(
+async def test_select_one_executes_select_1_on_a_probe_pooled_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The probe body runs ``SELECT 1`` on a connection the engine's ``connect()`` lends."""
+    """The probe body runs ``SELECT 1`` on a connection the probe engine's ``connect()`` lends."""
     engine = _ProbeEngine()
-    monkeypatch.setattr(session_module, "get_engine", lambda: engine)
+    monkeypatch.setattr(session_module, "_get_probe_engine", lambda: engine)
 
     await session_module._select_one()
 
@@ -751,7 +863,7 @@ async def test_check_database_answers_true_and_warns_nothing_on_success(
 ) -> None:
     """A successful probe reports the database healthy and logs no warning."""
     engine = _ProbeEngine()
-    monkeypatch.setattr(session_module, "get_engine", lambda: engine)
+    monkeypatch.setattr(session_module, "_get_probe_engine", lambda: engine)
 
     with caplog.at_level(logging.WARNING, logger="app.db.session"):
         healthy = await session_module.check_database()
@@ -761,12 +873,26 @@ async def test_check_database_answers_true_and_warns_nothing_on_success(
     assert caplog.records == []
 
 
+async def test_check_database_answers_true_while_the_application_engine_cannot_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe answers for PostgreSQL, not for the application pool: it never queues there."""
+
+    def _saturated() -> AsyncEngine:
+        raise AssertionError("the health probe reached for the application engine")
+
+    monkeypatch.setattr(session_module, "get_engine", _saturated)
+    monkeypatch.setattr(session_module, "_get_probe_engine", lambda: _ProbeEngine())
+
+    assert await session_module.check_database() is True
+
+
 async def test_check_database_answers_false_and_logs_the_redacted_dsn_on_failure(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A failing probe answers ``False`` and logs one WARNING with the password redacted."""
     engine = _ProbeEngine(error=RuntimeError("could not connect " + _ASYNC_DSN))
-    monkeypatch.setattr(session_module, "get_engine", lambda: engine)
+    monkeypatch.setattr(session_module, "_get_probe_engine", lambda: engine)
 
     with caplog.at_level(logging.WARNING, logger="app.db.session"):
         healthy = await session_module.check_database()
@@ -813,31 +939,38 @@ async def test_dispose_engine_is_a_no_op_when_nothing_was_built() -> None:
     await session_module.dispose_engine()
 
     assert session_module._engine is None
+    assert session_module._probe_engine is None
     assert session_module._sessionmaker is None
 
 
 async def test_dispose_engine_disposes_clears_and_lets_the_next_call_rebuild(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The cached engine is disposed, both caches cleared, and the next use builds afresh."""
+    """Both cached engines are disposed, every cache cleared, and the next use builds afresh."""
     engine = _DisposableEngine()
+    probe_engine = _DisposableEngine()
     monkeypatch.setattr(session_module, "_engine", engine)
+    monkeypatch.setattr(session_module, "_probe_engine", probe_engine)
     monkeypatch.setattr(session_module, "_sessionmaker", object())
 
     await session_module.dispose_engine()
 
     assert engine.disposals == 1
+    assert probe_engine.disposals == 1
     assert session_module._engine is None
+    assert session_module._probe_engine is None
     assert session_module._sessionmaker is None
 
     await session_module.dispose_engine()
     assert engine.disposals == 1
+    assert probe_engine.disposals == 1
 
     fresh = object()
     calls = _record_engine_builds(monkeypatch, fresh)
     monkeypatch.setattr(session_module, "get_settings", lambda: _settings())
     assert session_module.get_engine() is fresh
-    assert len(calls) == 1
+    assert session_module._get_probe_engine() is fresh
+    assert len(calls) == 2
 
 
 # --- PostgreSQL outage classification -------------------------------------------

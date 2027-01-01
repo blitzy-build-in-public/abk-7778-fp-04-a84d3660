@@ -760,6 +760,156 @@ describe('SettingsPage — the one revealed agent token', () => {
 });
 
 /* ============================================================================
+ * Removing the host the host-configuration panel shows
+ * ========================================================================== */
+
+describe('SettingsPage — removing the host the host-configuration panel shows', () => {
+  /** The second host the fleet fixture carries for the removal cases. */
+  const SECOND_HOST: HostSummary = {
+    ...SIM_HOST,
+    id: '5b2f0f9c-0a1f-4a3e-9d55-7a2f4f0d1a02',
+    name: 'sim-host-b',
+  };
+
+  /** The three configuration reads the panel sends for one host. */
+  const CONFIGURATION_READS = [
+    LOG_SOURCES_PATH,
+    SERVICE_CHECKS_PATH,
+    DEPLOYMENT_TARGETS_PATH,
+  ] as const;
+
+  /**
+   * The fleet with two hosts and a removal that answers `204`: the first host is
+   * the one the configuration panel starts on, so removing it is the case where
+   * a stale selection would read a host that no longer exists.
+   */
+  function installTwoHostFleet(
+    onFleetRead: () => Promise<void> | void,
+    rows: HostSummary[],
+  ): FetchStub {
+    return installStub({
+      ...sessionHandlers(sessionUser('admin')),
+      ...adminReadHandlers(),
+      [`GET ${HOSTS_PATH}`]: async () => {
+        await onFleetRead();
+        return { body: rows.map((row) => ({ ...row })) };
+      },
+      'DELETE /api/v1/hosts/:id': (call) => {
+        const index = rows.findIndex((row) => call.path.endsWith(row.id));
+        if (index >= 0) {
+          rows.splice(index, 1);
+        }
+        return { status: 204 };
+      },
+    });
+  }
+
+  it('stops reading the removed host\u2019s configuration while the fleet list refetches', async () => {
+    const rows: HostSummary[] = [{ ...SIM_HOST }, { ...SECOND_HOST }];
+    const fleetGate = requestGate();
+    let holdFleet = false;
+    const stub = installTwoHostFleet(async () => {
+      if (holdFleet) {
+        await fleetGate.promise;
+      }
+    }, rows);
+
+    renderWithProviders(<SettingsPage />);
+    await screen.findByRole('heading', { level: 1, name: PAGE_TITLE });
+
+    // The panel starts on the fleet's first host and reads its configuration.
+    await waitFor(() => {
+      for (const path of CONFIGURATION_READS) {
+        expect(stub.callsFor('GET', path)).toHaveLength(1);
+      }
+    });
+    expect(stub.callsFor('GET', `/api/v1/hosts/${SIM_HOST.id}/log-sources`)).toHaveLength(1);
+
+    // Remove that host: the delete's cached-subtree removal lands at once, the
+    // fleet list the delete invalidates has not answered yet.
+    holdFleet = true;
+    await removeHost(SIM_HOST.name);
+    await waitFor(() => {
+      expect(stub.callsFor('DELETE', '/api/v1/hosts/:id')).toHaveLength(1);
+    });
+
+    try {
+      // The panel re-points at the remaining host without reading the deleted
+      // one again — no `404` on its deployment targets, no aborted requests.
+      await waitFor(() => {
+        expect(stub.callsFor('GET', `/api/v1/hosts/${SECOND_HOST.id}/log-sources`)).toHaveLength(1);
+      });
+      expect(stub.callsFor('GET', `/api/v1/hosts/${SECOND_HOST.id}/service-checks`)).toHaveLength(1);
+      expect(
+        stub.callsFor('GET', `/api/v1/hosts/${SECOND_HOST.id}/deployment-targets`),
+      ).toHaveLength(1);
+      for (const path of CONFIGURATION_READS) {
+        expect(stub.callsFor('GET', path)).toHaveLength(2);
+      }
+    } finally {
+      fleetGate.open();
+      holdFleet = false;
+    }
+
+    // Once the fleet list answers without the host, the panel stays on the
+    // remaining host and the removed one is gone from the host-token table.
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('button', { name: `Remove the host ${SIM_HOST.name}` }),
+      ).not.toBeInTheDocument();
+    });
+    for (const path of CONFIGURATION_READS) {
+      expect(stub.callsFor('GET', path)).toHaveLength(2);
+    }
+    const picker = screen.getByLabelText('Host');
+    expect(picker).toHaveValue(SECOND_HOST.id);
+    expect(within(picker).queryByRole('option', { name: SIM_HOST.name })).toBeNull();
+  });
+
+  it('reads no configuration at all when the only host is removed', async () => {
+    const rows: HostSummary[] = [{ ...SIM_HOST }];
+    const fleetGate = requestGate();
+    let holdFleet = false;
+    const stub = installTwoHostFleet(async () => {
+      if (holdFleet) {
+        await fleetGate.promise;
+      }
+    }, rows);
+
+    renderWithProviders(<SettingsPage />);
+    await screen.findByRole('heading', { level: 1, name: PAGE_TITLE });
+    await waitFor(() => {
+      for (const path of CONFIGURATION_READS) {
+        expect(stub.callsFor('GET', path)).toHaveLength(1);
+      }
+    });
+
+    holdFleet = true;
+    await removeHost(SIM_HOST.name);
+    await waitFor(() => {
+      expect(stub.callsFor('DELETE', '/api/v1/hosts/:id')).toHaveLength(1);
+    });
+
+    try {
+      await waitFor(() => {
+        expect(stub.callsFor('GET', CONFIGURATION_READS[0])).toHaveLength(1);
+        expect(stub.callsFor('GET', CONFIGURATION_READS[1])).toHaveLength(1);
+        expect(stub.callsFor('GET', CONFIGURATION_READS[2])).toHaveLength(1);
+      });
+    } finally {
+      fleetGate.open();
+      holdFleet = false;
+    }
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: 'Host configuration' })).toHaveTextContent(
+        'No hosts are registered yet',
+      );
+    });
+  });
+});
+
+/* ============================================================================
  * Module surface
  * ========================================================================== */
 

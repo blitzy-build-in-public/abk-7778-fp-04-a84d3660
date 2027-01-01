@@ -40,7 +40,9 @@ it:
    credential gate, and ``200`` carrying
    ``database = {ok: false, detail: "database unreachable"}`` when the handler's own
    probe fails. ``GET /healthz``, which needs no sign-in, is where the ``503`` gates the
-   container.
+   container. That ``503`` is answered from the readiness probe's own pool, which
+   ``app.db.session`` keeps off the application pool, so a burst holding every application
+   connection cannot produce it.
 2. *The job vocabulary.* The report publishes the twelve job names ``docs/api.md`` and
    ``app/schemas/system.py`` document — the nine scheduled loops, the two ingest stages
    and the notification dispatcher. The set of reported names is asserted to be exactly
@@ -88,6 +90,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from pydantic import ValidationError
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -511,11 +514,12 @@ async def test_health_reports_the_database_component_unreachable_when_its_probe_
 
     ``GET /api/v1/system/health`` answers 200 whenever it is reached, so a store the probe
     cannot reach is reported as the ``database`` component this dashboard renders. The
-    probe is pointed at an engine whose port nothing listens on — the real
-    ``app.db.session.check_database`` still runs, and still bounds itself.
+    probe engine — the pool ``app.db.session.check_database`` checks out of, and not the
+    application pool — is pointed at an engine whose port nothing listens on, while the
+    real ``check_database`` still runs and still bounds itself.
     """
     unreachable = create_async_engine(_UNREACHABLE_DSN, poolclass=NullPool)
-    monkeypatch.setattr(db_session_module, "get_engine", lambda: unreachable)
+    monkeypatch.setattr(db_session_module, "_get_probe_engine", lambda: unreachable)
     try:
         body = await _health(client, viewer_headers)
     finally:
@@ -760,16 +764,17 @@ async def test_healthz_answers_503_only_while_postgres_is_unreachable(
 
     PostgreSQL is what the backend cannot serve a single authenticated request without, so
     it is the one component that fails the probe. The two store probes are independent:
-    storage stays ``ok`` while the database is unreachable.
+    storage stays ``ok`` while the database is unreachable. The seam is the probe engine
+    ``check_database`` checks out of, which is the pool the readiness answer comes from.
     """
     unreachable = create_async_engine(_UNREACHABLE_DSN, poolclass=NullPool)
     try:
-        monkeypatch.setattr(db_session_module, "get_engine", lambda: unreachable)
+        monkeypatch.setattr(db_session_module, "_get_probe_engine", lambda: unreachable)
         degraded = await client.get(HEALTHZ_PATH)
 
         # Pointing the probe back at the real database — the test's own engine on the
         # migrated schema — is the recovery, with no restart and no state carried over.
-        monkeypatch.setattr(db_session_module, "get_engine", lambda: db_engine)
+        monkeypatch.setattr(db_session_module, "_get_probe_engine", lambda: db_engine)
         recovered = await client.get(HEALTHZ_PATH)
     finally:
         await unreachable.dispose()
@@ -787,6 +792,38 @@ async def test_healthz_answers_503_only_while_postgres_is_unreachable(
     assert _component(recovered.json(), "database") == {"ok": True, "detail": None}
     assert _component(degraded_body, "workers")["jobs"] == []
     assert _component(recovered.json(), "workers")["jobs"] == []
+
+
+async def test_healthz_answers_200_while_the_application_pool_holds_its_only_connection(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    test_database_url: str,
+) -> None:
+    """A saturated application pool must not make the readiness probe report PostgreSQL down.
+
+    This is the ingest burst as the probe sees it: every application connection is checked
+    out, so a probe that had to queue for one of them would be cut off at
+    ``HEALTH_TIMEOUT`` and turn ``GET /healthz`` into a ``503`` while PostgreSQL answers. The
+    application engine is replaced by a real one-connection engine whose single connection
+    this case holds throughout — nothing can check out of it — and the probe is asserted to
+    answer from its own pool: ``True`` inside one second and ``200`` from ``/healthz``.
+    """
+    blocked = create_async_engine(test_database_url, pool_size=1, max_overflow=0)
+    monkeypatch.setattr(db_session_module, "_engine", blocked)
+    try:
+        async with blocked.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+            assert blocked.pool.checkedout() == 1, "the application pool is fully occupied"
+            probe = await asyncio.wait_for(db_session_module.check_database(), timeout=1.0)
+            response = await client.get(HEALTHZ_PATH)
+        released_checkouts = blocked.pool.checkedout()
+    finally:
+        await blocked.dispose()
+
+    assert probe is True, "the readiness probe waited behind the saturated application pool"
+    assert response.status_code == 200, response.text
+    assert _component(response.json(), "database") == {"ok": True, "detail": None}
+    assert released_checkouts == 0, "the probe checked a connection out of the held pool"
 
 
 async def test_healthz_never_publishes_a_job_error_that_names_a_dsn(

@@ -21,6 +21,13 @@
  *
  * The component is fully controlled: `value` in, `onChange` out. No internal
  * selection state, no effect, no debouncing, no data fetching.
+ *
+ * `compact` is for a caller whose row has to hold all five pills inside a
+ * narrow box: it tightens the group's gap to `space[1]` and steps every option
+ * to `Button`'s `xs` size, which is what keeps the five ranges on one line
+ * inside a panel's content box at 768px without the panel lending padding. It
+ * defaults to `false`, so a caller that says nothing keeps the `sm` buttons and
+ * the `space[2]` gap this control has always rendered.
  */
 import { useRef } from 'react';
 import type { CSSProperties, KeyboardEvent, ReactElement } from 'react';
@@ -45,6 +52,14 @@ export interface TimeRangePickerProps {
   options?: readonly RangeOption[];
   /** Disables every button and ignores the keyboard shortcuts. */
   disabled?: boolean;
+  /**
+   * Tightens the control for a row that has to carry all five ranges inside a
+   * narrow panel: the group gap drops from `space[2]` to `space[1]` and each
+   * option renders at `Button`'s `xs` size instead of `sm`. Defaults to
+   * `false`, so every caller that does not ask for it renders exactly the
+   * control it rendered before.
+   */
+  compact?: boolean;
 }
 
 /**
@@ -57,6 +72,18 @@ const GROUP_STYLE: CSSProperties = {
   flexWrap: 'wrap',
   alignItems: 'center',
   gap: space[2],
+};
+
+/**
+ * The same row one spacing step tighter, for `compact`: five `sm` pills with
+ * the `space[2]` gap need 536.3px, which does not fit a card's content box at
+ * 768px, while the `space[1]` gap over `xs` pills needs 425.4px and fits with
+ * room to spare. Only the gap changes here — the buttons' own metrics belong to
+ * `Button`'s `xs` size, so no length is written in this file (AAP 0.6.5).
+ */
+const COMPACT_GROUP_STYLE: CSSProperties = {
+  ...GROUP_STYLE,
+  gap: space[1],
 };
 
 /**
@@ -104,6 +131,7 @@ export function TimeRangePicker({
   onChange,
   options = RANGE_OPTIONS,
   disabled = false,
+  compact = false,
 }: TimeRangePickerProps): ReactElement {
   // One ref per button so a keyboard selection can hand focus to the option it
   // selected; each callback ref records the node React commits for its index.
@@ -130,7 +158,12 @@ export function TimeRangePicker({
   };
 
   return (
-    <div role="group" aria-label="Time range" style={GROUP_STYLE} onKeyDown={handleKeyDown}>
+    <div
+      role="group"
+      aria-label="Time range"
+      style={compact ? COMPACT_GROUP_STYLE : GROUP_STYLE}
+      onKeyDown={handleKeyDown}
+    >
       {options.map((option, index) => {
         const selected = option.value === value;
         return (
@@ -140,7 +173,7 @@ export function TimeRangePicker({
               buttonRefs.current[index] = node;
             }}
             type="button"
-            size="sm"
+            size={compact ? 'xs' : 'sm'}
             variant={selected ? 'primary' : 'ghost'}
             disabled={disabled}
             aria-pressed={selected}

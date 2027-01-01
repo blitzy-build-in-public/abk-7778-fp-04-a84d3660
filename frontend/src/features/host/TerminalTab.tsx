@@ -534,20 +534,41 @@ function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactEleme
 
   // While a session is live the stage fills the viewport above the fold, so the
   // terminal's rows track the window instead of a fixed height (plan 0.10.2).
-  // The effect is keyed on whether a session is live: the listener exists only
-  // while there is a live stage to size and is torn down when the session ends
-  // or the panel unmounts. Each resize re-measures the stage's document top,
-  // because a header that wraps moves the stage down.
+  // The effect is keyed on whether a session is live: the listeners exist only
+  // while there is a live stage to size and are torn down when the session ends
+  // or the panel unmounts. Each measurement re-reads the stage's document top,
+  // because anything that changes what sits above the card moves the stage down.
   useLayoutEffect(() => {
     if (!live) {
       return undefined;
     }
     const measure = (): void => {
-      setStageBlockPx(measuredStageBlockPx(stageRef.current?.getBoundingClientRect()));
+      const next = measuredStageBlockPx(stageRef.current?.getBoundingClientRect());
+      // The same figure is written back when a notification reports no change:
+      // the stage's own height change resizes the ancestors observed below, and
+      // the stage's document top does not depend on that height, so bailing out
+      // on an equal value keeps the observer notification from re-rendering the
+      // panel for a measurement that moved nothing.
+      setStageBlockPx((previous) => (previous === next ? previous : next));
     };
     measure();
     window.addEventListener('resize', measure);
+    // Content that appears above the card — the shell's alert banner, a
+    // stale-data notice, a refresh failure — shifts the stage down without
+    // resizing the window. The shell box that wraps the card is the element that
+    // grows with that content (`body` and `#root` are `height: 100%` in
+    // `styles/tokens.css`, so they never grow), therefore every ancestor of the
+    // stage is observed: a resize of any of them re-measures the stage.
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    if (observer !== null) {
+      let ancestor = stageRef.current?.parentElement ?? null;
+      while (ancestor !== null && ancestor !== document.documentElement) {
+        observer.observe(ancestor);
+        ancestor = ancestor.parentElement;
+      }
+    }
     return () => {
+      observer?.disconnect();
       window.removeEventListener('resize', measure);
     };
   }, [live]);

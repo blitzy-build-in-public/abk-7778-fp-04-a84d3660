@@ -9,28 +9,46 @@
  * `down`, `degraded`, `pending`, `auth_failed` and `disabled` each state their
  * case in words through `StateMessage`.
  *
- * Two boundaries this file keeps:
+ * Three boundaries this file keeps:
  *
  * - The status is read from `HostSummary.status` and never re-derived from
  *   timestamps: the backend marks `up`/`degraded`/`down` on its own liveness
  *   sweep (plan 0.4.6), and the header shows that one value.
- * - The only request it makes is the `useHostMetrics` call that measures the
- *   report cadence at the same 30 s poll every chart uses (plan 0.4.5). Nothing
- *   here polls faster; the age label ticks from a local one-second timer that
- *   starts no request.
+ * - The metrics read is shared, never duplicated. While a chart screen holds a
+ *   range for this host the header reads that same range, so both observers
+ *   share one cache entry and the chart screen's 30 s poll is the only poll of
+ *   it; alone on the page the header keeps that cadence on its own one-hour
+ *   window (plan 0.4.5). Nothing here polls faster, and the age label ticks
+ *   from a local one-second timer that starts no request.
+ * - The report cadence is measured from raw samples only, because a rollup's
+ *   bucket spacing is not a report interval (plan 0.4.4, plan 0.10.2).
  *
  * Every colour, spacing, radius and type value comes from `theme.ts`, and
  * colour reaches the screen only through `StatusBadge` tones (plan 0.6.5).
  */
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
 
-import { useHostMetrics } from '../../api/queries';
-import type { HostStatus, HostSummary, MetricSeries, SeriesPoint } from '../../api/types';
+import type { ApiRequestError } from '../../api/client';
+import { hostMetricsQueryOptions } from '../../api/queries';
+import type {
+  HostStatus,
+  HostSummary,
+  MetricResolution,
+  MetricResponse,
+  MetricSeries,
+  SeriesPoint,
+} from '../../api/types';
 import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
 import { StateMessage } from '../../components/ui/StateMessage';
 import type { StateMessageKind } from '../../components/ui/StateMessage';
-import { useMetricRange } from '../../hooks/useMetricRange';
+import {
+  DEFAULT_RANGE,
+  RESOLUTION_LABELS,
+  useClaimedMetricRange,
+  useMetricRange,
+} from '../../hooks/useMetricRange';
 import { colors, fonts, fontSizes, lineHeight, radii, space } from '../../theme';
 
 /**
@@ -286,14 +304,25 @@ function selectCpuTotalSeries(series: readonly MetricSeries[]): MetricSeries | u
 }
 
 /**
- * The cadence line: the measured interval beside the configured one, or one of
- * two legible non-answers. `measuring…` means the window holds too few samples
- * to measure yet; `not measurable` means the metrics read failed. Neither
+ * The cadence line: the measured interval beside the configured one, or a
+ * legible non-answer. `not measurable` means the metrics read failed;
+ * `measuring…` means the window holds too few raw samples to measure yet; and a
+ * window the server answered from a rollup has bucket spacing rather than
+ * report spacing, so the configured interval is stated with the reason the
+ * cadence cannot be read there (plan 0.4.4, plan 0.10.2). None of them
  * fabricates a number (plan 0.4.2: drift is shown, never assumed).
  */
-function cadenceSummary(measured: number | null, configuredSeconds: number, failed: boolean): string {
+function cadenceSummary(
+  measured: number | null,
+  configuredSeconds: number,
+  failed: boolean,
+  resolution: MetricResolution | null,
+): string {
   if (failed) {
     return 'not measurable';
+  }
+  if (resolution !== null && resolution !== 'raw') {
+    return `configured ${configuredSeconds} s · not measurable at this range's ${RESOLUTION_LABELS[resolution]}`;
   }
   if (measured === null) {
     return 'measuring…';
@@ -477,15 +506,41 @@ export function HostHeader({ host }: HostHeaderProps): ReactElement {
     };
   }, []);
 
-  // One fixed one-hour window: windows up to 6 h are served from the raw bucket
-  // (plan 0.4.4), so the timestamps are the reports themselves and what is
-  // measured is the real report cadence. `useMetricRange` re-anchors the window
-  // on the report interval, and the metrics query keeps its one 30 s poll.
-  const { range, from, to } = useMetricRange({ initialRange: '1h' });
-  const metrics = useHostMetrics(host.id, { family: 'cpu', from, to, rangeKey: range });
+  // The chart screen mounted for this host owns the range its four family reads
+  // use. Following that claim puts the header's cpu read on the same cache entry
+  // as the chart's, instead of on a second entry of its own that nothing else
+  // reads; with no chart screen mounted the header falls back to one hour, the
+  // window whose raw samples are the reports themselves (plan 0.4.4).
+  const claimedRange = useClaimedMetricRange(host.id);
+  const effectiveRange = claimedRange ?? DEFAULT_RANGE;
+  const { from, to, pollIntervalMs } = useMetricRange({
+    initialRange: DEFAULT_RANGE,
+    range: effectiveRange,
+  });
+  const metrics = useQuery<MetricResponse, ApiRequestError>({
+    ...hostMetricsQueryOptions(
+      host.id,
+      { family: 'cpu', from, to, rangeKey: effectiveRange },
+      { incrementalPolls: true },
+    ),
+    enabled: host.id !== '',
+    placeholderData: keepPreviousData,
+    // While a chart screen holds the range it polls this same cache entry every
+    // report interval, so the header's observer adds no second poll of it; the
+    // chart's 30 s cadence is the one poll, and the data is still at most one
+    // report interval old (plan 0.4.5). Alone on the page the header keeps that
+    // cadence itself.
+    refetchInterval: claimedRange === null ? pollIntervalMs : false,
+  });
+
+  // The resolution the server chose for this window. Only raw samples are
+  // report-spaced: a 5 m or 1 h rollup has bucket spacing of its own, which
+  // would read as a measured cadence and a drift badge that no host reported
+  // (plan 0.4.4).
+  const resolution = metrics.data?.resolution ?? null;
 
   const measuredCadence = useMemo<number | null>(() => {
-    if (metrics.data === undefined) {
+    if (metrics.data === undefined || metrics.data.resolution !== 'raw') {
       return null;
     }
     const series = selectCpuTotalSeries(metrics.data.series);
@@ -535,7 +590,14 @@ export function HostHeader({ host }: HostHeaderProps): ReactElement {
       <dl style={styles.facts}>
         <dt style={styles.term}>Report cadence</dt>
         <dd style={styles.value}>
-          <span>{cadenceSummary(cadenceMeasured, host.report_interval_seconds, metrics.isError)}</span>
+          <span>
+            {cadenceSummary(
+              cadenceMeasured,
+              host.report_interval_seconds,
+              metrics.isError,
+              resolution,
+            )}
+          </span>
           {cadenceDrifted ? <StatusBadge tone="warning" label="cadence drift" /> : null}
         </dd>
 

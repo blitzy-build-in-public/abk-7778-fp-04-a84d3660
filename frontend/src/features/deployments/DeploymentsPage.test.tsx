@@ -23,7 +23,11 @@
  * 3. The filters: a host and a status choice each reach `GET /api/v1/deployments`
  *    as `host_id` / `status`, a new window moves `from`/`to`, no request ever
  *    carries a `step`, `bucket` or `resolution` (AAP 0.4.4, 0.7.3), and a host
- *    filter naming a host that has left the fleet reverts to "All hosts".
+ *    filter naming a host that has left the fleet reverts to "All hosts". The
+ *    window control renders `compact` — `space[1]` gap over `Button`'s `xs`
+ *    pills — and its cell carries no negative inline-end margin, which is what
+ *    keeps all five ranges on one row inside the card's own content box at 768px
+ *    (finding deployments-window-pills-negative-margin).
  * 4. Following a deployment: the form's deploy and the table's confirmed
  *    rollback each mount the "Deployment output" panel for the id the server
  *    returned, and it stays mounted once the run reaches a terminal status;
@@ -54,7 +58,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AuthUser, Deployment, DeploymentTarget, HostSummary, StreamTicket } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
-import { REPORT_INTERVAL_MS } from '../../hooks/useMetricRange';
+import { RANGE_OPTIONS, REPORT_INTERVAL_MS } from '../../hooks/useMetricRange';
 import { resetStreamForTests } from '../../hooks/useStream';
 import {
   createFetchStub,
@@ -69,6 +73,7 @@ import type {
   StubResponse,
   WebSocketFakeRegistry,
 } from '../../test/render';
+import { fontSizes, space } from '../../theme';
 import { DeploymentsPage } from './DeploymentsPage';
 
 /* ============================================================================
@@ -609,6 +614,41 @@ describe('DeploymentsPage: the history filters', () => {
     expect(windowSpanMs(widened)).toBe(WEEK_MS);
     expect(widened.get('from')).not.toBe(opened.get('from'));
     expectNoResolutionParams(stub);
+  });
+
+  it('renders the window pills compact, with no negative margin reaching past the card padding', async () => {
+    const { stub } = mountPage(loadedHandlers());
+    await waitFor(() => {
+      expect(historyCalls(stub)).toHaveLength(1);
+    });
+
+    const picker = within(filters()).getByRole('group', { name: 'Time range' });
+
+    // One spacing step tighter than the picker's default, so the five ranges fit
+    // the card's content box at 768px without the row widening past it.
+    expect(picker.style.gap).toBe(space[1]);
+
+    const pills = within(picker).getAllByRole('button');
+    expect(pills.map((pill) => pill.textContent)).toEqual(
+      RANGE_OPTIONS.map((option) => option.label),
+    );
+    for (const pill of pills) {
+      const which = pill.textContent ?? '';
+      // Logical padding: React writes it through `setProperty`, so it reads back
+      // by its CSS name.
+      expect(pill.style.getPropertyValue('padding-inline'), `padding-inline of ${which}`).toBe(
+        space[2],
+      );
+      expect(pill.style.fontSize, `fontSize of ${which}`).toBe(fontSizes.xs);
+    }
+
+    // The cell ends on the table's own trailing edge: no negative inline-end
+    // margin lending the card's `space[5]` padding (finding
+    // deployments-window-pills-negative-margin).
+    const windowCell = picker.parentElement;
+    expect(windowCell).not.toBeNull();
+    expect(windowCell?.style.getPropertyValue('margin-inline-end')).toBe('');
+    expect(windowCell?.style.getPropertyValue('margin')).toBe('');
   });
 
   it('reverts a host filter naming a host that has left the fleet', async () => {

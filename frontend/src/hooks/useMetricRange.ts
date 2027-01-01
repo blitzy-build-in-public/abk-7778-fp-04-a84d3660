@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 
 import type { MetricResolution } from '../api/types';
 
@@ -64,6 +64,15 @@ export interface MetricRangeOptions {
    * report (plan 0.4.5).
    */
   slideWindow?: boolean;
+  /**
+   * The range another mounted screen owns for the same host — what
+   * `useClaimedMetricRange` returns — or `undefined` while no screen owns one.
+   * When given, the hook reports that range and its window instead of its own
+   * selection, so its reads land on the cache entry the owning screen already
+   * polls rather than on a second entry of their own. The hook's own selection
+   * is untouched, so a consumer falls back to it the moment the claim goes.
+   */
+  range?: TimeRange;
 }
 
 export interface MetricRange {
@@ -77,9 +86,15 @@ export interface MetricRange {
 }
 
 export function useMetricRange(options?: MetricRangeOptions): MetricRange {
-  const [range, setRangeState] = useState<TimeRange>(options?.initialRange ?? DEFAULT_RANGE);
+  const [selectedRange, setRangeState] = useState<TimeRange>(
+    options?.initialRange ?? DEFAULT_RANGE,
+  );
   const [anchorMs, setAnchorMs] = useState<number>(() => Date.now());
   const slideWindow = options?.slideWindow ?? true;
+  // A range another screen owns wins over this hook's own selection: the caller
+  // is following the screen that polls the cache entry, so its window has to be
+  // that screen's window (plan 0.4.5).
+  const range = options?.range ?? selectedRange;
 
   // Slides the window once per report interval so chart data is at most one
   // report interval old. The metrics query is keyed by `range`, not by
@@ -118,4 +133,108 @@ export function useMetricRange(options?: MetricRangeOptions): MetricRange {
     resolution,
     resolutionLabel: resolution === null ? '' : RESOLUTION_LABELS[resolution],
   };
+}
+
+/* ============================================================================
+ * The range a mounted chart screen holds for a host
+ * ========================================================================== */
+
+/**
+ * Which range each mounted chart screen currently shows, keyed by the host the
+ * screen belongs to.
+ *
+ * Two screens of the same host can read the same metrics cache entry only when
+ * they agree on its `rangeKey` (plan 0.4.5, `queryKeys.hostMetrics` in
+ * `api/queries.ts`). The host header needs a cpu series to measure the report
+ * cadence, and the chart tabs hold the range the operator chose: without this
+ * store the header would keep a second entry of its own, polled on its own 30 s
+ * timer for as long as the page stayed open. The screen that owns the range
+ * publishes it here while it is mounted, and the header follows it.
+ *
+ * The store is module-scoped and read through `useSyncExternalStore` — no
+ * provider and no context, the shape `hooks/useStream.ts` already uses — and an
+ * entry exists only while its owner is mounted, so a range can never leak from
+ * one mount or one test into the next.
+ */
+const claimedRanges = new Map<string, TimeRange>();
+
+const claimListeners = new Set<() => void>();
+
+/** Tells every subscriber the claimed ranges changed. */
+function notifyClaims(): void {
+  // A copy of the set, because a listener that unsubscribes during delivery
+  // would otherwise shorten the loop that is still running.
+  for (const listener of [...claimListeners]) {
+    listener();
+  }
+}
+
+/** Subscribes to claim changes; the returned function unsubscribes. */
+function subscribeToClaims(listener: () => void): () => void {
+  claimListeners.add(listener);
+  return () => {
+    claimListeners.delete(listener);
+  };
+}
+
+/**
+ * The range a mounted screen holds for `owner`, or `null` when none does. The
+ * snapshot is a `TimeRange` string or `null`, so React's identity comparison
+ * sees a change exactly when the claimed range changes.
+ */
+function claimedRange(owner: string): TimeRange | null {
+  return claimedRanges.get(owner) ?? null;
+}
+
+/**
+ * The metric range of a screen that owns it: exactly `useMetricRange`, plus it
+ * publishes the selected range for `owner` — the host id the screen shows —
+ * while it is mounted and releases it on unmount. An empty owner claims
+ * nothing, which is what a route without a host id needs.
+ *
+ * A range change is written over the existing entry in place rather than by
+ * releasing and re-claiming it: a subscriber that saw `null` in between would
+ * fall back to its own range, creating the very second cache entry and second
+ * poll this store exists to prevent.
+ */
+export function useSharedMetricRange(owner: string, options?: MetricRangeOptions): MetricRange {
+  const metricRange = useMetricRange(options);
+  const { range } = metricRange;
+
+  // Publishes the claim, and rewrites it in place when the range changes. The
+  // entry belongs to this mount, so the release lives in its own effect keyed
+  // on the owner alone: a range change must never clear the claim.
+  useEffect(() => {
+    if (owner === '') {
+      return;
+    }
+    claimedRanges.set(owner, range);
+    notifyClaims();
+  }, [owner, range]);
+
+  useEffect(() => {
+    if (owner === '') {
+      return;
+    }
+    return () => {
+      claimedRanges.delete(owner);
+      notifyClaims();
+    };
+  }, [owner]);
+
+  return metricRange;
+}
+
+/**
+ * The range a mounted screen currently holds for `owner`, or `null` when none
+ * is mounted. A consumer passes the result to `useMetricRange({ range })` so
+ * its reads share that screen's cache entry, and stops polling the entry itself
+ * while a claim exists.
+ */
+export function useClaimedMetricRange(owner: string): TimeRange | null {
+  const getSnapshot = useCallback(
+    (): TimeRange | null => (owner === '' ? null : claimedRange(owner)),
+    [owner],
+  );
+  return useSyncExternalStore(subscribeToClaims, getSnapshot);
 }

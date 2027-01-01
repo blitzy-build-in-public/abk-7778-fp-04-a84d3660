@@ -20,9 +20,10 @@
  * 4. Deployment targets: add (`POST`), where a compose target requires its
  *    compose file and a systemd target sends none.
  */
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { queryKeys } from '../../api/queries';
 import type {
   DeploymentTarget,
   HostSummary,
@@ -612,5 +613,156 @@ describe('HostConfigPanel — deployment targets', () => {
       service_name: 'nginx.service',
       compose_file: null,
     });
+  });
+});
+
+/* ============================================================================
+ * The host a delete removed
+ * ========================================================================== */
+
+describe('HostConfigPanel — a host whose configuration reads were dropped', () => {
+  /** The paths the panel read for one host, in the order they were sent. */
+  function readsFor(stub: FetchStub, hostId: string): string[] {
+    return stub.calls
+      .filter((call) => call.method === 'GET' && call.path.startsWith(`/api/v1/hosts/${hostId}/`))
+      .map((call) => call.path);
+  }
+
+  it('re-points at the remaining host the moment the delete drops the configured host\u2019s reads', async () => {
+    // `useDeleteHost` removes the deleted host's cached subtree on success and
+    // then invalidates the fleet list. While that refetch is in flight the
+    // panel still holds the old list, so the drop itself is what tells it the
+    // host has gone: reading the deleted host instead would answer 404.
+    let releaseFleet: (() => void) | undefined;
+    const fleetGate = new Promise<void>((resolve) => {
+      releaseFleet = resolve;
+    });
+    let holdFleet = false;
+    const { stub } = installConfig(
+      {},
+      {
+        'GET /api/v1/hosts': async () => {
+          if (holdFleet) {
+            await fleetGate;
+          }
+          return { body: HOSTS.map((row) => ({ ...row })) };
+        },
+      },
+    );
+
+    const { queryClient } = renderWithProviders(<HostConfigPanel />);
+    await screen.findByText(LOG_SOURCE.path);
+    await waitFor(() => {
+      expect(readsFor(stub, HOST_A_ID)).toHaveLength(3);
+    });
+
+    holdFleet = true;
+    act(() => {
+      queryClient.removeQueries({ queryKey: queryKeys.host(HOST_A_ID) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.hosts() });
+    });
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByLabelText('Host')).toHaveValue(HOST_B_ID);
+      });
+      await waitFor(() => {
+        expect(readsFor(stub, HOST_B_ID)).toHaveLength(3);
+      });
+      // The deleted host kept only the three reads it had while it existed.
+      expect(readsFor(stub, HOST_A_ID)).toHaveLength(3);
+      expect(within(screen.getByLabelText('Host')).queryByRole('option', { name: 'sim-host-a' }))
+        .toBeNull();
+    } finally {
+      releaseFleet?.();
+      holdFleet = false;
+    }
+  });
+
+  it('shows the deployment targets four-column medium layout with the service kind beneath the name', async () => {
+    // The medium tier folds the service kind under the service so its four
+    // headers fit the 496 px floor; the value itself is not dropped.
+    const harnessObserver = globalThis.ResizeObserver;
+    const mediumRegionWidth = 520;
+    class FixedWidthResizeObserver implements ResizeObserver {
+      private readonly callback: ResizeObserverCallback;
+
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+
+      observe(target: Element): void {
+        const entry = {
+          target,
+          contentRect: {
+            width: mediumRegionWidth,
+            height: 512,
+            top: 0,
+            left: 0,
+            bottom: 512,
+            right: mediumRegionWidth,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+          },
+        } as unknown as ResizeObserverEntry;
+        this.callback([entry], this);
+      }
+
+      unobserve(): void {
+        // The hook observes one element for its whole life.
+      }
+
+      disconnect(): void {
+        // Nothing is held between calls.
+      }
+    }
+    globalThis.ResizeObserver = FixedWidthResizeObserver;
+    try {
+      installConfig();
+
+      renderWithProviders(<HostConfigPanel />);
+      await screen.findByText(DEPLOYMENT_TARGET.repo_path);
+
+      const targetsSection = screen
+        .getByRole('heading', { level: 3, name: 'Deployment targets' })
+        .closest('section');
+      expect(targetsSection).not.toBeNull();
+      const table = within(targetsSection as HTMLElement).getByRole('table');
+      expect(within(table).getAllByRole('columnheader').map((header) => header.textContent)).toEqual([
+        'Repository path',
+        'Branch',
+        'Service',
+        'Compose file',
+      ]);
+      // The kind folded under the name and the remote under the path.
+      expect(within(table).getByText(DEPLOYMENT_TARGET.service_name)).toBeInTheDocument();
+      expect(within(table).getByText(DEPLOYMENT_TARGET.service_kind)).toBeInTheDocument();
+      expect(within(table).getByText(DEPLOYMENT_TARGET.remote)).toBeInTheDocument();
+    } finally {
+      globalThis.ResizeObserver = harnessObserver;
+    }
+  });
+
+  it('keeps a host whose cached reads are dropped while another host is configured', async () => {
+    // Garbage collection removes only unobserved queries, so a host the panel
+    // is not configuring can leave the cache without being deleted.
+    const { stub } = installConfig();
+
+    const { queryClient } = renderWithProviders(<HostConfigPanel />);
+    await screen.findByText(LOG_SOURCE.path);
+
+    fireEvent.change(screen.getByLabelText('Host'), { target: { value: HOST_B_ID } });
+    await waitFor(() => {
+      expect(readsFor(stub, HOST_B_ID)).toHaveLength(3);
+    });
+
+    act(() => {
+      queryClient.removeQueries({ queryKey: queryKeys.hostLogSources(HOST_A_ID) });
+    });
+
+    const picker = screen.getByLabelText('Host');
+    expect(picker).toHaveValue(HOST_B_ID);
+    expect(within(picker).getByRole('option', { name: 'sim-host-a' })).toBeInTheDocument();
   });
 });

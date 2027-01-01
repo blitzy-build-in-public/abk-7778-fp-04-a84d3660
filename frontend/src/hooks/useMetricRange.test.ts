@@ -33,7 +33,9 @@ import {
   REPORT_INTERVAL_MS,
   rangeDurationMs,
   rangeToWindow,
+  useClaimedMetricRange,
   useMetricRange,
+  useSharedMetricRange,
 } from './useMetricRange';
 import type { TimeRange } from './useMetricRange';
 
@@ -244,6 +246,116 @@ describe('useMetricRange', () => {
     expect(result.current.range).toBe('6h');
     expect(result.current.to).toBe(iso(NOW + REPORT_INTERVAL_MS * 3));
     expect(result.current.from).toBe(iso(NOW + REPORT_INTERVAL_MS * 3 - 21_600_000));
+  });
+});
+
+describe('sharing a range with another screen', () => {
+  it('publishes the range of a mounted owner for the host it shows', () => {
+    const { result } = renderHook(() => ({
+      owner: useSharedMetricRange('host-1', { initialRange: '24h' }),
+      claimed: useClaimedMetricRange('host-1'),
+    }));
+
+    expect(result.current.owner.range).toBe('24h');
+    expect(result.current.claimed).toBe('24h');
+  });
+
+  it('publishes a range change in place, so a follower never renders a null claim', () => {
+    // Every value the follower is handed, in render order. A publisher that
+    // released the claim before re-claiming the new range would hand it a null
+    // in between, which is what would send it back to its own range and create
+    // the second cache entry this store exists to prevent.
+    const seen: (TimeRange | null)[] = [];
+    const { result } = renderHook(() => {
+      const owner = useSharedMetricRange('host-1', { initialRange: '1h' });
+      const claimed = useClaimedMetricRange('host-1');
+      seen.push(claimed);
+      return { owner, claimed };
+    });
+
+    expect(result.current.claimed).toBe('1h');
+    // Only what the range change renders: the mount's own first render, before
+    // the owner's publish effect had run, is not part of the transition.
+    seen.length = 0;
+
+    act(() => {
+      result.current.owner.setRange('6h');
+    });
+
+    expect(result.current.claimed).toBe('6h');
+    // The claim the follower saw on the way there: the old range until the
+    // owner's effect published the new one, and the new range from then on. A
+    // release-then-claim would have put a null in between.
+    expect(seen).toEqual(['1h', '6h']);
+  });
+
+  it('releases the claim on unmount so it cannot leak into a later mount', () => {
+    const owner = renderHook(() => useSharedMetricRange('host-1', { initialRange: '7d' }));
+    const follower = renderHook(() =>
+      useMetricRange({ initialRange: '1h', range: useClaimedMetricRange('host-1') ?? undefined }),
+    );
+    expect(follower.result.current.range).toBe('7d');
+
+    act(() => {
+      owner.unmount();
+    });
+
+    expect(renderHook(() => useClaimedMetricRange('host-1')).result.current).toBeNull();
+    expect(follower.result.current.range).toBe('1h');
+  });
+
+  it('claims nothing for an empty owner, so a route without a host id shares nothing', () => {
+    const { result } = renderHook(() => {
+      const owner = useSharedMetricRange('', { initialRange: '30d' });
+      return {
+        owner,
+        empty: useClaimedMetricRange(''),
+        other: useClaimedMetricRange('host-1'),
+      };
+    });
+
+    expect(result.current.owner.range).toBe('30d');
+    expect(result.current.empty).toBeNull();
+    expect(result.current.other).toBeNull();
+  });
+
+  it('makes a consumer that passes the claim follow the owner range and window', () => {
+    const { result } = renderHook(() => {
+      const owner = useSharedMetricRange('host-1', { initialRange: '1h' });
+      const claimed = useClaimedMetricRange('host-1');
+      const follower = useMetricRange({ initialRange: '1h', range: claimed ?? undefined });
+      return { owner, follower };
+    });
+
+    const hour = rangeToWindow('1h', NOW);
+    expect(result.current.follower.range).toBe('1h');
+    expect(result.current.follower.from).toBe(hour.from);
+    expect(result.current.follower.to).toBe(hour.to);
+
+    act(() => {
+      result.current.owner.setRange('6h');
+    });
+
+    const sixHours = rangeToWindow('6h', NOW);
+    expect(result.current.follower.range).toBe('6h');
+    expect(result.current.follower.from).toBe(sixHours.from);
+    expect(result.current.follower.to).toBe(sixHours.to);
+  });
+
+  it('reports the owner range and window instead of its own selection', () => {
+    const { result } = renderHook(() => useMetricRange({ initialRange: '24h', range: '6h' }));
+
+    const sixHours = rangeToWindow('6h', NOW);
+    expect(result.current.range).toBe('6h');
+    expect(result.current.from).toBe(sixHours.from);
+    expect(result.current.to).toBe(sixHours.to);
+    // The slide still applies to the followed window: data stays at most one
+    // report interval old (plan N5).
+    act(() => {
+      vi.advanceTimersByTime(REPORT_INTERVAL_MS);
+    });
+    expect(result.current.to).toBe(iso(NOW + REPORT_INTERVAL_MS));
+    expect(result.current.range).toBe('6h');
   });
 });
 

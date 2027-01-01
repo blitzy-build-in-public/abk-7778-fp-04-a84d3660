@@ -36,7 +36,7 @@ import {
 } from '../../theme';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'danger' | 'ghost';
-export type ButtonSize = 'sm' | 'md';
+export type ButtonSize = 'xs' | 'sm' | 'md';
 
 /**
  * Props of {@link Button}: every native `<button>` attribute passes through
@@ -46,7 +46,10 @@ export type ButtonSize = 'sm' | 'md';
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   /** Visual weight; defaults to `primary`. */
   variant?: ButtonVariant;
-  /** `sm` is the dense size for tables, tabs and toolbars; `md` is the default. */
+  /**
+   * `xs` is the compact size for tightly packed control groups, `sm` the dense
+   * size for tables, tabs and toolbars; `md` is the default.
+   */
   size?: ButtonSize;
   /** Disables the control, sets `aria-busy` and renders a static busy marker. */
   loading?: boolean;
@@ -66,9 +69,19 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 /**
  * Padding, type size and radius per size. `md` reaches the 44-pixel touch
- * target the accessibility guidance asks for; `sm` is the dense size.
+ * target the accessibility guidance asks for; `sm` is the dense size; `xs`
+ * carries the `Badge` capsule's own metrics — 4px/8px padding, 12px text, 4px
+ * radius — for a control group packed tightly enough that the `sm` step would
+ * re-wrap it. Each value is a `theme.ts` token, so the compact size adds no
+ * spacing, type or radius literal to the tree (plan 0.6.5).
  */
 const SIZE_STYLES: Record<ButtonSize, CSSProperties> = {
+  xs: {
+    paddingBlock: space[1],
+    paddingInline: space[2],
+    fontSize: fontSizes.xs,
+    borderRadius: radii.sm,
+  },
   sm: {
     paddingBlock: space[1],
     paddingInline: space[3],

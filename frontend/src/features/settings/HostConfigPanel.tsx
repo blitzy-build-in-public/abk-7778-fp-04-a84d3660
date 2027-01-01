@@ -38,11 +38,13 @@
  *   primitives. No colour, spacing, radius, shadow or font literal appears
  *   below.
  */
-import { useId, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { useEffect, useId, useState } from 'react';
 import type { ChangeEvent, CSSProperties, FormEvent, ReactElement } from 'react';
 
 import { ApiRequestError } from '../../api/client';
 import {
+  queryKeys,
   useCreateDeploymentTarget,
   useCreateLogSource,
   useCreateServiceCheck,
@@ -400,13 +402,13 @@ const SECONDARY_TEXT_STYLE: CSSProperties = {
 };
 
 /**
- * Upper bounds for the medium (region 537 px at 768) deployment-target columns,
- * composed from the spacing scale (plan 0.6.5). The five headers alone consume
- * 521 px of the 537 px region, so each content cap sits at or below its
- * header's own width: Repository path 112 (column held at its 139 px header),
- * Branch 48 (held at 78), Service 48 (held at 76) and Compose file 88 (held at
- * 116). The table's minimum is therefore the header row's 521 px and it never
- * overflows the region, whatever the repository, branch or service is named.
+ * Upper bounds for the medium deployment-target columns, composed from the
+ * spacing scale (plan 0.6.5). Each content cap sits at or below the width its
+ * column's header needs, so the header row stays the column's floor: Repository
+ * path 112 (its header 140), Branch 48 (78), Service 48 (75) and Compose file 88
+ * (116). With the service kind folded under the service the four columns come
+ * to 409 px — inside the 496 px medium floor and the 520 px region a 768 px
+ * viewport gives the card, whatever the repository, branch or service is named.
  */
 const MEDIUM_REPO_CAP = `calc(${space[8]} + ${space[7]})`;
 const MEDIUM_REMOTE_CAP = `calc(${space[8]} + ${space[7]})`;
@@ -1485,7 +1487,7 @@ function ServiceChecksSection({ hostId }: SectionProps): ReactElement {
   /**
    * The columns the list shows: all six at the wide and medium tiers, where the
    * path wraps inside its column and the table fits the region (the medium
-   * minimum is 494 px of the 537 px region); one record per row at the narrow
+   * minimum is 442 px of the 496 px floor); one record per row at the narrow
    * tier.
    */
   const columns: TableColumn<ServiceCheck>[] =
@@ -1882,13 +1884,13 @@ function DeploymentTargetsSection({ hostId }: SectionProps): ReactElement {
    *
    * - `wide` (region ≥ 1024 px): all six columns as they were, the paths
    *   wrapping inside their columns; the table's minimum is the 597 px header
-   *   row, well inside the 1049 px region a 1280 px viewport gives it.
-   * - `medium` (≥ 536 px): five columns — the repository path bounded with the
-   *   remote folded beneath it, Branch, Service kind, Service and the bounded
-   *   compose file. The five headers alone consume 521 px of the 537 px region,
-   *   so the path, branch, service and compose caps are held at or below their
-   *   headers' widths and the table stays inside the region.
-   * - `narrow` (< 536 px): one column whose record carries every field.
+   *   row, well inside the 1032 px region a 1280 px viewport gives it.
+   * - `medium` (≥ 496 px): four columns — the repository path bounded with the
+   *   remote folded beneath it, Branch, the service with its kind beneath it and
+   *   the bounded compose file. Folding the kind under the service keeps a
+   *   fifth header out of the table's minimum, which leaves the table inside the
+   *   496 px floor and the 520 px region a 768 px viewport gives the card.
+   * - `narrow` (< 496 px): one column whose record carries every field.
    */
   const columns: TableColumn<DeploymentTarget>[] =
     density === 'wide'
@@ -1932,7 +1934,7 @@ function DeploymentTargetsSection({ hostId }: SectionProps): ReactElement {
         ? [
             {
               key: 'repo_path',
-              width: '26%',
+              width: '30%',
               header: COLUMN_REPO_PATH,
               render: (target) => (
                 <StackedLines>
@@ -1951,29 +1953,26 @@ function DeploymentTargetsSection({ hostId }: SectionProps): ReactElement {
             },
             {
               key: 'branch',
-              width: '14%',
+              width: '18%',
               header: COLUMN_BRANCH,
               render: (target) => (
                 <TruncatedText text={target.branch} maxInlineSize={MEDIUM_BRANCH_CAP} />
               ),
             },
             {
-              key: 'service_kind',
-              width: '21%',
-              header: COLUMN_SERVICE_KIND,
-              render: (target) => <span style={CELL_STYLE}>{target.service_kind}</span>,
-            },
-            {
               key: 'service_name',
-              width: '14%',
+              width: '22%',
               header: COLUMN_SERVICE_NAME,
               render: (target) => (
-                <TruncatedText text={target.service_name} maxInlineSize={MEDIUM_SERVICE_CAP} />
+                <StackedLines>
+                  <TruncatedText text={target.service_name} maxInlineSize={MEDIUM_SERVICE_CAP} />
+                  <span style={SECONDARY_TEXT_STYLE}>{target.service_kind}</span>
+                </StackedLines>
               ),
             },
             {
               key: 'compose_file',
-              width: '25%',
+              width: '30%',
               header: COLUMN_COMPOSE_FILE,
               render: (target) =>
                 target.compose_file === null ? (
@@ -2080,6 +2079,32 @@ function DeploymentTargetsSection({ hostId }: SectionProps): ReactElement {
  * ========================================================================== */
 
 /**
+ * The host whose configuration read `queryKey` names, or `null` for any other
+ * cache entry. Matches the three keys the panel's own lists are cached under —
+ * `queryKeys.hostLogSources`, `hostServiceChecks` and `hostDeploymentTargets`
+ * for one host — so a read of another host's detail, containers or metrics is
+ * not mistaken for configuration this panel was showing.
+ */
+function configuredHostOf(queryKey: unknown): string | null {
+  if (!Array.isArray(queryKey)) {
+    return null;
+  }
+  const hostId: unknown = queryKey[1];
+  if (queryKey[0] !== 'host' || typeof hostId !== 'string') {
+    return null;
+  }
+  const configurationKeys: readonly (readonly unknown[])[] = [
+    queryKeys.hostLogSources(hostId),
+    queryKeys.hostServiceChecks(hostId),
+    queryKeys.hostDeploymentTargets(hostId),
+  ];
+  const matches = configurationKeys.some(
+    (key) => key.length === queryKey.length && key.every((part, index) => part === queryKey[index]),
+  );
+  return matches ? hostId : null;
+}
+
+/**
  * The host-configuration panel of the admin-only `/settings` screen. Takes no
  * props: it reads the fleet list through `useHosts()` for the picker and then
  * hands the chosen host id to the three sections, each of which mounts its own
@@ -2091,8 +2116,18 @@ function DeploymentTargetsSection({ hostId }: SectionProps): ReactElement {
  */
 export function HostConfigPanel(): ReactElement {
   const hostsQuery = useHosts();
+  const queryClient = useQueryClient();
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
-  const hosts: readonly HostSummary[] = hostsQuery.data ?? [];
+  // Hosts this panel has watched leave the cache, so the panel stops offering
+  // and reading them the moment their deletion lands.
+  const [removedHostIds, setRemovedHostIds] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
+  // Derived during render: a removed host is gone before the fleet list says
+  // so, so it is filtered out of the picker and the fallback alike.
+  const hosts: readonly HostSummary[] = (hostsQuery.data ?? []).filter(
+    (host) => !removedHostIds.has(host.id),
+  );
 
   // Derived during render: an unselected panel configures the fleet's first
   // host, and a host that vanished from the list falls back to whatever is first
@@ -2100,6 +2135,35 @@ export function HostConfigPanel(): ReactElement {
   const chosen =
     hosts.find((host) => host.id === selectedHostId) ?? (hosts.length > 0 ? hosts[0] : undefined);
   const hostId = chosen?.id ?? null;
+
+  // `useDeleteHost` removes the deleted host's cached subtree the moment the
+  // DELETE succeeds and then invalidates the fleet list, whose answer lags
+  // behind. The panel's own three reads are destroyed with that subtree, and a
+  // mounted list would re-create and re-read them for a host that no longer
+  // exists — a `404` on the deployment targets and two aborted requests — for as
+  // long as the fleet list takes to answer. The removal is therefore the
+  // earliest authoritative sign that the configured host is gone, ahead of the
+  // fleet list, so the panel drops it here instead of waiting for that refetch.
+  //
+  // Only the configured host's reads are watched, and they are observed for as
+  // long as the host is configured: garbage collection removes only unobserved
+  // queries, so nothing but the delete hook takes them out of the cache and a
+  // host that still exists can never be mistaken for a deleted one. Ids are
+  // minted per host and never reused, so a remembered id cannot shadow a host
+  // that is enrolled later.
+  useEffect(() => {
+    if (hostId === null) {
+      return undefined;
+    }
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'removed' || configuredHostOf(event.query.queryKey) !== hostId) {
+        return;
+      }
+      setRemovedHostIds((current) =>
+        current.has(hostId) ? current : new Set(current).add(hostId),
+      );
+    });
+  }, [hostId, queryClient]);
 
   return (
     <Card title={PANEL_TITLE}>

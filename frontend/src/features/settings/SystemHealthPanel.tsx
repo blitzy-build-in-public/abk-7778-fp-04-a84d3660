@@ -368,10 +368,10 @@ function lastErrorCell(job: WorkerStatus): ReactElement {
 
 /**
  * The columns the worker-jobs table shows: job, last run and last error at the
- * wide and medium tiers, whose minimum is 454 px of the 537 px region a 768 px
- * viewport gives it; one column whose cell is a record of the three fields at
- * the narrow tier, so the table, its caption and its empty-state cell span
- * exactly the visible region.
+ * wide and medium tiers, whose minimum is 406 px — well inside the 496 px
+ * medium floor a 768 px viewport clears; one column whose cell is a record of
+ * the three fields at the narrow tier, so the table, its caption and its
+ * empty-state cell span exactly the visible region.
  */
 function jobColumns(density: TableDensity): TableColumn<WorkerStatus>[] {
   if (density === 'narrow') {

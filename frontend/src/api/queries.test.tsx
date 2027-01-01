@@ -663,8 +663,20 @@ describe('hostDetailQueryOptions', () => {
     // AAP 0.4.5 pushes no host row, so this poll is the refresh — an
     // `action.result` invalidation of `['host', id]` only brings it forward —
     // and 15 s is tighter than the one-report-interval (30 s) staleness bound
-    // N5 sets for chart data.
-    expect(options.refetchInterval).toBe(15_000);
+    // N5 sets for chart data. It is a function of the query so a `404` — the
+    // server stating the host does not exist — stops the poll instead of
+    // repeating the same definitive answer every 15 s; any other failure is
+    // transient and keeps the cadence.
+    const interval = options.refetchInterval;
+    expect(interval).toBeTypeOf('function');
+    const transient = new ApiRequestError('the backend failed', {
+      status: 500,
+      code: 'internal_error',
+    });
+    const missing = new ApiRequestError('host not found', { status: 404, code: 'not_found' });
+    expect(interval({ state: { error: null } })).toBe(15_000);
+    expect(interval({ state: { error: transient } })).toBe(15_000);
+    expect(interval({ state: { error: missing } })).toBe(false);
   });
 });
 
@@ -1894,6 +1906,59 @@ describe('read hooks: poll cadences (AAP 0.4.5)', () => {
     unmount();
   });
 
+  /**
+   * The host detail poll against a failing read. A `404` is the server stating
+   * the host does not exist, so the poll stops; every other failure is
+   * transient — the host may still be there — and the 15 s cadence carries on.
+   */
+  const HOST_FAILURE_CASES: ReadonlyArray<{
+    name: string;
+    failure: StubResponse;
+    polls: boolean;
+  }> = [
+    {
+      name: 'a 404 stops the poll',
+      failure: {
+        status: 404,
+        body: {
+          error: { code: 'not_found', message: 'host not found', details: { host_id: HOST_ID } },
+        },
+      },
+      polls: false,
+    },
+    {
+      name: 'a 503 keeps the 15 s poll',
+      failure: {
+        status: 503,
+        body: {
+          error: {
+            code: 'storage_unavailable',
+            message: 'the store did not answer',
+            details: {},
+          },
+        },
+      },
+      polls: true,
+    },
+  ];
+
+  it.each(HOST_FAILURE_CASES)('host detail: $name', async (spec) => {
+    const stub = createFetchStub({ 'GET /api/v1/hosts/:id': () => spec.failure });
+    stub.install();
+
+    const { result, unmount } = renderQueryHook(() => useHost(HOST_ID));
+    await settle();
+    expect(stub.calls).toHaveLength(1);
+    expect(result.current.isError).toBe(true);
+
+    // Four cadences pass: a stopped poll leaves the count at its one request,
+    // a running poll issues one more every 15 s.
+    await advance(60_000);
+    expect(stub.calls).toHaveLength(spec.polls ? 1 + 60_000 / 15_000 : 1);
+
+    unmount();
+  });
+
   /** Every read AAP 0.4.5 puts on demand: log search, reports and configuration. */
   const ON_DEMAND_CASES: ReadonlyArray<{
     name: string;
@@ -2778,4 +2843,125 @@ describe('mutations', () => {
     fleet.unmount();
     create.unmount();
   });
+
+  /* ------------------------------------------------------------------------
+   * The write's own success before the invalidated refetch
+   *
+   * A caller that must act on the write itself — the reveal handing over a
+   * rotated token, the panel dropping a deleted host's selection — cannot wait
+   * for the fleet list the write invalidated. TanStack Query awaits a
+   * hook-level `onSuccess` before dispatching success to the per-call
+   * `mutate(vars, { onSuccess })` callbacks, so these three hooks start the
+   * invalidation without returning its promise.
+   * ---------------------------------------------------------------------- */
+
+  const HOST_WRITE_CASES: ReadonlyArray<{
+    name: string;
+    method: StubMethod;
+    target: string;
+    response: StubResponse;
+    start: (queryClient: QueryClient) => {
+      mutate: (onSuccess: () => void) => void;
+      unmount: () => void;
+    };
+  }> = [
+    {
+      name: 'useUpdateHost',
+      method: 'PATCH',
+      target: `/api/v1/hosts/${HOST_ID}`,
+      response: { body: { host: HOST_SUMMARY } satisfies HostResponse },
+      start: (queryClient) => {
+        const { result, unmount } = renderQueryHook(() => useUpdateHost(), queryClient);
+        return {
+          mutate: (onSuccess) => {
+            result.current.mutate({ hostId: HOST_ID, patch: HOST_UPDATE }, { onSuccess });
+          },
+          unmount,
+        };
+      },
+    },
+    {
+      name: 'useRotateHostToken',
+      method: 'POST',
+      target: `/api/v1/hosts/${HOST_ID}/token`,
+      response: { body: { agent_token: AGENT_TOKEN } satisfies AgentTokenResponse },
+      start: (queryClient) => {
+        const { result, unmount } = renderQueryHook(() => useRotateHostToken(), queryClient);
+        return {
+          mutate: (onSuccess) => {
+            result.current.mutate({ hostId: HOST_ID }, { onSuccess });
+          },
+          unmount,
+        };
+      },
+    },
+    {
+      name: 'useDeleteHost',
+      method: 'DELETE',
+      target: `/api/v1/hosts/${HOST_ID}`,
+      response: { status: 204 },
+      start: (queryClient) => {
+        const { result, unmount } = renderQueryHook(() => useDeleteHost(), queryClient);
+        return {
+          mutate: (onSuccess) => {
+            result.current.mutate({ hostId: HOST_ID }, { onSuccess });
+          },
+          unmount,
+        };
+      },
+    },
+  ];
+
+  it.each(HOST_WRITE_CASES)(
+    '$name runs the per-call onSuccess while the invalidated fleet refetch is held open',
+    async (spec) => {
+      const gate = deferred();
+      let hostReads = 0;
+      const stub = createFetchStub({
+        'GET /api/v1/hosts': async () => {
+          hostReads += 1;
+          if (hostReads > 1) {
+            await gate.promise;
+          }
+          return { body: [HOST_SUMMARY] };
+        },
+        [`${spec.method} ${spec.target}`]: () => spec.response,
+      });
+      stub.install();
+      const queryClient = createTestQueryClient();
+      const wrapper = providerFor(queryClient);
+      const fleetKey = queryKeys.hosts();
+
+      // An active fleet list is the observer whose refetch the invalidation
+      // starts.
+      const fleet = renderHook(() => useHosts(), { wrapper });
+      await waitFor(() => {
+        expect(hostReads).toBe(1);
+      });
+
+      const { mutate, unmount } = spec.start(queryClient);
+      const onSuccess = vi.fn();
+      mutate(onSuccess);
+
+      // The refetch the invalidation started is in flight and held open here.
+      await waitFor(() => {
+        expect(hostReads).toBe(2);
+      });
+      expect(queryClient.getQueryState(fleetKey)?.isInvalidated).toBe(true);
+      // The caller's own success callback has already run: it does not wait for
+      // that refetch to settle.
+      await waitFor(() => {
+        expect(onSuccess).toHaveBeenCalledTimes(1);
+      });
+
+      gate.resolve();
+      await waitFor(() => {
+        expect(queryClient.getQueryState(fleetKey)?.isInvalidated).toBe(false);
+      });
+      expect(hostReads).toBe(2);
+
+      fleet.unmount();
+      unmount();
+    },
+  );
 });

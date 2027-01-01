@@ -1,6 +1,6 @@
-"""The control plane's async PostgreSQL engine and its two session access paths.
+"""The control plane's async PostgreSQL engines and its two session access paths.
 
-This is the only place Fleetview builds its long-lived database engine. Every
+This is the only place Fleetview builds its long-lived database engines. Every
 router, service, worker and CLI command reaches PostgreSQL through
 :func:`get_session` (the request-scoped dependency FastAPI injects) or
 :func:`session_scope` (the block a worker or a command opens for itself), so the
@@ -8,15 +8,25 @@ driver, the pool sizing and the connection health check are decided once for the
 whole process. The Alembic migration runner in ``backend/alembic/env.py`` is the
 one exception: a one-off schema run builds its own short-lived NullPool engine
 from ``FLEETVIEW_DATABASE_URL`` alone, so a restore needs no runtime
-configuration. There is no second long-lived engine and no synchronous driver:
-asyncpg is the only PostgreSQL driver the runtime manifest installs, and
-SQLAlchemy is used through its asyncio extension.
+configuration. No synchronous driver is built at all: asyncpg is the only
+PostgreSQL driver the runtime manifest installs, and SQLAlchemy is used through
+its asyncio extension.
+
+Two long-lived engines exist, and the split is deliberate. The application engine
+carries every request, worker tick and CLI command on one bounded pool. The
+health probe owns a small pool of its own, because ``GET /healthz`` answers
+whether PostgreSQL is reachable and not whether the application pool has a free
+slot: an ingest burst holding all of the application's connections must not make
+the readiness probe report the store unreachable, which is what would have the
+compose healthcheck restart a backend that is serving traffic (plan 0.3.3,
+0.4.1). Both engines read the same configuration and the same credentials, and
+both are built and disposed together.
 
 Nothing is built at import time. ``backend/Dockerfile`` verifies the image with
 ``python -c "import app.main"``, and the application must import without
-touching a store; the engine is therefore created lazily on the first call that
+touching a store; each engine is therefore created lazily on the first call that
 needs it, from the configuration in :mod:`app.settings`. This module reads no
-environment variable itself.
+environment variable itself, and neither engine connects when it is built.
 
 Schema creation is not here either: ``alembic upgrade head`` in the image
 entrypoint owns the schema, so this module neither imports ``app.db.models``
@@ -73,13 +83,23 @@ POOL_TIMEOUT = 10.0
 # PostgreSQL restarts and idle-connection reapers (a proxy, the server's own
 # idle timeout) close connections the pool still believes are open. Recycling
 # every thirty minutes bounds how long a stale connection can be handed out, and
-# pre-ping — enabled in `_build_engine` — turns the remaining cases into a
-# silent reconnect instead of a failed request.
+# pre-ping — enabled in `_build_engine` and `_build_probe_engine` — turns the
+# remaining cases into a silent reconnect instead of a failed request.
 POOL_RECYCLE = 1800
 # A database that cannot answer `SELECT 1` within two seconds is one the
 # operator needs to hear about; waiting longer only hides the outage behind the
 # probe that was meant to report it.
 HEALTH_TIMEOUT = 2.0
+# The readiness probe's own pool, kept apart from the application pool above on
+# purpose. `/healthz` answers whether PostgreSQL is reachable, so it must never
+# wait behind requests that happen to be holding every application connection: a
+# report burst that occupies all thirty would otherwise time the probe out and
+# report the store unreachable while PostgreSQL answers, failing the compose
+# healthcheck on a backend that is serving traffic. Two connections with no
+# overflow are enough for the probes a healthcheck or an operator's dashboard
+# overlap, and they cap what this second pool can cost the server.
+_PROBE_POOL_SIZE = 2
+_PROBE_MAX_OVERFLOW = 0
 
 # The driver a DSN must select. asyncpg is the only PostgreSQL driver this
 # build installs, so a DSN naming another driver is refused up front rather
@@ -120,10 +140,11 @@ _UNAVAILABLE_ERRORS = (
 # driver's message can name the target and the DSN holds the password (plan 0.14.1).
 _DATABASE_UNAVAILABLE_MESSAGE = "the relational store is unavailable"
 
-# One engine and one session factory per process, built on first use. The lock
-# guards both because the seed CLI and the test suite can reach this module
-# from a thread other than the event loop's.
+# One application engine, one probe engine and one session factory per process,
+# all built on first use. The lock guards all three because the seed CLI and the
+# test suite can reach this module from a thread other than the event loop's.
 _engine: AsyncEngine | None = None
+_probe_engine: AsyncEngine | None = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
 _lock = threading.Lock()
 
@@ -153,11 +174,11 @@ def _async_dsn(url: str) -> str:
 
 
 def _build_engine() -> AsyncEngine:
-    """Build the engine from the current settings; called once per engine.
+    """Build the application engine from the current settings; called once per engine.
 
     Creating an engine does not connect: asyncpg opens its first connection
-    when a session or a health probe asks for one, which is what keeps
-    ``import app.db.session`` free of network activity.
+    when a session asks for one, which is what keeps ``import app.db.session``
+    free of network activity.
     """
     settings = get_settings()
     engine = create_async_engine(
@@ -189,6 +210,10 @@ def get_engine() -> AsyncEngine:
     the workers and the CLI share one pool and one driver. The engine is built
     from :meth:`app.settings.Settings.database_url` on the first call and is
     rebuilt only after :func:`dispose_engine` has cleared the cache.
+
+    This is the application pool. The readiness probe deliberately does not use
+    it — see :func:`_get_probe_engine` — so a burst that occupies every
+    connection here cannot make ``/healthz`` report PostgreSQL unreachable.
     """
     global _engine
     engine = _engine
@@ -198,6 +223,59 @@ def get_engine() -> AsyncEngine:
         if _engine is None:
             _engine = _build_engine()
         return _engine
+
+
+def _build_probe_engine() -> AsyncEngine:
+    """Build the readiness probe's engine from the current settings; once per engine.
+
+    Same target, credentials and connection health check as the application
+    engine, on a pool of its own: :data:`_PROBE_POOL_SIZE` connections with no
+    overflow, and :data:`HEALTH_TIMEOUT` as the checkout timeout, since a
+    connection this engine cannot lend within the probe's own budget is already a
+    failed probe. Nothing connects here: asyncpg opens the first connection when
+    :func:`_select_one` asks for one, so building this engine at startup touches
+    no socket.
+    """
+    settings = get_settings()
+    engine = create_async_engine(
+        _async_dsn(settings.database_url),
+        pool_size=_PROBE_POOL_SIZE,
+        max_overflow=_PROBE_MAX_OVERFLOW,
+        pool_timeout=HEALTH_TIMEOUT,
+        pool_recycle=POOL_RECYCLE,
+        pool_pre_ping=True,
+        echo=False,
+        connect_args={"server_settings": {"application_name": _APPLICATION_NAME}},
+    )
+    # Redacted target only: the real DSN holds the database password and must
+    # never reach a log line (plan 0.14.1).
+    logger.info(
+        "PostgreSQL health probe engine created: pool_size=%d max_overflow=%d target=%s",
+        _PROBE_POOL_SIZE,
+        _PROBE_MAX_OVERFLOW,
+        settings.database_url_safe,
+    )
+    return engine
+
+
+def _get_probe_engine() -> AsyncEngine:
+    """Return the cached readiness-probe engine, building it on first use.
+
+    Cached and idempotent exactly as :func:`get_engine` is, but for an engine of
+    its own: the probe asks PostgreSQL whether it answers, so its connection must
+    come from a pool no request, worker tick or CLI command can occupy. That
+    separation is what keeps ``GET /healthz`` truthful while an ingest burst holds
+    every application connection. Rebuilt only after :func:`dispose_engine` has
+    cleared the cache.
+    """
+    global _probe_engine
+    engine = _probe_engine
+    if engine is not None:
+        return engine
+    with _lock:
+        if _probe_engine is None:
+            _probe_engine = _build_probe_engine()
+        return _probe_engine
 
 
 def get_sessionmaker() -> async_sessionmaker[AsyncSession]:
@@ -287,19 +365,23 @@ async def session_scope() -> AsyncIterator[AsyncSession]:
 
 
 async def _select_one() -> None:
-    """Run ``SELECT 1`` on a pooled connection; the body of the health probe."""
-    async with get_engine().connect() as connection:
+    """Run ``SELECT 1`` on a connection from the probe pool; the health probe's body."""
+    async with _get_probe_engine().connect() as connection:
         await connection.execute(text("SELECT 1"))
 
 
 async def check_database() -> bool:
-    """Return ``True`` when PostgreSQL answers ``SELECT 1`` through the pool.
+    """Return ``True`` when PostgreSQL answers ``SELECT 1`` through the probe pool.
 
-    The probe reuses the cached engine instead of building one of its own, so
-    it is cheap and exercises the same pool, driver and credentials the API
-    uses. Both the connection checkout and the query sit inside
-    :data:`HEALTH_TIMEOUT`, so a server that accepts the socket and then stalls
-    is reported unreachable instead of hanging ``GET /healthz``.
+    The probe reaches PostgreSQL through the cached probe engine, not the
+    application engine, and that separation is the point: this function answers
+    whether the relational store is reachable, and a burst holding every
+    application connection must not turn that answer into ``False``. The probe
+    therefore owns a small pool of its own while still exercising the same
+    driver, target and credentials the API uses. Both the connection checkout and
+    the query sit inside :data:`HEALTH_TIMEOUT`, so a server that accepts the
+    socket and then stalls is reported unreachable instead of hanging
+    ``GET /healthz``.
 
     Never raises: a failed probe is the ``False`` that ``/healthz`` and
     ``/system/health`` report as the database component. The single WARNING
@@ -349,20 +431,27 @@ def database_unavailable(error: BaseException) -> AppError | None:
 
 
 async def dispose_engine() -> None:
-    """Dispose the cached engine and forget it, so the next use rebuilds it.
+    """Dispose both cached engines and forget them, so the next use rebuilds them.
 
-    Called from the application lifespan's shutdown during the SIGTERM drain
-    and by the test suite between data-source changes. The caches are cleared
-    under the lock before the await, so a concurrent caller builds a fresh
-    engine rather than receiving the one being torn down, and the next
-    :func:`get_engine` reads the settings again. A no-op when nothing was ever
-    built, so calling it twice — or at all, in a process that only imported
-    this module — is safe.
+    The application engine and the readiness probe's engine share the target and
+    the credentials, so they are built and torn down together: disposing one and
+    leaving the other open would keep a pool alive against a store the process is
+    done with. Called from the application lifespan's shutdown during the SIGTERM
+    drain and by the test suite between data-source changes. The caches are
+    cleared under the lock before the awaits, so a concurrent caller builds a
+    fresh engine rather than receiving one being torn down, and the next
+    :func:`get_engine` or :func:`_get_probe_engine` reads the settings again. A
+    no-op when nothing was ever built, so calling it twice — or at all, in a
+    process that only imported this module — is safe.
     """
-    global _engine, _sessionmaker
+    global _engine, _probe_engine, _sessionmaker
     with _lock:
         engine = _engine
+        probe_engine = _probe_engine
         _engine = None
+        _probe_engine = None
         _sessionmaker = None
     if engine is not None:
         await engine.dispose()
+    if probe_engine is not None:
+        await probe_engine.dispose()

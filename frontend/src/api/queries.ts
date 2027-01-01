@@ -447,9 +447,18 @@ function isReadEnabled(id: string | number, options?: QueryOptions): boolean {
 
 /**
  * Invalidate every listed key prefix and resolve once the refetches the
- * invalidation triggered have settled. Mutations return this from `onSuccess`,
- * so a caller awaiting `mutateAsync` observes the affected reads refreshed
- * rather than merely marked stale.
+ * invalidation triggered have settled. Most mutations return this from
+ * `onSuccess`, so a caller awaiting `mutateAsync` observes the affected reads
+ * refreshed rather than merely marked stale.
+ *
+ * A hook whose callers must act on the write's own success — `useUpdateHost`,
+ * `useRotateHostToken` and `useDeleteHost` — starts the invalidation with
+ * `void invalidate(...)` instead of returning it: TanStack Query awaits the
+ * hook-level `onSuccess` before dispatching success to the per-call
+ * `mutate(vars, { onSuccess })` callbacks, so a returned promise would hold
+ * those callbacks until the fleet refetch settled. The invalidation still runs
+ * synchronously inside `onSuccess`, and `refetchQueries` catches per-query
+ * failures by default, so the non-awaited promise cannot reject.
  */
 function invalidate(
   queryClient: QueryClient,
@@ -530,13 +539,22 @@ export function useHostSummaries(
  * and refreshed early when an `action.result` envelope on `host:<id>`
  * invalidates this same `['host', id]` entry. 15 s is tighter than the
  * one-report-interval staleness bound of N5, so the host screen stays within it.
+ *
+ * A `404` ends the poll. The server has stated the host does not exist, and
+ * the unknown-host screen states exactly that with a way back to the fleet
+ * (plan 0.7.5), so re-reading every 15 s could only return the same definitive
+ * answer and log it to the console again. Every other failure — an unreachable
+ * backend, a storage outage — is transient and keeps the cadence. The interval
+ * is a function of the query so query-core recomputes it on each state change:
+ * that is what lets the settled 404 clear the timer the live poll armed.
  */
 export function hostDetailQueryOptions(hostId: string) {
   return {
     queryKey: queryKeys.host(hostId),
     queryFn: ({ signal }: { signal: AbortSignal }): Promise<HostDetailResponse> =>
       request<HostDetailResponse>(`/hosts/${seg(hostId)}`, { signal }),
-    refetchInterval: HOST_DETAIL_POLL_MS,
+    refetchInterval: (query: { state: { error: ApiRequestError | null } }): number | false =>
+      query.state.error?.status === 404 ? false : HOST_DETAIL_POLL_MS,
   };
 }
 
@@ -544,7 +562,8 @@ export function hostDetailQueryOptions(hostId: string) {
  * One host's detail summary (`GET /api/v1/hosts/{id}`): the host row, its
  * counts and its newest sample per metric family. A 15 s poll, refreshed early
  * when an `action.result` envelope on `host:<id>` invalidates `['host', id]`
- * (plan 0.4.5 pushes no host row); the read itself is `hostDetailQueryOptions`.
+ * (plan 0.4.5 pushes no host row), and stopped once the server answers `404`:
+ * the host does not exist. The read itself is `hostDetailQueryOptions`.
  */
 export function useHost(
   hostId: string,
@@ -1624,8 +1643,12 @@ export function useUpdateHost(): UseMutationResult<
   return useMutation<HostResponse, ApiRequestError, UpdateHostVariables>({
     mutationFn: ({ hostId, patch }) =>
       request<HostResponse>(`/hosts/${seg(hostId)}`, { method: 'PATCH', body: patch }),
-    onSuccess: (_data, { hostId }) =>
-      invalidate(queryClient, [HOSTS_ROOT, queryKeys.host(hostId)]),
+    onSuccess: (_data, { hostId }) => {
+      // Not returned: the caller reports the new host state on the write's own
+      // success, which TanStack Query dispatches only once this returns, and
+      // only after the fleet refetch has settled.
+      void invalidate(queryClient, [HOSTS_ROOT, queryKeys.host(hostId)]);
+    },
   });
 }
 
@@ -1651,7 +1674,12 @@ export function useRotateHostToken(): UseMutationResult<
   return useMutation<AgentTokenResponse, ApiRequestError, RotateHostTokenVariables>({
     mutationFn: ({ hostId }) =>
       request<AgentTokenResponse>(`/hosts/${seg(hostId)}/token`, { method: 'POST' }),
-    onSuccess: () => invalidate(queryClient, [HOSTS_ROOT]),
+    onSuccess: () => {
+      // Not returned: the reveal hands the new token over in the caller's own
+      // onSuccess, which TanStack Query dispatches only once this returns, and
+      // only after the fleet refetch has settled.
+      void invalidate(queryClient, [HOSTS_ROOT]);
+    },
     gcTime: 0,
   });
 }
@@ -1687,7 +1715,10 @@ export function useDeleteHost(): UseMutationResult<
       request<void>(`/hosts/${seg(hostId)}`, { method: 'DELETE' }),
     onSuccess: (_data, { hostId }) => {
       queryClient.removeQueries({ queryKey: queryKeys.host(hostId) });
-      return invalidate(queryClient, [HOSTS_ROOT]);
+      // Not returned: the caller drops the deleted host's selection on the
+      // write's own success, which TanStack Query dispatches only once this
+      // returns, and only after the fleet refetch has settled.
+      void invalidate(queryClient, [HOSTS_ROOT]);
     },
   });
 }

@@ -191,7 +191,7 @@ const SMALL_NOWRAP_STYLE: CSSProperties = {
  * Upper bounds for the wide tier's capped cells, each composed from the
  * spacing scale (plan 0.6.5): a fixed share of the row rather than a pixel
  * literal. Together with the wide columns' widths they keep the seven-column
- * trail inside the 1049 px region a 1280 px viewport gives it — Started 151,
+ * trail inside the 1032 px region a 1280 px viewport gives it — Started 151,
  * Host at most 152, Actor at most 184, Action at most 176, Arguments at most
  * 176, Result 72 and Duration 102 sum to 1013 px.
  *
@@ -206,7 +206,7 @@ const ACTION_CAP = `calc(${space[8]} * 2 + ${space[5]})`;
 const ARGUMENTS_CAP = `calc(${space[8]} * 2 + ${space[5]})`;
 
 /**
- * Upper bounds for the medium tier, where four columns share a 537 px region:
+ * Upper bounds for the medium tier, where four columns share a 520 px region:
  * the host keeps the wide cap, and the actor, the verb and the arguments
  * summary are bounded so the four columns' minimums stay inside 491 px.
  */
@@ -392,12 +392,12 @@ function startedCell(row: HostAction, nowrap: boolean): ReactElement {
  *
  * - `wide` (region ≥ 1024 px): all seven columns. Started and Duration stay on
  *   one line while Host, Actor, Action and Arguments are bounded and truncated
- *   with a tooltip, so the table fits the 1049 px region a 1280 px viewport
+ *   with a tooltip, so the table fits the 1032 px region a 1280 px viewport
  *   gives it instead of pushing RESULT and DURATION out of the card.
- * - `medium` (≥ 536 px): four columns — Started; Subject (host, then actor
+ * - `medium` (≥ 496 px): four columns — Started; Subject (host, then actor
  *   beneath); Action (verb, then arguments summary beneath, digest in the
  *   tooltip); Result (badge, recorded error, duration).
- * - `narrow` (< 536 px): one column whose cell is a record of every field in
+ * - `narrow` (< 496 px): one column whose cell is a record of every field in
  *   the wide order, so the table, its caption and its empty-state cell span
  *   exactly the visible region.
  */

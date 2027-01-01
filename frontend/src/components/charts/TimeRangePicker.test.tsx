@@ -9,7 +9,10 @@
  * the selection and the focus while Tab, Enter and Space stay the buttons' own.
  * Each option's label carries the tone of its own state — the body tone while
  * pressed, the muted tone at rest — so the control reads as chosen without
- * relying on the fill alone.
+ * relying on the fill alone. Both densities are pinned: `compact` tightens the
+ * group gap to `space[1]` and gives every pill `Button`'s `xs` metrics, while
+ * the default keeps the `space[2]` gap and the `sm` metrics every other caller
+ * renders, and neither changes the options, the pressed state or the keyboard.
  * It is fully controlled — a click or a handled key reports the range through
  * `onChange` and changes nothing on its own — and it computes no query
  * parameter: the tree is the group, its buttons and each option's label span
@@ -27,15 +30,16 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { RANGE_OPTIONS } from '../../hooks/useMetricRange';
 import type { RangeOption, TimeRange } from '../../hooks/useMetricRange';
-import { colors, space } from '../../theme';
+import { colors, fontSizes, space } from '../../theme';
 import { TimeRangePicker } from './TimeRangePicker';
 
-/** The props a test supplies; `options` and `disabled` fall back to the component's defaults. */
+/** The props a test supplies; `options`, `disabled` and `compact` fall back to the component's defaults. */
 interface PickerProps {
   readonly value: TimeRange;
   readonly onChange: (range: TimeRange) => void;
   readonly options?: readonly RangeOption[];
   readonly disabled?: boolean;
+  readonly compact?: boolean;
 }
 
 /** The four keys the group claims; every other key is left to the browser. */
@@ -118,6 +122,7 @@ function renderPicker(props: PickerProps): RenderResult {
       onChange={props.onChange}
       options={props.options}
       disabled={props.disabled}
+      compact={props.compact}
     />,
   );
 }
@@ -195,6 +200,81 @@ describe('TimeRangePicker group', () => {
     expect(group.style.flexWrap).toBe('wrap');
     expect(group.style.alignItems).toBe('center');
     expect(group.style.gap).toBe(space[2]);
+  });
+});
+
+/** One control density: the gap the group carries and the metrics each pill carries. */
+interface DensityCase {
+  readonly name: string;
+  readonly compact: boolean;
+  readonly gap: string;
+  readonly paddingInline: string;
+  readonly fontSize: string;
+}
+
+/**
+ * The two densities: the default `sm` pills over the `space[2]` gap that every
+ * existing caller renders, and the `compact` form — `xs` pills over the
+ * `space[1]` gap — that keeps the five ranges on one row inside a narrow
+ * panel's content box (the deployments history filter row).
+ */
+const DENSITIES: readonly DensityCase[] = [
+  {
+    name: 'the default density',
+    compact: false,
+    gap: space[2],
+    paddingInline: space[3],
+    fontSize: fontSizes.sm,
+  },
+  {
+    name: 'compact',
+    compact: true,
+    gap: space[1],
+    paddingInline: space[2],
+    fontSize: fontSizes.xs,
+  },
+];
+
+describe('TimeRangePicker density', () => {
+  it.each(DENSITIES)(
+    '$name: the group gap is $gap and every pill carries its size metrics',
+    ({ compact, gap, paddingInline, fontSize }) => {
+      const { container } = renderPicker({ value: '24h', onChange: changeSpy(), compact });
+
+      const group = queryGroup(container);
+      expect(group.style.gap).toBe(gap);
+
+      const buttons = optionButtons(container);
+      expect(buttons).toHaveLength(RANGE_OPTIONS.length);
+      for (const button of buttons) {
+        const which = button.textContent ?? '';
+        // Logical padding: React writes it through `setProperty`, so it reads
+        // back by its CSS name.
+        expect(button.style.getPropertyValue('padding-inline'), `padding-inline of ${which}`).toBe(
+          paddingInline,
+        );
+        expect(button.style.fontSize, `fontSize of ${which}`).toBe(fontSize);
+      }
+    },
+  );
+
+  it('compacts the metrics alone: the five ranges, their labels and the pressed state stay as they are', () => {
+    const onChange = changeSpy();
+    const { container } = renderPicker({ value: '7d', onChange, compact: true });
+
+    expect(optionButtons(container).map((button) => button.textContent)).toEqual(
+      RANGE_OPTIONS.map((option) => option.label),
+    );
+    expect(pressedLabels(container)).toEqual([labelOf('7d')]);
+
+    fireEvent.click(buttonLabelled(container, labelOf('30d')));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('30d');
+
+    // The keyboard path is the group's own whatever the density.
+    expect(fireEvent.keyDown(queryGroup(container), { key: 'ArrowLeft' })).toBe(false);
+    expect(onChange).toHaveBeenLastCalledWith('24h');
+    expect(document.activeElement).toBe(buttonLabelled(container, labelOf('24h')));
   });
 });
 

@@ -5,17 +5,20 @@
  * the tone contract every caller inherits: the pointer states take their fills
  * from `theme.ts`, the `ghost` tone gives visible feedback over the `Card` and
  * header surfaces it sits on instead of stepping to their own `surface` fill,
- * and a disabled control stays on its resting fill. Inline declarations are
- * read through `element.style` rather than `toHaveStyle`: jsdom's CSSOM
- * normalises what it stores (hex colours become `rgb()`), so the assertions
- * compare the parsed property values with the tokens in `theme.ts`.
+ * and a disabled control stays on its resting fill. The size table is pinned
+ * too: `xs` — the compact size for a tightly packed control group — carries the
+ * `Badge` capsule's metrics, while `sm` and `md` keep the ones their callers
+ * already render. Inline declarations are read through `element.style` rather
+ * than `toHaveStyle`: jsdom's CSSOM normalises what it stores (hex colours
+ * become `rgb()`), so the assertions compare the parsed property values with
+ * the tokens in `theme.ts`.
  */
 import { fireEvent, render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 
-import { colors, transition } from '../../theme';
+import { colors, fontSizes, radii, space, transition } from '../../theme';
 import { Button } from './Button';
-import type { ButtonVariant } from './Button';
+import type { ButtonSize, ButtonVariant } from './Button';
 
 /**
  * The `rgb(...)` form jsdom's CSSOM stores a hex token as, derived from the
@@ -54,9 +57,13 @@ const RESTING_FILL: Record<ButtonVariant, string> = {
 };
 
 /** Renders one `<Button>` in a variant and returns its button element. */
-function renderButton(variant: ButtonVariant, disabled = false): HTMLButtonElement {
+function renderButton(
+  variant: ButtonVariant,
+  disabled = false,
+  size: ButtonSize = 'md',
+): HTMLButtonElement {
   const { container } = render(
-    <Button variant={variant} disabled={disabled}>
+    <Button variant={variant} disabled={disabled} size={size}>
       Action
     </Button>,
   );
@@ -66,6 +73,69 @@ function renderButton(variant: ButtonVariant, disabled = false): HTMLButtonEleme
   }
   return button;
 }
+
+/** One size and the padding, type size and radius `theme.ts` fixes for it. */
+interface SizeCase {
+  readonly size: ButtonSize;
+  readonly paddingBlock: string;
+  readonly paddingInline: string;
+  readonly fontSize: string;
+  readonly borderRadius: string;
+}
+
+/**
+ * The three sizes' metrics. `xs` is the compact step added for a tightly packed
+ * control group (the History filter row's five range pills) and carries the
+ * `Badge` capsule's own metrics; the `sm` and `md` rows are the values every
+ * existing caller already renders, pinned here so a change to one is visible.
+ */
+const SIZE_CASES: readonly SizeCase[] = [
+  {
+    size: 'xs',
+    paddingBlock: space[1],
+    paddingInline: space[2],
+    fontSize: fontSizes.xs,
+    borderRadius: radii.sm,
+  },
+  {
+    size: 'sm',
+    paddingBlock: space[1],
+    paddingInline: space[3],
+    fontSize: fontSizes.sm,
+    borderRadius: radii.sm,
+  },
+  {
+    size: 'md',
+    paddingBlock: space[3],
+    paddingInline: space[5],
+    fontSize: fontSizes.md,
+    borderRadius: radii.md,
+  },
+];
+
+describe('size metrics', () => {
+  it.each(SIZE_CASES)(
+    '$size: padding, type size and radius come from the size table',
+    ({ size, paddingBlock, paddingInline, fontSize, borderRadius }) => {
+      const button = renderButton('primary', false, size);
+
+      // Logical padding properties: React writes them through `setProperty`, so
+      // they are read back by their CSS names.
+      expect(button.style.getPropertyValue('padding-block')).toBe(paddingBlock);
+      expect(button.style.getPropertyValue('padding-inline')).toBe(paddingInline);
+      expect(button.style.fontSize).toBe(fontSize);
+      expect(button.style.borderRadius).toBe(borderRadius);
+    },
+  );
+
+  it('defaults to the md size when no size is given', () => {
+    const { container } = render(<Button>Action</Button>);
+    const button = container.querySelector('button');
+
+    expect(button?.style.getPropertyValue('padding-inline')).toBe(space[5]);
+    expect(button?.style.fontSize).toBe(fontSizes.md);
+  });
+});
 
 describe('ghost tone pointer states', () => {
   it('hover paints colors.border, a fill distinct from the surface it sits on', () => {

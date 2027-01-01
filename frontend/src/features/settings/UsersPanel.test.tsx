@@ -525,8 +525,8 @@ const STATUS_CELL_INDEX = 2;
 /** Region width reported to a narrow-tier case (a 375 px viewport gives the card 279 px). */
 const NARROW_REGION_WIDTH = 320;
 
-/** Region width reported to a medium-tier case (a 768 px viewport gives the card 537 px). */
-const MEDIUM_REGION_WIDTH = 537;
+/** Region width reported to a medium-tier case (a 768 px viewport gives the card 520 px). */
+const MEDIUM_REGION_WIDTH = 520;
 
 /** The ResizeObserver the harness installed before this module loaded. */
 const harnessResizeObserver = globalThis.ResizeObserver;
@@ -665,7 +665,7 @@ describe('UsersPanel: measured-width tiers', () => {
     expect(within(dialog).getByLabelText(ROLE_LABEL)).toHaveValue(ROLE_OPERATOR);
   });
 
-  it('folds both activity timestamps into one "Activity" cell at the medium tier', async () => {
+  it('folds the active state under the role and both timestamps into one "Activity" cell at the medium tier', async () => {
     installFixedWidthObserver(MEDIUM_REGION_WIDTH);
     await mountPanel({ 'GET /api/v1/users': () => ({ body: TWO_ADMINS }) });
     const row = rowForEmail(OPERATOR_EMAIL);
@@ -673,16 +673,20 @@ describe('UsersPanel: measured-width tiers', () => {
     expect(screen.getAllByRole('columnheader').map((header) => header.textContent)).toEqual([
       'Email',
       'Role',
-      'Status',
       'Activity',
       'Actions',
     ]);
 
-    // Neither timestamp is dropped: the created instant and "never" for the
-    // account that has not signed in yet both sit in the Activity cell, one line
-    // each, and the Edit control stays in its own column.
+    // No value is dropped: the role and the account's active state share the
+    // Role cell, the created instant and "never" for the account that has not
+    // signed in yet both sit in the Activity cell one line each, and the Edit
+    // control stays in its own column.
     const cells = within(row).getAllByRole('cell');
-    const activityCell = cells[3];
+    const roleCell = cells[1];
+    expect(roleCell).toBeDefined();
+    expect(within(roleCell as HTMLElement).getByText(ROLE_OPERATOR)).toBeInTheDocument();
+    expect(within(roleCell as HTMLElement).getByText('active')).toBeInTheDocument();
+    const activityCell = cells[2];
     expect(activityCell).toBeDefined();
     const activity = within(activityCell as HTMLElement);
     expect(

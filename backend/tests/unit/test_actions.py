@@ -32,19 +32,21 @@ socket:
 The agent registry is a fake that records every frame it is handed, so "no frame
 was sent" is an assertion about a list rather than about the absence of a side
 effect. The session is a fake that records the audit rows ``audit.record`` adds,
-the update statements this module issues to complete a deferred row, and the
-commits it makes before raising a refusal or a failure.
+the update statements this module issues to complete a deferred row, the host-row
+claim every audit write takes, and the commits it makes before raising a refusal or
+a failure.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from sqlalchemy import Select
 from sqlalchemy.dialects import postgresql
 
 from app.agent_hub.protocol import Frame, FrameType
@@ -67,12 +69,26 @@ PINNED_REFERENCE = f"nginx:1.27@{DIGEST}"
 # ------------------------------------------------------------------------------- fakes
 
 
+class _ClaimResult:
+    """The answer to the host-claim ``SELECT ... FOR UPDATE``: the host id it found."""
+
+    def __init__(self, host_id: str | None) -> None:
+        self._host_id = host_id
+
+    def scalar_one_or_none(self) -> str | None:
+        return self._host_id
+
+
 class _FakeSession:
-    """A session that records the audit rows and statements it is given."""
+    """A session that records the audit rows, statements and host claims it is given."""
 
     def __init__(self) -> None:
         self.rows: list[Any] = []
         self.updates: list[Any] = []
+        self.claims: list[Any] = []
+        # The host id ``_claim_host_for_audit`` finds; ``None`` is a host whose delete
+        # committed before the claim, which the service answers ``404 not_found``.
+        self.claimed_host_id: str | None = HOST_ID
         self.commits: int = 0
 
     def add(self, row: Any) -> None:
@@ -85,8 +101,12 @@ class _FakeSession:
     async def commit(self) -> None:
         self.commits += 1
 
-    async def execute(self, statement: Any) -> None:
+    async def execute(self, statement: Any) -> Any:
+        if isinstance(statement, Select):
+            self.claims.append(statement)
+            return _ClaimResult(self.claimed_host_id)
         self.updates.append(statement)
+        return None
 
 
 class _FakeStream:
@@ -1528,3 +1548,93 @@ async def test_a_naive_clock_is_refused(
     response = await actions.open_terminal(fake_session, host, actor, 80, 24, now=NOW)
     with pytest.raises(ValueError, match="timezone-aware"):
         actions.is_idle(response.session_id, now=naive)
+
+
+# --------------------------------------------------------------- the host row claim
+#
+# Every operator action claims the host row for update in the transaction that writes
+# its ``host_actions`` row: a ``host_actions`` row names its host through an ``ON DELETE
+# CASCADE`` foreign key, so a host deleted while the agent is answering must answer ``404
+# not_found`` for the host instead of meeting a foreign key with no parent row (plan
+# 0.7.3, 0.14.1). Each of the four paths is driven through the refusal it makes before
+# any agent round trip, which takes the same claim the success and failure paths take.
+
+
+async def _refuse_container_action(session: _FakeSession, host: Host, actor: User) -> None:
+    """Refuse a container id outside Docker's alphabet, before any frame exists."""
+    await actions.container_action(session, host, "not-a-container-id", "stop", actor, now=NOW)
+
+
+async def _refuse_pull_image(session: _FakeSession, host: Host, actor: User) -> None:
+    """Refuse an image reference outside the published grammar."""
+    await actions.pull_image(session, host, "nginx; rm -rf /", actor, now=NOW)
+
+
+async def _refuse_container_logs(session: _FakeSession, host: Host, actor: User) -> None:
+    """Refuse a container id outside Docker's alphabet, before any stream exists."""
+    await actions.open_container_logs(session, host, "not-a-container-id", actor=actor, now=NOW)
+
+
+async def _refuse_terminal_session(session: _FakeSession, host: Host, actor: User) -> None:
+    """Refuse a caller below the operator role, the first capability gate a shell meets."""
+    del actor
+    viewer = User(id=2, email="viewer@fleetview.local", role="viewer", password_hash="stub")
+    await actions.open_terminal(session, host, viewer, 80, 24, now=NOW)
+
+
+_REFUSALS = (
+    pytest.param(_refuse_container_action, id="container-action"),
+    pytest.param(_refuse_pull_image, id="image-pull"),
+    pytest.param(_refuse_container_logs, id="container-logs"),
+    pytest.param(_refuse_terminal_session, id="terminal-session"),
+)
+
+
+@pytest.mark.parametrize("refuse", _REFUSALS)
+async def test_each_operator_action_claims_the_host_row_before_it_audits_a_refusal(
+    refuse: Callable[[_FakeSession, Host, User], Awaitable[None]],
+    fake_registry: _FakeRegistry,
+    fake_session: _FakeSession,
+    host: Host,
+    actor: User,
+) -> None:
+    """Each refusal locks the host row and then writes the denied row it holds."""
+    with pytest.raises(AppError):
+        await refuse(fake_session, host, actor)
+
+    assert len(fake_session.claims) == 1
+    claim = _sql(fake_session.claims[0])
+    assert "FROM hosts" in claim
+    assert f"hosts.id = '{HOST_ID}'" in claim
+    assert "FOR UPDATE" in claim
+    assert fake_registry.requests == []
+    assert fake_registry.streams_opened == []
+    rows = fake_session.rows
+    assert len(rows) == 1
+    assert rows[0].result == "denied"
+    assert rows[0].host_id == HOST_ID
+
+
+@pytest.mark.parametrize("refuse", _REFUSALS)
+async def test_each_operator_action_answers_host_not_found_when_the_host_was_deleted(
+    refuse: Callable[[_FakeSession, Host, User], Awaitable[None]],
+    fake_registry: _FakeRegistry,
+    fake_session: _FakeSession,
+    host: Host,
+    actor: User,
+) -> None:
+    """A host whose delete committed before the claim answers 404 for the host, no row."""
+    fake_session.claimed_host_id = None
+
+    with pytest.raises(AppError) as raised:
+        await refuse(fake_session, host, actor)
+
+    assert raised.value.code is ErrorCode.not_found
+    assert raised.value.status_code == 404
+    assert raised.value.message == "host not found"
+    assert raised.value.details == {"host_id": HOST_ID}
+    assert len(fake_session.claims) == 1
+    assert fake_session.rows == []
+    assert fake_session.commits == 0
+    assert fake_registry.requests == []
+    assert fake_registry.streams_opened == []

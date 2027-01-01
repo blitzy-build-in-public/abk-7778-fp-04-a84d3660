@@ -59,6 +59,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIWebSocketRoute
 from pydantic import ValidationError
+from sqlalchemy import Select
 
 import app.settings as settings_module
 from app.agent_hub.protocol import (
@@ -147,13 +148,17 @@ def _row(
 
 
 class _Result:
-    """The result of one fake statement: ``first()`` answers the prepared row."""
+    """The result of one fake statement: it answers the accessor its statement is read by."""
 
-    def __init__(self, row: object | None) -> None:
+    def __init__(self, row: object | None, *, scalar: object | None = None) -> None:
         self._row = row
+        self._scalar = scalar
 
     def first(self) -> object | None:
         return self._row
+
+    def scalar_one_or_none(self) -> object | None:
+        return self._scalar
 
 
 class _FakeSession:
@@ -161,8 +166,9 @@ class _FakeSession:
 
     ``get`` answers the user row ``get_current_user`` loads and the host row the route
     looks up; ``execute`` answers the ``(session, user)`` join the socket cookie check
-    runs and records every statement, so a test can see the audit completion
-    ``close_terminal`` issues.
+    runs, the host-row claim ``app.services.actions`` takes before every audit write,
+    and records every statement, so a test can see the audit completion ``close_terminal``
+    issues.
     """
 
     def __init__(
@@ -183,6 +189,9 @@ class _FakeSession:
             is_active=True,
         )
         self.row = _row(user_id=user_id, role=role)
+        # The host id the claim ``SELECT ... FOR UPDATE`` finds; ``None`` is a host whose
+        # delete committed first, which ``app.services.actions`` refuses ``404``.
+        self.claimed_host_id: str | None = HOST_ID
         self.added: list[Any] = []
         self.executed: list[object] = []
         self.commits = 0
@@ -194,6 +203,10 @@ class _FakeSession:
 
     async def execute(self, statement: object) -> _Result:
         self.executed.append(statement)
+        if isinstance(statement, Select) and statement.column_descriptions[0]["expr"] is Host.id:
+            # ``app.services.actions._claim_host_for_audit``: the host row is still there
+            # to lock, so the claim answers its id as PostgreSQL would.
+            return _Result(None, scalar=self.claimed_host_id)
         return _Result(self.row)
 
     def add(self, row: Any) -> None:

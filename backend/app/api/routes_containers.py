@@ -489,14 +489,17 @@ def _outcome_for_failure(error: AppError) -> _SocketOutcome:
 
     ``agent_offline`` is the host or its agent going away, which closes ``1001`` so the
     dashboard says the host or agent restarted. Every other failure is terminal and its
-    stable error code travels as the ``end`` frame's reason: ``not_found`` for a container
-    that is not on the host, ``validation_error`` for an id outside Docker's alphabet, and
-    whatever the host itself refused (``runtime_unavailable``, ``agent_error``) so the
-    operator reads why the stream will not deliver rather than a generic close.
+    stable error code travels as the ``end`` frame's reason: ``host_not_found`` for a host
+    deleted while the stream was opening, ``container_not_found`` for a container that is not
+    on the host, ``validation_error`` for an id outside Docker's alphabet, and whatever the
+    host itself refused (``runtime_unavailable``, ``agent_error``) so the operator reads why
+    the stream will not deliver rather than a generic close.
     """
     if error.code is ErrorCode.agent_offline:
         return _SocketOutcome(_CLOSE_HOST_RESTART, _REASON_AGENT_OFFLINE, end_frame=False)
     if error.code is ErrorCode.not_found:
+        if error.message == _HOST_NOT_FOUND:
+            return _SocketOutcome(_CLOSE_NORMAL, _REASON_HOST_NOT_FOUND, end_frame=True)
         return _SocketOutcome(_CLOSE_NORMAL, _REASON_CONTAINER_NOT_FOUND, end_frame=True)
     if error.code is ErrorCode.validation_error:
         return _SocketOutcome(_CLOSE_NORMAL, _REASON_INVALID_CONTAINER_ID, end_frame=True)

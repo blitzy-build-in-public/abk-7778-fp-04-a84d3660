@@ -34,14 +34,16 @@ from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from fastapi.routing import APIWebSocketRoute
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent_hub.protocol import OP_PTY_INPUT, Frame
 from app.api import routes_terminals
 from app.api.deps import REFRESH_COOKIE_NAME
-from app.db.models import HostAction
+from app.db.models import Host, HostAction
+from app.db.session import get_session
 from app.services import actions
 from tests.conftest import (
     TEST_USER_PASSWORD,
@@ -426,3 +428,217 @@ async def test_the_terminal_route_and_socket_are_registered_under_the_api_prefix
         app_instance.url_path_for("terminal_socket", session_id="01BX5ZZKBKACTAV9WEVGEMMVRZ")
         == "/api/v1/terminals/01BX5ZZKBKACTAV9WEVGEMMVRZ"
     )
+
+
+# ------------------------------- host delete: an audit write that overlaps the delete
+#
+# ``open_terminal`` claims the host row for update in the transaction that writes its
+# ``host_actions`` row: a ``host_actions`` row names its host through an
+# ``ON DELETE CASCADE`` foreign key, so a delete committing while the host's agent is
+# answering must answer ``404 not_found`` for the host rather than meet a foreign key
+# with no parent row — which the API answers ``500 internal_error`` (plan 0.7.3,
+# 0.14.1). The host is deleted on an independent connection so the request's own
+# transaction meets the committed delete exactly as it would in production.
+
+# How long a paused handler is held and how long the lock probe may take, in seconds.
+_LOCK_PROOF_TIMEOUT_SECONDS = 5.0
+
+
+async def _delete_host(engine: AsyncEngine, host_id: str) -> None:
+    """Delete ``host_id`` on its own connection, as ``DELETE /api/v1/hosts/{id}`` commits."""
+    factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+    async with factory() as deleter:
+        await deleter.execute(sa.delete(Host).where(Host.id == host_id))
+        await deleter.commit()
+
+
+async def _host_rows(session: AsyncSession, host_id: str) -> int:
+    """Count the ``hosts`` rows ``host_id`` still names."""
+    count = await session.scalar(
+        sa.select(sa.func.count()).select_from(Host).where(Host.id == host_id)
+    )
+    return int(count or 0)
+
+
+def _assert_host_not_found(response: httpx.Response, host_id: str) -> None:
+    """Hold ``response`` to the uniform ``404 not_found`` envelope for one host."""
+    assert response.status_code == 404, response.text
+    error = response.json()["error"]
+    assert error["code"] == "not_found"
+    assert error["message"] == "host not found"
+    assert error["details"] == {"host_id": host_id}
+
+
+class _HostDeletingCommitSession:
+    """A session double whose first commit deletes the host on another connection first.
+
+    It stands where the route releases its host lookup: the delete commits on an
+    independent connection before the request's own commit runs, which is the window
+    between the unlocked host read and the audit write the claim guards.
+    """
+
+    def __init__(self, session: AsyncSession, engine: AsyncEngine, host_id: str) -> None:
+        self._session = session
+        self._engine = engine
+        self._host_id = host_id
+        self.commits = 0
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate everything else — ``execute``, ``get``, ``add`` — untouched."""
+        return getattr(self._session, name)
+
+    async def commit(self) -> None:
+        """Delete the host on an independent connection before the first commit."""
+        self.commits += 1
+        if self.commits == 1:
+            await _delete_host(self._engine, self._host_id)
+        await self._session.commit()
+
+
+class _GatedCommitSession:
+    """A session double whose ``commit`` pauses until the test releases it.
+
+    The handler has read the host and staged its audit insert when it reaches the commit,
+    and its transaction — with the ``FOR UPDATE`` claim on the host row — is still open,
+    so an independent connection can probe the lock before the write lands.
+    """
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        entered: asyncio.Event,
+        release: asyncio.Event,
+        *,
+        pause_at: int = 1,
+    ) -> None:
+        self._session = session
+        self._entered = entered
+        self._release = release
+        self._pause_at = pause_at
+        self._commits = 0
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate everything else — ``execute``, ``get``, ``add`` — untouched."""
+        return getattr(self._session, name)
+
+    async def commit(self) -> None:
+        """Signal the pause on the named commit, wait to be released, then commit."""
+        self._commits += 1
+        if self._commits == self._pause_at:
+            self._entered.set()
+            await asyncio.wait_for(self._release.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await self._session.commit()
+
+
+async def _assert_host_row_claimed_for_update(engine: AsyncEngine, host_id: str) -> None:
+    """Prove the open transaction holds the host row ``FOR UPDATE``, not just a key lock.
+
+    Inserting a ``host_actions`` row makes PostgreSQL's own foreign-key check take ``FOR
+    KEY SHARE`` on the host row it names, and a second ``FOR KEY SHARE`` is granted beside
+    it: a probe in that mode would answer whether or not the handler claimed the row. The
+    claim takes ``FOR UPDATE``, which ``FOR KEY SHARE`` conflicts with — SQLSTATE ``55P03``
+    for ``NOWAIT`` — so this probe is refused only while the claim itself is held.
+    """
+    with pytest.raises(sa.exc.DBAPIError) as refusal:
+        async with engine.connect() as probe:
+            await probe.execute(
+                sa.text("SELECT id FROM hosts WHERE id = :host_id FOR KEY SHARE NOWAIT"),
+                {"host_id": host_id},
+            )
+    wrapped = refusal.value.orig
+    sqlstate = getattr(wrapped, "sqlstate", None) or getattr(wrapped, "pgcode", None)
+    assert sqlstate == "55P03", f"expected a lock conflict, got {refusal.value!r}"
+
+
+async def test_a_session_creation_whose_host_is_deleted_answers_host_not_found(
+    client: httpx.AsyncClient,
+    app_instance: Any,
+    db_session: AsyncSession,
+    host: Any,
+    operator_headers: dict[str, str],
+    fake_registry: Any,
+    db_engine: AsyncEngine,
+) -> None:
+    """A host deleted while the agent opens the shell answers 404 for the host, no row."""
+    fake_registry.register(host.id)
+    deleting = _HostDeletingCommitSession(db_session, db_engine, host.id)
+
+    async def _deleting_session() -> AsyncIterator[AsyncSession]:
+        yield deleting
+
+    app_instance.dependency_overrides[get_session] = _deleting_session
+
+    response = await _open_session(client, host.id, operator_headers)
+
+    _assert_host_not_found(response, host.id)
+    assert deleting.commits == 1
+    assert actions.sessions_for_host(host.id) == []
+    assert await _host_rows(db_session, host.id) == 0
+    assert await _stored_rows(db_session) == []
+
+
+async def test_a_session_refusal_whose_host_is_deleted_answers_host_not_found(
+    client: httpx.AsyncClient,
+    app_instance: Any,
+    db_session: AsyncSession,
+    host: Any,
+    operator_headers: dict[str, str],
+    fake_registry: Any,
+    db_engine: AsyncEngine,
+) -> None:
+    """A ceiling refusal after the delete answers 404 for the host and writes no denied row."""
+    fake_registry.register(host.id)
+    for _ in range(actions.PTY_MAX_SESSIONS_PER_HOST):
+        opened = await _open_session(client, host.id, operator_headers)
+        assert opened.status_code == 201, opened.text
+    deleting = _HostDeletingCommitSession(db_session, db_engine, host.id)
+
+    async def _deleting_session() -> AsyncIterator[AsyncSession]:
+        yield deleting
+
+    app_instance.dependency_overrides[get_session] = _deleting_session
+
+    refused = await _open_session(client, host.id, operator_headers)
+
+    _assert_host_not_found(refused, host.id)
+    assert deleting.commits == 1
+    assert await _host_rows(db_session, host.id) == 0
+    assert await _stored_rows(db_session) == []
+
+
+async def test_a_session_creation_claims_the_host_row_before_it_audits(
+    client: httpx.AsyncClient,
+    app_instance: Any,
+    db_session: AsyncSession,
+    host: Any,
+    operator_headers: dict[str, str],
+    fake_registry: Any,
+    db_engine: AsyncEngine,
+) -> None:
+    """The session's audit row holds the host row lock until the route commits."""
+    fake_registry.register(host.id)
+
+    # Two commits carry the request: the route releases the host lookup's read-only
+    # transaction first, and the second commits the audit row the claim precedes.
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    gated = _GatedCommitSession(db_session, entered, release, pause_at=2)
+
+    async def _gated_session() -> AsyncIterator[AsyncSession]:
+        yield gated
+
+    app_instance.dependency_overrides[get_session] = _gated_session
+
+    task = asyncio.create_task(_open_session(client, host.id, operator_headers))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await _assert_host_row_claimed_for_update(db_engine, host.id)
+    finally:
+        release.set()
+        response = await asyncio.wait_for(task, timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+
+    assert response.status_code == 201, response.text
+    rows = await _stored_rows(db_session)
+    assert len(rows) == 1
+    assert rows[0].action == "terminal.session"
+    assert rows[0].result == "ok"

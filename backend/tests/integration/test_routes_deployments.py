@@ -1286,3 +1286,219 @@ async def test_a_deployment_target_write_overlapping_a_host_delete_answers_201_o
         )
         == 0
     )
+
+
+# ------------------------------------------------- deployment write: the host-row claim
+#
+# ``create_deployment`` hands the host it reads to ``app.services.deployments.start_deploy``,
+# which inserts a ``deployments`` row and a ``host_actions`` audit row — both ``hosts.id ON
+# DELETE CASCADE`` children — and commits; the refusal paths it can answer write and commit
+# an audit row of their own. A host delete committing between the handler's read of the host
+# and that commit leaves the insert with no parent row: PostgreSQL refuses it with a
+# foreign-key violation (SQLSTATE 23503), SQLAlchemy raises IntegrityError and the API
+# answers ``500 internal_error`` instead of the ``404 not_found`` a host that is gone answers.
+# The handler claims the host row ``FOR UPDATE`` before the target is resolved, the claim
+# ``delete_host`` makes, so a delete and a deploy of the same host run one after the other
+# (plan 0.7.3, 0.14.1).
+
+
+def _deploy_body(host_id: str, target_id: int) -> dict[str, Any]:
+    """Return the body ``POST /api/v1/deployments`` takes for one host's target."""
+    return {"host_id": host_id, "target_id": target_id, "request_id": REQUEST_ID}
+
+
+async def _stored_host_actions(session: AsyncSession, host_id: str) -> list[models.HostAction]:
+    """Read one host's audit rows, ordered by id, re-read from the database."""
+    statement = (
+        select(models.HostAction)
+        .where(models.HostAction.host_id == host_id)
+        .order_by(models.HostAction.id)
+        .execution_options(populate_existing=True)
+    )
+    return list((await session.execute(statement)).scalars())
+
+
+class _GatedDeploySession:
+    """A session double that pauses the deploy handler at two points the test names.
+
+    ``lookup`` is an ``(entered, release)`` pair the handler stands at while resolving the
+    request's ``deployment_targets`` row: ``create_deployment`` has claimed the host by then
+    and ``app.services.deployments.start_deploy`` has written nothing yet. ``commit`` is the
+    pair it stands at before committing the handler's transaction. A released pair stays
+    open, and every other attribute — ``execute``, ``add``, ``flush``, ``begin_nested`` — is
+    delegated to the real session untouched.
+    """
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        lookup: tuple[asyncio.Event, asyncio.Event],
+        commit: tuple[asyncio.Event, asyncio.Event],
+    ) -> None:
+        self._session = session
+        self._lookup = lookup
+        self._commit = commit
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate every method the test does not gate."""
+        return getattr(self._session, name)
+
+    async def get(self, entity: Any, ident: Any, **kwargs: Any) -> Any:
+        """Stand at the target lookup, then return the real session's row or ``None``."""
+        if entity is models.DeploymentTarget:
+            await self._pause(self._lookup)
+        return await self._session.get(entity, ident, **kwargs)
+
+    async def commit(self) -> None:
+        """Stand at the commit, then commit the real session."""
+        await self._pause(self._commit)
+        await self._session.commit()
+
+    @staticmethod
+    async def _pause(gate: tuple[asyncio.Event, asyncio.Event]) -> None:
+        """Signal that the handler reached ``gate``, then wait for the test to release it."""
+        entered, release = gate
+        entered.set()
+        await asyncio.wait_for(release.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+
+
+async def test_creating_a_deployment_claims_the_host_row_before_it_writes(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    operator_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """A deploy holds the host row lock from its read until its commit.
+
+    The request session pauses the handler twice: at the target lookup, after the host read
+    and before any row is written, and at the commit ``app.services.deployments.start_deploy``
+    makes, with the deployment row and its audit row flushed but nothing committed yet. At
+    both points an independent connection asking for the same host row ``FOR UPDATE NOWAIT``
+    is refused SQLSTATE ``55P03``, the lock a concurrent delete must wait on. The pause before
+    the write is the one that proves the handler's own claim: the flushed rows take a
+    key-share lock on their host row through their foreign keys, whereas a handler that read
+    the host without the claim would hold nothing there — the probe would take the row, a
+    concurrent delete would commit, and the inserts would meet a host row the cascade had
+    removed (plan 0.7.3, 0.14.1).
+    """
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    fake_registry.register(host.id)
+    fake_registry.script_stream(
+        "deploy.run", [_result_payload("succeeded", from_sha=COMMIT_ONE, to_sha=COMMIT_TWO)]
+    )
+    lookup_entered, lookup_release = asyncio.Event(), asyncio.Event()
+    commit_entered, commit_release = asyncio.Event(), asyncio.Event()
+    gated = _GatedDeploySession(
+        db_session,
+        lookup=(lookup_entered, lookup_release),
+        commit=(commit_entered, commit_release),
+    )
+
+    async def _gated_session() -> AsyncIterator[AsyncSession]:
+        yield gated
+
+    app_instance.dependency_overrides[get_session] = _gated_session
+    task = asyncio.create_task(
+        client.post(
+            "/api/v1/deployments",
+            json=_deploy_body(host.id, int(target.id)),
+            headers=operator_headers,
+        )
+    )
+    try:
+        await asyncio.wait_for(lookup_entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await _assert_host_row_locked(db_engine, host.id)
+        lookup_release.set()
+        await asyncio.wait_for(commit_entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await _assert_host_row_locked(db_engine, host.id)
+    finally:
+        lookup_release.set()
+        commit_release.set()
+        response = await asyncio.wait_for(task, timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+
+    assert response.status_code == 202, response.text
+    accepted = response.json()
+    assert accepted == {"deployment_id": accepted["deployment_id"], "status": "running"}
+    await _settle_runs()
+
+    stored = await _stored_deployments(db_session)
+    assert [(int(row.id), row.host_id, row.status) for row in stored] == [
+        (int(accepted["deployment_id"]), host.id, "succeeded")
+    ]
+    actions = await _stored_host_actions(db_session, host.id)
+    assert [(row.action, row.result) for row in actions] == [("deploy.run", "ok")]
+
+
+async def test_a_deploy_write_overlapping_a_host_delete_answers_202_or_404_never_500(
+    app_instance: FastAPI,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    operator_headers: dict[str, str],
+    admin_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """A deploy whose host is deleted underneath it answers 202 or 404, never a 500.
+
+    The deploy and the host delete run on sessions of their own so the two really overlap.
+    Claiming the host row ``FOR UPDATE`` orders them: the delete either commits first, which
+    leaves the deploy's locked read with no row to answer ``404 not_found``, or the deploy
+    commits first and the delete then removes the host and its cascade. Either way the delete
+    answers ``204``, the deploy answers its ``202`` or the uniform ``not_found`` envelope,
+    and no host, deployment, target or audit row survives the cascade (plan 0.7.3, 0.14.1).
+    """
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    fake_registry.register(host.id)
+    fake_registry.script_stream(
+        "deploy.run", [_result_payload("succeeded", from_sha=COMMIT_ONE, to_sha=COMMIT_TWO)]
+    )
+    _pin_one_session_per_request(app_instance, db_engine)
+
+    transport = httpx.ASGITransport(app=app_instance)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        created, deleted = await asyncio.gather(
+            http_client.post(
+                "/api/v1/deployments",
+                json=_deploy_body(host.id, int(target.id)),
+                headers=operator_headers,
+            ),
+            http_client.delete(f"/api/v1/hosts/{host.id}", headers=admin_headers),
+        )
+    await _settle_runs()
+
+    assert deleted.status_code == 204, deleted.text
+    assert created.status_code in {202, 404}, (
+        f"expected a started deploy or not_found, got {created.status_code}: {created.text}"
+    )
+    if created.status_code == 404:
+        error = created.json()["error"]
+        assert error["code"] == "not_found"
+        assert error["message"] == "host not found"
+        assert error["details"] == {"host_id": host.id}
+    else:
+        accepted = created.json()
+        assert accepted == {"deployment_id": accepted["deployment_id"], "status": "running"}
+
+    # The delete committed its cascade whichever request went first: no host row and none of
+    # the host-scoped rows the deploy wrote remain.
+    assert (
+        await db_session.scalar(
+            sa.select(sa.func.count()).select_from(models.Host).where(models.Host.id == host.id)
+        )
+        == 0
+    )
+    for model in (models.Deployment, models.DeploymentTarget, models.HostAction):
+        assert (
+            await db_session.scalar(
+                sa.select(sa.func.count()).select_from(model).where(model.host_id == host.id)
+            )
+            == 0
+        )

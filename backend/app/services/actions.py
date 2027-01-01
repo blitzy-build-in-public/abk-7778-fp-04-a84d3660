@@ -805,9 +805,13 @@ async def container_action(
     An agent that is offline, refuses, or does not answer within
     ``CONTAINER_REQUEST_TIMEOUT`` is audited as ``error`` with the redacted
     message, and the row is committed; the failure is re-raised unchanged, so the
-    router answers exactly what a listing on that host would answer. The response
-    carries the container as the agent now reports it plus the id of the
-    ``host_actions`` row that records the action.
+    router answers exactly what a listing on that host would answer. The host row
+    is claimed again in the transaction that writes that row: a ``host_actions``
+    row names its host through an ``ON DELETE CASCADE`` foreign key, so a host
+    deleted while the agent is answering answers ``404 not_found`` for the host
+    instead of writing an audit row that has no host to name. The response carries
+    the container as the agent now reports it plus the id of the ``host_actions``
+    row that records the action.
     """
     verb = ACTION_VERBS.get(action) if isinstance(action, str) else None
     if verb is None:
@@ -824,6 +828,7 @@ async def container_action(
     try:
         validated_id = validate_container_id(candidate)
     except AppError:
+        await _claim_host_for_audit(session, host)
         await _deny(
             session,
             actor=actor,
@@ -841,6 +846,7 @@ async def container_action(
         # The listing itself could not be read — the agent is gone or its runtime
         # is unavailable. The action never reached the host, and the operator learns
         # why from the same error a listing would have raised.
+        await _claim_host_for_audit(session, host)
         await _record_failure(
             session,
             actor=actor,
@@ -853,6 +859,7 @@ async def container_action(
         )
         raise
     if container is None:
+        await _claim_host_for_audit(session, host)
         await _deny(
             session,
             actor=actor,
@@ -877,6 +884,7 @@ async def container_action(
             timeout=CONTAINER_REQUEST_TIMEOUT,
         )
     except AppError as failure:
+        await _claim_host_for_audit(session, host)
         await _record_failure(
             session,
             actor=actor,
@@ -889,6 +897,7 @@ async def container_action(
         )
         raise
 
+    await _claim_host_for_audit(session, host)
     audit_id = await record(
         session,
         actor=actor,
@@ -1103,13 +1112,18 @@ async def pull_image(
     The audit row is opened here, with ``duration_ms`` NULL, and completed by the
     returned session when the pull ends: one row per pull, ending with the digest
     the daemon resolved the reference to (plan 0.4.3). An agent that is offline is
-    recorded as ``error``, committed, and answers ``agent_offline``.
+    recorded as ``error``, committed, and answers ``agent_offline``. The host row
+    is claimed again in the transaction that writes that row: a ``host_actions``
+    row names its host through an ``ON DELETE CASCADE`` foreign key, so a host
+    deleted while the agent is answering answers ``404 not_found`` for the host
+    instead of writing an audit row that has no host to name.
     """
     moment = _now(now)
     candidate = reference if isinstance(reference, str) else ""
     try:
         validated = validate_image_reference(candidate)
     except AppError:
+        await _claim_host_for_audit(session, host)
         await _deny(
             session,
             actor=actor,
@@ -1128,6 +1142,7 @@ async def pull_image(
             host.id, stream_open_frame(OP_DOCKER_PULL, {"reference": validated})
         )
     except AppError as failure:
+        await _claim_host_for_audit(session, host)
         await _record_failure(
             session,
             actor=actor,
@@ -1140,6 +1155,7 @@ async def pull_image(
         )
         raise
 
+    await _claim_host_for_audit(session, host)
     audit_id = await record(
         session,
         actor=actor,
@@ -1239,7 +1255,11 @@ async def open_container_logs(
     tail and follow arguments, and completed by :meth:`ContainerLogSession.aclose`
     when the socket closes: one row per log stream, carrying its duration and no
     path, since the daemon reads the container's log and the control plane names no
-    file (plan 0.4.3).
+    file (plan 0.4.3). The host row is claimed again in the transaction that writes
+    that row: a ``host_actions`` row names its host through an ``ON DELETE CASCADE``
+    foreign key, so a host deleted while the agent is answering answers
+    ``404 not_found`` for the host instead of writing an audit row that has no host
+    to name.
     """
     moment = _now(now)
     started_monotonic = _monotonic()
@@ -1247,6 +1267,7 @@ async def open_container_logs(
     try:
         validated_id = validate_container_id(candidate)
     except AppError:
+        await _claim_host_for_audit(session, host)
         await _deny(
             session,
             actor=actor,
@@ -1263,6 +1284,7 @@ async def open_container_logs(
     try:
         container = await _listed_container(session, host, validated_id, now=moment)
     except AppError as failure:
+        await _claim_host_for_audit(session, host)
         await _record_failure(
             session,
             actor=actor,
@@ -1275,6 +1297,7 @@ async def open_container_logs(
         )
         raise
     if container is None:
+        await _claim_host_for_audit(session, host)
         await _deny(
             session,
             actor=actor,
@@ -1301,6 +1324,7 @@ async def open_container_logs(
             ),
         )
     except AppError as failure:
+        await _claim_host_for_audit(session, host)
         await _record_failure(
             session,
             actor=actor,
@@ -1313,6 +1337,7 @@ async def open_container_logs(
         )
         raise
 
+    await _claim_host_for_audit(session, host)
     audit_id = await record(
         session,
         actor=actor,
@@ -1418,10 +1443,16 @@ async def open_terminal(
     find a free slot. The lock is held across the ticket mint and the audit write,
     which are short, and no other host's terminal waits on an unrelated host's
     database round trip for longer than that write.
+
+    The host row is claimed again in the transaction that writes the audit row: a
+    ``host_actions`` row names its host through an ``ON DELETE CASCADE`` foreign
+    key, so a host deleted while the agent is answering answers ``404 not_found``
+    for the host instead of writing an audit row that has no host to name.
     """
     moment = _now(now)
     started_monotonic = _monotonic()
     if not _may_open_terminal(actor):
+        await _claim_host_for_audit(session, host)
         await _deny(
             session,
             actor=actor,
@@ -1437,6 +1468,7 @@ async def open_terminal(
 
     async with _sessions_lock():
         if _host_session_count(host.id) >= PTY_MAX_SESSIONS_PER_HOST:
+            await _claim_host_for_audit(session, host)
             await _deny(
                 session,
                 actor=actor,
@@ -1453,6 +1485,7 @@ async def open_terminal(
                 details={"max_sessions": PTY_MAX_SESSIONS_PER_HOST},
             )
         if not registry.is_connected(host.id):
+            await _claim_host_for_audit(session, host)
             await _record_failure(
                 session,
                 actor=actor,
@@ -1498,6 +1531,7 @@ async def open_terminal(
             # The ticket is worth nothing once the shell it was minted for never
             # opened, so it is dropped rather than left to expire on its own.
             await tickets.revoke_for_session(session_id)
+            await _claim_host_for_audit(session, host)
             await _record_failure(
                 session,
                 actor=actor,
@@ -1510,6 +1544,7 @@ async def open_terminal(
             )
             raise
 
+        await _claim_host_for_audit(session, host)
         audit_id = await record(
             session,
             actor=actor,

@@ -364,13 +364,16 @@ async def _get_host(session: AsyncSession, host_id: str, *, for_update: bool = F
     ``for_update`` claims the row for the rest of the transaction, the claim
     ``app.api.routes_hosts.delete_host`` and the host-subresource writers there make.
     ``create_deployment_target`` takes it because the ``deployment_targets`` row it inserts
-    carries an ``ON DELETE CASCADE`` foreign key to ``hosts.id``: a request that claims the
-    same row while the handler is still working waits here, and once the delete commits a row
-    it removed leaves nothing to lock — the same ``404 not_found`` a request that came too
-    late answers, where an insert meeting a host row the cascade has removed would raise an
-    integrity error and answer ``500 internal_error`` (plan 0.7.3, 0.14.1). Every read-only
-    caller reads the row without a lock, so a delete never blocks a read past the statement
-    itself.
+    carries an ``ON DELETE CASCADE`` foreign key to ``hosts.id``, and ``create_deployment``
+    takes it because ``app.services.deployments.start_deploy`` inserts the ``deployments``
+    row and the ``host_actions`` audit row for the run — as do the refusal paths that record
+    a denied attempt — both children of the same host row by the cascade and committed inside
+    the claim this read takes: a request that claims the same row while the handler is still
+    working waits here, and once the delete commits a row it removed leaves nothing to lock —
+    the same ``404 not_found`` a request that came too late answers, where an insert meeting a
+    host row the cascade has removed would raise an integrity error and answer ``500
+    internal_error`` (plan 0.7.3, 0.14.1). Every read-only caller reads the row without a
+    lock, so a delete never blocks a read past the statement itself.
     """
     host_id = validated_host_id(host_id)
     statement = select(Host).where(Host.id == host_id)
@@ -593,11 +596,19 @@ async def create_deployment(
     channel, the deployment row and the ``agent_offline`` refusal for a host with no
     channel — is the service's (plan 0.7.1).
 
+    The host row is claimed ``FOR UPDATE`` before the target is resolved and stays claimed
+    until ``app.services.deployments.start_deploy`` commits the ``deployments`` row and the
+    ``host_actions`` audit row it writes, the claim ``app.api.routes_hosts.delete_host``
+    makes: a host deleted underneath this request leaves the locked read with no row, which
+    answers the uniform ``404 not_found`` envelope rather than the ``500 internal_error`` an
+    insert meeting a host row the ``ON DELETE CASCADE`` foreign key has removed would raise
+    (plan 0.7.3, 0.14.1).
+
     The rate limit is the dependency and not a check in this body: thirty host actions a
     minute per user (plan 0.7.3), refused ``429`` with ``Retry-After`` before any row is
     read.
     """
-    host = await _get_host(session, body.host_id)
+    host = await _get_host(session, body.host_id, for_update=True)
     target = await session.get(DeploymentTarget, body.target_id)
     if target is None:
         raise _target_not_found(body.target_id)

@@ -41,7 +41,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { renderWithProviders } from '../../test/render';
-import { chart, chartColors, spacePx } from '../../theme';
+import { chart, chartColors, colors, spacePx } from '../../theme';
 import { MetricChart, formatMetricValue, windowAxisTicks } from './MetricChart';
 import type {
   MetricChartProps,
@@ -127,6 +127,17 @@ const SINGLE_SAMPLE_SERIES: MetricChartSeries = {
 const EMPTY_CPU_SERIES: MetricChartSeries = { key: 'cpu', label: 'CPU', points: [] };
 
 /**
+ * A series whose key is the timestamp column's own name, carrying the same
+ * samples as `CPU_SERIES`: its values must land in the row's `values`, never on
+ * `t`, so the x axis keeps its timestamps.
+ */
+const TIMESTAMP_KEYED_SERIES: MetricChartSeries = {
+  key: 't',
+  label: 'Throughput',
+  points: CPU_SERIES.points,
+};
+
+/**
  * A three-minute silence: six 30 s intervals, the hole a host leaves in its
  * series when its agent stops and later reports again (plan N3).
  */
@@ -172,17 +183,17 @@ const GAP_MEM_SERIES: MetricChartSeries = {
  * timestamp and none inside the hole, which the chart must plot as given.
  */
 const GAP_PRE_PIVOTED_ROWS: NonNullable<MetricChartProps['data']> = [
-  { t: T0, cpu: 40 },
-  { t: T1, cpu: 52.5 },
-  { t: T2, cpu: 91.2 },
-  { t: T2 + SILENCE_MS, cpu: 60 },
-  { t: T2 + SILENCE_MS + STEP_MS, cpu: 48 },
+  { t: T0, values: { cpu: 40 } },
+  { t: T1, values: { cpu: 52.5 } },
+  { t: T2, values: { cpu: 91.2 } },
+  { t: T2 + SILENCE_MS, values: { cpu: 60 } },
+  { t: T2 + SILENCE_MS + STEP_MS, values: { cpu: 48 } },
 ];
 
 /** Rows a caller has already pivoted, the shape the `data` prop takes. */
 const PRE_PIVOTED_ROWS: NonNullable<MetricChartProps['data']> = [
-  { t: T0, cpu: 40 },
-  { t: T1, cpu: 52.5 },
+  { t: T0, values: { cpu: 40 } },
+  { t: T1, values: { cpu: 52.5 } },
 ];
 
 /** The props a case leaves unset fall back to one four-sample CPU series in percent. */
@@ -401,7 +412,7 @@ const EMPTY_WINDOW_CASES: readonly EmptyWindowCase[] = [
   { name: 'a series with no samples', props: { series: [EMPTY_CPU_SERIES] } },
   {
     name: 'a pre-pivoted row holding only a null value',
-    props: { data: [{ t: T0, cpu: null }] },
+    props: { data: [{ t: T0, values: { cpu: null } }] },
   },
 ];
 
@@ -427,8 +438,8 @@ const MIXED_SERIES_CASES: readonly MixedSeriesCase[] = [
   {
     name: 'pre-pivoted rows carrying a null where the single sample is absent',
     data: [
-      { t: T0, cpu: 40, mem: null },
-      { t: T1, cpu: 52.5, mem: 55 },
+      { t: T0, values: { cpu: 40, mem: null } },
+      { t: T1, values: { cpu: 52.5, mem: 55 } },
     ],
   },
 ];
@@ -600,6 +611,27 @@ describe('MetricChart', () => {
     expect(queryAll(container, '.recharts-line')).toHaveLength(1);
     expect(drawsCurveFor(container, chartColors.cpu)).toBe(true);
   });
+
+  it.each(MARKER_MODES)(
+    'plots a series keyed t without overwriting the row timestamp in $name mode',
+    ({ area }) => {
+      const reference = renderChart({ area });
+      const { container } = renderChart({ series: [TIMESTAMP_KEYED_SERIES], area });
+
+      // The timestamp column survives: the x axis keeps the tick labels and the
+      // curve keeps the x positions of an equivalent `cpu`-keyed series over the
+      // same samples.
+      expect(xAxisTickLabels(container)).toEqual(xAxisTickLabels(reference.container));
+      expect(xAxisTickLabels(container).length).toBeGreaterThan(0);
+      expect(curveXExtent(container, colors.textMuted)).toEqual(
+        curveXExtent(reference.container, chartColors.cpu),
+      );
+      // The values landed under `values.t`, so the curve is drawn in the muted
+      // tone the theme resolves an unknown key to, and the legend names it.
+      expect(drawsCurveFor(container, colors.textMuted)).toBe(true);
+      expect(legendLabels(container)).toEqual(['Throughput']);
+    },
+  );
 
   it.each(MARKER_MODES)(
     'draws one themed marker for a single-sample series in $name mode',

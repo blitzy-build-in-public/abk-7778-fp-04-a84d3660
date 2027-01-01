@@ -825,10 +825,10 @@ func TestProbeProcessFindsThisProcessAndRefusesAbsentNames(t *testing.T) {
 	}
 
 	// Each process check that reaches the host's process table reads all of it
-	// through /proc. On a loaded host that scan can outrun the two-second
-	// default and answer down/timeout instead of the ok or process_not_found
-	// this test is about, so those checks run at the product's timeout ceiling.
-	found := runCheck(context.Background(), Check{ID: "self", Kind: KindProcess, Target: selfName, Timeout: MaxTimeout}, newHTTPClient())
+	// through /proc at the product's default two-second bound: the scan must
+	// finish inside that bound, because a host running thousands of processes
+	// would otherwise report a running process as down/timeout.
+	found := runCheck(context.Background(), Check{ID: "self", Kind: KindProcess, Target: selfName}, newHTTPClient())
 	if found.Status != StatusOK {
 		t.Errorf("probe of this process by name %q = %+v, want %s", selfName, found, StatusOK)
 	}
@@ -841,7 +841,7 @@ func TestProbeProcessFindsThisProcessAndRefusesAbsentNames(t *testing.T) {
 	// without this package ever running systemctl.
 	unit := selfName + ".service"
 	started := time.Now()
-	viaUnit := runCheck(context.Background(), Check{ID: "self-unit", Kind: KindProcess, Target: unit, Timeout: MaxTimeout}, newHTTPClient())
+	viaUnit := runCheck(context.Background(), Check{ID: "self-unit", Kind: KindProcess, Target: unit}, newHTTPClient())
 	unitElapsed := time.Since(started)
 	if viaUnit.Status != StatusOK || viaUnit.Detail != "" {
 		t.Errorf("probe of unit %q = %+v, want %s with an empty detail", unit, viaUnit, StatusOK)
@@ -856,7 +856,7 @@ func TestProbeProcessFindsThisProcessAndRefusesAbsentNames(t *testing.T) {
 	absent := "fleetview-probe-absent-process"
 	for _, target := range []string{absent, absent + ".service"} {
 		started := time.Now()
-		result := runCheck(context.Background(), Check{ID: "absent", Kind: KindProcess, Target: target, Timeout: MaxTimeout}, newHTTPClient())
+		result := runCheck(context.Background(), Check{ID: "absent", Kind: KindProcess, Target: target}, newHTTPClient())
 		elapsed := time.Since(started)
 		if result.Status != StatusDown || result.Detail != detailProcessNotFound {
 			t.Errorf("probe of %q = %+v, want %s/%s", target, result, StatusDown, detailProcessNotFound)
@@ -904,9 +904,10 @@ func TestProbeProcessReportsACancelledContext(t *testing.T) {
 // unreadable table on a check whose context has already ended reports the
 // cancellation it is, so an aborted probe is not mistaken for that fault.
 //
-// The table is unreadable because gopsutil is pointed at a path that does not
-// exist through its own context override, which is the only seam this package
-// has for it: probeProcess reads the real /proc otherwise.
+// The table is unreadable because the check's context points the process-table
+// root at a path that does not exist through gopsutil's own context override,
+// the seam probeProcess resolves its root with: it reads the real /proc
+// otherwise.
 func TestProbeProcessReportsAnEnumerationFailure(t *testing.T) {
 	t.Parallel()
 
@@ -934,15 +935,139 @@ func TestProbeProcessReportsAnEnumerationFailure(t *testing.T) {
 	}
 }
 
+// writeSyntheticProcEntry creates one pid directory in a synthetic process
+// table. comm, exe and cmdline are written only when the caller supplies one,
+// so an omitted file models a process that has exited or whose entry this user
+// cannot read; args are written NUL terminated the way the kernel writes a
+// command line.
+func writeSyntheticProcEntry(t *testing.T, root, pid, comm, exe string, args ...string) {
+	t.Helper()
+
+	dir := filepath.Join(root, pid)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatalf("create synthetic pid directory %q: %v", dir, err)
+	}
+	if comm != "" {
+		if err := os.WriteFile(filepath.Join(dir, "comm"), []byte(comm+"\n"), 0o644); err != nil {
+			t.Fatalf("write synthetic comm for pid %s: %v", pid, err)
+		}
+	}
+	if exe != "" {
+		if err := os.Symlink(exe, filepath.Join(dir, "exe")); err != nil {
+			t.Fatalf("link synthetic exe for pid %s: %v", pid, err)
+		}
+	}
+	if len(args) > 0 {
+		cmdline := strings.Join(args, "\x00") + "\x00"
+		if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(cmdline), 0o644); err != nil {
+			t.Fatalf("write synthetic cmdline for pid %s: %v", pid, err)
+		}
+	}
+}
+
+// TestProbeProcessWalksASyntheticProcessTable drives a process check over a
+// synthetic process table through the HOST_PROC context seam, so the three
+// match arms, the path.Base handling of a trailing slash, the tolerance for
+// pid entries that cannot be read and the full-file read behind a very long
+// argv[0] are all pinned without depending on what the test host is running.
+func TestProbeProcessWalksASyntheticProcessTable(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+
+	// pid 10: only the kernel comm name carries the target.
+	writeSyntheticProcEntry(t, root, "10", "nginx", "/usr/sbin/worker", "/usr/sbin/worker", "--flag")
+	// pid 20: only the executable's basename carries the target.
+	writeSyntheticProcEntry(t, root, "20", "shortcom", "/usr/bin/redis-server", "/usr/bin/other")
+	// pid 30: only argv[0]'s basename carries the target.
+	writeSyntheticProcEntry(t, root, "30", "shortcom", "/usr/bin/other", "/opt/argv0-only-target", "--flag")
+	// pid 40: a trailing slash on the path still resolves to its basename.
+	writeSyntheticProcEntry(t, root, "40", "shortcom", "/usr/bin/trailing-exe/", "/opt/trailing-argv0/")
+	// pid 50: an entry with no readable files at all — an exited process, or one
+	// whose files this user may not read. The scan skips it and carries on to
+	// pid 60, which matches.
+	if err := os.Mkdir(filepath.Join(root, "50"), 0o755); err != nil {
+		t.Fatalf("create synthetic pid directory: %v", err)
+	}
+	writeSyntheticProcEntry(t, root, "60", "shortcom", "/usr/bin/other", "/opt/after-unreadable-target")
+	// pid 70: argv[0] is longer than the read buffer, with its basename past
+	// the buffer's end, so only the full-file read can match it.
+	longArgv0 := "/" + strings.Repeat("p", 3*processReadBuffer) + "/long-argv0-target"
+	writeSyntheticProcEntry(t, root, "70", "shortcom", "/usr/bin/other", longArgv0)
+	// Entries the real table also carries that are not pids: a plain file, a
+	// link, and a pid-named entry that is not a pid directory.
+	if err := os.WriteFile(filepath.Join(root, "uptime"), []byte("10 20\n"), 0o644); err != nil {
+		t.Fatalf("write synthetic uptime: %v", err)
+	}
+	if err := os.Symlink("10", filepath.Join(root, "self")); err != nil {
+		t.Fatalf("link synthetic self: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "80"), []byte("not a pid directory\n"), 0o644); err != nil {
+		t.Fatalf("write synthetic non-directory pid entry: %v", err)
+	}
+
+	probeCtx := func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, gcommon.EnvKey, gcommon.EnvMap{
+			gcommon.HostProcEnvKey: root,
+		})
+	}
+
+	cases := []struct {
+		name   string
+		target string
+		status string
+		detail string
+	}{
+		{name: "comm", target: "nginx", status: StatusOK, detail: ""},
+		{name: "exe basename", target: "redis-server", status: StatusOK, detail: ""},
+		{name: "argv0 basename", target: "argv0-only-target", status: StatusOK, detail: ""},
+		{name: "trailing slash on exe", target: "trailing-exe", status: StatusOK, detail: ""},
+		{name: "trailing slash on argv0", target: "trailing-argv0", status: StatusOK, detail: ""},
+		{name: "unreadable pid entries skipped", target: "after-unreadable-target", status: StatusOK, detail: ""},
+		{name: "long argv0 through the full read", target: "long-argv0-target", status: StatusOK, detail: ""},
+		{name: "absent target", target: "fleetview-probe-absent-process", status: StatusDown, detail: detailProcessNotFound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			started := time.Now()
+			result := runCheck(probeCtx(context.Background()), Check{ID: tc.name, Name: tc.name, Kind: KindProcess, Target: tc.target}, newHTTPClient())
+			elapsed := time.Since(started)
+			if result.Status != tc.status || result.Detail != tc.detail {
+				t.Errorf("process check for %q = %+v, want %s/%q", tc.target, result, tc.status, tc.detail)
+			}
+			if result.Name != tc.name {
+				t.Errorf("process check for %q Name = %q, want %q", tc.target, result.Name, tc.name)
+			}
+			if elapsed > DefaultTimeout {
+				t.Errorf("process check for %q took %s, want the scan inside the default %s bound", tc.target, elapsed, DefaultTimeout)
+			}
+		})
+	}
+
+	t.Run("cancelled context", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(probeCtx(context.Background()))
+		cancel()
+		result := runCheck(ctx, Check{ID: "cancelled", Name: "cancelled", Kind: KindProcess, Target: "nginx"}, newHTTPClient())
+		if result.Status != StatusDown || result.Detail != detailContextCancelled {
+			t.Errorf("cancelled synthetic process check = %+v, want %s/%s", result, StatusDown, detailContextCancelled)
+		}
+	})
+}
+
 // TestProcessMatchesReadsNameExeAndArgv covers the three places a process name
-// can appear: a nil process matches nothing, this process matches its own name,
-// and a name it does not carry fails all three comparisons.
+// can appear: a process with no readable names matches nothing, this process
+// matches each of its own names, and a name it does not carry fails all three
+// comparisons.
 func TestProcessMatchesReadsNameExeAndArgv(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	if processMatches(ctx, nil, "anything") {
-		t.Error("processMatches(nil) = true, want false")
+	if matchProcessNames("", "", "", "fleetview-probe-absent-process") {
+		t.Error("matchProcessNames with no names = true, want false")
 	}
 
 	self, err := process.NewProcess(int32(os.Getpid()))
@@ -953,11 +1078,32 @@ func TestProcessMatchesReadsNameExeAndArgv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NameWithContext(%d): %v", os.Getpid(), err)
 	}
-	if name != "" && !processMatches(ctx, self, name) {
-		t.Errorf("processMatches(self, %q) = false, want true", name)
+	exe, err := self.ExeWithContext(ctx)
+	if err != nil {
+		t.Fatalf("ExeWithContext(%d): %v", os.Getpid(), err)
 	}
-	if processMatches(ctx, self, "fleetview-probe-absent-process") {
-		t.Error("processMatches(self, absent name) = true, want false")
+	argv, err := self.CmdlineSliceWithContext(ctx)
+	if err != nil {
+		t.Fatalf("CmdlineSliceWithContext(%d): %v", os.Getpid(), err)
+	}
+	var argv0 string
+	if len(argv) > 0 {
+		argv0 = argv[0]
+	}
+
+	// Each name carries the match on its own, since the three arms compare
+	// against the target independently.
+	if name != "" && !matchProcessNames(name, "", "", name) {
+		t.Errorf("matchProcessNames(comm %q, %q) = false, want true", name, name)
+	}
+	if exe != "" && !matchProcessNames("", exe, "", path.Base(exe)) {
+		t.Errorf("matchProcessNames(exe %q, %q) = false, want true", exe, path.Base(exe))
+	}
+	if argv0 != "" && !matchProcessNames("", "", argv0, path.Base(argv0)) {
+		t.Errorf("matchProcessNames(argv0 %q, %q) = false, want true", argv0, path.Base(argv0))
+	}
+	if matchProcessNames(name, exe, argv0, "fleetview-probe-absent-process") {
+		t.Error("matchProcessNames(self, absent name) = true, want false")
 	}
 }
 
@@ -1036,9 +1182,9 @@ func startProbeHelper(t *testing.T, exePath, argv0 string) *process.Process {
 
 	cmd := exec.Command(exePath, "-test.run=^TestProbeHelperProcess$")
 	// cmd.Path keeps naming the file to execute while Args[0] becomes the
-	// argv the child sees, which is what makes the two arms of processMatches
-	// separable: the kernel reads comm and /proc/pid/exe from the executed
-	// file and cmdline[0] from argv.
+	// argv the child sees, which is what makes the two arms of
+	// matchProcessNames separable: the kernel reads comm and /proc/pid/exe
+	// from the executed file and cmdline[0] from argv.
 	cmd.Args[0] = argv0
 	cmd.Env = append(os.Environ(), probeHelperMarker+"=1")
 
@@ -1092,12 +1238,13 @@ func startProbeHelper(t *testing.T, exePath, argv0 string) *process.Process {
 }
 
 // TestProbeProcessMatchesLongNamesThroughExeAndArgv0 covers the two arms of
-// processMatches that a name longer than the kernel's 15-character comm field
-// depends on: one child process matches only through the executable's basename
-// and another only through argv[0], and each answers ok. Linux truncates comm,
-// so a "process not running" rule naming a long process would match nothing and
-// fire on a running service if either arm regressed; each case proves which arm
-// matched by asserting the other two attributes do not carry the target.
+// matchProcessNames that a name longer than the kernel's 15-character comm
+// field depends on: one child process matches only through the executable's
+// basename and another only through argv[0], and each answers ok. Linux
+// truncates comm, so a "process not running" rule naming a long process would
+// match nothing and fire on a running service if either arm regressed; each
+// case proves which arm matched by asserting the other two attributes do not
+// carry the target.
 func TestProbeProcessMatchesLongNamesThroughExeAndArgv0(t *testing.T) {
 	t.Parallel()
 
@@ -1189,13 +1336,13 @@ func TestProbeProcessMatchesLongNamesThroughExeAndArgv0(t *testing.T) {
 				}
 			}
 
-			if !processMatches(ctx, child, tc.target) {
-				t.Errorf("processMatches(%d, %q) = false, want true: only the %s arm carries the target", pid, tc.target, tc.matchArm)
+			if !matchProcessNames(comm, exe, argv[0], tc.target) {
+				t.Errorf("matchProcessNames(%q, %q, %q, %q) = false, want true: only the %s arm carries the target", comm, exe, argv[0], tc.target, tc.matchArm)
 			}
-			// The scan behind a process check covers the whole table, so it runs
-			// at the product's timeout ceiling: a loaded host must not turn the
-			// match this case pins into a vanished timeout.
-			result := runCheck(ctx, Check{ID: tc.name, Kind: KindProcess, Target: tc.target, Timeout: MaxTimeout}, newHTTPClient())
+			// The scan behind a process check covers the whole table at the
+			// product's default two-second bound, and must finish inside it:
+			// the match this case pins may not turn into a vanished timeout.
+			result := runCheck(ctx, Check{ID: tc.name, Kind: KindProcess, Target: tc.target}, newHTTPClient())
 			if result.Status != StatusOK || result.Detail != "" {
 				t.Errorf("probe of long-named process %q = %+v, want %s with an empty detail", tc.target, result, StatusOK)
 			}
@@ -1208,7 +1355,7 @@ func TestProbeProcessMatchesLongNamesThroughExeAndArgv0(t *testing.T) {
 	// A long target that names nothing still fails all three arms, so the two
 	// matches above are not a blanket "any long name matches".
 	absent := "fleetview-probe-absent-long-process-name"
-	result := runCheck(context.Background(), Check{ID: "absent-long", Kind: KindProcess, Target: absent, Timeout: MaxTimeout}, newHTTPClient())
+	result := runCheck(context.Background(), Check{ID: "absent-long", Kind: KindProcess, Target: absent}, newHTTPClient())
 	if result.Status != StatusDown || result.Detail != detailProcessNotFound {
 		t.Errorf("probe of absent long name %q = %+v, want %s/%s", absent, result, StatusDown, detailProcessNotFound)
 	}
@@ -1258,14 +1405,14 @@ func TestRunReturnsEveryResultInInputOrder(t *testing.T) {
 		t.Fatalf("NameWithContext(%d): %v", os.Getpid(), err)
 	}
 
-	// The process check reads the host's whole process table, which on a loaded
-	// host can outrun the two-second default and answer down/timeout where this
-	// test pins ok, so it runs at the product's own timeout ceiling.
+	// The process check reads the host's whole process table at the product's
+	// default two-second bound: the scan runs inside that bound, so the result
+	// this test pins is ok rather than a timeout.
 	checks := []Check{
 		{ID: "slow", Kind: KindHTTP, Target: slow.URL},
 		{ID: "fast", Kind: KindHTTP, Target: fast.URL},
 		{ID: "tcp", Kind: KindTCP, Target: "127.0.0.1", Port: listenerOn(t)},
-		{ID: "process", Kind: KindProcess, Target: selfName, Timeout: MaxTimeout},
+		{ID: "process", Kind: KindProcess, Target: selfName},
 	}
 	wantStatuses := []string{StatusOK, StatusOK, StatusOK, StatusOK}
 
@@ -1359,8 +1506,8 @@ func fifoReleaseOnce(t *testing.T, path string) func() {
 // context, so no ordinary check can outlive the timeout runCheck derives for
 // it. Opening a FIFO for reading blocks in the kernel until a writer opens it
 // and ignores the context deadline, which is what makes a real KindProcess
-// check block past its timeout when gopsutil is pointed at the FIFO through the
-// context override it reads the process table from.
+// check block past its timeout when the process table root is pointed at the
+// FIFO through the context override procRoot resolves it from.
 func TestRunGuardEndsARunWhoseProbeOutlivesItsTimeout(t *testing.T) {
 	t.Parallel()
 
@@ -1504,13 +1651,13 @@ func TestRunKeepsEveryCheckInItsOwnPosition(t *testing.T) {
 	}))
 	t.Cleanup(healthy.Close)
 
-	// The process check scans the host's whole process table, so it runs at the
-	// product's own timeout ceiling: under load a scan can outrun the 2s default
-	// and report a vanished timeout where this test pins process_not_found.
+	// The process check scans the host's whole process table at the product's
+	// default two-second bound: the scan finishes inside that bound, so an
+	// absent process reports process_not_found rather than a timeout.
 	checks := []Check{
 		{ID: "tcp-ok", Name: "tcp-ok", Kind: KindTCP, Target: "127.0.0.1", Port: listenerOn(t)},
 		{ID: "http-404", Name: "http-404", Kind: KindHTTP, Target: notFound.URL},
-		{ID: "process-absent", Name: "process-absent", Kind: KindProcess, Target: "fleetview-probe-absent-process", Timeout: MaxTimeout},
+		{ID: "process-absent", Name: "process-absent", Kind: KindProcess, Target: "fleetview-probe-absent-process"},
 		{ID: "unknown-kind", Name: "unknown-kind", Kind: "icmp", Target: "127.0.0.1"},
 		{ID: "http-ok", Name: "http-ok", Kind: KindHTTP, Target: healthy.URL},
 	}

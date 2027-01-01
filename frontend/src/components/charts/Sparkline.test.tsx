@@ -11,9 +11,14 @@
  * - Recharts' accessibility layer is off, because the wrapper already names the
  *   chart: the sparkline's own SVG is neither a `role="application"` landmark
  *   nor a tab stop (plans 0.6.5, 0.9.2).
+ * - A series is plotted against its own extent, so a constant reading draws
+ *   through the vertical middle of the box instead of against its top edge,
+ *   and a varying one spreads across the box instead of being squashed toward
+ *   zero.
  * - Fewer than two usable samples say `no data` instead of drawing an empty
- *   axis (plan 0.7.5), as inline muted text inside a labelled group whose box
- *   is the chart's own height — a trend cell must not grow to fit a panel.
+ *   axis (plan 0.7.5), as inline muted text inside the same named image every
+ *   trend cell renders — with the state appended to its name — whose box is
+ *   the chart's own height, so a trend cell never grows to fit a panel.
  *
  * Recharts 3.11 sizes a `ResponsiveContainer` from the element's `clientWidth`
  * / `clientHeight`, which `src/test/setup.ts` answers with one fixed 1024x512
@@ -24,7 +29,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SeriesPoint } from '../../api/types';
-import { colors, fontSizes, lineHeight } from '../../theme';
+import { colors, fontSizes, lineHeight, spacePx } from '../../theme';
 import { renderWithProviders } from '../../test/render';
 import { Sparkline } from './Sparkline';
 import type { SparklineProps, SparklineTone } from './Sparkline';
@@ -36,11 +41,49 @@ import type { SparklineProps, SparklineTone } from './Sparkline';
 /** Accessible name the hosts table gives one row's trend, as the fixtures set it. */
 const ROW_LABEL = 'CPU last hour for host-a';
 
-/** Three samples thirty seconds apart: enough for a trend. */
+/** Accessible name of the no-data cell: the row's name, an em dash, and its state. */
+const NO_DATA_NAME = `${ROW_LABEL} \u2014 no data`;
+
+/** Height of the default box, which the path coordinates below are measured against. */
+const BOX_HEIGHT = spacePx[5];
+
+/** Three samples thirty seconds apart: enough for a trend, and it varies. */
 const TREND: SeriesPoint[] = [
   ['2026-05-04T10:00:00.000Z', 41],
   ['2026-05-04T10:00:30.000Z', 44.5],
   ['2026-05-04T10:01:00.000Z', 39],
+];
+
+/** A host reporting the same reading every time, as a quiet host does. */
+const CONSTANT_TREND: SeriesPoint[] = [
+  ['2026-05-04T10:00:00.000Z', 42],
+  ['2026-05-04T10:00:30.000Z', 42],
+  ['2026-05-04T10:01:00.000Z', 42],
+];
+
+/** A host reporting nothing but zero, where the flat domain has no scale to pad by. */
+const ZERO_TREND: SeriesPoint[] = [
+  ['2026-05-04T10:00:00.000Z', 0],
+  ['2026-05-04T10:00:30.000Z', 0],
+  ['2026-05-04T10:01:00.000Z', 0],
+];
+
+/**
+ * One y-domain case: where the drawn path's coordinates must sit inside the
+ * box, as fractions of its height from the top edge. A flat series holds the
+ * single middle value; a varying one reaches both edges.
+ */
+interface DomainCase {
+  readonly name: string;
+  readonly data: SeriesPoint[];
+  readonly top: number;
+  readonly bottom: number;
+}
+
+const DOMAIN_CASES: readonly DomainCase[] = [
+  { name: 'a constant series', data: CONSTANT_TREND, top: 0.5, bottom: 0.5 },
+  { name: 'a constant zero series', data: ZERO_TREND, top: 0.5, bottom: 0.5 },
+  { name: 'a varying series', data: TREND, top: 0, bottom: 1 },
 ];
 
 /** Series a sparkline cannot draw: fewer than two usable samples. */
@@ -93,6 +136,22 @@ function renderSparkline(overrides: Partial<SparklineProps> = {}) {
   );
 }
 
+/**
+ * The y coordinates the plotted line is drawn through, in drawing order. The
+ * line's `d` attribute is a run of `M` and `C` commands whose coordinate pairs
+ * are written `x,y`, so scanning the pairs yields every point and control point
+ * without pinning the exact path string Recharts emits.
+ */
+function curveYCoordinates(container: HTMLElement): number[] {
+  const d = container.querySelector('.recharts-line-curve')?.getAttribute('d');
+  if (d === null || d === undefined || d === '') {
+    throw new Error('the sparkline drew no line path');
+  }
+  return Array.from(d.matchAll(/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/g), (pair) =>
+    Number(pair[2]),
+  );
+}
+
 /* ============================================================================
  * Trend
  * ========================================================================== */
@@ -133,6 +192,37 @@ describe('Sparkline trend', () => {
 });
 
 /* ============================================================================
+ * Y domain
+ * ========================================================================== */
+
+describe('Sparkline y domain', () => {
+  it.each(DOMAIN_CASES)(
+    'maps the series\' own extent onto the box for $name',
+    ({ data, top, bottom }) => {
+      const { container, getByRole } = renderSparkline({ data });
+
+      const ys = curveYCoordinates(container);
+      expect(ys.length).toBeGreaterThan(0);
+      // Every point the line is drawn through stays inside the extent, and the
+      // extreme points reach both of its bounds: a flat series is a line across
+      // the vertical middle of the box (12 of 24) rather than against the top
+      // edge, and a varying one uses the whole box instead of being squashed
+      // toward zero by Recharts' implicit `[0, 'auto']` domain.
+      for (const y of ys) {
+        expect(y).toBeGreaterThanOrEqual(BOX_HEIGHT * top - 0.01);
+        expect(y).toBeLessThanOrEqual(BOX_HEIGHT * bottom + 0.01);
+      }
+      expect(Math.min(...ys)).toBeCloseTo(BOX_HEIGHT * top, 2);
+      expect(Math.max(...ys)).toBeCloseTo(BOX_HEIGHT * bottom, 2);
+      // The hidden axis that carries the domain draws nothing: the cell is
+      // still one named image with no visible axis inside it (plan 0.6.2).
+      expect(getByRole('img', { name: ROW_LABEL })).toBeInTheDocument();
+      expect(container.querySelector('.recharts-cartesian-axis')).toBeNull();
+    },
+  );
+});
+
+/* ============================================================================
  * No data
  * ========================================================================== */
 
@@ -140,15 +230,18 @@ describe('Sparkline no data state', () => {
   it.each(UNDRAWABLE_CASES)(
     'says no data inline for $name instead of drawing an axis',
     ({ data }) => {
-      const { container, getByRole, queryByRole } = renderSparkline({ data });
+      const { container, getByRole, getByText, queryByRole } = renderSparkline({ data });
 
-      // The wrapper is a labelled group, so the note's own `role="status"` text
-      // is not silenced the way a `role="img"` ancestor would silence it.
-      const group = getByRole('group', { name: ROW_LABEL });
-      expect(queryByRole('img')).toBeNull();
+      // The cell is the same named image a drawn trend is, with its state
+      // spelled into the name; the plain name a drawn trend claims is not used.
+      const surface = getByRole('img', { name: NO_DATA_NAME });
+      expect(queryByRole('img', { name: ROW_LABEL })).toBeNull();
       expect(container.querySelector('.recharts-surface')).toBeNull();
+      // `role="img"` makes descendants presentational, so the note claims no
+      // live-region role of its own.
+      expect(queryByRole('status')).toBeNull();
 
-      const note = getByRole('status');
+      const note = getByText('no data');
       expect(note.textContent).toBe('no data');
       // Muted body text at the smallest type step on the tight leading: one
       // line of row-height text rather than a padded panel (plans 0.6.3, 0.6.5).
@@ -157,7 +250,7 @@ describe('Sparkline no data state', () => {
       expect(note.style.lineHeight).toBe(String(lineHeight.tight));
       // The box is the chart's own height, so an empty trend cell keeps its
       // row's height instead of stretching the table (plan 0.6.5).
-      expect(group.style.blockSize).toBe('24px');
+      expect(surface.style.blockSize).toBe('24px');
     },
   );
 });

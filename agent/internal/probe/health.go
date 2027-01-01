@@ -8,6 +8,7 @@
 package probe
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,7 +16,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +26,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/shirou/gopsutil/v4/process"
+	gcommon "github.com/shirou/gopsutil/v4/common"
 )
 
 // Probe statuses. These are the exact values the backend accepts for
@@ -108,6 +111,17 @@ const (
 	maxBodyDrainBytes = 4 << 10
 	// userAgent identifies this agent on every probe request.
 	userAgent = "fleetview-agent/probe"
+	// processScanWorkers is the width of the fixed pool one process check walks
+	// the process table with. Each pid costs blocking procfs reads, so a small
+	// pool overlaps them, but the width is a constant and never one goroutine
+	// per process: a busy host runs thousands of processes and the agent's
+	// goroutine count is bounded by design.
+	processScanWorkers = 8
+	// processReadBuffer is the per-worker buffer a pid's comm and command line
+	// are read into. comm is one short line and the first command-line argument
+	// almost always fits in a page; a longer one is re-read whole, so it is
+	// never compared truncated.
+	processReadBuffer = 4096
 )
 
 // Sentinels used only inside this package: a caller of Run sees a Result and
@@ -490,6 +504,12 @@ func newHTTPClient() *http.Client {
 // running, from the host's process table. It never runs systemctl, pgrep or
 // any other command: on a systemd host the unit name still resolves through
 // the processes that unit started.
+//
+// The table is walked straight from procfs — one comm read, one exe link and
+// one cmdline read per pid, spread over a small fixed pool — rather than
+// through gopsutil's per-process accessors, which stat each pid directory and
+// fall back to the status file: on a host running thousands of processes that
+// walk outruns DefaultTimeout and reports a running process as down/timeout.
 func probeProcess(ctx context.Context, check Check) Result {
 	target := strings.TrimSpace(check.Target)
 	if target == "" {
@@ -503,7 +523,8 @@ func probeProcess(ctx context.Context, check Check) Result {
 	}
 
 	start := time.Now()
-	procs, err := process.ProcessesWithContext(ctx)
+	root := procRoot(ctx)
+	pids, err := listProcessIDs(root)
 	if err != nil {
 		detail := detailEnumerationFailed
 		if ctx.Err() != nil {
@@ -512,39 +533,215 @@ func probeProcess(ctx context.Context, check Check) Result {
 		return Result{Status: StatusDown, Detail: detail, LatencyMS: elapsedMS(start)}
 	}
 
-	for _, p := range procs {
-		if err := ctx.Err(); err != nil {
-			return Result{Status: StatusDown, Detail: contextDetail(ctx), LatencyMS: elapsedMS(start)}
-		}
-		if processMatches(ctx, p, target) {
-			return Result{Status: StatusOK, LatencyMS: elapsedMS(start)}
-		}
+	found, err := scanProcessTable(ctx, root, pids, target)
+	if err != nil {
+		return Result{Status: StatusDown, Detail: contextDetail(ctx), LatencyMS: elapsedMS(start)}
+	}
+	if found {
+		return Result{Status: StatusOK, LatencyMS: elapsedMS(start)}
 	}
 	return Result{Status: StatusDown, Detail: detailProcessNotFound, LatencyMS: elapsedMS(start)}
 }
 
-// processMatches compares one process against the target name, case
-// sensitively, over the three places a process name can appear: the kernel
-// comm name, the executable's path and its command line. The context-aware
-// accessors let a cancelled check stop reading /proc pid by pid, and an
-// accessor that errors is skipped rather than failing the check, because a
-// process owned by another user has an unreadable executable and command line
-// and the probe must still see the processes it may read.
-func processMatches(ctx context.Context, p *process.Process, target string) bool {
-	if p == nil {
+// procRoot resolves the directory the process table is read from. The lookup
+// follows gopsutil's own precedence — a context value under common.EnvKey
+// first, then the HOST_PROC environment variable, then /proc — so a host, a
+// container or a test that redirects gopsutil to another process table reaches
+// this scan at the same path.
+func procRoot(ctx context.Context) string {
+	if env, ok := ctx.Value(gcommon.EnvKey).(gcommon.EnvMap); ok {
+		if root := env[gcommon.HostProcEnvKey]; root != "" {
+			return root
+		}
+	}
+	if root := os.Getenv(string(gcommon.HostProcEnvKey)); root != "" {
+		return root
+	}
+	return "/proc"
+}
+
+// listProcessIDs enumerates the process table at root and returns its pid
+// entries. Only all-digit names are pids: the table also carries files such as
+// uptime and loadavg and links such as self, and an entry that is not a pid is
+// not a process to inspect.
+func listProcessIDs(root string) ([]string, error) {
+	dir, err := os.Open(root)
+	if err != nil {
+		return nil, fmt.Errorf("open process table %q: %w", root, err)
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return nil, fmt.Errorf("list process table %q: %w", root, err)
+	}
+	pids := make([]string, 0, len(names))
+	for _, name := range names {
+		if isPIDName(name) {
+			pids = append(pids, name)
+		}
+	}
+	return pids, nil
+}
+
+// isPIDName reports whether name is a strictly numeric pid entry, the shape
+// gopsutil accepts when it lists the process table: a name carrying anything
+// but digits is not a pid.
+func isPIDName(name string) bool {
+	if name == "" {
 		return false
 	}
-	// Name is the kernel's comm field, which Linux truncates to 15 characters:
-	// a longer target is matched through the executable path below.
-	if name, err := p.NameWithContext(ctx); err == nil && name == target {
+	for i := 0; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// scanProcessTable walks the listed pids looking for one whose names match
+// target, and reports whether one was found. An error means the walk stopped
+// before every pid was inspected because the context ended: an incomplete walk
+// knows nothing about the pids it did not read, so the caller must not report
+// process_not_found from it.
+func scanProcessTable(ctx context.Context, root string, pids []string, target string) (bool, error) {
+	// The queue is filled and closed up front, so no feeder goroutine exists
+	// to leak and no worker can block on a send. A worker that stops early
+	// simply leaves its share of the pids unread.
+	jobs := make(chan string, len(pids))
+	for _, pid := range pids {
+		jobs <- pid
+	}
+	close(jobs)
+
+	workers := processScanWorkers
+	if workers > len(pids) {
+		workers = len(pids)
+	}
+
+	var found, stopped atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			// One buffer per worker, reused for every pid it reads, so the
+			// walk allocates a fixed amount however long the table is.
+			buf := make([]byte, processReadBuffer)
+			for pid := range jobs {
+				if found.Load() {
+					return
+				}
+				if ctx.Err() != nil {
+					// The pid in hand was not inspected, so the walk is
+					// incomplete: record that it stopped and let the caller
+					// report the context's reason rather than a missing
+					// process.
+					stopped.Store(true)
+					return
+				}
+				comm, exe, argv0 := readProcessNames(filepath.Join(root, pid), buf)
+				if matchProcessNames(comm, exe, argv0, target) {
+					found.Store(true)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if found.Load() {
+		return true, nil
+	}
+	if stopped.Load() {
+		return false, ctx.Err()
+	}
+	return false, nil
+}
+
+// readProcessNames reads the three places a process name can appear from one
+// /proc/<pid> directory: the kernel comm name, the executable's path and the
+// command line's first argument. buf is the caller's scratch space for the two
+// file reads. A name that cannot be read comes back empty and is skipped
+// rather than failing the check, because a process owned by another user has
+// an unreadable executable and command line and one that exited between the
+// listing and the read has none at all, and the probe must still see the
+// processes it may read.
+func readProcessNames(dir string, buf []byte) (comm, exe, argv0 string) {
+	if n, err := readProcFile(filepath.Join(dir, "comm"), buf); err == nil && n > 0 {
+		// comm is one line: the kernel terminates it with a newline.
+		comm = strings.TrimSuffix(string(buf[:n]), "\n")
+	}
+	exe, _ = os.Readlink(filepath.Join(dir, "exe"))
+	argv0 = readArgv0(filepath.Join(dir, "cmdline"), buf)
+	return comm, exe, argv0
+}
+
+// readArgv0 returns the first argument of a process's command line, which is
+// the program as it was invoked. The kernel writes the arguments NUL
+// terminated, so the first one ends at the first NUL. A command line whose
+// read fills the whole buffer with no NUL in sight is re-read whole, so a very
+// long argv[0] is compared at its full length rather than truncated.
+func readArgv0(cmdlinePath string, buf []byte) string {
+	n, err := readProcFile(cmdlinePath, buf)
+	if err != nil || n <= 0 {
+		return ""
+	}
+	argv := buf[:n]
+	if i := bytes.IndexByte(argv, 0); i >= 0 {
+		return string(argv[:i])
+	}
+	if n < len(buf) {
+		// The whole command line fitted in the buffer and carried no NUL: it
+		// is a single argument.
+		return string(argv)
+	}
+	full, err := os.ReadFile(cmdlinePath)
+	if err != nil || len(full) == 0 {
+		return ""
+	}
+	if i := bytes.IndexByte(full, 0); i >= 0 {
+		full = full[:i]
+	}
+	return string(full)
+}
+
+// readProcFile reads a small procfs file into buf with one open, one read and
+// one close, retrying a read interrupted by a signal. It returns the number of
+// bytes read; a file longer than buf reports buf's length, which the caller
+// decides how to handle.
+func readProcFile(path string, buf []byte) (int, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer syscall.Close(fd)
+	for {
+		n, err := syscall.Read(fd, buf)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		return n, nil
+	}
+}
+
+// matchProcessNames compares one process's three names against the target, case
+// sensitively: the kernel comm name, the executable's path and the command
+// line's first argument. The target is a process name, not a path, so the
+// executable and argv[0] match on their final path component.
+func matchProcessNames(comm, exe, argv0, target string) bool {
+	// comm is the kernel's field for the process, which Linux truncates to 15
+	// characters: a longer target is matched through the executable path and
+	// argv[0] below.
+	if comm == target {
 		return true
 	}
-	if exe, err := p.ExeWithContext(ctx); err == nil && exe != "" && path.Base(exe) == target {
+	if exe != "" && path.Base(exe) == target {
 		return true
 	}
-	// CmdlineSlice is the argv form of the command line; its first element is
-	// the program as it was invoked.
-	if argv, err := p.CmdlineSliceWithContext(ctx); err == nil && len(argv) > 0 && argv[0] != "" && path.Base(argv[0]) == target {
+	if argv0 != "" && path.Base(argv0) == target {
 		return true
 	}
 	return false

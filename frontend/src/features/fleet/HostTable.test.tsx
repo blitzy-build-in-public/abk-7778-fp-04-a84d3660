@@ -293,16 +293,17 @@ describe('HostTable trend sparkline (AAP 0.6.2)', () => {
       throw new Error('the table rendered no host row');
     }
 
-    // Under two usable samples Sparkline renders a labelled group holding its
-    // `no data` state message instead of an empty axis (AAP 0.7.5). The chart
-    // mounts once the browser is idle and its chunk has arrived.
-    const group = await within(row).findByRole(
-      'group',
-      { name: trendLabel('host-a') },
+    // Under two usable samples Sparkline renders the same named image a drawn
+    // trend is, with its state spelled into the name, holding the `no data`
+    // note instead of an empty axis (AAP 0.7.5). The chart mounts once the
+    // browser is idle and its chunk has arrived.
+    const surface = await within(row).findByRole(
+      'img',
+      { name: `${trendLabel('host-a')} \u2014 no data` },
       { timeout: CHUNK_LOAD_TIMEOUT_MS },
     );
-    expect(group).toHaveTextContent('no data');
-    expect(within(row).queryByRole('img')).toBeNull();
+    expect(surface).toHaveTextContent('no data');
+    expect(within(row).queryByRole('img', { name: trendLabel('host-a') })).toBeNull();
   });
 
   it('renders no Trend column when the screen supplies no series', () => {

@@ -34,7 +34,9 @@
  * - **Unknown addresses** (0.14.1): a path no route names renders the not-found
  *   state inside the shell rather than a blank document.
  * - **The error boundary** (`App.tsx`): a render failure is named through
- *   `StateMessage` and the retry action remounts the guarded tree.
+ *   `StateMessage` and the retry action remounts the guarded tree, while a
+ *   lazily imported screen whose chunk failed to load says so and reloads the
+ *   page on retry, since `React.lazy` never re-runs a rejected import.
  *
  * Determinism (0.14.2): each case builds its own fetch stub, its own socket
  * registry and its own query cache through `test/render.tsx`; the two
@@ -43,8 +45,8 @@
  * and no case depends on another's order.
  */
 import { configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { StrictMode } from 'react';
-import type { ReactElement } from 'react';
+import { StrictMode, Suspense, lazy } from 'react';
+import type { ComponentType, ReactElement } from 'react';
 import { useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -76,31 +78,20 @@ import type {
 } from './test/render';
 
 /**
- * Async budget for every `findBy*` and `waitFor` in this file. Each case mounts
- * the real route table, so a query settles only after the suspense boundary's
- * lazy chunk and the stubbed reads behind it have resolved — 1.2-1.8s on a
- * loaded host, past Testing Library's 1000ms default. Five seconds keeps the
- * waits inside vitest's 10000ms `testTimeout` (vitest.config.ts) without
- * changing what any assertion expects.
+ * Async budget for every `findBy*` and `waitFor` in this file. Every case
+ * mounts the whole `AppRoutes` inside the real shell and query cache, so a
+ * query settles only after the suspense boundary's lazy chunk and the stubbed
+ * reads behind it have resolved: the first render of the whole route tree has
+ * been observed at 1.2-1.8s under coverage instrumentation or on a loaded host,
+ * past Testing Library's 1000ms default. Five seconds raises that default here,
+ * for this file only, and stays inside vitest's 10000ms `testTimeout`
+ * (vitest.config.ts) without changing what any assertion expects.
  */
-configure({ asyncUtilTimeout: 5000 });
+configure({ asyncUtilTimeout: 5_000 });
 
 /* ============================================================================
  * Fixtures
  * ========================================================================== */
-
-/**
- * How long an async query may wait for the tree at a route to settle. Every
- * case mounts the whole `AppRoutes` inside the real shell and query cache, so
- * the first render of a route is the heaviest thing in the suite: the session
- * bootstrap resolves, the shell mounts and the screen's own reads land before
- * the element a case asserts on exists. Under the coverage run's v8
- * instrumentation that sequence has been observed to take over a second on a
- * busy host, which is the default `findBy*` budget; the bound is raised here,
- * for this file only, so a loaded CI worker does not fail a case whose screen
- * does render. Nothing waits longer once the element appears.
- */
-configure({ asyncUtilTimeout: 5_000 });
 
 /** A host id in the ULID form `hosts.id` carries. */
 const HOST_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1W';
@@ -318,6 +309,7 @@ const TOPOLOGY_NODE_LIST_CAPTION = 'Nodes in this snapshot';
 
 /** The error boundary's copy and the witness its guarded child renders once healthy. */
 const RENDER_FAILED_MESSAGE = 'This screen could not be rendered.';
+const SCREEN_LOAD_FAILED_MESSAGE = 'This screen could not be loaded. Retry reloads the page.';
 const BOUNDARY_RECOVERED_WITNESS = 'the guarded tree rendered again';
 
 /** Test id of the component that publishes the router's current location. */
@@ -779,10 +771,11 @@ describe('AppErrorBoundary: a render failure in the routed tree', () => {
     // React reports the caught error through console.error; the case is the
     // recovery, not the log line, so the noise is silenced for this assertion.
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const reloadPage = vi.fn();
     boundaryShouldThrow = true;
 
     renderWithProviders(
-      <AppErrorBoundary>
+      <AppErrorBoundary reloadPage={reloadPage}>
         <BoundaryProbe />
       </AppErrorBoundary>,
     );
@@ -795,5 +788,66 @@ describe('AppErrorBoundary: a render failure in the routed tree', () => {
 
     expect(screen.getByText(BOUNDARY_RECOVERED_WITNESS)).toBeInTheDocument();
     expect(screen.queryByRole('alert')).toBeNull();
+    // A plain render failure is remounted in place and never reloaded: the
+    // access token lives only in module scope, so a reload would drop the
+    // session it is about to reuse.
+    expect(reloadPage).not.toHaveBeenCalled();
   });
+
+  // The two Chromium wordings a dynamic import raises: the network failure the
+  // raised finding observed while the backend was restarting, and the MIME
+  // failure the SPA fallback produces when it answers a missing hashed chunk
+  // with index.html. Both are cached by `React.lazy` on the lazy component.
+  it.each([
+    {
+      browser: 'Chromium network failure',
+      message:
+        'Failed to fetch dynamically imported module: http://localhost/assets/MetricsTab-BKCVYqyR.js',
+    },
+    {
+      browser: 'Chromium MIME failure',
+      message:
+        'Failed to load module script: Expected a JavaScript module script but the server responded with a MIME type of "text/html". Strict MIME type checking is enforced for module scripts per HTML spec.',
+    },
+  ])(
+    'reloads the page on retry when $browser rejects a lazy route chunk, without remounting the tree',
+    async ({ message }) => {
+      // React reports the caught error through console.error; this case is the
+      // recovery, not the log line, so the noise is silenced as above.
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      let factoryInvocations = 0;
+      const reloadPage = vi.fn();
+
+      // A fresh lazy component per case: `React.lazy` caches the rejection on
+      // the component, so a shared one would replay the earlier case's error
+      // and hide whether this case's import factory ever ran.
+      const RejectedScreen = lazy((): Promise<{ default: ComponentType }> => {
+        factoryInvocations += 1;
+        return Promise.reject(new Error(message));
+      });
+
+      renderWithProviders(
+        <AppErrorBoundary reloadPage={reloadPage}>
+          <Suspense fallback={null}>
+            <RejectedScreen />
+          </Suspense>
+        </AppErrorBoundary>,
+      );
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(SCREEN_LOAD_FAILED_MESSAGE);
+      expect(screen.queryByText(RENDER_FAILED_MESSAGE)).toBeNull();
+      expect(screen.queryByText(BOUNDARY_RECOVERED_WITNESS)).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+      // The retry reloads the document, and the boundary does not pretend a
+      // remount recovered a chunk whose import `React.lazy` already rejected:
+      // the alert stays and the import factory is never invoked a second time.
+      expect(reloadPage).toHaveBeenCalledTimes(1);
+      expect(factoryInvocations).toBe(1);
+      expect(screen.getByRole('alert')).toHaveTextContent(SCREEN_LOAD_FAILED_MESSAGE);
+      expect(screen.queryByText(BOUNDARY_RECOVERED_WITNESS)).toBeNull();
+    },
+  );
 });

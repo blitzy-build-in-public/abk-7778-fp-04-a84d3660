@@ -63,9 +63,12 @@ long, busy history therefore cannot stream an unbounded response into the browse
 what a bounded answer keeps is the recent end of the window, which is what an incident
 timeline is read for.
 
-``host_id`` narrows the read to one host: a blank value is read as no filter and an id that
-matches no host answers an empty timeline rather than a refusal, which is a valid answer
-here.
+``host_id`` narrows the read to one host: a blank value is still read as no filter, a value
+that is not a 26-character uppercase ULID is refused ``422 invalid_host_id`` with a fixed
+message that never echoes the rejected text — the same refusal the SLA report's ``host_ids``
+selection carries, because :func:`app.services.sla.timeline` validates its selection the
+way the report does — and a well-formed id that matches no host answers an empty timeline
+rather than a refusal, which is a valid answer here.
 
 No user rules govern this file (plan 0.12 records that none were provided).
 """
@@ -211,7 +214,9 @@ async def read_uptime(
             "model": ErrorEnvelope,
             "description": (
                 "The window is inverted, unparseable or wider than the 180-day retention "
-                "of the incident timeline's failed-deployment source."
+                "of the incident timeline's failed-deployment source, or the host_id "
+                "filter is not a 26-character uppercase ULID (invalid_host_id, with a "
+                "fixed message that never echoes the rejected text)."
             ),
         },
     },
@@ -250,6 +255,11 @@ async def list_incidents(
     is unparseable, inverted or wider than the 180-day retention of the failed-deployment
     source is ``422 invalid_range`` with ``details={"max_days": 180}``, because a timeline
     missing its ``deployment_failed`` rows would read as a complete one.
+
+    ``host_id`` is one host filter: a blank value is read as no filter over the whole fleet,
+    a value that is not a 26-character uppercase ULID is refused ``422 invalid_host_id``
+    with a fixed message that never echoes the rejected text, and a well-formed id that
+    matches no host answers ``200`` with an empty timeline rather than a refusal.
     """
     start, stop = parse_window(from_, to)
     _refuse_wide_window(start, stop)

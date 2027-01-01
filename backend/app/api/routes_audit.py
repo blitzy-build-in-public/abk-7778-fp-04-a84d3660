@@ -18,9 +18,11 @@ omission: ``app.schemas.audit`` declares no pagination wrapper for this read and
 dashboard's ``useAudit`` consumes ``HostAction[]``, so a wrapper would break the client the
 plan ships with. ``app.services.audit.list_actions`` answers ``(items, next_cursor)``; the
 handler returns the items and drops the cursor, and the service's own default page bound
-(200 rows, clamped to 1-500) applies — the convention ``GET /api/v1/deployments`` states
-for the same reason. Because the API publishes no cursor for this route, the handler
-declares no such parameter rather than accepting one and ignoring it.
+(200 rows) applies. That bound is a refusal, not a clamp: ``app.services.audit`` refuses a
+page size outside 1-500 with ``validation_error``, the rule ``GET /api/v1/logs`` applies at
+its declared ``limit`` query parameter, and ``GET /api/v1/deployments`` answers its own read
+the same way. Because the API publishes neither a cursor nor a limit for this route, the
+handler declares neither parameter rather than accepting one and ignoring it.
 
 Filter inputs
 -------------
@@ -270,13 +272,15 @@ async def list_host_actions(
     (``started_at DESC, id DESC``), the joins for ``host_name`` and ``user_email``, the
     half-open ``[from, to)`` window on ``started_at`` and the default row bound are that
     function's, and this handler returns its items without the cursor because the contract
-    here is a plain list with no paging parameter. A blank filter value is read as absent,
-    ``user_id`` as an integer that fits the ``BIGINT`` column it filters, ``from`` as an
-    ISO-8601 instant or a relative look-back such as ``-1h``, ``to`` as an ISO-8601 instant,
-    and a window that ends before it starts is refused ``422`` before the service is asked.
-    An unknown host id, user id or verb answers ``200`` with an empty list — nothing matching
-    the filters is a valid answer, and ``action`` is not held to a vocabulary here because
-    the service compares the column as it was given it.
+    here is a plain list with no paging parameter. The handler passes no ``limit`` — the
+    route publishes none — so the service's 200-row default applies, and the service refuses
+    a page size outside its 1-500 bound rather than silently resizing it. A blank filter
+    value is read as absent, ``user_id`` as an integer that fits the ``BIGINT`` column it
+    filters, ``from`` as an ISO-8601 instant or a relative look-back such as ``-1h``, ``to``
+    as an ISO-8601 instant, and a window that ends before it starts is refused ``422``
+    before the service is asked. An unknown host id, user id or verb answers ``200`` with
+    an empty list — nothing matching the filters is a valid answer, and ``action`` is not
+    held to a vocabulary here because the service compares the column as it was given it.
     """
     lower = _parse_lower_bound(from_)
     upper = _parse_moment(to, "to")

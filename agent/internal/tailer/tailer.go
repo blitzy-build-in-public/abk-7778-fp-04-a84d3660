@@ -161,9 +161,12 @@ const (
 // Sentinel errors. Every refusal of a log source wraps one of them, so a caller
 // asserts the class with errors.Is.
 var (
-	// errSourceInvalid marks a definition the agent can never follow: no id, an
-	// id that is not a positive decimal integer, no path, a relative path, or an
-	// allowed root that is not a clean absolute path.
+	// errSourceInvalid marks a source the agent can never follow: a definition
+	// with no id, an id that is not a positive decimal integer, no path, a
+	// relative path or an allowed root that is not a clean absolute path, and a
+	// path that exists and names something other than a regular file — a
+	// directory, a FIFO, a socket or a device. It is a refusal, not a transient
+	// failure: the agent will not read such a source.
 	errSourceInvalid = errors.New("tailer: invalid log source")
 	// errSourceNotAllowed marks a path that does not lie inside its source's
 	// allowed_roots. It is a refusal, not a transient failure: the file may be
@@ -440,8 +443,10 @@ func (t *Tailer) Follow(ctx context.Context, src Source) error {
 // never moves Follow's read cursor, and does no truncation or rotation
 // bookkeeping, because the live follower alone owns those.
 //
-// The allowed_roots guard runs first, on exactly the rule Follow enforces, so a
-// backfill cannot read a path the follower would refuse. A non-positive
+// The allowed_roots guard runs first, on exactly the rule Follow enforces, and
+// the open is the same guarded one, so a backfill cannot read a path the
+// follower would refuse nor open a directory or another non-regular file the
+// follower will not follow. A non-positive
 // maxLines means the hard ceiling of 2,000 lines, and the lines returned also
 // stay within 256 KiB of file bytes because the byte cap is applied between
 // lines: the last line returned may carry the total up to one line past it.
@@ -589,7 +594,10 @@ type follower struct {
 	// missingLogged records that the unreadable-path warning has been written,
 	// so a path that stays absent is one log record and not one per poll.
 	missingLogged bool
-	// deniedLogged does the same for a source the allowed_roots guard refuses.
+	// deniedLogged does the same for a source the agent refuses to follow —
+	// one the allowed_roots guard rejects, or one whose path is not a regular
+	// file. It is cleared when the source opens (clearUnreadable), so a source
+	// that recovers and is refused again reports its new transition.
 	deniedLogged bool
 	// authLogged does the same for a rejected agent token, which is worth one
 	// loud record rather than one per batch.
@@ -727,9 +735,10 @@ func (t *Tailer) reconcile(f *follower) error {
 // content and silently skip that content's first lines. When either check
 // fails the file is read from the start with a freshly computed fingerprint.
 //
-// A path the allowed_roots guard refuses is returned to the caller, which
-// reports it; any other path that cannot be opened is logged once per
-// transition and nil is returned, so the next poll tries again.
+// A path the allowed_roots guard refuses, or one that names something other
+// than a regular file, is returned to the caller, which reports it; any other
+// path that cannot be opened is logged once per transition and nil is returned,
+// so the next poll tries again.
 func (t *Tailer) openSource(f *follower, fresh bool) error {
 	// The allowed_roots guard and the open are one step (openAllowedPath): this
 	// is the only place a followed file is opened.
@@ -982,18 +991,29 @@ func (t *Tailer) noteUnreadable(f *follower, err error) {
 	t.log().Debug("tailer: opening the log source failed", "source", f.src.ID, "error", err)
 }
 
-// clearUnreadable resets the transition state once the path is readable again.
+// clearUnreadable resets the transition state once the path is readable again,
+// so a source that recovers and is refused later is a new transition to report.
 func (t *Tailer) clearUnreadable(f *follower) {
 	f.missingLogged = false
+	f.deniedLogged = false
 }
 
-// logPollError reports a poll failure the loop is about to retry. A guard
-// refusal is worth one loud record per transition, since a control plane that
-// pushed such a source is a security event to read about; an I/O failure is a
-// debug diagnostic, because the file may simply have been rotated between two
-// polls and the next one succeeds.
+// logPollError reports a poll failure the loop is about to retry. A refusal is
+// worth one loud record per transition: a source the allowed_roots guard
+// rejects is a security event to read about, and a source the agent cannot
+// follow — most often a path that names a directory or another non-regular
+// file — is a configured source the operator expects data from and would
+// otherwise never hear about. An I/O failure stays a debug diagnostic, because
+// the file may simply have been rotated between two polls and the next one
+// succeeds.
+//
+// The two refusal classes carry different error text because they name
+// different causes. Only the source id goes on the error record; the error
+// itself, which names the host path and its mode, stays on the debug record,
+// because agent logs are meant to be safe to paste (AAP §0.14.1).
 func (t *Tailer) logPollError(f *follower, err error) {
-	if errors.Is(err, errSourceInvalid) || errors.Is(err, errSourceNotAllowed) {
+	switch {
+	case errors.Is(err, errSourceNotAllowed):
 		if f.deniedLogged {
 			t.log().Debug("tailer: log source is still refused by the allowed_roots guard", "source", f.src.ID)
 			return
@@ -1001,9 +1021,17 @@ func (t *Tailer) logPollError(f *follower, err error) {
 		f.deniedLogged = true
 		t.log().Error("tailer: log source is refused by the allowed_roots guard; nothing is read from it", "source", f.src.ID)
 		t.log().Debug("tailer: the allowed_roots guard rejected the log source", "source", f.src.ID, "error", err)
-		return
+	case errors.Is(err, errSourceInvalid):
+		if f.deniedLogged {
+			t.log().Debug("tailer: log source is still not followable; nothing is read from it", "source", f.src.ID)
+			return
+		}
+		f.deniedLogged = true
+		t.log().Error("tailer: log source is not followable; nothing is read from it", "source", f.src.ID)
+		t.log().Debug("tailer: the log source is invalid", "source", f.src.ID, "error", err)
+	default:
+		t.log().Debug("tailer: polling the log source failed; retrying", "source", f.src.ID, "error", err)
 	}
-	t.log().Debug("tailer: polling the log source failed; retrying", "source", f.src.ID, "error", err)
 }
 
 // parseSourceID returns the integer log_sources.id the configured source id
@@ -1469,7 +1497,8 @@ func openAllowedPath(src Source, path string) (*os.File, error) {
 }
 
 // openResolvedPath opens resolved — a path resolveAllowedPath has already
-// accepted — and proves the descriptor it returns names that file.
+// accepted — and proves the descriptor it returns names that file and that the
+// file is one a tailer can read.
 //
 // O_NOFOLLOW refuses a symlink planted at the last component in the window
 // between the guard and the open: the kernel answers that open with ELOOP and
@@ -1484,13 +1513,36 @@ func openAllowedPath(src Source, path string) (*os.File, error) {
 // the path back through /proc/self/fd is sound because the agent targets Linux
 // only (AAP §0.9.2).
 //
+// The descriptor's type is then checked with fstat, because the guard proves
+// where a path lands and says nothing about what sits there, and Linux opens a
+// directory read-only without complaint: without this check the follower would
+// open a directory, the first-line fingerprint read would fail with EISDIR on
+// every poll, and the source would ship nothing with no visible error (a log
+// the operator configured and never hears from). A directory, FIFO, socket or
+// device is closed and refused with errSourceInvalid, the class of a source the
+// agent will not follow, so neither a live follow nor a backfill reads it.
+//
+// O_NONBLOCK is what keeps that check from blocking: a FIFO opened read-only
+// waits in the open until a writer appears, which would hold the follower's
+// poll loop for good, whereas with O_NONBLOCK the open answers at once, fstat
+// reports the FIFO's mode and the refusal follows. O_NONBLOCK has no effect on
+// a regular file's reads, so the descriptor handed on for a file that passes
+// the check reads exactly as an ordinary read-only descriptor does.
+//
 // A refused final-component symlink is not a property of the source: the ELOOP
 // is a non-sentinel open failure the caller treats as transient, and the next
 // poll resolves the path again and refuses it through the guard when the link
-// points outside the allowed roots.
+// points outside the allowed roots. A unix socket is the one non-regular path
+// that never yields a descriptor to check — the kernel answers open with ENXIO
+// — so the path's own stat is what still refuses it, in the same class and with
+// the same message as a directory or a FIFO, rather than leaving it looking
+// like a transient open failure.
 func openResolvedPath(resolved string) (*os.File, error) {
-	file, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	file, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		if info, statErr := os.Stat(resolved); statErr == nil && !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: log path %q is not a regular file (mode %s)", errSourceInvalid, resolved, info.Mode())
+		}
 		// os.OpenFile's error already names the path it could not open, so the
 		// wrap adds only what step failed.
 		return nil, fmt.Errorf("tailer: open the allowed log path: %w", err)
@@ -1504,6 +1556,16 @@ func openResolvedPath(resolved string) (*os.File, error) {
 	if opened != resolved {
 		_ = file.Close()
 		return nil, fmt.Errorf("%w: log path %q opened as %q", errSourceNotAllowed, resolved, opened)
+	}
+
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("tailer: stat the opened log path %q: %w", resolved, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, fmt.Errorf("%w: log path %q is not a regular file (mode %s)", errSourceInvalid, resolved, info.Mode())
 	}
 	return file, nil
 }

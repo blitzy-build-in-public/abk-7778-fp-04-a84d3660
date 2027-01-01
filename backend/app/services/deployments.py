@@ -179,9 +179,11 @@ _MAX_ERROR_CHARS: Final[int] = 300
 # rendered value at 64 characters as well).
 _MAX_ARG_CHARS: Final[int] = 64
 
-# Page bounds of :func:`list_deployments` (plan 0.7.3 takes a ``limit``): an unbounded
-# page would let one request pull the 180-day history, and a zero or negative limit
-# has no meaning.
+# Page bounds of :func:`list_deployments`: an unbounded page would let one request pull the
+# 180-day history, and a zero or negative limit has no meaning. A page size outside this
+# window is refused rather than resized to the nearest bound, the rule ``GET /api/v1/logs``
+# applies at its ``limit`` query parameter: a caller that asked for 1,000 rows must not be
+# handed 500 as if it had asked for them.
 _MIN_LIMIT: Final[int] = 1
 _MAX_LIMIT: Final[int] = 500
 _DEFAULT_LIMIT: Final[int] = 100
@@ -248,6 +250,7 @@ _INTERRUPTED_RULE: Final[str] = (
 _SHUTDOWN_RULE: Final[str] = "deployment cancelled on shutdown"
 _STATUS_RULE: Final[str] = "status must be one of running, succeeded or failed"
 _LIMIT_RULE: Final[str] = "limit must be an integer"
+_LIMIT_RANGE_RULE: Final[str] = "limit must be between 1 and 500"
 _RANGE_RULE: Final[str] = "start must not be after stop"
 _MOMENT_RULE: Final[str] = "timestamps must be timezone-aware"
 _NOT_FOUND_RULE: Final[str] = "deployment not found"
@@ -1808,10 +1811,21 @@ def _optional_moment(value: datetime | None, field: str) -> datetime | None:
 
 
 def _bounded_limit(limit: int) -> int:
-    """Return ``limit`` inside the accepted page bounds (plan 0.7.3)."""
+    """Return ``limit`` when it is a page size inside the accepted bounds, else refuse it.
+
+    :data:`_MIN_LIMIT`-:data:`_MAX_LIMIT` is the page window :func:`list_deployments`
+    accepts, and a value outside it is refused with ``validation_error`` rather than
+    resized to the nearest bound: a caller that asked for 1,000 rows must not be handed 500
+    as though it had asked for them. ``bool`` is an ``int`` in Python, so ``True`` is
+    refused as the type error it is. This is the rule ``GET /api/v1/logs`` applies at its
+    declared ``limit`` query parameter; ``GET /api/v1/deployments`` publishes no limit, so
+    this is the check a direct caller meets.
+    """
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise AppError(code=ErrorCode.validation_error, message=_LIMIT_RULE, status_code=400)
-    return max(_MIN_LIMIT, min(_MAX_LIMIT, limit))
+    if not _MIN_LIMIT <= limit <= _MAX_LIMIT:
+        raise AppError(code=ErrorCode.validation_error, message=_LIMIT_RANGE_RULE, status_code=400)
+    return limit
 
 
 async def list_deployments(
@@ -1828,9 +1842,12 @@ async def list_deployments(
     Ordered ``started_at DESC, id DESC`` so a list of runs started in the same second
     still reads in the order they were created, and bounded to
     ``1``-``500`` rows because the history runs for 180 days and one request should
-    not be able to pull all of it. ``status`` must be one of the three lifecycle
-    values and the window must not be inverted: a client that got either wrong is told
-    so instead of being shown an empty page that looks like "no deployments".
+    not be able to pull all of it: a ``limit`` outside that window is refused with
+    ``validation_error`` rather than silently resized to the nearest bound, the rule
+    ``GET /api/v1/logs`` applies at its declared ``limit`` query parameter. ``status``
+    must be one of the three lifecycle values and the window must not be inverted: a
+    client that got either wrong is told so instead of being shown an empty page that
+    looks like "no deployments".
 
     ``DeploymentRead`` carries the target by id and no display field of it, so the
     rows are read without a join — ``Deployment.target`` is ``lazy="raise"`` and is

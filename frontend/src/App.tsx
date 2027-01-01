@@ -108,9 +108,51 @@ const queryClient = new QueryClient({
 /** What the fallback tells the operator when the routed tree cannot render. */
 const RENDER_FAILED_MESSAGE = 'This screen could not be rendered.';
 
-/** Props of {@link AppErrorBoundary}: the tree it guards. */
+/**
+ * What the fallback tells the operator when a lazily imported screen's chunk
+ * never arrived. It names the action as well as the failure because the retry
+ * reloads the page rather than remounting the tree.
+ */
+const SCREEN_LOAD_FAILED_MESSAGE = 'This screen could not be loaded. Retry reloads the page.';
+
+/**
+ * How each browser words a dynamic `import()` whose module never fetched.
+ * Chromium reports a network failure as `Failed to fetch dynamically imported
+ * module: <url>`; when the SPA fallback answers a missing hashed chunk with
+ * `index.html`, Chromium instead says `Failed to load module script: Expected
+ * a JavaScript module script but the server responded with a MIME type of ...`.
+ * Firefox says `error loading dynamically imported module: <url>` and Safari
+ * says `Importing a module script failed.`. Only the engine's fixed wording is
+ * matched, never the URL, so the check reads the same in every build.
+ */
+const CHUNK_LOAD_FAILURE_PATTERN =
+  /failed to fetch dynamically imported module|failed to load module script|error loading dynamically imported module|importing a module script failed/i;
+
+/**
+ * Whether a caught error is a lazily imported screen whose chunk failed to
+ * load. Such a failure is not a render failure: `React.lazy` caches the
+ * rejected import on the component and rethrows it on every later render, and
+ * the browser keeps the failed request for that URL, so remounting the tree
+ * cannot recover it.
+ */
+function isChunkLoadFailure(error: unknown): boolean {
+  return error instanceof Error && CHUNK_LOAD_FAILURE_PATTERN.test(error.message);
+}
+
+/** The reload a chunk-load failure's retry performs, unless a caller overrides it. */
+function reloadDocument(): void {
+  window.location.reload();
+}
+
+/** Props of {@link AppErrorBoundary}: the tree it guards and how it reloads. */
 export interface AppErrorBoundaryProps {
   children: ReactNode;
+  /**
+   * The reload a chunk-load failure's retry performs. Defaults to
+   * `window.location.reload()`; injectable so a test can observe the reload
+   * without navigating the document away.
+   */
+  reloadPage?: () => void;
 }
 
 /** What the boundary holds: the error that broke the tree, and its reset count. */
@@ -132,7 +174,9 @@ interface AppErrorBoundaryState {
  * boundary is a class. The caught error is kept in state and rendered through
  * `StateMessage`; the boundary writes nothing to the console — the operator
  * reads the failure in the fallback, and React reports a caught error itself —
- * which is why there is no `componentDidCatch` hook here to log from.
+ * which is why there is no `componentDidCatch` hook here to log from. Its
+ * retry remounts the tree for a render failure and reloads the page for a lazy
+ * chunk that failed to load, since only a fresh document can fetch that chunk.
  *
  * Exported so a test can mount it around a child that throws, which no routed
  * screen can exercise deterministically.
@@ -145,18 +189,33 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
   }
 
   /**
-   * Clear the failure and remount the guarded tree. This does not reload the
-   * page: the access token lives only in module scope, so a reload would drop a
-   * live session and spend a refresh round trip to show the same screen.
+   * Recover from the caught failure.
+   *
+   * A screen whose lazy chunk failed to load cannot be remounted back to
+   * health: `React.lazy` caches the rejected import and the browser keeps the
+   * failed request, so the retry reloads the page to ask for the chunk again.
+   * Any other render failure is cleared and the guarded tree remounted under a
+   * new key without a reload, because the access token lives only in module
+   * scope: a reload there would drop a live session and spend a refresh round
+   * trip to show the same screen.
    */
   private readonly handleRetry = (): void => {
+    if (isChunkLoadFailure(this.state.error)) {
+      (this.props.reloadPage ?? reloadDocument)();
+      return;
+    }
     this.setState((previous) => ({ error: null, generation: previous.generation + 1 }));
   };
 
   override render(): ReactNode {
-    if (this.state.error !== null) {
+    const { error } = this.state;
+    if (error !== null) {
       return (
-        <StateMessage kind="error" message={RENDER_FAILED_MESSAGE} onRetry={this.handleRetry} />
+        <StateMessage
+          kind="error"
+          message={isChunkLoadFailure(error) ? SCREEN_LOAD_FAILED_MESSAGE : RENDER_FAILED_MESSAGE}
+          onRetry={this.handleRetry}
+        />
       );
     }
     return <Fragment key={this.state.generation}>{this.props.children}</Fragment>;

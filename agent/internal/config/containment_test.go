@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -301,6 +302,128 @@ func TestManagedLogSourceSymlink(t *testing.T) {
 				t.Fatalf("ApplyManaged() log sources = %+v, want the pushed source", next.LogSources)
 			}
 		})
+	}
+}
+
+// TestValidateLogSourceRefusesNonRegularPath covers the filesystem half of log
+// source validation. Containment says where a path lands and nothing about what
+// sits there, so a directory strictly below a granted root used to pass
+// validation, be pushed and be applied, and the tailer could only refuse it
+// later at open time with no rejection for the operator to see. An existing
+// path that is not a regular file is refused here with the field and its mode;
+// a regular file and a path that does not exist yet are both still accepted,
+// the second because a source may be configured before its file appears.
+func TestValidateLogSourceRefusesNonRegularPath(t *testing.T) {
+	base := containmentTempDir(t)
+	root := filepath.Join(base, "root")
+	mustWriteLogFile(t, filepath.Join(root, "app.log"), "inside\n")
+	dirPath := filepath.Join(root, "logs")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatalf("create %s: %v", dirPath, err)
+	}
+	fifoPath := filepath.Join(root, "app.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo %s: %v", fifoPath, err)
+	}
+
+	cases := []struct {
+		name       string
+		path       string
+		wantErr    bool
+		wantSubstr []string
+	}{
+		{
+			name:       "existing directory below the root is refused",
+			path:       dirPath,
+			wantErr:    true,
+			wantSubstr: []string{"log_sources[0].path", "not a regular file", "(mode d"},
+		},
+		{
+			name:       "existing FIFO below the root is refused",
+			path:       fifoPath,
+			wantErr:    true,
+			wantSubstr: []string{"log_sources[0].path", "not a regular file", "(mode p"},
+		},
+		{
+			name:    "regular file below the root is accepted",
+			path:    filepath.Join(root, "app.log"),
+			wantErr: false,
+		},
+		{
+			name:    "path that does not exist yet is accepted",
+			path:    filepath.Join(root, "future.log"),
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := containmentConfig(containmentTempDir(t), LogSource{ID: "app", Path: tc.path, AllowedRoots: []string{root}})
+			err := cfg.Validate()
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("Validate() = %v, want an error wrapping ErrInvalidConfig", err)
+			}
+			for _, want := range tc.wantSubstr {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("Validate() error %q does not mention %q", err.Error(), want)
+				}
+			}
+		})
+	}
+}
+
+// TestManagedLogSourceRefusesNonRegularPath covers the same rule on the push
+// path: a directory strictly inside the locally granted root passes the anchor
+// check, so it is the entry rules that refuse it. The push reports it as one
+// rejection naming the field, the entry's id and the mode, and admits the valid
+// siblings around it.
+func TestManagedLogSourceRefusesNonRegularPath(t *testing.T) {
+	base := containmentTempDir(t)
+	root := filepath.Join(base, "root")
+	mustWriteLogFile(t, filepath.Join(root, "app.log"), "inside\n")
+	mustWriteLogFile(t, filepath.Join(root, "access.log"), "inside\n")
+	dirPath := filepath.Join(root, "logs")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatalf("create %s: %v", dirPath, err)
+	}
+
+	receiver := containmentConfig(containmentTempDir(t), LogSource{
+		ID:           "local",
+		Path:         filepath.Join(root, "app.log"),
+		AllowedRoots: []string{root},
+	})
+	if err := receiver.Validate(); err != nil {
+		t.Fatalf("Validate() on the receiver = %v, want nil", err)
+	}
+
+	next, rejected, err := receiver.ApplyManaged(SyncPayload{LogSources: []LogSource{
+		{ID: "kept", Path: filepath.Join(root, "app.log"), AllowedRoots: []string{root}},
+		{ID: "dir", Path: dirPath, AllowedRoots: []string{root}},
+		{ID: "also-kept", Path: filepath.Join(root, "access.log"), AllowedRoots: []string{root}},
+	}})
+	if err != nil {
+		t.Fatalf("ApplyManaged() = %v, want the push admitted with the directory refused", err)
+	}
+	if len(next.LogSources) != 2 || next.LogSources[0].ID != "kept" || next.LogSources[1].ID != "also-kept" {
+		t.Fatalf("admitted log sources = %+v, want the two valid siblings", next.LogSources)
+	}
+	if len(rejected) != 1 {
+		t.Fatalf("rejections = %+v, want the one refused directory entry", rejected)
+	}
+	got := rejected[0]
+	if got.List != ListLogSources || got.Index != 1 || got.ID != "dir" {
+		t.Errorf("rejection = %+v, want list %q, index 1 and id %q", got, ListLogSources, "dir")
+	}
+	for _, want := range []string{"log_sources[1].path", "not a regular file", "(mode d"} {
+		if !strings.Contains(got.Reason, want) {
+			t.Errorf("rejection reason %q does not mention %q", got.Reason, want)
+		}
 	}
 }
 

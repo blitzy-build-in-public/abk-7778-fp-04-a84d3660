@@ -103,9 +103,14 @@ spool_max_bytes: 67108864
 #                  dashboard's source selector names it. Unique in this file.
 #   path:          absolute path of the file to follow. It must sit inside one
 #                  of this source's allowed_roots, and must not contain a ".."
-#                  element. A rotated file is followed by device and inode, so a
-#                  rename-and-create rotation keeps the lines written to the file
-#                  just rotated away instead of losing them.
+#                  element. A path that already exists must name a regular
+#                  file: a directory, FIFO, socket or device is refused — at
+#                  validation here, and again at open time — while a path that
+#                  does not exist yet is accepted, so a source can be
+#                  configured before its file appears. A rotated file is
+#                  followed by device and inode, so a rename-and-create
+#                  rotation keeps the lines written to the file just rotated
+#                  away instead of losing them.
 #   allowed_roots: absolute directories this source may read from. They are the
 #                  host's grant: a config.sync push may narrow what the host
 #                  reads inside them but can never widen or add a root, so a

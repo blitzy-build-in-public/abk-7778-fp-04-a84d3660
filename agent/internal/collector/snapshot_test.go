@@ -2104,6 +2104,105 @@ func TestCollect(t *testing.T) {
 	})
 }
 
+// snapshotFakeInfo is a FileInfo that did not come from a stat: a name, a
+// non-zero size and a mode the test states, with no Sys — the "unknown inode"
+// inodeOf documents. It lets a test hand collectLogSources a non-regular path
+// whose size is non-zero without depending on what the filesystem reports for a
+// directory.
+type snapshotFakeInfo struct {
+	name string
+	size int64
+	mode os.FileMode
+}
+
+func (f snapshotFakeInfo) Name() string       { return f.name }
+func (f snapshotFakeInfo) Size() int64        { return f.size }
+func (f snapshotFakeInfo) Mode() os.FileMode  { return f.mode }
+func (f snapshotFakeInfo) ModTime() time.Time { return time.Time{} }
+func (f snapshotFakeInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f snapshotFakeInfo) Sys() any           { return nil }
+
+// TestCollectLogSourcesReportsOnlyRegularFiles covers the inventory entry for
+// each configured source. Only a regular file has a size and inode the
+// operator can read as the source's: a directory or any other non-regular path
+// — which the tailer refuses at open — reports zero for both, exactly as a
+// path that is missing or cannot be stat-ed does, so a refused source never
+// looks like a file with contents. The real-directory case is what the composed
+// stack showed (a directory's own st_size arriving as the source's size); the
+// scripted cases carry a non-zero size on a non-regular mode, which no
+// filesystem is depended on to produce.
+func TestCollectLogSourcesReportsOnlyRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	line := "2026-05-04T10:15:30Z info fleetview agent started\n"
+	appLog := filepath.Join(dir, "app.log")
+	if err := os.WriteFile(appLog, []byte(line), 0o600); err != nil {
+		t.Fatalf("write %s: %v", appLog, err)
+	}
+	dirPath := filepath.Join(dir, "logs")
+	if err := os.MkdirAll(dirPath, 0o700); err != nil {
+		t.Fatalf("create %s: %v", dirPath, err)
+	}
+	missing := filepath.Join(dir, "missing.log")
+
+	collector := &Collector{
+		logSources: []config.LogSource{
+			{ID: "1", Path: appLog, AllowedRoots: []string{dir}},
+			{ID: "2", Path: dirPath, AllowedRoots: []string{dir}},
+			{ID: "3", Path: missing, AllowedRoots: []string{dir}},
+		},
+	}
+
+	got := collector.collectLogSources(os.Stat)
+	if len(got) != 3 {
+		t.Fatalf("collectLogSources = %+v, want one entry per configured source", got)
+	}
+	info, err := os.Stat(appLog)
+	if err != nil {
+		t.Fatalf("stat %s: %v", appLog, err)
+	}
+	if got[0].ID != "1" || got[0].Path != appLog {
+		t.Errorf("log_sources[0] = %+v, want id 1 at %s", got[0], appLog)
+	}
+	if got[0].SizeBytes != int64(len(line)) {
+		t.Errorf("log_sources[0].size_bytes = %d, want %d", got[0].SizeBytes, len(line))
+	}
+	if want := inodeOf(info); got[0].Inode != want || want == 0 {
+		t.Errorf("log_sources[0].inode = %d, want the inode of %s (%d)", got[0].Inode, appLog, want)
+	}
+	for _, entry := range got[1:] {
+		if entry.SizeBytes != 0 || entry.Inode != 0 {
+			t.Errorf("log_sources entry %+v reports size %d and inode %d, want zeros for a path that is not a regular file",
+				entry, entry.SizeBytes, entry.Inode)
+		}
+	}
+
+	cases := []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"directory", os.ModeDir | 0o755},
+		{"FIFO", os.ModeNamedPipe | 0o600},
+		{"device", os.ModeDevice | 0o600},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Collector{logSources: []config.LogSource{
+				{ID: "9", Path: "/var/log/fleetview/app.log", AllowedRoots: []string{"/var/log"}},
+			}}
+			stat := func(string) (os.FileInfo, error) {
+				return snapshotFakeInfo{name: "app.log", size: 4096, mode: tc.mode}, nil
+			}
+			entries := c.collectLogSources(stat)
+			if len(entries) != 1 {
+				t.Fatalf("collectLogSources = %+v, want one entry", entries)
+			}
+			if entries[0].SizeBytes != 0 || entries[0].Inode != 0 {
+				t.Errorf("collectLogSources for a %s = %+v, want a zero size and inode", tc.name, entries[0])
+			}
+		})
+	}
+}
+
 // emptyInventory is the inventory block Collect starts every report with: each
 // list present and empty. The assertions above it are what hold Collect to this
 // shape on a real report, where a nil slice would marshal as null and the

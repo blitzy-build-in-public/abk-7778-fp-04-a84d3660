@@ -850,6 +850,36 @@ describe('AlertsPage: the view switch', () => {
  * ========================================================================== */
 
 describe('AlertsPage: the queue filters', () => {
+  it('opens with no window applied and reads All time', async () => {
+    const stub = mountPage();
+    await findAlertTable();
+
+    // `GET /api/v1/alerts` applies no window when neither bound is supplied, so
+    // the Window control says `All time` while the request carries no window.
+    expect(screen.getByLabelText('Window')).toHaveDisplayValue('All time');
+    const params = lastAlertsParams(stub);
+    expect(params.get('from')).toBeNull();
+    expect(params.get('to')).toBeNull();
+  });
+
+  it('drops the window again when All time is chosen', async () => {
+    const stub = mountPage();
+    await findAlertTable();
+
+    setField('Window', '6h');
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('from')).not.toBeNull();
+    });
+    expect(screen.getByLabelText('Window')).toHaveDisplayValue('Last 6 hours');
+
+    setField('Window', 'all');
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('from')).toBeNull();
+    });
+    expect(lastAlertsParams(stub).get('to')).toBeNull();
+    expect(screen.getByLabelText('Window')).toHaveDisplayValue('All time');
+  });
+
   it('re-reads the queue with each filter chosen and keeps the others', async () => {
     const stub = mountPage();
     await findAlertTable();

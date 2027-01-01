@@ -35,10 +35,12 @@ asserted here is the contract a client sees over ASGI against the real tables:
   back oldest-first with a total tie-break, each with a server-assembled summary and the
   instance id on alert rows only.
 * **Incidents, scoping and bounds.** ``?host_id=`` narrows the timeline, a blank filter is
-  no filter, the window is half-open, a window wider than the 180-day retention of its
-  failed-deployment source is refused with ``details={"max_days": 180}`` while a window of
-  exactly 180 days is answered, and the answer is bounded to the newest ``MAX_INCIDENTS``
-  rows.
+  no filter, a value that is not a ULID is ``422 invalid_host_id`` with the fixed message
+  and the rejected text absent from the body while a well-formed id matching no host
+  answers ``200`` with an empty list, the window is half-open, a window wider than the
+  180-day retention of its failed-deployment source is refused with
+  ``details={"max_days": 180}`` while a window of exactly 180 days is answered, and the
+  answer is bounded to the newest ``MAX_INCIDENTS`` rows.
 * **Who may read them.** A viewer token reaches both routes; a request with no bearer token
   is ``401 unauthorized`` from the real ``get_current_user``.
 
@@ -1066,6 +1068,32 @@ async def test_the_timeline_filters_by_host_and_a_blank_filter_reads_the_fleet(
     )
     assert unknown.status_code == 200
     assert unknown.json() == []
+
+
+async def test_a_non_ulid_host_filter_is_refused_without_echoing_it(
+    database: _Database,
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+) -> None:
+    """``?host_id=`` that is not a ULID is 422 invalid_host_id and never echoes the text.
+
+    The timeline validates its host selection through the same gate the SLA report's
+    ``host_ids`` selection passes, so a malformed filter is the report's refusal: status
+    422, the fixed message, and the rejected text absent from the response body. A blank
+    filter stays no filter and a well-formed unknown id still answers an empty timeline,
+    which the scoping test beside this one asserts.
+    """
+
+    response = await client.get(
+        "/api/v1/incidents",
+        params={"host_id": "not-a-ulid", "from": _iso(T0), "to": _iso(WINDOW_END)},
+        headers=viewer_headers,
+    )
+
+    assert response.status_code == 422
+    error = _assert_error_envelope(response, "invalid_host_id")
+    assert error["message"] == "host_ids must be 26-character uppercase ULIDs"
+    assert "not-a-ulid" not in response.text
 
 
 async def test_the_timeline_window_is_half_open(

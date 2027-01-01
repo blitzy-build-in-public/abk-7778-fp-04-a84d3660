@@ -91,9 +91,12 @@ export type MetricUnit = '%' | 'bytes' | 'B/s';
  */
 export type MetricChartPoint = [number | string, number];
 
-/** One plotted series: the row key it reads, its legend label and its samples. */
+/** One plotted series: the `values` key it reads, its legend label and its samples. */
 export interface MetricChartSeries {
-  /** Row key the series reads; also the `chartColors` key its colour resolves from. */
+  /**
+   * Key the series' values are stored under in each row's `values`; also the
+   * `chartColors` key its colour resolves from.
+   */
   key: string;
   /** Legend label. The chart invents no label of its own. */
   label: string;
@@ -111,12 +114,14 @@ export interface MetricChartSeries {
 }
 
 /**
- * One pre-pivoted row: `t` is the x value in epoch milliseconds and every
- * series key holds its value, or `null` where that series has no sample.
+ * One pre-pivoted row: `t` is the x value in epoch milliseconds and `values`
+ * holds every series' value under its `MetricChartSeries.key`, or `null` where
+ * that series has no sample. Series values live in their own namespace rather
+ * than beside `t`, so a series keyed `t` cannot overwrite the timestamp column.
  */
 export interface MetricChartRow {
   t: number;
-  [seriesKey: string]: number | null;
+  values: Readonly<Record<string, number | null>>;
 }
 
 /**
@@ -157,13 +162,17 @@ type YDomain = [number | 'auto', number | 'auto'];
 export interface MetricChartProps {
   /** Chart heading; rendered as an `<h3>` when present. */
   title?: string;
-  /** Series to plot; each `key` is a column of the rows and each `label` its legend text. */
+  /**
+   * Series to plot; each `key` names a column of every row's `values` and each
+   * `label` its legend text.
+   */
   series: MetricChartSeries[];
   /**
-   * Pre-pivoted rows. Omitted, the rows are pivoted from `series[].points` over
-   * the union of every series' timestamps, with one all-null row synthesised
-   * inside each silence wider than 1.5× the inferred cadence; supplied, they
-   * are plotted as given and no row is added.
+   * Pre-pivoted rows, each carrying its timestamp `t` and a `values` object
+   * keyed by series key. Omitted, the rows are pivoted from `series[].points`
+   * over the union of every series' timestamps, with one all-null row
+   * synthesised inside each silence wider than 1.5× the inferred cadence;
+   * supplied, they are plotted as given and no row is added.
    */
   data?: MetricChartRow[];
   /** Unit the values are in; selects the default y-domain and the value format. */
@@ -670,15 +679,25 @@ function normalisePoints(
 }
 
 /**
- * A row carrying every series key, so a timestamp a series lacks reads as
- * `null` rather than as an absent property.
+ * A row while the pivot fills it: the shape of {@link MetricChartRow} with its
+ * `values` still writable.
  */
-function createRow(t: number, keys: readonly string[]): MetricChartRow {
-  const row: MetricChartRow = { t };
+interface MutableMetricChartRow {
+  t: number;
+  values: Record<string, number | null>;
+}
+
+/**
+ * A row whose `values` carries every series key as `null`, so a timestamp a
+ * series lacks reads as `null` rather than as an absent property — and the
+ * timestamp stays in `t`, out of reach of any series key.
+ */
+function createRow(t: number, keys: readonly string[]): MutableMetricChartRow {
+  const values: Record<string, number | null> = {};
   for (const key of keys) {
-    row[key] = null;
+    values[key] = null;
   }
-  return row;
+  return { t, values };
 }
 
 /**
@@ -694,7 +713,7 @@ const GAP_CADENCE_FACTOR = 1.5;
  */
 const MIN_CADENCE_SAMPLES = 2;
 
-/** One series' samples after normalisation, paired with the row key they fill. */
+/** One series' samples after normalisation, paired with the `values` key they fill. */
 interface NormalisedSeries {
   readonly key: string;
   readonly points: ReadonlyArray<readonly [number, number]>;
@@ -760,19 +779,21 @@ function inferCadenceMs(entries: readonly NormalisedSeries[]): number | null {
 
 /**
  * Builds the row set from `series[].points` over the union of every series'
- * timestamps. A timestamp only some series hold leaves the others `null` —
- * never `0` and never interpolated — which is what lets `connectNulls={false}`
- * draw a stopped host as a gap (plan N3).
+ * timestamps. Each row keeps its timestamp in `t` and its series values in
+ * `values`, keyed by series key: a timestamp only some series hold leaves the
+ * others' `values` entry `null` — never `0` and never interpolated — which is
+ * what lets `connectNulls={false}` draw a stopped host as a gap (plan N3).
  *
  * A timestamp no series holds leaves no row in that union, so a silence in
  * which nothing reported would be joined into one straight segment. The pivot
  * therefore infers the chart's sampling cadence — the smallest median
  * consecutive-sample delta any series shows — and wherever two consecutive
  * union timestamps sit more than 1.5× that cadence apart, it inserts one
- * synthetic row at `previous + cadence` whose value is `null` for every series
- * key. One all-null row is enough for every line to break across the silence; a
- * chart whose series hold no two samples between them has no cadence to judge
- * by and gets none: two samples alone cannot tell a cadence from a gap.
+ * synthetic row at `previous + cadence` whose `values` entry is `null` for
+ * every series key. One all-null row is enough for every line to break across
+ * the silence; a chart whose series hold no two samples between them has no
+ * cadence to judge by and gets none: two samples alone cannot tell a cadence
+ * from a gap.
  */
 function pivotSeries(series: readonly MetricChartSeries[]): MetricChartRow[] {
   const keys = series.map((entry) => entry.key);
@@ -780,7 +801,7 @@ function pivotSeries(series: readonly MetricChartSeries[]): MetricChartRow[] {
     key: entry.key,
     points: normalisePoints(entry.points),
   }));
-  const rows = new Map<number, MetricChartRow>();
+  const rows = new Map<number, MutableMetricChartRow>();
   for (const entry of normalised) {
     for (const [t, value] of entry.points) {
       let row = rows.get(t);
@@ -788,7 +809,7 @@ function pivotSeries(series: readonly MetricChartSeries[]): MetricChartRow[] {
         row = createRow(t, keys);
         rows.set(t, row);
       }
-      row[entry.key] = value;
+      row.values[entry.key] = value;
     }
   }
   const sorted = [...rows.values()].sort((left, right) => left.t - right.t);
@@ -797,8 +818,8 @@ function pivotSeries(series: readonly MetricChartSeries[]): MetricChartRow[] {
     return sorted;
   }
   const gapThresholdMs = cadence * GAP_CADENCE_FACTOR;
-  const pivoted: MetricChartRow[] = [];
-  let previous: MetricChartRow | undefined;
+  const pivoted: MutableMetricChartRow[] = [];
+  let previous: MutableMetricChartRow | undefined;
   for (const row of sorted) {
     if (previous !== undefined && row.t - previous.t > gapThresholdMs) {
       const gapT = previous.t + cadence;
@@ -815,9 +836,9 @@ function pivotSeries(series: readonly MetricChartSeries[]): MetricChartRow[] {
   return pivoted;
 }
 
-/** A row's value for `key` when it is a finite number, or `null` where it is a gap. */
+/** A row's `values` entry for `key` when it is a finite number, or `null` where it is a gap. */
 function finiteRowValue(row: MetricChartRow, key: string): number | null {
-  const value = row[key];
+  const value = row.values[key];
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
@@ -847,6 +868,19 @@ function countFiniteSamples(
     }
   }
   return counts;
+}
+
+/**
+ * A Recharts `dataKey` reading one series' value out of a row's `values`
+ * namespace. Recharts resolves a function `dataKey` through
+ * `getValueByDataKey` for curves, dots and tooltip payloads, so a series reads
+ * its own column whether or not its key names a property of the row itself.
+ */
+type SeriesValueReader = (row: MetricChartRow) => number | null | undefined;
+
+/** Builds the reader for one series key, reading `values[key]` from every row. */
+function seriesValueReader(key: string): SeriesValueReader {
+  return (row) => row.values[key];
 }
 
 /* ============================================================================
@@ -1255,6 +1289,18 @@ export function MetricChart({
 
   const seriesKeys = useMemo(() => series.map((entry) => entry.key), [series]);
 
+  // One `dataKey` reader per series key, built once per key list so Recharts
+  // receives the same function identity on every render instead of a fresh
+  // closure: it resolves a function `dataKey` for each curve point, dot and
+  // tooltip payload.
+  const seriesValueReaders = useMemo<ReadonlyMap<string, SeriesValueReader>>(() => {
+    const readers = new Map<string, SeriesValueReader>();
+    for (const key of seriesKeys) {
+      readers.set(key, seriesValueReader(key));
+    }
+    return readers;
+  }, [seriesKeys]);
+
   // Finite samples per series over the rows actually plotted: a series holding
   // one of them draws no segment, so it is given a visible marker below.
   const sampleCounts = useMemo(() => countFiniteSamples(rows, seriesKeys), [rows, seriesKeys]);
@@ -1458,9 +1504,12 @@ export function MetricChart({
   // `connectNulls={false}` is what makes a gap visible; `isAnimationActive`
   // stays off because the design layer animates state changes, not data
   // (plan 0.6.3). A series with one finite sample carries a marker instead of
-  // a segment (`singleSampleDot`).
+  // a segment (`singleSampleDot`). Each `Line`/`Area` reads its column through
+  // its own `dataKey` reader into the row's `values`, while the `XAxis` keeps
+  // reading the row's timestamp `t` for the x position.
   const seriesNodes: ReactNode[] = series.map((entry) => {
     const stroke = resolveSeriesColor(entry);
+    const dataKey = seriesValueReaders.get(entry.key) ?? seriesValueReader(entry.key);
     const finiteSamples = sampleCounts.get(entry.key) ?? 0;
     const dot =
       finiteSamples > 0 && finiteSamples < MIN_SEGMENT_SAMPLES
@@ -1470,7 +1519,7 @@ export function MetricChart({
       <Area
         key={entry.key}
         type="monotone"
-        dataKey={entry.key}
+        dataKey={dataKey}
         name={entry.label}
         stroke={stroke}
         fill={stroke}
@@ -1485,7 +1534,7 @@ export function MetricChart({
       <Line
         key={entry.key}
         type="monotone"
-        dataKey={entry.key}
+        dataKey={dataKey}
         name={entry.label}
         stroke={stroke}
         strokeWidth={SERIES_STROKE_WIDTH}

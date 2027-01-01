@@ -463,6 +463,15 @@ export function ContainerLogDrawer({
   // Follow state for the auto-scroll effect, which must not re-subscribe on
   // every scroll event.
   const followingRef = useRef(true);
+  // The `scrollTop` the drawer itself last wrote into the viewport, or `null`
+  // once that write is accounted for. A browser dispatches the `scroll` event
+  // from a programmatic `scrollTop` write asynchronously, and this component's
+  // effects run after paint, so lines committed in between grow `scrollHeight`
+  // before that event is handled: measured then, the drawer's own scroll would
+  // read as the operator having scrolled far up and would end auto-follow with
+  // no operator input. Recording the written position lets `handleScroll`
+  // recognise the event instead of mistaking it for the operator.
+  const programmaticScrollRef = useRef<number | null>(null);
 
   /**
    * Send one outbound frame, and only to a socket that is open. A frame aimed
@@ -496,6 +505,7 @@ export function ContainerLogDrawer({
     endedRef.current = false;
     closeSentRef.current = false;
     followingRef.current = true;
+    programmaticScrollRef.current = null;
     setPhase('connecting');
     setLines([]);
     setDroppedCount(0);
@@ -641,12 +651,42 @@ export function ContainerLogDrawer({
   }, [resetStream]);
 
   /**
+   * Scroll the viewport to its newest line and record the position the drawer
+   * put it at, so the `scroll` event that write raises cannot be mistaken for
+   * the operator scrolling away.
+   *
+   * The browser clamps the write to `scrollHeight - clientHeight` and
+   * dispatches the event asynchronously, so the clamped position is read back
+   * after the assignment. Content may grow before the event is handled, which
+   * is why the record is a lower bound for `handleScroll` rather than an
+   * equality check.
+   */
+  const scrollToNewest = useCallback((viewport: HTMLDivElement): void => {
+    viewport.scrollTop = viewport.scrollHeight;
+    programmaticScrollRef.current = viewport.scrollTop;
+  }, []);
+
+  /**
    * Track whether the operator is reading at the bottom. Scrolling up stops the
    * auto-scroll and reveals "Jump to latest"; the drawer never fights the
    * operator's scroll position (plan 0.7.5).
+   *
+   * The `scroll` event from the drawer's own `scrollTop` write arrives
+   * asynchronously, and lines committed before it is handled have already grown
+   * `scrollHeight`: measuring that event would read as the operator having
+   * scrolled far up and would end auto-follow the moment the stream starts. A
+   * pending record the viewport has not moved above is that event, so it is
+   * consumed and following is left alone. Any scroll above the recorded
+   * position is the operator scrolling up and falls through to the distance
+   * measurement unchanged.
    */
   const handleScroll = useCallback((event: UIEvent<HTMLDivElement>): void => {
     const viewport = event.currentTarget;
+    const pendingScrollTop = programmaticScrollRef.current;
+    programmaticScrollRef.current = null;
+    if (pendingScrollTop !== null && viewport.scrollTop >= pendingScrollTop) {
+      return;
+    }
     const distanceFromBottom =
       viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
     const atBottom = distanceFromBottom <= FOLLOW_SLACK;
@@ -660,12 +700,12 @@ export function ContainerLogDrawer({
     setFollowing(true);
     const viewport = viewportRef.current;
     if (viewport !== null) {
-      viewport.scrollTop = viewport.scrollHeight;
+      scrollToNewest(viewport);
     }
     if (pauseOriginRef.current !== null) {
       handleResume();
     }
-  }, [handleResume]);
+  }, [handleResume, scrollToNewest]);
 
   /**
    * The connection lifecycle: mint a single-use ticket, open the socket and
@@ -837,6 +877,8 @@ export function ContainerLogDrawer({
 
   // Keep the newest line in view while following, and do nothing at all once
   // the operator has scrolled up: the scroll position then belongs to them.
+  // `scrollToNewest` records the position so the `scroll` event this write
+  // raises cannot be read back as the operator scrolling away.
   useEffect(() => {
     if (!open || !followingRef.current) {
       return;
@@ -845,8 +887,8 @@ export function ContainerLogDrawer({
     if (viewport === null) {
       return;
     }
-    viewport.scrollTop = viewport.scrollHeight;
-  }, [lines, open]);
+    scrollToNewest(viewport);
+  }, [lines, open, scrollToNewest]);
 
   if (!open || containerId === '') {
     return null;

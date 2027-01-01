@@ -31,6 +31,16 @@
  * portalled into `document.body`, outside the render container, so every query
  * goes through Testing Library's `screen`.
  *
+ * The follow cases pin the auto-scroll contract (AAP 0.7.5). jsdom has no
+ * layout engine, so a browser-faithful double installs the viewport's scroll
+ * geometry: a fixed client height, a scrollHeight that grows with every
+ * rendered row and with content a commit has laid out, and a `scrollTop`
+ * setter that clamps the way a browser clamps `scrollTop = scrollHeight`. With
+ * that geometry the races a browser produces are reproducible: the drawer's own
+ * scroll event arriving after a newer commit grew the content keeps following
+ * on, while the operator scrolling up stops it, reveals "Jump to latest" and
+ * clicking that button returns to the newest line and resumes following.
+ *
  * Determinism (AAP 0.14.2): the ticket mint and the socket are the hand-written
  * doubles in `src/test/render.tsx`, nothing reaches the network, no timer is
  * used, and every case builds its own query cache and socket registry.
@@ -43,7 +53,7 @@ import type { Mock } from 'vitest';
 
 import { Button } from '../../components/ui/Button';
 import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
-import { zIndex } from '../../theme';
+import { spacePx, zIndex } from '../../theme';
 import type { FakeWebSocket, FetchStub, WebSocketFakeRegistry } from '../../test/render';
 import {
   ContainerLogDrawer,
@@ -227,6 +237,100 @@ function sentFrames(socket: FakeWebSocket): OutboundFrame[] {
 /** The rows the log viewport currently holds. */
 function renderedRows(): number {
   return screen.getByRole('log').children.length;
+}
+
+/* ============================================================================
+ * Layout double for the scroll viewport
+ * ========================================================================== */
+
+/**
+ * Height of one rendered log row in the layout double. jsdom lays nothing out,
+ * so the double picks one constant row height and every geometry claim a follow
+ * case makes is against this and `VIEWPORT_CLIENT_HEIGHT`.
+ */
+const ROW_HEIGHT_PX = 21;
+
+/** The viewport's height ceiling, mirroring `LOG_VIEWPORT_MAX_BLOCK` (spacePx[8] * 6). */
+const VIEWPORT_CLIENT_HEIGHT = spacePx[8] * 6;
+
+/**
+ * The browser-faithful scroll geometry a follow case installs on the
+ * `role="log"` viewport.
+ *
+ * jsdom has no layout engine: the region reports a `scrollHeight` of 0 and a
+ * `scrollTop` that never clamps, so the follow effect's `scrollTop =
+ * scrollHeight` moves nothing and no distance from the bottom is observable.
+ * The double installs own configurable properties on the element — the shape
+ * `LogViewer.test.tsx` uses — that behave the way a browser's do:
+ *
+ * - `clientHeight` is the viewport's height ceiling, `LOG_VIEWPORT_MAX_BLOCK`.
+ * - `scrollHeight` is one row per rendered line plus `laidOut` pixels: content
+ *   a commit has grown that the drawer has not scrolled for yet. That is the
+ *   state a browser reaches when new lines commit before the pending `scroll`
+ *   event from the drawer's own `scrollTop` write is handled.
+ * - the `scrollTop` setter clamps a write into `[0, scrollHeight -
+ *   clientHeight]`, as a browser clamps `scrollTop = scrollHeight`.
+ */
+interface LogViewportGeometry {
+  /** Grow the laid-out content by `px` without scrolling, as a commit does. */
+  grow(px: number): void;
+  /** The bottom `scrollTop` a `scrollTop = scrollHeight` write clamps to. */
+  bottom(): number;
+  /** The viewport's current `scrollHeight`. */
+  scrollHeight(): number;
+}
+
+/** Install the layout double on `viewport`, starting with no extra laid-out content. */
+function installLayout(viewport: HTMLElement): LogViewportGeometry {
+  let laidOut = 0;
+  let scrollTop = 0;
+  const scrollHeight = (): number => viewport.children.length * ROW_HEIGHT_PX + laidOut;
+  const bottom = (): number => Math.max(0, scrollHeight() - VIEWPORT_CLIENT_HEIGHT);
+
+  Object.defineProperty(viewport, 'clientHeight', {
+    configurable: true,
+    get: (): number => VIEWPORT_CLIENT_HEIGHT,
+  });
+  Object.defineProperty(viewport, 'scrollHeight', {
+    configurable: true,
+    get: scrollHeight,
+  });
+  Object.defineProperty(viewport, 'scrollTop', {
+    configurable: true,
+    get: (): number => scrollTop,
+    set: (value: number): void => {
+      scrollTop = Math.min(Math.max(0, value), bottom());
+    },
+  });
+
+  return {
+    grow: (px: number): void => {
+      laidOut += px;
+    },
+    bottom,
+    scrollHeight,
+  };
+}
+
+/** The mounted drawer with the viewport's layout double installed and measured. */
+interface MountedDrawerWithLayout {
+  socket: FakeWebSocket;
+  viewport: HTMLElement;
+  layout: LogViewportGeometry;
+}
+
+/**
+ * Mount the drawer open, deliver one line so the `role="log"` region exists,
+ * and install the layout double on it. The first row lands before the double is
+ * installed, when jsdom reports no geometry to scroll; every line a case
+ * delivers from here on is measured the way a browser measures it.
+ */
+async function mountDrawerWithLayout(): Promise<MountedDrawerWithLayout> {
+  const { socket } = await mountOpenDrawer();
+  deliverBatch(socket, [{ type: 'log', line: 'line 0' }]);
+  const viewport = screen.getByRole('log');
+  const layout = installLayout(viewport);
+  return { socket, viewport, layout };
 }
 
 /* ============================================================================
@@ -555,5 +659,82 @@ describe('container log dialog presentation (plan 0.6.2, 0.6.5)', () => {
     await waitFor(() => {
       expect(opener).toHaveFocus();
     });
+  });
+});
+
+/* ============================================================================
+ * Auto-follow and Jump to latest (plan 0.7.5)
+ * ========================================================================== */
+
+describe('container log drawer auto-follow (plan 0.7.5)', () => {
+  it('keeps following when the content grows before the drawer’s own scroll event is handled', async () => {
+    const { socket, viewport, layout } = await mountDrawerWithLayout();
+
+    // A burst commits and the follow effect writes the viewport to its newest
+    // line; the `scroll` event the browser raises for that write is still
+    // pending.
+    deliverBatch(socket, logBurst(40));
+    const written = layout.bottom();
+    expect(viewport.scrollTop).toBe(written);
+
+    // New lines are laid out before that pending event is handled, so the event
+    // measures against a `scrollHeight` the drawer's write never saw: the race
+    // the finding reports. The distance from the bottom is far above the
+    // drawer's follow slack.
+    layout.grow(ROW_HEIGHT_PX * 60);
+    expect(layout.scrollHeight() - viewport.scrollTop - VIEWPORT_CLIENT_HEIGHT).toBeGreaterThan(
+      spacePx[2],
+    );
+
+    fireEvent.scroll(viewport);
+
+    // The drawer's own scroll must not have ended auto-follow.
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).not.toBeInTheDocument();
+
+    // Following survived: the next commit moves the viewport to the new bottom.
+    deliverBatch(socket, [{ type: 'log', line: 'after the growth' }]);
+    expect(viewport.scrollTop).toBe(layout.bottom());
+    expect(viewport.scrollTop).toBeGreaterThan(written);
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).not.toBeInTheDocument();
+  });
+
+  it('stops following when the operator scrolls up and resumes on Jump to latest', async () => {
+    const { socket, viewport, layout } = await mountDrawerWithLayout();
+
+    deliverBatch(socket, logBurst(40));
+    const bottom = layout.bottom();
+    expect(viewport.scrollTop).toBe(bottom);
+    // The drawer's own scroll event settles with the viewport at the bottom.
+    fireEvent.scroll(viewport);
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).not.toBeInTheDocument();
+
+    // The operator scrolls up: following stops and the way back is offered.
+    viewport.scrollTop = 100;
+    fireEvent.scroll(viewport);
+    expect(screen.getByRole('button', { name: 'Jump to latest' })).toBeInTheDocument();
+
+    // A commit while the operator is reading above the end leaves the viewport
+    // where the operator put it.
+    deliverBatch(socket, [{ type: 'log', line: 'while reading back' }]);
+    expect(viewport.scrollTop).toBe(100);
+
+    // Jump to latest returns to the newest line and hides the button.
+    fireEvent.click(screen.getByRole('button', { name: 'Jump to latest' }));
+    expect(viewport.scrollTop).toBe(layout.bottom());
+    expect(viewport.scrollTop).toBeGreaterThan(100);
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).not.toBeInTheDocument();
+
+    // The jump's own scroll event is still pending when the next commit grows
+    // the content; handling it late must leave following on.
+    layout.grow(ROW_HEIGHT_PX * 5);
+    fireEvent.scroll(viewport);
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).not.toBeInTheDocument();
+
+    // Following resumed: a later commit moves the viewport to the new bottom.
+    deliverBatch(socket, [{ type: 'log', line: 'after the jump' }]);
+    expect(viewport.scrollTop).toBe(layout.bottom());
+    fireEvent.scroll(viewport);
+    expect(viewport.scrollTop).toBe(layout.bottom());
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).not.toBeInTheDocument();
   });
 });

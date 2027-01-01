@@ -23,6 +23,10 @@
  *   minimum width and lets its headers wrap; below `WIDE_LAYOUT_MIN_WIDTH` the
  *   queue becomes Alert + Actions with every fact stacked in one cell, and the
  *   History view's actionless queue becomes the single Alert column.
+ * - **The Window filter names the window the query runs under**: `All time`
+ *   while the filters carry no `from`/`to` — what `GET /api/v1/alerts` lists
+ *   every retained instance for — the range whose span the filters' window
+ *   equals when one is applied, and choosing `All time` drops both bounds.
  * - **The empty sentence is the caller's when it passes one** (F42 support).
  *
  * Determinism (AAP 0.14.2): the clock is a fixed `now` prop, the observer is a
@@ -30,9 +34,10 @@
  * router through `test/render.tsx` — no case reads the wall clock or depends on
  * another's order.
  */
-import { act, screen, within } from '@testing-library/react';
+import { act, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { AlertFilters } from '../../api/queries';
 import type {
   AlertContextRule,
   AlertInstance,
@@ -567,6 +572,73 @@ describe('AlertTable: the compact layout', () => {
     const until = table.getByText(/^silenced until /u);
     expect(until).toHaveAttribute('datetime', '2099-01-01T00:00:00Z');
     expect(until).toHaveAttribute('title', 'planned maintenance');
+  });
+});
+
+/* ============================================================================
+ * Window filter
+ * ========================================================================== */
+
+/** Milliseconds in an hour, so a case states the span a range produces. */
+const MS_PER_HOUR = 3_600_000;
+
+/** The Window control's select, found by the label above it. */
+function windowSelect(): HTMLSelectElement {
+  return screen.getByLabelText<HTMLSelectElement>('Window');
+}
+
+describe('AlertTable: the WINDOW filter', () => {
+  it('reads All time while the filters carry no window', () => {
+    renderTable({ filters: {} });
+
+    // `GET /api/v1/alerts` applies no window when neither bound is supplied, so
+    // the control must not name a range the request is not running under.
+    expect(windowSelect()).toHaveDisplayValue('All time');
+    expect(windowSelect()).toHaveValue('all');
+  });
+
+  it('reads back the range whose span the applied window equals', () => {
+    renderTable({
+      filters: {
+        from: new Date(NOW - 6 * MS_PER_HOUR).toISOString(),
+        to: new Date(NOW).toISOString(),
+      },
+    });
+
+    expect(windowSelect()).toHaveDisplayValue('Last 6 hours');
+    expect(windowSelect()).toHaveValue('6h');
+  });
+
+  it('asks for a window spanning the range chosen', () => {
+    const onFiltersChange = vi.fn<(next: AlertFilters) => void>();
+    renderTable({ filters: {}, onFiltersChange });
+
+    fireEvent.change(windowSelect(), { target: { value: '24h' } });
+
+    expect(onFiltersChange).toHaveBeenCalledTimes(1);
+    const next = onFiltersChange.mock.calls[0]?.[0];
+    if (next === undefined) {
+      throw new Error('The window control reported no filters');
+    }
+    expect(Date.parse(next.to ?? '') - Date.parse(next.from ?? '')).toBe(24 * MS_PER_HOUR);
+    expect(next.to).toBe(new Date(NOW).toISOString());
+  });
+
+  it('drops both bounds when All time is chosen, keeping the other filters', () => {
+    const onFiltersChange = vi.fn<(next: AlertFilters) => void>();
+    renderTable({
+      filters: {
+        state: 'firing',
+        from: new Date(NOW - 6 * MS_PER_HOUR).toISOString(),
+        to: new Date(NOW).toISOString(),
+      },
+      onFiltersChange,
+    });
+
+    fireEvent.change(windowSelect(), { target: { value: 'all' } });
+
+    expect(onFiltersChange).toHaveBeenCalledTimes(1);
+    expect(onFiltersChange).toHaveBeenCalledWith({ state: 'firing' });
   });
 });
 

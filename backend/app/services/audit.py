@@ -109,7 +109,11 @@ _MASKED_VALUE: Final[str] = "***"
 _ELLIPSIS: Final[str] = "…"
 
 # Page bounds of :func:`list_actions`. An unbounded page would let one request
-# pull the whole 180-day trail, and a zero or negative limit has no meaning.
+# pull the whole 180-day trail, and a zero or negative limit has no meaning. A
+# page size outside this window is refused rather than resized to the nearest
+# bound, the rule ``GET /api/v1/logs`` applies at its ``limit`` query parameter:
+# a caller that asked for 1,000 rows must not be handed 500 as if it had asked
+# for them.
 _MIN_LIMIT: Final[int] = 1
 _MAX_LIMIT: Final[int] = 500
 
@@ -121,6 +125,8 @@ _RESULT_RULE: Final[str] = "result must be one of 'ok', 'error' or 'denied'"
 _ACTOR_RULE: Final[str] = "actor must be a user id, a flushed User row or None"
 _HOST_RULE: Final[str] = "host must be a host id or a Host row with an identifier"
 _MAX_LENGTH_RULE: Final[str] = "max_length must be at least 1"
+_LIMIT_RULE: Final[str] = "limit must be an integer"
+_LIMIT_RANGE_RULE: Final[str] = "limit must be between 1 and 500"
 
 
 def _fail(code: ErrorCode, message: str, details: dict[str, Any] | None = None) -> NoReturn:
@@ -386,6 +392,24 @@ async def record_denied(
     )
 
 
+def _bounded_limit(limit: int) -> int:
+    """Return ``limit`` when it is a page size inside the accepted bounds, else refuse it.
+
+    :data:`_MIN_LIMIT`-:data:`_MAX_LIMIT` is the page window :func:`list_actions` accepts,
+    and a value outside it is refused with ``validation_error`` rather than resized to the
+    nearest bound: a caller that asked for 1,000 rows must not be handed 500 as though it
+    had asked for them. ``bool`` is an ``int`` in Python, so ``True`` is refused as the type
+    error it is. This is the rule ``GET /api/v1/logs`` applies at its declared ``limit``
+    query parameter; ``GET /api/v1/host-actions`` publishes no limit, so this is the check
+    a direct caller meets.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        _fail(ErrorCode.validation_error, _LIMIT_RULE)
+    if not _MIN_LIMIT <= limit <= _MAX_LIMIT:
+        _fail(ErrorCode.validation_error, _LIMIT_RANGE_RULE)
+    return limit
+
+
 async def list_actions(
     session: AsyncSession,
     *,
@@ -411,7 +435,10 @@ async def list_actions(
     never an error — and the router rejects an inverted window with
     ``invalid_range`` before it gets here.
 
-    ``limit`` is clamped to the range 1-500. ``cursor`` is the opaque value the previous
+    ``limit`` must be an integer in the range 1-500 (:data:`_MIN_LIMIT`-:data:`_MAX_LIMIT`):
+    a non-integer or out-of-range page size is refused with ``validation_error`` rather
+    than silently resized to the nearest bound, the rule ``GET /api/v1/logs`` applies at
+    its declared ``limit`` query parameter. ``cursor`` is the opaque value the previous
     page returned; :func:`app.security.allowlist.validate_cursor` decodes it
     (raising ``invalid_cursor`` for anything this API did not issue) and the
     page predicate is the row comparison ``(started_at, id) < (ts, id)``, which
@@ -423,7 +450,7 @@ async def list_actions(
     the only read contract: it exposes ``args_summary`` and ``args_digest`` and
     has no field that could carry the raw arguments.
     """
-    page_size = max(_MIN_LIMIT, min(_MAX_LIMIT, int(limit)))
+    page_size = _bounded_limit(limit)
     # Outer joins: ``hosts`` and ``users`` are both reachable from every row
     # (the host by cascade, the user by SET NULL), and a row whose join found
     # nothing should still render rather than vanish from the trail.

@@ -19,8 +19,9 @@ provides:
   and never opens a session — storing the digest, the summary, the redacted error text and the
   caller's duration, and logging identifiers only;
 * ``list_actions`` builds one statement over the outer-joined ``hosts`` and ``users`` tables
-  with a half-open ``[start, stop)`` window, a clamped page size and the keyset cursor on
-  ``(started_at, id)``, and projects every row through the read contract.
+  with a half-open ``[start, stop)`` window, a page size it refuses rather than clamps and
+  the keyset cursor on ``(started_at, id)``, and projects every row through the read
+  contract.
 
 The session is a fake that records the rows and statements it is given: the persistence itself
 belongs to the integration suite, which owns a real PostgreSQL instance.
@@ -822,21 +823,40 @@ async def test_list_actions_applies_every_filter_it_is_given() -> None:
 @pytest.mark.parametrize(
     ("limit", "expected"),
     [
-        pytest.param(0, 1, id="below-minimum"),
-        pytest.param(-10, 1, id="negative"),
         pytest.param(1, 1, id="at-minimum"),
         pytest.param(200, 200, id="default"),
         pytest.param(500, 500, id="at-maximum"),
-        pytest.param(501, 500, id="above-maximum"),
-        pytest.param(100_000, 500, id="far-above-maximum"),
     ],
 )
-async def test_list_actions_clamps_the_page_size(limit: int, expected: int) -> None:
+async def test_list_actions_uses_a_page_size_inside_its_bound(limit: int, expected: int) -> None:
     session = _FakeSession()
 
     await list_actions(session, limit=limit)
 
     assert _literal_sql(session).endswith(f"LIMIT {expected}")
+
+
+@pytest.mark.parametrize(
+    ("limit", "message"),
+    [
+        pytest.param(0, "limit must be between 1 and 500", id="below-minimum"),
+        pytest.param(-10, "limit must be between 1 and 500", id="negative"),
+        pytest.param(501, "limit must be between 1 and 500", id="above-maximum"),
+        pytest.param(100_000, "limit must be between 1 and 500", id="far-above-maximum"),
+        pytest.param(True, "limit must be an integer", id="bool"),
+        pytest.param("10", "limit must be an integer", id="non-integer"),
+    ],
+)
+async def test_list_actions_refuses_a_page_size_outside_its_bound(limit: Any, message: str) -> None:
+    """The page bound is a refusal: an out-of-range size is never silently resized."""
+    session = _FakeSession()
+
+    with pytest.raises(AppError) as excinfo:
+        await list_actions(session, limit=limit)
+
+    assert excinfo.value.code is ErrorCode.validation_error
+    assert excinfo.value.message == message
+    assert session.statements == []
 
 
 async def test_list_actions_returns_a_cursor_only_for_a_full_page() -> None:

@@ -24,7 +24,7 @@ production code, and the table is the one the shipped migrations build.
 The second layer exercises ``app.services.audit`` against the same PostgreSQL instance: the
 digest and the summary it stores, the redaction of an error text, the duration floor, the
 fact that ``record`` flushes without committing, the join for display names, the ordering,
-the half-open window, the opaque cursor paging, the page-size clamp and the refusal of a
+the half-open window, the opaque cursor paging, the page-size refusal and the refusal of a
 naive bound. Those are the properties the HTTP contract rests on, and a fake session could
 not show that a row is gone after ``session.rollback()`` when the caller did not commit.
 
@@ -531,8 +531,8 @@ async def _seed_rows(
 ) -> list[int]:
     """Bulk-insert ``count`` audit rows one second apart and return their ids, oldest first.
 
-    The page-bound and clamp cases need hundreds of rows; they are the fixture of those
-    cases rather than their subject, which is ``audit.list_actions``.
+    The page-bound cases need hundreds of rows; they are the fixture of those cases rather
+    than their subject, which is ``audit.list_actions``.
     """
     payload = [
         {
@@ -939,11 +939,8 @@ async def test_list_actions_refuses_a_cursor_it_did_not_issue(
     assert caught.value.code is ErrorCode.invalid_cursor
 
 
-@pytest.mark.parametrize(
-    ("limit", "expected"),
-    [(1, 1), (0, 1), (-7, 1), (500, 500), (501, 500), (10_000, 500)],
-)
-async def test_list_actions_clamps_the_page_size_between_one_and_five_hundred(
+@pytest.mark.parametrize(("limit", "expected"), [(1, 1), (500, 500)])
+async def test_list_actions_answers_a_page_size_inside_the_published_bound(
     db_session: AsyncSession,
     make_host: Callable[..., Any],
     make_user: Callable[..., Any],
@@ -951,8 +948,8 @@ async def test_list_actions_clamps_the_page_size_between_one_and_five_hundred(
     limit: int,
     expected: int,
 ) -> None:
-    """Plan 0.7.2's page bound: a zero, negative or oversized limit cannot escape the clamp."""
-    host, _token = await make_host(name="audit-clamp")
+    """A page size inside plan 0.7.2's bound is honoured: it is the number of rows answered."""
+    host, _token = await make_host(name="audit-page")
     actor = await make_user("operator")
     await _seed_rows(db_session, host, actor, 502, base=now)
 
@@ -960,6 +957,18 @@ async def test_list_actions_clamps_the_page_size_between_one_and_five_hundred(
 
     assert len(items) == expected
     assert next_cursor is not None
+
+
+@pytest.mark.parametrize("limit", [0, -7, 501, 10_000])
+async def test_list_actions_refuses_a_page_size_outside_the_published_bound(
+    db_session: AsyncSession, limit: int
+) -> None:
+    """Plan 0.7.2's page bound is a refusal: an out-of-range limit is never resized."""
+    with pytest.raises(AppError) as caught:
+        await audit.list_actions(db_session, limit=limit)
+
+    assert caught.value.code is ErrorCode.validation_error
+    assert caught.value.message == "limit must be between 1 and 500"
 
 
 @pytest.mark.parametrize("parameter", ["start", "stop"])

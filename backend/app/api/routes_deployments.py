@@ -90,7 +90,10 @@ a look-back is ``422 invalid_range`` naming the parameter and never echoing the 
 text, and a window that ends before it starts is refused the same way. ``status`` is held
 to the three lifecycle values before the service is called, so a typo answers ``422``
 rather than an empty page that reads like "no deployments". No ``limit`` is passed: the
-service's own page bound applies.
+service's own default page bound (100 rows) applies, because plan 0.7.3 publishes no
+``limit`` for this read, and that bound is a refusal rather than a clamp — a page size
+outside 1-500 is ``validation_error`` at the service, the rule ``GET /api/v1/logs``
+applies at its declared ``limit`` query parameter.
 
 Errors
 ------
@@ -519,11 +522,13 @@ async def list_deployments(
 
     The page itself is ``app.services.deployments.list_deployments``: ordering
     (``started_at DESC, id DESC``), the row bound and the inclusive window on
-    ``started_at`` are that function's, and this handler passes no ``limit`` so its default
-    applies. A blank filter value is read as absent, ``from`` as an ISO-8601 instant or a
-    relative look-back such as ``-1h``, ``to`` as an ISO-8601 instant, and a window that
-    ends before it starts or a status outside the lifecycle vocabulary is refused ``422``
-    rather than answered with an empty page.
+    ``started_at`` are that function's, and this handler passes no ``limit`` — the contract
+    publishes none — so its 100-row default applies. That bound is a refusal rather than a
+    clamp: the service answers a page size outside 1-500 with ``validation_error``. A blank
+    filter value is read as absent, ``from`` as an ISO-8601 instant or a relative look-back
+    such as ``-1h``, ``to`` as an ISO-8601 instant, and a window that ends before it starts
+    or a status outside the lifecycle vocabulary is refused ``422`` rather than answered
+    with an empty page.
     """
     lower = _parse_lower_bound(from_)
     upper = _parse_moment(to, "to")

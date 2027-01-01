@@ -710,7 +710,10 @@ async def test_host_ids_selection_is_capped_at_the_route_declaration(
     ``validation_error`` envelope before the handler runs. A selection of exactly the
     ceiling passes that bound and reaches the host lookup, where these unknown ids are
     ``not_found`` 404: the request never answers a 422 or the 500 an unbounded list would
-    drive past the driver's per-statement parameter ceiling.
+    drive past the driver's per-statement parameter ceiling. That refusal stays a bounded
+    error body — ``details["host_ids"]`` echoes at most
+    ``sla.MAX_ECHOED_UNKNOWN_HOST_IDS`` sorted ids with ``details["unknown_count"]``
+    carrying the full count — rather than echoing all 500 identifiers back.
     """
     over = await client.get(
         "/api/v1/reports/sla",
@@ -737,7 +740,11 @@ async def test_host_ids_selection_is_capped_at_the_route_declaration(
 
     assert at_ceiling.status_code not in (422, 500)
     assert at_ceiling.status_code == 404
-    assert at_ceiling.json()["error"]["code"] == "not_found"
+    error = at_ceiling.json()["error"]
+    assert error["code"] == "not_found"
+    assert len(error["details"]["host_ids"]) == sla.MAX_ECHOED_UNKNOWN_HOST_IDS
+    assert error["details"]["unknown_count"] == sla.MAX_SELECTED_HOSTS
+    assert len(at_ceiling.content) < 1024
 
 
 async def test_inverted_window_is_invalid_range(

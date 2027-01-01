@@ -16,7 +16,9 @@ What the suite pins:
   without echoing the rejected text; a selection naming more than ``MAX_SELECTED_HOSTS``
   (500) distinct hosts after duplicates collapse is ``validation_error`` 422 with
   ``details={"max_selected_hosts": 500}``; a well-formed id that names no host is
-  ``not_found`` 404 listing the unknown ids sorted.
+  ``not_found`` 404 whose ``details["host_ids"]`` echoes the unknown ids sorted, at most
+  ``MAX_ECHOED_UNKNOWN_HOST_IDS`` (10) of them with ``details["unknown_count"]`` when more
+  were unknown; and the timeline applies the whole validation to its own selection too.
 * **Per-host arithmetic.** An ``up`` interval is clipped to the window and to the host's
   ``registered_at``, an interval still open counts to the window end, an interval wholly
   outside the window contributes nothing, downtime is the window minus availability and a
@@ -534,6 +536,39 @@ async def test_one_unknown_host_id_is_not_found_in_the_singular(store: _FakeStor
 
 
 @pytest.mark.parametrize(
+    "unknown_count",
+    [sla.MAX_SELECTED_HOSTS, sla.MAX_ECHOED_UNKNOWN_HOST_IDS, 1],
+    ids=["at-the-selection-ceiling", "exactly-the-echo-bound", "one-unknown-id"],
+)
+async def test_unknown_host_ids_echo_is_bounded(store: _FakeStore, unknown_count: int) -> None:
+    """The 404 refusal echoes at most ``MAX_ECHOED_UNKNOWN_HOST_IDS`` sorted ids.
+
+    A selection naming 500 unknown hosts used to echo all 500 ids — roughly 13 KB of
+    caller-supplied identifiers for one request. ``details["host_ids"]`` now carries the
+    first ``MAX_ECHOED_UNKNOWN_HOST_IDS`` (10) of them sorted and
+    ``details["unknown_count"]`` says how many were unknown in all; a selection within the
+    bound keeps exactly ``{"host_ids": [...]}`` with no count key, and one unknown id is
+    unchanged — the singular message with its single id.
+    """
+    selection = [_unknown_ulid(index) for index in range(unknown_count)]
+    session = _FakeSession(_Data(hosts=[(HOST_A, "web-1", ENROLLED)]))
+
+    with pytest.raises(AppError) as raised:
+        await sla.report(session, start=START, stop=STOP, host_ids=selection)
+
+    error = _error(raised)
+    assert error.code is ErrorCode.not_found
+    assert error.status_code == 404
+    assert error.message == (
+        "no host has that id" if unknown_count == 1 else "no host has those ids"
+    )
+    expected: dict[str, object] = {"host_ids": sorted(selection)[: sla.MAX_ECHOED_UNKNOWN_HOST_IDS]}
+    if unknown_count > sla.MAX_ECHOED_UNKNOWN_HOST_IDS:
+        expected["unknown_count"] = unknown_count
+    assert error.details == expected
+
+
+@pytest.mark.parametrize(
     ("selection", "expected_code"),
     [
         pytest.param(
@@ -584,6 +619,89 @@ async def test_host_selection_is_capped_after_duplicates_collapse(
     else:
         assert error.status_code == 404
         assert session.statements != []
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    ["not-a-ulid!", HOST_A.lower(), "I" * 26, ""],
+    ids=["punctuation", "lowercase", "excluded-letter", "blank"],
+)
+async def test_timeline_refuses_a_malformed_host_id_without_echoing_it(
+    store: _FakeStore, rejected: str
+) -> None:
+    """``sla.timeline`` validates its selection as the report does, before any query.
+
+    The timeline builds its own host statement rather than going through
+    :func:`_selected_hosts`, so the selection is passed through
+    :func:`_validated_host_ids` first: a malformed entry is refused ``invalid_host_id`` 422
+    with the fixed message and the rejected text never echoed, and no statement is issued.
+    """
+    session = _FakeSession(_Data(hosts=[(HOST_A, "web-1", ENROLLED)]))
+
+    with pytest.raises(AppError) as raised:
+        await sla.timeline(session, start=START, stop=STOP, host_ids=[HOST_A, rejected])
+
+    error = _error(raised)
+    assert error.code is ErrorCode.invalid_host_id
+    assert error.status_code == 422
+    assert error.message == "host_ids must be 26-character uppercase ULIDs"
+    if rejected:
+        assert rejected not in error.message
+        assert rejected not in str(error.details)
+    assert session.statements == []
+
+
+@pytest.mark.parametrize(
+    ("selection", "refused"),
+    [
+        pytest.param(
+            [_unknown_ulid(index) for index in range(sla.MAX_SELECTED_HOSTS + 1)],
+            True,
+            id="one-over-the-ceiling",
+        ),
+        pytest.param(
+            [UNKNOWN_A] * (sla.MAX_SELECTED_HOSTS + 1),
+            False,
+            id="duplicates-collapse-before-the-cap",
+        ),
+        pytest.param(
+            [_unknown_ulid(index) for index in range(sla.MAX_SELECTED_HOSTS)],
+            False,
+            id="exactly-at-the-ceiling",
+        ),
+    ],
+)
+async def test_timeline_host_selection_is_capped_after_duplicates_collapse(
+    store: _FakeStore, selection: list[str], refused: bool
+) -> None:
+    """``timeline`` refuses an over-wide selection before any statement, as the report does.
+
+    One id past ``MAX_SELECTED_HOSTS`` distinct hosts is ``validation_error`` 422 with
+    ``details={"max_selected_hosts": 500}`` and none of the ids echoed, with no statement
+    issued; more than ``MAX_SELECTED_HOSTS`` copies of one id collapse to one and pass the
+    cap, and exactly ``MAX_SELECTED_HOSTS`` distinct ids pass it too. Those unknown ids
+    then reach the lookup and answer ``[]``, which is the timeline's answer for a selection
+    that matches no host.
+    """
+    session = _FakeSession(_Data())
+
+    if refused:
+        with pytest.raises(AppError) as raised:
+            await sla.timeline(session, start=START, stop=STOP, host_ids=selection)
+
+        error = _error(raised)
+        assert error.code is ErrorCode.validation_error
+        assert error.status_code == 422
+        assert error.message == (
+            f"host_ids may name at most {sla.MAX_SELECTED_HOSTS} distinct hosts"
+        )
+        assert error.details == {"max_selected_hosts": sla.MAX_SELECTED_HOSTS}
+        assert not any(entry in error.message for entry in selection)
+        assert session.statements == []
+        return
+
+    assert await sla.timeline(session, start=START, stop=STOP, host_ids=selection) == []
+    assert session.statements != []
 
 
 # ------------------------------------------------------------------------ per-host maths
@@ -1243,6 +1361,28 @@ async def test_repeated_host_ids_collapse_to_one_row_and_one_query(store: _FakeS
 
     assert [row.host_id for row in result.per_host] == [HOST_A]
     assert len(store.queries) == 1
+
+
+async def test_timeline_collapses_repeated_host_ids_to_one_bind(store: _FakeStore) -> None:
+    """``timeline`` binds a repeated selection once and answers ``[]`` for unknown ids.
+
+    Duplicates collapse in :func:`_validated_host_ids` before the statement is built, so a
+    caller forwarding the same id twice drives one bind naming the host once, and a
+    well-formed selection naming no host answers ``[]`` rather than the report's
+    ``not_found``.
+    """
+    session = _StatementSession(_Data(hosts=[(HOST_A, "web-1", ENROLLED)]))
+
+    rows = await sla.timeline(session, start=START, stop=STOP, host_ids=[HOST_A, HOST_A])
+
+    assert rows == []
+    assert _literal_sql(session.issued[0]).count(HOST_A) == 1
+
+    unknown = await sla.timeline(
+        _FakeSession(_Data()), start=START, stop=STOP, host_ids=[UNKNOWN_A]
+    )
+
+    assert unknown == []
 
 
 # ----------------------------------------------------------------------------- timeline

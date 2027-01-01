@@ -1177,7 +1177,7 @@ describe('FleetOverviewPage — host row sparklines', () => {
         within(hostTable()).getByRole('img', { name: trendLabel('web-1') }),
       ).toBeInTheDocument();
       expect(
-        within(hostTable()).getByRole('group', { name: trendLabel('db-1') }),
+        within(hostTable()).getByRole('img', { name: `${trendLabel('db-1')} \u2014 no data` }),
       ).toHaveTextContent('no data');
     });
   });

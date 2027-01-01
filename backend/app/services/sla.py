@@ -93,16 +93,23 @@ the report truthful, and each one is the reason a line below exists.
 Selection and refusal
 ---------------------
 ``host_ids`` absent or empty selects every host, ordered by name then id so a report's
-rows do not move between calls. Each supplied entry is validated against the shared
-:data:`app.schemas.common.ULID` type before it reaches a query: a malformed id is
-``invalid_host_id`` (422) with the rejected text never echoed, and a well-formed id that
-names no host is ``not_found`` (404) listing the unknown ids in ``details`` — an operator
-asking about a deleted host is told so rather than shown a report over the remaining ones.
-Duplicates collapse before the selection is counted, and a selection naming more than
-:data:`MAX_SELECTED_HOSTS` (500) distinct hosts is ``validation_error`` (422) with
-``details={"max_selected_hosts": 500}`` and none of the ids echoed: an over-wide list is
-refused as the caller's mistake rather than allowed to fail the ``Host.id.in_`` bind as an
-``internal_error`` (500).
+rows do not move between calls. All three entry points — :func:`report`, :func:`incidents`
+and :func:`timeline` — pass the selection through :func:`_validated_host_ids` before any
+statement is issued, so every one of them validates each supplied entry against the shared
+:data:`app.schemas.common.ULID` type: a malformed id is ``invalid_host_id`` (422) with the
+rejected text never echoed. Duplicates collapse before the selection is counted, and a
+selection naming more than :data:`MAX_SELECTED_HOSTS` (500) distinct hosts is
+``validation_error`` (422) with ``details={"max_selected_hosts": 500}`` and none of the ids
+echoed: an over-wide list is refused as the caller's mistake rather than allowed to fail
+the ``Host.id.in_`` bind as an ``internal_error`` (500). A well-formed id that names no
+host is ``not_found`` (404) whose ``details["host_ids"]`` echoes at most
+:data:`MAX_ECHOED_UNKNOWN_HOST_IDS` (10) of them, sorted, with ``details["unknown_count"]``
+carrying how many in all were unknown when more were named — an operator asking about a
+deleted host is told so rather than shown a report over the remaining ones, while one
+refusal over a :data:`MAX_SELECTED_HOSTS`-wide selection stays a small error body rather
+than echoing every caller-supplied id. :func:`timeline` is the exception: it answers ``[]``
+for a selection that matches no host, because the incident endpoint reads an unknown filter
+as a quiet timeline rather than as a mistake.
 An unexpected ``host_status_events.status`` value is an invariant failure
 (``internal_error``, 500) rather than a guess: the table's CHECK admits only ``up`` and
 ``down``, and inventing availability for a row nobody can read would overstate uptime.
@@ -154,6 +161,7 @@ from app.services.uptime import MAX_WINDOW, status_transitions
 
 __all__ = [
     "INCIDENT_WINDOW_MAX",
+    "MAX_ECHOED_UNKNOWN_HOST_IDS",
     "MAX_INCIDENTS",
     "MAX_SELECTED_HOSTS",
     "availability_percent",
@@ -179,6 +187,12 @@ MAX_INCIDENTS: Final[int] = 1_000
 # refused as ``validation_error`` (422) instead of failing the ``Host.id.in_`` bind as an
 # ``internal_error`` (500).
 MAX_SELECTED_HOSTS: Final[int] = 500
+
+# The most unknown host ids one ``not_found`` refusal echoes back, sorted. The caller
+# already has its own selection, so a handful of ids names the mistake and
+# ``unknown_count`` says how many were unknown in all; without the bound a refusal over a
+# 500-id selection would echo every caller-supplied identifier back as a ~13 KB body.
+MAX_ECHOED_UNKNOWN_HOST_IDS: Final[int] = 10
 
 # The widest incident timeline window that can be answered completely: 180 days. The
 # timeline's three sources do not share one retention — failed deployments are retained 180
@@ -495,9 +509,15 @@ async def _selected_hosts(session: AsyncSession, host_ids: Sequence[str] | None)
 
     Ordering by ``Host.name ASC, Host.id ASC`` gives every report the same row order for
     the same selection, with the trailing id making it total. A well-formed id that names
-    no host is ``not_found`` at 404 listing the unknown ids in ``details``: the report
-    would otherwise silently cover fewer hosts than the operator asked about, which reads
-    as a healthy subset rather than a mistake.
+    no host is ``not_found`` at 404 whose ``details["host_ids"]`` echoes at most
+    :data:`MAX_ECHOED_UNKNOWN_HOST_IDS` of the unknown ids, sorted, with
+    ``details["unknown_count"]`` carrying how many in all were unknown when more than that
+    were named: the report would otherwise silently cover fewer hosts than the operator
+    asked about, which reads as a healthy subset rather than a mistake, and the bound keeps
+    one refusal over a :data:`MAX_SELECTED_HOSTS`-wide selection a small error body rather
+    than an echo of every id the caller sent. A list of unknown ids that fits within the
+    bound carries exactly ``{"host_ids": [...]}``, so the common typo's refusal is
+    unchanged.
     """
     statement = select(Host.id, Host.name, Host.registered_at).order_by(
         Host.name.asc(), Host.id.asc()
@@ -512,10 +532,13 @@ async def _selected_hosts(session: AsyncSession, host_ids: Sequence[str] | None)
         found = {host.host_id for host in selected}
         missing = sorted(set(host_ids) - found)
         if missing:
+            details: dict[str, object] = {"host_ids": missing[:MAX_ECHOED_UNKNOWN_HOST_IDS]}
+            if len(missing) > MAX_ECHOED_UNKNOWN_HOST_IDS:
+                details["unknown_count"] = len(missing)
             _fail(
                 ErrorCode.not_found,
                 "no host has that id" if len(missing) == 1 else "no host has those ids",
-                details={"host_ids": missing},
+                details=details,
                 status_code=_NOT_FOUND_STATUS,
             )
     return selected
@@ -1148,9 +1171,13 @@ async def timeline(
     ``GET /api/v1/incidents`` (which arrives with a single ``host_id`` filter and counts
     an id that matches no host as an empty answer) and :func:`incidents`, which is the
     same projection behind ``SlaReportResponse.incidents`` after its own validation and
-    unknown-host refusal. ``host_ids`` is taken as given — ``None`` is the whole fleet —
-    and a selection that matches no host answers ``[]`` rather than a refusal, which is
-    what the incident endpoint documents for an id nothing matches.
+    unknown-host refusal. ``host_ids`` is validated exactly as :func:`report` validates it,
+    before any statement is issued: absent or empty selects the whole fleet, a malformed
+    entry is ``invalid_host_id`` at 422 without echoing the rejected text, duplicates
+    collapse, and a selection naming more than :data:`MAX_SELECTED_HOSTS` distinct hosts
+    is ``validation_error`` at 422 with ``details={"max_selected_hosts": ...}``. A
+    well-formed selection that matches no host still answers ``[]`` rather than a refusal,
+    which is what the incident endpoint documents for an id nothing matches.
 
     The window is judged on the request as it arrived: a window wider than
     :data:`INCIDENT_WINDOW_MAX` (180 days) is refused ``invalid_range`` at 422 with
@@ -1163,11 +1190,12 @@ async def timeline(
     """
     _check_timeline_window(_as_utc(start), _as_utc(stop))
     begin, end = _resolve_window(start, stop, now)
+    selection = _validated_host_ids(host_ids)
     statement = select(Host.id, Host.name, Host.registered_at).order_by(
         Host.name.asc(), Host.id.asc()
     )
-    if host_ids is not None:
-        statement = statement.where(Host.id.in_(list(host_ids)))
+    if selection is not None:
+        statement = statement.where(Host.id.in_(selection))
     hosts = [
         _HostRef(host_id=host_id, name=name, registered_at=_as_utc(registered_at))
         for host_id, name, registered_at in (await session.execute(statement)).all()

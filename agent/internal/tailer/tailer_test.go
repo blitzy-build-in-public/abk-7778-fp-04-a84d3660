@@ -2650,6 +2650,138 @@ func TestGuardRefusalIsLoggedOncePerTransition(t *testing.T) {
 	}
 }
 
+// TestDirectorySourceIsRefusedWithAnErrorRecord covers a source whose path
+// names a directory: the allowed_roots guard accepts a path inside its roots
+// and says nothing about what sits there, so the guarded open's own type check
+// refuses it with errSourceInvalid. The first refusal is an error record
+// saying the source is not followable — not the guard's message, which names
+// the wrong cause — the repeats are debug records, and nothing is read,
+// shipped or persisted. A source that recovers and is refused again is a new
+// transition and reports it, which is what clearing the refusal flag on a
+// successful open is for.
+func TestDirectorySourceIsRefusedWithAnErrorRecord(t *testing.T) {
+	const errorMsg = "tailer: log source is not followable"
+	const debugMsg = "tailer: log source is still not followable"
+
+	logger := newRecordLogger()
+	h := newHarness(t, func(o *Options) {
+		o.Logger = logger.logger()
+		o.PollInterval = minPollInterval
+	})
+
+	dir := t.TempDir()
+	dirPath := filepath.Join(dir, "logs")
+	mkdirAll(t, dirPath)
+	// Created now, while the file this test is about to write holds its own
+	// inode, so renaming it over the source path later cannot reuse that inode
+	// and be taken for the same file.
+	replacement := filepath.Join(dir, "replacement")
+	mkdirAll(t, replacement)
+	src := Source{ID: testSourceID, Path: dirPath, AllowedRoots: []string{dir}}
+	f := h.tailer.newFollower(src)
+
+	for i := 0; i < 3; i++ {
+		err := h.tailer.poll(h.ctx, f)
+		if !errors.Is(err, errSourceInvalid) {
+			t.Fatalf("poll %d over a directory = %v, want an error matching errSourceInvalid", i+1, err)
+		}
+		h.tailer.logPollError(f, err)
+		if got := h.rec.count(); got != 0 {
+			t.Fatalf("poll %d over a directory shipped %d batches, want none", i+1, got)
+		}
+		if got := logger.count(slog.LevelError, errorMsg); got != 1 {
+			t.Fatalf("after %d polls over a directory the error record was logged %d times, want once per transition: %q",
+				i+1, got, logger.messages())
+		}
+	}
+	if got := logger.count(slog.LevelDebug, debugMsg); got != 2 {
+		t.Fatalf("the two repeat polls produced %d debug records, want 2: %q", got, logger.messages())
+	}
+	if got := logger.count(slog.LevelError, "allowed_roots guard"); got != 0 {
+		t.Fatalf("a directory source produced %d guard-refusal records, want 0: %q", got, logger.messages())
+	}
+	if got := len(h.tailer.Positions()); got != 0 {
+		t.Fatalf("a directory source stored %d positions, want 0", got)
+	}
+
+	// The operator replaces the directory with the file the source was meant
+	// to follow: the source opens — clearing the refusal transition — and its
+	// lines ship.
+	if err := os.Remove(dirPath); err != nil {
+		t.Fatalf("remove %s: %v", dirPath, err)
+	}
+	seeded := writeCorpusLines(t, src.Path, 1, 3)
+	h.deliver(f, len(seeded))
+	if got := h.rec.acceptedMessages(); !slices.Equal(got, seeded) {
+		t.Fatalf("delivered %v, want %v", got, seeded)
+	}
+
+	// A second refusal — the file replaced by a directory — is a new
+	// transition, so the error record is written again.
+	if err := os.Remove(src.Path); err != nil {
+		t.Fatalf("remove %s: %v", src.Path, err)
+	}
+	if err := os.Rename(replacement, src.Path); err != nil {
+		t.Fatalf("rename %s to %s: %v", replacement, src.Path, err)
+	}
+	err := h.tailer.poll(h.ctx, f)
+	if !errors.Is(err, errSourceInvalid) {
+		t.Fatalf("poll after the file became a directory = %v, want an error matching errSourceInvalid", err)
+	}
+	h.tailer.logPollError(f, err)
+	if got := logger.count(slog.LevelError, errorMsg); got != 2 {
+		t.Fatalf("after the second refusal the error record was logged %d times, want 2: %q", got, logger.messages())
+	}
+}
+
+// TestFollowOverADirectoryLogsAnErrorAndShipsNothing covers the same refusal
+// through Follow's own loop: the error record is written once per transition
+// rather than once per poll, the follower keeps polling without reading a
+// byte, no batch and no position is ever produced, and Follow returns nil when
+// its context is cancelled.
+func TestFollowOverADirectoryLogsAnErrorAndShipsNothing(t *testing.T) {
+	const errorMsg = "tailer: log source is not followable"
+
+	logger := newRecordLogger()
+	h := newHarness(t, func(o *Options) {
+		o.Logger = logger.logger()
+		o.PollInterval = minPollInterval
+	})
+
+	dir := t.TempDir()
+	dirPath := filepath.Join(dir, "logs")
+	mkdirAll(t, dirPath)
+	src := Source{ID: testSourceID, Path: dirPath, AllowedRoots: []string{dir}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- h.tailer.Follow(ctx, src) }()
+
+	logger.waitFor(t, errorMsg, waitLimit)
+	logger.waitFor(t, "still not followable", waitLimit)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Follow returned %v, want nil when the context is cancelled", err)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("Follow did not return after the context was cancelled")
+	}
+
+	if got := logger.count(slog.LevelError, errorMsg); got != 1 {
+		t.Fatalf("Follow over a directory logged %d error records, want 1: %q", got, logger.messages())
+	}
+	if got := h.rec.count(); got != 0 {
+		t.Fatalf("Follow over a directory shipped %d batches, want 0", got)
+	}
+	if got := len(h.tailer.Positions()); got != 0 {
+		t.Fatalf("Follow over a directory stored %d positions, want 0", got)
+	}
+}
+
 // TestSymlinkPlantedAfterValidationIsRefused covers the attack the per-open
 // check exists for (AAP §0.4.3): a path that was inside its allowed_roots when
 // the source was validated is replaced by a symlink pointing out of them. The
@@ -3173,6 +3305,108 @@ func TestOpenAllowedPathOpensWhatTheGuardAccepted(t *testing.T) {
 	}
 	if !errors.Is(err, errSourceNotAllowed) {
 		t.Fatalf("openAllowedPath for a symlink out of the root = %v, want errSourceNotAllowed", err)
+	}
+}
+
+// TestOpenAllowedPathRefusesNonRegularPaths covers the other half of the
+// guarded open: the guard proves where a path lands and says nothing about what
+// sits there, and Linux opens a directory read-only without complaint, so the
+// descriptor's own mode is what refuses it with errSourceInvalid — no
+// descriptor is returned and nothing is ever read. The FIFO case is the one
+// that would hold the follower's poll loop for good if the open lacked
+// O_NONBLOCK, which is why every open here runs on its own goroutine and the
+// test fails on the timeout instead of blocking the test binary.
+func TestOpenAllowedPathRefusesNonRegularPaths(t *testing.T) {
+	base := t.TempDir()
+	allowed := filepath.Join(base, "allowed")
+	mkdirAll(t, allowed)
+
+	dirPath := filepath.Join(allowed, "logs")
+	mkdirAll(t, dirPath)
+	linkToDir := filepath.Join(allowed, "logs-link")
+	if err := os.Symlink(dirPath, linkToDir); err != nil {
+		t.Fatalf("symlink %s: %v", linkToDir, err)
+	}
+	fifoPath := filepath.Join(allowed, "app.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo %s: %v", fifoPath, err)
+	}
+	// A unix socket cannot be opened at all, so it is refused from the path's
+	// own stat rather than from the descriptor: the case proves that refusal
+	// reaches the same class and message. The listener stays open for the test
+	// so the socket file keeps existing.
+	socketPath := filepath.Join(allowed, "app.sock")
+	socketListener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen on %s: %v", socketPath, err)
+	}
+	t.Cleanup(func() { _ = socketListener.Close() })
+
+	src := Source{ID: testSourceID, Path: filepath.Join(allowed, "app.log"), AllowedRoots: []string{allowed}}
+
+	cases := []struct {
+		name     string
+		path     string
+		wantType byte
+	}{
+		{"directory inside its root", dirPath, 'd'},
+		{"symlink inside its root resolving to a directory", linkToDir, 'd'},
+		{"FIFO inside its root", fifoPath, 'p'},
+		{"unix socket inside its root", socketPath, 'S'},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() {
+				file, err := openAllowedPath(src, tc.path)
+				if file != nil {
+					_ = file.Close()
+					done <- fmt.Errorf("openAllowedPath returned a descriptor for %s", tc.path)
+					return
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatalf("openAllowedPath(%s) = nil, want a refusal", tc.path)
+				}
+				if !errors.Is(err, errSourceInvalid) {
+					t.Fatalf("openAllowedPath(%s) = %v, want an error matching errSourceInvalid", tc.path, err)
+				}
+				if !strings.Contains(err.Error(), "is not a regular file") {
+					t.Fatalf("openAllowedPath(%s) error %q does not say the path is not a regular file", tc.path, err)
+				}
+				if want := "(mode " + string(tc.wantType); !strings.Contains(err.Error(), want) {
+					t.Fatalf("openAllowedPath(%s) error %q does not carry the mode %q", tc.path, err, want)
+				}
+			case <-time.After(waitLimit):
+				t.Fatalf("openAllowedPath(%s) did not return within %s: a non-regular path blocked the open", tc.path, waitLimit)
+			}
+		})
+	}
+}
+
+// TestReadSinceRefusesNonRegularPath covers the backfill side of the same
+// guarded open: a source whose path is a directory is refused with
+// errSourceInvalid and returns no lines, so the logs.read handler cannot read
+// a directory either.
+func TestReadSinceRefusesNonRegularPath(t *testing.T) {
+	h := newHarness(t, nil)
+	dir := t.TempDir()
+	dirPath := filepath.Join(dir, "logs")
+	mkdirAll(t, dirPath)
+
+	src := Source{ID: testSourceID, Path: dirPath, AllowedRoots: []string{dir}}
+	lines, err := h.tailer.ReadSince(context.Background(), src, 0, 10)
+	if lines != nil {
+		t.Fatalf("ReadSince over a directory returned %d lines, want none", len(lines))
+	}
+	if !errors.Is(err, errSourceInvalid) {
+		t.Fatalf("ReadSince over a directory = %v, want an error matching errSourceInvalid", err)
+	}
+	if !strings.Contains(err.Error(), "is not a regular file") {
+		t.Fatalf("ReadSince over a directory error %q does not say the path is not a regular file", err)
 	}
 }
 

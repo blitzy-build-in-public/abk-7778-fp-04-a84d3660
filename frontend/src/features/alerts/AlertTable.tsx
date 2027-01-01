@@ -92,12 +92,7 @@ import { Field, Select } from '../../components/ui/Field';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
-import {
-  DEFAULT_RANGE,
-  RANGE_OPTIONS,
-  rangeDurationMs,
-  rangeToWindow,
-} from '../../hooks/useMetricRange';
+import { RANGE_OPTIONS, rangeDurationMs, rangeToWindow } from '../../hooks/useMetricRange';
 import type { TimeRange } from '../../hooks/useMetricRange';
 import { useNow } from '../../hooks/useNow';
 import { colors, fonts, fontSizes, lineHeight, space, spacePx } from '../../theme';
@@ -151,12 +146,21 @@ const RESOLVED_INSTANT_PREFIX = 'resolved';
 const BREACH_COUNT_TITLE = 'consecutive breaching evaluations';
 
 /**
- * Value of the two "no filter" options, and the default wording of the state
+ * Value of the three "no filter" options, and the default wording of the state
  * one; a view that shows fewer states names its own through `stateScope`.
  */
 const ANY_VALUE = 'all';
 const ANY_STATE_LABEL = 'All states';
 const ANY_HOST_LABEL = 'All hosts';
+
+/**
+ * Label of the Window filter's no-window option. `GET /api/v1/alerts` applies
+ * no window when neither `from` nor `to` is supplied (plan 0.7.3), so the
+ * filters the page mounts with — and the filters this option puts back — list
+ * every retained instance, and the control says so rather than naming a range
+ * nobody chose.
+ */
+const ANY_WINDOW_LABEL = 'All time';
 
 /** The three filter labels written above their selects. */
 const STATE_FILTER_LABEL = 'State';
@@ -902,13 +906,18 @@ function ageMomentOf(instance: AlertInstance, now: number): AgeMoment {
  * ========================================================================== */
 
 /**
- * The `TimeRange` a `from`/`to` window corresponds to, or `null`.
+ * The `TimeRange` a `from`/`to` window corresponds to, or `null` when the
+ * filters carry no window this control names.
  *
  * The page owns the window in `AlertFilters`, so the range picker reads the
  * window it finds rather than keeping a second opinion: a span that matches one
- * of `RANGE_OPTIONS` is shown as that range. `rangeDurationMs` is the same
- * helper `rangeToWindow` measures with, so the label and the window cannot drift
- * apart (plan 0.6.4 gap 2 — one range implementation for every screen).
+ * of `RANGE_OPTIONS` is shown as that range, and no window at all is shown as
+ * the no-window option, because `GET /api/v1/alerts` applies no window when
+ * neither bound is supplied (plan 0.7.3). This control is the only writer of
+ * `from`/`to` and measures the span with `rangeToWindow`, the same helper
+ * `rangeDurationMs` is read for here, so a window it wrote always reads back as
+ * the range that wrote it and the label and the request cannot drift apart
+ * (plan 0.6.4 gap 2 — one range implementation for every screen).
  */
 function rangeFromWindow(filters: AlertFilters): TimeRange | null {
   const from = filters.from;
@@ -939,6 +948,19 @@ function toAlertState(value: string): AlertState | null {
 function withoutKey(filters: AlertFilters, key: 'state' | 'host_id'): AlertFilters {
   const next: AlertFilters = { ...filters };
   delete next[key];
+  return next;
+}
+
+/**
+ * The filters with the window dropped, leaving the object that was passed
+ * untouched. `All time` asks for no window at all, so both bounds go: the API
+ * takes a pair, and with neither supplied it applies no window and lists every
+ * retained instance (plan 0.7.3) — the filters the page mounts with.
+ */
+function withoutWindow(filters: AlertFilters): AlertFilters {
+  const next: AlertFilters = { ...filters };
+  delete next.from;
+  delete next.to;
   return next;
 }
 
@@ -1395,11 +1417,12 @@ function buildCompactColumns(
  * `onFiltersChange`; nothing here holds a copy of the rows, requests them,
  * subscribes to them or writes to one. The State filter's option set comes from
  * `stateScope`, so a view that keeps no resolved row offers no Resolved option;
- * the rows themselves arrive already scoped by the page. The only local state is
- * the range the operator last picked, which is used for the picker's label when
- * the filters themselves carry no window to read one from, and the width the
- * table's own box was last measured at, which decides between the full and the
- * compact layouts.
+ * the rows themselves arrive already scoped by the page. Every control reads
+ * its selection from `filters` — including the Window filter, whose options are
+ * `All time` (no `from`/`to` at all, what the page mounts with) and the five
+ * ranges — so a control can never name a window the query is not running under.
+ * The width the table's own box was last measured at, which decides between the
+ * full and the compact layouts, is the only local state.
  */
 export function AlertTable({
   rows,
@@ -1416,16 +1439,13 @@ export function AlertTable({
   stateScope,
 }: AlertTableProps): ReactElement {
   const { measureRef, wide } = useWideLayout();
-  const [chosenRange, setChosenRange] = useState<TimeRange>(() => {
-    return rangeFromWindow(filters) ?? DEFAULT_RANGE;
-  });
 
   // One instant per render: every row's age and every silence is measured
   // against the same moment, and a window the picker writes starts from it.
   // The shared 1 s clock redraws the ages between the screen's 30 s polls.
   const liveNow = useNow();
   const nowMs = now ?? liveNow;
-  const currentRange = rangeFromWindow(filters) ?? chosenRange;
+  const currentWindow = rangeFromWindow(filters) ?? ANY_VALUE;
   const errorMessage = error === null || error === '' ? null : error;
   const scope = stateScope ?? DEFAULT_STATE_SCOPE;
   const columns = wide ? buildWideColumns(nowMs, actions) : buildCompactColumns(nowMs, actions);
@@ -1439,11 +1459,14 @@ export function AlertTable({
   };
 
   const handleRangeChange = (event: ChangeEvent<HTMLSelectElement>): void => {
+    if (event.target.value === ANY_VALUE) {
+      onFiltersChange(withoutWindow(filters));
+      return;
+    }
     const option = RANGE_OPTIONS.find((candidate) => candidate.value === event.target.value);
     if (option === undefined) {
       return;
     }
-    setChosenRange(option.value);
     // Only `from` and `to`: the server picks the resolution from the window, so
     // no `step`, `bucket` or `resolution` parameter is ever produced (plan 0.6.4).
     const { from, to } = rangeToWindow(option.value, nowMs);
@@ -1476,7 +1499,8 @@ export function AlertTable({
         </Field>
 
         <Field label={WINDOW_FILTER_LABEL}>
-          <Select value={currentRange} onChange={handleRangeChange}>
+          <Select value={currentWindow} onChange={handleRangeChange}>
+            <option value={ANY_VALUE}>{ANY_WINDOW_LABEL}</option>
             {RANGE_OPTIONS.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}

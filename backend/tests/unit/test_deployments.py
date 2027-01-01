@@ -1690,17 +1690,37 @@ async def test_list_deployments_reads_newest_first_with_the_filters_applied(
     assert "LIMIT " in sql
 
 
-async def test_list_deployments_bounds_its_limit(fake_session: _FakeSession) -> None:
+@pytest.mark.parametrize("limit", [1, 100, 500])
+async def test_list_deployments_keeps_a_limit_inside_its_page_bound(
+    fake_session: _FakeSession, limit: int
+) -> None:
     fake_session.deployment_rows = []
 
-    await deployments.list_deployments(fake_session)
+    assert await deployments.list_deployments(fake_session, limit=limit) == []
+    assert deployments._bounded_limit(limit) == limit
+    assert "LIMIT " in fake_session.statements[-1]
 
-    assert deployments._bounded_limit(0) == 1
-    assert deployments._bounded_limit(-5) == 1
-    assert deployments._bounded_limit(10_000) == 500
+
+@pytest.mark.parametrize(
+    ("limit", "message"),
+    [
+        pytest.param(0, "limit must be between 1 and 500", id="below-minimum"),
+        pytest.param(-5, "limit must be between 1 and 500", id="negative"),
+        pytest.param(501, "limit must be between 1 and 500", id="above-maximum"),
+        pytest.param(10_000, "limit must be between 1 and 500", id="far-above-maximum"),
+        pytest.param(True, "limit must be an integer", id="bool"),
+    ],
+)
+async def test_list_deployments_refuses_a_limit_outside_its_page_bound(
+    fake_session: _FakeSession, limit: Any, message: str
+) -> None:
+    """The page bound is a refusal: an out-of-range limit is never silently resized."""
     with pytest.raises(AppError) as refused:
-        deployments._bounded_limit(True)
+        await deployments.list_deployments(fake_session, limit=limit)
+
     assert refused.value.code is ErrorCode.validation_error
+    assert refused.value.message == message
+    assert fake_session.statements == []
 
 
 @pytest.mark.parametrize(
@@ -1708,6 +1728,7 @@ async def test_list_deployments_bounds_its_limit(fake_session: _FakeSession) -> 
     [
         ({"status": "stuck"}, ErrorCode.validation_error),
         ({"limit": True}, ErrorCode.validation_error),
+        ({"limit": 0}, ErrorCode.validation_error),
         ({"limit": "ten"}, ErrorCode.validation_error),
         ({"start": NOW, "stop": NOW.replace(year=2020)}, ErrorCode.invalid_range),
         ({"start": datetime(2026, 5, 4, 10, 15, 30)}, ErrorCode.validation_error),

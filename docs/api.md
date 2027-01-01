@@ -76,9 +76,12 @@ user or another resource closes it with `4403`.
 - **Host ids are ULIDs**: 26 uppercase Crockford base32 characters matching
   `^[0-9A-HJKMNP-TV-Z]{26}$`, time-ordered (48-bit millisecond timestamp then 80 random
   bits). `hosts.id` and every `host_id` in a payload use this spelling. A host id that is
-  not a ULID is refused `422 invalid_host_id` whether it arrives as a path parameter or in
-  the `host_ids` query selection, with a fixed message that never echoes the rejected
-  text; a well-formed id that names no host is `404 not_found`.
+  not a ULID is refused `422 invalid_host_id` whether it arrives as a path parameter, in
+  the `host_ids` query selection or as the `GET /api/v1/incidents` `host_id` filter, with
+  a fixed message that never echoes the rejected text; a well-formed id that names no host
+  is `404 not_found` where the read requires the named host to exist, while
+  `GET /api/v1/uptime` and `GET /api/v1/incidents` answer `200` with an empty result for a
+  well-formed id nothing matches.
 - **Timestamps are UTC**: ISO-8601 with an explicit offset (`UtcDatetime`). A naive value
   is rejected on input; any other offset is normalised to UTC, which is how instants are
   stored and emitted.
@@ -816,7 +819,13 @@ is retained for (`docs/operations.md`) — while `per_host` and `fleet` availabi
 `app.services.sla.MAX_SELECTED_HOSTS` holds, applied to the repeated query key at the
 route and to the selection after duplicates collapse — and a wider one is
 `422 validation_error` with `details: {"max_selected_hosts": 500}`, so an over-wide list
-is refused as a bad request rather than allowed to fail the host query.
+is refused as a bad request rather than allowed to fail the host query. A selection naming
+well-formed ids that match no host is `404 not_found`: its `details["host_ids"]` echoes at
+most `app.services.sla.MAX_ECHOED_UNKNOWN_HOST_IDS` (10) unknown ids, sorted, and
+`details["unknown_count"]` carries how many ids in all were unknown when the selection named
+more than that, so one refusal over a 500-id selection stays a bounded error body rather
+than an echo of every id the caller sent. A list of unknown ids within that bound carries
+`details: {"host_ids": [...]}` only.
 
 An incident row (`GET /api/v1/incidents` and `SlaReportResponse.incidents`) is
 `IncidentRead` (`app.schemas.reports.IncidentRead`; TS `Incident`):
@@ -839,7 +848,11 @@ window, stated in `docs/operations.md`, and deployments are kept for the shortes
 three: `GET /api/v1/incidents` therefore refuses a window wider than **180 days** — a wider
 one could only be answered with a timeline silently missing its failed deployments, which
 reads as a complete one — with `422 invalid_range` and `details: {"max_days": 180}`. A
-window of exactly 180 days is accepted.
+window of exactly 180 days is accepted. `GET /api/v1/incidents` applies the same host-id
+validation to its `host_id` filter that the SLA report applies to `host_ids`: a value that
+is not a 26-character uppercase ULID is `422 invalid_host_id` with a fixed message that
+never echoes the rejected text, a blank value is no filter, and a well-formed id that
+matches no host answers an empty list.
 
 The timeline is also bounded in rows: both `GET /api/v1/incidents` and
 `SlaReportResponse.incidents` answer at most `app.services.sla.MAX_INCIDENTS` (1,000) rows

@@ -3,8 +3,13 @@
  *
  * Plan 0.6.2 fixes this component as a `LineChart` with its axes and tooltip
  * disabled: a fleet-table row has room for the shape of a series and nothing
- * else. Two rules shape everything below.
+ * else. Three rules shape everything below.
  *
+ * - Every trend cell is one named image, with data or without. Both surfaces
+ *   are a `role="img"` wrapper named for the row, and the no-data one names its
+ *   state in that same label (`"CPU last hour — no data"`), so a screen reader
+ *   hears the same kind of surface in every row and learns from the cell itself
+ *   which rows have nothing to draw (AAP 0.6.5, 0.9.2).
  * - A row must never look like a flat zero series. Fewer than two usable
  *   samples cannot describe a trend, and an axis holding one dot reads as a
  *   flat line, so the component renders a muted `no data` note inside the
@@ -26,7 +31,7 @@
  */
 import { useMemo } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
-import { Line, LineChart, ResponsiveContainer } from 'recharts';
+import { Line, LineChart, ResponsiveContainer, YAxis } from 'recharts';
 
 import type { SeriesPoint } from '../../api/types';
 import { colors, fonts, fontSizes, lineHeight, space, spacePx } from '../../theme';
@@ -49,7 +54,10 @@ export interface SparklineProps {
   height?: number;
   /** Width of the component's box: a pixel count or any CSS length. Defaults to `'100%'`. */
   width?: number | string;
-  /** Accessible name of the surface, e.g. `"CPU last hour"`. Defaults to `'sparkline'`. */
+  /**
+   * Accessible name of the surface, e.g. `"CPU last hour"`. Defaults to
+   * `'sparkline'`. The no-data surface appends its state to this name.
+   */
   label?: string;
 }
 
@@ -84,6 +92,23 @@ const BOX_PADDING = space[1];
  */
 const MIN_TREND_SAMPLES = 2;
 
+/**
+ * Share of a flat series' value added above and below it to give the line a
+ * vertical domain it can be drawn in. A series whose finite values are all
+ * equal has no extent of its own, so without a pad the plot would collapse to
+ * a single row of pixels; ten per cent either side keeps the line clear of
+ * either edge whatever the magnitude.
+ */
+const FLAT_SERIES_PADDING_RATIO = 0.1;
+
+/**
+ * Smallest pad a flat series gets, in the series' own units. A constant zero —
+ * or a value whose ratio is finer than a pixel — has no magnitude to take a
+ * share of, and an unpadded `[0, 0]` domain gives the plot a zero height, so
+ * the pad is floored here instead of vanishing.
+ */
+const FLAT_SERIES_MIN_PADDING = 1;
+
 /** Accessible name when the caller supplies none. Wording, not a design value. */
 const DEFAULT_LABEL = 'sparkline';
 
@@ -92,6 +117,12 @@ const DEFAULT_LABEL = 'sparkline';
  * rather than draw an empty axis, and this is what the row says.
  */
 const NO_DATA_MESSAGE = 'no data';
+
+/**
+ * Separator between the row's name and the state a no-data surface adds, the
+ * same em dash `MetricChart` joins its accessible name with (`\u2014`).
+ */
+const EM_DASH = '\u2014';
 
 /**
  * No inset between the component's box and the plot area. Recharts' own default
@@ -218,6 +249,36 @@ function countUsable(points: readonly SparklinePoint[]): number {
   return usable;
 }
 
+/** Vertical extent the plot maps onto the box, in the series' own units. */
+type ValueDomain = readonly [number, number];
+
+/**
+ * The y domain the line is plotted against: the series' own lowest and highest
+ * finite values, so a narrow variation fills the cell and shows its shape
+ * instead of being squashed toward zero by Recharts' implicit `[0, 'auto']`
+ * domain. A series whose finite values are all equal has no extent of its own,
+ * so it is padded symmetrically around that value — the line then sits through
+ * the middle of the box rather than against the top edge, which is how a
+ * constant series should read. Only ever called after the usable-sample guard
+ * below, so at least two finite values exist and both bounds are finite.
+ */
+function valueDomain(points: readonly SparklinePoint[]): ValueDomain {
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const point of points) {
+    if (point.v === null) {
+      continue;
+    }
+    min = Math.min(min, point.v);
+    max = Math.max(max, point.v);
+  }
+  if (min === max) {
+    const pad = Math.max(Math.abs(min) * FLAT_SERIES_PADDING_RATIO, FLAT_SERIES_MIN_PADDING);
+    return [min - pad, max + pad];
+  }
+  return [min, max];
+}
+
 /**
  * The host row's sparkline: the trend of one series in the row's status colour,
  * or the `no data` state when fewer than two samples can be drawn.
@@ -236,42 +297,53 @@ export function Sparkline({
 
   // Fewer than two usable samples cannot describe a trend, and an axis whose
   // only dot sits on a baseline reads as a flat zero series — the one thing a
-  // row must never show. The wrapper is a labelled group rather than an image
-  // here because `role="img"` makes its descendants presentational, which would
-  // silence the note's own `role="status"` text. It is exactly as tall as the
-  // chart it stands in for, so an empty trend cell keeps its row's height.
+  // row must never show. The surface stays the same named image the drawn
+  // trend is, with the state spelled into its name so the cell reports both
+  // what it is for and why it is empty. The note inside carries no role of its
+  // own: `role="img"` makes its descendants presentational, so a `role="status"`
+  // on the note would be ignored while claiming a live region that is never
+  // announced. The box is exactly as tall as the chart it stands in for, so an
+  // empty trend cell keeps its row's height.
   if (countUsable(points) < MIN_TREND_SAMPLES) {
     return (
       <div
-        role="group"
-        aria-label={accessibleName}
+        role="img"
+        aria-label={`${accessibleName} ${EM_DASH} ${NO_DATA_MESSAGE}`}
         style={{ ...boxStyle, ...EMPTY_BOX_STYLE, blockSize: height }}
       >
-        <span role="status" style={NO_DATA_STYLE}>
-          {NO_DATA_MESSAGE}
-        </span>
+        <span style={NO_DATA_STYLE}>{NO_DATA_MESSAGE}</span>
       </div>
     );
   }
+
+  const domain = valueDomain(points);
 
   return (
     <div role="img" aria-label={accessibleName} style={{ ...boxStyle, blockSize: height }}>
       <ResponsiveContainer width={responsiveWidth(width)} height={height}>
         <LineChart data={points} margin={PLOT_MARGIN} accessibilityLayer={false}>
           {/*
-            No XAxis, YAxis, Tooltip, Legend or CartesianGrid: plan 0.6.2 asks
-            for a line and nothing else. `theme.ts` carries no stroke-width
-            number for an SVG series (`chart.series` is the colour map), so the
-            line keeps Recharts' 1px default instead of a literal here (AAP
-            0.6.5). `activeDot` is off for the same reason as the tooltip: there
-            is no hover state behind a dot to show. `isAnimationActive` is off
-            because plan 0.6.3 confines motion to hover and state transitions.
+            No visible XAxis, YAxis, Tooltip, Legend or CartesianGrid: plan
+            0.6.2 asks for a line and nothing else. The hidden YAxis below
+            renders no axis of its own (`hide`), only the numeric domain; without
+            it Recharts falls back to `[0, 'auto']`, which positions a constant
+            series against zero and a rounded ceiling — the line then sits at the
+            top edge of the cell and a narrow variation is squashed into a few
+            pixels. `valueDomain` gives the axis the series' own extent, so a
+            flat series draws through the middle of the box and a varying one
+            spreads across it. `theme.ts` carries no stroke-width number for an
+            SVG series (`chart.series` is the colour map), so the line keeps
+            Recharts' 1px default instead of a literal here (AAP 0.6.5).
+            `activeDot` is off for the same reason as the tooltip: there is no
+            hover state behind a dot to show. `isAnimationActive` is off because
+            plan 0.6.3 confines motion to hover and state transitions.
             `accessibilityLayer` is off because Recharts defaults it on in 3.x,
             which makes the inner SVG a focusable `role="application"` with no
             name inside the labelled `role="img"` wrapper above — a tab stop
             that announces an unlabelled application instead of the row's trend
             (AAP 0.6.5, 0.9.2).
           */}
+          <YAxis hide domain={domain} />
           <Line
             type="monotone"
             dataKey="v"

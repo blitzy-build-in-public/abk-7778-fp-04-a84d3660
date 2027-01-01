@@ -706,7 +706,18 @@ func validateLogSourceEntry(i int, s LogSource, seen map[string]int) error {
 	return validateLogSourcePaths(i, s)
 }
 
-// validateLogSourcePaths checks one log source's path against its own roots.
+// validateLogSourcePaths checks one log source's path against its own roots,
+// and — when the path already exists — against the filesystem the agent runs
+// on.
+//
+// Containment says where a path lands and nothing about what sits there, and
+// the control plane cannot stat the host (AAP §0.4.3): a path naming a
+// directory strictly below its root would otherwise pass here, be pushed and be
+// applied, and the tailer could only refuse it later at open time with no
+// rejection for the operator to see. The same entry rules serve the local
+// agent.yaml (through Validate) and a pushed list (through admitLogSources), so
+// refusing it here covers both. A path that does not exist yet stays valid: a
+// source may be configured before the file it follows appears.
 func validateLogSourcePaths(i int, s LogSource) error {
 	if !filepath.IsAbs(s.Path) {
 		return invalidf("log_sources[%d].path %q must be an absolute path", i, s.Path)
@@ -733,6 +744,9 @@ func validateLogSourcePaths(i int, s LogSource) error {
 	}
 	if !inside {
 		return invalidf("log_sources[%d].path %q is outside its allowed_roots %v", i, s.Path, s.AllowedRoots)
+	}
+	if info, err := os.Stat(filepath.Clean(s.Path)); err == nil && !info.Mode().IsRegular() {
+		return invalidf("log_sources[%d].path %q is not a regular file (mode %s)", i, s.Path, info.Mode())
 	}
 	return nil
 }

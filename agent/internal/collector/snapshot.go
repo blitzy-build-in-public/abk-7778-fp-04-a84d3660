@@ -448,10 +448,14 @@ type ContainerPort struct {
 // inode").
 //
 // Inode is the identity the tailer follows across a rename-and-create
-// rotation. A size and inode of zero mean the path could not be stat-ed — it
-// does not exist yet, or the agent may not read it — which is a state the
+// rotation. A size and inode of zero mean the path did not yield a regular
+// file to stat — it does not exist yet, the agent may not read it, or it names
+// something that is not a regular file at all (a directory, a FIFO, a socket
+// or a device), which the tailer refuses to follow. That is a state the
 // operator needs to see rather than a source that silently disappears from the
-// inventory.
+// inventory, and a directory's own st_size must not be reported as the
+// source's size: the operator would see a source with a size and no lines
+// instead of a source being refused.
 type LogSourceInfo struct {
 	ID        string `json:"id"`
 	Path      string `json:"path"`
@@ -1006,16 +1010,18 @@ func resolvConfDomains(text string) []string {
 
 // collectLogSources reports what the agent can see of each configured log
 // source: the file's current size and inode, the identity the tailer follows
-// across a rename-and-create rotation. A source whose path is missing or
-// unreadable still gets an entry with a zero size and inode, so an operator
-// sees that it is configured and not readable rather than watching it vanish
-// from the inventory. The list stays in configuration order, which makes two
-// reports of an unchanged host compare equal.
+// across a rename-and-create rotation. Only a regular file has a size and inode
+// to report: a source whose path is missing, unreadable or names something
+// other than a regular file — a directory, a FIFO, a socket or a device, which
+// the tailer refuses at open — still gets an entry with a zero size and inode,
+// so an operator sees that it is configured and not being tailed rather than
+// watching it vanish from the inventory. The list stays in configuration
+// order, which makes two reports of an unchanged host compare equal.
 func (c *Collector) collectLogSources(stat func(string) (os.FileInfo, error)) []LogSourceInfo {
 	out := make([]LogSourceInfo, 0, len(c.logSources))
 	for _, source := range c.logSources {
 		entry := LogSourceInfo{ID: source.ID, Path: source.Path}
-		if info, err := stat(source.Path); err == nil && info != nil {
+		if info, err := stat(source.Path); err == nil && info != nil && info.Mode().IsRegular() {
 			entry.SizeBytes = info.Size()
 			entry.Inode = inodeOf(info)
 		}

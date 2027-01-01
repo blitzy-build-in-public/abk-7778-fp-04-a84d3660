@@ -25,7 +25,7 @@ the simulated hosts are exercised).
 | Linux | The binary is built for `linux/amd64` and reads `/proc` and `/sys` | Windows, macOS and BSD are out of scope; no build is published for them |
 | `/proc` and `/sys` mounted | CPU, memory, disk, network, listening sockets, established connections and the process table are read from them | Reports carry no metric families and the topology has nothing to read |
 | A reachable Docker Engine socket, and `docker` group membership for the `fleetview` user (or equivalent rootless ownership) | Container inventory, container logs, start/stop/restart and image pull go through `docker.socket_path` (default `/var/run/docker.sock`). `install.sh` adds `fleetview` to the `docker` group when that group exists | The container surfaces report `runtime unavailable` for this host, the failure is audited, and the rest of the host's monitoring continues |
-| Read permission on each configured log path, typically through the `adm` group | The tailer opens `log_sources[].path` and follows it; the `fleetview` user must be able to read the file and traverse every directory above it | That source ships no lines; the journal names the path it could not read |
+| Read permission on each configured log path, typically through the `adm` group | The tailer opens `log_sources[].path` and follows it; the `fleetview` user must be able to read the file and traverse every directory above it | That source ships no lines; the journal carries `tailer: log source is not readable; retrying` with the source id, and the path and cause on the `--log-level debug` record |
 | The `git` binary, with a credential mechanism already configured on the host | A deploy or rollback fetches and resets the configured checkout | Every deploy on the host fails at the git step; the deployment record carries the error. Without a deployment target the agent needs no git |
 | `systemctl` | The unit inventory in each report, and the restart a `service_kind: systemd` deployment target performs | The inventory reports `systemd: false` with an empty unit list, and a `systemd` target fails with `systemd_unavailable` before any git work |
 | Outbound reachability to `backend_url` | Every request the agent makes | Reports spool and the control channel retries with backoff; nothing reaches the dashboard |
@@ -320,16 +320,19 @@ The log files the tailer may follow.
 | Field | Meaning |
 | --- | --- |
 | `id` | The `log_sources.id` the control plane issued for the source, in decimal, written as a string (`"1"`, `"42"`). The agent tags every shipped line with it, which is how the control plane attributes lines to the source. Unique in the file |
-| `path` | Absolute path of the file to follow. It must sit inside one of this source's `allowed_roots` and must not contain a `..` element |
+| `path` | Absolute path of the regular file to follow. It must sit inside one of this source's `allowed_roots`, must not contain a `..` element, and when it already exists it must name a regular file — an existing directory, FIFO, socket or device is refused, with its mode |
 | `allowed_roots` | Absolute directories this source may read from |
 
 `allowed_roots` is the host's grant, and the agent re-checks it every time it opens a file and
 again on a backfill read, resolving symlinks first, so a link inside a root that points outside it
-is refused rather than followed. A `config.sync` push may narrow what the host reads inside a
-root but can never widen or add one, so a host that lists no log source grants nothing and
-refuses every pushed source. A rotated file is followed by device and inode, so a
-rename-and-create rotation keeps the lines written to the file rotated away instead of losing
-them.
+is refused rather than followed. The open then checks the descriptor's own type: anything that is
+not a regular file — a directory, FIFO, socket or device — is refused, so a path that names one
+produces an error record and ships nothing instead of being followed, and the inventory reports a
+zero size and inode for it rather than the directory's own size. A `config.sync` push may narrow
+what the host reads inside a root but can never widen or add one, so a host that lists no log
+source grants nothing and refuses every pushed source. A rotated file is followed by device and
+inode, so a rename-and-create rotation keeps the lines written to the file rotated away instead
+of losing them.
 
 ### `deployment_targets`
 
@@ -435,6 +438,9 @@ list entries the index as well.
   `compose_file`, `pty.shell` and `docker.socket_path` must be absolute.
 - Every log path must sit inside one of its own `allowed_roots` after cleaning, with any `..`
   element rejected in the path and in the roots alike.
+- A log path that already exists must name a regular file: an existing directory, FIFO, socket or
+  device is refused, naming `log_sources[<index>].path` and its mode. A path that does not exist
+  yet is accepted, so a source may be configured before its file appears.
 - Every `docker.image_allowlist` entry must compile as a regular expression; every
   `docker.registry_allowlist` entry must be a bare host with no scheme, path or port.
 - Each deployment target must name its `service_kind`, and a `compose` target must name an
@@ -455,6 +461,14 @@ deployment target's `repo_path` and `compose_file` must lie inside the `repo_pat
 `compose_file` of one of the local `deployment_targets`. A push may narrow those paths but can
 never widen them, so a compromised control plane cannot turn the agent into a file reader, a
 `git` runner or a `docker compose` runner for arbitrary paths.
+
+A pushed log source whose path already exists on the host and is not a regular file is refused
+the same way: the control plane cannot stat the host's filesystem, so the agent's validation
+stats the path, refuses the directory, FIFO, socket or device with a reason naming
+`log_sources[<index>].path` and its mode, and reports it in the accepted push's `rejected` array
+— which is where the control plane takes the source's `rejection_reason` from. A pushed path
+that does not exist yet is admitted, because a source may be configured before its file appears;
+the tailer then refuses it at open time until the path is a regular file.
 
 A refused entry does not disrupt the host or the rest of the push. The agent admits the valid
 entries, drops the offending ones, replaces the three lists wholesale with the admitted subset,
@@ -567,6 +581,14 @@ The log tailer takes the same retry shape for its batches: a transport error, a 
 the batch in the source's ring and backs off, a 401 or 403 is logged once and the agent keeps
 running, and any other 4xx is a permanent rejection, so the batch is dropped and its line count is
 reported with the next accepted batch rather than retried for ever.
+
+A source the tailer will not follow at all is reported rather than retried silently: a path the
+`allowed_roots` guard rejects writes one error record at the transition —
+`tailer: log source is refused by the allowed_roots guard; nothing is read from it` — and a path
+that is not a regular file writes `tailer: log source is not followable; nothing is read from
+it`, each followed by a debug record per poll until the source opens. The path, its mode and the
+cause stay on the `--log-level debug` record, so the journal at its default level carries the
+source id and never the host path.
 
 ### Spool recovery
 
@@ -715,7 +737,7 @@ $ sudo systemctl restart fleetview-agent
 | `the agent token could not be read`, and the agent exits 1 | The token file is missing; not readable by the `fleetview` user; not a regular file; empty; larger than 4096 bytes; or carries any group or other permission bit — a file at e.g. 0644 is refused with `the token file has mode 0644 and is readable beyond its owner; write it at mode 0600` | `sudo ls -l /etc/fleetview/agent.token` shows the owner and the mode; `sudo -u fleetview cat /etc/fleetview/agent.token >/dev/null` shows whether the agent's user can read it; `journalctl -u fleetview-agent -n 20 --no-pager` carries the exact refusal, which names the path or the mode and never the value | Rewrite the file at mode 0600 owned by `fleetview`: `sudo install -m 0600 -o fleetview -g fleetview /dev/null /etc/fleetview/agent.token`, write the token into it, then `sudo systemctl reset-failed fleetview-agent && sudo systemctl start fleetview-agent` |
 | Container surfaces say `runtime unavailable` | The Docker socket is unreachable, the daemon is not running, or the `fleetview` user is not in the `docker` group | `sudo -u fleetview docker ps` — a permission error means group membership, a connect error means the daemon or `docker.socket_path`; `journalctl -u fleetview-agent` names a socket that could not be reached | `sudo usermod -aG docker fleetview` when the group exists, correct `docker.socket_path` if the socket is elsewhere, then `sudo systemctl restart fleetview-agent` |
 | A deployment fails with `systemd_unavailable` | The host has no booted systemd and the target is configured `service_kind: systemd` | `systemctl is-system-running` reports `offline`, or `systemctl` is absent; the deployment record carries the code | Configure the target as `service_kind: compose` with `compose_file` and `service_name` where the host has a compose project, or run the deployment on a systemd host |
-| Logs do not appear in the dashboard | The path is outside the source's `allowed_roots`, the file is unreadable by the `fleetview` user, or the source is disabled | `sudo -u fleetview test -r <path> && echo readable`; `journalctl -u fleetview-agent` carries `the log source could not be followed` with the source id and the reason; check the source's `enabled` flag and its `allowed_roots` in `/etc/fleetview/agent.yaml` | Grant read access and directory traversal — usually by adding `fleetview` to the `adm` group — and correct `allowed_roots` in `agent.yaml`, which a dashboard push can narrow but never widen. Restart the unit after editing `agent.yaml` |
+| Logs do not appear in the dashboard | The path is outside the source's `allowed_roots`, the path names something that is not a regular file — a directory is the usual one — the file is unreadable by the `fleetview` user, or the source is disabled | `sudo -u fleetview test -r <path> && echo readable`; `sudo -u fleetview stat -c '%F %a' <path>` shows a directory, FIFO or device where a regular file belongs, and the source's `last_seen_size` reads `0` for it once a report lands if the host admitted the source before that path became a directory (it stays `null` for a source the host refused at admission, which never enters the applied list); `journalctl -u fleetview-agent` carries `tailer: log source is not readable; retrying` with the source id for a path it cannot open, `tailer: log source is not followable; nothing is read from it` at error level for a path that is not a regular file, with the path and its mode on the `--log-level debug` record, and `tailer: log source is refused by the allowed_roots guard; nothing is read from it` for a path outside its roots; a source pushed from the dashboard that the host refused carries the agent's reason on `rejection_reason`; check the source's `enabled` flag and its `allowed_roots` in `/etc/fleetview/agent.yaml` | Point the source at the log file itself: a path that is a directory, FIFO, socket or device is refused rather than followed. Then grant read access and directory traversal — usually by adding `fleetview` to the `adm` group — and correct `allowed_roots` in `agent.yaml`, which a dashboard push can narrow but never widen. Restart the unit after editing `agent.yaml` |
 | The state directory keeps growing | The spool is filling because the control plane is unreachable or refusing writes | `du -sh /var/lib/fleetview` and `wc -l /var/lib/fleetview/spool/spool.ndjson`; the journal carries `reporter: the control plane could not be reached and the report was spooled`, or the `5xx` spool record when the control plane answers with an error | Restore reachability to `backend_url`. The spool cannot grow past `spool_max_bytes` — the oldest report is dropped at the cap and the count is carried as `spool_dropped` — so deleting it by hand only destroys the reports it holds, including the samples for windows the control plane has not stored |
 | The dashboard shows a clock-skew warning on a host | The host clock differs from the control plane's by more than 60 seconds, derived at read time from the row's `clock_offset_ms` | Compare `date -u` on the host with the `Date` header from `curl -sSI <backend_url>/healthz` | Correct the host's time synchronisation (`timedatectl status` or `chronyc tracking`). A skewed clock never creates a false gap or a false alert window, because liveness and alert evaluation use the control plane's receipt time |
 | Resident memory stays above the 50 MB target | The Go runtime is working above `GOMEMLIMIT`, typically after a burst on a busy log source or a long terminal session | `systemctl show fleetview-agent -p MemoryCurrent` | The ceiling is the `GOMEMLIMIT=48MiB` the unit sets. Look for what grew — a `log_sources` list or a `pty.max_sessions` larger than the host needs — and shrink that. Raising the limit is a deliberate decision about the host, not a fix |

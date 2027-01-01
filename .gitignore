@@ -42,9 +42,6 @@ frontend/coverage/
 npm-debug.log*
 yarn-error.log*
 
-# Run capture artifacts - screenshots and recordings a browser run writes to the checkout root.
-/blitzy/
-
 # Editor and OS
 .DS_Store
 Thumbs.db

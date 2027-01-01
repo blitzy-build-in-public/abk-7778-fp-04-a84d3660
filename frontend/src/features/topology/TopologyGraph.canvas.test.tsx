@@ -696,8 +696,9 @@ describe('TopologyGraph labels at the canvas edges', () => {
   });
 
   it('leaves a label undrawn when its block would cross the canvas side', () => {
-    // 1020 units across a 1024 px box: half of a 54 px-wide name would fall
-    // outside the right edge whichever side of the node it sits on.
+    // 1020 units across a 1024 px box: the 10-character name is 70 px wide at
+    // the 14 px label font, so its block spans 985..1055 and crosses the right
+    // edge whichever side of the node it sits on.
     const clipped = paintFrameInBox(
       [HOST_NODE],
       [],

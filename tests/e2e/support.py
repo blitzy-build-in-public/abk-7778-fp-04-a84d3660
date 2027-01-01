@@ -748,6 +748,33 @@ def new_request_id() -> str:
 
 # ------------------------------------------------------------------------ HTTP surface
 
+# A ``429`` is the server refusing a request before its handler ran: every dashboard limit
+# is a token bucket spent in the route dependency (plan 0.7.3), so the refused request did
+# nothing and the identical one may be presented again once the wait the server named has
+# passed. The default covers a ``Retry-After`` that is absent or unreadable, the per-wait
+# ceiling keeps one refusal from parking the run for longer than a minute, and the budget
+# bounds one request's whole waiting: once it is spent the refusal goes back to the caller
+# as the ordinary answer it is rather than being retried until the run looks hung.
+DEFAULT_RETRY_AFTER_SECONDS = 5.0
+MAX_RETRY_AFTER_SECONDS = 60.0
+RATE_LIMIT_WAIT_BUDGET_SECONDS = 90.0
+
+
+def _retry_after_seconds(headers: Mapping[str, str]) -> float:
+    """Return the wait a ``Retry-After`` header asks for, bounded to a minute.
+
+    The backend writes the header as whole seconds (``app.security.ratelimit``), so that
+    is the only form read; an absent or unreadable header falls back to the default
+    instead of being read as "retry now", which would spin against the limiter that just
+    refused.
+    """
+    raw = headers.get("Retry-After")
+    try:
+        seconds = float(raw) if raw is not None else DEFAULT_RETRY_AFTER_SECONDS
+    except ValueError:
+        seconds = DEFAULT_RETRY_AFTER_SECONDS
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER_SECONDS)
+
 
 class ApiResponse:
     """One HTTP exchange, with the assertions the negative cases read."""
@@ -855,6 +882,35 @@ class Api:
         self.set_token(str(body["access_token"]))
         return True
 
+    def _present(self, send: Callable[[], httpx.Response]) -> httpx.Response:
+        """Present one request, waiting out each ``429`` by the server's own ``Retry-After``.
+
+        The suite holds two sessions for a whole run, so one account's per-user budgets
+        (plan 0.7.3: thirty host actions and ten terminal-session creations a minute) are
+        spent by every module in the run. A module that follows another therefore meets
+        the limiter rather than the handler, and a refusal there is not an answer to the
+        request: the server named the wait, so the wait is slept and the identical
+        request presented again.
+
+        The refused body is read before sleeping, because a connection still holding an
+        unread body cannot be reused. One wait is capped at a minute and the request's
+        whole waiting at :data:`RATE_LIMIT_WAIT_BUDGET_SECONDS`: a refusal that has not
+        cleared inside the budget, or one advertising no wait at all, is returned to the
+        caller as the ``429`` it is, so an assertion reports it instead of the run
+        hanging. Anything that is not a ``429`` is returned after a single presentation.
+        """
+        deadline = time.monotonic() + RATE_LIMIT_WAIT_BUDGET_SECONDS
+        response = send()
+        while response.status_code == 429:
+            wait = _retry_after_seconds(response.headers)
+            remaining = deadline - time.monotonic()
+            if wait <= 0.0 or remaining <= 0.0:
+                return response
+            response.read()
+            time.sleep(min(wait, remaining))
+            response = send()
+        return response
+
     def _send(
         self,
         method: str,
@@ -863,19 +919,26 @@ class Api:
         payload: Any | None,
         params: Mapping[str, Any] | None,
     ) -> httpx.Response:
-        """Perform one request, rotating an expired access token and asking once more.
+        """Perform one request, waiting out a ``429`` and rotating an expired access token.
 
-        The rotation is skipped for the refresh route itself, so a refusal there is
-        reported to the caller rather than renewed in a loop.
+        A ``429`` is waited out and the identical request presented again
+        (:meth:`_present`) before the answer is judged at all, and the answer that
+        follows an expired token's rotation honours a ``429`` in its turn. The rotation
+        is skipped for the refresh route itself, so a refusal there is reported to the
+        caller rather than renewed in a loop.
         """
-        response = self._client.request(method, path, json=payload, params=params)
+
+        def present() -> httpx.Response:
+            return self._client.request(method, path, json=payload, params=params)
+
+        response = self._present(present)
         if (
             response.status_code == 401
             and path != _REFRESH_PATH
             and self._is_expired(response)
             and self.refresh_once()
         ):
-            response = self._client.request(method, path, json=payload, params=params)
+            response = self._present(present)
         return response
 
     def call(
@@ -931,14 +994,23 @@ class Api:
         self._expect("DELETE", path, payload=None, params=None, expect=(204,))
 
     def stream(self, path: str, *, payload: Any) -> httpx.Response:
-        """Open a streaming response (the image pull's NDJSON body) for line iteration."""
-        request = self._client.build_request("POST", path, json=payload)
-        response = self._client.send(request, stream=True)
+        """Open a streaming response (the image pull's NDJSON body) for line iteration.
+
+        A pull is a host action, limited like any other, so the request is presented
+        through :meth:`_present` and a ``429`` is waited out before the stream is reopened.
+        A ``401`` rotates the token and presents the request once more, that second
+        presentation honouring a ``429`` in its turn.
+        """
+
+        def present() -> httpx.Response:
+            request = self._client.build_request("POST", path, json=payload)
+            return self._client.send(request, stream=True)
+
+        response = self._present(present)
         if response.status_code == 401:
             response.read()
             if self._is_expired(response) and self.refresh_once():
-                request = self._client.build_request("POST", path, json=payload)
-                response = self._client.send(request, stream=True)
+                response = self._present(present)
         if response.status_code != 200:
             response.read()
             raise AssertionError(

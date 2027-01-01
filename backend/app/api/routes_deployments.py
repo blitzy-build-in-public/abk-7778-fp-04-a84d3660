@@ -364,16 +364,19 @@ async def _get_host(session: AsyncSession, host_id: str, *, for_update: bool = F
     ``for_update`` claims the row for the rest of the transaction, the claim
     ``app.api.routes_hosts.delete_host`` and the host-subresource writers there make.
     ``create_deployment_target`` takes it because the ``deployment_targets`` row it inserts
-    carries an ``ON DELETE CASCADE`` foreign key to ``hosts.id``, and ``create_deployment``
+    carries an ``ON DELETE CASCADE`` foreign key to ``hosts.id``, ``create_deployment``
     takes it because ``app.services.deployments.start_deploy`` inserts the ``deployments``
     row and the ``host_actions`` audit row for the run — as do the refusal paths that record
-    a denied attempt — both children of the same host row by the cascade and committed inside
-    the claim this read takes: a request that claims the same row while the handler is still
-    working waits here, and once the delete commits a row it removed leaves nothing to lock —
-    the same ``404 not_found`` a request that came too late answers, where an insert meeting a
-    host row the cascade has removed would raise an integrity error and answer ``500
-    internal_error`` (plan 0.7.3, 0.14.1). Every read-only caller reads the row without a
-    lock, so a delete never blocks a read past the statement itself.
+    a denied attempt — and ``rollback_deployment`` takes it because
+    ``app.services.deployments.rollback`` inserts the rollback ``deployments`` row and its
+    ``host_actions`` audit row for the host of the deployment it reverses — both children of
+    the same host row by the cascade and committed inside the claim this read takes: a
+    request that claims the same row while the handler is still working waits here, and once
+    the delete commits a row it removed leaves nothing to lock — the same ``404 not_found``
+    a request that came too late answers, where an insert meeting a host row the cascade has
+    removed would raise an integrity error and answer ``500 internal_error`` (plan 0.7.3,
+    0.14.1). Every read-only caller reads the row without a lock, so a delete never blocks
+    a read past the statement itself.
     """
     host_id = validated_host_id(host_id)
     statement = select(Host).where(Host.id == host_id)
@@ -653,6 +656,19 @@ async def rollback_deployment(
     FastAPI before this handler runs, while an in-range id that names no row is the
     ``404 not_found`` above.
 
+    The deployment row is read unlocked, only to find its host, and the host row is then
+    claimed ``FOR UPDATE`` for the rest of the transaction — the claim
+    ``app.api.routes_hosts.delete_host`` makes — until ``app.services.deployments.rollback``
+    commits the rollback ``deployments`` row and its ``host_actions`` audit row. A rollback
+    of one of a host's deployments and a delete of that host therefore run one after the
+    other: the delete either commits first, leaving the claim nothing to lock and this
+    request answering the uniform ``404 not_found`` envelope, or the rollback commits first
+    and the delete removes the host and its cascade; without the claim the rollback row and
+    its audit row would meet a host row the cascade had removed and answer ``500
+    internal_error`` (plan 0.7.3, 0.14.1). The deployment row itself takes no lock: the
+    delete claims the host first and then deletes its deployments, so locking the deployment
+    here would invert that order.
+
     The rate limit is the dependency and not a check in this body: thirty host actions a
     minute per user (plan 0.7.3), refused ``429`` with ``Retry-After`` before any row is
     read.
@@ -660,6 +676,7 @@ async def rollback_deployment(
     deployment = await session.get(Deployment, id)
     if deployment is None:
         raise _deployment_not_found(id)
+    await _get_host(session, deployment.host_id, for_update=True)
     supplied = None if body is None else body.request_id
     key = deployments.rollback_request_id(id) if supplied is None else supplied
     return await deployments.rollback(

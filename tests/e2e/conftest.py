@@ -42,8 +42,8 @@ this repository, so the plan and the repository's own contracts decide):
   account are the only logins: ``admin`` is at or above ``operator``, so the role checks
   that admit an operator are covered by it and the refusal cases are the viewer's. Login
   is limited to five a minute per IP (plan 0.7.3), which three per run would spend most
-  of. A ``429`` is waited out once by the server's own ``Retry-After`` — the only wait in
-  this file that is not a poll.
+  of. A ``429`` is waited out by the server's own ``Retry-After`` inside ``support.Api``,
+  as it is for every other request the suite presents.
 * **Session-scoped fixtures are synchronous** (``httpx.Client``, plain functions) because
   ``tests/e2e/pytest.ini`` pins ``asyncio_default_fixture_loop_scope = function``: an
   async session fixture would run on a loop none of its tests ever see.
@@ -52,7 +52,6 @@ this repository, so the plan and the repository's own contracts decide):
 from __future__ import annotations
 
 import secrets
-import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,12 +111,6 @@ SEEDED_RULE_SHAPES: tuple[tuple[str, str, float | None], ...] = (
     ("mem.used_percent", "gt", 95.0),
     ("process.present", "absent", None),
 )
-
-# The wait a rate-limited login asks for when its ``Retry-After`` header is absent or
-# unreadable, and the ceiling on any wait it does ask for: a refusal cannot hold a run
-# longer than a minute.
-DEFAULT_RETRY_AFTER_SECONDS = 5.0
-MAX_RETRY_AFTER_SECONDS = 60.0
 
 # The agent jitters every cycle by this much and reports the interval that cycle actually
 # used (plan 0.4.2), which the backend stores and the host header shows as measured drift:
@@ -353,29 +346,15 @@ def _seeded_preconditions(admin: Api, hosts: Mapping[str, dict[str, Any]]) -> li
     return problems
 
 
-def _retry_after_seconds(headers: Mapping[str, str]) -> float:
-    """Return the wait a ``Retry-After`` header asks for, bounded to a minute."""
-    raw = headers.get("Retry-After")
-    try:
-        seconds = float(raw) if raw is not None else DEFAULT_RETRY_AFTER_SECONDS
-    except ValueError:
-        seconds = DEFAULT_RETRY_AFTER_SECONDS
-    return min(max(seconds, 0.0), MAX_RETRY_AFTER_SECONDS)
-
-
 def _login(settings: StackSettings, email: str, password: str) -> tuple[Api, ApiResponse]:
-    """Sign ``email`` in, waiting out one ``429`` by the server's own ``Retry-After``.
+    """Sign ``email`` in and return the authenticated client beside the raw exchange.
 
     Plan 0.7.3 bounds login at five a minute per IP. The suite spends two of them per run
     and reuses those sessions throughout, so the limit is reachable only by a reviewer
-    re-running the suite inside a minute; a ``429`` is the server saying how long to wait,
-    and that wait is honoured once before the refusal is reported.
+    re-running the suite inside a minute; the wait the server names in ``Retry-After`` is
+    honoured inside ``support.Api``, in common with every other request the suite
+    presents, so nothing here waits or asks twice.
     """
-    api, exchange = Api.login(settings, email, password)
-    if exchange.status != 429:
-        return api, exchange
-    api.close()
-    time.sleep(_retry_after_seconds(exchange.headers))
     return Api.login(settings, email, password)
 
 
@@ -384,8 +363,8 @@ def _login_refusal(settings: StackSettings, exchange: ApiResponse) -> str:
     if exchange.status == 429:
         return (
             "POST /api/v1/auth/login is rate-limited at five a minute per IP (plan 0.7.3) and "
-            f"refused the account {settings.admin_email!r} again after the Retry-After wait; "
-            "run the suite again in a minute"
+            f"refused the account {settings.admin_email!r} even after the Retry-After wait the "
+            "suite honours; run the suite again in a minute"
         )
     code = exchange.error_code or "unknown"
     return (

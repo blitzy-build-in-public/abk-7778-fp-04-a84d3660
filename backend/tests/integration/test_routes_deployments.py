@@ -1502,3 +1502,340 @@ async def test_a_deploy_write_overlapping_a_host_delete_answers_202_or_404_never
             )
             == 0
         )
+
+
+# ------------------------------------------------- rollback write: the host-row claim
+#
+# ``rollback_deployment`` reads the deployment row unlocked, only to find its host, and
+# hands it to ``app.services.deployments.rollback``, which inserts a ``kind='rollback'``
+# ``deployments`` row and a ``host_actions`` audit row — both ``hosts.id ON DELETE CASCADE``
+# children — and commits; its ``agent_offline`` refusal path writes and commits a failed
+# attempt and a denied audit row of its own. A host delete committing between the read of
+# the deployment and that commit leaves the insert with no parent row: PostgreSQL refuses
+# it with a foreign-key violation (SQLSTATE 23503), SQLAlchemy raises IntegrityError and the
+# API answers ``500 internal_error`` instead of the ``404 not_found`` a host that is gone
+# answers. The handler claims the host row ``FOR UPDATE`` before it calls the service, the
+# claim ``delete_host`` makes, so a delete of a host and a rollback of one of its
+# deployments run one after the other (plan 0.7.3, 0.14.1). The deployment row itself is not
+# locked: the delete claims the host first and then deletes the host's deployments, so a
+# lock taken on the deployment here would invert that order.
+
+
+def _is_run_key_lookup(statement: Any) -> bool:
+    """Return whether ``statement`` selects the ``job_runs`` idempotency row."""
+    if not isinstance(statement, sa.Select):
+        return False
+    return [description["entity"] for description in statement.column_descriptions] == [
+        models.JobRun
+    ]
+
+
+class _GatedRollbackSession:
+    """A session double that pauses the rollback handler at two points the test names.
+
+    ``lookup`` is the ``(entered, release)`` pair the handler stands at while
+    ``app.services.deployments._deployment_for_request`` reads the ``job_runs`` idempotency
+    row: ``rollback_deployment`` has claimed the host by then and nothing has been written
+    yet. ``commit`` is the pair it stands at before committing the handler's transaction,
+    with the rollback row and its audit row flushed but nothing committed yet. A released
+    pair stays open, and every other attribute — ``get``, ``add``, ``flush``,
+    ``begin_nested`` — is delegated to the real session untouched.
+    """
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        lookup: tuple[asyncio.Event, asyncio.Event],
+        commit: tuple[asyncio.Event, asyncio.Event],
+    ) -> None:
+        self._session = session
+        self._lookup = lookup
+        self._commit = commit
+        self._paused_at_lookup = False
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate every method the test does not gate."""
+        return getattr(self._session, name)
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        """Stand at the idempotency lookup once, then run the real session's statement."""
+        if not self._paused_at_lookup and _is_run_key_lookup(statement):
+            self._paused_at_lookup = True
+            await self._pause(self._lookup)
+        return await self._session.execute(statement, *args, **kwargs)
+
+    async def commit(self) -> None:
+        """Stand at the commit, then commit the real session."""
+        await self._pause(self._commit)
+        await self._session.commit()
+
+    @staticmethod
+    async def _pause(gate: tuple[asyncio.Event, asyncio.Event]) -> None:
+        """Signal that the handler reached ``gate``, then wait for the test to release it."""
+        entered, release = gate
+        entered.set()
+        await asyncio.wait_for(release.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+
+
+async def test_rolling_back_a_deployment_claims_the_host_row_before_it_writes(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    operator_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    users: Any,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """A rollback holds the host row lock from its claim until its commit.
+
+    The request session pauses the handler twice: at the ``job_runs`` idempotency lookup
+    inside ``app.services.deployments._deployment_for_request``, after the handler's host
+    claim and before any row is written, and at the commit
+    ``app.services.deployments.rollback`` makes, with the rollback row and its audit row
+    flushed but nothing committed yet. At both points an independent connection asking for
+    the same host row ``FOR UPDATE NOWAIT`` is refused SQLSTATE ``55P03``, the lock a
+    concurrent delete must wait on. The pause before the write is the one that proves the
+    handler's own claim: the flushed rows take a key-share lock on their host row through
+    their foreign keys, whereas a handler that read the deployment without claiming its host
+    would hold nothing there — the probe would take the row, a concurrent delete would
+    commit, and the inserts would meet a host row the cascade had removed (plan 0.7.3,
+    0.14.1).
+    """
+    operator = await users.operator()
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    deployment = _deployment_row(host, target, requested_by=operator.id)
+    db_session.add(deployment)
+    await db_session.commit()
+    reversed_id = int(deployment.id)
+    fake_registry.register(host.id)
+    fake_registry.script_stream(
+        "deploy.rollback",
+        [_result_payload("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)],
+    )
+    lookup_entered, lookup_release = asyncio.Event(), asyncio.Event()
+    commit_entered, commit_release = asyncio.Event(), asyncio.Event()
+    gated = _GatedRollbackSession(
+        db_session,
+        lookup=(lookup_entered, lookup_release),
+        commit=(commit_entered, commit_release),
+    )
+
+    async def _gated_session() -> AsyncIterator[AsyncSession]:
+        yield gated
+
+    app_instance.dependency_overrides[get_session] = _gated_session
+    task = asyncio.create_task(
+        client.post(f"/api/v1/deployments/{reversed_id}/rollback", headers=operator_headers)
+    )
+    try:
+        await asyncio.wait_for(lookup_entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await _assert_host_row_locked(db_engine, host.id)
+        lookup_release.set()
+        await asyncio.wait_for(commit_entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await _assert_host_row_locked(db_engine, host.id)
+    finally:
+        lookup_release.set()
+        commit_release.set()
+        response = await asyncio.wait_for(task, timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+
+    assert response.status_code == 202, response.text
+    rollback_id = response.json()["deployment_id"]
+    assert response.json() == {"deployment_id": rollback_id}
+    assert rollback_id != reversed_id
+    await _settle_runs()
+
+    stored = {int(row.id): row for row in await _stored_deployments(db_session)}
+    created = stored[rollback_id]
+    assert (created.kind, created.status) == ("rollback", "succeeded")
+    assert (created.from_sha, created.to_sha) == (COMMIT_TWO, COMMIT_ONE)
+    reversed_row = stored[reversed_id]
+    assert (reversed_row.kind, reversed_row.status) == ("deploy", "succeeded")
+    actions = await _stored_host_actions(db_session, host.id)
+    assert [(row.action, row.result) for row in actions] == [("deploy.rollback", "ok")]
+
+
+class _PostReadGatedSession:
+    """A session double that pauses the rollback handler just after its deployment read.
+
+    The handler stands at the pause with the reversed deployment row loaded and no host
+    claim taken yet — the window a concurrent delete of that host commits into, which is
+    the interleaving the finding describes. Everything else is delegated to the real
+    session untouched.
+    """
+
+    def __init__(self, session: AsyncSession, pause: tuple[asyncio.Event, asyncio.Event]) -> None:
+        self._session = session
+        self._pause = pause
+        self._paused = False
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate every method the test does not gate."""
+        return getattr(self._session, name)
+
+    async def get(self, entity: Any, ident: Any, **kwargs: Any) -> Any:
+        """Read the row, then stand at the pause once for the route's deployment read."""
+        row = await self._session.get(entity, ident, **kwargs)
+        if not self._paused and entity is models.Deployment:
+            self._paused = True
+            entered, release = self._pause
+            entered.set()
+            await asyncio.wait_for(release.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        return row
+
+
+async def test_a_rollback_whose_host_is_deleted_after_its_read_answers_404_not_500(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    operator_headers: dict[str, str],
+    admin_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    users: Any,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """A delete committing between the rollback's read and its write answers 404, never 500.
+
+    The rollback request is paused immediately after it has read the reversed deployment row,
+    while the host is still there, and the host is then deleted to completion through the
+    real route. This is the interleaving the finding reports: the handler already holds the
+    deployment and writes the rollback row and its audit row afterwards. The host claim
+    taken before the service is called finds the row gone and answers the uniform
+    ``404 not_found`` envelope; without it the insert would meet a host row the cascade had
+    removed and answer ``500 internal_error`` (plan 0.7.3, 0.14.1). The rollback and the
+    delete run on sessions of their own — the first request gets the gated session, the
+    delete a fresh one — so the two really overlap.
+    """
+    operator = await users.operator()
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    deployment = _deployment_row(host, target, requested_by=operator.id)
+    db_session.add(deployment)
+    await db_session.commit()
+    reversed_id = int(deployment.id)
+    fake_registry.register(host.id)
+    fake_registry.script_stream(
+        "deploy.rollback",
+        [_result_payload("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)],
+    )
+    read_entered, read_release = asyncio.Event(), asyncio.Event()
+    gated = _PostReadGatedSession(db_session, (read_entered, read_release))
+    factory = async_sessionmaker(bind=db_engine, expire_on_commit=False)
+    handed_out = False
+
+    async def _sessions() -> AsyncIterator[AsyncSession]:
+        """Hand the rollback request the gated session and the delete one of its own."""
+        nonlocal handed_out
+        if not handed_out:
+            handed_out = True
+            yield gated
+            return
+        async with factory() as session:
+            try:
+                yield session
+            except BaseException:
+                await session.rollback()
+                raise
+
+    app_instance.dependency_overrides[get_session] = _sessions
+    task = asyncio.create_task(
+        client.post(f"/api/v1/deployments/{reversed_id}/rollback", headers=operator_headers)
+    )
+    try:
+        await asyncio.wait_for(read_entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        deleted = await client.delete(f"/api/v1/hosts/{host.id}", headers=admin_headers)
+    finally:
+        read_release.set()
+        response = await asyncio.wait_for(task, timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+    await _settle_runs()
+
+    assert deleted.status_code == 204, deleted.text
+    assert response.status_code == 404, response.text
+    error = response.json()["error"]
+    assert error["code"] == "not_found"
+    assert error["message"] == "host not found"
+    assert error["details"] == {"host_id": host.id}
+    # Neither the rollback row, its idempotency key nor its audit row outlived the delete.
+    assert await _stored_deployments(db_session) == []
+    assert await _stored_host_actions(db_session, host.id) == []
+    assert await _stored_run_keys(db_session) == []
+
+
+async def test_a_rollback_write_overlapping_a_host_delete_answers_202_or_404_never_500(
+    app_instance: FastAPI,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    operator_headers: dict[str, str],
+    admin_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    users: Any,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """A rollback whose host is deleted underneath it answers 202 or 404, never a 500.
+
+    The rollback and the host delete run on sessions of their own so the two really
+    overlap. Claiming the host row ``FOR UPDATE`` orders them: the delete either commits
+    first, which leaves the rollback's locked host read with no row to answer ``404
+    not_found``, or the rollback commits first and the delete then removes the host and its
+    cascade. Either way the delete answers ``204``, the rollback answers its ``202`` or the
+    uniform ``not_found`` envelope, and no host, deployment, target or audit row survives
+    the cascade (plan 0.7.3, 0.14.1).
+    """
+    operator = await users.operator()
+    host, _token = await make_host()
+    target = await make_deployment_target(host)
+    deployment = _deployment_row(host, target, requested_by=operator.id)
+    db_session.add(deployment)
+    await db_session.commit()
+    reversed_id = int(deployment.id)
+    fake_registry.register(host.id)
+    fake_registry.script_stream(
+        "deploy.rollback",
+        [_result_payload("succeeded", from_sha=COMMIT_TWO, to_sha=COMMIT_ONE)],
+    )
+    _pin_one_session_per_request(app_instance, db_engine)
+
+    transport = httpx.ASGITransport(app=app_instance)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        accepted, deleted = await asyncio.gather(
+            http_client.post(
+                f"/api/v1/deployments/{reversed_id}/rollback", headers=operator_headers
+            ),
+            http_client.delete(f"/api/v1/hosts/{host.id}", headers=admin_headers),
+        )
+    await _settle_runs()
+
+    assert deleted.status_code == 204, deleted.text
+    assert accepted.status_code in {202, 404}, (
+        f"expected a started rollback or not_found, got {accepted.status_code}: {accepted.text}"
+    )
+    if accepted.status_code == 404:
+        error = accepted.json()["error"]
+        assert error["code"] == "not_found"
+        assert error["message"] == "host not found"
+        assert error["details"] == {"host_id": host.id}
+    else:
+        body = accepted.json()
+        assert body == {"deployment_id": body["deployment_id"]}
+
+    # The delete committed its cascade whichever request went first: no host row and none of
+    # the host-scoped rows the rollback wrote remain.
+    assert (
+        await db_session.scalar(
+            sa.select(sa.func.count()).select_from(models.Host).where(models.Host.id == host.id)
+        )
+        == 0
+    )
+    for model in (models.Deployment, models.DeploymentTarget, models.HostAction):
+        assert (
+            await db_session.scalar(
+                sa.select(sa.func.count()).select_from(model).where(model.host_id == host.id)
+            )
+            == 0
+        )

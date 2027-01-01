@@ -129,8 +129,15 @@ LIVE_EXPIRY = datetime.now(UTC) + timedelta(days=1)
 TICKET_SECONDS = 60
 TICKET_SLACK = timedelta(seconds=5)
 
-# How long one ASGI message or hub state change may take before a test fails.
-_WAIT_SECONDS = 2.0
+# How many event-loop turns a wait on in-process state may take before a test fails. Every
+# state these tests wait for is produced in this process, so turns of the loop — not
+# seconds of the host's clock — are what a wait is really bounded by: a descheduled process
+# can spend a wall-clock timeout inside one turn while the application is behaving.
+_WAIT_TURNS = 10_000
+
+# The fail-safe wall-clock bound on any wait, far above what a healthy in-process exchange
+# needs: it is there only so a wait that can never hold still fails instead of hanging.
+_WAIT_SECONDS = 30.0
 
 
 # --- Doubles for the session, the settings and the health probes -------------------
@@ -1139,12 +1146,24 @@ async def _connected(
 
 
 async def _wait_until(predicate: Callable[[], bool], *, budget: float = _WAIT_SECONDS) -> None:
-    """Yield to the event loop until ``predicate`` holds, failing past ``budget`` seconds."""
+    """Yield to the event loop until ``predicate`` holds.
+
+    The bound the wait is held to is turns of the event loop, because everything these
+    tests wait for is produced by the same loop: one yielded turn is all the socket task
+    needs to consume the next ASGI message, while a loaded host can stretch the seconds
+    between turns without the application doing anything wrong. ``budget`` seconds is a
+    fail-safe only, so a wait that can never hold still fails instead of hanging the suite.
+    """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + budget
+    turns = 0
     while not predicate():
-        if loop.time() >= deadline:
-            raise AssertionError("the expected stream state was not reached in time")
+        if turns >= _WAIT_TURNS or loop.time() >= deadline:
+            raise AssertionError(
+                "the expected stream state was not reached within"
+                f" {_WAIT_TURNS} event-loop turns or {budget:g}s"
+            )
+        turns += 1
         await asyncio.sleep(0)
 
 

@@ -151,8 +151,11 @@ observation rather than skipping past it:
    only, so a native backend run with no built dashboard still passes.)
 2. Mailpit or the Slack stub is up and answers with an error, or `GET /_health` does not carry
    `ok`.
-3. The bootstrap administrator's sign-in is refused. A `429` is waited out once by the server's
-   own `Retry-After` before the refusal is reported.
+3. The bootstrap administrator's sign-in is refused. It is presented through the same `Api`
+   client as every other dashboard request, which waits out each `429` by the server's own
+   `Retry-After` and presents the identical request again, repeating within a 90-second budget
+   for that request; only a refusal the limiter has not lifted by the end of that budget is
+   reported.
 4. The seed job's three simulated hosts have not all reported `up` within 180 seconds.
 5. The seeded fleet is missing what the modules read: a host whose reported cadence is outside
    30 s +/- 1 s, a host with no deployment target, or one of the four seeded rule shapes

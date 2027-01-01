@@ -765,8 +765,12 @@ describe('AlertsPage: the queue rows', () => {
     // that leaves `value` null and carries the number under `last_value` is
     // contract drift: the cell renders the em dash it uses for a missing value
     // rather than silently adopting the undeclared field (plan 0.14.1).
+    // The drifted number is distinctive on purpose: the age cell renders the
+    // elapsed time of `started_at` against the wall clock (for instance
+    // "242d 1h"), so a two-digit sentinel such as 42 would collide with the
+    // digits of a real age and fail this case on some run dates only.
     const drifted: AlertWithContext = {
-      instance: { ...FIRING_INSTANCE, value: null, last_value: 42 } as AlertInstance,
+      instance: { ...FIRING_INSTANCE, value: null, last_value: 987654 } as AlertInstance,
       rule: CPU_RULE,
       host: HOST_A,
     };
@@ -787,7 +791,7 @@ describe('AlertsPage: the queue rows', () => {
     // threshold still renders beneath it (finding F14), and the undeclared
     // field is never adopted as a reading.
     expect(observedCell?.textContent).toBe('—vs > 90 %');
-    expect(row).not.toHaveTextContent('42');
+    expect(row).not.toHaveTextContent('987654');
   });
 });
 

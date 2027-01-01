@@ -58,6 +58,13 @@ therefore held to the characters that column can hold and a stored label may
 carry (``app.schemas.common.validated_text``), so a value PostgreSQL would
 reject — a NUL byte, a lone surrogate — answers ``422`` naming ``labels`` at
 the boundary rather than a ``500`` from the driver.
+
+A log source's ``name`` is the same kind of free text, written verbatim into
+``log_sources.name``, another PostgreSQL ``text`` column. It is held to the same
+characters (``app.schemas.common.validated_text``) for the same reason: a NUL
+byte the driver refuses answers ``422`` naming ``name`` instead of failing the
+``INSERT`` as a ``500``, and the remaining C0 controls and DEL are refused with
+it because the stored name is rendered back in the dashboard's log-source list.
 """
 
 from __future__ import annotations
@@ -125,6 +132,9 @@ _LABEL_KEY_RULE = "label key must match ^[a-z0-9._-]{1,64}$"
 _LABEL_VALUE_RULE = "label value must be at most 256 characters"
 _LABEL_VALUE_TEXT_RULE = "label value must not contain control characters or unpaired surrogates"
 _LABEL_COUNT_RULE = "a host may carry at most 32 labels"
+_LOG_SOURCE_NAME_TEXT_RULE = (
+    "log source name must not contain control characters or unpaired surrogates"
+)
 _LOG_PATH_ABSOLUTE_RULE = "log path must be an absolute path"
 _ALLOWED_ROOT_ABSOLUTE_RULE = "allowed_root must be an absolute path"
 _TARGET_RULE = "target must not contain whitespace or control characters"
@@ -572,6 +582,12 @@ class LogSourceCreate(BaseModel):
     This is the first gate. The source is pushed to the agent as a
     ``config.sync`` frame (plan 0.4.2), and the agent re-validates the path
     against its local ``allowed_roots`` before it opens anything.
+
+    ``name`` is free text written verbatim into ``log_sources.name``, so it is
+    held to the characters that PostgreSQL ``text`` column can hold
+    (``app.schemas.common.validated_text``): a NUL byte the driver refuses — or a
+    lone surrogate no UTF-8 encoding can carry — answers ``422`` naming ``name``
+    instead of failing the ``INSERT`` as a ``500``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -580,6 +596,12 @@ class LogSourceCreate(BaseModel):
     path: str
     allowed_root: str
     enabled: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def _check_name_text(cls, value: str) -> str:
+        """Refuse a name carrying a control character or an unpaired surrogate."""
+        return validated_text(value, _LOG_SOURCE_NAME_TEXT_RULE)
 
     @model_validator(mode="after")
     def _check_path(self) -> LogSourceCreate:

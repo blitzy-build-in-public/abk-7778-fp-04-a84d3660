@@ -124,6 +124,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -259,6 +260,26 @@ _ALERT_EVENT_VERBS: Final[dict[str, str]] = {
 # bare ``firing`` spelling earlier rows and the test fixtures carry — :func:`_alert_event_kind`
 # renders both as the ``alert_firing`` timeline kind.
 _FIRING_EVENT_TYPES: Final[tuple[str, ...]] = ("firing", "alert_firing")
+
+# The wording each controlled ``host_status_events.reason`` token renders with in a
+# host-down summary (the vocabulary is ``app.services.uptime.OPEN_REASONS``). The
+# dashboard words the same tokens identically
+# (``frontend/src/features/uptime/IncidentTimeline.tsx``), so the sentence the API returns
+# reads the same as the one the timeline shows. A token outside this table is still
+# worded for the operator by :func:`_reason_wording`.
+_REASON_LABELS: Final[dict[str, str]] = {
+    "silence": "stopped reporting",
+    "agent_disconnected": "agent disconnected",
+    "host_down": "host down",
+    "closed": "interval closed",
+    "auth_failed": "authentication failed",
+}
+
+# The shape of a reason token, the pattern ``app.services.uptime`` enforces on a reason it
+# records. Used only to tell a snake_case token to humanise from free text a manual row
+# carries and must keep as recorded; the length bound is omitted because any snake_case
+# value is a token.
+_REASON_TOKEN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 def _fail(
@@ -830,6 +851,25 @@ def _alert_event_verb(kind: str) -> str:
     return remainder or "event"
 
 
+def _reason_wording(reason: str) -> str:
+    """Return the operator wording a recorded ``host_status_events.reason`` renders with.
+
+    The controlled vocabulary (``app.services.uptime.OPEN_REASONS``) is worded the way
+    the dashboard words it, so ``silence`` reads ``stopped reporting`` and
+    ``agent_disconnected`` reads ``agent disconnected``. The reason column carries no
+    CHECK constraint, so any other snake_case token has its underscores turned into
+    spaces (``custom_reason`` reads ``custom reason``) rather than being dropped, and a
+    value that is not a token at all — free text a manual row carries — is kept verbatim
+    so the recorded cause is never lost.
+    """
+    label = _REASON_LABELS.get(reason)
+    if label is not None:
+        return label
+    if _REASON_TOKEN.fullmatch(reason) is None:
+        return reason
+    return reason.replace("_", " ")
+
+
 def _incident_sort_key(row: IncidentRead) -> tuple[datetime, str, str, str, bool, int]:
     """Return the chronological sort key of one timeline row.
 
@@ -865,9 +905,10 @@ async def _collect_incidents(
 
     * The host boundaries come from :func:`app.services.uptime.status_transitions`, the
       interval module's own rule: a ``down`` interval becomes a ``host_down`` row naming
-      the recorded reason when there is one, and an ``up`` interval becomes a ``host_up``
-      row only when the host's preceding interval was ``down`` — the first ``up`` interval
-      after enrolment is not a recovery and is left out of the timeline.
+      the recorded reason in operator wording when there is one, and an ``up`` interval
+      becomes a ``host_up`` row only when the host's preceding interval was ``down`` — the
+      first ``up`` interval after enrolment is not a recovery and is left out of the
+      timeline.
     * ``alert_events`` created in the window, joined to their instance and rule, become
       one ``alert_*`` row each naming the rule, the verb and the host, with the instance's
       target in parentheses when it has one. The event's ``value`` is not read: a summary
@@ -903,7 +944,11 @@ async def _collect_incidents(
         host_name = names[boundary.host_id]
         if boundary.status == "down":
             reason = boundary.reason
-            summary = f"{host_name} went down ({reason})" if reason else f"{host_name} went down"
+            summary = (
+                f"{host_name} went down ({_reason_wording(reason)})"
+                if reason
+                else f"{host_name} went down"
+            )
             rows.append(
                 IncidentRead(
                     at=_as_utc(boundary.started_at),

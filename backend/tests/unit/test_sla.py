@@ -1477,7 +1477,7 @@ async def test_host_status_and_deployment_summaries_and_instants(store: _FakeSto
     rows = await sla.incidents(_FakeSession(data), start=START, stop=STOP)
 
     assert [(row.kind, row.summary) for row in rows] == [
-        ("host_down", "web-1 went down (silence)"),
+        ("host_down", "web-1 went down (stopped reporting)"),
         ("host_down", "web-1 went down"),
         ("host_up", "web-1 came back up"),
         ("deployment_failed", "Deployment of web-app failed on web-1"),
@@ -1490,6 +1490,50 @@ async def test_host_status_and_deployment_summaries_and_instants(store: _FakeSto
     assert rows[4].at == START + timedelta(minutes=30)
     assert all(row.alert_id is None for row in rows)
     assert all(row.host_id == HOST_A and row.host_name == "web-1" for row in rows)
+
+
+@pytest.mark.parametrize(
+    ("reason", "wording"),
+    [
+        ("silence", "stopped reporting"),
+        ("agent_disconnected", "agent disconnected"),
+        ("host_down", "host down"),
+        ("closed", "interval closed"),
+        ("auth_failed", "authentication failed"),
+        ("custom_reason", "custom reason"),
+        ("disk", "disk"),
+        ("Disk full (io_wait)", "Disk full (io_wait)"),
+    ],
+    ids=[
+        "silence",
+        "agent-disconnected",
+        "host-down",
+        "closed",
+        "auth-failed",
+        "unknown-token",
+        "plain-word",
+        "free-text",
+    ],
+)
+async def test_host_down_summary_words_the_recorded_reason(
+    store: _FakeStore, reason: str, wording: str
+) -> None:
+    """The recorded reason token reads as words, and a value that is not a token is kept.
+
+    The vocabulary ``app.services.uptime.OPEN_REASONS`` records is the controlled token
+    set, but the column carries no CHECK constraint: a token outside the table is still
+    worded rather than dropped, and free text a manual row carries stays verbatim so the
+    recorded cause never disappears from the sentence.
+    """
+    data = _window_data(
+        status_events=[(HOST_A, "down", START + timedelta(minutes=1), reason, None)]
+    )
+
+    rows = await sla.incidents(_FakeSession(data), start=START, stop=STOP)
+
+    assert [(row.kind, row.summary) for row in rows] == [
+        ("host_down", f"web-1 went down ({wording})")
+    ]
 
 
 async def test_an_up_interval_that_is_not_a_recovery_is_not_a_host_up(
@@ -1512,7 +1556,7 @@ async def test_an_up_interval_that_is_not_a_recovery_is_not_a_host_up(
     rows = await sla.incidents(_FakeSession(data), start=START, stop=STOP)
 
     assert [(row.kind, row.summary) for row in rows] == [
-        ("host_down", "web-1 went down (silence)"),
+        ("host_down", "web-1 went down (stopped reporting)"),
         ("host_up", "web-1 came back up"),
     ]
 

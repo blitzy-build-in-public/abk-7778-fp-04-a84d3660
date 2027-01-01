@@ -10,7 +10,8 @@ shape of plan 0.4.2. The models are validated directly: ingest runs these same p
 models through ``model_validate`` and serialises through the JSON dump exercised here. A
 log line's ``message`` is additionally held to the characters ``log_entries.message`` can
 hold — no control character and no unpaired surrogate — so the boundary answers ``422
-message`` instead of failing the insert.
+message`` instead of failing the insert; a report's ``agent_version`` is held the same way,
+because ingest writes it verbatim into ``hosts.agent_version``.
 """
 
 from __future__ import annotations
@@ -58,6 +59,11 @@ MEM_BYTE_FIELDS = ("used_bytes", "available_bytes", "total_bytes", "cached_bytes
 # The rule text `AgentLogLine.message` raises, asserted verbatim: a reworded rule is a
 # contract change and must fail here rather than pass silently.
 _MESSAGE_TEXT_RULE = "message must not contain control characters or unpaired surrogates"
+
+# The rule text `AgentReport.agent_version` raises, asserted verbatim for the same reason.
+_AGENT_VERSION_TEXT_RULE = (
+    "agent_version must not contain control characters or unpaired surrogates"
+)
 
 
 def _cpu(**overrides: object) -> dict[str, object]:
@@ -677,6 +683,67 @@ def test_agent_version_is_capped_at_64_characters() -> None:
     assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [
         ("string_too_long", ("agent_version",))
     ]
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        pytest.param("1.0.0\x00", id="nul-byte"),
+        pytest.param("1.0.0\x07", id="bell"),
+        pytest.param("1.0\n0", id="newline"),
+        pytest.param("1.0.0\x7f", id="del"),
+    ],
+)
+def test_agent_version_refuses_a_control_character(version: str) -> None:
+    """``agent_version`` is written verbatim into ``hosts.agent_version``, a ``text`` column.
+
+    PostgreSQL refuses a NUL byte outright, so a version carrying one reached the driver and
+    failed the host-row ``UPDATE`` as an unhandled ``500``. The boundary refuses it instead,
+    at the ``agent_version`` member the report named.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        AgentReport.model_validate(_report(agent_version=version))
+
+    assert [(e["type"], e["loc"], e["msg"]) for e in excinfo.value.errors()] == [
+        ("value_error", ("agent_version",), f"Value error, {_AGENT_VERSION_TEXT_RULE}")
+    ]
+
+
+def test_agent_version_refuses_a_lone_surrogate() -> None:
+    """A lone surrogate is not UTF-8 text; pydantic's own string check refuses it first.
+
+    ``agent_version`` declares a length bound, so pydantic validates the string itself before
+    the character rule runs: the refusal still names ``agent_version``.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        AgentReport.model_validate(_report(agent_version="1.0\ud800"))
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [
+        ("string_unicode", ("agent_version",))
+    ]
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        pytest.param("1.2.3", id="semver"),
+        pytest.param("1.2.3-rc1+build 🚀", id="prerelease-with-emoji"),
+    ],
+)
+def test_agent_version_accepts_printable_text(version: str) -> None:
+    """The character rule refuses controls only: a version string stays accepted."""
+    assert AgentReport.model_validate(_report(agent_version=version)).agent_version == version
+
+
+def test_a_refused_agent_version_message_never_echoes_the_rejected_value() -> None:
+    """The version reaches the log, so the rule text that refuses it repeats no input."""
+    with pytest.raises(ValidationError) as excinfo:
+        AgentReport.model_validate(_report(agent_version="hunter2\x00"))
+
+    messages = [e["msg"] for e in excinfo.value.errors()]
+
+    assert messages == [f"Value error, {_AGENT_VERSION_TEXT_RULE}"]
+    assert all("hunter2" not in message for message in messages)
 
 
 def test_collected_at_is_normalised_to_utc_and_serialised_as_zulu() -> None:

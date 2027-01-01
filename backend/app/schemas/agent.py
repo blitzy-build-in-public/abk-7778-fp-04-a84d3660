@@ -477,6 +477,18 @@ class ServiceSignalIn(BaseModel):
 # rejection rather than a silently misread payload.
 SUPPORTED_SCHEMA_VERSIONS: frozenset[int] = frozenset({1})
 
+# Refused ``agent_version`` text, as a rule message: fixed text that names the field
+# and never interpolates the value. ``app.services.ingest`` writes the reported version
+# verbatim into ``hosts.agent_version``, a PostgreSQL ``text`` column, so a NUL byte the
+# driver refuses outright — or a lone surrogate no UTF-8 encoding can carry — would
+# otherwise fail the host-row UPDATE as an unhandled ``500`` instead of answering
+# ``422`` naming ``agent_version``. The remaining C0 controls and DEL are refused with
+# them because the stored version is rendered back in the host header, where a newline
+# or an escape sequence rewrites what the operator reads.
+_AGENT_VERSION_TEXT_RULE: Final[str] = (
+    "agent_version must not contain control characters or unpaired surrogates"
+)
+
 
 class AgentReport(BaseModel):
     """One report as ``POST /api/v1/agent/reports`` carries it (plan 0.4.2).
@@ -503,6 +515,12 @@ class AgentReport(BaseModel):
       catalogue signature plus one generic row, 6 today — so a larger catalogue
       still fits while the list stays bounded at the boundary rather than only in
       the agent.
+    * ``agent_version`` is free text the agent reports about itself, and ingest
+      writes it verbatim into ``hosts.agent_version``, a PostgreSQL ``text``
+      column, so it is held to the characters that column can hold
+      (``app.schemas.common.validated_text``): a NUL byte the driver refuses — or
+      a lone surrogate no UTF-8 encoding can carry — answers ``422`` naming
+      ``agent_version`` instead of failing the host-row UPDATE as a ``500``.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -535,6 +553,12 @@ class AgentReport(BaseModel):
                 f"supported: {sorted(SUPPORTED_SCHEMA_VERSIONS)}"
             )
         return value
+
+    @field_validator("agent_version")
+    @classmethod
+    def _check_agent_version_text(cls, value: str) -> str:
+        """Refuse an agent version carrying a control character or an unpaired surrogate."""
+        return validated_text(value, _AGENT_VERSION_TEXT_RULE)
 
 
 # Refused log-line message text, as a rule message: fixed text that names the

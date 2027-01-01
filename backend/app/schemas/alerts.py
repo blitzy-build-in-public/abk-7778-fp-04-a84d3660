@@ -23,6 +23,14 @@ of being stored and silently never firing:
 * the threshold, the breach count and the repeat interval are bounded by
   ``app.security.allowlist`` — the one implementation of plan 0.7.2's bounds —
   never by a second copy of the numbers here.
+* ``name`` and ``target`` are free text written verbatim into PostgreSQL text
+  columns, so they are held to the characters those columns can hold
+  (``app.schemas.common.validated_text``): a NUL byte PostgreSQL refuses — and a
+  lone surrogate no UTF-8 encoding can carry — answers ``422`` naming the field
+  instead of failing the INSERT or UPDATE as a ``500``, and the other C0 controls
+  and DEL are refused with them because the stored value is rendered back in the
+  rules table, where a newline or an escape sequence rewrites what the operator
+  reads.
 
 No model in this module can carry a credential. :class:`ChannelConfig` holds
 recipients only: the SMTP relay's endpoint and its credentials, and the Slack
@@ -60,7 +68,7 @@ from typing import Annotated, Final, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.schemas.common import ULID, AppError, UtcDatetime, validate_email_address
+from app.schemas.common import ULID, AppError, UtcDatetime, validate_email_address, validated_text
 from app.schemas.hosts import HostRead
 
 __all__ = [
@@ -168,6 +176,19 @@ _PROCESS_PRESENT_COMPARISON_RULE: Final[str] = (
 _THRESHOLD_FLOOR_RULE: Final[str] = "threshold must be a finite number, zero or greater"
 _SILENCE_UNTIL_RULE: Final[str] = "until must be in the future"
 _SILENCE_REASON_RULE: Final[str] = "reason must not be blank"
+
+# Free-text rule messages. ``alert_rules.name`` and ``alert_rules.target`` are
+# written verbatim into PostgreSQL text columns, so each is held to the
+# characters such a column can carry: a NUL byte the driver refuses outright — or
+# a lone surrogate no UTF-8 encoding can hold — reached the database and failed
+# the INSERT/UPDATE as an unhandled 500 instead of being refused at the boundary.
+# The remaining C0 controls and DEL are refused with them, because the stored
+# value is rendered back in the rules table, where a newline or an escape
+# sequence rewrites what the operator reads. Fixed text, like every rule here:
+# neither interpolates the refused value, which reaches both the response body
+# and the log.
+_NAME_TEXT_RULE: Final[str] = "name must not contain control characters or unpaired surrogates"
+_TARGET_TEXT_RULE: Final[str] = "target must not contain control characters or unpaired surrogates"
 
 # The patch members that correspond to a column which cannot hold NULL. A
 # request that explicitly sends ``null`` for one of them is refused rather than
@@ -369,6 +390,18 @@ class AlertRuleCreate(BaseModel):
     repeat_interval_seconds: int = 3600
     enabled: bool = True
 
+    @field_validator("name")
+    @classmethod
+    def _check_name_text(cls, value: str) -> str:
+        """Refuse a name carrying a control character or an unpaired surrogate."""
+        return validated_text(value, _NAME_TEXT_RULE)
+
+    @field_validator("target")
+    @classmethod
+    def _check_target_text(cls, value: str) -> str:
+        """Refuse a target carrying a control character or an unpaired surrogate."""
+        return validated_text(value, _TARGET_TEXT_RULE)
+
     @model_validator(mode="after")
     def _check_rule_semantics(self) -> Self:
         """Enforce the cross-field rules of plan 0.4.6 and 0.7.3 on a new rule.
@@ -429,6 +462,30 @@ class AlertRuleUpdate(BaseModel):
     channel_config: ChannelConfig | None = None
     repeat_interval_seconds: int | None = None
     enabled: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _check_name_text(cls, value: str | None) -> str | None:
+        """Refuse a name carrying a control character or an unpaired surrogate.
+
+        An explicit ``null`` is left to :meth:`_check_supplied_fields`, which
+        refuses it with the field's own "may not be null" rule.
+        """
+        if value is None:
+            return None
+        return validated_text(value, _NAME_TEXT_RULE)
+
+    @field_validator("target")
+    @classmethod
+    def _check_target_text(cls, value: str | None) -> str | None:
+        """Refuse a target carrying a control character or an unpaired surrogate.
+
+        An explicit ``null`` is left to :meth:`_check_supplied_fields`, which
+        refuses it with the field's own "may not be null" rule.
+        """
+        if value is None:
+            return None
+        return validated_text(value, _TARGET_TEXT_RULE)
 
     @model_validator(mode="after")
     def _check_supplied_fields(self) -> Self:

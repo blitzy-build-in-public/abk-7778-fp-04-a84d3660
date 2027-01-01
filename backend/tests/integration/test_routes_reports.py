@@ -394,7 +394,7 @@ async def test_report_returns_the_seeded_numbers_timeline_and_window(
         ("alert_firing", "CPU above 90% fired on web-1"),
         ("alert_firing", "Disk above 85% fired on web-2 (/var/lib)"),
         ("alert_resolved", "CPU above 90% resolved on web-1"),
-        ("host_down", "web-1 went down (silence)"),
+        ("host_down", "web-1 went down (stopped reporting)"),
         ("deployment_failed", "Deployment of web-app failed on web-1"),
         ("host_up", "web-1 came back up"),
         ("deployment_failed", "Rollback of worker failed on web-2"),

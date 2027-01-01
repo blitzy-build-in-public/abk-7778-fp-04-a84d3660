@@ -980,7 +980,7 @@ async def test_incidents_merge_status_alerts_and_failed_deployments(
     # one sentence per row naming the host, the rule and its target where the rule has one,
     # and the target's service for a failed deployment.
     assert [row["summary"] for row in rows] == [
-        "sim-host-a went down (silence)",
+        "sim-host-a went down (stopped reporting)",
         "CPU above 90% fired on sim-host-a",
         "CPU above 90% silenced on sim-host-a",
         "Disk above 85% fired on sim-host-b (/var)",
@@ -1043,7 +1043,7 @@ async def test_the_timeline_filters_by_host_and_a_blank_filter_reads_the_fleet(
     )
     assert host_a.status_code == 200
     assert [row["kind"] for row in host_a.json()] == ["host_down"]
-    assert host_a.json()[0]["summary"] == "sim-host-a went down (agent_disconnected)"
+    assert host_a.json()[0]["summary"] == "sim-host-a went down (agent disconnected)"
 
     host_b = await client.get(
         "/api/v1/incidents", params={"host_id": HOST_B, **window}, headers=viewer_headers
@@ -1126,7 +1126,7 @@ async def test_the_timeline_window_is_half_open(
     assert [(row["kind"], datetime.fromisoformat(row["at"])) for row in rows] == [
         ("host_down", _at(60)),
     ]
-    assert rows[0]["summary"] == "sim-host-a went down (auth_failed)"
+    assert rows[0]["summary"] == "sim-host-a went down (authentication failed)"
 
 
 INCIDENT_BAD_WINDOWS = [

@@ -19,12 +19,14 @@
  * 2. A kind the bundle does not know still renders: its label is humanised
  *    (`some_new_kind` → `Some new kind`) and its tone is neutral, so a backend
  *    newer than the bundle cannot produce an uncoloured or missing row.
- * 3. A host-down summary carries the backend's controlled reason token
- *    (`app.services.uptime.OPEN_REASONS`, written by `app/services/sla.py` as
- *    `"{host} went down ({reason})"`), which is humanised on screen —
- *    `(silence)` reads `(stopped reporting)` — while a plain word that names no
- *    reason and an alert's parenthesised target (`(/)`, `(nginx.service)`,
- *    `(CPU above 90%)`) are left exactly as they came.
+ * 3. A host-down summary that still carries a raw controlled reason token
+ *    (`app.services.uptime.OPEN_REASONS`, the shape `"{host} went down
+ *    ({reason})"`) is humanised on screen — `(silence)` reads `(stopped
+ *    reporting)` — while a plain word that names no reason and an alert's
+ *    parenthesised target (`(/)`, `(nginx.service)`, `(CPU above 90%)`) are
+ *    left exactly as they came. `app/services/sla.py` now words the cause
+ *    itself (matching these labels), so the cases exercise the fallback path
+ *    for a row that arrives raw.
  * 4. The row's links are unchanged: the host name links to `/hosts/{id}` and an
  *    alert row links to `/alerts?alert={id}`, which `AlertsPage` reads.
  *
@@ -179,10 +181,12 @@ describe('IncidentTimeline — a kind is a toned badge', () => {
 
 describe('IncidentTimeline — the raw reason token is humanised', () => {
   /**
-   * A summary as the backend builds it, and the sentence the row must show.
-   * The first block is the host-down shape (`app/services/sla.py`); the second
-   * is every other shape the API emits, which must pass through untouched —
-   * an alert's target is a mount path, a systemd unit or the rule itself.
+   * A summary in the raw-token host-down shape and the sentence the row must
+   * show. The first block is the host-down shape (`app/services/sla.py` now
+   * words these causes itself, so a current row arrives already worded and is
+   * unchanged by the rewrite); the second is every other shape the API emits,
+   * which must pass through untouched — an alert's target is a mount path, a
+   * systemd unit or the rule itself.
    */
   const SUMMARY_CASES: readonly { summary: string; shown: string }[] = [
     {

@@ -5,7 +5,9 @@ rules its own docstrings state: a host name is ``^[a-z0-9-]{1,64}$`` and is neit
 case-folded; a host carries at most 32 labels whose keys match ``^[a-z0-9._-]{1,64}$`` and whose
 values are at most 256 characters of printable text — no C0 control character, DEL or unpaired
 surrogate; a log source's path is absolute and confined under its ``allowed_root`` on a path
-boundary, and the normalised path is what the model returns; a service check's ``kind`` fixes which
+boundary, and the normalised path is what the model returns, while its name is free text written
+verbatim and so is printable text too — no C0 control character, DEL or unpaired surrogate; a
+service check's ``kind`` fixes which
 of ``port`` and ``path`` are meaningful, while the update models judge no cross-field rule because
 a partial body names only the members it changes.
 
@@ -76,6 +78,9 @@ _LABEL_KEY_RULE = "label key must match ^[a-z0-9._-]{1,64}$"
 _LABEL_VALUE_RULE = "label value must be at most 256 characters"
 _LABEL_VALUE_TEXT_RULE = "label value must not contain control characters or unpaired surrogates"
 _LABEL_COUNT_RULE = "a host may carry at most 32 labels"
+_LOG_SOURCE_NAME_TEXT_RULE = (
+    "log source name must not contain control characters or unpaired surrogates"
+)
 _LOG_PATH_ABSOLUTE_RULE = "log path must be an absolute path"
 _ALLOWED_ROOT_ABSOLUTE_RULE = "allowed_root must be an absolute path"
 _LOG_PATH_CONTAINMENT_RULE = (
@@ -952,6 +957,73 @@ def test_a_log_source_name_is_bounded(name: str, error_type: str) -> None:
         LogSourceCreate(name=name, path="/var/log/app.log", allowed_root="/var/log")
 
     assert _locations(excinfo) == [(error_type, ("name",))]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("a\x00b", id="nul-byte"),
+        pytest.param("a\x07b", id="bell"),
+        pytest.param("a\nb", id="newline"),
+        pytest.param("a\x7fb", id="del"),
+    ],
+)
+def test_a_log_source_refuses_a_name_carrying_a_control_character(name: str) -> None:
+    """``log_sources.name`` is a UTF-8 ``text`` column written verbatim.
+
+    PostgreSQL refuses a NUL byte outright, so a name carrying one reached the driver and
+    failed the ``INSERT`` as an unhandled ``500``. The boundary refuses it instead, at the
+    ``name`` member the body named.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        LogSourceCreate(name=name, path="/var/log/app.log", allowed_root="/var/log")
+
+    assert _errors(excinfo) == [
+        ("value_error", ("name",), f"Value error, {_LOG_SOURCE_NAME_TEXT_RULE}")
+    ]
+
+
+def test_a_log_source_refuses_a_lone_surrogate_in_its_name() -> None:
+    """A lone surrogate is not UTF-8 text; pydantic's own string check refuses it first.
+
+    ``name`` declares a length bound, so pydantic validates the string itself before the
+    character rule runs: the refusal still names the ``name`` member.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        LogSourceCreate(name="a\ud800b", path="/var/log/app.log", allowed_root="/var/log")
+
+    assert _locations(excinfo) == [("string_unicode", ("name",))]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("app log", id="space"),
+        pytest.param("café", id="accented-latin"),
+        pytest.param("東京", id="cjk"),
+        pytest.param("deployed 🚀", id="astral-emoji"),
+    ],
+)
+def test_a_log_source_accepts_a_name_of_printable_text(name: str) -> None:
+    """The character rule refuses controls only: a space, any script and an emoji pass."""
+    source = LogSourceCreate(name=name, path="/var/log/app.log", allowed_root="/var/log")
+
+    assert source.name == name
+
+
+def test_a_refused_log_source_name_message_never_echoes_the_rejected_value() -> None:
+    """A source name can itself carry a secret-shaped string, and the message reaches the log.
+
+    Pydantic's own ``ValidationError`` rendering repeats the input; the rule message the module
+    raises — the text that reaches the response body and the log — never does.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        LogSourceCreate(name="hunter2\x00", path="/var/log/app.log", allowed_root="/var/log")
+
+    messages = [error["msg"] for error in excinfo.value.errors()]
+
+    assert messages == [f"Value error, {_LOG_SOURCE_NAME_TEXT_RULE}"]
+    assert all("hunter2" not in message for message in messages)
 
 
 def test_an_empty_log_source_update_sets_no_member() -> None:

@@ -39,12 +39,14 @@
  *   `frontend/src/api/types.ts`), which is why the label and tone maps cover
  *   today's kinds and `kindLabel`/`kindTone` carry anything else through
  *   humanised and neutral rather than failing.
- * - A summary is the backend's sentence with the one machine-readable token it
- *   carries humanised: a host-down interval's cause is a controlled snake_case
- *   token (`app.services.uptime.OPEN_REASONS`) that the API writes as
- *   `"{host} went down ({reason})"`, so the trailing reason reads as words —
- *   `(silence)` becomes `(stopped reporting)` — while every other summary,
- *   including an alert's parenthesised target, is rendered exactly as it came.
+ * - A summary is the backend's sentence, shown as it came. The one machine-
+ *   readable token a row may still carry — a host-down interval's cause, a
+ *   controlled snake_case token from `app.services.uptime.OPEN_REASONS` — is
+ *   humanised when it arrives raw as `"{host} went down ({reason})"`, so
+ *   `(silence)` reads `(stopped reporting)`. `app.services.sla` now words that
+ *   cause itself, so a current row already reads `(stopped reporting)` and is
+ *   left exactly as it came, as is every other summary, an alert's
+ *   parenthesised target included.
  * - `undefined` rows is the loading surface, `[]` is the complete answer "no
  *   incidents in this window", and a non-empty error replaces the list. Rows
  *   already on screen stay while a new window loads.
@@ -183,11 +185,14 @@ function kindTone(kind: string): StatusTone {
 }
 
 /**
- * The wording each controlled reason token becomes on screen. The tokens are
- * the vocabulary `GET /api/v1/incidents` puts inside a host-down summary —
- * `app.services.uptime.OPEN_REASONS` on the backend — and the codes the
- * liveness sweep, channel presence and the interval closer actually record
- * (`silence`, `agent_disconnected`, `host_down`, `closed`, `auth_failed`).
+ * The wording each controlled reason token becomes on screen when a host-down
+ * summary still carries the raw token. The tokens are the vocabulary the
+ * backend records in `host_status_events.reason` —
+ * `app.services.uptime.OPEN_REASONS` — and the codes the liveness sweep,
+ * channel presence and the interval closer actually record (`silence`,
+ * `agent_disconnected`, `host_down`, `closed`, `auth_failed`).
+ * `backend/app/services/sla.py` words the same tokens identically, so this
+ * table is the fallback for a row that arrives with a raw token.
  */
 const REASON_LABELS: Readonly<Record<string, string>> = {
   silence: 'stopped reporting',
@@ -207,23 +212,28 @@ const REASON_TOKEN = /^[a-z][a-z0-9_]*$/;
 
 /**
  * The marker a host-down summary carries ahead of its reason. The backend
- * builds that row as `"{host} went down ({reason})"`
- * (`backend/app/services/sla.py`), and no other timeline kind uses the shape:
- * an alert summary reads `"{rule} {verb} on {host}"` with its target appended
- * as a second parenthetical.
+ * builds that row as `"{host} went down ({wording})"`
+ * (`backend/app/services/sla.py`, which words the recorded reason itself; a
+ * row written before that still carries the raw token in the same shape), and
+ * no other timeline kind uses the shape: an alert summary reads
+ * `"{rule} {verb} on {host}"` with its target appended as a second
+ * parenthetical.
  */
 const DOWN_SUMMARY_MARKER = ' went down (';
 
 /**
- * A timeline summary with its raw reason token humanised.
+ * A timeline summary with a raw reason token humanised.
  *
- * Only one shape is rewritten: a summary the backend built as
+ * Only one shape is rewritten: a summary in the host-down sentence form
  * `"{host} went down ({reason})"` whose **trailing** parenthetical holds a
  * controlled reason token. `silence` becomes `stopped reporting` and the rest
  * of the known vocabulary is in {@link REASON_LABELS}; any other snake_case
  * token has its underscores turned into spaces (`custom_reason` → `custom
- * reason`). Everything else is returned verbatim: a trailing parenthetical
- * that is not a token — an alert's target such as `(/)`, `(nginx.service)` or
+ * reason`). `app.services.sla` words the cause itself, so a current row is
+ * returned unchanged — its wording carries no snake_case token — and this
+ * rewrite is what keeps a row that still arrives with the raw token readable.
+ * Everything else is returned verbatim: a trailing parenthetical that is not
+ * a token — an alert's target such as `(/)`, `(nginx.service)` or
  * `(CPU above 90%)`, or a plain word like `(disk)` that names no known reason
  * — and any summary that is not a host-down sentence at all. Nothing before
  * the reason is touched, so the host name and the sentence around it stay the

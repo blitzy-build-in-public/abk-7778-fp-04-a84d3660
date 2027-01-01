@@ -1012,8 +1012,8 @@ const PLACEMENT_CASES: readonly PlacementCase[] = [
     expected: [['host-a', { side: 'above', shiftPx: 0, showPorts: true }]],
   },
   {
-    // The frame ends at x=120 while the 54 px-wide block centred on x=100
-    // reaches 127: no side of the node puts the block inside the frame.
+    // The frame ends at x=120 while the 70 px-wide block centred on x=100 spans
+    // 65..135: no side of the node puts the block inside the frame.
     name: '(k) a label wider than the frame at its side is left undrawn',
     labels: [labelLayout('host-a', 'host', 'sim-host-a', 100, 100, '8080')],
     scale: 1,
@@ -1051,10 +1051,11 @@ const PLACEMENT_CASES: readonly PlacementCase[] = [
     ],
   },
   {
-    // host-b's below block reaches the point (108, 108), 11.3 px from host-a's
-    // centre: outside the disc's radius plus clearance (6 + 4), but inside the
-    // bounding square's corner. The disc is what is painted, so the block stays
-    // below rather than being pushed above the node.
+    // host-b's below block spans x 107.5..114.5 and its nearest point to host-a's
+    // centre (100, 100) is (107.5, 108), 10.97 px away: outside the disc's radius
+    // plus clearance (6 + 4), but inside the bounding square grown by the same
+    // clearance. The disc is what is painted, so the block stays below rather
+    // than being pushed above the node.
     name: '(m) a block clipping only the empty corner of a host circle keeps its below anchor',
     labels: [
       labelLayout('host-a', 'host', 'a', 100, 100, null),

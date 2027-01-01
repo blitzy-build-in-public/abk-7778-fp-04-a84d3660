@@ -129,15 +129,26 @@ LIVE_EXPIRY = datetime.now(UTC) + timedelta(days=1)
 TICKET_SECONDS = 60
 TICKET_SLACK = timedelta(seconds=5)
 
-# How many event-loop turns a wait on in-process state may take before a test fails. Every
+# How many event-loop turns any wait in this module may take before a test fails. Every
 # state these tests wait for is produced in this process, so turns of the loop — not
-# seconds of the host's clock — are what a wait is really bounded by: a descheduled process
-# can spend a wall-clock timeout inside one turn while the application is behaving.
+# seconds of the host's clock — are what a wait is bounded by: a descheduled process can
+# spend an arbitrary amount of wall-clock time inside one turn while the application is
+# behaving, so a bound on the clock would fail there while the application was correct. A
+# turn bound still fails rather than hangs, because every turn hands control back to the
+# loop: a state that can never be reached is reported after _WAIT_TURNS turns instead of
+# spinning forever.
 _WAIT_TURNS = 10_000
 
-# The fail-safe wall-clock bound on any wait, far above what a healthy in-process exchange
-# needs: it is there only so a wait that can never hold still fails instead of hanging.
-_WAIT_SECONDS = 30.0
+# The turns spent on a bare yield before each turn of a wait costs real time instead. The
+# first turns are the common case: state produced on this loop — a subscription applied, a
+# log record written, an envelope queued — is there within a turn or two, so a bare yield
+# reaches it at no cost. The handshake is the exception: its dependency hashes the refresh
+# secret with argon2id on a worker thread, so the accept message arrives when that thread
+# finishes, however many turns the loop takes meanwhile. From _SPIN_TURNS on, each turn
+# waits _TURN_DELAY, which gives such a thread up to (_WAIT_TURNS - _SPIN_TURNS) *
+# _TURN_DELAY seconds of real time to answer while leaving the bound on turns.
+_SPIN_TURNS = 32
+_TURN_DELAY = 0.005
 
 
 # --- Doubles for the session, the settings and the health probes -------------------
@@ -1032,6 +1043,25 @@ async def test_an_exhausted_ticket_mint_allowance_leaves_the_search_allowance_un
 # --- WS /api/v1/stream, driven over the ASGI protocol ----------------------------
 
 
+async def _turns_until(predicate: Callable[[], bool], *, what: str) -> None:
+    """Yield event-loop turns until ``predicate`` holds, failing past the turn bound.
+
+    The bound is turns of the event loop rather than seconds of the host's clock, because
+    everything these waits observe is produced by this process: a loaded or descheduled
+    host can stretch the wall clock between two turns without the application doing
+    anything wrong, and a wait that gave up on the clock would fail there. Yielding a turn
+    is also what lets the application's own worker threads answer — the handshake's argon2id
+    verify is the one such hop these tests make — so from :data:`_SPIN_TURNS` on each turn
+    waits :data:`_TURN_DELAY`. A predicate that can never hold still fails instead of
+    hanging, because each turn hands control back to the loop and the turns are counted.
+    """
+    for turn in range(_WAIT_TURNS):
+        if predicate():
+            return
+        await asyncio.sleep(0 if turn < _SPIN_TURNS else _TURN_DELAY)
+    raise AssertionError(f"{what} was not reached within {_WAIT_TURNS} event-loop turns")
+
+
 def _scope(path: str, query: str, cookie: str | None) -> dict[str, Any]:
     """Return the ASGI websocket scope one browser handshake arrives in."""
     headers = [
@@ -1095,7 +1125,10 @@ class _Socket:
 
     async def next_message(self) -> dict[str, Any]:
         """Return the next ASGI message the application sent, failing if none arrives."""
-        return await asyncio.wait_for(self._outbox.get(), timeout=_WAIT_SECONDS)
+        await _turns_until(
+            lambda: not self._outbox.empty(), what="an ASGI message from the application"
+        )
+        return self._outbox.get_nowait()
 
     async def next_frame(self) -> dict[str, Any]:
         """Return the next JSON frame the application sent; a close frame fails the test."""
@@ -1120,11 +1153,15 @@ class _Socket:
 
     async def disconnect(self) -> None:
         """Close the browser side and wait for the handler to finish."""
-        if self.task is None:
+        task = self.task
+        if task is None:
             return
-        if not self.task.done():
+        if not task.done():
             self._inbox.put_nowait({"type": "websocket.disconnect", "code": 1000})
-        await asyncio.wait_for(self.task, timeout=_WAIT_SECONDS)
+        await _turns_until(task.done, what="the stream handler to finish")
+        # Reading the outcome raises a handler failure, as awaiting the task did, so a
+        # broken handler still fails the test that drove it.
+        task.result()
 
 
 @asynccontextmanager
@@ -1145,26 +1182,9 @@ async def _connected(
         await socket.disconnect()
 
 
-async def _wait_until(predicate: Callable[[], bool], *, budget: float = _WAIT_SECONDS) -> None:
-    """Yield to the event loop until ``predicate`` holds.
-
-    The bound the wait is held to is turns of the event loop, because everything these
-    tests wait for is produced by the same loop: one yielded turn is all the socket task
-    needs to consume the next ASGI message, while a loaded host can stretch the seconds
-    between turns without the application doing anything wrong. ``budget`` seconds is a
-    fail-safe only, so a wait that can never hold still fails instead of hanging the suite.
-    """
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + budget
-    turns = 0
-    while not predicate():
-        if turns >= _WAIT_TURNS or loop.time() >= deadline:
-            raise AssertionError(
-                "the expected stream state was not reached within"
-                f" {_WAIT_TURNS} event-loop turns or {budget:g}s"
-            )
-        turns += 1
-        await asyncio.sleep(0)
+async def _wait_until(predicate: Callable[[], bool]) -> None:
+    """Yield to the event loop until the stream state ``predicate`` names holds."""
+    await _turns_until(predicate, what="the expected stream state")
 
 
 async def _refusal(app: FastAPI, *, query: str, cookie: str | None = REFRESH_COOKIE) -> int:

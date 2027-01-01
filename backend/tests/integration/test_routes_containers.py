@@ -748,17 +748,23 @@ async def test_the_action_rate_limit_answers_429_with_retry_after(
     database: _Database,
     registry: FakeAgentRegistry,
     operator_headers: dict[str, str],
+    clock: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Thirty host actions a minute per user (plan 0.7.3); the thirty-first is refused.
 
-    The limiter refills continuously — half a token a second for this budget — so a burst of
-    thirty requests that takes two seconds over HTTP refills a token as it runs and would
-    admit the thirty-first. Its clock is pinned here, the seam the other limit tests in this
-    suite use, so only the count decides the answer and a slow host cannot refill a token
-    mid-test.
+    Both clocks the answer depends on are pinned, the seam the other limit tests in this
+    suite use. The limiter refills continuously — half a token a second for this budget — so
+    a burst of thirty requests that takes two seconds over HTTP refills a token as it runs
+    and would admit the thirty-first; pinning its clock leaves only the count to decide the
+    answer. The action service's UTC clock stamps the five-second container-listing cache,
+    so pinning it keeps the one scripted ``docker.list`` fresh for the whole loop instead of
+    letting a slow host expire the cache mid-test and send an unscheduled listing.
     """
     monkeypatch.setattr(deps_module, "limiter", Limiter(clock=lambda: 1_000.0))
+    monkeypatch.setattr(
+        actions, "_now", lambda moment=None: clock.now if moment is None else moment
+    )
     for _ in range(HOST_ACTIONS_PER_USER[0]):
         registry.expect("docker.start", {"container": _LISTED})
     headers = operator_headers

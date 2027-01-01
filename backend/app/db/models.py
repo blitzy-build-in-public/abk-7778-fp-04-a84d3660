@@ -863,8 +863,11 @@ class ServiceHealthEvent(Base):
         # order, and discovery reads the newest event per service; the table is retained 30 days
         # (plan 0.4.4) and PostgreSQL does not index a foreign key column on its own.
         sa.Index("ix_services_health_events_service_created", "service_id", "created_at", "id"),
-        # The 30-day retention batch delete (plan 0.4.4) filters created_at < cutoff with no
-        # service_id predicate, so the index above cannot serve it.
+        # The 30-day retention batch delete (plan 0.4.4) selects rows by created_at < cutoff
+        # across every service and excludes each service's newest event through a NOT IN over
+        # a whole-table DISTINCT ON (service_id) subquery, so its only service_id reference is
+        # that anti-join and nothing bounds the range scan by service_id; the index above
+        # cannot serve it.
         sa.Index("ix_services_health_events_created_at", "created_at"),
     )
 

@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import sys
+import time
 from collections.abc import Iterator
 
 import pytest
@@ -66,6 +67,19 @@ _ENCODED_CREDENTIAL_QUERY = (
     + "%40postgres%3A5432%2Ffleetview"
     + "&limit=5"
 )
+
+# Runs of the characters the DSN scheme class matches — letters and ``+`` — long
+# enough that a scheme scanned quadratically costs minutes while one scanned
+# linearly costs milliseconds: 200 KB of it took about 150 s inside `redact()`
+# before the lookbehind guard on `_DSN_CREDENTIAL_PATTERN` and takes about 10 ms
+# after. Each is one run holding no ``://``, so no DSN match can start in it.
+_LONG_LETTER_RUN = "a" * 200_000
+_LONG_MIXED_CASE_RUN = "aB" * 100_000
+_LONG_PLUS_LETTER_RUN = "a+" * 100_000
+# The wall-clock ceiling the linearity regression allows a 200 KB run: two orders
+# of magnitude above the ~10 ms a linear scan costs, so it cannot flake on a
+# loaded host, and four orders below the quadratic pattern's ~150 s.
+_LINEAR_REDACTION_BUDGET_SECONDS = 5.0
 
 # Loggers whose configuration install_log_redaction touches or the tests set up.
 _TOUCHED_LOGGER_NAMES = (
@@ -199,6 +213,90 @@ def test_padded_basic_credential_does_not_swallow_the_next_field() -> None:
 def test_ordinary_url_is_left_alone(url: str) -> None:
     text = f"GET {url} 200"
     assert redact(text) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            f"connect {_DSN}",
+            "connect postgresql+asyncpg://fleetview:***@postgres:5432/fleetview",
+            id="lowercase-scheme-with-plus",
+        ),
+        pytest.param(
+            "POSTGRESQL://fleetview:" + _DSN_PASSWORD + "@postgres:5432/fleetview",
+            "POSTGRESQL://fleetview:***@postgres:5432/fleetview",
+            id="uppercase-scheme",
+        ),
+        pytest.param(
+            "AA+B://User:" + _DSN_PASSWORD + "@Host",
+            "AA+B://User:***@Host",
+            id="plus-in-scheme",
+        ),
+        pytest.param(
+            "xpostgresql://u:" + _DSN_PASSWORD + "@h",
+            "xpostgresql://u:***@h",
+            id="scheme-preceded-by-letters",
+        ),
+        pytest.param(
+            "postgresql://user@host/db",
+            "postgresql://user@host/db",
+            id="passwordless-dsn-left-alone",
+        ),
+    ],
+)
+def test_dsn_password_is_redacted_whatever_the_scheme_looks_like(text: str, expected: str) -> None:
+    """A DSN password is masked, and a DSN carrying none is left readable.
+
+    The scheme class covers every letter plus ``+``, and the fixed-width
+    lookbehind that keeps the pattern linear must not narrow where a match may
+    start: an uppercase scheme, a ``+`` in the scheme and a scheme preceded by
+    other letters all redact, while a passwordless DSN stays as it was.
+    """
+    assert redact(text) == expected
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        pytest.param(_LONG_LETTER_RUN, id="lowercase-letters"),
+        pytest.param(_LONG_MIXED_CASE_RUN, id="mixed-case-letters"),
+        pytest.param(_LONG_PLUS_LETTER_RUN, id="letters-and-plus"),
+    ],
+)
+def test_redacting_a_long_run_of_scheme_characters_stays_linear(run: str) -> None:
+    """A long letter run costs one scan, not one scan from every start position.
+
+    ``redact()`` runs the DSN pattern on every log record message and argument
+    while the logging lock is held, so a scheme that backtracks quadratically
+    inside a run of letters would hold that lock — and the event loop thread —
+    for minutes on a string a caller can influence. The pattern is linear now, so
+    the ceiling sits two orders of magnitude above the real cost. The run holds
+    no ``://`` and therefore no credential, so the text comes back unchanged.
+    """
+    started = time.perf_counter()
+    redacted = redact(run)
+    elapsed = time.perf_counter() - started
+
+    assert redacted == run
+    assert elapsed < _LINEAR_REDACTION_BUDGET_SECONDS
+
+
+def test_a_dsn_credential_inside_a_long_letter_run_is_still_redacted() -> None:
+    """The lookbehind guard stops the rescan without stopping the match beside it.
+
+    A credential following a 200 KB run of letters is still masked and the run
+    itself survives intact, so making the pattern linear weakened nothing that
+    the DSN pattern redacted.
+    """
+    text = f"{_LONG_LETTER_RUN} {_DSN}"
+
+    redacted = redact(text)
+
+    assert redacted == (
+        f"{_LONG_LETTER_RUN} postgresql+asyncpg://fleetview:***@postgres:5432/fleetview"
+    )
+    assert _DSN_PASSWORD not in redacted
 
 
 # Every position a browser socket's ``?ticket=`` value reaches a log line in:

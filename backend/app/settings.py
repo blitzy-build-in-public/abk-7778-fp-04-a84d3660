@@ -72,7 +72,15 @@ _WEBHOOK_URL_PATTERN = re.compile(
     r"(?i)\bhttps?://[^\s\"'<>]*(?:webhook|hooks?(?:[./]|:)|slack)[^\s\"'<>]*"
 )
 _BEARER_PATTERN = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]+")
-_DSN_CREDENTIAL_PATTERN = re.compile(r"(?i)([a-z+]+://[^:/\s]+:)[^@\s]+@")
+# The scheme run is guarded by a fixed-width lookbehind so matching stays linear.
+# Without it the engine tries a match at every start position, and inside a long
+# run of letters that contains no ``://`` each position makes ``[a-z+]+`` scan the
+# rest of the run and backtrack looking for the literal — quadratic work on a
+# string a caller can influence, which would hold the logging lock and the event
+# loop thread for minutes. Only the first character of a maximal run can start a
+# match that ``://`` follows, and that is where the leftmost match already
+# started, so the guard changes no match and each run is scanned once.
+_DSN_CREDENTIAL_PATTERN = re.compile(r"(?i)(?<![a-z+])([a-z+]+://[^:/\s]+:)[^@\s]+@")
 # A browser socket cannot set a request header, so it presents its single-use
 # ticket as ``?ticket=<value>`` in the handshake target, and uvicorn's own
 # handshake log prints that target with its query string on both the accepted

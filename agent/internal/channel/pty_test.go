@@ -48,6 +48,13 @@ const (
 	// with. The session's own test has already finished by then, so the reason
 	// only records who closed the shell last.
 	ptyTestCleanupReason = "test_cleanup"
+
+	// ptyTestPrompt is the prompt a test gives its shell through a .profile when
+	// the test has to wait for the shell itself to be reading. It is a sentinel
+	// of its own rather than the "# " or "$ " the login profile derives from the
+	// uid, so the wait cannot be satisfied by the prompt of a profile the runner
+	// happens to have.
+	ptyTestPrompt = "fv-pty-ready> "
 )
 
 // ---------------------------------------------------------------------------
@@ -274,6 +281,23 @@ func ptyAwaitOutput(t *testing.T, out *ptyCapture, want string, timeout time.Dur
 	return ""
 }
 
+// ptyAwaitPrompts waits for the shell to have printed its prompt want times and
+// returns everything captured by then. A prompt is the only witness that the
+// shell is reading again: an interactive shell prints one after installing its
+// signal handlers and entering its read loop, and dash prints a fresh one once
+// it has handled an interrupt, so a wait for the count answers both questions.
+// A timeout is fatal and prints the count it reached and what the shell did say.
+func ptyAwaitPrompts(t *testing.T, out *ptyCapture, prompt string, want int, timeout time.Duration) string {
+	t.Helper()
+	count := func() int { return strings.Count(out.text(), prompt) }
+	if ptyWaitFor(t, timeout, func() bool { return count() >= want }) {
+		return out.text()
+	}
+	t.Fatalf("pty output held %d copies of the prompt %q after %s, want %d; captured %q",
+		count(), prompt, timeout, want, out.text())
+	return ""
+}
+
 // ptyAwaitReason waits for the session to record want as its end-of-session
 // reason — the epitaph the router puts in the stream.end frame.
 func ptyAwaitReason(t *testing.T, s *Session, want string, timeout time.Duration) {
@@ -468,9 +492,26 @@ func TestPTYInputMetacharactersAreTypedNotExecuted(t *testing.T) {
 		t.Fatalf("write canary %s: %v", canary, err)
 	}
 
-	m := NewPTYManager(ptyTestOptions(t, nil))
+	// The prompt the waits below count is the test's own sentinel, set by a
+	// .profile in a per-test HOME: the login profile's "# " or "$ " depends on
+	// the uid, and this test waits on the shell's prompt rather than on the echo.
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".profile"),
+		[]byte("PS1='"+ptyTestPrompt+"'\n"), 0o600); err != nil {
+		t.Fatalf("write .profile in %s: %v", home, err)
+	}
+	opts := ptyTestOptions(t, nil)
+	opts.Env = []string{"PATH=" + defaultPTYPath, "HOME=" + home}
+	m := NewPTYManager(opts)
 	s := ptyOpen(t, m, 80, 24)
 	out, loopDone := ptyStartReadLoop(s)
+
+	// Nothing is typed until the shell prints its first prompt: a shell that has
+	// not yet installed its SIGINT handler dies on the default disposition when
+	// the Ctrl-C below arrives, and it installs the handler on its way to that
+	// prompt. Waiting for it is what makes the interrupt land on a shell that
+	// can handle it.
+	ptyAwaitPrompts(t, out, ptyTestPrompt, 1, ptyTestTimeout)
 
 	const typed = "; rm -rf /"
 	if _, err := s.Write([]byte(typed)); err != nil {
@@ -484,6 +525,19 @@ func TestPTYInputMetacharactersAreTypedNotExecuted(t *testing.T) {
 	if _, err := s.Write([]byte{0x03}); err != nil {
 		t.Fatalf("write Ctrl-C: %v", err)
 	}
+	// The shell prints one more prompt when it has handled the interrupt, and
+	// until it does a line typed here can be discarded by the SIGINT the kernel
+	// delivers when the shell next runs: the line is already in the tty, the
+	// shell reads it, then answers the signal by dropping what it read. The
+	// second prompt is the witness that the interrupt is behind us, so the
+	// follow-up command written after it cannot be swallowed.
+	settled := ptyAwaitPrompts(t, out, ptyTestPrompt, 2, ptyTestTimeout)
+	// What the shell printed between the typed line and the fresh prompt — its
+	// answer to the interrupt — printed for the record.
+	if at := strings.Index(settled, typed); at >= 0 {
+		t.Logf("shell answered Ctrl-C with %q", settled[at+len(typed):])
+	}
+
 	// The shell is still reading its prompt and still answering commands: "23"
 	// appears only in the answer, never in the echo of the arithmetic.
 	if _, err := s.Write([]byte("echo $((20+3))\n")); err != nil {

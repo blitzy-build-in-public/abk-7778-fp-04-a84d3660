@@ -992,9 +992,12 @@ async def _latest_events(
     """Return the newest health event of every service id that has one.
 
     One query for every service in hand, and PostgreSQL returns one row per
-    service — its newest event — instead of every transition the service recorded
-    inside the 30-day window ``services_health_events`` is kept for (plan 0.4.4):
-    a list page holds up to ``MAX_LIST_LIMIT`` services and a report touches every
+    service — its newest event — instead of every transition the table still
+    holds for it: the statement applies no age bound, because retention deletes
+    a transition once it passes the 30-day window ``services_health_events`` is
+    kept for (plan 0.4.4) yet keeps every service's newest event at any age,
+    that row being the service's current status rather than history. A list
+    page holds up to ``MAX_LIST_LIMIT`` services and a report touches every
     service of one host, and a flapping service accumulates thousands of events,
     so fetching them all would grow with the table rather than with the fleet.
     ``DISTINCT ON`` is what moves that reduction into the database; the order

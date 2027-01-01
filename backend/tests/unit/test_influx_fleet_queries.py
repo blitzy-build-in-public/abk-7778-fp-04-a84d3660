@@ -12,8 +12,9 @@ is what QA finding F08 asked for. What the suite pins, and why each pin matters:
 * **One bucket rule, no literal.** The trend builder reads the bucket
   :func:`app.influx.queries.bucket_for` names for the resolution it is handed and adds
   ``aggregateWindow(every: <5m|1h>, fn: mean, createEmpty: false)`` only for the two rollup
-  buckets — the pipeline :func:`app.influx.queries.metric_query` renders (plan 0.4.4). The
-  module spells no bucket name of its own and no ``usage_total`` field, because bucket names
+  buckets — this builder's own pipeline, where :func:`app.influx.queries.metric_query` aggregates
+  nothing at any resolution and returns the rollup buckets' stored points as stored (plan 0.4.4).
+  The module spells no bucket name of its own and no ``usage_total`` field, because bucket names
   are configuration and utilisation is derived (plan 0.4.7).
 * **Only validated host ids are interpolated.** Flux has no bind parameters, so each id is
   checked against the shared ULID type before it reaches the query text; a tag value a host
@@ -109,7 +110,7 @@ DISK_LATEST_QUERY = (
 
 # The three trend pipelines over three windows that choose each bucket: one hour, one day,
 # forty-five days. The raw read carries no aggregate; the two rollup reads carry the mean
-# over their bucket's period, exactly as `metric_query` renders it.
+# over their bucket's period, where `metric_query` returns the stored points as stored.
 TREND_RAW_QUERY = (
     'from(bucket: "site_raw")\n'
     "    |> range(start: 2026-03-01T09:00:00Z, stop: 2026-03-01T10:00:00Z)\n"

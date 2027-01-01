@@ -11,7 +11,8 @@ however many hosts the fleet holds — the hosts are filtered together with
 :func:`app.influx.queries.availability_query` already uses, and each record
 keeps the ``host_id`` column so the caller can attribute it to its host.
 
-Every decision the single-host builders make is reused rather than restated:
+The single-host builders' choices are reused rather than restated, save for the
+aggregate a rollup trend read carries, which is this module's own:
 
 * **Which bucket answers a window.** The trend builder takes the
   :class:`~app.influx.queries.Resolution` that
@@ -25,10 +26,12 @@ Every decision the single-host builders make is reused rather than restated:
 * **What the pipeline renders.** The measurement, the field name and every tag
   column come from constants of this module (``cpu``/``usage_idle``/``cpu-total``
   for cpu, ``mem``/``used_percent``, ``disk``/``used_percent`` with its ``path``
-  tag) and never from caller text. ``aggregateWindow(every: <5m|1h>, fn: mean,
-  createEmpty: false)`` is added for a five-minute or hourly read exactly as
-  :func:`app.influx.queries.metric_query` adds it, and a raw read carries no
-  aggregate because the raw bucket already holds one point per report interval.
+  tag) and never from caller text. The trend builder adds
+  ``aggregateWindow(every: <5m|1h>, fn: mean, createEmpty: false)`` for a
+  five-minute or hourly read, and a raw read carries no aggregate because the raw
+  bucket already holds one point per report interval. By contrast,
+  :func:`app.influx.queries.metric_query` adds none at any resolution and returns
+  the rollup buckets' stored points as stored.
   The window bounds render as the same RFC3339 UTC literals that module uses:
   the start floored to the whole second, the stop rounded up so Flux's exclusive
   stop bound cannot drop a sample inside the window's final partial second.
@@ -85,8 +88,9 @@ _BASE_COLUMNS: Final[tuple[str, ...]] = (_TIME_COLUMN, _VALUE_COLUMN, _FIELD_COL
 
 # The aggregateWindow period of each rollup bucket, keyed by resolution. The raw
 # bucket is absent on purpose: it already holds one point per report interval, so
-# a raw read is never windowed, and the missing entry is the switch that leaves
-# `aggregateWindow` out of the pipeline (the same switch `metric_query` uses).
+# a raw read is never windowed, and the missing entry is this module's own switch
+# that leaves `aggregateWindow` out of the pipeline. `metric_query` has no such
+# switch because it aggregates nothing at any resolution.
 _ROLLUP_EVERY: Final[dict[Resolution, str]] = {
     Resolution.five_minutes: "5m",
     Resolution.one_hour: "1h",
@@ -361,9 +365,11 @@ def fleet_trend_query(
     :func:`app.influx.queries.choose_resolution` chose for the caller's window;
     this function never chooses it, and there is no parameter through which a
     caller could name a step or a bucket instead. A five-minute or hourly read
-    adds ``aggregateWindow`` with a ``mean`` over the resolution's period and no
-    empty windows, exactly as :func:`app.influx.queries.metric_query` does; a raw
-    read has no aggregate at all.
+    adds this module's own ``aggregateWindow`` — a ``mean`` over the resolution's
+    period and no empty windows — and a raw read has no aggregate at all. The
+    sibling chart builder behaves differently: :func:`app.influx.queries.metric_query`
+    adds no aggregate at any resolution and returns the rollup buckets' stored
+    points as stored.
 
     The query keeps ``host_id`` with the three standard columns, so the caller
     groups records into one trend per host and complements each point into a

@@ -331,7 +331,7 @@ func New(opts Options) (*Tailer, error) {
 		opts.RingLines = defaultRingLines
 	}
 
-	store, err := openPositionStore(opts.StateDir, opts.Now, opts.Logger)
+	store, err := openPositionStore(opts.StateDir, opts.Token, opts.Now, opts.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("tailer: open positions store: %w", err)
 	}
@@ -456,12 +456,11 @@ func (t *Tailer) ReadSince(ctx context.Context, src Source, offset int64, maxLin
 		offset = 0
 	}
 
-	path, err := resolveAllowedPath(src, src.Path)
+	file, err := openAllowedPath(src, src.Path)
 	if err != nil {
-		return nil, err
-	}
-	file, err := os.Open(path)
-	if err != nil {
+		if errors.Is(err, errSourceInvalid) || errors.Is(err, errSourceNotAllowed) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("tailer: open log source %s: %w", src.ID, err)
 	}
 	defer func() {
@@ -728,18 +727,17 @@ func (t *Tailer) reconcile(f *follower) error {
 // content and silently skip that content's first lines. When either check
 // fails the file is read from the start with a freshly computed fingerprint.
 //
-// A path that cannot be opened is logged once per transition and nil is
-// returned, so the next poll tries again.
+// A path the allowed_roots guard refuses is returned to the caller, which
+// reports it; any other path that cannot be opened is logged once per
+// transition and nil is returned, so the next poll tries again.
 func (t *Tailer) openSource(f *follower, fresh bool) error {
-	path, err := resolveAllowedPath(f.src, f.src.Path)
+	// The allowed_roots guard and the open are one step (openAllowedPath): this
+	// is the only place a followed file is opened.
+	file, err := openAllowedPath(f.src, f.src.Path)
 	if err != nil {
-		return err
-	}
-
-	// The allowed_roots guard has run on the resolved path. This is the only
-	// place a followed file is opened.
-	file, err := os.Open(path)
-	if err != nil {
+		if errors.Is(err, errSourceInvalid) || errors.Is(err, errSourceNotAllowed) {
+			return err
+		}
 		t.noteUnreadable(f, err)
 		return nil
 	}
@@ -1450,6 +1448,64 @@ func resolveAllowedPath(src Source, path string) (string, error) {
 	default:
 		return "", fmt.Errorf("%w: log path %q cannot be resolved: %w", errSourceNotAllowed, path, err)
 	}
+}
+
+// openAllowedPath proves that path lies inside src's allowed_roots and opens
+// the file the guard accepted. It is the only way this package opens a
+// configured source: Follow's openSource and ReadSince both go through it, so
+// no code path reads a path the guard has not accepted (AAP §0.4.3).
+//
+// The guard alone is not enough to open by name, because validating a path and
+// then opening it are two separate path walks: a symlink planted between them
+// would be followed by the open. openResolvedPath closes that window on the
+// path the guard returned, and both steps stay separate functions so a test can
+// resolve a path, change the filesystem, and then drive the open itself.
+func openAllowedPath(src Source, path string) (*os.File, error) {
+	resolved, err := resolveAllowedPath(src, path)
+	if err != nil {
+		return nil, err
+	}
+	return openResolvedPath(resolved)
+}
+
+// openResolvedPath opens resolved — a path resolveAllowedPath has already
+// accepted — and proves the descriptor it returns names that file.
+//
+// O_NOFOLLOW refuses a symlink planted at the last component in the window
+// between the guard and the open: the kernel answers that open with ELOOP and
+// no descriptor is ever returned. An intermediate directory swapped for a
+// symlink is not covered by O_NOFOLLOW, because the last component is still a
+// regular file, so the descriptor's own path is read back from /proc/self/fd:
+// that readlink is the kernel's dentry path for the file the descriptor really
+// holds, with every symlink resolved, so a path walked through a replaced
+// directory reads back as the directory it actually reached. A mismatch closes
+// the descriptor and is refused with errSourceNotAllowed, the class of a guard
+// refusal, so the open never hands out a file the guard did not accept. Reading
+// the path back through /proc/self/fd is sound because the agent targets Linux
+// only (AAP §0.9.2).
+//
+// A refused final-component symlink is not a property of the source: the ELOOP
+// is a non-sentinel open failure the caller treats as transient, and the next
+// poll resolves the path again and refuses it through the guard when the link
+// points outside the allowed roots.
+func openResolvedPath(resolved string) (*os.File, error) {
+	file, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		// os.OpenFile's error already names the path it could not open, so the
+		// wrap adds only what step failed.
+		return nil, fmt.Errorf("tailer: open the allowed log path: %w", err)
+	}
+
+	opened, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", file.Fd()))
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("tailer: read the opened path of %q: %w", resolved, err)
+	}
+	if opened != resolved {
+		_ = file.Close()
+		return nil, fmt.Errorf("%w: log path %q opened as %q", errSourceNotAllowed, resolved, opened)
+	}
+	return file, nil
 }
 
 // containedPath cleans candidate and proves it lies inside one of roots,

@@ -1255,9 +1255,12 @@ func TestClientDialUsesWSSForAnHTTPSBackend(t *testing.T) {
 	case <-time.After(waitFor):
 		t.Fatal("the client never completed a wss handshake")
 	}
-	if !client.Connected() {
-		t.Error("Connected is false after a completed wss handshake")
-	}
+	// The server holds the hello as soon as the frame lands, while the client
+	// publishes the session only once the dial returns — after the hello is on
+	// the wire, so that hello is the first frame any sender can see. Waiting for
+	// the publication is what keeps the assertion about the completed handshake
+	// instead of about which goroutine the scheduler ran first.
+	waitUntil(t, "the connected session", client.Connected)
 
 	_ = client.Close()
 	select {

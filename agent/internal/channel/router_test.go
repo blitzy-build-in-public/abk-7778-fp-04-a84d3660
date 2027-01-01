@@ -1380,6 +1380,76 @@ func TestRouter(t *testing.T) {
 // Error paths beside the eleven cases
 // ---------------------------------------------------------------------------
 
+// A config.sync whose payload validates but whose persistence fails is refused
+// with the same code, and the refusal record scrubs the agent token from the
+// state_dir path that the persistence error names: a state_dir path can embed
+// the credential (AAP §0.14.1: agent logs are always safe to paste).
+func TestRouterConfigSyncRefusalScrubsTheToken(t *testing.T) {
+	const token = "agent-token-must-not-leak-configsync"
+
+	// A regular file standing where a state directory component would go makes
+	// os.MkdirAll fail ENOTDIR, and the error text names the state dir under a
+	// regular file whose name embeds the token.
+	blocker := filepath.Join(t.TempDir(), token)
+	if err := os.WriteFile(blocker, []byte("not a directory\n"), 0o600); err != nil {
+		t.Fatalf("write the blocking file: %v", err)
+	}
+	cfg := harnessConfig(t, filepath.Join(blocker, "state"), "")
+	logger, logs := captureLogger()
+	h := newHarness(t, RouterOptions{Config: cfg, Logger: logger, Token: token}, "")
+
+	h.send(Frame{
+		ID:      "cs-persist-fail",
+		Type:    TypeConfigSync,
+		Payload: json.RawMessage(`{"log_sources":[],"deployment_targets":[],"service_checks":[]}`),
+	})
+	resp := h.nextForRequest("cs-persist-fail")
+	if resp.Type != TypeResponse {
+		t.Fatalf("answer type = %q, want response", resp.Type)
+	}
+	if got := errorCode(t, resp); got != CodeInvalidPayload {
+		t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
+	}
+	line := logs.waitForLine(t, "level=WARN", "config.sync refused")
+	if !strings.Contains(line, "[redacted]") {
+		t.Errorf("the refusal record did not redact the token in the state_dir path: %s", line)
+	}
+	out := logs.String()
+	if strings.Contains(out, token) {
+		t.Fatalf("the agent token reached a router log record: %s", out)
+	}
+	if strings.Contains(out, token[:16]) {
+		t.Fatalf("a prefix of the agent token reached a router log record: %s", out)
+	}
+	h.expectNoFrame(quietWindow)
+}
+
+// TestRedactedErrorStringScrubsBeforeTheBound puts the token across errString's
+// byte cut: the redaction has to run on the whole error first, or the clipped
+// text would carry a prefix of the token that no later match can scrub.
+func TestRedactedErrorStringScrubsBeforeTheBound(t *testing.T) {
+	const token = "agent-token-must-not-leak-boundary"
+	cut := maxLogErrorBytes - len(logErrorEllipsis)
+	// The token starts inside the kept span and ends past the cut, so errString
+	// alone would keep its first bytes and drop the rest.
+	prefix := strings.Repeat("a", cut-13)
+	err := errors.New(prefix + token + strings.Repeat("b", maxLogErrorBytes))
+
+	got := redactedErrorString(token, err)
+	if strings.Contains(got, token[:8]) {
+		t.Fatalf("a prefix of the token survived the cut: %s", got)
+	}
+	if !strings.Contains(got, "[redacted]") {
+		t.Errorf("the token was not redacted: %s", got)
+	}
+	if len(got) > maxLogErrorBytes {
+		t.Errorf("redacted error is %d bytes, want at most %d", len(got), maxLogErrorBytes)
+	}
+	if redactedErrorString(token, nil) != "" {
+		t.Errorf("redactedErrorString(nil) = %q, want the empty string", redactedErrorString(token, nil))
+	}
+}
+
 // A streaming operation that arrives as a one-shot request is refused for what
 // it is: the control plane carries its stream id and its frames on a
 // stream.open, so a request frame has nowhere to put either.

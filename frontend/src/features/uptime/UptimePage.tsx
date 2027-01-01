@@ -103,7 +103,7 @@ const WINDOW_LABEL = 'Window';
 /** Accessible name of the host selector, distinct from the shell header's own. */
 const HOST_SCOPE_LABEL = 'Report host scope';
 
-/** The availability target control (plan 0.7.5). */
+/** Visible label of the availability target field, and its accessible name. */
 const TARGET_LABEL = 'Availability target';
 
 /**

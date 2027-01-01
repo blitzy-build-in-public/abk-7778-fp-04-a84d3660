@@ -7,8 +7,8 @@ leaves behind. This suite pins that contract without a database, a network or a
 socket:
 
 * container listings parse the agent's inventory into the read contract, coalesce a
-  missing ``status`` to the daemon state, cache the listing per host and write no
-  audit row;
+  missing ``status`` to the daemon state, fold the agent's image digest into the
+  published ``image`` reference, cache the listing per host and write no audit row;
 * a lifecycle action sends exactly one verb frame carrying the full id the host
   listed, answers the container the agent reports plus the audit row's id, and
   writes one ``host_actions`` row with ``ok`` and a duration;
@@ -319,6 +319,8 @@ async def test_list_containers_parses_inventory_and_writes_no_audit_row(
     assert listed[0].state == "running"
     # ContainerInfo.status is optional; a listed container always renders one.
     assert listed[0].status == "running"
+    # The digest the agent collected travels inside the published image reference.
+    assert listed[0].image == f"nginx:1.27@{DIGEST}"
     assert listed[0].labels == {"fleetview.host": "sim-a"}
     assert [port.model_dump() for port in listed[0].ports] == [
         {"private_port": 80, "public_port": 8080, "type": "tcp", "ip": "127.0.0.1"}
@@ -327,6 +329,59 @@ async def test_list_containers_parses_inventory_and_writes_no_audit_row(
     assert fake_registry.requests[0][1].payload == {"op": "docker.list", "all": True}
     assert fake_registry.requests[0][2] == actions.LIST_TIMEOUT
     assert fake_session.rows == []
+
+
+@pytest.mark.parametrize(
+    ("image", "digest", "expected"),
+    [
+        ("nginx:1.27", DIGEST, f"nginx:1.27@{DIGEST}"),
+        ("nginx:1.27", None, "nginx:1.27"),
+        ("nginx:1.27", "", "nginx:1.27"),
+        ("nginx:1.27", "sha256:short", "nginx:1.27"),
+        ("nginx:1.27", "sha256:" + "B" * 64, "nginx:1.27"),
+        ("nginx:1.27", "md5:" + "b" * 32, "nginx:1.27"),
+        ("nginx:1.27@sha256:" + "c" * 64, DIGEST, "nginx:1.27@sha256:" + "c" * 64),
+        ("", DIGEST, ""),
+    ],
+    ids=[
+        "digest-appended",
+        "digest-absent",
+        "digest-empty",
+        "digest-too-short",
+        "digest-uppercase",
+        "digest-not-sha256",
+        "image-already-pinned",
+        "image-empty",
+    ],
+)
+async def test_container_read_publishes_the_image_digest_it_was_given(
+    fake_registry: _FakeRegistry,
+    fake_session: _FakeSession,
+    host: Host,
+    image: str,
+    digest: str | None,
+    expected: str,
+) -> None:
+    """The digest is folded into ``image`` only when it is a well-formed sha256.
+
+    The published container has one ``image`` member and the dashboard reads the
+    digest from its ``@sha256:`` suffix (plan 0.4.2, 0.7.3), so the agent's
+    ``image_digest`` is appended to the reference — and nothing is appended to an
+    empty image, to a reference that already carries a digest, or to a value
+    outside the sha256 shape, which would publish a malformed reference.
+    """
+    fake_registry.connected.add(HOST_ID)
+    entry = _container_payload(CONTAINER_A, "running", "Up 3 hours")
+    entry["image"] = image
+    if digest is None:
+        entry.pop("image_digest")
+    else:
+        entry["image_digest"] = digest
+    fake_registry.answers = [_answer({"containers": [entry]})]
+
+    listed = await actions.list_containers(fake_session, host, now=NOW)
+
+    assert listed[0].image == expected
 
 
 async def test_list_containers_asks_for_running_only_when_told_to(
@@ -408,6 +463,7 @@ async def test_container_action_sends_one_verb_and_audits_ok(
     assert response.container.id == CONTAINER_A
     assert response.container.state == "exited"
     assert response.container.status == "Exited (0) 2 seconds ago"
+    assert response.container.image == f"nginx:1.27@{DIGEST}"
     assert response.audit_id == 1
 
     row = fake_session.rows[0]

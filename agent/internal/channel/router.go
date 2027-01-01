@@ -15,6 +15,7 @@ import (
 	"github.com/fleetview/fleetview/agent/internal/config"
 	"github.com/fleetview/fleetview/agent/internal/docker"
 	"github.com/fleetview/fleetview/agent/internal/probe"
+	"github.com/fleetview/fleetview/agent/internal/reporter"
 	"github.com/fleetview/fleetview/agent/internal/tailer"
 )
 
@@ -93,6 +94,12 @@ type RouterOptions struct {
 	// Logger records every operation's start and outcome, never a payload and
 	// never terminal content. nil uses slog.Default().
 	Logger *slog.Logger
+
+	// Token is the host's agent token. It is never logged; the router holds it
+	// only so the config.sync refusal record can scrub the state_dir path the
+	// error it reports can name, because state_dir's path can embed the
+	// credential (AAP §0.14.1: agent logs are always safe to paste).
+	Token string
 
 	// Now is the router's clock: the orphan reapers measure a stream's peer
 	// deadline against it, and a test advances a fake clock rather than
@@ -1614,6 +1621,22 @@ func (r *Router) runDeploy(st *streamState, f Frame, rollback bool) {
 // config.sync
 // ---------------------------------------------------------------------------
 
+// redactedErrorString renders err for a config.sync refusal record: errString's
+// newline folding and byte bound, applied after the agent token is scrubbed
+// from the whole error text.
+//
+// The order is the reporter's redactedText order and for the same reason: a
+// persistence failure names state_dir, whose path can embed the token, and a
+// token sitting across errString's cut would survive as a prefix of itself —
+// a cut token is no longer a match for RedactToken, and a prefix of a 32-byte
+// token is still a secret (AAP §0.14.1: agent logs are always safe to paste).
+func redactedErrorString(token string, err error) string {
+	if err == nil {
+		return ""
+	}
+	return errString(errors.New(reporter.RedactToken(token, err.Error())))
+}
+
 // onConfigSync applies a pushed configuration: it validates and persists the
 // push through Config.ApplySync (which refuses an unknown key against the
 // host's local trust anchors), installs it, updates the deployer's targets and
@@ -1624,7 +1647,7 @@ func (r *Router) onConfigSync(_ context.Context, f Frame) {
 	current := r.Config()
 	next, err := current.ApplySync(f.Payload)
 	if err != nil {
-		r.logger().Warn("config.sync refused", slog.String("error", errString(err)))
+		r.logger().Warn("config.sync refused", slog.String("error", redactedErrorString(r.opts.Token, err)))
 		r.answerError(f, CodeInvalidPayload, err.Error())
 		return
 	}

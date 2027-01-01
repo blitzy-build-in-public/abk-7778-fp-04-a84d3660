@@ -749,8 +749,7 @@ def _scrub_record(record: logging.LogRecord) -> logging.LogRecord:
     # ``app.main.JsonLogFormatter`` prints each one under its own key rather than
     # inside the message. Scrubbing them here, once, for every formatter —
     # instead of at each call site — is what keeps a credential out of the whole
-    # log line and not just its message, without relying on reviewer discipline
-    # (plan 0.4.7, 0.14.1).
+    # log line and not just its message, without relying on reviewer discipline.
     for key, value in list(record.__dict__.items()):
         if key not in _STANDARD_RECORD_ATTRIBUTES:
             record.__dict__[key] = _redact_structured_value(value)

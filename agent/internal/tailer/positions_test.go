@@ -1,6 +1,7 @@
 package tailer
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -44,7 +45,7 @@ func positionsNewStore(t *testing.T, dir string, clock *positionsTestClock) *pos
 	if clock != nil {
 		now = clock.Now
 	}
-	store, err := openPositionStore(dir, now, positionsDiscardLogger())
+	store, err := openPositionStore(dir, "", now, positionsDiscardLogger())
 	if err != nil {
 		t.Fatalf("openPositionStore(%s): %v", dir, err)
 	}
@@ -112,7 +113,7 @@ func TestPositionsPathJoinsTheStateDir(t *testing.T) {
 func TestOpenPositionStoreRequiresAStateDirectory(t *testing.T) {
 	t.Parallel()
 
-	store, err := openPositionStore("", nil, nil)
+	store, err := openPositionStore("", "", nil, nil)
 	if err == nil {
 		t.Fatalf("openPositionStore(\"\") returned store %+v, want an error", store)
 	}
@@ -216,7 +217,7 @@ func TestOpenPositionStoreReportsAnUncreatableStateDir(t *testing.T) {
 	blocker := filepath.Join(root, "state")
 	positionsWriteFile(t, blocker, "not a directory\n")
 
-	store, err := openPositionStore(filepath.Join(blocker, "nested"), nil, positionsDiscardLogger())
+	store, err := openPositionStore(filepath.Join(blocker, "nested"), "", nil, positionsDiscardLogger())
 	if err == nil {
 		t.Fatalf("openPositionStore under a regular file returned store %+v, want an error", store)
 	}
@@ -233,7 +234,7 @@ func TestOpenPositionStoreKeepsInjectedClockAndLogger(t *testing.T) {
 
 	clock := &positionsTestClock{now: positionsTestStart}
 	logger := positionsDiscardLogger()
-	store, err := openPositionStore(t.TempDir(), clock.Now, logger)
+	store, err := openPositionStore(t.TempDir(), "", clock.Now, logger)
 	if err != nil {
 		t.Fatalf("openPositionStore: %v", err)
 	}
@@ -249,7 +250,7 @@ func TestOpenPositionStoreKeepsInjectedClockAndLogger(t *testing.T) {
 
 	// A nil clock and a nil logger select the wall clock and the standard
 	// logger rather than leaving the store with nothing to call.
-	defaulted, err := openPositionStore(t.TempDir(), nil, nil)
+	defaulted, err := openPositionStore(t.TempDir(), "", nil, nil)
 	if err != nil {
 		t.Fatalf("openPositionStore with nil clock and logger: %v", err)
 	}
@@ -421,7 +422,7 @@ func TestCorruptFileRecoversEmpty(t *testing.T) {
 			positionsWriteFile(t, path, content)
 
 			clock := &positionsTestClock{now: positionsTestStart}
-			store, err := openPositionStore(dir, clock.Now, positionsDiscardLogger())
+			store, err := openPositionStore(dir, "", clock.Now, positionsDiscardLogger())
 			if err != nil {
 				t.Fatalf("openPositionStore over a corrupt positions file: %v", err)
 			}
@@ -470,7 +471,7 @@ func TestUnreadablePathRecoversEmpty(t *testing.T) {
 		}
 
 		clock := &positionsTestClock{now: positionsTestStart}
-		store, err := openPositionStore(dir, clock.Now, positionsDiscardLogger())
+		store, err := openPositionStore(dir, "", clock.Now, positionsDiscardLogger())
 		if err != nil {
 			t.Fatalf("openPositionStore with a directory at the positions path: %v", err)
 		}
@@ -1139,5 +1140,128 @@ func TestCleanPositionPath(t *testing.T) {
 		if ok != tc.ok || got != tc.want {
 			t.Errorf("cleanPositionPath(%q) = (%q, %v), want (%q, %v)", tc.path, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+// TestPositionsDebugDiagnosticsScrubTheToken checks every debug record the
+// position store writes about a state_dir-derived path or a state_dir error:
+// state_dir's path can embed the agent token, and with debug logging enabled
+// these records reach stderr, so each path, directory and error attribute is
+// scrubbed and bounded (AAP §0.14.1: agent logs are always safe to paste).
+func TestPositionsDebugDiagnosticsScrubTheToken(t *testing.T) {
+	t.Parallel()
+
+	const token = "agent-token-must-not-leak-positions"
+
+	cases := []struct {
+		name    string
+		wantMsg string
+		// trigger creates the state directory under the token-bearing temp root
+		// and drives the store into the failure the case covers.
+		trigger func(t *testing.T, clock *positionsTestClock, logger *slog.Logger)
+	}{
+		{
+			name:    "read failure",
+			wantMsg: "tailer: reading the positions file failed",
+			trigger: func(t *testing.T, clock *positionsTestClock, logger *slog.Logger) {
+				dir := filepath.Join(t.TempDir(), token, "state")
+				// A directory where positions.json goes fails the read however
+				// the process runs, root included.
+				if err := os.MkdirAll(positionsPath(dir), 0o700); err != nil {
+					t.Fatalf("create a directory at the positions path: %v", err)
+				}
+				if _, err := openPositionStore(dir, token, clock.Now, logger); err != nil {
+					t.Fatalf("openPositionStore with a directory at the positions path: %v", err)
+				}
+			},
+		},
+		{
+			name:    "decode failure",
+			wantMsg: "tailer: decoding the positions file failed",
+			trigger: func(t *testing.T, clock *positionsTestClock, logger *slog.Logger) {
+				dir := filepath.Join(t.TempDir(), token, "state")
+				positionsWriteFile(t, positionsPath(dir), "{not-json\n")
+				if _, err := openPositionStore(dir, token, clock.Now, logger); err != nil {
+					t.Fatalf("openPositionStore over a corrupt positions file: %v", err)
+				}
+			},
+		},
+		{
+			name:    "glob failure",
+			wantMsg: "tailer: could not list stale positions temp files",
+			trigger: func(t *testing.T, clock *positionsTestClock, logger *slog.Logger) {
+				// An unmatched glob metacharacter in state_dir's own name makes
+				// filepath.Glob return ErrBadPattern.
+				dir := filepath.Join(t.TempDir(), token, "state[")
+				if _, err := openPositionStore(dir, token, clock.Now, logger); err != nil {
+					t.Fatalf("openPositionStore over a state dir naming a bad glob pattern: %v", err)
+				}
+			},
+		},
+		{
+			name:    "remove failure",
+			wantMsg: "tailer: could not remove a stale positions temp file",
+			trigger: func(t *testing.T, clock *positionsTestClock, logger *slog.Logger) {
+				dir := filepath.Join(t.TempDir(), token, "state")
+				// A non-empty directory matching the temp pattern cannot be
+				// removed, and the error text quotes its token-bearing path.
+				positionsWriteFile(t, filepath.Join(dir, "positions-held.json", "inner"), "kept\n")
+				if _, err := openPositionStore(dir, token, clock.Now, logger); err != nil {
+					t.Fatalf("openPositionStore with an undeletable stale temp: %v", err)
+				}
+			},
+		},
+		{
+			name:    "write failure",
+			wantMsg: "tailer: writing the positions file failed",
+			trigger: func(t *testing.T, clock *positionsTestClock, logger *slog.Logger) {
+				dir := filepath.Join(t.TempDir(), token, "state")
+				store, err := openPositionStore(dir, token, clock.Now, logger)
+				if err != nil {
+					t.Fatalf("openPositionStore: %v", err)
+				}
+				// A non-empty directory at the positions path makes the rename
+				// that finishes the atomic write fail, however the process runs.
+				positionsWriteFile(t, filepath.Join(store.path, "inner"), "blocked\n")
+				clock.Advance(positionFlushInterval)
+				store.set("/var/log/app.log", Position{Offset: 21})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			tc.trigger(t, &positionsTestClock{now: positionsTestStart}, logger)
+
+			out := buf.String()
+			if !strings.Contains(out, tc.wantMsg) {
+				t.Fatalf("the debug record %q was not logged: %s", tc.wantMsg, out)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				if !strings.Contains(line, tc.wantMsg) {
+					continue
+				}
+				var record map[string]any
+				if err := json.Unmarshal([]byte(line), &record); err != nil {
+					t.Fatalf("the debug record is not a JSON object: %v: %s", err, line)
+				}
+				if record["level"] != "DEBUG" {
+					t.Errorf("record %q level = %v, want DEBUG", tc.wantMsg, record["level"])
+				}
+			}
+			if strings.Contains(out, token) {
+				t.Fatalf("the agent token reached a positions debug record: %s", out)
+			}
+			if strings.Contains(out, token[:16]) {
+				t.Fatalf("a prefix of the agent token reached a positions debug record: %s", out)
+			}
+			if !strings.Contains(out, "[redacted]") {
+				t.Errorf("the token was not replaced with [redacted] in the debug record: %s", out)
+			}
+		})
 	}
 }

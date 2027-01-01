@@ -92,7 +92,10 @@ function sessionUser(role: Role): AuthUser {
   return { id: 1, email: EMAIL_BY_ROLE[role], role };
 }
 
-/** The rows `GET /api/v1/users` answers with (AAP 0.7.3). */
+/**
+ * A user row as `GET /api/v1/users` returns it: id, email, role, active flag,
+ * created-at and last login.
+ */
 const USERS: readonly User[] = [
   {
     id: 1,
@@ -104,7 +107,10 @@ const USERS: readonly User[] = [
   },
 ];
 
-/** The rows `GET /api/v1/hosts` answers with (AAP 0.4.2). */
+/**
+ * A host row as `GET /api/v1/hosts` returns it: identity, status, last report,
+ * cadence, clock offset, agent version, token metadata, open alerts and labels.
+ */
 const HOSTS: readonly HostSummary[] = [
   {
     id: '5b2f0f9c-0a1f-4a3e-9d55-7a2f4f0d1a01',
@@ -497,7 +503,8 @@ describe('SettingsPage — the administrative surfaces', () => {
     expect(await screen.findByText('127.0.0.1')).toBeInTheDocument();
     expect(await screen.findByText('/srv/app')).toBeInTheDocument();
 
-    // The audit trail and component health (plan 0.7.3, 0.7.4).
+    // The audit trail (`GET /api/v1/host-actions`) and component health
+    // (`GET /api/v1/system/health` — connection count and the liveness job).
     expect(await screen.findByText('container=4f9c2a1b7e3d')).toBeInTheDocument();
     expect(await screen.findByText('3 connected')).toBeInTheDocument();
     expect(screen.getByText('liveness')).toBeInTheDocument();

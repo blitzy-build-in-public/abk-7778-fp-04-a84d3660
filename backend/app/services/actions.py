@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -107,6 +108,7 @@ from app.schemas.containers import (
 from app.schemas.logs import LogBackfillLine, LogBackfillResponse
 from app.schemas.services import ServiceProbeResult
 from app.schemas.terminals import TerminalSessionResponse
+from app.schemas.users import role_satisfies
 from app.security.allowlist import (
     validate_container_id,
     validate_image_reference,
@@ -253,6 +255,15 @@ _MAX_ERROR_CHARS: Final[int] = 300
 # agent cannot crowd the audit summary with it.
 _MAX_DIGEST_CHARS: Final[int] = 100
 
+# The shape of a sha256 digest, the one shape the agent's Docker client reports
+# (`imageDigest` in `agent/internal/docker/client.go` returns a manifest digest or the
+# image id only when each matches this pattern). A container read folds the digest
+# into its `image` as `repo:tag@sha256:...` for the dashboard, which parses that
+# shape; a value outside it is never appended, so a published reference stays one
+# the image-reference grammar accepts (plan 0.4.3) instead of carrying a malformed
+# digest.
+_IMAGE_DIGEST_RE: Final[re.Pattern[str]] = re.compile(r"^sha256:[a-f0-9]{64}$")
+
 # ``host_actions.duration_ms`` is an INTEGER column, so a duration past this cannot be
 # stored at all: a container log drawer left open for more than 24.8 days would
 # otherwise fail its own completion write. The value is clamped rather than lost.
@@ -262,9 +273,6 @@ _MAX_DURATION_MS: Final[int] = 2_147_483_647
 # (plan 0.3.3) and the bound is generous; the eviction exists so a long-running
 # process cannot grow without limit as hosts are created and deleted.
 _MAX_CACHED_LISTINGS: Final[int] = 512
-
-# The roles that may open a shell on a host (plan 0.4.3: "operator role or above").
-_OPERATOR_ROLES: Final[frozenset[str]] = frozenset({"operator", "admin"})
 
 # ------------------------------------------------------------------------ messages
 #
@@ -401,6 +409,26 @@ def _payload_text(payload: Mapping[str, Any], key: str) -> str | None:
     return value
 
 
+def _image_with_digest(image: str, digest: str | None) -> str:
+    """Return the image reference a :class:`ContainerRead` publishes.
+
+    The agent reports a container's image and its digest as two members
+    (``ContainerInfo.image`` and ``ContainerInfo.image_digest``, plan 0.4.2),
+    while the published container has one ``image`` member (plan 0.7.3) and the
+    dashboard parses the digest out of it as ``repo:tag@sha256:<64 hex>``
+    (``frontend/src/api/types.ts``, ``ContainerList.tsx``). The digest is
+    appended when the agent sent a well-formed one and the reference carries no
+    digest already; an empty image, a missing digest and one outside the sha256
+    shape leave the reference exactly as the daemon reported it, so the read
+    neither invents an unusable reference nor spells a digest twice.
+    """
+    if not image or "@" in image:
+        return image
+    if digest is None or not _IMAGE_DIGEST_RE.fullmatch(digest):
+        return image
+    return f"{image}@{digest}"
+
+
 def _container_read(entry: object) -> ContainerRead:
     """Build a :class:`ContainerRead` from one container the agent reported.
 
@@ -409,7 +437,10 @@ def _container_read(entry: object) -> ContainerRead:
     conversion, so a listing, an action's answer and a report agree about one
     container. ``status`` is coalesced to the daemon state when the agent sent
     none, because a listed container always renders a status and ``ContainerInfo``
-    makes it optional.
+    makes it optional. The image digest the agent collected is folded into
+    ``image`` by :func:`_image_with_digest`, because the published container
+    carries no separate digest member and the dashboard reads it from the
+    reference.
 
     ``ContainerInfo`` leaves ``ports`` a list of loose mappings, so each port
     object is validated into :class:`ContainerPort` here: a port the agent sent
@@ -425,7 +456,7 @@ def _container_read(entry: object) -> ContainerRead:
     return ContainerRead(
         id=info.id,
         name=info.name,
-        image=info.image,
+        image=_image_with_digest(info.image, info.image_digest),
         state=info.state,
         status=info.status or info.state,
         ports=ports,
@@ -536,8 +567,14 @@ def _bounded_tail(tail: object) -> int:
 
 
 def _may_open_terminal(actor: User) -> bool:
-    """Whether ``actor``'s role may open a shell on a host (plan 0.4.3: operator+)."""
-    return getattr(actor, "role", "") in _OPERATOR_ROLES
+    """Whether ``actor``'s role may open a shell on a host (plan 0.4.3: operator+).
+
+    The role is ranked by :func:`app.schemas.users.role_satisfies`, the one declaration
+    of the dashboard ladder, so "operator or above" is the same set of roles here as at
+    the terminal route's dependency and no fourth copy of the hierarchy has to be kept
+    in step with it.
+    """
+    return role_satisfies(getattr(actor, "role", ""), "operator")
 
 
 @asynccontextmanager

@@ -10,6 +10,13 @@ client reads. Nothing here reaches a store or a repository layer, so routers,
 services and the seed CLI can import this module without closing an import
 cycle.
 
+The dashboard role vocabulary (:data:`ROLES`) and its hierarchy (:data:`ROLE_RANK`,
+:func:`role_satisfies`) are declared here once, for the API, security and service layers
+alike, because this module sits below all of them and imports only
+:mod:`app.schemas.common`: the route dependency, the ticket mint, the terminal gate and
+the stream topic fan-out all rank a role through this one declaration instead of keeping
+tables of their own that could drift apart.
+
 The plaintext ``password`` exists only on the two inbound models. The handler
 hands it to ``app.security.passwords.hash_password`` and keeps only the argon2id
 encoding in the ``users`` row; the response model declares no field that could
@@ -26,7 +33,7 @@ verbatim, so the row the seed created round-trips through the API unchanged.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
@@ -34,12 +41,14 @@ from app.schemas.common import UtcDatetime, validate_email_address
 
 __all__ = [
     "ROLES",
+    "ROLE_RANK",
     "EmailAddress",
     "Role",
     "UserCreate",
     "UserRead",
     "UserResponse",
     "UserUpdate",
+    "role_satisfies",
 ]
 
 # The account email type: a validated address that keeps the value it was given (stripped,
@@ -72,6 +81,38 @@ Role = Literal["admin", "operator", "viewer"]
 # makes removing a member from `Role` fail mypy on this assignment instead of
 # leaving a stale entry behind.
 ROLES: tuple[Role, ...] = ("admin", "operator", "viewer")
+
+# The dashboard role hierarchy (plan 0.7.2) as ranks, lowest privilege first:
+# `admin` > `operator` > `viewer`. This is the one declaration of the ladder the
+# whole control plane ranks a role against — the route dependency in
+# `app/api/deps.py`, the ticket mint in `app/security/tickets.py`, the terminal
+# gate in `app/services/actions.py` and the stream topic fan-out in
+# `app/services/realtime.py` all call `role_satisfies` below rather than keeping a
+# table of their own — so a new role or a rename reaches every gate from this
+# line instead of several maps that could drift apart and disagree about who may
+# see or do what.
+#
+# A role outside this map satisfies nothing and a requirement outside it admits
+# nobody, which is what keeps a typo on either side of a comparison — a route's
+# `require_role` literal, a token's role claim, a subscriber's role — a refusal
+# rather than a `KeyError` or, worse, a match.
+ROLE_RANK: Final[dict[str, int]] = {"viewer": 0, "operator": 1, "admin": 2}
+
+
+def role_satisfies(granted: str, required: str) -> bool:
+    """Return ``True`` when ``granted`` reaches ``required`` in the role hierarchy.
+
+    ``admin`` satisfies every role, ``operator`` satisfies ``operator`` and ``viewer``,
+    and ``viewer`` satisfies only itself (plan 0.7.2). Both arguments are plain strings,
+    because the granted role is read from ``users.role`` and the requirement comes from a
+    route's literal: an unknown value on either side is a refusal rather than a
+    :class:`KeyError` in a request path.
+    """
+    granted_rank = ROLE_RANK.get(granted)
+    required_rank = ROLE_RANK.get(required)
+    if granted_rank is None or required_rank is None:
+        return False
+    return granted_rank >= required_rank
 
 
 class UserCreate(BaseModel):

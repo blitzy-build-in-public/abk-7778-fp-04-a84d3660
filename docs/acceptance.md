@@ -353,8 +353,12 @@ are printed into the test output as well as asserted, so a reviewer reads the nu
 trusting a passing assertion. `support.print_measurement` prints one line per claim:
 
 ```
-MEASURE <label>: n=<count> mean=<x>s p95=<x>s min=<x>s max=<x>s bound=<bound>
+MEASURE <label>: n=<count> mean=<duration> p95=<duration> min=<duration> max=<duration> bound=<bound>
 ```
+
+A duration under one second prints in milliseconds with one decimal (`mean=4.3ms` — the terminal
+round trip is one WebSocket hop) and one second or more prints in seconds with two decimals
+(`mean=30.12s`, an inter-report interval).
 
 | Claim | Measured from | Bound |
 | --- | --- | --- |

@@ -36,6 +36,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
 from app.schemas.common import AppError, ErrorCode
+from app.schemas.users import role_satisfies
 
 __all__ = [
     "MAX_TICKETS",
@@ -116,14 +117,6 @@ RESOURCE_REQUIRED_ROLE: dict[TicketResource, str] = {
     TicketResource.containers: "operator",
 }
 
-# The dashboard role hierarchy, admin > operator > viewer (plan 0.7.2). A role
-# reaches the mint as the access token's claim string (``app.security.jwt.ROLES``
-# holds the same spellings as ``app.schemas.users.Role``), so the check ranks the
-# string rather than a type: "operator+" means operator or admin, "viewer+" any
-# of the three, and a claim outside this map is refused like one below the
-# requirement.
-_ROLE_RANK: dict[str, int] = {"viewer": 1, "operator": 2, "admin": 3}
-
 # Minting happens inside an authenticated HTTP call, so a role refusal is an HTTP
 # 403; the 4403 close code above belongs to the socket handshake that consumes a
 # ticket.
@@ -133,13 +126,17 @@ _ROLE_FORBIDDEN_STATUS_CODE = 403
 def _require_role(resource: TicketResource, role: str) -> None:
     """Raise ``forbidden`` unless ``role`` may open the surface ``resource`` names.
 
-    ``role`` is the access-token role claim. The refusal names the surface and
-    the role it requires and carries no ticket value and no parameter, so the
+    ``role`` is the access-token role claim, ranked against the surface's
+    requirement by :func:`app.schemas.users.role_satisfies` — the one declaration
+    of the dashboard ladder (plan 0.7.2), which the route dependency and the
+    stream topic fan-out read too, so this mint cannot come to admit a different
+    set of roles from either. A claim outside the vocabulary satisfies nothing
+    and is refused like one below the requirement. The refusal names the surface
+    and the role it requires and carries no ticket value and no parameter, so the
     message is safe to return to the caller and to log (plan 0.7.3).
     """
     required = RESOURCE_REQUIRED_ROLE[resource]
-    rank = _ROLE_RANK.get(role)
-    if rank is None or rank < _ROLE_RANK[required]:
+    if not role_satisfies(role, required):
         raise AppError(
             code=ErrorCode.forbidden,
             message=f"minting a ticket for {resource.value} requires the {required} role",

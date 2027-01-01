@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/fleetview/fleetview/agent/internal/reporter"
 )
 
 // Position is the persisted read position for one configured log path.
@@ -75,11 +77,17 @@ const (
 //
 // Every field is guarded by mu: the read loop advances positions while a
 // config.sync push may drop a source and the shutdown path flushes.
+//
+// token is the host's agent token, carried only so the debug diagnostics can
+// scrub it from the state_dir-derived paths and errors they log: state_dir's
+// path can itself embed the credential (AAP §0.14.1: agent logs are always safe
+// to paste).
 type positionStore struct {
 	mu sync.Mutex
 
 	path   string
 	dir    string
+	token  string
 	now    func() time.Time
 	logger *slog.Logger
 
@@ -107,8 +115,10 @@ func positionsPath(stateDir string) string {
 // and which ingest absorbs.
 //
 // now is the clock and nil selects the wall clock; logger receives the
-// warnings and nil selects slog.Default().
-func openPositionStore(stateDir string, now func() time.Time, logger *slog.Logger) (*positionStore, error) {
+// warnings and nil selects slog.Default(). token is the host's agent token and
+// is what the debug diagnostics scrub from the paths and errors they log; an
+// empty token scrubs nothing.
+func openPositionStore(stateDir, token string, now func() time.Time, logger *slog.Logger) (*positionStore, error) {
 	if stateDir == "" {
 		return nil, errors.New("tailer: positions store: state directory is required")
 	}
@@ -125,6 +135,7 @@ func openPositionStore(stateDir string, now func() time.Time, logger *slog.Logge
 	s := &positionStore{
 		path:      positionsPath(stateDir),
 		dir:       stateDir,
+		token:     token,
 		now:       now,
 		logger:    logger,
 		positions: make(map[string]Position),
@@ -143,7 +154,9 @@ func openPositionStore(stateDir string, now func() time.Time, logger *slog.Logge
 //
 // The warnings name the positions file rather than its path, because agent logs
 // are meant to be safe to paste; the path and the underlying error go to the
-// debug diagnostic that an operator running the agent with debug logging gets.
+// debug diagnostic that an operator running the agent with debug logging gets,
+// with the path scrubbed of the agent token and the error text scrubbed and
+// bounded (AAP §0.14.1).
 func (s *positionStore) load() {
 	data, err := os.ReadFile(s.path)
 	switch {
@@ -152,7 +165,8 @@ func (s *positionStore) load() {
 		return
 	case err != nil:
 		s.log().Warn("tailer: stored log positions are unreadable; every source starts at offset 0", "file", positionsFileName)
-		s.log().Debug("tailer: reading the positions file failed", "path", s.path, "error", err)
+		s.log().Debug("tailer: reading the positions file failed",
+			"path", reporter.RedactToken(s.token, s.path), "error", reporter.SafeErrorText(s.token, err))
 		return
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
@@ -163,7 +177,8 @@ func (s *positionStore) load() {
 	var decoded map[string]Position
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		s.log().Warn("tailer: stored log positions are corrupt and were discarded; every source starts at offset 0", "file", positionsFileName)
-		s.log().Debug("tailer: decoding the positions file failed", "path", s.path, "error", err)
+		s.log().Debug("tailer: decoding the positions file failed",
+			"path", reporter.RedactToken(s.token, s.path), "error", reporter.SafeErrorText(s.token, err))
 		return
 	}
 	if len(decoded) == 0 {
@@ -187,12 +202,14 @@ func (s *positionStore) load() {
 func (s *positionStore) removeStaleTemps() {
 	matches, err := filepath.Glob(filepath.Join(s.dir, "positions-*.json"))
 	if err != nil {
-		s.log().Debug("tailer: could not list stale positions temp files", "dir", s.dir, "error", err)
+		s.log().Debug("tailer: could not list stale positions temp files",
+			"dir", reporter.RedactToken(s.token, s.dir), "error", reporter.SafeErrorText(s.token, err))
 		return
 	}
 	for _, name := range matches {
 		if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			s.log().Debug("tailer: could not remove a stale positions temp file", "path", name, "error", err)
+			s.log().Debug("tailer: could not remove a stale positions temp file",
+				"path", reporter.RedactToken(s.token, name), "error", reporter.SafeErrorText(s.token, err))
 		}
 	}
 }
@@ -301,8 +318,9 @@ func (s *positionStore) flush(force bool) error {
 // A failed write leaves dirty set and lastWrite untouched, so the next set or
 // flush tries again. The warning names the positions file rather than its path
 // because agent logs are safe to paste; the path and the cause are a debug-level
-// diagnostic. The returned error carries the path, because it is the caller's
-// to act on rather than a log line.
+// diagnostic, with the path scrubbed of the agent token and the error text
+// scrubbed and bounded (AAP §0.14.1). The returned error carries the path,
+// because it is the caller's to act on rather than a log line.
 func (s *positionStore) flushLocked(force bool) error {
 	if !s.dirty {
 		return nil
@@ -313,7 +331,8 @@ func (s *positionStore) flushLocked(force bool) error {
 	}
 	if err := s.writeLocked(); err != nil {
 		s.log().Warn("tailer: could not persist log positions; the next advance retries", "file", positionsFileName)
-		s.log().Debug("tailer: writing the positions file failed", "path", s.path, "error", err)
+		s.log().Debug("tailer: writing the positions file failed",
+			"path", reporter.RedactToken(s.token, s.path), "error", reporter.SafeErrorText(s.token, err))
 		return err
 	}
 	s.dirty = false

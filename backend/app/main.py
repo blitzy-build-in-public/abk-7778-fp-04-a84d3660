@@ -221,8 +221,7 @@ LOG_LEVEL: Final[int] = logging.INFO
 #: ``request_id`` every record a request produces carries (stamped by the filter when
 #: the caller passed none, with the access line's own winning), the access line's
 #: ``method``, ``path``, ``status``, ``latency_ms`` and ``principal_id``, and the
-#: ``host_id``, ``error_code`` and ``source_id`` the routers and the agent hub log
-#: (plan 0.14.1).
+#: ``host_id``, ``error_code`` and ``source_id`` the routers and the agent hub log.
 _STANDARD_RECORD_ATTRIBUTES: Final[frozenset[str]] = frozenset(
     {
         "args",

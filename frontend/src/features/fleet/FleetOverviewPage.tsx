@@ -315,7 +315,7 @@ function finitePercent(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-/** The badge tone of a deployment status (plan 0.7.5). */
+/** Badge tone of a deployment status: `succeeded` is up, `failed` critical, `running` neutral. */
 function deploymentStatusTone(status: DeploymentStatus): StatusTone {
   switch (status) {
     case 'succeeded':

@@ -345,10 +345,13 @@ def test_inventory_lists_the_seeded_container_with_state_and_digest(admin: Any) 
         f"{workload['name']} reports image {image!r}, which is neither a reference nor a "
         "reference with a digest"
     )
-    if "@sha256:" in image:
-        assert _DIGEST.match(image.split("@", 1)[1]), (
-            f"{workload['name']} reports image {image!r} with a malformed digest"
-        )
+    assert "@sha256:" in image, (
+        f"{workload['name']} reports image {image!r} with no digest; the agent collects the "
+        "image digest and plan 0.10.2 row 3 expects it in the inventory"
+    )
+    assert _DIGEST.match(image.split("@", 1)[1]), (
+        f"{workload['name']} reports image {image!r} with a malformed digest"
+    )
 
     if workload["state"] != "running":
         _ensure_running(admin, host, workload)

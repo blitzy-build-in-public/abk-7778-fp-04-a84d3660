@@ -80,7 +80,7 @@ const FROM_SIX_HOURS = new Date(NOW - 6 * HOUR_MS).toISOString();
  * Wording the screen renders — assertions name it, never restate it in prose
  * ========================================================================== */
 
-/** Plan 0.7.3's `target=99.9` default. */
+/** The availability target the SLA report is asked for first: `99.9`, a percentage. */
 const DEFAULT_TARGET = 99.9;
 
 /** The inline message a draft outside `(0, 100]` produces. */

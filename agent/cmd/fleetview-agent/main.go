@@ -450,6 +450,7 @@ func newAgent(cfg *config.Config, token string, synth *synthetic.Source, logger 
 	router, err := channel.NewRouter(channel.RouterOptions{
 		Config:      cfg,
 		Logger:      logger,
+		Token:       token,
 		Docker:      dockerOp,
 		PTY:         ptyMgr,
 		Deployer:    deployer,

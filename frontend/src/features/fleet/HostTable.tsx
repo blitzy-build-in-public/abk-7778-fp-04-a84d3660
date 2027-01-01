@@ -94,7 +94,7 @@ const OPEN_ALERTS_TITLE = 'open alert instances';
 /** Tooltip of the clock-skew badge: the one field the warning is derived from. */
 const CLOCK_SKEW_TITLE = 'derived from clock_offset_ms';
 
-/** Visible label of the stale-host marker (plan 0.7.5). */
+/** Visible label of the stale-host marker: silent past 1.5 report intervals, or never reported. */
 const NOT_REPORTING_LABEL = 'not reporting';
 
 /** Age label of a host that has never reported. */

@@ -358,7 +358,11 @@ TS `MetricResponse`):
 A container (`GET /api/v1/hosts/{id}/containers`) is
 `{id, name, image, state, status, ports, labels}`: `state` is a plain string carrying the
 daemon's state (`running`, `exited`, …) so an unknown daemon state cannot break a read,
-and `ports` is `[{private_port, public_port, type, ip}]`.
+and `ports` is `[{private_port, public_port, type, ip}]`. `image` is the reference the
+container was created from, with the digest the agent collected appended as
+`repo:tag@sha256:<64 hex>` when the daemon reported one (the agent's `image_digest`,
+plan 0.4.2); the dashboard reads the digest from that `@sha256:` suffix and shows
+`digest not reported` only when the agent reported no well-formed sha256 digest.
 `POST /api/v1/hosts/{id}/containers/{cid}/actions` answers `{container, audit_id}`, where
 `audit_id` is the `host_actions` row recording who acted and for how long.
 `POST /api/v1/hosts/{id}/images/pull` answers `200` with an `application/x-ndjson` body:

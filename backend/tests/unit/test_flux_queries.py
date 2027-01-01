@@ -315,7 +315,7 @@ def _rendered(points: Sequence[Any]) -> list[_Point]:
 
 
 # ---------------------------------------------------------------------------------------
-# Resolution: the six-hour and 30-day boundaries of plan 0.4.4
+# Resolution: the three bucket boundaries — six-hour raw, 30-day 5m, hourly beyond
 # ---------------------------------------------------------------------------------------
 
 
@@ -430,7 +430,7 @@ def test_bucket_for_maps_each_resolution_to_the_configured_bucket(
 
 
 # ---------------------------------------------------------------------------------------
-# metric_query: the per-family pipeline of plan 0.4.4 / 0.7.2
+# metric_query: the per-family Flux pipeline and the series identity it carries
 # ---------------------------------------------------------------------------------------
 
 
@@ -746,7 +746,7 @@ def test_availability_query_applies_the_same_window_rules(
 
 
 # ---------------------------------------------------------------------------------------
-# parse_window: the from and to query parameters of plan 0.7.3
+# parse_window: the relative and absolute `from`/`to` query parameters
 # ---------------------------------------------------------------------------------------
 
 
@@ -892,7 +892,7 @@ def test_parse_window_refuses_an_inverted_or_empty_window(frm: str, to: str, clo
 
 
 # ---------------------------------------------------------------------------------------
-# build_points: the line protocol of plan 0.4.4 / 0.7.2
+# build_points: the InfluxDB line protocol of a report's metric points
 # ---------------------------------------------------------------------------------------
 
 

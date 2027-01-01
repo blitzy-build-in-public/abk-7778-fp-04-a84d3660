@@ -67,7 +67,7 @@ interface LogFrame {
 /** Any frame a case hands the socket, malformed shapes the parser must reject included. */
 type InboundFrame = LogFrame | Record<string, unknown>;
 
-/** One frame as the drawer sends it (AAP 0.4.5). */
+/** One frame as the drawer sends it: `pause`, `resume` or `close` — never log data. */
 interface OutboundFrame {
   readonly type: 'pause' | 'resume' | 'close';
 }

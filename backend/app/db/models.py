@@ -126,7 +126,7 @@ class Base(DeclarativeBase):
 
 
 class Role(StrEnum):
-    """Dashboard role, enforced per route (plan 0.7.3)."""
+    """Dashboard role, ranked ``viewer`` < ``operator`` < ``admin`` and enforced per route."""
 
     admin = "admin"
     operator = "operator"
@@ -893,8 +893,7 @@ class HostStatusEvent(Base):
     __table_args__ = (
         sa.CheckConstraint("status IN ('up', 'down')", name="status_allowed"),
         # Every interval transition, current_status and the date reads take the newest interval
-        # of one host in started_at DESC, id DESC order; the table is retained 400 days
-        # (plan 0.4.4).
+        # of one host in started_at DESC, id DESC order; the table is retained 400 days.
         sa.Index(
             "ix_host_status_events_host_started",
             "host_id",

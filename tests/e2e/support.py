@@ -19,6 +19,9 @@ What lives here
   through their own HTTP APIs instead of a mailbox or a Slack workspace.
 * :class:`ScriptedAgent` and :func:`report_payload` — a host the suite enrols through
   ``POST /api/v1/hosts`` and drives through ``POST /api/v1/agent/reports``.
+* :func:`read_scenario` — the ``fixtures/scenarios/*.yaml`` files (plan 0.10.1) read with
+  the standard library alone, so a test's values come from the fixture rather than a
+  second copy of the numbers.
 * :func:`wait_for`, :func:`summarise`, :func:`print_measurement` — the polling and the
   measured-not-asserted timing evidence plan 0.10.2 asks for.
 
@@ -50,6 +53,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -79,6 +83,8 @@ __all__ = [
     "Api",
     "ApiResponse",
     "Mailpit",
+    "Scenario",
+    "ScenarioStep",
     "ScriptedAgent",
     "SlackStub",
     "StackSettings",
@@ -95,6 +101,7 @@ __all__ = [
     "percentile",
     "print_measurement",
     "read_json",
+    "read_scenario",
     "report_payload",
     "seeded_hosts",
     "summarise",
@@ -365,7 +372,15 @@ def summarise(values: Sequence[float]) -> tuple[float, float]:
 
 
 def describe_delta(seconds: float) -> str:
-    """Render a duration for a test measurement line."""
+    """Render a duration for a test measurement line in a unit that carries the value.
+
+    A sub-second duration prints in milliseconds with one decimal and anything longer in
+    seconds with two. Plan 0.10.2 asks for the measured value to appear in the run's
+    output: the terminal round trip is one WebSocket hop of a few milliseconds, so
+    hundredths of a second printed ``0.00s`` for every probe and recorded nothing.
+    """
+    if seconds < 1:
+        return f"{seconds * 1000:.1f}ms"
     return f"{seconds:.2f}s"
 
 
@@ -411,6 +426,313 @@ def wait_for[T](
 def read_json(path: Path) -> Any:
     """Read one fixture file as JSON using the standard library only."""
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+@dataclass(frozen=True, slots=True)
+class ScenarioStep:
+    """One report of a scenario fixture, reduced to the values the seeded rules judge.
+
+    ``cpu_usage_total`` is the derived number the CPU rule compares with its threshold: the
+    backend computes ``100 - usage_idle`` at evaluation (plan 0.4.2) and stores no
+    ``usage_total`` field, so the reader applies that derivation and rounds it the way
+    :func:`_percent_pair` rounds the idle it writes into a report. ``disk_used_percent`` is
+    keyed by mount path because a disk rule's target is the mount (plan 0.4.6), and
+    ``remove_processes`` names the processes the step withholds from the process table.
+    """
+
+    cpu_usage_total: float
+    mem_used_percent: float
+    disk_used_percent: Mapping[str, float]
+    remove_processes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Scenario:
+    """One ``fixtures/scenarios/*.yaml`` file (plan 0.10.1) as the fixture states it."""
+
+    name: str
+    seed: int
+    interval_seconds: int
+    repeat: str
+    steps: tuple[ScenarioStep, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ScenarioLine:
+    """One significant line of a scenario fixture: where it sits and what it says."""
+
+    number: int
+    indent: int
+    text: str
+    raw: str
+
+
+# A bare ``key:`` opens a nested block and a ``key: value`` carries a scalar; a line that
+# matches neither is refused rather than read as something it is not.
+_SCENARIO_KEY = re.compile(r"([A-Za-z_][A-Za-z0-9_]*):(?:\s+(.*))?")
+_SCENARIO_INT = re.compile(r"[+-]?[0-9]+")
+_SCENARIO_FLOAT = re.compile(r"[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+# YAML indicators this reader does not implement — flow collections, block scalars,
+# anchors, aliases and tags. A scalar starting with one of them is refused, because
+# taking it as a plain string would silently change what the fixture states.
+_UNSUPPORTED_SCALAR_PREFIXES = "[{|>&*!?%@`"
+
+
+def _scenario_error(path: Path, line: _ScenarioLine, message: str) -> ValueError:
+    """Return the error a line outside the fixture subset is refused with."""
+    return ValueError(f"{path}: line {line.number}: {message}: {line.raw!r}")
+
+
+def _scenario_lines(path: Path) -> list[_ScenarioLine]:
+    """Return the fixture's significant lines, with blank lines and comments dropped."""
+    lines: list[_ScenarioLine] = []
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        body = raw.lstrip(" \t")
+        indent = len(raw) - len(body)
+        if "\t" in raw[:indent]:
+            raise ValueError(f"{path}: line {number}: tab indentation is not supported: {raw!r}")
+        lines.append(_ScenarioLine(number, indent, body.rstrip(), raw))
+    return lines
+
+
+def _scenario_scalar(path: Path, line: _ScenarioLine, text: str) -> Any:
+    """Parse one scalar of the fixture subset, refusing anything it does not implement."""
+    if text[0] in "\"'":
+        quote = text[0]
+        if len(text) < 2 or not text.endswith(quote):
+            raise _scenario_error(path, line, f"unterminated quoted scalar {text!r}")
+        if quote == '"':
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise _scenario_error(path, line, f"invalid quoted scalar {text!r}: {exc}") from exc
+        return text[1:-1].replace("''", "'")
+    if text[0] in _UNSUPPORTED_SCALAR_PREFIXES:
+        raise _scenario_error(path, line, f"unsupported YAML syntax {text!r}")
+    if _SCENARIO_INT.fullmatch(text):
+        return int(text)
+    if _SCENARIO_FLOAT.fullmatch(text):
+        return float(text)
+    if text in ("true", "false"):
+        return text == "true"
+    if text in ("null", "~"):
+        return None
+    return text
+
+
+def _parse_scenario_entry(
+    path: Path,
+    lines: Sequence[_ScenarioLine],
+    index: int,
+    indent: int,
+    line: _ScenarioLine,
+    text: str,
+    mapping: dict[str, Any],
+) -> int:
+    """Parse one ``key: value`` or ``key:`` entry into ``mapping`` and return the next line."""
+    match = _SCENARIO_KEY.fullmatch(text)
+    if match is None:
+        raise _scenario_error(path, line, f"expected 'key: value' or 'key:', got {text!r}")
+    key, rest = match.group(1), (match.group(2) or "").strip()
+    if key in mapping:
+        raise _scenario_error(path, line, f"duplicate key {key!r}")
+    index += 1
+    if rest:
+        mapping[key] = _scenario_scalar(path, line, rest)
+        return index
+    if index >= len(lines) or lines[index].indent <= indent:
+        raise _scenario_error(path, line, f"key {key!r} has no value and no nested block")
+    nested, index = _parse_scenario_block(path, lines, index, lines[index].indent)
+    mapping[key] = nested
+    return index
+
+
+def _parse_scenario_mapping(
+    path: Path,
+    lines: Sequence[_ScenarioLine],
+    start: int,
+    indent: int,
+    mapping: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Parse the block mapping whose entries sit at ``indent``, starting at ``start``."""
+    entries = {} if mapping is None else mapping
+    index = start
+    while index < len(lines):
+        line = lines[index]
+        if line.indent < indent:
+            break
+        if line.indent > indent:
+            raise _scenario_error(
+                path, line, f"unexpected indentation {line.indent}, expected {indent}"
+            )
+        if line.text == "-" or line.text.startswith("- "):
+            break
+        index = _parse_scenario_entry(path, lines, index, indent, line, line.text, entries)
+    return entries, index
+
+
+def _parse_scenario_sequence(
+    path: Path, lines: Sequence[_ScenarioLine], start: int, indent: int
+) -> tuple[list[Any], int]:
+    """Parse the block sequence whose ``-`` items sit at ``indent``, starting at ``start``."""
+    items: list[Any] = []
+    index = start
+    while index < len(lines):
+        line = lines[index]
+        if line.indent < indent:
+            break
+        if line.indent > indent:
+            raise _scenario_error(
+                path, line, f"unexpected indentation {line.indent}, expected {indent}"
+            )
+        if line.text != "-" and not line.text.startswith("- "):
+            break
+        body = line.text[1:]
+        text = body.strip()
+        if not text:
+            index += 1
+            if index >= len(lines) or lines[index].indent <= indent:
+                raise _scenario_error(path, line, "sequence item has no value and no nested block")
+            nested, index = _parse_scenario_block(path, lines, index, lines[index].indent)
+            items.append(nested)
+            continue
+        entry_line = index
+        index += 1
+        if _SCENARIO_KEY.fullmatch(text):
+            # A mapping item: its first key sits on the dash line and its siblings sit
+            # where the text after the dash starts — the shape the fixtures' steps,
+            # disk entries and net entries all use.
+            item_indent = indent + 1 + (len(body) - len(body.lstrip(" ")))
+            entry: dict[str, Any] = {}
+            index = _parse_scenario_entry(path, lines, entry_line, item_indent, line, text, entry)
+            entry, index = _parse_scenario_mapping(path, lines, index, item_indent, entry)
+            items.append(entry)
+            continue
+        items.append(_scenario_scalar(path, line, text))
+    return items, index
+
+
+def _parse_scenario_block(
+    path: Path, lines: Sequence[_ScenarioLine], start: int, indent: int
+) -> tuple[Any, int]:
+    """Parse the block at ``indent`` from ``start``: a mapping or a sequence."""
+    if lines[start].text == "-" or lines[start].text.startswith("- "):
+        return _parse_scenario_sequence(path, lines, start, indent)
+    return _parse_scenario_mapping(path, lines, start, indent)
+
+
+def _parse_scenario_document(path: Path) -> dict[str, Any]:
+    """Parse a scenario fixture into the top-level mapping it states."""
+    lines = _scenario_lines(path)
+    if not lines:
+        raise ValueError(f"{path}: the file states no scenario")
+    if lines[0].indent != 0:
+        raise _scenario_error(path, lines[0], "the document must start at column 0")
+    document, index = _parse_scenario_block(path, lines, 0, 0)
+    if not isinstance(document, dict):
+        raise ValueError(f"{path}: the document must be a mapping, got {type(document).__name__}")
+    if index != len(lines):
+        raise _scenario_error(path, lines[index], "unexpected content")
+    return document
+
+
+def _scenario_text(path: Path, where: str, value: Any) -> str:
+    """Return a fixture's non-empty string field, or refuse anything else naming it."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{path}: {where} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _scenario_int(path: Path, where: str, value: Any) -> int:
+    """Return a fixture's integer field, or refuse anything else naming it."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{path}: {where} must be an integer, got {value!r}")
+    return value
+
+
+def _scenario_number(path: Path, where: str, value: Any) -> float:
+    """Return a fixture's numeric field as a float, or refuse anything else naming it."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{path}: {where} must be a number, got {value!r}")
+    return float(value)
+
+
+def _scenario_step(path: Path, index: int, raw: Any) -> ScenarioStep:
+    """Build one step from its parsed mapping, refusing a step that lacks a family."""
+    where = f"step {index}"
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{path}: {where} must be a mapping, got {raw!r}")
+    metrics = raw.get("metrics")
+    if not isinstance(metrics, Mapping):
+        raise ValueError(f"{path}: {where} has no metrics mapping, got {raw!r}")
+    cpu = metrics.get("cpu")
+    if not isinstance(cpu, Mapping):
+        raise ValueError(f"{path}: {where} has no cpu mapping, got {metrics!r}")
+    mem = metrics.get("mem")
+    if not isinstance(mem, Mapping):
+        raise ValueError(f"{path}: {where} has no mem mapping, got {metrics!r}")
+    disk = metrics.get("disk")
+    if not isinstance(disk, list) or not disk:
+        raise ValueError(f"{path}: {where} has no disk entries, got {disk!r}")
+    mounts: dict[str, float] = {}
+    for entry in disk:
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{path}: {where} has a disk entry that is not a mapping: {entry!r}")
+        mount = _scenario_text(path, f"{where} disk path", entry.get("path"))
+        if mount in mounts:
+            raise ValueError(f"{path}: {where} names the mount {mount!r} twice")
+        mounts[mount] = _scenario_number(
+            path, f"{where} disk[{mount}] used_percent", entry.get("used_percent")
+        )
+    processes = raw.get("remove_processes")
+    if processes is None:
+        processes = []
+    if not isinstance(processes, list) or any(
+        not isinstance(name, str) or not name for name in processes
+    ):
+        raise ValueError(
+            f"{path}: {where} remove_processes must be a list of process names, got {processes!r}"
+        )
+    usage_idle = _scenario_number(path, f"{where} cpu.usage_idle", cpu.get("usage_idle"))
+    return ScenarioStep(
+        # usage_total is never a field of the fixture — the backend derives it as
+        # 100 - usage_idle (plan 0.4.2) — so the reader derives the same number and
+        # rounds it the way _percent_pair rounds the idle it writes into a report.
+        cpu_usage_total=round(100.0 - usage_idle, 2),
+        mem_used_percent=_scenario_number(
+            path, f"{where} mem.used_percent", mem.get("used_percent")
+        ),
+        disk_used_percent=mounts,
+        remove_processes=tuple(processes),
+    )
+
+
+def read_scenario(name: str) -> Scenario:
+    """Read ``fixtures/scenarios/<name>.yaml`` as the scenario the fixture states (plan 0.10.1).
+
+    The e2e job installs only ``backend/requirements.txt`` and
+    ``backend/requirements-dev.txt``, neither of which declares a YAML package, so the
+    fixtures are read with the standard library alone: the block mappings and block
+    sequences those files use, and nothing else. A line outside that subset raises
+    ``ValueError`` naming the file, the line number and the text rather than being guessed
+    at.
+    """
+    path = SCENARIOS_DIR / f"{name}.yaml"
+    document = _parse_scenario_document(path)
+    raw_steps = document.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise ValueError(f"{path}: steps must be a non-empty sequence, got {raw_steps!r}")
+    return Scenario(
+        name=_scenario_text(path, "name", document.get("name")),
+        seed=_scenario_int(path, "seed", document.get("seed")),
+        interval_seconds=_scenario_int(path, "interval_seconds", document.get("interval_seconds")),
+        repeat=_scenario_text(path, "repeat", document.get("repeat")),
+        steps=tuple(_scenario_step(path, index, raw) for index, raw in enumerate(raw_steps)),
+    )
 
 
 def new_request_id() -> str:

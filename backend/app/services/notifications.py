@@ -133,7 +133,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-# --- The policy of plan 0.4.6 ------------------------------------------------
+# --- The delivery policy: queues, timeout, backoff, breaker, Slack pacing -----
 
 # The names come from the enum, the one declaration of the vocabulary the
 # ``channel_allowed`` CHECK constraints on ``notification_state`` and

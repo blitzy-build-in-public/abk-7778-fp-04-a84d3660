@@ -98,7 +98,7 @@ from app.db.session import database_unavailable, get_session, session_scope
 from app.schemas.auth import TicketRequest
 from app.schemas.auth import TicketResource as RequestTicketResource
 from app.schemas.common import ULID, AppError, ErrorCode
-from app.schemas.users import Role
+from app.schemas.users import ROLE_RANK, Role, role_satisfies
 from app.security.jwt import (
     REFRESH_COOKIE_NAME as _JWT_REFRESH_COOKIE_NAME,
 )
@@ -162,11 +162,11 @@ AGENT_HOST_HEADER: Final[str] = "X-Fleetview-Host-Id"
 # that sets the cookie and the socket that reads it cannot drift apart.
 REFRESH_COOKIE_NAME: Final[str] = _JWT_REFRESH_COOKIE_NAME
 
-# The dashboard role hierarchy (plan 0.7.2) as ranks: "the minimum rank among the
-# requested roles" then becomes a comparison. A role outside this map satisfies nothing
-# and a requirement outside it admits nobody, which is what keeps a typo in a route's
-# ``require_role`` call from opening the route.
-ROLE_RANK: Final[dict[str, int]] = {"viewer": 0, "operator": 1, "admin": 2}
+# The dashboard role ladder (plan 0.7.2) is declared once, in ``app.schemas.users`` beside
+# the role vocabulary, and re-exported here as :data:`ROLE_RANK` and :func:`role_satisfies`:
+# a route writes ``require_role(...)`` against this seam, and the ticket mint, the terminal
+# gate and the stream topic fan-out call the same function, so the route gate, the ticket
+# check and the topic fan-out cannot disagree about who may see or do what.
 
 # The minimum role each socket surface requires (plan 0.7.3). Derived from the map
 # ``app.security.tickets`` enforces at mint time, so the mint and this connect-time
@@ -203,22 +203,6 @@ _SURFACE_PARAMS: Final[dict[RequestTicketResource, tuple[str, ...]]] = {
     RequestTicketResource.logs: ("host_id", "source_id"),
     RequestTicketResource.containers: ("host_id", "container_id"),
 }
-
-
-def role_satisfies(granted: str, required: str) -> bool:
-    """Return ``True`` when ``granted`` reaches ``required`` in the role hierarchy.
-
-    ``admin`` satisfies every role, ``operator`` satisfies ``operator`` and ``viewer``,
-    and ``viewer`` satisfies only itself (plan 0.7.2). Both arguments are plain strings,
-    because the granted role is read from ``users.role`` and the requirement comes from a
-    route's literal: an unknown value on either side is a refusal rather than a
-    :class:`KeyError` in a request path.
-    """
-    granted_rank = ROLE_RANK.get(granted)
-    required_rank = ROLE_RANK.get(required)
-    if granted_rank is None or required_rank is None:
-        return False
-    return granted_rank >= required_rank
 
 
 def _unauthorized(message: str) -> AppError:
@@ -582,11 +566,22 @@ RateLimitKey = Literal["ip", "user", "host"]
 
 
 def _client_ip(request: Request) -> str:
-    """Return the peer address of the connection, or ``"unknown"``.
+    """Return the peer address the ASGI server reports, or ``"unknown"``.
 
-    Only ``request.client`` is consulted. The local stack runs no reverse proxy, so
-    ``X-Forwarded-For`` is free text any caller can write; keying a bucket on it would
-    let one client claim unlimited identities.
+    The address is ``scope["client"]`` as the server set it. The image's command line
+    runs uvicorn with ``--proxy-headers`` (``backend/Dockerfile``), whose
+    ``forwarded_allow_ips`` defaults to the loopback addresses ``127.0.0.1, ::1``: the
+    server rewrites ``scope["client"]`` from ``X-Forwarded-For`` only when the peer that
+    connected is in that list — a proxy on the same host, which is where plan 0.9.2
+    puts the TLS-terminating proxy outside this stack — and then takes the right-most
+    address in the header that is not itself a trusted proxy. A header from any other
+    peer, the compose network's gateway included, is ignored by the server before this
+    code sees the request.
+
+    This handler parses no header itself. A value read here would be free text any
+    caller could write, and keying the login bucket on it would let one client claim
+    unlimited identities; what the bucket is keyed on is the address the ASGI server
+    vouched for.
     """
     client = request.client
     return client.host if client is not None else "unknown"

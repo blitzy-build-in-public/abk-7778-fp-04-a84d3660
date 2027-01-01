@@ -17,14 +17,15 @@ How the scenario is played
 The composed stack's simulated hosts run ``steady``; switching one to
 ``cpu-spike`` is a reconfiguration of its agent container, not an HTTP call.
 This module enrols a host through ``POST /api/v1/hosts`` and reports for it with
-the values ``fixtures/scenarios/cpu-spike.yaml`` states — the baseline at
-23.9 %, breach 1 at 94.0 %, breach 2 at 97.5 %, breach 3 at 91.4 % and the
-recovery at 29.1 % of ``cpu.usage_total`` (which the backend derives as
-``100 - usage_idle``) — each test playing the steps its own assertion needs. The
-endpoint, the payload and the ``(host_id, sequence)`` idempotency key are exactly
-what ``fleetview-agent`` uses, so what is asserted is the real evaluation,
-notification and delivery path. Every host enrolled here is deleted when its test
-ends, so the seeded fleet of three is what the next module reads.
+the steps ``fixtures/scenarios/cpu-spike.yaml`` states, read through
+``support.read_scenario`` so the fixture holds the only copy of the numbers: the
+baseline, breach 1, breach 2, breach 3 and the recovery of ``cpu.usage_total``
+(which the backend derives as ``100 - usage_idle``), each test playing the steps
+its own assertion needs. The endpoint, the payload and the ``(host_id, sequence)``
+idempotency key are exactly what ``fleetview-agent`` uses, so what is asserted is
+the real evaluation, notification and delivery path. Every host enrolled here is
+deleted when its test ends, so the seeded fleet of three is what the next module
+reads.
 
 Where the evidence comes from, and where it cannot
 -------------------------------------------------
@@ -79,6 +80,7 @@ from support import (
     iso,
     parse_iso,
     print_measurement,
+    read_scenario,
     utc_now,
     wait_for,
 )
@@ -124,14 +126,16 @@ SEEDED_RULE_SHAPES: tuple[tuple[str, str, float | None, str], ...] = (
     ("process.present", "absent", None, ""),
 )
 
-# The cpu-spike scenario's steps (fixtures/scenarios/cpu-spike.yaml): baseline 23.9,
-# breach 1 at 94.0, breach 2 at 97.5, breach 3 at 91.4, recovery at 29.1. The report
-# carries ``usage_total``, which the backend derives as ``100 - usage_idle``.
-SCENARIO_BASELINE = 23.9
-SCENARIO_BREACH_ONE = 94.0
-SCENARIO_BREACH_TWO = 97.5
-SCENARIO_BREACH_THREE = 91.4
-SCENARIO_RECOVERY = 29.1
+# The cpu-spike scenario's steps, read from fixtures/scenarios/cpu-spike.yaml so the
+# fixture is the only copy of the numbers: baseline 23.9, breach 1 at 94.0, breach 2 at
+# 97.5, breach 3 at 91.4, recovery at 29.1. Each is ``cpu.usage_total``, which the
+# backend derives as ``100 - usage_idle`` — the derivation ``read_scenario`` applies.
+_CPU_SPIKE = read_scenario("cpu-spike")
+SCENARIO_BASELINE = _CPU_SPIKE.steps[0].cpu_usage_total
+SCENARIO_BREACH_ONE = _CPU_SPIKE.steps[1].cpu_usage_total
+SCENARIO_BREACH_TWO = _CPU_SPIKE.steps[2].cpu_usage_total
+SCENARIO_BREACH_THREE = _CPU_SPIKE.steps[3].cpu_usage_total
+SCENARIO_RECOVERY = _CPU_SPIKE.steps[4].cpu_usage_total
 
 # A disk threshold and reading no steady host reaches (every simulated mount sits at
 # 60% or below), so a disk rule this module creates can only ever see the driver's own
@@ -153,7 +157,8 @@ RECIPIENTS = ("e2e-alerts@fleetview.local",)
 SLACK_ATTEMPTS = 3
 
 # The facts a notification states, as both channels render them: the plain-text email
-# body writes ``Observed: 97.5%`` and the Slack mrkdwn block ``*Observed:* 97.5%``.
+# body writes ``Observed: <value>%`` and the Slack mrkdwn block ``*Observed:* <value>%``,
+# where the value is the firing step's own (SCENARIO_BREACH_TWO).
 _OBSERVED_RE = re.compile(r"Observed:?\s*\*?\s*([0-9][0-9.]*\s*%)")
 _THRESHOLD_RE = re.compile(r"Threshold:?\s*\*?\s*([0-9][0-9.]*\s*%)")
 
@@ -779,7 +784,12 @@ def test_delivery_reaches_email_and_slack_with_the_same_facts(
         assert fact in text, f"the email body lacks {fact!r}: {text!r}"
     email_observed, email_threshold = _facts(text)
     assert email_threshold == "90%", f"the email states threshold {email_threshold!r}"
-    assert email_observed == "97.5%", f"the email states observed {email_observed!r}"
+    # The notifier renders a reading without a trailing ``.0``
+    # (notifications._format_number), which is what ``:g`` reproduces.
+    expected_observed = f"{SCENARIO_BREACH_TWO:g}%"
+    assert email_observed == expected_observed, (
+        f"the email states observed {email_observed!r}, want {expected_observed!r}"
+    )
     _assert_no_credentials(text, where="the firing email")
 
     records = wait_for(

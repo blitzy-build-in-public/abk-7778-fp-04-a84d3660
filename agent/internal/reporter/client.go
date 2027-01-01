@@ -327,7 +327,7 @@ func New(cfg *config.Config, opts Options) (*Reporter, error) {
 	}
 
 	sequencePath := filepath.Join(cfg.StateDir, sequenceFileName)
-	lastSequence, err := loadSequence(sequencePath, opts.Logger)
+	lastSequence, err := loadSequence(sequencePath, opts.Token, opts.Logger)
 	if err != nil {
 		return nil, err
 	}
@@ -406,15 +406,19 @@ func (r *Reporter) Report(ctx context.Context, snap collector.Snapshot) (Result,
 			return Result{}, ferr
 		}
 		if cycle.failure != nil && cycle.blocksLive {
-			// The live payload carries the drops neither an accepted report nor
-			// a record still queued carries, which a flush that got part of the
-			// backlog accepted may have reduced.
-			dropped := r.spool.ClaimableDropped()
-			body, err := r.encodeReport(snap, sequence, r.clockOffsetMS, dropped)
+			// The live payload is queued behind the backlog rather than sent, so
+			// it is not the report the control plane accepts next and it carries
+			// no spool_dropped. The pending drop count stays pending for the
+			// report that is accepted: claiming it here would park it on a record
+			// the flush reaches only after every record ahead of it, so the next
+			// accepted report would carry a fraction of the drops instead of all
+			// of them (AAP §0.4.2: dropped counts are reported on the next
+			// accepted report).
+			body, err := r.encodeReport(snap, sequence, r.clockOffsetMS, 0)
 			if err != nil {
 				return Result{}, err
 			}
-			return r.spoolLiveAfterFlushFailure(body, sequence, dropped, *cycle.failure)
+			return r.spoolLiveAfterFlushFailure(body, sequence, *cycle.failure)
 		}
 	}
 
@@ -458,7 +462,11 @@ func (r *Reporter) nextSequence() (int64, error) {
 // startup: a host with a damaged counter still has metrics worth reporting, and
 // the cost is one report the control plane may read as a duplicate, which skips
 // its evaluation only (AAP §0.4.2's idempotency key).
-func loadSequence(path string, logger *slog.Logger) (int64, error) {
+//
+// The warning's path attribute is scrubbed of the agent token, because path
+// names a file under state_dir and that directory's path can carry the
+// credential (AAP §0.14.1: agent logs are always safe to paste).
+func loadSequence(path, token string, logger *slog.Logger) (int64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -469,7 +477,7 @@ func loadSequence(path string, logger *slog.Logger) (int64, error) {
 	parsed, perr := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
 	if perr != nil || parsed < 0 {
 		logger.Warn("reporter: the sequence file is unreadable; the report sequence restarts at 1 and the control plane may treat the next report as a duplicate",
-			"path", path)
+			"path", RedactToken(token, path))
 		return 0, nil
 	}
 	return parsed, nil
@@ -687,7 +695,7 @@ func (r *Reporter) conclude(sequence, dropped int64, body []byte, attempt attemp
 // sequence order. It is not spooled when the credential was refused: the reason
 // a 401 is never spooled — a bad token would fill the spool with reports that
 // cannot be sent — applies to the live report exactly as it applies to a flush.
-func (r *Reporter) spoolLiveAfterFlushFailure(body []byte, sequence, dropped int64, failure Result) (Result, error) {
+func (r *Reporter) spoolLiveAfterFlushFailure(body []byte, sequence int64, failure Result) (Result, error) {
 	result := failure
 	result.ClockOffsetMS = r.clockOffsetMS
 	result.Dropped = 0
@@ -699,7 +707,6 @@ func (r *Reporter) spoolLiveAfterFlushFailure(body []byte, sequence, dropped int
 			return Result{}, fmt.Errorf("reporter: spool report sequence %d: %w", sequence, err)
 		}
 		result.Spooled = true
-		result.Dropped = dropped
 	}
 	return result, nil
 }

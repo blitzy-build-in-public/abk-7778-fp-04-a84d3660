@@ -142,8 +142,7 @@ logger = logging.getLogger(__name__)
 # host action surface plan 0.4.3 enumerates has no such operation: the stream's
 # keepalive stops and the agent's 30-second orphan reaper ends it (plan 0.4.5). The
 # payloads carry a target id, a revision and a request id and nothing else — never
-# the repository path, the unit, the compose file or any text a shell could read
-# (plan 0.4.3, plan 0.9.1).
+# the repository path, the unit, the compose file or any text a shell could read.
 DEPLOY_RUN: Final[str] = OP_DEPLOY_RUN
 DEPLOY_ROLLBACK: Final[str] = OP_DEPLOY_ROLLBACK
 

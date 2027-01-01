@@ -3004,6 +3004,178 @@ func TestResolveAllowedPathGuard(t *testing.T) {
 	}
 }
 
+// TestOpenResolvedPathRefusesASymlinkPlantedAfterResolution covers the last
+// component of the window between the guard and the open (CWE-367): the path
+// the guard resolved inside its allowed roots is replaced by a symlink pointing
+// out of them before the open runs. O_NOFOLLOW makes the open fail with ELOOP
+// rather than follow the link, so no descriptor is returned and nothing of the
+// file the link names is read; the next poll resolves the path again and
+// refuses it through the guard.
+func TestOpenResolvedPathRefusesASymlinkPlantedAfterResolution(t *testing.T) {
+	base := t.TempDir()
+	allowed := filepath.Join(base, "allowed")
+	outside := filepath.Join(base, "outside")
+	mkdirAll(t, allowed)
+	mkdirAll(t, outside)
+
+	path := filepath.Join(allowed, "app.log")
+	appendRaw(t, path, terminated([]string{corpusLine(1)})...)
+	secret := filepath.Join(outside, "secret.log")
+	appendRaw(t, secret, terminated([]string{corpusLine(900)})...)
+
+	src := Source{ID: testSourceID, Path: path, AllowedRoots: []string{allowed}}
+	resolved, err := resolveAllowedPath(src, path)
+	if err != nil {
+		t.Fatalf("resolveAllowedPath: %v", err)
+	}
+
+	// The window: the resolved path is swapped for a symlink out of the root.
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove %s: %v", path, err)
+	}
+	if err := os.Symlink(secret, path); err != nil {
+		t.Fatalf("symlink %s: %v", path, err)
+	}
+
+	file, err := openResolvedPath(resolved)
+	if file != nil {
+		_ = file.Close()
+		t.Fatal("openResolvedPath returned a descriptor for a symlink planted after resolution")
+	}
+	if err == nil {
+		t.Fatal("openResolvedPath accepted a symlink planted after resolution")
+	}
+	if !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("openResolvedPath = %v, want an error matching ELOOP from O_NOFOLLOW", err)
+	}
+
+	// A fresh guard run on the same path sees the symlink and refuses it, which
+	// is what the next poll does.
+	if _, err := openAllowedPath(src, path); !errors.Is(err, errSourceNotAllowed) {
+		t.Fatalf("openAllowedPath after the symlink was planted = %v, want errSourceNotAllowed", err)
+	}
+}
+
+// TestOpenResolvedPathRefusesASymlinkedIntermediateDirectory covers the half of
+// the same window O_NOFOLLOW cannot see (CWE-367): the last component is still a
+// regular file, but a directory above it was replaced by a symlink pointing
+// outside the allowed roots after the guard resolved the path. The descriptor's
+// own path, read back from /proc/self/fd, names the directory it really reached,
+// so the mismatch closes the descriptor and refuses with errSourceNotAllowed —
+// the class of a guard refusal — and no bytes of the outside file are read.
+func TestOpenResolvedPathRefusesASymlinkedIntermediateDirectory(t *testing.T) {
+	base := t.TempDir()
+	allowed := filepath.Join(base, "allowed")
+	nested := filepath.Join(allowed, "nested")
+	outside := filepath.Join(base, "outside")
+	mkdirAll(t, nested)
+	mkdirAll(t, outside)
+
+	path := filepath.Join(nested, "app.log")
+	appendRaw(t, path, terminated([]string{corpusLine(1)})...)
+	appendRaw(t, filepath.Join(outside, "app.log"), terminated([]string{corpusLine(900)})...)
+
+	src := Source{ID: testSourceID, Path: path, AllowedRoots: []string{allowed}}
+	resolved, err := resolveAllowedPath(src, path)
+	if err != nil {
+		t.Fatalf("resolveAllowedPath: %v", err)
+	}
+
+	// The window: the parent directory is replaced by a symlink to a directory
+	// outside the roots that holds a file of the same name.
+	if err := os.RemoveAll(nested); err != nil {
+		t.Fatalf("remove %s: %v", nested, err)
+	}
+	if err := os.Symlink(outside, nested); err != nil {
+		t.Fatalf("symlink %s: %v", nested, err)
+	}
+
+	file, err := openResolvedPath(resolved)
+	if file != nil {
+		_ = file.Close()
+		t.Fatal("openResolvedPath returned a descriptor for a path through a symlinked directory")
+	}
+	if !errors.Is(err, errSourceNotAllowed) {
+		t.Fatalf("openResolvedPath through a symlinked directory = %v, want errSourceNotAllowed", err)
+	}
+
+	// A fresh guard run resolves the path through the symlink, sees it land
+	// outside the roots and refuses it, which is what the next poll does.
+	if _, err := openAllowedPath(src, path); !errors.Is(err, errSourceNotAllowed) {
+		t.Fatalf("openAllowedPath through the symlinked directory = %v, want errSourceNotAllowed", err)
+	}
+}
+
+// TestOpenAllowedPathOpensWhatTheGuardAccepted covers the other side of the
+// guarded open: a legitimate file still opens and reads, whether it is a plain
+// file in its root, a symlink inside its root that resolves to a file inside
+// it, or a file created after configuration. A symlink out of the roots is
+// refused by the guard before any open, carrying errSourceNotAllowed. The
+// follow loop over the same open is covered by the rotation, truncation and
+// backfill tests.
+func TestOpenAllowedPathOpensWhatTheGuardAccepted(t *testing.T) {
+	base := t.TempDir()
+	allowed := filepath.Join(base, "allowed")
+	outside := filepath.Join(base, "outside")
+	mkdirAll(t, allowed)
+	mkdirAll(t, outside)
+
+	want := corpusLine(1) + "\n"
+	inside := filepath.Join(allowed, "app.log")
+	appendRaw(t, inside, want)
+	secret := filepath.Join(outside, "secret.log")
+	appendRaw(t, secret, corpusLine(2)+"\n")
+
+	linkInside := filepath.Join(allowed, "link-in.log")
+	if err := os.Symlink(inside, linkInside); err != nil {
+		t.Fatalf("symlink %s: %v", linkInside, err)
+	}
+	linkOutside := filepath.Join(allowed, "link-out.log")
+	if err := os.Symlink(secret, linkOutside); err != nil {
+		t.Fatalf("symlink %s: %v", linkOutside, err)
+	}
+	later := filepath.Join(allowed, "later.log")
+	appendRaw(t, later, want)
+
+	src := Source{ID: testSourceID, Path: inside, AllowedRoots: []string{allowed}}
+
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"plain file inside its root", inside},
+		{"symlink inside its root resolving inside it", linkInside},
+		{"file created after configuration", later},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file, err := openAllowedPath(src, tc.path)
+			if err != nil {
+				t.Fatalf("openAllowedPath = %v, want the file to open", err)
+			}
+			got, err := io.ReadAll(file)
+			if closeErr := file.Close(); closeErr != nil {
+				t.Fatalf("close: %v", closeErr)
+			}
+			if err != nil {
+				t.Fatalf("reading the opened file: %v", err)
+			}
+			if string(got) != want {
+				t.Fatalf("read %q, want %q", got, want)
+			}
+		})
+	}
+
+	file, err := openAllowedPath(src, linkOutside)
+	if file != nil {
+		_ = file.Close()
+		t.Fatal("openAllowedPath opened a symlink pointing outside the allowed roots")
+	}
+	if !errors.Is(err, errSourceNotAllowed) {
+		t.Fatalf("openAllowedPath for a symlink out of the root = %v, want errSourceNotAllowed", err)
+	}
+}
+
 // TestBatchGateSpacesBatches covers the host-wide gate directly: it reserves one
 // slot per interval and never limits a gate with no interval.
 func TestBatchGateSpacesBatches(t *testing.T) {

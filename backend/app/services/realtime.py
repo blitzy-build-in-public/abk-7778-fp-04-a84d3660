@@ -92,7 +92,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from app.schemas.auth import MAX_TOPICS, StreamEnvelope
 from app.schemas.common import ULID, AppError, ErrorCode, new_ulid
-from app.schemas.users import Role
+from app.schemas.users import ROLE_RANK, Role, role_satisfies
 from app.settings import redact
 
 __all__ = [
@@ -160,21 +160,17 @@ _KIND_ALERTS: Final[str] = TOPIC_ALERTS
 _KIND_HOST: Final[str] = "host"
 _KIND_DEPLOY: Final[str] = "deploy"
 
-# The role ladder, lowest privilege first. A role outside the three the schema
-# declares ranks below every minimum, so a connection whose role somehow arrived
-# unvalidated is granted nothing rather than everything: the rule fails closed.
-_ROLE_RANK: Final[dict[str, int]] = {"viewer": 0, "operator": 1, "admin": 2}
-_UNKNOWN_ROLE_RANK: Final[int] = -1
-
 # The lowest role that may read each topic kind (plan 0.4.5, plan 0.7.3).
 # ``fleet``, ``alerts`` and ``host:<id>`` are readable by a viewer; ``deploy:<id>`` is
 # operator and above, because every deployment surface in the API is operator and
-# above.
-_TOPIC_MINIMUM_RANK: Final[dict[str, int]] = {
-    _KIND_FLEET: _ROLE_RANK["viewer"],
-    _KIND_ALERTS: _ROLE_RANK["viewer"],
-    _KIND_HOST: _ROLE_RANK["viewer"],
-    _KIND_DEPLOY: _ROLE_RANK["operator"],
+# above. The values are role names ranked through the one ladder declared in
+# ``app.schemas.users``, so a topic minimum cannot come to admit a different set of
+# roles from a route's requirement or a ticket's.
+_TOPIC_MINIMUM_ROLE: Final[dict[str, str]] = {
+    _KIND_FLEET: "viewer",
+    _KIND_ALERTS: "viewer",
+    _KIND_HOST: "viewer",
+    _KIND_DEPLOY: "operator",
 }
 
 # The largest value a PostgreSQL bigint column holds: the ceiling for a deployment id
@@ -699,7 +695,7 @@ class RealtimeHub:
         """
         queued = 0
         dropped = 0
-        by_role: dict[str, int] = dict.fromkeys(_ROLE_RANK, 0)
+        by_role: dict[str, int] = dict.fromkeys(ROLE_RANK, 0)
         topics: set[str] = set()
         for subscriber in self._subscribers.values():
             queued += subscriber.queue.qsize()
@@ -833,10 +829,13 @@ def _deployment_id_text(deployment_id: int | str) -> str | None:
 def _role_may_read(role: str, kind: str) -> bool:
     """Whether ``role`` may receive envelopes on a topic of ``kind``.
 
-    An unrecognised role ranks below every minimum, so it reads nothing: the ladder
-    fails closed rather than open when a role arrives that the schema does not declare.
+    The comparison is :func:`app.schemas.users.role_satisfies` against the role
+    ``kind`` requires, the same ladder the route dependency and the ticket mint rank
+    through. An unrecognised role ranks below every minimum, so it reads nothing: the
+    ladder fails closed rather than open when a role arrives that the schema does not
+    declare.
     """
-    return _ROLE_RANK.get(role, _UNKNOWN_ROLE_RANK) >= _TOPIC_MINIMUM_RANK[kind]
+    return role_satisfies(role, _TOPIC_MINIMUM_ROLE[kind])
 
 
 def _remember(cache: OrderedDict[str, None], key: str, limit: int) -> None:

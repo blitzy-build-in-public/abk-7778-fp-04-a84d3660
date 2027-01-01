@@ -76,7 +76,10 @@ report_interval: 30s
 # fleetview user by install.sh.
 state_dir: /var/lib/fleetview
 
-# The 64 MB spool ceiling (plan 0.4.2).
+# The spool is NDJSON, one report per line, and this ceiling bounds it at 64 MB.
+# At the cap the oldest report is dropped first, so an outage of the control plane
+# cannot fill the monitored host's disk; the dropped count rides the next accepted
+# report in `spool_dropped`.
 spool_max_bytes: 67108864
 
 # The two files deploy/simhost/loggen.sh writes and

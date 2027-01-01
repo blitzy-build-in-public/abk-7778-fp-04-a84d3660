@@ -112,12 +112,11 @@ class MetricSeries(BaseModel):
 class MetricResponse(BaseModel):
     """The body of ``GET /api/v1/hosts/{id}/metrics`` for one family and window.
 
-    ``resolution`` is an echo of the bucket the server chose for the window,
-    never an input: the rule lives in one place so every screen gets the same
-    resolution for the same range (plan 0.4.4). A window of at most 6 hours
-    answers from ``raw``, at most 30 days from ``5m`` and anything longer from
-    ``1h``; the frontend labels the chart from this field instead of
-    duplicating the rule.
+    ``resolution`` is the server's echo of the bucket it chose for the range,
+    never an input: the caller sends ``family``, ``from`` and ``to`` only, and
+    the boundaries and retentions live on ``MetricResolution`` alone, so every
+    screen gets the same resolution for the same range and the frontend labels
+    the chart from this field rather than duplicating the rule.
 
     ``series == []`` is a legitimate answer: the host reported nothing in this
     window, and a chart must say so rather than draw an empty axis. A read that

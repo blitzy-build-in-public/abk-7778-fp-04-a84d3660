@@ -672,7 +672,12 @@ export type AlertSeverity = 'warning' | 'critical';
 /** Notification channels a rule can deliver to. */
 export type AlertChannel = 'email' | 'slack';
 
-/** Alert instance state machine (plan 0.4.6). */
+/**
+ * Alert instance state machine: `pending` while breaching under the rule's
+ * breach count, then `firing`, `acknowledged` and `resolved`. A silence
+ * (`silenced_until`) is an orthogonal overlay beside the state, not a state of
+ * its own.
+ */
 export type AlertState = 'pending' | 'firing' | 'acknowledged' | 'resolved';
 
 /**

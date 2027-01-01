@@ -586,8 +586,9 @@ A source the tailer will not follow at all is reported rather than retried silen
 `allowed_roots` guard rejects writes one error record at the transition —
 `tailer: log source is refused by the allowed_roots guard; nothing is read from it` — and a path
 that is not a regular file writes `tailer: log source is not followable; nothing is read from
-it`, each followed by a debug record per poll until the source opens. The path, its mode and the
-cause stay on the `--log-level debug` record, so the journal at its default level carries the
+it`. The transition also writes a debug record carrying the path and the cause — plus the
+file's mode when the refusal was a non-regular file — and every poll until the source opens adds
+a debug record carrying the source id only, so the journal at its default level carries the
 source id and never the host path.
 
 ### Spool recovery

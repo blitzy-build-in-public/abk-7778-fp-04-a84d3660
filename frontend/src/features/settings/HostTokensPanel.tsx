@@ -288,29 +288,31 @@ const ROW_ACTIONS_NOWRAP_STYLE: CSSProperties = {
 /**
  * Upper bounds for the wide tier's bounded cells, composed from the spacing
  * scale (plan 0.6.5): the host name and the agent version beneath it share one
- * 128 px cap — at most a 152 px column once the cell's padding is counted — the
- * same bound `AuditPanel` puts on its host column.
+ * 160 px cap — at most a 184 px column once the cell's 12 px inline padding on
+ * each side is counted — the bound `AuditPanel` gives its widest capped value,
+ * the actor column's address.
  *
- * 128 px is what a host name is worth on screen. Plan 0.7.2 allows 1–64
- * characters of `[a-z0-9-]`, and a 19-character name such as
- * `qa-auth-failed-host` measures 125.5 px at the body size, so this cap shows
- * it whole where the old 96 px one cut it at `qa-auth-faile…` and left the rest
- * in the tooltip; a longer name still truncates here, with its full value in
- * the tooltip.
+ * 160 px is what a host name is worth on screen. Plan 0.7.2 allows 1–64
+ * characters of `[a-z0-9-]`, and a valid name can be wide: an 18-character
+ * `smoke-pending-host` measures 136.19 px at the 14 px body size, which the
+ * earlier 128 px cap cut at `smoke-pending-h…` and left the rest in the
+ * tooltip. 160 px shows that name whole with room for a wider rendering of the
+ * same characters, and truncates only a name longer than 160 px, with its full
+ * value in the tooltip.
  *
- * The cap and the three token headers are one decision rather than two.
- * Widening the cap on its own pushes the six wide columns past the 1032 px
- * region a 1280 px viewport gives the table: the widest header-driven column is
- * the one over the token's last four characters, whose `Token last four` header
- * is 116 px of text, and the shorter `Last four` plan 0.7.5's own wording asks
- * for is what gives the host column that width back. Measured with the shorter
- * headers, the six columns fill the region exactly at 1280 (Host 149.5, Status
- * 114.6, Last four 106.5, Created 140.5, Revoked 140.5, Actions 380.4) and still
- * fill it at the 1024 px wide-tier floor `useTableDensity.ts` sets (Host 149.5,
- * Status 114.6, Last four 103.7, Created 139.8, Revoked 139.8, Actions 376.6),
- * with no horizontal scroll at either width.
+ * The cap and the three token headers are one decision rather than two. On the
+ * rendered table the six wide columns' minimums sum to 925 px (Host 152,
+ * Status 93.75, Last four 93.2, Created 138.58, Revoked 82.81, Actions 364.7),
+ * inside the 1032 px region a 1280 px viewport gives the table and the 1024 px
+ * wide-tier floor `useTableDensity.ts` sets. The Host column grows only to the
+ * widest name's own measure — smoke-pending-host takes it to 160.19 px — so
+ * neither width scrolls sideways, and a 160 px cap raises the worst case to a
+ * 184 px Host column and a 957 px minimum, still 67 px inside that floor. The
+ * shorter `Last four` header plan 0.7.5's own wording asks for is part of that
+ * room: the `Token last four` header the column once carried was 116 px of text
+ * alone.
  */
-const HOST_NAME_CAP = `calc(${space[8]} * 2)`;
+const HOST_NAME_CAP = `calc(${space[8]} * 2 + ${space[6]})`;
 const AGENT_VERSION_CAP = HOST_NAME_CAP;
 
 /**

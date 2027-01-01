@@ -367,6 +367,38 @@ describe('HostTokensPanel — the token metadata columns', () => {
 });
 
 /* ============================================================================
+ * Wide tier host-name bound
+ * ========================================================================== */
+
+describe('HostTokensPanel — the wide tier host-name bound', () => {
+  it('bounds a long valid host name at 160 px and keeps the full value in the tooltip', async () => {
+    installFleet([
+      ...HOSTS,
+      host({ id: '01MB1AE00R4Q9Z8T7S6V5W4X3Z', name: 'smoke-pending-host', status: 'pending' }),
+    ]);
+
+    renderTokensPanel();
+    await screen.findByText('smoke-pending-host');
+
+    // 160 px = space[8] * 2 + space[6]: the bound that shows an 18-character
+    // wide name whole — smoke-pending-host measures 136.19 px at the 14 px body
+    // size, where the earlier 128 px cap cut it at `smoke-pending-h…` — while
+    // the wide table's minimum stays inside its 1024 px floor. jsdom normalises
+    // the token expression to `calc(160px)`.
+    const nameSpan = screen.getByText('smoke-pending-host');
+    expect(nameSpan).toHaveAttribute('title', 'smoke-pending-host');
+    expect(nameSpan.style.maxInlineSize).toBe('calc(160px)');
+    expect(nameSpan.style.textOverflow).toBe('ellipsis');
+    expect(nameSpan.style.whiteSpace).toBe('nowrap');
+
+    // The agent version folded beneath the name shares that cap, so the second
+    // line cannot widen the host column past the name's own bound either.
+    const versionSpan = within(rowFor('sim-host-a')).getByText('1.0.0');
+    expect(versionSpan.style.maxInlineSize).toBe('calc(160px)');
+  });
+});
+
+/* ============================================================================
  * Disable and enable
  * ========================================================================== */
 

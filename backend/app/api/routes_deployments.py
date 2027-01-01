@@ -353,16 +353,30 @@ def _deployment_not_found(deployment_id: int) -> AppError:
     )
 
 
-async def _get_host(session: AsyncSession, host_id: str) -> Host:
+async def _get_host(session: AsyncSession, host_id: str, *, for_update: bool = False) -> Host:
     """Return the host row ``host_id`` names, or refuse with ``404 not_found``.
 
     ``host_id`` passes :func:`app.schemas.common.validated_host_id` first, so a value that
     is not a 26-character uppercase ULID answers ``422 invalid_host_id`` with a fixed
     message rather than reaching a column comparison; a well-formed id naming no row stays
     ``404 not_found``.
+
+    ``for_update`` claims the row for the rest of the transaction, the claim
+    ``app.api.routes_hosts.delete_host`` and the host-subresource writers there make.
+    ``create_deployment_target`` takes it because the ``deployment_targets`` row it inserts
+    carries an ``ON DELETE CASCADE`` foreign key to ``hosts.id``: a request that claims the
+    same row while the handler is still working waits here, and once the delete commits a row
+    it removed leaves nothing to lock — the same ``404 not_found`` a request that came too
+    late answers, where an insert meeting a host row the cascade has removed would raise an
+    integrity error and answer ``500 internal_error`` (plan 0.7.3, 0.14.1). Every read-only
+    caller reads the row without a lock, so a delete never blocks a read past the statement
+    itself.
     """
     host_id = validated_host_id(host_id)
-    host = await session.get(Host, host_id)
+    statement = select(Host).where(Host.id == host_id)
+    if for_update:
+        statement = statement.with_for_update(of=Host)
+    host = (await session.execute(statement)).scalar_one_or_none()
     if host is None:
         raise _host_not_found(host_id)
     return host
@@ -461,8 +475,15 @@ async def create_deployment_target(
     target: the agent deploys only checkouts inside the paths the host's local
     ``agent.yaml`` grants (plan 0.4.3), so a stored target the host refused says so
     instead of reading like one it has not received yet.
+
+    The host row is claimed ``FOR UPDATE`` before the target is inserted, the claim
+    ``app.api.routes_hosts.delete_host`` makes, so a target write that overlaps a delete of
+    the same host runs either before it or after it: a delete that commits first leaves this
+    handler's locked read with no row, which answers ``404 not_found`` rather than the ``500
+    internal_error`` an insert meeting a host row the ``ON DELETE CASCADE`` foreign key has
+    removed would raise (plan 0.7.3, 0.14.1).
     """
-    host = await _get_host(session, id)
+    host = await _get_host(session, id, for_update=True)
     target = DeploymentTarget(
         host_id=host.id,
         repo_path=body.repo_path,

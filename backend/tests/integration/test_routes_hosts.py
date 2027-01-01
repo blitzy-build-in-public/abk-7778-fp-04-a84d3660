@@ -1541,6 +1541,27 @@ async def _assert_host_row_locked(database: _Database, host_id: str) -> None:
     assert sqlstate == "55P03", f"expected a lock conflict, got {refusal.value!r}"
 
 
+async def _assert_host_row_claimed_for_update(database: _Database, host_id: str) -> None:
+    """Prove the open transaction holds the host row ``FOR UPDATE``, not just a key lock.
+
+    Inserting a ``host_actions`` row makes PostgreSQL's own foreign-key check take ``FOR
+    KEY SHARE`` on the host row it names, and a second ``FOR KEY SHARE`` is granted beside
+    it: a probe in that mode would answer whether or not the handler claimed the row. The
+    claim takes ``FOR UPDATE``, which ``FOR KEY SHARE`` conflicts with — SQLSTATE ``55P03``
+    for ``NOWAIT`` — so this probe is refused only while the claim itself is held, the lock
+    a concurrent host delete waits on.
+    """
+    with pytest.raises(sa.exc.DBAPIError) as refusal:
+        async with database.engine.connect() as probe:
+            await probe.execute(
+                sa.text("SELECT id FROM hosts WHERE id = :host_id FOR KEY SHARE NOWAIT"),
+                {"host_id": host_id},
+            )
+    wrapped = refusal.value.orig
+    sqlstate = getattr(wrapped, "sqlstate", None) or getattr(wrapped, "pgcode", None)
+    assert sqlstate == "55P03", f"expected a lock conflict, got {refusal.value!r}"
+
+
 async def test_a_token_rotation_overlapping_a_host_delete_answers_200_or_404_never_500(
     client: httpx.AsyncClient,
     app_instance: FastAPI,
@@ -1749,38 +1770,49 @@ class _GatedCommitSession:
     The handler has read the host and staged its writes when it reaches the commit, and its
     transaction — with any row lock the read took — is still open, so an independent
     connection can probe the lock before the write lands. Everything else is delegated to the
-    real session, whose commit runs once the test releases the pause.
+    real session, whose commit runs once the test releases the pause. ``pause_at`` names the
+    commit that pauses: a handler that commits once pauses there (the default), and a handler
+    that releases a lookup before its write pauses at the later commit that carries the write.
     """
 
     def __init__(
-        self, session: AsyncSession, entered: asyncio.Event, release: asyncio.Event
+        self,
+        session: AsyncSession,
+        entered: asyncio.Event,
+        release: asyncio.Event,
+        *,
+        pause_at: int = 1,
     ) -> None:
         self._session = session
         self._entered = entered
         self._release = release
+        self._pause_at = pause_at
+        self._commits = 0
 
     def __getattr__(self, name: str) -> Any:
         """Delegate everything else — ``execute``, ``add``, ``delete`` — untouched."""
         return getattr(self._session, name)
 
     async def commit(self) -> None:
-        """Signal the pause, wait to be released, then commit the real session."""
-        self._entered.set()
-        await asyncio.wait_for(self._release.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        """Signal the pause on the named commit, wait to be released, then commit."""
+        self._commits += 1
+        if self._commits == self._pause_at:
+            self._entered.set()
+            await asyncio.wait_for(self._release.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
         await self._session.commit()
 
 
 def _gate_request_commits(
-    app_instance: FastAPI, session: AsyncSession
+    app_instance: FastAPI, session: AsyncSession, *, pause_at: int = 1
 ) -> tuple[asyncio.Event, asyncio.Event]:
     """Point the request session at one whose ``commit`` pauses for the test.
 
     Answers the two events the pause is driven by: ``entered`` is set when a handler reaches
-    its commit, and ``release`` lets that commit run for real.
+    the commit ``pause_at`` names, and ``release`` lets that commit run for real.
     """
     entered = asyncio.Event()
     release = asyncio.Event()
-    gated = _GatedCommitSession(session, entered, release)
+    gated = _GatedCommitSession(session, entered, release, pause_at=pause_at)
 
     async def _gated_session() -> AsyncIterator[AsyncSession]:
         yield gated
@@ -2731,6 +2763,146 @@ async def test_a_backfill_that_outlives_the_deadline_is_abandoned_and_audited(
     assert rows[0].action == "logs.read"
     assert rows[0].result == "error"
     assert rows[0].error == "the agent did not finish the log backfill before the deadline"
+
+
+class _HostDeletingCommitSession:
+    """A session double whose first commit deletes the host on another connection first.
+
+    It stands where the handler releases its host lookup: the delete commits on an independent
+    connection before the request's own commit runs, which is the window between the unlocked
+    host read and the backfill's audit write.
+    """
+
+    def __init__(self, session: AsyncSession, database: _Database) -> None:
+        self._session = session
+        self._database = database
+        self.commits = 0
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate everything else — ``execute``, ``add``, ``delete`` — untouched."""
+        return getattr(self._session, name)
+
+    async def commit(self) -> None:
+        """Delete the host on an independent connection before the first commit."""
+        self.commits += 1
+        if self.commits == 1:
+            async with self._database.factory() as deleter:
+                await deleter.execute(sa.delete(Host).where(Host.id == self._database.host_id))
+                await deleter.commit()
+        await self._session.commit()
+
+
+async def test_a_host_deleted_while_the_backfill_stream_is_open_answers_404(
+    client: httpx.AsyncClient,
+    operator_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host deleted while the agent streams answers 404 not_found and writes no audit row."""
+    source_id = await _log_source(database)
+    fake_registry.register(database.host_id)
+
+    class _DeletedHostStream:
+        dropped = 0
+        closed = False
+
+        async def recv(self) -> Any:
+            # The delete commits on its own connection while the backfill stream is open: the
+            # request's lookup transaction is already released, so nothing here holds the host
+            # row. The stream then ends cleanly, as a completed read would.
+            async with database.factory() as deleter:
+                await deleter.execute(sa.delete(Host).where(Host.id == database.host_id))
+                await deleter.commit()
+            return None
+
+        async def aclose(self, *, notify_agent: bool = True) -> None:
+            del notify_agent
+            self.closed = True
+
+    stream = _DeletedHostStream()
+    monkeypatch.setattr(fake_registry, "open_stream", lambda host_id, frame: stream)
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}/read",
+        headers=operator_headers,
+    )
+
+    _assert_host_not_found(response, database.host_id)
+    assert stream.closed is True
+    assert await _count_host_rows(database, Host, Host.id, database.host_id) == 0
+    assert await _count_host_rows(database, HostAction, HostAction.host_id, database.host_id) == 0
+
+
+async def test_a_host_deleted_before_the_source_lookup_answers_404_for_the_host(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    database: _Database,
+    operator_headers: dict[str, str],
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """A host deleted as the lookup releases answers 404 "host not found", not a source refusal."""
+    source_id = await _log_source(database)
+    fake_registry.register(database.host_id)
+
+    deleting = _HostDeletingCommitSession(database.session, database)
+
+    async def _deleting_session() -> AsyncIterator[AsyncSession]:
+        yield deleting
+
+    app_instance.dependency_overrides[get_session] = _deleting_session
+
+    response = await client.post(
+        f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}/read",
+        headers=operator_headers,
+    )
+
+    _assert_host_not_found(response, database.host_id)
+    assert deleting.commits == 1
+    assert fake_registry.sent == []
+    assert await _count_host_rows(database, Host, Host.id, database.host_id) == 0
+    assert await _count_host_rows(database, LogSource, LogSource.host_id, database.host_id) == 0
+    assert await _count_host_rows(database, HostAction, HostAction.host_id, database.host_id) == 0
+
+
+async def test_a_log_backfill_claims_the_host_row_before_it_audits(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    database: _Database,
+    operator_headers: dict[str, str],
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """The backfill's audit write holds the host row lock until the request commits."""
+    source_id = await _log_source(database)
+    fake_registry.register(database.host_id)
+    fake_registry.script_stream(
+        "logs.read",
+        [{"seq": 1, "ts": "2026-05-04T10:15:30Z", "level": "info", "message": "one"}],
+    )
+
+    # A successful backfill commits three times — the router releases the host lookup, the
+    # service releases the source lookup, and the router commits the audit row — so the pause
+    # is armed on the third: the commit that carries the pending ``host_actions`` insert,
+    # after the claim the audit write takes.
+    entered, release = _gate_request_commits(app_instance, database.session, pause_at=3)
+    task = asyncio.create_task(
+        client.post(
+            f"/api/v1/hosts/{database.host_id}/log-sources/{source_id}/read",
+            headers=operator_headers,
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await _assert_host_row_claimed_for_update(database, database.host_id)
+    finally:
+        release.set()
+        response = await asyncio.wait_for(task, timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+
+    assert response.status_code == 200, response.text
+    rows = await _audit_rows(database)
+    assert len(rows) == 1
+    assert rows[0].action == "logs.read"
+    assert rows[0].result == "ok"
 
 
 # ------------------------------------------------------------------- roles and bodies

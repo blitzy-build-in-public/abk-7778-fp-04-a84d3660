@@ -293,6 +293,7 @@ _NO_LIST_RULE: Final[str] = "agent returned no container list"
 _MALFORMED_CONTAINER_RULE: Final[str] = "agent returned a malformed container entry"
 _MISSING_SESSION_RULE: Final[str] = "terminal session not found"
 _CHECK_NOT_FOUND_RULE: Final[str] = "service check not found"
+_HOST_NOT_FOUND_RULE: Final[str] = "host not found"
 _LOG_SOURCE_NOT_FOUND_RULE: Final[str] = "log source not found"
 _MALFORMED_PROBE_RULE: Final[str] = "agent returned a malformed probe result"
 _MALFORMED_BACKFILL_RULE: Final[str] = "agent returned a malformed log line"
@@ -629,6 +630,34 @@ async def _finish_audit(
             )
     except Exception as failure:
         logger.warning("audit row %s could not be completed (%s)", audit_id, type(failure).__name__)
+
+
+async def _claim_host_for_audit(session: AsyncSession, host: Host) -> None:
+    """Claim ``host``'s row for the audit row about to be written, or refuse ``404``.
+
+    A ``host_actions`` row names its host through an ``ON DELETE CASCADE`` foreign
+    key, so an audit insert that reaches the table after a host delete has committed
+    meets no parent row: PostgreSQL raises a foreign-key violation, which the API
+    answers ``500 internal_error`` where a host that is gone answers ``404
+    not_found``. Callers release the transaction that read the host before an agent
+    round trip — a backfill can stream longer than the pool's ten-second checkout —
+    so the row is claimed again here, in the transaction that carries the audit
+    insert and nowhere earlier: a delete either commits first, leaving no row to
+    lock and this refusal to raise, or waits for the audit transaction to commit and
+    then removes the host and its audit row through the cascade. Holding the claim
+    across the agent round trip instead would keep a pooled connection
+    idle-in-transaction for the whole wait the released lookup exists to avoid.
+    """
+    claimed = (
+        await session.execute(select(Host.id).where(Host.id == host.id).with_for_update())
+    ).scalar_one_or_none()
+    if claimed is None:
+        raise AppError(
+            code=ErrorCode.not_found,
+            message=_HOST_NOT_FOUND_RULE,
+            status_code=404,
+            details={"host_id": host.id},
+        )
 
 
 async def _deny(
@@ -1866,7 +1895,10 @@ async def read_log_backfill(
     The lookup is released before the stream is opened — the read can take up to
     ``LOG_BACKFILL_TIMEOUT`` and the pool is small — and every outcome writes one
     ``host_actions`` row with the ``logs.read`` verb plan 0.4.3 reserves for backfill
-    reads:
+    reads. The host row is claimed again in the transaction that writes that row: a
+    ``host_actions`` row names its host through an ``ON DELETE CASCADE`` foreign key,
+    so a host deleted while the agent is answering answers ``404 not_found`` for the
+    host instead of writing an audit row that has no host to name.
 
     * a source this host does not have, or has disabled, records ``denied`` and
       raises ``404 not_found`` (committed before the error, like every other refusal
@@ -1902,6 +1934,7 @@ async def read_log_backfill(
         )
     ).scalar_one_or_none()
     if source is None:
+        await _claim_host_for_audit(session, host)
         await _deny(
             session,
             actor=actor,
@@ -1929,6 +1962,7 @@ async def read_log_backfill(
     try:
         handle = registry.open_stream(host.id, stream_open_frame(OP_LOGS_READ, payload))
     except AppError as error:
+        await _claim_host_for_audit(session, host)
         await _record_failure(
             session,
             actor=actor,
@@ -1955,6 +1989,7 @@ async def read_log_backfill(
                     continue
                 lines.append(_backfill_line(frame.payload))
     except TimeoutError as error:
+        await _claim_host_for_audit(session, host)
         await _record_failure(
             session,
             actor=actor,
@@ -1967,6 +2002,7 @@ async def read_log_backfill(
         )
         raise _agent_error(_BACKFILL_TIMEOUT_RULE) from error
     except AppError as error:
+        await _claim_host_for_audit(session, host)
         await _record_failure(
             session,
             actor=actor,
@@ -1984,6 +2020,7 @@ async def read_log_backfill(
         # the agent stops reading the file and the handle leaves the connection.
         await handle.aclose()
 
+    await _claim_host_for_audit(session, host)
     await record(
         session,
         actor=actor,

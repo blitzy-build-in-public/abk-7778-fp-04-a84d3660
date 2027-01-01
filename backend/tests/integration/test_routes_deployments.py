@@ -71,15 +71,17 @@ from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.routing import APIWebSocketRoute
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent_hub.protocol import FrameType
 from app.api import routes_deployments, routes_hosts
 from app.api.deps import HOST_ACTION_LIMIT, rate_limit_key
 from app.db import models
+from app.db.session import get_session
 from app.schemas.common import new_ulid
 from app.security.ratelimit import limiter
 from app.services import deployments
@@ -1083,3 +1085,204 @@ async def test_a_rollback_past_the_host_action_limit_is_rate_limited_before_any_
     unknown = await client.post("/api/v1/deployments/999999/rollback", headers=operator_headers)
     assert unknown.status_code == 429
     assert unknown.json()["error"]["code"] == "rate_limited"
+
+
+# ------------------------------------- deployment-target write: the host-row claim
+#
+# ``create_deployment_target`` inserts a ``deployment_targets`` row whose ``host_id`` is a
+# ``hosts.id ON DELETE CASCADE`` foreign key, so a host delete committing between the
+# handler's read of the host and its commit leaves the insert with no parent row:
+# PostgreSQL refuses it with a foreign-key violation (SQLSTATE 23503), SQLAlchemy raises
+# IntegrityError and the API answers ``500 internal_error`` instead of the ``404 not_found``
+# a host that is gone answers. The handler claims the host row ``FOR UPDATE`` before it
+# inserts, the claim ``delete_host`` and the host-subresource writers of
+# ``app.api.routes_hosts`` make, so a delete and a target write of the same host run one
+# after the other (plan 0.7.3, 0.14.1).
+
+# How long a paused handler is held and how long the lock probe may take, in seconds. A
+# bound rather than a wait: the handshake releases the handler as soon as the probe has been
+# answered, so a healthy run pays nothing and a broken one fails rather than hanging.
+_LOCK_PROOF_TIMEOUT_SECONDS = 5.0
+
+# The target a create posts: the checkout and the unit the simulated hosts run (plan 0.10.1).
+_TARGET_BODY: dict[str, Any] = {
+    "repo_path": "/srv/app-release",
+    "remote": "origin",
+    "branch": "main",
+    "service_kind": "systemd",
+    "service_name": "fleetview-demo.service",
+}
+
+
+class _GatedCommitSession:
+    """A session double whose ``commit`` pauses until the test releases it.
+
+    The handler has read the host under its row lock and staged the insert when it reaches
+    the commit, so its transaction is still open and an independent connection can probe the
+    lock before the write lands. Everything else is delegated to the real session, whose
+    commit runs once the test releases the pause.
+    """
+
+    def __init__(
+        self, session: AsyncSession, entered: asyncio.Event, release: asyncio.Event
+    ) -> None:
+        self._session = session
+        self._entered = entered
+        self._release = release
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate everything else — ``execute``, ``add``, ``flush`` — untouched."""
+        return getattr(self._session, name)
+
+    async def commit(self) -> None:
+        """Signal the pause, wait to be released, then commit the real session."""
+        self._entered.set()
+        await asyncio.wait_for(self._release.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await self._session.commit()
+
+
+def _pin_one_session_per_request(app_instance: FastAPI, engine: AsyncEngine) -> None:
+    """Point the request dependency at one fresh session per request.
+
+    The shared application hands every request the test's single session, which would put
+    two overlapping requests on one connection and one transaction and so serialize them
+    before either could race the other.
+    """
+    factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+
+    async def _per_request_session() -> AsyncIterator[AsyncSession]:
+        """Yield one session per request, rolled back on any exception as ``get_session``."""
+        async with factory() as session:
+            try:
+                yield session
+            except BaseException:
+                await session.rollback()
+                raise
+
+    app_instance.dependency_overrides[get_session] = _per_request_session
+
+
+async def _assert_host_row_locked(engine: AsyncEngine, host_id: str) -> None:
+    """Prove another transaction holds the host row lock: ``FOR UPDATE NOWAIT`` is refused.
+
+    PostgreSQL answers SQLSTATE ``55P03`` (lock not available) instead of waiting, so the
+    probe makes the proof without depending on a timeout. SQLAlchemy wraps the driver's
+    error, so the SQLSTATE is read from the wrapped error rather than matched on one
+    exception class.
+    """
+    with pytest.raises(sa.exc.DBAPIError) as refusal:
+        async with engine.connect() as probe:
+            await probe.execute(
+                sa.text("SELECT id FROM hosts WHERE id = :host_id FOR UPDATE NOWAIT"),
+                {"host_id": host_id},
+            )
+    wrapped = refusal.value.orig
+    sqlstate = getattr(wrapped, "sqlstate", None) or getattr(wrapped, "pgcode", None)
+    assert sqlstate == "55P03", f"expected a lock conflict, got {refusal.value!r}"
+
+
+async def test_creating_a_deployment_target_claims_the_host_row_before_it_writes(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    admin_headers: dict[str, str],
+    make_host: Any,
+) -> None:
+    """A target insert holds the host row lock from its read until its commit.
+
+    The request session is replaced with one whose ``commit`` waits for the test, so the
+    handler stands between its read of the host and its commit with nothing written yet. An
+    independent connection asking for the same host row ``FOR UPDATE NOWAIT`` is refused
+    SQLSTATE ``55P03`` while it stands there — the lock a concurrent delete must wait on;
+    without the claim the probe would take the row, the delete would commit and the insert
+    would meet a host row the cascade had removed (plan 0.7.3, 0.14.1).
+    """
+    host, _token = await make_host()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    gated = _GatedCommitSession(db_session, entered, release)
+
+    async def _gated_session() -> AsyncIterator[AsyncSession]:
+        yield gated
+
+    app_instance.dependency_overrides[get_session] = _gated_session
+    task = asyncio.create_task(
+        client.post(
+            f"/api/v1/hosts/{host.id}/deployment-targets",
+            json=_TARGET_BODY,
+            headers=admin_headers,
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await _assert_host_row_locked(db_engine, host.id)
+    finally:
+        release.set()
+        response = await asyncio.wait_for(task, timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+
+    assert response.status_code == 201, response.text
+    assert list(response.json()) == ["target"]
+    stored = await _stored_deployment_targets(db_session, host.id)
+    assert [int(row.id) for row in stored] == [int(response.json()["target"]["id"])]
+
+
+async def test_a_deployment_target_write_overlapping_a_host_delete_answers_201_or_404_never_500(
+    app_instance: FastAPI,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    admin_headers: dict[str, str],
+    make_host: Any,
+) -> None:
+    """A target write whose host is deleted underneath it answers 201 or 404, never a 500.
+
+    The target insert and the host delete run on sessions of their own so the two really
+    overlap. Claiming the host row ``FOR UPDATE`` orders them: the delete either commits
+    first, which leaves the create's locked read with no row to answer ``404 not_found``, or
+    the create commits first and the delete then removes the host and its cascade. Either
+    way the delete answers ``204``, the create answers its ``201`` or the uniform
+    ``not_found`` envelope, and no orphan target row survives the cascade (plan 0.7.3,
+    0.14.1).
+    """
+    host, _token = await make_host()
+    _pin_one_session_per_request(app_instance, db_engine)
+
+    transport = httpx.ASGITransport(app=app_instance)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        created, deleted = await asyncio.gather(
+            http_client.post(
+                f"/api/v1/hosts/{host.id}/deployment-targets",
+                json=_TARGET_BODY,
+                headers=admin_headers,
+            ),
+            http_client.delete(f"/api/v1/hosts/{host.id}", headers=admin_headers),
+        )
+
+    assert deleted.status_code == 204, deleted.text
+    assert created.status_code in {201, 404}, (
+        f"expected a stored target or not_found, got {created.status_code}: {created.text}"
+    )
+    if created.status_code == 404:
+        error = created.json()["error"]
+        assert error["code"] == "not_found"
+        assert error["message"] == "host not found"
+        assert error["details"] == {"host_id": host.id}
+    else:
+        assert list(created.json()) == ["target"]
+
+    # The delete committed its cascade whichever request went first: no host row and no
+    # target row remain.
+    assert (
+        await db_session.scalar(
+            sa.select(sa.func.count()).select_from(models.Host).where(models.Host.id == host.id)
+        )
+        == 0
+    )
+    assert (
+        await db_session.scalar(
+            sa.select(sa.func.count())
+            .select_from(models.DeploymentTarget)
+            .where(models.DeploymentTarget.host_id == host.id)
+        )
+        == 0
+    )

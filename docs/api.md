@@ -728,13 +728,21 @@ A deployment target (`GET /api/v1/hosts/{id}/deployment-targets`, `{target}`) is
 | Field | Type | Notes |
 |---|---|---|
 | `id` | integer | `deployment_targets.id` |
-| `repo_path` | string | Absolute, normalised path of the checkout on the host (no `..` segment, no NUL byte). Only this shape is validated at save time; the agent anchors it on `config.sync` to the deployment paths its local `agent.yaml` grants — a target outside them is refused and marked by `rejection_reason` — and its deploy runner checks that the checkout exists on the host before any `git` invocation, because the control plane never operates on a host (the column is `deployment_targets.repo_path` in `backend/app/db/models.py`; the agent re-checks the target in `agent/internal/channel/deploy.go`) |
+| `repo_path` | string | Absolute, normalised path of the checkout on the host (no `..` segment, no NUL byte). Save time validates this shape and the character rule below; the agent anchors it on `config.sync` to the deployment paths its local `agent.yaml` grants — a target outside them is refused and marked by `rejection_reason` — and its deploy runner checks that the checkout exists on the host before any `git` invocation, because the control plane never operates on a host (the column is `deployment_targets.repo_path` in `backend/app/db/models.py`; the agent re-checks the target in `agent/internal/channel/deploy.go`) |
 | `remote` | string | Git remote name the agent fetches |
 | `branch` | string | Branch the target tracks |
 | `service_kind` | `systemd` \| `compose` | Which restart argv the agent uses |
 | `service_name` | string | Unit name or compose service name |
 | `compose_file` | string \| null | `deployment_targets.compose_file`; the file the compose restart argv names — see [Member provenance](#member-provenance) |
 | `rejection_reason` | string \| null | The agent's refusal text when the host's last `config.sync` push refused this target — its `repo_path` or `compose_file` lies outside the deployable paths the host's local `agent.yaml` `deployment_targets` grant — and `null` when the agent refused nothing; a later push the agent accepts clears it — see [Member provenance](#member-provenance) |
+
+Every member of a target is stored verbatim in its `deployment_targets` column and pushed
+to the agent in a `config.sync` frame, so each is also held to the stored-text rule
+(`app.schemas.common.validated_text`, the rule a log source's path follows): a C0 control
+other than TAB and ESC, a DEL or an unpaired surrogate answers `422 validation_error` with
+`details.fields` keyed by the member — and so does a NUL byte in `remote`, `branch` or a
+compose `service_name`; in `repo_path` and `compose_file` the allowlist's own NUL-byte
+refusal answers first as `400 validation_error`.
 
 A deployment row (`GET /api/v1/deployments`, `{deployment}`) is `Deployment`:
 `{id, host_id, target_id, requested_by, kind, from_sha, to_sha, status, started_at,

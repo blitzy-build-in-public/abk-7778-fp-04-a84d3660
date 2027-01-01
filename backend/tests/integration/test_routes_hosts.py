@@ -61,7 +61,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Iterator
+import threading
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -75,6 +76,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent_hub.protocol import FrameType
 from app.api import deps as deps_module
+from app.api import routes_hosts
 from app.db.models import (
     Base,
     Deployment,
@@ -91,7 +93,7 @@ from app.schemas.agent import InventoryBlock, ListeningPort, LogSourceInfo, Proc
 from app.schemas.common import ErrorCode
 from app.schemas.logs import LogTailFrame
 from app.security.ratelimit import Limiter
-from app.security.tokens import auth_failures
+from app.security.tokens import MintedAgentToken, auth_failures
 from app.services import actions, discovery, realtime, topology
 from app.services import logs as logs_service
 from tests.conftest import FakeAgentRegistry
@@ -1453,6 +1455,276 @@ async def test_two_concurrent_deletes_of_one_host_answer_one_204_and_one_404(
         )
         == 0
     )
+
+
+# ------------------------------------- host delete: a write that overlaps the delete
+#
+# A token rotation or an edit that overlaps a delete of the same host must not commit a
+# write against a row the delete's cascade has already removed: SQLAlchemy raises
+# StaleDataError for an UPDATE matching no row (and a token insert meets a foreign key
+# with no parent row), which the API answers ``500 internal_error`` instead of the ``404
+# not_found`` a host that is gone answers. Both writers claim the host row ``FOR UPDATE``
+# before they read or write anything — the same claim ``delete_host`` makes — so the two
+# requests run one after the other: the writer commits and the delete then removes the
+# row, or the delete commits first and the writer finds no row to lock and answers ``404
+# not_found`` (plan 0.7.3, 0.14.1).
+
+# How long a paused handler is held and how long the lock probe may take, in seconds. A
+# bound rather than a wait: the handshake releases the handler as soon as the probe has
+# been answered, so a healthy run pays nothing and a broken one fails rather than hanging
+# the suite.
+_LOCK_PROOF_TIMEOUT_SECONDS = 5.0
+
+
+def _per_request_sessions(app_instance: FastAPI, database: _Database) -> None:
+    """Point the request dependency at one fresh session per request.
+
+    The shared application hands every request the test's single session, which would put
+    two overlapping requests on one connection and one transaction and so serialize them
+    before either could race the other.
+    """
+    factory = async_sessionmaker(bind=database.engine, expire_on_commit=False)
+
+    async def _per_request_session() -> AsyncIterator[AsyncSession]:
+        """Yield one session per request, rolled back on any exception as ``get_session``."""
+        async with factory() as session:
+            try:
+                yield session
+            except BaseException:
+                await session.rollback()
+                raise
+
+    app_instance.dependency_overrides[get_session] = _per_request_session
+
+
+@asynccontextmanager
+async def _per_request_client(app_instance: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    """A client over ``app_instance`` for requests that must overlap each other."""
+    transport = httpx.ASGITransport(app=app_instance)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        yield http_client
+
+
+async def _count_host_rows(database: _Database, model: Any, key: Any, host_id: str) -> int:
+    """Count the rows of ``model`` whose ``key`` column names ``host_id``."""
+    count = await database.session.scalar(
+        sa.select(sa.func.count()).select_from(model).where(key == host_id)
+    )
+    return int(count or 0)
+
+
+def _assert_host_not_found(response: httpx.Response, host_id: str) -> None:
+    """Hold ``response`` to the uniform ``404 not_found`` envelope for one host."""
+    assert response.status_code == 404, response.text
+    error = response.json()["error"]
+    assert error["code"] == "not_found"
+    assert error["message"] == "host not found"
+    assert error["details"] == {"host_id": host_id}
+
+
+async def _assert_host_row_locked(database: _Database, host_id: str) -> None:
+    """Prove another transaction holds the host row lock: ``FOR UPDATE NOWAIT`` is refused.
+
+    PostgreSQL answers SQLSTATE ``55P03`` (lock not available) instead of waiting, so the
+    probe makes the proof without depending on a timeout. SQLAlchemy wraps the driver's
+    error, so the SQLSTATE is read from the wrapped error rather than matched on one
+    exception class.
+    """
+    with pytest.raises(sa.exc.DBAPIError) as refusal:
+        async with database.engine.connect() as probe:
+            await probe.execute(
+                sa.text("SELECT id FROM hosts WHERE id = :host_id FOR UPDATE NOWAIT"),
+                {"host_id": host_id},
+            )
+    wrapped = refusal.value.orig
+    sqlstate = getattr(wrapped, "sqlstate", None) or getattr(wrapped, "pgcode", None)
+    assert sqlstate == "55P03", f"expected a lock conflict, got {refusal.value!r}"
+
+
+async def test_a_token_rotation_overlapping_a_host_delete_answers_200_or_404_never_500(
+    client: httpx.AsyncClient,
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """A rotation whose host is deleted underneath it answers not_found, never a 500."""
+    created = await client.request(
+        "POST",
+        "/api/v1/hosts",
+        json={"name": "rotate-race-host", "labels": {}},
+        headers=admin_headers,
+    )
+    assert created.status_code == 201, created.text
+    host_id = created.json()["host"]["id"]
+
+    # One session per request, as in the overlapping-deletes case above: the rotation mints
+    # its token in a worker thread, and the delete must be free to run on its own
+    # connection while that mint is in flight.
+    _per_request_sessions(app_instance, database)
+    async with _per_request_client(app_instance) as http_client:
+        rotated, deleted = await asyncio.gather(
+            http_client.post(f"/api/v1/hosts/{host_id}/token", headers=admin_headers),
+            http_client.delete(f"/api/v1/hosts/{host_id}", headers=admin_headers),
+        )
+
+    assert deleted.status_code == 204, deleted.text
+    assert rotated.status_code in {200, 404}, (
+        f"expected a rotated token or not_found, got {rotated.status_code}: {rotated.text}"
+    )
+    if rotated.status_code == 404:
+        _assert_host_not_found(rotated, host_id)
+    else:
+        assert list(rotated.json()) == ["agent_token"]
+
+    # The delete committed the cascade whichever request went first: no row remains.
+    assert await _count_host_rows(database, Host, Host.id, host_id) == 0
+    assert await _count_host_rows(database, HostToken, HostToken.host_id, host_id) == 0
+
+
+async def test_a_patch_overlapping_a_host_delete_answers_200_or_404_never_500(
+    app_instance: FastAPI,
+    database: _Database,
+    admin_headers: dict[str, str],
+) -> None:
+    """An edit whose host is deleted underneath it answers not_found, never a 500."""
+    host_id = database.host_id
+
+    _per_request_sessions(app_instance, database)
+    async with _per_request_client(app_instance) as http_client:
+        patched, deleted = await asyncio.gather(
+            http_client.patch(
+                f"/api/v1/hosts/{host_id}",
+                json={"name": "sim-host-b", "labels": {"env": "prod"}},
+                headers=admin_headers,
+            ),
+            http_client.delete(f"/api/v1/hosts/{host_id}", headers=admin_headers),
+        )
+
+    assert deleted.status_code == 204, deleted.text
+    assert patched.status_code in {200, 404}, (
+        f"expected the edited host or not_found, got {patched.status_code}: {patched.text}"
+    )
+    if patched.status_code == 404:
+        _assert_host_not_found(patched, host_id)
+    else:
+        host = patched.json()["host"]
+        assert (host["name"], host["labels"]) == ("sim-host-b", {"env": "prod"})
+
+    assert await _count_host_rows(database, Host, Host.id, host_id) == 0
+    assert await _count_host_rows(database, HostToken, HostToken.host_id, host_id) == 0
+    assert await _count_host_rows(database, HostLabel, HostLabel.host_id, host_id) == 0
+
+
+async def test_a_token_rotation_claims_the_host_row_before_it_mints_or_writes(
+    client: httpx.AsyncClient,
+    database: _Database,
+    admin_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rotation holds the host row lock from its read until its commit.
+
+    The mint is paused after ``_get_host`` claimed the row and before the transaction
+    commits. An independent connection asking for the same row ``FOR UPDATE NOWAIT`` is
+    refused SQLSTATE ``55P03``, the lock a concurrent delete must wait on; without the
+    claim the probe would take the row, the delete would commit and the rotation's write
+    would meet a row the cascade had removed (plan 0.7.3, 0.14.1).
+    """
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    minted: list[MintedAgentToken] = []
+    original_mint = routes_hosts.mint_agent_token
+
+    def _gated_mint() -> MintedAgentToken:
+        """Signal the pause, wait to be released, then mint the real token."""
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(timeout=_LOCK_PROOF_TIMEOUT_SECONDS):
+            raise AssertionError("the test never released the paused token mint")
+        token = original_mint()
+        minted.append(token)
+        return token
+
+    monkeypatch.setattr(routes_hosts, "mint_agent_token", _gated_mint)
+
+    task = asyncio.create_task(
+        client.request("POST", f"/api/v1/hosts/{database.host_id}/token", headers=admin_headers)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await _assert_host_row_locked(database, database.host_id)
+    finally:
+        release.set()
+        response = await asyncio.wait_for(task, timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+
+    assert response.status_code == 200, response.text
+    assert len(minted) == 1
+    assert response.json() == {"agent_token": minted[0].token}
+    stored = (
+        await database.session.execute(
+            sa.select(HostToken).where(HostToken.host_id == database.host_id)
+        )
+    ).scalar_one()
+    assert stored.token_hash == minted[0].token_hash
+    assert stored.last_four == minted[0].last_four
+
+
+async def test_a_patch_claims_the_host_row_before_it_writes(
+    client: httpx.AsyncClient,
+    database: _Database,
+    admin_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An edit holds the host row lock from its read until its commit.
+
+    The label replacement is paused after ``_get_host`` claimed the row and before the
+    transaction commits. An independent connection asking for the same row ``FOR UPDATE
+    NOWAIT`` is refused SQLSTATE ``55P03``, the lock a concurrent delete must wait on;
+    without the claim the probe would take the row, the delete would commit and the
+    edit's writes would meet a row the cascade had removed (plan 0.7.3, 0.14.1).
+    """
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_replace_labels = routes_hosts._replace_labels
+
+    async def _gated_replace_labels(
+        session: AsyncSession, host: Host, labels: Mapping[str, str]
+    ) -> None:
+        """Signal the pause, wait to be released, then replace the labels for real."""
+        entered.set()
+        await asyncio.wait_for(release.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await original_replace_labels(session, host, labels)
+
+    monkeypatch.setattr(routes_hosts, "_replace_labels", _gated_replace_labels)
+
+    task = asyncio.create_task(
+        client.request(
+            "PATCH",
+            f"/api/v1/hosts/{database.host_id}",
+            json={"name": "sim-host-b", "labels": {"env": "prod"}},
+            headers=admin_headers,
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+        await _assert_host_row_locked(database, database.host_id)
+    finally:
+        release.set()
+        response = await asyncio.wait_for(task, timeout=_LOCK_PROOF_TIMEOUT_SECONDS)
+
+    assert response.status_code == 200, response.text
+    host = response.json()["host"]
+    assert (host["name"], host["labels"]) == ("sim-host-b", {"env": "prod"})
+    # The edit committed: the row carries the new name and the new label rows.
+    assert (
+        await database.session.scalar(sa.select(Host.name).where(Host.id == database.host_id))
+        == "sim-host-b"
+    )
+    labels = (
+        await database.session.execute(
+            sa.select(HostLabel.key, HostLabel.value).where(HostLabel.host_id == database.host_id)
+        )
+    ).all()
+    assert dict(labels) == {"env": "prod"}
 
 
 # ------------------------------------------------------------------- store outage

@@ -25,12 +25,11 @@ from here, never the reverse, which is what keeps it importable on its own.
 
 from __future__ import annotations
 
-import re
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.schemas.common import ULID, UtcDatetime, validated_text
+from app.schemas.common import ULID, UtcDatetime, validated_stored_text, validated_text
 
 __all__ = [
     "SUPPORTED_SCHEMA_VERSIONS",
@@ -573,16 +572,6 @@ class AgentReport(BaseModel):
 # string and reaches both the response body and the log.
 _MESSAGE_TEXT_RULE: Final[str] = "message must not contain NUL, DEL or unpaired surrogates"
 
-# The characters a shipped log line's message may not carry: NUL (``0x00``), which
-# PostgreSQL refuses in a UTF-8 ``text`` value outright, DEL (``0x7f``) and the
-# surrogate code points (``\ud800``-``\udfff``), which are not Unicode scalar values
-# and so no ``text`` column can hold either. Every other character is ordinary log
-# content and is accepted verbatim: a log line is data stored as the file carries
-# it, not a single-line name, so the C0 controls that ``validated_text`` refuses
-# for the labels and versions it guards, beside DEL and the surrogates — a tab, a
-# newline, a BEL, an ANSI escape — pass here.
-_MESSAGE_FORBIDDEN_RE: Final[re.Pattern[str]] = re.compile(r"[\x00\x7f\ud800-\udfff]")
-
 
 class AgentLogLine(BaseModel):
     """One shipped log line. ``message`` is capped at the store-side limit.
@@ -598,15 +587,13 @@ class AgentLogLine(BaseModel):
     one is refused here as a ``422`` naming ``message`` instead of reaching the
     ``log_entries`` ``INSERT`` and failing as a ``500``. Every other character is
     ordinary log content and accepted as the file carries it — a tab, a newline, a
-    BEL, an ANSI escape, ordinary unicode and emoji. The shared
-    ``validated_text`` rule refuses the C0 controls other than TAB and ESC, beside
-    DEL and the surrogates, which is right for the names, labels and versions it
-    guards —
-    single-line values rendered back in the dashboard — and too broad for this one
-    field. The refusal costs the agent the whole batch the line travels in, because
-    the agent drops a batch the control plane rejects
-    (``agent/internal/tailer/tailer.go``), so the rule stops at exactly these
-    three.
+    BEL, an ANSI escape, ordinary unicode and emoji. That is the byte set
+    :func:`app.schemas.common.validated_stored_text` defines and the one the agent's
+    tailer matches (``agent/internal/tailer/tailer.go``); the stricter
+    ``validated_text`` rule adds the C0 controls a single-line name, label or version
+    must not carry, and would be too broad for this field. The refusal costs the
+    agent the whole batch the line travels in, because the agent drops a batch the
+    control plane rejects, so the rule stops at exactly these three.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -619,9 +606,7 @@ class AgentLogLine(BaseModel):
     @classmethod
     def _check_message_text(cls, value: str) -> str:
         """Refuse a message carrying a NUL, a DEL or an unpaired surrogate."""
-        if _MESSAGE_FORBIDDEN_RE.search(value):
-            raise ValueError(_MESSAGE_TEXT_RULE)
-        return value
+        return validated_stored_text(value, _MESSAGE_TEXT_RULE)
 
 
 class AgentLogBatch(BaseModel):

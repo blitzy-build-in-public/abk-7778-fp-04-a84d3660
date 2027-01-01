@@ -6,7 +6,11 @@ model is closed (``extra="forbid"``), so a member the contract does not declare 
 of dropped — a ``command`` on a deploy request, a ``request_id`` on a deployment row (idempotency
 lives in ``job_runs``, never on ``deployments``) and a ``seq`` or ``ts`` on a stream frame. A
 target's ``repo_path`` and ``compose_file`` are absolute normalised paths with no ``..`` segment
-and no NUL byte, and ``app.security.allowlist`` stays the one definition of both shapes.
+and no NUL byte, and ``app.security.allowlist`` stays the one definition of both shapes. Every
+stored member of a target — the two path members plus ``remote``, ``branch`` and a compose
+``service_name`` — is also held to the shared stored-text rule
+(``app.schemas.common.validated_text``): no C0 control other than TAB and ESC, no DEL and no
+unpaired surrogate, refused under the member that carried it.
 ``service_kind`` picks one of the two configured restart argv forms: ``compose`` requires a compose
 file, ``systemd`` refuses one and holds its single unit name to the unit-name alphabet, so a compose
 service name is bounded in length but not held to that alphabet. A commit sha is 40 lower-case hex
@@ -72,6 +76,11 @@ _COMPOSE_FILE_REQUIRED_RULE = (
 _COMPOSE_FILE_REFUSED_RULE = "compose_file applies only when service_kind is 'compose'"
 _REPO_PATH_RULE = "repository path must be absolute and contain no '..' segment"
 _NUL_BYTE_RULE = "value must not contain a NUL byte"
+_REPO_PATH_TEXT_RULE = "repo_path must not contain control characters or unpaired surrogates"
+_COMPOSE_FILE_TEXT_RULE = "compose_file must not contain control characters or unpaired surrogates"
+_REMOTE_TEXT_RULE = "remote must not contain control characters or unpaired surrogates"
+_BRANCH_TEXT_RULE = "branch must not contain control characters or unpaired surrogates"
+_SERVICE_NAME_TEXT_RULE = "service_name must not contain control characters or unpaired surrogates"
 _UNIT_NAME_RULE = "unit name must match ^[A-Za-z0-9@._:-]{1,255}$"
 _REVISION_RULE = (
     "revision must be a 40-character lowercase hex sha or a branch name matching "
@@ -299,6 +308,155 @@ def test_compose_file_is_held_to_the_repo_path_shape(compose_file: str, rule: st
 
     assert excinfo.value.code is ErrorCode.validation_error
     assert excinfo.value.message == rule
+
+
+@pytest.mark.parametrize(
+    "repo_path",
+    [
+        pytest.param("/srv/ap\x07p", id="bell"),
+        pytest.param("/srv/app\n", id="newline"),
+        pytest.param("/srv/app\x1f", id="unit-separator"),
+        pytest.param("/srv/app\x7f", id="del"),
+        pytest.param("/srv/ap\ud800p", id="lone-surrogate"),
+    ],
+)
+def test_target_create_refuses_a_repo_path_the_store_cannot_hold(repo_path: str) -> None:
+    """``deployment_targets.repo_path`` is a ``text`` column written verbatim and pushed on.
+
+    ``validate_repo_path`` judges the path's shape alone, so the C0 controls and DEL it leaves
+    through were stored and then rendered back to the dashboard and sent to the agent in a
+    ``config.sync`` frame, and a lone surrogate no UTF-8 encoding can carry reached the driver.
+    The allowlist decides the path's shape first and the stored-text rule then refuses the
+    value under the member that carried it.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        DeploymentTargetCreate.model_validate(_target_payload(repo_path=repo_path))
+
+    assert _errors(excinfo) == [
+        ("value_error", ("repo_path",), f"Value error, {_REPO_PATH_TEXT_RULE}"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "compose_file",
+    [
+        pytest.param("/srv/app/docker-compose\x07.yml", id="bell"),
+        pytest.param("/srv/app/docker-compose.yml\n", id="newline"),
+        pytest.param("/srv/app/docker-compose\x7f.yml", id="del"),
+        pytest.param("/srv/app/docker-compose\ud800.yml", id="lone-surrogate"),
+    ],
+)
+def test_compose_file_refuses_text_the_store_cannot_hold(compose_file: str) -> None:
+    """The compose file is held to the checkout's stored-text rule, under its own member."""
+    with pytest.raises(ValidationError) as excinfo:
+        DeploymentTargetCreate.model_validate(_compose_payload(compose_file=compose_file))
+
+    assert _errors(excinfo) == [
+        ("value_error", ("compose_file",), f"Value error, {_COMPOSE_FILE_TEXT_RULE}"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "repo_path",
+    [
+        pytest.param("/srv/my app", id="space"),
+        pytest.param("/srv/café", id="accented-latin"),
+        pytest.param("/srv/東京", id="cjk"),
+        pytest.param("/srv/deployed 🚀", id="astral-emoji"),
+        pytest.param("/srv/ap\tp", id="tab-passes-the-shared-rule"),
+        pytest.param("/srv/ap\x1bp", id="esc-passes-the-shared-rule"),
+    ],
+)
+def test_target_create_accepts_a_path_of_storable_text(repo_path: str) -> None:
+    """The character rule refuses controls only: TAB, ESC, spaces, any script and emoji pass."""
+    target = DeploymentTargetCreate.model_validate(_target_payload(repo_path=repo_path))
+
+    assert target.repo_path == repo_path
+
+
+def test_a_refused_target_member_message_never_echoes_the_rejected_value() -> None:
+    """A path can itself carry a secret-shaped string, and the message reaches the log."""
+    with pytest.raises(ValidationError) as excinfo:
+        DeploymentTargetCreate.model_validate(_target_payload(repo_path="/srv/hunter2\x07app"))
+
+    messages = [error["msg"] for error in excinfo.value.errors()]
+
+    assert messages == [f"Value error, {_REPO_PATH_TEXT_RULE}"]
+    assert all("hunter2" not in message for message in messages)
+
+
+@pytest.mark.parametrize(
+    ("payload", "field", "rule"),
+    [
+        pytest.param(
+            _target_payload(remote="ori\x07gin"), "remote", _REMOTE_TEXT_RULE, id="remote-bell"
+        ),
+        pytest.param(
+            _target_payload(remote="ori\x00gin"), "remote", _REMOTE_TEXT_RULE, id="remote-nul"
+        ),
+        pytest.param(
+            _target_payload(branch="ma\nin"), "branch", _BRANCH_TEXT_RULE, id="branch-newline"
+        ),
+        pytest.param(
+            _target_payload(branch="ma\x7fin"), "branch", _BRANCH_TEXT_RULE, id="branch-del"
+        ),
+        pytest.param(
+            _compose_payload(service_name="we\x07b"),
+            "service_name",
+            _SERVICE_NAME_TEXT_RULE,
+            id="compose-service-bell",
+        ),
+        pytest.param(
+            _compose_payload(service_name="we\x00b"),
+            "service_name",
+            _SERVICE_NAME_TEXT_RULE,
+            id="compose-service-nul",
+        ),
+    ],
+)
+def test_target_create_refuses_a_name_member_carrying_a_control_character(
+    payload: dict[str, object], field: str, rule: str
+) -> None:
+    """Every stored member of a target is held to the shared stored-text rule.
+
+    ``remote``, ``branch`` and a compose target's ``service_name`` are written verbatim into
+    ``deployment_targets`` and pushed to the agent in a ``config.sync`` frame, so a NUL byte
+    the driver refuses — or a C0 control and DEL the database would store and the dashboard
+    would render back — answers ``422`` naming the member that carried it. A systemd target's
+    ``service_name`` stays with ``app.security.allowlist.validate_unit_name``, whose closed
+    alphabet admits none of these characters.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        DeploymentTargetCreate.model_validate(payload)
+
+    assert _errors(excinfo) == [("value_error", (field,), f"Value error, {rule}")]
+
+
+@pytest.mark.parametrize(
+    ("payload", "field"),
+    [
+        pytest.param(_target_payload(remote="ori\ud800gin"), "remote", id="remote-lone-surrogate"),
+        pytest.param(_target_payload(branch="ma\ud800in"), "branch", id="branch-lone-surrogate"),
+        pytest.param(
+            _compose_payload(service_name="we\ud800b"),
+            "service_name",
+            id="compose-service-lone-surrogate",
+        ),
+    ],
+)
+def test_a_length_bounded_name_member_refuses_a_lone_surrogate_before_the_text_rule(
+    payload: dict[str, object], field: str
+) -> None:
+    """A lone surrogate is not UTF-8 text, and pydantic's own string check refuses it first.
+
+    ``remote``, ``branch`` and ``service_name`` carry a length bound, so their string check
+    runs before the character rule and reports ``string_unicode`` — still under the member
+    that carried the value, which is what the dashboard keys its field error on.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        DeploymentTargetCreate.model_validate(payload)
+
+    assert _locations(excinfo) == [("string_unicode", (field,))]
 
 
 @pytest.mark.parametrize(

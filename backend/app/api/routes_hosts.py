@@ -428,12 +428,13 @@ async def _get_host(session: AsyncSession, host_id: str, *, for_update: bool = F
     with a fixed message instead of being compared against the column; only a
     well-formed id that names no row answers ``404 not_found``.
 
-    ``for_update`` claims the row for the rest of the transaction, which is what a
-    handler that destroys the row needs: a second request that reads it while the
-    first is still working waits here, and once the first commits it finds nothing
-    to lock and answers the same ``404 not_found`` a request that came too late
-    answers. Every other caller reads the row without a lock, so a delete never
-    blocks a read past the statement itself.
+    ``for_update`` claims the row for the rest of the transaction. ``delete_host``,
+    ``update_host`` and ``rotate_agent_token`` take it, because each one destroys or
+    writes the host row or a row a host delete cascades: a request that claims the same
+    row while the first is still working waits here, and once the first commits, a row
+    it removed leaves nothing to lock — the same ``404 not_found`` a request that came
+    too late answers. Every read-only caller reads the row without a lock, so a delete
+    never blocks a read past the statement itself.
     """
     host_id = validated_host_id(host_id)
     statement = select(Host).where(Host.id == host_id)
@@ -1423,8 +1424,14 @@ async def update_host(
     a host's own identity and enablement are control-plane state, not agent
     configuration (plan 0.4.2). The updated host is answered under ``host``, as
     plan 0.7.3 publishes the write.
+
+    The host row is claimed ``FOR UPDATE`` before anything is read or written, the claim
+    ``delete_host`` makes, so an edit that overlaps a delete of the same host runs either
+    before it or after it: a delete that commits first leaves this handler's locked read
+    with no row, which answers ``404 not_found`` rather than the ``500 internal_error`` a
+    write meeting a row the cascade has removed would raise (plan 0.7.3, 0.14.1).
     """
-    host = await _get_host(session, id)
+    host = await _get_host(session, id, for_update=True)
     changes = body.model_dump(exclude_unset=True)
     # Only a request that sets ``disabled`` to false re-enables the host, and only
     # that request clears the failure count below; a rename leaves it untouched.
@@ -1571,8 +1578,15 @@ async def rotate_agent_token(
     once the rotation has committed: they were counted against the superseded
     token, and one failure on the new one would otherwise reach the revocation
     threshold in ``app.api.deps`` straight away (plan 0.4.2).
+
+    The host row is claimed ``FOR UPDATE`` before the token is minted, the claim
+    ``delete_host`` makes, so a rotation that overlaps a delete of the same host runs
+    either before it or after it: a delete that commits first leaves this handler's locked
+    read with no row, which answers ``404 not_found`` rather than the ``500
+    internal_error`` a token write meeting a row the cascade has removed would raise
+    (plan 0.7.3, 0.14.1).
     """
-    host = await _get_host(session, id)
+    host = await _get_host(session, id, for_update=True)
     minted = await asyncio.to_thread(mint_agent_token)
     token_row = (
         await session.execute(select(HostToken).where(HostToken.host_id == host.id))

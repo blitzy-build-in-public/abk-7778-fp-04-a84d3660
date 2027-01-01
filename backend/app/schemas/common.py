@@ -41,6 +41,7 @@ __all__ = [
     "new_ulid",
     "validate_email_address",
     "validated_host_id",
+    "validated_stored_text",
     "validated_text",
 ]
 
@@ -370,36 +371,68 @@ def validated_host_id(value: str) -> str:
         ) from error
 
 
-# Characters a stored string may not carry: NUL (``\x00``), the C0 controls other than
-# TAB (``\x09``) and ESC (``\x1b``), DEL (``\x7f``) and the surrogate code points
-# (``\ud800``-``\udfff``). PostgreSQL refuses a NUL byte in a UTF-8 text value outright
-# — the driver fails the statement with ``invalid byte sequence for encoding "UTF8":
-# 0x00`` — and a lone surrogate is not a Unicode scalar value at all, so no ``text``
-# column can hold it either: a value carrying either one reaches the driver and comes
-# back as an unhandled ``500`` instead of being refused at the boundary as the caller's
-# own ``422``. The remaining members of the class stay refused because the value is
-# stored verbatim and rendered back to the dashboard: a newline or a carriage return
-# rewrites what whoever reads it next sees, and DEL plus the other C0 controls are not
-# text any of the fields that gate on this rule carries. TAB and ESC pass: a
-# tab-separated log line and an ANSI colour escape are ordinary log content, which
-# PostgreSQL stores whole and the dashboard's log view renders as text. A plain space
-# (``0x20``), ordinary unicode and astral characters such as emoji pass.
+# The characters a stored ``text`` value may not carry: NUL (``\x00``), which PostgreSQL
+# refuses outright — the driver fails the statement with ``invalid byte sequence for
+# encoding "UTF8": 0x00``; the surrogate code points (``\ud800``-``\udfff``), which are
+# not Unicode scalar values at all, so no UTF-8 encoding can carry them either; and DEL
+# (``\x7f``), which the stored-log contract excludes beside them — the agent's tailer
+# replaces it with U+FFFD before shipping. A NUL or a lone surrogate that reaches the
+# driver comes back as an unhandled ``500`` instead of being refused at the boundary as
+# the caller's own ``422``. This is the byte set a shipped log line is held to
+# (:class:`app.schemas.agent.AgentLogLine`), and the one the agent's tailer matches when
+# it replaces a refused byte with U+FFFD (``agent/internal/tailer/tailer.go``): NUL, DEL
+# and invalid UTF-8 are replaced or refused, while a tab and an ANSI escape pass
+# verbatim. A plain space (``0x20``), ordinary unicode and astral characters such as
+# emoji pass.
+_STORED_TEXT_FORBIDDEN_RE: Final[re.Pattern[str]] = re.compile(r"[\x00\x7f\ud800-\udfff]")
+
+# The characters a single-line stored value may not carry: the three no ``text``
+# column can hold, plus the rest of the C0 controls other than TAB (``\x09``) and ESC
+# (``\x1b``). Such a value is stored verbatim and rendered back to the dashboard as one
+# line, where a newline or a carriage return rewrites what whoever reads it next sees,
+# and the remaining C0 controls are not text any of the single-line fields that gate on
+# this rule carry. TAB and ESC pass here as they do for a stored log line: one byte set
+# decides what a ``text`` column can hold, and a log line is the looser of the two.
 _FORBIDDEN_TEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"[\x00-\x08\x0a-\x1a\x1c-\x1f\x7f\ud800-\udfff]"
 )
 
 
-def validated_text(value: str, rule: str) -> str:
-    """Return ``value`` when a UTF-8 text column can hold it, else raise ``ValueError(rule)``.
+def validated_stored_text(value: str, rule: str) -> str:
+    """Return ``value`` when a ``text`` column can hold it verbatim, else raise ``ValueError``.
 
-    The one definition of "text this control plane may store", so a schema that
-    writes a value verbatim into a ``text`` column refuses what PostgreSQL cannot
-    hold at the request boundary rather than letting the driver fail the statement.
-    ``rule`` is the caller's own rule text — a module constant that names the field
-    and never interpolates the rejected value, which can itself carry a secret-shaped
+    The definition of the text a UTF-8 ``text`` column can hold: a value carrying NUL,
+    DEL or a lone surrogate is refused — PostgreSQL refuses a NUL byte outright, no
+    UTF-8 encoding can carry a lone surrogate, and DEL is excluded by the stored-log
+    contract the agent's tailer applies — so a value the store cannot take answers the
+    caller's ``422`` instead of failing the statement as a ``500``. Every other
+    character is stored verbatim, so a tab, an ANSI escape, a newline or a BEL pass:
+    this is the byte set a shipped log line is held to, matching what the agent's
+    tailer replaces or passes.
+    ``rule`` is the caller's own rule text — a module constant that names the field and
+    never interpolates the rejected value, which can itself carry a secret-shaped
     string and reaches both the response body and the log. Raising :class:`ValueError`
     from a pydantic field validator is what turns the refusal into this API's ``422
     validation_error`` envelope naming that field instead of a ``500 internal_error``.
+    """
+    if _STORED_TEXT_FORBIDDEN_RE.search(value):
+        raise ValueError(rule)
+    return value
+
+
+def validated_text(value: str, rule: str) -> str:
+    """Return ``value`` when it is single-line text a column can hold, else raise ``ValueError``.
+
+    The rule for a name, label, path or version stored verbatim and rendered back to the
+    dashboard as one line: :func:`validated_stored_text`'s refusals (NUL, DEL and the
+    surrogates) plus the C0 controls a single-line value must not carry — a newline, a
+    carriage return or a BEL rewrites what whoever reads it next sees. TAB and ESC pass,
+    as they do for a stored log line. ``rule`` is the caller's own rule text — a module
+    constant that names the field and never interpolates the rejected value, which can
+    itself carry a secret-shaped string and reaches both the response body and the log.
+    Raising :class:`ValueError` from a pydantic field validator is what turns the refusal
+    into this API's ``422 validation_error`` envelope naming that field instead of a
+    ``500 internal_error``.
     """
     if _FORBIDDEN_TEXT_RE.search(value):
         raise ValueError(rule)

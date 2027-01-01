@@ -9,6 +9,13 @@ parametrised ``Paginated[...]`` page keeps that configuration.
 ``validated_host_id`` is the one gate every host-id path parameter calls: a malformed id
 is ``422 invalid_host_id`` with a fixed message that never echoes the rejected text, the
 same answer a malformed ``host_ids`` query selection gives (plan 0.7.2, plan 0.7.3).
+
+``validated_stored_text`` and ``validated_text`` are the two stored-text rules: the first is
+the byte set no UTF-8 ``text`` column can hold (NUL, DEL and the unpaired surrogates) and is
+what a shipped log line is judged by, matching what the agent's tailer replaces or passes; the
+second adds the C0 controls a single-line stored value must not carry while still letting TAB
+and ESC pass. Both raise ``ValueError`` with the caller's fixed rule text and never echo the
+rejected value.
 """
 
 from __future__ import annotations
@@ -26,6 +33,8 @@ from app.schemas.common import (
     PageMeta,
     Paginated,
     validated_host_id,
+    validated_stored_text,
+    validated_text,
 )
 
 PAGED_MODELS = [
@@ -215,3 +224,86 @@ def test_validated_host_id_refuses_a_malformed_value_with_a_fixed_422_message(
     assert error.details == {}
     assert value not in error.message
     assert value not in str(error.envelope().model_dump())
+
+
+# The rule text both stored-text gates report, asserted verbatim: the caller's own fixed
+# sentence that names the field and never interpolates the rejected value.
+_TEXT_RULE = "field must not contain refused text characters"
+
+
+# Values a UTF-8 ``text`` column holds verbatim and that every stored-text gate accepts: plain
+# and multilingual text, a genuine U+FFFD, and the tab and ANSI escape a log line must keep
+# (the tailer replaces only NUL, DEL and invalid UTF-8).
+_TEXT_VALUES_EVERY_GATE_ACCEPTS = [
+    pytest.param("plain text", id="plain"),
+    pytest.param("2026-05-04T10:15:30Z INFO app a\tb\tc", id="tab-separated"),
+    pytest.param("2026-05-04T10:15:30Z INFO app \x1b[31mred\x1b[0m", id="ansi-escape"),
+    pytest.param("café — naïve", id="accented-unicode"),
+    pytest.param("deployed 🚀 to web-1", id="astral-emoji"),
+    pytest.param("replacement \ufffd character", id="genuine-replacement-char"),
+]
+
+# Values only a stored log line may carry: the raw file content a single-line value must
+# not hold because a newline or a BEL rewrites what the dashboard renders.
+_MULTILINE_AND_BELL_VALUES = [
+    pytest.param("two\nlines", id="newline"),
+    pytest.param("two\rlines", id="carriage-return"),
+    pytest.param("bell\x07", id="bell"),
+]
+
+# Values no UTF-8 ``text`` column can hold, refused by both gates: NUL the driver refuses
+# outright, DEL and the surrogate code points that no UTF-8 encoding can carry.
+_VALUES_NO_TEXT_COLUMN_CAN_HOLD = [
+    pytest.param("nul\x00byte", id="nul-byte"),
+    pytest.param("del\x7fbyte", id="del"),
+    pytest.param("low\ud800surrogate", id="lone-low-surrogate"),
+    pytest.param("high\udfffsurrogate", id="lone-high-surrogate"),
+]
+
+# The other C0 controls the single-line rule refuses beside the three above. TAB (0x09) and
+# ESC (0x1b) are not among them: they pass both rules.
+_SINGLE_LINE_ONLY_REFUSED = [
+    pytest.param("start\x01of-heading", id="start-of-heading"),
+    pytest.param("form\x0cfeed", id="form-feed"),
+    pytest.param("unit\x1fseparator", id="unit-separator"),
+]
+
+
+@pytest.mark.parametrize("value", _TEXT_VALUES_EVERY_GATE_ACCEPTS)
+def test_both_stored_text_gates_accept_a_tab_an_escape_and_ordinary_unicode(value: str) -> None:
+    """TAB and ESC are ordinary stored content for both rules; so is any printable text."""
+    assert validated_stored_text(value, _TEXT_RULE) == value
+    assert validated_text(value, _TEXT_RULE) == value
+
+
+@pytest.mark.parametrize("value", _MULTILINE_AND_BELL_VALUES)
+def test_stored_text_accepts_a_log_line_the_single_line_rule_refuses(value: str) -> None:
+    """A log line is the file's content verbatim: a newline, a CR and a BEL pass it.
+
+    The single-line rule refuses them, because a name, label or version carrying one
+    rewrites what the dashboard renders as one line.
+    """
+    assert validated_stored_text(value, _TEXT_RULE) == value
+    with pytest.raises(ValueError, match=_TEXT_RULE):
+        validated_text(value, _TEXT_RULE)
+
+
+@pytest.mark.parametrize("value", _VALUES_NO_TEXT_COLUMN_CAN_HOLD)
+def test_both_stored_text_gates_refuse_a_character_no_text_column_can_hold(value: str) -> None:
+    """NUL, DEL and a lone surrogate are refused by both rules and never echoed back."""
+    for gate in (validated_stored_text, validated_text):
+        with pytest.raises(ValueError) as excinfo:
+            gate(value, _TEXT_RULE)
+
+        assert str(excinfo.value) == _TEXT_RULE
+        assert value not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("value", _SINGLE_LINE_ONLY_REFUSED)
+def test_validated_text_refuses_the_remaining_c0_controls_a_single_line_value_cannot_hold(
+    value: str,
+) -> None:
+    """A single-line value refuses the C0 controls that a stored log line keeps verbatim."""
+    assert validated_stored_text(value, _TEXT_RULE) == value
+    with pytest.raises(ValueError, match=_TEXT_RULE):
+        validated_text(value, _TEXT_RULE)

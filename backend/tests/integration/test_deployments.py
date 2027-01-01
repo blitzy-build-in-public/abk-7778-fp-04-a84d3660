@@ -532,6 +532,37 @@ INVALID_TARGET_BODIES: tuple[tuple[str, dict[str, Any], int], ...] = (
         {"repo_path": "/srv/app", "service_name": "demo; rm -rf /", "service_kind": "systemd"},
         400,
     ),
+    (
+        "nul-byte-repo-path",
+        {"repo_path": "/srv/app\x00", "service_name": "demo", "service_kind": "systemd"},
+        400,
+    ),
+    (
+        "control-character-repo-path",
+        {"repo_path": "/srv/ap\x07p", "service_name": "demo", "service_kind": "systemd"},
+        422,
+    ),
+    (
+        "control-character-compose-file",
+        {
+            "repo_path": "/srv/app",
+            "service_name": "demo",
+            "service_kind": "compose",
+            "compose_file": "/srv/app/docker-compose\x07.yml",
+        },
+        422,
+    ),
+    (
+        "control-character-branch",
+        {
+            "repo_path": "/srv/app",
+            "remote": "origin",
+            "branch": "main\n",
+            "service_name": "demo",
+            "service_kind": "systemd",
+        },
+        422,
+    ),
 )
 
 
@@ -553,8 +584,10 @@ async def test_an_invalid_target_is_refused_and_stores_nothing(
     ``repo_path`` and the unit name go through ``app.security.allowlist``, whose refusal
     is a ``400 validation_error`` carrying the rule's own wording and none of the rejected
     text; the compose-file pairing is ``DeploymentTargetCreate``'s model validator, whose
-    ``ValueError`` pydantic turns into the API's ``422``. Either way no row is stored and
-    no configuration is pushed to the host.
+    ``ValueError`` pydantic turns into the API's ``422``, and a stored member carrying a
+    control character is refused the same way by the shared stored-text rule
+    (``app.schemas.common.validated_text``). Either way no row is stored and no
+    configuration is pushed to the host.
     """
     host, _token = await make_host()
     fake_registry.register(host.id)
@@ -564,6 +597,88 @@ async def test_an_invalid_target_is_refused_and_stores_nothing(
     )
 
     assert_error_envelope(response, expected_status, ErrorCode.validation_error)
+    assert frames_for(fake_registry, host) == []
+    async with db_session_module.session_scope() as session:
+        targets = (await session.execute(select(models.DeploymentTarget))).scalars().all()
+    assert targets == []
+
+
+async def test_a_target_member_carrying_a_control_character_is_refused_naming_the_member(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    make_host: Any,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """A control character in a stored member is refused under that member, and nothing lands.
+
+    Every member of a target is written verbatim into ``deployment_targets`` and pushed to
+    the agent in a ``config.sync`` frame, so a NUL byte the driver refuses — and the C0
+    controls, DEL and surrogates PostgreSQL would store and the dashboard would render back —
+    answer ``422 validation_error`` with ``details["fields"]`` keyed by the member the body
+    named, no row stored and no frame sent.
+    """
+    host, _token = await make_host()
+    fake_registry.register(host.id)
+    cases = (
+        (
+            "bell-in-the-repo-path",
+            {
+                "repo_path": "/srv/ap\x07p",
+                "service_name": "demo",
+                "service_kind": "systemd",
+            },
+            "repo_path",
+        ),
+        (
+            "bell-in-the-compose-file",
+            {
+                "repo_path": "/srv/app",
+                "service_name": "demo",
+                "service_kind": "compose",
+                "compose_file": "/srv/app/docker-compose\x07.yml",
+            },
+            "compose_file",
+        ),
+        (
+            "nul-in-the-remote",
+            {
+                "repo_path": "/srv/app",
+                "remote": "ori\x00gin",
+                "service_name": "demo",
+                "service_kind": "systemd",
+            },
+            "remote",
+        ),
+        (
+            "newline-in-the-branch",
+            {
+                "repo_path": "/srv/app",
+                "branch": "main\n",
+                "service_name": "demo",
+                "service_kind": "systemd",
+            },
+            "branch",
+        ),
+        (
+            "bell-in-a-compose-service-name",
+            {
+                "repo_path": "/srv/app",
+                "service_name": "we\x07b",
+                "service_kind": "compose",
+                "compose_file": COMPOSE_FILE,
+            },
+            "service_name",
+        ),
+    )
+    for label, body, member in cases:
+        response = await client.post(
+            f"/api/v1/hosts/{host.id}/deployment-targets", json=body, headers=admin_headers
+        )
+        error = assert_error_envelope(response, 422, ErrorCode.validation_error)
+        assert set(error["details"]["fields"]) == {member}, label
+        assert "must not contain control characters" in error["details"]["fields"][member], label
+        assert "\\u0007" not in response.text and "\\u0000" not in response.text, label
+
     assert frames_for(fake_registry, host) == []
     async with db_session_module.session_scope() as session:
         targets = (await session.execute(select(models.DeploymentTarget))).scalars().all()

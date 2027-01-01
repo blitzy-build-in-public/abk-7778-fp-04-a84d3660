@@ -549,6 +549,7 @@ export function HostEnrolmentPanel(): ReactElement {
             <Field label={NAME_LABEL} hint={NAME_HINT} error={errors.name} required>
               <TextInput
                 name="name"
+                autoComplete="off"
                 value={name}
                 onChange={(event: ChangeEvent<HTMLInputElement>) => {
                   setName(event.target.value);

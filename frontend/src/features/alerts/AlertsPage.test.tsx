@@ -1332,13 +1332,16 @@ describe('AlertsPage: overriding a rule per host', () => {
     fireEvent.click(await screen.findByRole('button', { name: `Override ${MEMORY_RULE.name}` }));
 
     // The dialog opens on the first host of the fleet, and the stored override
-    // (none for this rule) decides whether it reads as an add or an edit.
+    // (none for this rule) decides whether it reads as an add or an edit; the
+    // title names the rule being overridden as well as the host.
     const dialog = await screen.findByRole('dialog', {
-      name: `Add override — ${HOST_A_NAME}`,
+      name: `Add override — ${MEMORY_RULE.name} on ${HOST_A_NAME}`,
     });
     fireEvent.change(within(dialog).getByLabelText('Host'), { target: { value: HOST_B_ID } });
     expect(
-      await screen.findByRole('dialog', { name: `Add override — ${HOST_B_NAME}` }),
+      await screen.findByRole('dialog', {
+        name: `Add override — ${MEMORY_RULE.name} on ${HOST_B_NAME}`,
+      }),
     ).toBeInTheDocument();
 
     fireEvent.change(within(dialog).getByLabelText('Threshold'), { target: { value: '95' } });

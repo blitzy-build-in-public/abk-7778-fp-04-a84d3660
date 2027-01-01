@@ -61,6 +61,9 @@ from app.schemas.common import ULID, AppError, UtcDatetime
 
 __all__ = [
     "AgentTokenResponse",
+    "ConfigSyncRejection",
+    "ConfigSyncState",
+    "ConfigSyncStatus",
     "HostCreate",
     "HostCreated",
     "HostDetail",
@@ -359,6 +362,54 @@ class HostLatestMetrics(BaseModel):
     net_sent_bps: float | None = None
 
 
+# The three states of a host's last ``config.sync`` push: the agent admitted every
+# entry, it admitted the push and refused at least one entry, or the push itself
+# failed (``app.services.config_sync``). The agent's own answer is what fills
+# them, so a refused entry is never spelled as one not yet read.
+ConfigSyncState = Literal["applied", "partial", "failed"]
+
+
+class ConfigSyncRejection(BaseModel):
+    """One entry of a pushed configuration the host's agent refused.
+
+    The agent anchors every pushed path to what the host's local ``agent.yaml``
+    grants and drops only the entries outside those grants (plan 0.4.3), so a
+    refusal names where the entry sat in the push and why it was refused. ``list``
+    is the pushed list (``log_sources``, ``deployment_targets`` or
+    ``service_checks``), ``index`` its position in that list, ``id`` the entry's own
+    id as the push named it, and ``reason`` the agent's own sentence. The agent
+    never sends a payload or a credential, so nothing here can carry one
+    (plan 0.14.1).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    list: str
+    index: int | None = None
+    id: str
+    reason: str
+
+
+class ConfigSyncStatus(BaseModel):
+    """The outcome of a host's last ``config.sync`` push, as its agent answered it.
+
+    ``status`` is one of :data:`ConfigSyncState`'s three values, ``at`` is when the
+    control plane recorded the outcome, ``rejected`` holds one entry per refused
+    pushed entry (empty unless the status is ``partial``), and ``error`` is the
+    bounded line of a push that failed whole. A host that has been pushed and
+    answered cleanly carries ``applied``, so ``null`` on
+    :attr:`HostDetail.config_sync` means no push outcome was recorded for the host
+    in this backend process rather than that the host accepted its configuration.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: ConfigSyncState
+    at: UtcDatetime
+    rejected: list[ConfigSyncRejection] = Field(default_factory=list)
+    error: str | None = None
+
+
 class HostDetail(BaseModel):
     """Body of ``GET /hosts/{id}``: the host, its counts and its newest metrics.
 
@@ -367,6 +418,14 @@ class HostDetail(BaseModel):
     Container count is deliberately absent: containers are read live from the
     agent and never stored (plan 0.4.4), so a stored count would be stale by the
     time it rendered.
+
+    ``config_sync`` is the outcome of the host's last ``config.sync`` push as its
+    agent answered it: the three managed lists travel as one frame, and the agent
+    drops and reports the entries it refuses while applying the rest, so this is
+    where a refusal that is not the whole push stays visible beside the counts it
+    did not include. It is ``null`` before any push outcome was recorded in this
+    backend process; the member is additive to plan 0.7.3's
+    ``{host, counts, latest_metrics}`` and is documented in ``docs/api.md``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -374,6 +433,7 @@ class HostDetail(BaseModel):
     host: HostRead
     counts: dict[str, int] = Field(default_factory=dict)
     latest_metrics: HostLatestMetrics = Field(default_factory=HostLatestMetrics)
+    config_sync: ConfigSyncStatus | None = None
 
 
 class HostCreated(BaseModel):
@@ -480,6 +540,12 @@ class LogSourceRead(BaseModel):
     ``last_seen_size`` has no database column: the handler fills it from the
     size the agent reported for the source in its latest inventory, and it is
     ``None`` for a host that has not reported since the source was configured.
+
+    ``rejection_reason`` is the agent's refusal text when the host's last
+    ``config.sync`` push refused this source — its path lies outside the roots the
+    host's local ``agent.yaml`` grants — and ``None`` when the agent refused
+    nothing. It is what distinguishes a refused source from one that has simply not
+    been read yet, because both render ``last_seen_size`` as ``null``.
     """
 
     model_config = ConfigDict(extra="forbid", from_attributes=True)
@@ -490,6 +556,7 @@ class LogSourceRead(BaseModel):
     allowed_root: str
     enabled: bool
     last_seen_size: int | None = None
+    rejection_reason: str | None = None
 
 
 class LogSourceResponse(BaseModel):

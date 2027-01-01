@@ -58,6 +58,14 @@ room for a :data:`LAGGED_TYPE` envelope carrying the accumulated drop count and 
 topics the connection holds, so the client refetches what it missed. The server keeps
 no backlog and the client is told, rather than shown a chart that is quietly stale.
 
+The queue only bounds what the server holds if the socket in front of it pushes back,
+so a registered connection's outbound socket buffer is capped (see
+:func:`_bound_outbound_buffering`). Without that cap the kernel socket send buffer
+autotunes into the megabytes and swallows thousands of envelopes before the transport
+reports backpressure: the queue would keep draining, a reader that stopped would cost
+the server megabytes, and neither the drop-oldest bound nor the ``stream.lagged``
+notice would ever run.
+
 Why publishing is synchronous
 -----------------------------
 :meth:`RealtimeHub.publish` is a plain function and never awaits. It is called from
@@ -82,6 +90,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -103,6 +112,7 @@ __all__ = [
     "LAGGED_TYPE",
     "MAX_KNOWN_DEPLOYMENTS",
     "MAX_KNOWN_HOSTS",
+    "MAX_OUTBOUND_SOCKET_BUFFER_BYTES",
     "MAX_QUEUE",
     "MAX_TOPICS",
     "SERVER_PING_INTERVAL_SECONDS",
@@ -124,6 +134,15 @@ logger = logging.getLogger(__name__)
 # of fleet traffic for a browser that stopped reading, and small enough that a
 # thousand stalled connections still cost a bounded amount of memory.
 MAX_QUEUE: Final[int] = 1000
+
+# The kernel send buffer a dashboard stream's socket is capped to (see
+# ``_bound_outbound_buffering``). Linux autotunes a socket's send buffer into the
+# megabytes, which is thousands of envelopes — several times :data:`MAX_QUEUE` — held
+# for a reader that has stopped, and reaching that ceiling is the only thing that makes
+# the ASGI transport report backpressure. Tens of kilobytes is a whole burst of fleet
+# traffic on a link that is being read, so capping it costs a healthy browser nothing
+# and makes the queue the buffer that fills first.
+MAX_OUTBOUND_SOCKET_BUFFER_BYTES: Final[int] = 32 * 1024
 
 TOPIC_FLEET: Final[str] = "fleet"
 TOPIC_ALERTS: Final[str] = "alerts"
@@ -214,6 +233,81 @@ def _new_queue() -> asyncio.Queue[StreamEnvelope]:
     inside one.
     """
     return asyncio.Queue(maxsize=MAX_QUEUE)
+
+
+@runtime_checkable
+class _SocketOptions(Protocol):
+    """The slice of a socket the outbound cap needs: ``setsockopt`` and nothing else.
+
+    It is a protocol rather than ``socket.socket`` because the socket an event loop
+    hands back is the loop's own object (uvloop's is not a ``socket.socket``), and the
+    cap only ever sets one option on it.
+    """
+
+    def setsockopt(self, level: int, option: int, value: int) -> None:
+        """Set one socket option."""
+
+
+def _connection_socket(ws: WebSocketLike) -> _SocketOptions | None:
+    """Return the socket ``ws`` writes to when the ASGI server can be reached, else ``None``.
+
+    ASGI offers no call that reaches a connection's transport, and the socket the hub
+    wants to cap belongs to the server that accepted the connection. What the socket
+    object does carry is the ``send`` callable the server handed the application —
+    uvicorn's own bound ``asgi_send`` method — wrapped by the framework's exception
+    handler for as long as it is handled there. The transport that method sits on is
+    the one holding the socket, so this follows those wrappers to the bound method and
+    asks its transport for the socket.
+
+    Nothing here is required for the stream to serve: a server whose send callable
+    leads nowhere, or a transport that exposes no socket, answers ``None`` and the hub
+    keeps whatever outbound buffering the kernel allows.
+    """
+    pending: list[Any] = [getattr(ws, "_send", None)]
+    seen: set[int] = set()
+    while pending:
+        candidate = pending.pop()
+        if candidate is None or id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        transport = getattr(getattr(candidate, "__self__", None), "transport", None)
+        if transport is not None:
+            sock = transport.get_extra_info("socket")
+            return sock if isinstance(sock, _SocketOptions) else None
+        for cell in getattr(candidate, "__closure__", None) or ():
+            try:
+                pending.append(cell.cell_contents)
+            except ValueError:  # pragma: no cover - an empty closure cell holds nothing
+                continue
+    return None
+
+
+def _bound_outbound_buffering(ws: WebSocketLike) -> None:
+    """Cap the socket send buffer behind one dashboard connection, best effort.
+
+    The frames the writer loop hands to the ASGI server go into the kernel socket's
+    send buffer, and Linux autotunes that buffer into the megabytes — several times
+    :data:`MAX_QUEUE` envelopes. A reader that stops reading would therefore absorb
+    thousands of envelopes before the server's transport reports backpressure, which
+    is what lets the queue drain instead of filling and keeps the drop-oldest bound
+    and its ``stream.lagged`` notice from ever engaging. Capping the send buffer puts
+    the pipeline back inside the queue's scale, so the bound the plan states is the
+    one that holds.
+
+    Every failure is swallowed and logged at debug: a socket this build cannot tune
+    (another server, a transport that hides its socket, an OS that refuses the option)
+    leaves the stream serving exactly as it did before. The lookup itself is inside the
+    guard for the same reason — a server whose send callable leads to something that
+    raises on inspection is one more server this cannot tune, never a connection that
+    fails to register.
+    """
+    try:
+        sock = _connection_socket(ws)
+        if sock is None:
+            return
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, MAX_OUTBOUND_SOCKET_BUFFER_BYTES)
+    except Exception as error:
+        logger.debug("dashboard stream send buffer could not be capped: %s", redact(str(error)))
 
 
 @dataclass(slots=True, eq=False)
@@ -344,6 +438,7 @@ class RealtimeHub:
             ws=ws,
             connected_at=moment,
         )
+        _bound_outbound_buffering(ws)
         self._subscribers[subscriber.id] = subscriber
         self._user_subscribers.setdefault(user_id, {})[subscriber.id] = subscriber
         logger.debug("stream subscriber registered: connections=%d", len(self._subscribers))

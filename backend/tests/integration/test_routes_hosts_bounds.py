@@ -262,7 +262,15 @@ HOST_ROW_KEYS = [
     "open_alerts",
     "labels",
 ]
-LOG_SOURCE_KEYS = ["id", "name", "path", "allowed_root", "enabled", "last_seen_size"]
+LOG_SOURCE_KEYS = [
+    "id",
+    "name",
+    "path",
+    "allowed_root",
+    "enabled",
+    "last_seen_size",
+    "rejection_reason",
+]
 SERVICE_CHECK_KEYS = ["id", "kind", "target", "port", "path", "interval_seconds"]
 USER_ROW_KEYS = ["id", "email", "role", "is_active", "created_at", "last_login_at"]
 

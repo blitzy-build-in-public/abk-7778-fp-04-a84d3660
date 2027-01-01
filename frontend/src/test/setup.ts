@@ -314,6 +314,17 @@ if (typeof Element !== 'undefined' && typeof Element.prototype.scrollIntoView !=
   Element.prototype.scrollIntoView = (): void => undefined;
 }
 
+// jsdom 31 defines window.scrollTo only to report it as not implemented: calling
+// it logs a jsdom error instead of moving a viewport jsdom does not have. The
+// shell resets the document scroll on every route change, so a jsdom host gets a
+// no-op — it must neither crash nor log there — while a host with a real
+// viewport keeps its own. The user agent is the reliable tell: jsdom's wrapper is
+// an ordinary function, so `typeof` cannot separate it from a real one. A test
+// that asserts the reset spies on this function after this module has run.
+if (typeof window !== 'undefined' && window.navigator.userAgent.includes('jsdom')) {
+  window.scrollTo = (): void => undefined;
+}
+
 beforeEach(() => {
   // Real timers are the default; a test that wants fake timers opts in from its
   // own beforeEach, which Vitest runs after this file's hooks.

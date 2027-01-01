@@ -20,8 +20,16 @@
  * - Ending a session unmounts `Terminal`, whose cleanup sends the `close`
  *   frame and closes the socket, so the backend closes the PTY, the agent
  *   sends SIGHUP and the audit row closes (plan 0.4.3, 0.4.5). Unmounting the
- *   tab does the same; an orphan the browser never reached is reaped by the
- *   agent within 30 s, so there is no DELETE endpoint to call.
+ *   tab does the same, and there is no DELETE endpoint to call: a session the
+ *   browser socket never joins is not reaped in 30 s while the backend is
+ *   alive — the backend's per-stream keepalive (`AgentRegistry.open_stream`
+ *   calls `start_keepalive`, one `stream.keepalive` every
+ *   `STREAM_KEEPALIVE_INTERVAL`) holds the stream open until the control
+ *   plane's own reaper closes the session and sends `pty.close`, the 15-minute
+ *   idle timeout (`actions.PTY_IDLE_TIMEOUT_SECONDS`, run by
+ *   `reap_idle_terminals` on the scheduler's housekeeping tick). The agent's
+ *   30 s orphan reaper (`channel.DefaultReapAfter`) reaps the PTY only once
+ *   those keepalives stop, which is what a backend restart causes (plan 0.4.5).
  * - The panel is keyed on the host id, so moving to another host on the
  *   `/hosts/:id/terminal` route unmounts the old panel — closing its socket and
  *   PTY — instead of keeping one host's live session under another host's
@@ -31,7 +39,7 @@
  * Every colour, length, radius and font value below is a `theme.ts` token and
  * every control is a `Button` primitive (plan 0.6.5).
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
 import { useParams } from 'react-router';
 
@@ -44,7 +52,16 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { RoleGate } from '../auth/RoleGate';
-import { colors, fonts, fontSizePx, fontSizes, lineHeight, space, spacePx } from '../../theme';
+import {
+  colors,
+  fonts,
+  fontSizePx,
+  fontSizes,
+  lineHeight,
+  radii,
+  space,
+  spacePx,
+} from '../../theme';
 
 /* ============================================================================
  * Contract constants
@@ -70,11 +87,28 @@ const CELL_FONT_PX = fontSizePx.sm;
 const CELL_WIDTH_PX = CELL_FONT_PX * 0.6;
 const CELL_HEIGHT_PX = CELL_FONT_PX * 1.35;
 
-/** The measured stage: eight steps of the largest spacing token. */
-const STAGE_BLOCK_PX = spacePx[8] * 8;
+/**
+ * The shortest live stage: five steps of the largest spacing token (320 px).
+ * Past this the terminal stops shrinking and the page scrolls instead, because
+ * a block shorter than this shows too few rows to type in.
+ */
+const STAGE_MIN_BLOCK_PX = spacePx[8] * 5;
+
+/**
+ * What the live stage leaves below it: the Card's own bottom padding, so the
+ * card's lower edge lands on the fold instead of hanging past it.
+ */
+const STAGE_FOLD_GUTTER_PX = spacePx[5];
 
 /** The session-age line ticks once a second: a display refresh, never a request. */
 const ELAPSED_TICK_MS = 1_000;
+
+/**
+ * The code the browser closes its own socket with when the operator presses
+ * "End session": `Terminal`'s unmount cleanup closes the socket at 1000, so the
+ * ended state names the code the browser actually used.
+ */
+const OPERATOR_CLOSE_CODE = 1000;
 
 /* ============================================================================
  * Operator-facing sentences
@@ -112,6 +146,7 @@ const SHELL_EXITED_MESSAGE = 'The shell exited.';
 const CLOSE_MESSAGES: Record<TerminalCloseReason, string> = {
   exit: SHELL_EXITED_MESSAGE,
   host_restarted: "The host's agent restarted, so the session ended.",
+  backend_restarted: 'The backend restarted, so the session ended.',
   session_expired: 'The session reached its idle timeout.',
   auth_error: 'The session could not be authorised — sign in again.',
   connection_lost: 'The connection to the terminal was lost, so the session ended.',
@@ -152,29 +187,59 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
- * The geometry to seed the PTY with, from the measured stage.
+ * The geometry to seed the PTY with, from the stage's measured width and the
+ * block size a live stage takes.
  *
  * This estimate only seeds the PTY: `Terminal` fits itself with
  * `@xterm/addon-fit` and sends a `resize` frame immediately after the socket
  * opens, so the real size reaches the agent within a frame, and the clamp
- * guarantees the request is inside the backend's contract. A rectangle of zero,
- * non-finite or unmeasurable size — jsdom, a collapsed panel — falls back to
- * 80 × 24 rather than a NaN or zero dimension on the wire.
+ * guarantees the request is inside the backend's contract. A dimension that is
+ * absent, non-finite or unmeasurable — jsdom, a collapsed panel — falls back to
+ * 80 × 24 rather than a NaN or zero on the wire.
  */
-function measureGeometry(rect: DOMRect | undefined): Geometry {
+function measureGeometry(width: number | undefined, height: number | undefined): Geometry {
   if (
-    rect === undefined ||
-    !Number.isFinite(rect.width) ||
-    !Number.isFinite(rect.height) ||
-    rect.width <= 0 ||
-    rect.height <= 0
+    width === undefined ||
+    height === undefined ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
   ) {
     return { cols: FALLBACK_TERMINAL_COLS, rows: FALLBACK_TERMINAL_ROWS };
   }
   return {
-    cols: clamp(Math.floor(rect.width / CELL_WIDTH_PX), MIN_TERMINAL_COLS, MAX_TERMINAL_COLS),
-    rows: clamp(Math.floor(rect.height / CELL_HEIGHT_PX), MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS),
+    cols: clamp(Math.floor(width / CELL_WIDTH_PX), MIN_TERMINAL_COLS, MAX_TERMINAL_COLS),
+    rows: clamp(Math.floor(height / CELL_HEIGHT_PX), MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS),
   };
+}
+
+/**
+ * The block size a live stage takes in a viewport `viewportHeight` px tall when
+ * the stage's top sits `documentTop` px down the document: the room left above
+ * the fold once the card's bottom padding is kept clear, never below
+ * {@link STAGE_MIN_BLOCK_PX}.
+ *
+ * The top is in document coordinates — `rect.top + window.scrollY` — so
+ * scrolling never changes the answer, and it is re-read on every resize because
+ * a wrapped header moves the stage down. The block size follows the viewport
+ * rather than a fixed height so xterm's fit addon re-fits the rows and sends a
+ * `resize` frame when the window changes (plan 0.10.2: resizing the browser
+ * window changes `stty size` output).
+ */
+function deriveStageBlockPx(documentTop: number, viewportHeight: number): number {
+  const aboveFold = Math.floor(viewportHeight - documentTop - STAGE_FOLD_GUTTER_PX);
+  return Math.max(STAGE_MIN_BLOCK_PX, aboveFold);
+}
+
+/**
+ * The live stage's block size for the current viewport and scroll offset, from
+ * the stage's measured rectangle. jsdom reports a 0 × 0 rectangle at the top of
+ * the document, so there the answer is the viewport minus the fold gutter.
+ */
+function measuredStageBlockPx(rect: DOMRect | undefined): number {
+  const documentTop = rect === undefined ? 0 : rect.top + window.scrollY;
+  return deriveStageBlockPx(documentTop, window.innerHeight);
 }
 
 /**
@@ -305,25 +370,86 @@ const SESSION_LINE_STYLE: CSSProperties = {
 };
 
 /**
- * The measured area. It has a definite block size so the terminal's own
- * `height: 100%` fills it instead of collapsing to its content, and so the
- * geometry measured before the session opens is the geometry the renderer gets.
+ * The stage. Before a session opens it takes its content height, so the idle
+ * and ended placeholders sit in normal flow and reserve no room for a shell
+ * that is not running (plan 0.7.5). A live stage adds a definite block size —
+ * the viewport-derived height — so the terminal's own `height: 100%` fills it
+ * instead of collapsing to its content.
  */
 const STAGE_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
-  blockSize: STAGE_BLOCK_PX,
   minWidth: 0,
 };
 
-/** The idle, requesting and ended content, centred in the measured stage. */
+/** The idle and requesting content: compact, in flow, left-aligned. */
 const PLACEHOLDER_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
   alignItems: 'flex-start',
-  justifyContent: 'center',
   gap: space[4],
-  flex: '1 1 auto',
+  paddingBlock: space[4],
+  minWidth: 0,
+};
+
+/**
+ * A refused session: the failure panel is a surface of its own, so the column
+ * stretches it across the stage instead of shrinking it to its sentence.
+ */
+const FAILURE_STYLE: CSSProperties = {
+  ...PLACEHOLDER_STYLE,
+  alignItems: 'stretch',
+};
+
+/**
+ * The ended state: one full-width, centred block in normal flow. A closed
+ * session is a status the operator reads across the panel and recovers from in
+ * one press, so the sentence sits on a row with its status dot beside it and
+ * the reopen action directly beneath (plan 0.7.5).
+ */
+const ENDED_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'center',
+  gap: space[3],
+  width: '100%',
+  paddingBlock: space[5],
+  textAlign: 'center',
+  minWidth: 0,
+};
+
+/**
+ * The sentence with its dot on one line — the inline pattern the terminal's own
+ * status banner uses, so the dot never stacks above the text.
+ */
+const ENDED_ROW_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  gap: space[2],
+  maxWidth: '100%',
+  minWidth: 0,
+};
+
+/**
+ * The decorative dot beside the ended sentence: muted, because a session that
+ * ended cleanly is not a fault, and `aria-hidden` because the sentence carries
+ * the meaning (plan 0.6.5).
+ */
+const ENDED_DOT_STYLE: CSSProperties = {
+  flex: 'none',
+  inlineSize: space[2],
+  blockSize: space[2],
+  borderRadius: radii.lg,
+  backgroundColor: colors.textMuted,
+};
+
+const ENDED_TEXT_STYLE: CSSProperties = {
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
   minWidth: 0,
 };
 
@@ -335,6 +461,19 @@ const HINT_STYLE: CSSProperties = {
   lineHeight: lineHeight.normal,
   maxWidth: '100%',
   overflowWrap: 'break-word',
+};
+
+/**
+ * The close code the browser saw, beneath the ended message: a session's end is
+ * only diagnosable when the code that ended it is named (plan 0.7.5).
+ */
+const CLOSE_CODE_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  textAlign: 'inherit',
 };
 
 /* ============================================================================
@@ -351,12 +490,20 @@ const HINT_STYLE: CSSProperties = {
  * host rather than carrying one host's PTY under another host's header (plan
  * 0.4.5). Unmounting the panel sends no request of its own: `Terminal`'s
  * cleanup closes the socket, and a session whose socket was never joined is
- * reaped by the agent within 30 s (plan 0.4.5).
+ * not reaped in 30 s while the backend is alive. The backend's per-stream
+ * keepalive (`AgentRegistry.open_stream` calls `start_keepalive`) holds the
+ * stream open until the control plane's idle/expiry reaper closes it — the
+ * 15-minute idle timeout, `actions.PTY_IDLE_TIMEOUT_SECONDS`, run by
+ * `reap_idle_terminals` on the scheduler's housekeeping tick — and sends
+ * `pty.close`. The agent's 30 s orphan reaper (`channel.DefaultReapAfter`)
+ * reaps the PTY only once those keepalives stop, which is what a backend
+ * restart causes (plan 0.4.5).
  */
 function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactElement {
   const [phase, setPhase] = useState<Phase>('idle');
   const [session, setSession] = useState<TerminalSession | null>(null);
   const [endedReason, setEndedReason] = useState<string | null>(null);
+  const [endedCloseCode, setEndedCloseCode] = useState<number | null>(null);
   const [failure, setFailure] = useState<SessionFailure | null>(null);
   const [geometry, setGeometry] = useState<Geometry>({
     cols: FALLBACK_TERMINAL_COLS,
@@ -364,8 +511,11 @@ function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactEleme
   });
   const [openedAtMs, setOpenedAtMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(0);
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [stageBlockPx, setStageBlockPx] = useState<number | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const createSession = useCreateTerminalSession();
+
+  const live = phase === 'live' && session !== null;
 
   // The session-age line refreshes once a second while a session is live. The
   // interval only touches local state — no request — and is cleared when the
@@ -382,24 +532,54 @@ function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactEleme
     };
   }, [phase]);
 
+  // While a session is live the stage fills the viewport above the fold, so the
+  // terminal's rows track the window instead of a fixed height (plan 0.10.2).
+  // The effect is keyed on whether a session is live: the listener exists only
+  // while there is a live stage to size and is torn down when the session ends
+  // or the panel unmounts. Each resize re-measures the stage's document top,
+  // because a header that wraps moves the stage down.
+  useLayoutEffect(() => {
+    if (!live) {
+      return undefined;
+    }
+    const measure = (): void => {
+      setStageBlockPx(measuredStageBlockPx(stageRef.current?.getBoundingClientRect()));
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => {
+      window.removeEventListener('resize', measure);
+    };
+  }, [live]);
+
   /**
-   * Measure the stage and open a session.
+   * Measure the stage and open a session — the action behind both the idle
+   * state's "Open terminal" and the ended state's "Open another session".
    *
-   * The measured size seeds the PTY: `Terminal` fits itself with
-   * `@xterm/addon-fit` and sends a `resize` frame as soon as the socket opens,
-   * so the real geometry reaches the agent within a frame, and
-   * `measureGeometry` clamps the seed to the 20-500 × 5-200 window the backend
-   * accepts.
+   * The block size the live stage will take is measured first and stored, so
+   * the first live render already has its height and xterm never opens into a
+   * zero-height box, and the same figure seeds the PTY's geometry: `Terminal`
+   * fits itself with `@xterm/addon-fit` and sends a `resize` frame as soon as
+   * the socket opens, so the real geometry reaches the agent within a frame,
+   * and `measureGeometry` clamps the seed to the 20-500 × 5-200 window the
+   * backend accepts.
+   *
+   * The ended sentence and close code are cleared when the request settles, not
+   * when it starts: the reopen button keeps showing the state it was pressed in
+   * while it spins, and a refusal replaces that sentence with the refusal
+   * instead of leaving a stale one behind (plan 0.7.5).
    */
   const openSession = (): void => {
     if (phase === 'requesting' || createSession.isPending) {
       return;
     }
-    const size = measureGeometry(containerRef.current?.getBoundingClientRect());
+    const rect = stageRef.current?.getBoundingClientRect();
+    const blockPx = measuredStageBlockPx(rect);
+    const size = measureGeometry(rect?.width, blockPx);
+    setStageBlockPx(blockPx);
     setGeometry(size);
     setSession(null);
     setFailure(null);
-    setEndedReason(null);
     setPhase('requesting');
     createSession.mutate(
       { hostId, cols: size.cols, rows: size.rows },
@@ -410,12 +590,16 @@ function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactEleme
           setOpenedAtMs(opened);
           setNowMs(opened);
           setFailure(null);
+          setEndedReason(null);
+          setEndedCloseCode(null);
           setPhase('live');
         },
         onError: (error) => {
           // The mutation settled, so the button stops spinning: the refusal is
           // shown in the stage with the action that could clear it (plan 0.7.5).
           setSession(null);
+          setEndedReason(null);
+          setEndedCloseCode(null);
           setFailure(describeFailure(error));
           setPhase('idle');
         },
@@ -432,6 +616,7 @@ function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactEleme
    */
   const endSession = (): void => {
     setEndedReason(OPERATOR_CLOSED_MESSAGE);
+    setEndedCloseCode(OPERATOR_CLOSE_CODE);
     setSession(null);
     setOpenedAtMs(null);
     setPhase('ended');
@@ -440,10 +625,12 @@ function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactEleme
   /**
    * The terminal ended a session on its own. `onExit` runs before `onClose`
    * (`Terminal` calls it from its exit handler), so the shell's exit code wins
-   * over the generic `exit` sentence through the updater below.
+   * over the generic `exit` sentence through the updater below. The close code
+   * the browser saw is kept beside the sentence so the ended state can name it.
    */
-  const handleClose = (reason: TerminalCloseReason): void => {
+  const handleClose = (reason: TerminalCloseReason, closeCode: number | null): void => {
     setEndedReason((previous) => previous ?? CLOSE_MESSAGES[reason]);
+    setEndedCloseCode(closeCode);
     setSession(null);
     setOpenedAtMs(null);
     setPhase('ended');
@@ -454,16 +641,15 @@ function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactEleme
     setEndedReason(shellExitMessage(code));
   };
 
-  /** "Open another session" returns the tab to its idle state. */
-  const returnToIdle = (): void => {
-    setEndedReason(null);
-    setFailure(null);
-    setPhase('idle');
-  };
-
-  const live = phase === 'live' && session !== null;
+  // The ended block stays on screen while a reopen is in flight, so the button
+  // the operator pressed is the one that spins until the new session is live or
+  // the refusal replaces it.
+  const showingEnded = phase === 'ended' || (phase === 'requesting' && endedReason !== null);
   const elapsedMs = openedAtMs === null ? 0 : Math.max(0, nowMs - openedAtMs);
   const openedClock = openedAtMs === null ? '--:--:--' : formatClockTime(openedAtMs);
+  const stageStyle: CSSProperties = live
+    ? { ...STAGE_STYLE, blockSize: stageBlockPx ?? STAGE_MIN_BLOCK_PX }
+    : STAGE_STYLE;
 
   return (
     <Card title="Terminal">
@@ -478,7 +664,7 @@ function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactEleme
             </Button>
           </div>
         ) : null}
-        <div ref={containerRef} style={STAGE_STYLE}>
+        <div ref={stageRef} data-terminal-stage="" style={stageStyle}>
           {live ? (
             <Terminal
               sessionId={session.session_id}
@@ -489,15 +675,21 @@ function TerminalSessionPanel({ hostId }: TerminalSessionPanelProps): ReactEleme
               onClose={handleClose}
               onExit={handleExit}
             />
-          ) : phase === 'ended' ? (
-            <div style={PLACEHOLDER_STYLE}>
-              <StateMessage kind="empty" message={endedReason ?? SESSION_ENDED_MESSAGE} />
-              <Button variant="primary" onClick={returnToIdle}>
+          ) : showingEnded ? (
+            <div style={ENDED_STYLE}>
+              <div style={ENDED_ROW_STYLE}>
+                <span aria-hidden="true" style={ENDED_DOT_STYLE} />
+                <span style={ENDED_TEXT_STYLE}>{endedReason ?? SESSION_ENDED_MESSAGE}</span>
+              </div>
+              {endedCloseCode === null ? null : (
+                <p style={CLOSE_CODE_STYLE}>{`Close code ${String(endedCloseCode)}.`}</p>
+              )}
+              <Button variant="primary" loading={phase === 'requesting'} onClick={openSession}>
                 Open another session
               </Button>
             </div>
           ) : (
-            <div style={PLACEHOLDER_STYLE}>
+            <div style={failure === null ? PLACEHOLDER_STYLE : FAILURE_STYLE}>
               {failure === null ? (
                 <p style={HINT_STYLE}>{IDLE_HINT}</p>
               ) : (
@@ -540,7 +732,7 @@ export function TerminalTab(): ReactElement {
   }
 
   return (
-    <RoleGate required="operator">
+    <RoleGate required="operator" title="Terminal">
       <TerminalSessionPanel key={id} hostId={id} />
     </RoleGate>
   );

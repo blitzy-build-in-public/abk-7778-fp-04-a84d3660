@@ -80,6 +80,11 @@ export interface HostScopeSelectorProps {
   compact?: boolean;
   /** Accessible name of the `role="group"` wrapper. Defaults to `'Host scope'`. */
   ariaLabel?: string;
+  /**
+   * Accessible name of the host picker: the `<label>` text in labelled mode and
+   * the `aria-label` in `compact` mode. Defaults to `'Host scope'`.
+   */
+  hostLabel?: string;
 }
 
 /* ============================================================================
@@ -260,11 +265,14 @@ function buildLabelOptions(labels: readonly string[], selected: string | null): 
  * The shared host scope control: host picker, label filter and host search in a
  * `role="group"`.
  *
- * Tab order is Host → Label → Search, the order the controls render in, and
- * every control keeps the global `:focus-visible` ring. In the default (labelled)
- * mode each control is wrapped in a `Field` whose `<label>` names it; in
- * `compact` mode the labels are omitted and each control carries the same name
- * through `aria-label`, so the accessible name survives the header density.
+ * Tab order is host picker → label filter → search, the order the controls
+ * render in, and every control keeps the global `:focus-visible` ring. In the
+ * default (labelled) mode each control is wrapped in a `Field` whose `<label>`
+ * names it; in `compact` mode the labels are omitted and each control carries
+ * the same name through `aria-label`, so the accessible name survives the
+ * header density. The host picker takes its name from `hostLabel` in both
+ * modes — `'Host scope'` unless a screen names its own scope — so the shell's
+ * header picker and a screen's picker stay distinguishable.
  */
 export function HostScopeSelector({
   value,
@@ -274,6 +282,7 @@ export function HostScopeSelector({
   showSearch = true,
   compact = false,
   ariaLabel = 'Host scope',
+  hostLabel = 'Host scope',
 }: HostScopeSelectorProps): ReactElement {
   // Uncontrolled fallback state; ignored whenever `value` is supplied, so a
   // controlled selector never renders a second copy of the scope (plan 0.14.1).
@@ -357,9 +366,9 @@ export function HostScopeSelector({
     <Select
       id={hostSelectId}
       // Compact mode renders no visible label, so the control carries its own
-      // accessible name; the labelled mode points a Field `<label>` at it and
-      // leaves `aria-label` off.
-      aria-label={compact ? 'Host' : undefined}
+      // accessible name from `hostLabel`; the labelled mode points a Field
+      // `<label>` at it and leaves `aria-label` off.
+      aria-label={compact ? hostLabel : undefined}
       aria-describedby={compact && hostsUnavailable ? hostHintId : undefined}
       value={pickedHostId ?? ''}
       onChange={handleHostChange}
@@ -419,7 +428,10 @@ export function HostScopeSelector({
               ) : null}
             </>
           ) : (
-            <Field label="Host" hint={hostsUnavailable ? HOST_LIST_UNAVAILABLE_HINT : undefined}>
+            <Field
+              label={hostLabel}
+              hint={hostsUnavailable ? HOST_LIST_UNAVAILABLE_HINT : undefined}
+            >
               {hostSelect}
             </Field>
           )}

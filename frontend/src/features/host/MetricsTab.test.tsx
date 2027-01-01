@@ -13,6 +13,20 @@
  * (AAP 0.4.6): disabling one rule removes its line while the global rule keeps
  * drawing, and an overridden threshold is the one labelled.
  *
+ * The chart headings are pinned as well: every family's charts carry a title in
+ * the "CPU usage" / "Memory usage" form the tab already used, so the Disk and
+ * Network cards name each filesystem and interface they draw and their empty
+ * states still say which family they stand for.
+ *
+ * And the row count a drawn chart is handed is pinned: a raw 6 h window holds
+ * 720 samples per series, so `thinChartSeries` reduces it to at most
+ * `MAX_PLOTTED_ROWS` rows by min/max bucketing over the union of the series'
+ * timestamps — keeping each peak inside a bucket that dropped its neighbours,
+ * each series' first and last sample, and leaving the input's array reference
+ * alone when the rows already fit. The last case reads the rendered CPU curve
+ * and checks both that it plots no more than the cap and that it still reaches
+ * its spike.
+ *
  * Every case drives the real component, the real query hooks and the
  * hand-written fetch double in `src/test/render.tsx` (AAP 0.5.4 pins no mocking
  * library). Recharts 3.11 lays out in jsdom from the fixed box
@@ -20,7 +34,7 @@
  * rendered SVG the way `MetricChart.test.tsx` does. No clock is advanced and no
  * state is shared between cases (AAP 0.14.2).
  */
-import { waitFor } from '@testing-library/react';
+import { waitFor, within } from '@testing-library/react';
 import { Route, Routes } from 'react-router';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -30,9 +44,10 @@ import type {
   AlertRuleWithOverrides,
   MetricResponse,
 } from '../../api/types';
+import type { MetricChartSeries } from '../../components/charts/MetricChart';
 import { createFetchStub, renderWithProviders } from '../../test/render';
 import type { FetchStub, FetchStubHandlers } from '../../test/render';
-import { MetricsTab } from './MetricsTab';
+import { MAX_PLOTTED_ROWS, MetricsTab, thinChartSeries } from './MetricsTab';
 
 /* ============================================================================
  * Fixtures
@@ -62,6 +77,56 @@ const MEM_METRICS: MetricResponse = {
 
 /** An empty family response: the chart says the window holds nothing to plot. */
 const EMPTY_METRICS: MetricResponse = { resolution: 'raw', series: [] };
+
+/**
+ * Disk as two filesystems answer it: one `used_percent` series per mount, each
+ * tagged with its `device`/`path`/`fstype` tuple (AAP 0.4.2), so the tab draws
+ * one chart and one heading per mount.
+ */
+const DISK_METRICS: MetricResponse = {
+  resolution: 'raw',
+  series: [
+    {
+      field: 'used_percent',
+      tag: { device: '/dev/vda1', path: '/', fstype: 'ext4' },
+      points: [
+        [T0, 40],
+        [T1, 42],
+      ],
+    },
+    {
+      field: 'used_percent',
+      tag: { device: '/dev/vdb1', path: '/data', fstype: 'ext4' },
+      points: [
+        [T0, 60],
+        [T1, 62],
+      ],
+    },
+  ],
+};
+
+/** Network as one interface answers it: both directions under the interface tag. */
+const NET_METRICS: MetricResponse = {
+  resolution: 'raw',
+  series: [
+    {
+      field: 'recv_bps',
+      tag: { interface: 'eth0' },
+      points: [
+        [T0, 1024],
+        [T1, 2048],
+      ],
+    },
+    {
+      field: 'sent_bps',
+      tag: { interface: 'eth0' },
+      points: [
+        [T0, 512],
+        [T1, 768],
+      ],
+    },
+  ],
+};
 
 /** One `alert_rules` row of the CPU family, in the shape `GET /alert-rules` returns. */
 function cpuRule(
@@ -115,18 +180,29 @@ function hostOverride(ruleId: number, fields: Partial<AlertRuleOverride> = {}): 
  * ========================================================================== */
 
 /** The reads the tab makes: one metrics read per family plus the rules list. */
-function tabHandlers(ruleSet: readonly AlertRuleWithOverrides[]): FetchStubHandlers {
+function tabHandlers(
+  ruleSet: readonly AlertRuleWithOverrides[],
+  families: {
+    cpu?: MetricResponse;
+    mem?: MetricResponse;
+    disk?: MetricResponse;
+    net?: MetricResponse;
+  } = {},
+): FetchStubHandlers {
   return {
     'GET /api/v1/alert-rules': () => ({ body: ruleSet }),
     'GET /api/v1/hosts/:id/metrics': (call) => {
       const family = new URL(call.url).searchParams.get('family');
       if (family === 'cpu') {
-        return { body: CPU_METRICS };
+        return { body: families.cpu ?? CPU_METRICS };
       }
       if (family === 'mem') {
-        return { body: MEM_METRICS };
+        return { body: families.mem ?? MEM_METRICS };
       }
-      return { body: EMPTY_METRICS };
+      if (family === 'disk') {
+        return { body: families.disk ?? EMPTY_METRICS };
+      }
+      return { body: families.net ?? EMPTY_METRICS };
     },
   };
 }
@@ -170,6 +246,32 @@ function thresholdLabels(container: HTMLElement): string[] {
   return Array.from(container.querySelectorAll('text.recharts-label')).map(
     (label) => label.textContent ?? '',
   );
+}
+
+/**
+ * The `Card` section whose own `<h2>` carries `cardTitle`. `Card` renders its
+ * title as an `<h2>` inside a `<section aria-labelledby>`, so the section is
+ * the card an operator sees and everything inside it belongs to that card.
+ */
+function cardFor(container: HTMLElement, cardTitle: string): HTMLElement {
+  const cardHeading = within(container).getByRole('heading', { level: 2, name: cardTitle });
+  const card = cardHeading.closest('section');
+  if (card === null) {
+    throw new Error(`the "${cardTitle}" card is not inside a section`);
+  }
+  return card;
+}
+
+/**
+ * The chart sub-headings inside one `Card`, in DOM order. Each `MetricChart`
+ * renders its `title` as an `<h3>` beside the resolution caption
+ * (`MetricChart.tsx`), so the `<h3>` list is what an operator sees as the
+ * chart headings of that card.
+ */
+function cardHeadings(container: HTMLElement, cardTitle: string): string[] {
+  return within(cardFor(container, cardTitle))
+    .getAllByRole('heading', { level: 3 })
+    .map((heading) => heading.textContent ?? '');
 }
 
 /* ============================================================================
@@ -229,5 +331,226 @@ describe('MetricsTab: every enabled rule draws its threshold', () => {
       expect(thresholdLabels(container)).toEqual(['CPU warning > 65%', 'CPU critical > 85%']);
     });
     expect(referenceLines(container)).toHaveLength(2);
+  });
+});
+
+/* ============================================================================
+ * MetricsTab chart headings
+ * ========================================================================== */
+
+describe('MetricsTab: every chart is titled', () => {
+  it('titles each filesystem and interface chart the way CPU and Memory are titled', async () => {
+    installStub(tabHandlers([], { disk: DISK_METRICS, net: NET_METRICS }));
+    const { container } = renderMetricsTab();
+
+    // The Disk card holds one chart per filesystem and the Network card one per
+    // interface: each carries the family heading and its series after the em
+    // dash `MetricChart`'s accessible name uses. The T1 sample is the newest
+    // point of each response, so its arrival is when the per-series headings
+    // replace the family-only ones.
+    await waitFor(() => {
+      expect(cardHeadings(container, 'Disk')).toEqual(['Disk usage — /', 'Disk usage — /data']);
+      expect(cardHeadings(container, 'Network')).toEqual(['Network usage — eth0']);
+    });
+    expect(cardHeadings(container, 'CPU')).toEqual(['CPU usage']);
+    expect(cardHeadings(container, 'Memory')).toEqual(['Memory usage']);
+  });
+
+  it('still titles an empty Disk or Network card by its family', async () => {
+    installStub(tabHandlers([]));
+    const { container } = renderMetricsTab();
+
+    await waitFor(() => {
+      expect(cardHeadings(container, 'Disk')).toEqual(['Disk usage']);
+      expect(cardHeadings(container, 'Network')).toEqual(['Network usage']);
+    });
+  });
+});
+
+/* ============================================================================
+ * The bounded row count a drawn chart is handed
+ * ========================================================================== */
+
+/** A raw 6 h window at the report interval: 720 samples 30 s apart. */
+const RAW_SAMPLES = 720;
+const SAMPLE_STEP_MS = 30_000;
+
+/** CPU idle of a 40 % busy host, and of a 95 % spike; the chart plots `100 − idle`. */
+const CPU_IDLE_BASELINE = 60;
+const CPU_IDLE_SPIKE = 5;
+
+/**
+ * Least vertical excursion, in SVG pixels, that proves the drawn spike is on
+ * the line: the stubbed 1024×512 plot maps 0–100 % over roughly 180 px, so the
+ * 40 % → 95 % spike spans about 100 px and a line that dropped it spans none.
+ */
+const SPIKE_MIN_Y_SPAN = 50;
+
+/** The instant of a sample at `index` of a series starting at `T0`. */
+function isoAt(index: number, stepMs: number = SAMPLE_STEP_MS): string {
+  return new Date(Date.parse(T0) + index * stepMs).toISOString();
+}
+
+/** One chart series of `count` samples `stepMs` apart, valued by `valueAt`. */
+function sampleSeries(
+  count: number,
+  stepMs: number,
+  valueAt: (index: number) => number,
+  key: string,
+  label = 'total',
+): MetricChartSeries {
+  const points: Array<[string, number]> = [];
+  for (let index = 0; index < count; index += 1) {
+    points.push([isoAt(index, stepMs), valueAt(index)]);
+  }
+  return { key, label, points };
+}
+
+/**
+ * A raw 6 h CPU response whose one spike sits at `spikeIndex`, so a case can
+ * tell a thinned line that kept its peak from one that dropped it.
+ */
+function cpuRawWindow(spikeIndex: number): MetricResponse {
+  const points: Array<[string, number]> = [];
+  for (let index = 0; index < RAW_SAMPLES; index += 1) {
+    points.push([isoAt(index), index === spikeIndex ? CPU_IDLE_SPIKE : CPU_IDLE_BASELINE]);
+  }
+  return {
+    resolution: 'raw',
+    series: [{ field: 'usage_idle', tag: { cpu: 'cpu-total' }, points }],
+  };
+}
+
+/**
+ * Vertices a Recharts monotone line path draws: one `M` per contiguous segment
+ * plus one `C` per further point of that segment (`connectNulls={false}` starts
+ * a new `M` wherever a series has a gap).
+ */
+function curveVertices(curve: Element): number {
+  const d = curve.getAttribute('d') ?? '';
+  return (d.match(/M/g)?.length ?? 0) + (d.match(/C/g)?.length ?? 0);
+}
+
+/** Every y coordinate in a curve's path, control points included. */
+function curveYs(curve: Element): number[] {
+  const d = curve.getAttribute('d') ?? '';
+  const ys: number[] = [];
+  for (const match of d.matchAll(/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/g)) {
+    const y = Number(match[2]);
+    if (Number.isFinite(y)) {
+      ys.push(y);
+    }
+  }
+  return ys;
+}
+
+describe('thinChartSeries', () => {
+  it('returns the same array when the rows already fit the cap', () => {
+    const series = [sampleSeries(MAX_PLOTTED_ROWS, SAMPLE_STEP_MS, () => 10, 'cpu')];
+
+    expect(thinChartSeries(series)).toBe(series);
+    expect(thinChartSeries(series, MAX_PLOTTED_ROWS + 1)).toBe(series);
+  });
+
+  it('caps a 720-sample raw window, keeping its spike, its extents and its order', () => {
+    const raw = sampleSeries(
+      RAW_SAMPLES,
+      SAMPLE_STEP_MS,
+      (index) => (index === 301 ? 99 : 10),
+      'cpu',
+    );
+
+    const thinned = thinChartSeries([raw]);
+    const points = thinned[0]?.points ?? [];
+
+    expect(points.length).toBeGreaterThan(1);
+    expect(points.length).toBeLessThanOrEqual(MAX_PLOTTED_ROWS);
+    // The spike sits inside a bucket whose other samples are dropped; min/max
+    // bucketing keeps it where dropping every Nth sample could lose it.
+    expect(points).toContainEqual([isoAt(301), 99]);
+    // The first and last sample survive, so the line spans its window, and the
+    // kept samples stay in ascending time order.
+    expect(points[0]).toEqual([isoAt(0), 10]);
+    expect(points[points.length - 1]).toEqual([isoAt(RAW_SAMPLES - 1), 10]);
+    const times = points.map((point) => Date.parse(String(point[0])));
+    expect([...times].sort((left, right) => left - right)).toEqual(times);
+    // Nothing is invented: every kept point is a point the server sent.
+    const serverTimes = new Set(raw.points.map(([timestamp]) => timestamp));
+    for (const point of points) {
+      expect(serverTimes.has(String(point[0]))).toBe(true);
+    }
+  });
+
+  it('keeps each series\' extrema on the union of their timestamps', () => {
+    // Both directions of one interface arrive at the same instants; each has a
+    // peak of its own, and both lines keep the same rows afterwards.
+    const received = sampleSeries(
+      600,
+      SAMPLE_STEP_MS,
+      (index) => (index === 100 ? 90 : 1),
+      'net-received',
+      'eth0 received',
+    );
+    const sent = sampleSeries(
+      600,
+      SAMPLE_STEP_MS,
+      (index) => (index === 300 ? 80 : 1),
+      'net-sent',
+      'eth0 sent',
+    );
+
+    const thinned = thinChartSeries([received, sent], 60);
+    const receivedPoints = thinned[0]?.points ?? [];
+    const sentPoints = thinned[1]?.points ?? [];
+
+    expect(receivedPoints.length).toBeLessThanOrEqual(60);
+    expect(sentPoints.length).toBeLessThanOrEqual(60);
+    expect(receivedPoints).toContainEqual([isoAt(100), 90]);
+    expect(sentPoints).toContainEqual([isoAt(300), 80]);
+    expect(receivedPoints.map(([timestamp]) => String(timestamp))).toEqual(
+      sentPoints.map(([timestamp]) => String(timestamp)),
+    );
+  });
+
+  it('never empties a series that held points and keeps a one-sample series', () => {
+    const long = sampleSeries(500, SAMPLE_STEP_MS, () => 5, 'cpu');
+    const single: MetricChartSeries = { key: 'mem', label: 'used', points: [[isoAt(120), 55]] };
+    const unreadable: MetricChartSeries = {
+      key: 'disk',
+      label: 'filesystem',
+      points: [['not-a-timestamp', 12]],
+    };
+
+    const thinned = thinChartSeries([long, single, unreadable], 40);
+
+    expect(thinned[0]?.points.length).toBeGreaterThan(0);
+    expect(thinned[1]?.points).toEqual([[isoAt(120), 55]]);
+    expect(thinned[2]?.points).toEqual([['not-a-timestamp', 12]]);
+  });
+});
+
+describe('MetricsTab: a wide raw window is drawn within the row cap', () => {
+  it('plots at most MAX_PLOTTED_ROWS rows for a 720-sample 6 h response and still reaches its spike', async () => {
+    installStub(tabHandlers([], { cpu: cpuRawWindow(301) }));
+    const { container } = renderMetricsTab();
+
+    await waitFor(() => {
+      expect(cardFor(container, 'CPU').querySelectorAll('path.recharts-line-curve')).toHaveLength(1);
+    });
+    const curve = cardFor(container, 'CPU').querySelector('path.recharts-line-curve');
+    if (curve === null) {
+      throw new Error('the CPU chart drew no line');
+    }
+
+    const vertices = curveVertices(curve);
+    expect(vertices).toBeGreaterThan(1);
+    expect(vertices).toBeLessThanOrEqual(MAX_PLOTTED_ROWS);
+
+    // The spike is still on the line: the percentage axis maps the 40 % → 95 %
+    // excursion over roughly a hundred pixels in the stubbed plot, while a line
+    // whose peak was dropped would be flat at 40 % and span nothing.
+    const ys = curveYs(curve);
+    expect(ys.length).toBeGreaterThan(0);
+    expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(SPIKE_MIN_Y_SPAN);
   });
 });

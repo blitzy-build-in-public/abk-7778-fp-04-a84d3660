@@ -32,7 +32,8 @@
  *
  * Styling obeys the design-layer contract (plan 0.6.5): every colour, length
  * and font value below is a `theme.ts` token, and the only literals are
- * structural keywords (`flex`, `auto`, `100%`, `0`).
+ * structural keywords and grid units (`flex`, `grid`, `repeat`, `minmax`,
+ * `auto-fill`, `1fr`, `100%`, `0`).
  */
 import { useMemo } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
@@ -108,6 +109,27 @@ const SEVERITY_TITLES: Record<AlertSeverity, string> = {
   warning: 'Warning',
 };
 
+/**
+ * Heading and badge label for each host status. Only `auth_failed` departs from
+ * the API's own word: it is an internal token with an underscore in it, and the
+ * heading and badge are what the operator reads, so it is spelled as the
+ * sentence it stands for. The other statuses are already the word the screen
+ * uses. The badge uppercases the label through its own `text-transform`, so
+ * heading and badge take the one string.
+ *
+ * Typed as a `Record<HostStatus, string>` over the union rather than an object
+ * literal, so a status the backend adds fails to compile here until it has a
+ * label instead of reaching the screen as a raw token (plan 0.14.1).
+ */
+const HOST_STATUS_LABELS: Record<HostStatus, string> = {
+  up: 'up',
+  degraded: 'degraded',
+  down: 'down',
+  pending: 'pending',
+  auth_failed: 'Auth failed',
+  disabled: 'disabled',
+};
+
 /* ============================================================================
  * Styles — theme.ts tokens only (plan 0.6.5)
  * ========================================================================== */
@@ -121,28 +143,39 @@ const ROOT_STYLE: CSSProperties = {
 };
 
 /**
- * One group of cards: a wrapping flex row, so the cards reflow on a narrow
- * viewport without a media query or a second stylesheet (plan 0.9.2). `stretch`
- * gives the cells of a line one height, which keeps the cards' shadows aligned.
+ * One group of cards: an equal-column grid whose column floor is
+ * `space[8] * 4` (256 px), so the cards reflow on a narrow viewport without a
+ * media query or a second stylesheet (plan 0.9.2) while every card in a row is
+ * the same width rather than content-driven — a wrapping flex row gave the six
+ * host cards six different widths and left the last one alone on a full-width
+ * line.
+ *
+ * `auto-fill`, not `auto-fit`, is deliberate: `auto-fit` collapses the empty
+ * tracks of a partly filled row, which would stretch the two alert cards across
+ * the whole row and let a lone card occupy a full-width line — the layout this
+ * rule exists to prevent. With `auto-fill` both groups keep the same column
+ * tracks at every width, so an alert card is as wide as a host card above it.
+ * `stretch` gives the cells of a row one height, which keeps the cards' shadows
+ * aligned.
  */
 const GROUP_STYLE: CSSProperties = {
-  display: 'flex',
-  flexWrap: 'wrap',
+  display: 'grid',
+  gridTemplateColumns: `repeat(auto-fill, minmax(calc(${space[8]} * 4), 1fr))`,
   alignItems: 'stretch',
   gap: space[3],
   minWidth: 0,
 };
 
 /**
- * Wrapper around one `Card`. A column flex box makes the card — the column's
- * cross axis — fill the cell's width, so grown cells and their cards stay the
- * same width; `minWidth: 0` lets a card shrink below its content's intrinsic
- * width inside a narrow row.
+ * Wrapper around one `Card`, one grid cell of `GROUP_STYLE`. The cell takes no
+ * width of its own: the equal `1fr` tracks decide it, so the card fills the
+ * cell by a column flex box instead — the card is the column's cross axis and
+ * stretches to the track's width and the row's height. `minWidth: 0` lets a
+ * card shrink below its content's intrinsic width inside a narrow track.
  */
 const CARD_CELL_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
-  flex: '1 1 auto',
   minWidth: 0,
 };
 
@@ -238,7 +271,7 @@ function countAlertsInState(
 
 /** Props of the internal {@link SummaryCard}. */
 interface SummaryCardProps {
-  /** Visible heading: the status word or the severity's title. */
+  /** Visible heading: a host status's label or a severity's title. */
   title: string;
   /** The count, rendered as the card's largest text. */
   count: number;
@@ -325,10 +358,10 @@ export function FleetSummaryCards({
         {HOST_STATUS_ORDER.map((status) => (
           <SummaryCard
             key={status}
-            title={status}
+            title={HOST_STATUS_LABELS[status]}
             count={counts.hostsByStatus.get(status) ?? 0}
             caption={`of ${hosts.length} hosts`}
-            badge={<StatusBadge tone={hostStatusTone(status)} label={status} />}
+            badge={<StatusBadge tone={hostStatusTone(status)} label={HOST_STATUS_LABELS[status]} />}
           />
         ))}
       </div>

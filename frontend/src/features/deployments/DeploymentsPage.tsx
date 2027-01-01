@@ -36,11 +36,15 @@
  * range → window mapping lives (plan 0.6.4 gap 2), and only `from`/`to` reach
  * the wire — this endpoint takes a window and never a `step`, `bucket` or
  * `resolution` (plan 0.4.4, 0.7.3). The hook's anchor timer is off
- * (`slideWindow: false`): the window is fixed at mount and re-anchors only when
- * the operator picks another range, so the history is re-issued only on a
- * parameter change (plan 0.4.5 puts the report surfaces per query) and this file
- * starts no timer of its own. A sliding anchor would move `from`/`to`, re-key
- * the query and return the table to its loading state every report interval.
+ * (`slideWindow: false`): the window is fixed at mount, this file starts no
+ * timer of its own, and a sliding anchor would move `from`/`to`, re-key the
+ * query and return the table to its loading state every report interval. It
+ * re-anchors only when the operator picks another range or creates a deployment
+ * from this screen — a deploy from the form or a confirmed rollback, whose row
+ * begins at the present instant — because a window that still ended at page
+ * mount would exclude the row the operator just created, leaving the history
+ * showing every deployment but that one until the page was reloaded (plan
+ * 0.7.5).
  *
  * *Every gap is stated.* A failing fleet read, a failing history read, an empty
  * fleet and an empty window each render a `StateMessage` saying which: an error
@@ -119,7 +123,7 @@ const STATUS_OPTIONS: readonly { readonly value: StatusFilter; readonly label: s
   { value: 'failed', label: 'Failed' },
 ];
 
-const HOST_FILTER_LABEL = 'Host';
+const HOST_FILTER_LABEL = 'Filter by host';
 const ALL_HOSTS_LABEL = 'All hosts';
 const STATUS_FILTER_LABEL = 'Status';
 const WINDOW_FILTER_LABEL = 'Window';
@@ -193,29 +197,53 @@ const styles = {
     minWidth: 0,
   },
   /**
-   * The three filters share one row of equal tracks and wrap onto further rows
-   * when the panel is narrow. The track floor is layout geometry rather than a
-   * spacing token, matching the alerts screen's filter grid: `min(…, 100%)`
-   * keeps a single track from overflowing a panel narrower than the floor, and
-   * `align-items: end` lines the buttons of the range picker up with the
-   * selects' boxes instead of their labels.
+   * The filter row: the Host and Status fields share the line above and the
+   * window control takes a line of its own across the panel. A wrapping flex
+   * row is what makes that hold at every width — a three-track grid gave the
+   * window cell a third of the panel at 768, far less than the five range
+   * buttons need, so they broke into ragged rows. `align-items: end` lines the
+   * buttons of the range picker up with the selects' boxes instead of their
+   * labels.
    */
   filters: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(min(12rem, 100%), 1fr))',
-    gap: space[3],
+    display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'end',
+    gap: space[3],
+    minWidth: 0,
   },
   /**
-   * The window control's cell. `TimeRangePicker` is a group of buttons rather
-   * than a labelled form control, so it is not wrapped in `Field` — a `<label>`
+   * One `Field` cell: a flex basis of three `space[8]` steps (192px), which is
+   * layout geometry taken from the spacing scale rather than a length written
+   * here. Two cells fit on one line with room for a host name at 768 and wider,
+   * and below that each cell grows to its own full-width line. `minWidth: 0`
+   * lets a cell shrink inside its line instead of widening the panel.
+   */
+  filterField: {
+    flex: `1 1 calc(${space[8]} * 3)`,
+    minWidth: 0,
+  },
+  /**
+   * The window control's cell: a full line of its own (`flex-basis: 100%`), so
+   * `TimeRangePicker`'s five buttons sit on one line with the picker's own
+   * `space[2]` gap instead of wrapping into ragged rows beside the two selects.
+   * The cell also takes the card's trailing `space[5]` padding as its own: at
+   * 768 the padded content box is 531.6px wide while the five buttons need
+   * 536.3px, and a visible vertical scrollbar narrows that box further, so
+   * without the loan the last pill would drop onto a second line. The loan
+   * moves the cell's trailing edge only — the caption and the pills stay
+   * aligned with the fields above, and the pills end inside the cell's own box
+   * whichever way they wrap. `TimeRangePicker` is a group of buttons rather than
+   * a labelled form control, so it is not wrapped in `Field` — a `<label>`
    * pointing at no control would be worse than none — and its caption is laid
    * out to match a field's label above its control.
    */
   windowField: {
+    flex: '1 1 100%',
     display: 'flex',
     flexDirection: 'column',
     gap: space[1],
+    marginInlineEnd: `-${space[5]}`,
     minWidth: 0,
   },
   windowLabel: {
@@ -265,8 +293,9 @@ export function DeploymentsPage(): ReactElement {
 
   /* ---- The history's filters, and the single query they feed ---- */
   // The window is fixed: `slideWindow: false` leaves the anchor timer off, so
-  // `from`/`to` move only when the operator chooses another range and the
-  // history read re-runs on a parameter change rather than every report
+  // `from`/`to` move only when the operator chooses another range or when this
+  // page creates a deployment row (the two handlers below re-anchor the window
+  // to the present, so the new row falls inside it) — never every report
   // interval (plan 0.4.5).
   const { range, setRange, from, to } = useMetricRange({
     initialRange: DEFAULT_HISTORY_RANGE,
@@ -313,12 +342,28 @@ export function DeploymentsPage(): ReactElement {
   const [followedId, setFollowedId] = useState<number | null>(null);
 
   /**
+   * Moves the fixed window's anchor to the present without changing the range
+   * the operator chose. `useMetricRange`'s setter re-reads `Date.now()` even
+   * when it is handed the range already selected, so `from`/`to` advance to
+   * now: the filter object and with it the query key change once, the history
+   * is read again over a window that covers the row this page just created,
+   * and the window holds still again until the next range choice or created row
+   * (plan 0.7.5). `slideWindow` stays off, so no timer is started here.
+   */
+  const reanchorHistoryWindow = (): void => {
+    setRange(range);
+  };
+
+  /**
    * `DeployForm` reports the deployment it started. Only the id is kept: the
    * row, its status and its output are `DeploymentProgress`'s to read from the
-   * query, and the form already announced the start in its own toast.
+   * query, and the form already announced the start in its own toast. The row
+   * begins at the present instant, which the mount-time window's `to` predates,
+   * so the window is re-anchored to bring it into the history.
    */
   const handleDeployStarted = (accepted: DeploymentAccepted): void => {
     setFollowedId(accepted.deployment_id);
+    reanchorHistoryWindow();
   };
 
   const handleHostChange = (event: ChangeEvent<HTMLSelectElement>): void => {
@@ -390,29 +435,33 @@ export function DeploymentsPage(): ReactElement {
       <Card title={HISTORY_CARD_TITLE}>
         <div style={styles.historyBody}>
           <div role="group" aria-label={FILTERS_GROUP_LABEL} style={styles.filters}>
-            <Field
-              label={HOST_FILTER_LABEL}
-              hint={hostsFailed ? HOSTS_UNAVAILABLE_HINT : undefined}
-            >
-              <Select value={activeHostFilter} onChange={handleHostChange}>
-                <option value={ANY_OPTION_VALUE}>{ALL_HOSTS_LABEL}</option>
-                {hosts.map((host) => (
-                  <option key={host.id} value={host.id}>
-                    {host.name}
-                  </option>
-                ))}
-              </Select>
-            </Field>
+            <div style={styles.filterField}>
+              <Field
+                label={HOST_FILTER_LABEL}
+                hint={hostsFailed ? HOSTS_UNAVAILABLE_HINT : undefined}
+              >
+                <Select value={activeHostFilter} onChange={handleHostChange}>
+                  <option value={ANY_OPTION_VALUE}>{ALL_HOSTS_LABEL}</option>
+                  {hosts.map((host) => (
+                    <option key={host.id} value={host.id}>
+                      {host.name}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            </div>
 
-            <Field label={STATUS_FILTER_LABEL}>
-              <Select value={statusFilter} onChange={handleStatusChange}>
-                {STATUS_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </Select>
-            </Field>
+            <div style={styles.filterField}>
+              <Field label={STATUS_FILTER_LABEL}>
+                <Select value={statusFilter} onChange={handleStatusChange}>
+                  {STATUS_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            </div>
 
             <div style={styles.windowField}>
               {/*
@@ -449,9 +498,11 @@ export function DeploymentsPage(): ReactElement {
               onRolledBack={(result) => {
                 // The table announced the rollback with its own toast and the
                 // mutation invalidated the history, so the page only points the
-                // output panel at the row it created — no manual refetch and no
-                // patched list (plan 0.14.1).
+                // output panel at the row it created — no `refetch()` call and
+                // no patched list (plan 0.14.1). The rollback row begins now, so
+                // the window is re-anchored to cover it.
                 setFollowedId(result.deployment_id);
+                reanchorHistoryWindow();
               }}
             />
           )}

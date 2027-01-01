@@ -89,6 +89,7 @@ import type {
   LogSourceUpdateRequest,
   MetricFamily,
   MetricResponse,
+  MetricSeries,
   ProbeResponse,
   RollbackRequest,
   RollbackResponse,
@@ -98,6 +99,7 @@ import type {
   ServiceHealthResponse,
   ServiceQueryParams,
   ServiceWithStatus,
+  SeriesPoint,
   SlaReportResponse,
   TerminalSession,
   TopologySnapshot,
@@ -186,6 +188,23 @@ export interface HostMetricParams {
   from: string;
   to: string;
   rangeKey: string;
+}
+
+/**
+ * Options of {@link hostMetricsQueryOptions}. `incrementalPolls` defaults to
+ * `false`, which keeps the plain full-window poll every caller had before
+ * (the fleet overview's sparkline fan-out spreads these options straight into
+ * `useQueries`).
+ */
+export interface HostMetricsPollOptions {
+  /**
+   * Poll only the trailing slice of a raw window and merge it into the
+   * response already cached for the window, instead of re-reading the whole
+   * window every report interval. The cadence stays 30 s either way; only the
+   * bytes each poll reads change. A first read, a rolled-up window (5m or 1h)
+   * and a cache older than the tail span still read the full window.
+   */
+  incrementalPolls?: boolean;
 }
 
 /**
@@ -329,6 +348,14 @@ const FLEET_FALLBACK_POLL_MS = 15_000;
 const HOST_DETAIL_POLL_MS = 15_000;
 /** Charts: one report interval, so data is at most 30 s old (plan 0.4.5). */
 const CHART_POLL_MS = 30_000;
+/**
+ * How much of a raw chart window an incremental poll re-reads: three report
+ * intervals. The poll runs once per interval, so a delayed poll, or one skipped
+ * while the tab was busy, is still inside the tail and the window stays
+ * gapless; a longer gap (a hidden tab, a poll that failed twice) falls back to
+ * a full-window read, which heals whatever the tail did not cover.
+ */
+const RAW_TAIL_POLL_SPAN_MS = 3 * CHART_POLL_MS;
 /**
  * Container list: 15 s while the read is live, plus immediate invalidation
  * after an action (plan 0.4.5). A read that has settled in a visible failure is
@@ -485,6 +512,105 @@ export function useHost(
   });
 }
 
+/** Path of one host's chart-series read for a window; only `family`, `from` and `to` reach the wire. */
+function hostMetricsPath(hostId: string, family: MetricFamily, from: string, to: string): string {
+  return `/hosts/${seg(hostId)}/metrics${toQueryString({ family, from, to })}`;
+}
+
+/**
+ * The identity of one series inside a metrics response: its field together
+ * with its tag map. The server groups records by the field and the family's
+ * tag columns (plan 0.7.3), so two series are the same series only when both
+ * agree — `cpu` carries several fields under one tag tuple and `disk` carries
+ * one field per filesystem. Tag keys are sorted, so two maps that differ only
+ * in insertion order are still one identity.
+ */
+function seriesIdentity(entry: MetricSeries): string {
+  const tags = Object.entries(entry.tag).sort(([left], [right]) =>
+    left < right ? -1 : left > right ? 1 : 0,
+  );
+  return JSON.stringify([entry.field, tags]);
+}
+
+/**
+ * Merges a trailing raw read into the response cached for the chart's window.
+ *
+ * Invariants:
+ * - Series are matched by identity — field plus tag map — so one filesystem's
+ *   `used_percent` never absorbs another's, and a series only the tail carries
+ *   is kept in its own right, after the series the window already had.
+ * - Points are keyed by their instant: a timestamp present in both reads keeps
+ *   the tail's value, because the tail is the later read of that instant. A
+ *   point whose timestamp cannot be read cannot be placed in the window and is
+ *   dropped.
+ * - Only points inside `[from, to]` survive, so a window that has slid forward
+ *   loses its left edge rather than growing without bound, and the points come
+ *   back in ascending time order, the order the server sends them in.
+ * - A series left with no point in the window is dropped, which is what the
+ *   server answers once a filesystem or an interface has not reported inside
+ *   the window at all: keeping it would add a row of em dashes to the disk
+ *   breakdown for a mount no window sample mentions.
+ * - The merged response keeps `previous.resolution`: the tail's echo describes
+ *   the narrow tail window, not the chart's window, and the resolution caption
+ *   beside the chart must not change because a poll happened.
+ */
+export function mergeMetricWindows(
+  previous: MetricResponse,
+  tail: MetricResponse,
+  from: string,
+  to: string,
+): MetricResponse {
+  const fromMs = Date.parse(from);
+  const toMs = Date.parse(to);
+  const inWindow = (ms: number): boolean =>
+    Number.isFinite(ms) &&
+    (!Number.isFinite(fromMs) || ms >= fromMs) &&
+    (!Number.isFinite(toMs) || ms <= toMs);
+
+  interface MergedSeries {
+    readonly field: string;
+    readonly tag: Record<string, string>;
+    readonly points: Map<number, SeriesPoint>;
+  }
+
+  const merged = new Map<string, MergedSeries>();
+  // `previous` first, `tail` second: a later write for the same instant is the
+  // tail's, which is what makes the tail win a shared timestamp.
+  for (const response of [previous, tail]) {
+    for (const entry of response.series) {
+      const identity = seriesIdentity(entry);
+      let target = merged.get(identity);
+      if (target === undefined) {
+        target = { field: entry.field, tag: entry.tag, points: new Map<number, SeriesPoint>() };
+        merged.set(identity, target);
+      }
+      for (const point of entry.points) {
+        const ms = Date.parse(point[0]);
+        if (inWindow(ms)) {
+          target.points.set(ms, point);
+        }
+      }
+    }
+  }
+
+  const series = [...merged.values()].flatMap((entry) => {
+    if (entry.points.size === 0) {
+      return [];
+    }
+    return [
+      {
+        field: entry.field,
+        tag: entry.tag,
+        points: [...entry.points.entries()]
+          .sort((left, right) => left[0] - right[0])
+          .map(([, point]) => point),
+      },
+    ];
+  });
+
+  return { resolution: previous.resolution, series };
+}
+
 /**
  * The one definition of a host's chart-series read
  * (`GET /api/v1/hosts/{id}/metrics`): key, path encoding, fetcher and cadence
@@ -497,20 +623,80 @@ export function useHost(
  * Only `family`, `from` and `to` reach the wire: the server picks the
  * resolution from the window (raw <= 6h, 5m <= 30d, 1h beyond, plan 0.4.4), so
  * no `step`, `bucket` or `resolution` parameter may ever be sent from here. The
- * 30 s interval is one report interval (plan 0.4.5, N5).
+ * 30 s interval is one report interval (plan 0.4.5, N5) and is never lengthened
+ * to save bytes: chart data stays at most one report interval old whatever the
+ * selected range is.
+ *
+ * With `options.incrementalPolls` a raw window keeps that 30 s cadence but
+ * stops re-reading itself: a 6 h raw chart holds 720 samples per series, and
+ * polling all of them every report interval is some 200 KiB per poll for the
+ * 720 samples the previous poll already returned. The poll therefore re-reads
+ * only the trailing `RAW_TAIL_POLL_SPAN_MS` of the window and merges it into
+ * the cached response (`mergeMetricWindows`). The tail read happens only when
+ * there is a cached response, the server answered that response at `raw`, and
+ * it was updated within the tail span — a first read, a rolled-up window, a
+ * tab that went hidden or a poll that failed beyond the span reads the full
+ * window instead, which heals any hole the tail did not cover.
  */
-export function hostMetricsQueryOptions(hostId: string, params: HostMetricParams) {
+export function hostMetricsQueryOptions(
+  hostId: string,
+  params: HostMetricParams,
+  options?: HostMetricsPollOptions,
+) {
+  const queryKey = queryKeys.hostMetrics(hostId, params.family, params.rangeKey);
   return {
-    queryKey: queryKeys.hostMetrics(hostId, params.family, params.rangeKey),
-    queryFn: ({ signal }: { signal: AbortSignal }): Promise<MetricResponse> =>
-      request<MetricResponse>(
-        `/hosts/${seg(hostId)}/metrics${toQueryString({
-          family: params.family,
-          from: params.from,
-          to: params.to,
-        })}`,
+    queryKey,
+    queryFn: async ({
+      signal,
+      client,
+      queryKey: contextKey,
+    }: {
+      signal: AbortSignal;
+      client: QueryClient;
+      queryKey: readonly unknown[];
+    }): Promise<MetricResponse> => {
+      const fullWindow = (): Promise<MetricResponse> =>
+        request<MetricResponse>(hostMetricsPath(hostId, params.family, params.from, params.to), {
+          signal,
+        });
+      if (options?.incrementalPolls !== true) {
+        return fullWindow();
+      }
+
+      const previous = client.getQueryData<MetricResponse>(contextKey);
+      const updatedAt = client.getQueryState(contextKey)?.dataUpdatedAt ?? 0;
+      const toMs = Date.parse(params.to);
+      if (
+        previous === undefined ||
+        previous.resolution !== 'raw' ||
+        updatedAt === 0 ||
+        !Number.isFinite(toMs) ||
+        Date.now() - updatedAt > RAW_TAIL_POLL_SPAN_MS
+      ) {
+        return fullWindow();
+      }
+
+      // The tail never reaches back past the chart's own window, so a window
+      // shorter than the span still asks for exactly what it shows.
+      const fromMs = Date.parse(params.from);
+      const spanStartMs = toMs - RAW_TAIL_POLL_SPAN_MS;
+      const tailFromMs = Number.isFinite(fromMs) ? Math.max(fromMs, spanStartMs) : spanStartMs;
+      if (tailFromMs >= toMs) {
+        return fullWindow();
+      }
+
+      const tail = await request<MetricResponse>(
+        hostMetricsPath(hostId, params.family, new Date(tailFromMs).toISOString(), params.to),
         { signal },
-      ),
+      );
+      // A tail the server did not answer from the raw bucket describes a
+      // different resolution than the cached window, and merging the two would
+      // mix 5-minute means into raw samples: re-read the window instead.
+      if (tail.resolution !== previous.resolution) {
+        return fullWindow();
+      }
+      return mergeMetricWindows(previous, tail, params.from, params.to);
+    },
     refetchInterval: CHART_POLL_MS,
   };
 }
@@ -520,6 +706,12 @@ export function hostMetricsQueryOptions(hostId: string, params: HostMetricParams
  * spread from `hostMetricsQueryOptions` — the one definition of that read, which
  * the fleet overview's trend fan-out shares — so the key, path encoding, wire
  * parameters and the 30 s poll are shared rather than copied.
+ *
+ * The poll is incremental (`incrementalPolls`): every host-detail chart surface
+ * through this hook reads a raw window at most of 6 h, so the 30 s poll re-reads
+ * only the trailing tail of the window and merges it into the cached response
+ * instead of re-fetching the whole window. The cadence and the freshness bound
+ * are unchanged: data is still at most one report interval old (plan 0.4.5, N5).
  *
  * `keepPreviousData` keeps the current chart on screen while a newly chosen
  * range loads — a chart that blanks reads as an outage while a table of another
@@ -535,7 +727,7 @@ export function useHostMetrics(
   options?: QueryOptions,
 ): UseQueryResult<MetricResponse, ApiRequestError> {
   return useQuery<MetricResponse, ApiRequestError>({
-    ...hostMetricsQueryOptions(hostId, params),
+    ...hostMetricsQueryOptions(hostId, params, { incrementalPolls: true }),
     enabled: isReadEnabled(hostId, options),
     placeholderData: keepPreviousData,
   });

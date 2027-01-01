@@ -41,6 +41,8 @@ from app.schemas import hosts
 from app.schemas.common import AppError
 from app.schemas.hosts import (
     AgentTokenResponse,
+    ConfigSyncRejection,
+    ConfigSyncStatus,
     HostCreate,
     HostCreated,
     HostDetail,
@@ -116,6 +118,21 @@ def _log_source_row(**overrides: object) -> dict[str, object]:
         "path": "/var/log/nginx/error.log",
         "allowed_root": "/var/log",
         "enabled": True,
+        "rejection_reason": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def _config_sync_rejection(**overrides: object) -> dict[str, object]:
+    """One refused entry of a ``config.sync`` push, as the agent reported it."""
+    row: dict[str, object] = {
+        "list": "log_sources",
+        "index": 2,
+        "id": "7",
+        "reason": (
+            'log_sources[2].path "/etc/passwd" is outside the locally granted roots [/var/log]'
+        ),
     }
     row.update(overrides)
     return row
@@ -776,7 +793,6 @@ def test_a_log_source_may_be_configured_disabled_and_at_the_name_bound() -> None
     ("path", "allowed_root", "normalised"),
     [
         pytest.param("/var/log/app.log", "/var/log", "/var/log/app.log", id="inside-the-root"),
-        pytest.param("/var/log", "/var/log", "/var/log", id="the-root-itself"),
         pytest.param(
             "/var/log/../log/app.log",
             "/var/log",
@@ -829,6 +845,7 @@ def test_a_log_source_requires_an_absolute_path(path: str) -> None:
         pytest.param("/var", "/var/log", id="the-parent-of-the-root"),
         pytest.param("/var/log/app.log", "/var/log/nginx", id="a-deeper-root"),
         pytest.param("/var/log/../../etc/passwd", "/var/log", id="dot-dot-out-of-the-root"),
+        pytest.param("/var/log", "/var/log", id="the-root-itself"),
     ],
 )
 def test_a_log_source_refuses_a_path_outside_its_allowed_root(path: str, allowed_root: str) -> None:
@@ -1469,6 +1486,8 @@ _MODEL_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
     (HostRead, _host_payload()),
     (HostResponse, {"host": _host_payload()}),
     (HostLatestMetrics, {"cpu_percent": 1.5}),
+    (ConfigSyncRejection, _config_sync_rejection()),
+    (ConfigSyncStatus, {"status": "applied", "at": NOW, "rejected": [], "error": None}),
     (HostDetail, {"host": _host_payload()}),
     (HostCreated, {"host": _host_payload(), "agent_token": "one-time-agent-token"}),
     (AgentTokenResponse, {"agent_token": "rotated-agent-token"}),
@@ -1490,10 +1509,14 @@ def test_every_model_the_module_exports_is_covered_by_this_suite() -> None:
     exported_models = {name for name in hosts.__all__ if isinstance(getattr(hosts, name), type)}
 
     assert exported_models == {model.__name__ for model, _ in _MODEL_PAYLOADS}
-    assert set(hosts.__all__) == exported_models | {"HostStatus", "ServiceCheckKind"}
+    assert set(hosts.__all__) == exported_models | {
+        "ConfigSyncState",
+        "HostStatus",
+        "ServiceCheckKind",
+    }
 
 
-def test_the_two_literal_vocabularies_are_the_closed_sets_the_tables_fix() -> None:
+def test_the_literal_vocabularies_are_the_closed_sets_the_tables_fix() -> None:
     assert get_args(hosts.HostStatus) == (
         "pending",
         "up",
@@ -1503,6 +1526,7 @@ def test_the_two_literal_vocabularies_are_the_closed_sets_the_tables_fix() -> No
         "disabled",
     )
     assert get_args(hosts.ServiceCheckKind) == ("tcp", "http", "process")
+    assert get_args(hosts.ConfigSyncState) == ("applied", "partial", "failed")
 
 
 @pytest.mark.parametrize(

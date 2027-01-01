@@ -1,19 +1,18 @@
 """Unit tests for the in-process token bucket limiter in ``app.security.ratelimit``.
 
-Three contracts are pinned here. The six ``(limit, window)`` tuples and the 10,000-bucket
-cap are the numbers the API publishes (plan 0.7.3), so they are asserted literally. A
-refused call must surface as an ``AppError`` with ``ErrorCode.rate_limited``, status
-``429``, a whole-second ``retry_after`` of at least one, and a message that names the
-limit but never the key. And eviction — the work the unauthenticated, per-IP login route
-exposes to a spray of distinct keys — must bound the table to the cap, drop a batch of a
-tenth of it per crossing in one pass, prefer refilled buckets as victims, and never evict
-the key being checked.
+Three contracts are pinned here. The seven ``(limit, window)`` tuples and the 10,000-bucket
+cap are the numbers the API publishes, so they are asserted literally. A refused call must
+surface as an ``AppError`` with ``ErrorCode.rate_limited``, status ``429``, a whole-second
+``retry_after`` of at least one, and a message that names the limit but never the key. And
+eviction — the work the unauthenticated, per-IP login route exposes to a spray of distinct
+keys — must bound the table to the cap, drop a batch of a tenth of it per crossing in one
+pass, prefer refilled buckets as victims, and never evict the key being checked.
 
 Around those three: the allowance boundary is exercised at both ends (one token and a
 hundred), a refusal is shown to stay a refusal on later calls, time spent away is shown to
 bank no more than the ceiling, a window change is shown not to refund spent tokens, the
 published 10,000-bucket cap is crossed the way a spray of unknown keys crosses it, and the
-two ten-per-minute limits are shown to be separate declarations.
+limits that publish the same numbers are shown to be separate declarations.
 
 Every test drives an injected clock instead of sleeping, so no assertion waits on wall
 time.
@@ -43,6 +42,7 @@ from app.security.ratelimit import (
     REPORTS_PER_HOST,
     SEARCH_PER_USER,
     TERMINAL_SESSIONS_PER_USER,
+    TICKETS_PER_USER,
     Limiter,
     reset_limiter,
 )
@@ -59,6 +59,7 @@ PUBLISHED_LIMITS = [
         id="terminal-sessions-per-user",
     ),
     pytest.param(SEARCH_PER_USER, (60, timedelta(minutes=1)), id="search-per-user"),
+    pytest.param(TICKETS_PER_USER, (60, timedelta(minutes=1)), id="tickets-per-user"),
 ]
 
 
@@ -109,6 +110,13 @@ def test_the_two_ten_per_minute_limits_are_separate_declarations() -> None:
     # two bindings, neither an alias of the other, so retuning one cannot move the other.
     assert REPORTS_PER_HOST[0] == TERMINAL_SESSIONS_PER_USER[0] == 10
     assert REPORTS_PER_HOST is not TERMINAL_SESSIONS_PER_USER
+
+
+def test_the_sixty_per_minute_user_limits_are_separate_declarations() -> None:
+    # Log search and ticket minting publish the same number and window today. They are two
+    # bindings, neither an alias of the other, so retuning one cannot move the other.
+    assert TICKETS_PER_USER == SEARCH_PER_USER == (60, timedelta(minutes=1))
+    assert TICKETS_PER_USER is not SEARCH_PER_USER
 
 
 @pytest.mark.parametrize(("published", "expected"), PUBLISHED_LIMITS)

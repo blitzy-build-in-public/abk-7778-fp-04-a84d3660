@@ -18,8 +18,10 @@ key and turns the :class:`~app.schemas.common.AppError` raised here into a
 :meth:`Limiter.retry_after_seconds`.
 
 The ``(limit, window)`` tuples below are the limits published by the API
-contract and are consumed by name from ``app/api/deps.py``; the numbers are
-product behaviour, not tuning knobs.
+contract and are consumed by name from the API layer: the six limits the
+architecture names from ``app/api/deps.py``, and the stream-ticket mint limit
+from ``app/api/routes_system.py``. The numbers are product behaviour, not
+tuning knobs.
 """
 
 from __future__ import annotations
@@ -41,13 +43,14 @@ __all__ = [
     "REPORTS_PER_HOST",
     "SEARCH_PER_USER",
     "TERMINAL_SESSIONS_PER_USER",
+    "TICKETS_PER_USER",
     "Limiter",
     "limiter",
     "reset_limiter",
 ]
 
 # Published limits, each as ``(limit, window)``. Login is keyed on the client
-# IP because the caller is unauthenticated; the other five are keyed on an
+# IP because the caller is unauthenticated; the other six are keyed on an
 # authenticated principal.
 LOGIN_PER_IP: tuple[int, timedelta] = (5, timedelta(minutes=1))
 # A host reports twice a minute at the default 30s interval, so this ceiling
@@ -60,6 +63,14 @@ HOST_ACTIONS_PER_USER: tuple[int, timedelta] = (30, timedelta(minutes=1))
 # separate limit enforced where sessions are opened, not a request rate.
 TERMINAL_SESSIONS_PER_USER: tuple[int, timedelta] = (10, timedelta(minutes=1))
 SEARCH_PER_USER: tuple[int, timedelta] = (60, timedelta(minutes=1))
+# The browser socket's ticket is minted by an authenticated call, so this limit
+# is keyed on the user like the other authenticated ones. Sixty a minute leaves
+# room for the reconnects a dashboard makes while it follows a host or an
+# operator works in a terminal, and bounds how fast one principal can turn the
+# ticket table over: the table holds at most 10,000 entries and evicts the
+# soonest-to-expire when it is full, so an unmetered mint loop could evict
+# every other user's pending ticket and deny their socket connects.
+TICKETS_PER_USER: tuple[int, timedelta] = (60, timedelta(minutes=1))
 
 # The live key set is the authenticated principals plus the client IPs that
 # reached login: a few hundred for the 200-host, handful-of-operators fleet

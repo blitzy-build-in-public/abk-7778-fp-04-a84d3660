@@ -124,7 +124,7 @@ authenticated `GET /api/v1/system/health`, and so is the connected-channel count
 ### Rate limits
 
 Limits are enforced by an in-process token bucket keyed on the authenticated principal,
-and a rejection answers `429` with `Retry-After`. The six published limits are fixed in
+and a rejection answers `429` with `Retry-After`. The seven published limits are fixed in
 `backend/app/security/ratelimit.py`:
 
 | Limit | Principal | Budget |
@@ -135,6 +135,7 @@ and a rejection answers `429` with `Retry-After`. The six published limits are f
 | Host actions | Authenticated user | 30 per minute |
 | Terminal session creation | Authenticated user | 10 per minute |
 | Log search | Authenticated user | 60 per minute |
+| Stream ticket minting | Authenticated user | 60 per minute |
 
 ## Dashboard endpoint reference
 
@@ -155,7 +156,7 @@ the terminal session.
 | `PATCH /api/v1/users/{id}` | Change role, active flag or password | `{role?, is_active?, password?}` | `{user}` | admin |
 | `GET /api/v1/hosts` | Fleet list with status, last report age, open alert count | `?label=&status=` | `[{id, name, status, last_report_at, report_interval_seconds, clock_offset_ms, agent_version, token_last_four, token_created_at, token_revoked_at, open_alerts, labels}]` | viewer+ |
 | `POST /api/v1/hosts` | Create a host and return its one-time agent token | `{name, labels}` | `{host, agent_token}` | admin |
-| `GET /api/v1/hosts/{id}` | Host detail summary | — | `{host, counts, latest_metrics}` | viewer+ |
+| `GET /api/v1/hosts/{id}` | Host detail summary | — | `{host, counts, latest_metrics, config_sync}` | viewer+ |
 | `PATCH /api/v1/hosts/{id}` | Rename, relabel or disable | `{name?, labels?, disabled?}` | `{host}` | admin |
 | `DELETE /api/v1/hosts/{id}` | Remove the host and cascade its configuration | — | `204` | admin |
 | `POST /api/v1/hosts/{id}/token` | Rotate the agent token | — | `{agent_token}` | admin |
@@ -167,9 +168,9 @@ the terminal session.
 | `POST /api/v1/hosts/{id}/terminal/sessions` | Open a shell session — at most two concurrent per host, a third refused `409 conflict` — and mint the ticket its socket presents | `{cols, rows}` | `201` `{session_id, ws_url, ticket, expires_at}` | operator+ |
 | `WS /api/v1/terminals/{session_id}` | Terminal transport; ticket from the session-creation call, bound to that session | `?ticket=` then `{type:"input"\|"resize"\|"pause"\|"resume"\|"close"}` | `{type:"data"\|"exit"\|"closed", …}` | session owner |
 | `GET /api/v1/logs` | Search stored lines, ordered `ts DESC, id DESC`; `cursor` is the opaque `(ts, id)` of the previous page's last row | `?host_id=&source_id=&q=&level=&from=&to=&limit=&cursor=` | `{items: [{id, ts, host_id, source, level, message}], next_cursor}` | viewer+ |
-| `GET /api/v1/hosts/{id}/log-sources` | List configured log sources | — | `[{id, name, path, allowed_root, enabled, last_seen_size}]` | viewer+ |
-| `POST /api/v1/hosts/{id}/log-sources` | Add a log source (pushed to the agent) | `{name, path, allowed_root}` | `{source}` | admin |
-| `PATCH /api/v1/hosts/{id}/log-sources/{sid}` | Enable, disable or repath a source | `{enabled?, path?}` | `{source}` | admin |
+| `GET /api/v1/hosts/{id}/log-sources` | List configured log sources | — | `[{id, name, path, allowed_root, enabled, last_seen_size, rejection_reason}]` | viewer+ |
+| `POST /api/v1/hosts/{id}/log-sources` | Add a log source (pushed to the agent); the answer's `{source}` carries `rejection_reason` from the push | `{name, path, allowed_root}` | `{source}` — includes `rejection_reason` | admin |
+| `PATCH /api/v1/hosts/{id}/log-sources/{sid}` | Enable, disable or repath a source; the answer's `{source}` carries `rejection_reason` from the push | `{enabled?, path?}` | `{source}` — includes `rejection_reason` | admin |
 | `POST /api/v1/hosts/{id}/log-sources/{sid}/read` | Operator-initiated backfill of one enabled source through the host's agent — `logs.read`, additive to plan 0.7.3's table (§0.4.3, §0.7.5); one `host_actions` `logs.read` row | `{from_offset?, limit_lines?}` — a body may be omitted | `{source_id, lines: [{seq, ts, level, message}], count, dropped}` | operator+ |
 | `GET /api/v1/hosts/{id}/service-checks` | List administrator-defined health checks | — | `[{id, kind, target, port, path, interval_seconds}]` | viewer+ |
 | `POST /api/v1/hosts/{id}/service-checks` | Add a check (pushed to the agent) | `{kind, target, port?, path?, interval_seconds}` | `{check}` | admin |
@@ -188,8 +189,8 @@ the terminal session.
 | `GET /api/v1/services` | Discovered services | `?host_id=&signature=` | `[{service, status, last_check}]` | viewer+ |
 | `GET /api/v1/services/{id}/health` | A service's health-transition history, oldest first, one bounded page | `?from=&to=&limit=` | `{events: []}` | viewer+ |
 | `GET /api/v1/topology` | Topology snapshot | `?include_external=` | `{nodes: [], links: [], generated_at, stale}` | viewer+ |
-| `GET /api/v1/hosts/{id}/deployment-targets` | Deployment targets | — | `[{id, repo_path, remote, branch, service_kind, service_name, compose_file}]` | viewer+ |
-| `POST /api/v1/hosts/{id}/deployment-targets` | Add a deployment target | target fields (`repo_path`, `remote`, `branch`, `service_kind`, `service_name`, `compose_file?`) | `{target}` | admin |
+| `GET /api/v1/hosts/{id}/deployment-targets` | Deployment targets | — | `[{id, repo_path, remote, branch, service_kind, service_name, compose_file, rejection_reason}]` | viewer+ |
+| `POST /api/v1/hosts/{id}/deployment-targets` | Add a deployment target (pushed to the agent); the answer's `{target}` carries `rejection_reason` from the push | target fields (`repo_path`, `remote`, `branch`, `service_kind`, `service_name`, `compose_file?`) | `{target}` — includes `rejection_reason` | admin |
 | `POST /api/v1/deployments` | Deploy a target | `{host_id, target_id, ref?, request_id}` | `{deployment_id, status}` | operator+ |
 | `GET /api/v1/deployments` | Deployment history | `?host_id=&status=&from=&to=` | `[{deployment}]` | viewer+ |
 | `WS /api/v1/deployments/{id}/stream` | Deployment progress output | — | `{type:"output"\|"status", …}` | operator+ |
@@ -259,10 +260,24 @@ the list, the filter and the host scope selector read one value.
 `service-checks` lists at most 200 each: all three are flat arrays with no pagination, so
 the ceilings bound what one request reads.
 
-`GET /api/v1/hosts/{id}` answers `{host, counts, latest_metrics}`:
+`GET /api/v1/hosts/{id}` answers `{host, counts, latest_metrics, config_sync}`:
 `counts` is `{open_alerts, services, deployments, log_sources}` and `latest_metrics` is
 `{collected_at, cpu_percent, mem_percent, disk_percent, net_recv_bps, net_sent_bps}`, each
 metric `number | null` before the first report.
+
+`config_sync` is the outcome of the host's last `config.sync` push as its agent answered
+it — `{status, at, rejected, error}`, additive to plan 0.7.3's `{host, counts,
+latest_metrics}` — and `null` before any push outcome was recorded in this backend
+process. `status` is `applied` when the agent admitted every pushed entry, `partial`
+when it admitted the push and refused at least one entry (`rejected` then lists each
+refusal as `{list, index, id, reason}`: `list` one of `log_sources`,
+`deployment_targets` or `service_checks`, `index` the entry's position in the pushed
+list, `id` the entry's own id as the push named it, and `reason` the agent's refusal
+text), and `failed` when the push got no accepted answer (`error` then carries its
+bounded line). `at` is a `UtcDatetime`. The agent anchors every pushed path to what its
+local `agent.yaml` grants and refuses only the entries outside those grants, so a
+refusal that is not the whole push stays visible here and on the refused rows' own
+`rejection_reason`.
 
 `POST /api/v1/hosts` answers `{host, agent_token}` and `POST /api/v1/hosts/{id}/token`
 answers `{agent_token}`. The token is 32 random bytes and is returned exactly once: the
@@ -436,10 +451,15 @@ the message text rather than the serialized body exactly, since JSON escaping ca
 a pathological line.
 
 A log source (`GET /api/v1/hosts/{id}/log-sources`, `{source}` on the two write
-endpoints) is `{id, name, path, allowed_root, enabled, last_seen_size}`: `allowed_root` is
-the `log_sources.allowed_root` column the agent re-checks before opening `path`;
-`last_seen_size` is the size the agent last reported, `null` before it has. A source's
-`id` is the integer `log_sources.id` the agent sends as a log batch's `source_id`.
+endpoints) is `{id, name, path, allowed_root, enabled, last_seen_size, rejection_reason}`:
+`allowed_root` is the `log_sources.allowed_root` column the agent re-checks before opening
+`path`; `last_seen_size` is the size the agent last reported, `null` before it has. A
+source's `id` is the integer `log_sources.id` the agent sends as a log batch's `source_id`.
+`rejection_reason` is the agent's refusal text when the host's last `config.sync` push
+refused this source — its path lies outside the roots the host's local `agent.yaml`
+grants — and `null` when the agent refused nothing. A refused source and one simply not
+read yet both carry `last_seen_size: null`, so `rejection_reason` is what tells them
+apart; a later push the agent accepts clears it.
 
 An administrator-defined check (`GET /api/v1/hosts/{id}/service-checks`, `{check}` on the
 write endpoints) is `{id, kind, target, port, path, interval_seconds}` with `kind` one of
@@ -657,12 +677,13 @@ A deployment target (`GET /api/v1/hosts/{id}/deployment-targets`, `{target}`) is
 | Field | Type | Notes |
 |---|---|---|
 | `id` | integer | `deployment_targets.id` |
-| `repo_path` | string | Absolute, normalised path of the checkout on the host (no `..` segment, no NUL byte). Only this shape is validated at save time; the agent's deploy runner checks that the checkout exists on the host before any `git` invocation, because the control plane never operates on a host (the column is `deployment_targets.repo_path` in `backend/app/db/models.py`; the agent re-checks the target in `agent/internal/channel/deploy.go`) |
+| `repo_path` | string | Absolute, normalised path of the checkout on the host (no `..` segment, no NUL byte). Only this shape is validated at save time; the agent anchors it on `config.sync` to the deployment paths its local `agent.yaml` grants — a target outside them is refused and marked by `rejection_reason` — and its deploy runner checks that the checkout exists on the host before any `git` invocation, because the control plane never operates on a host (the column is `deployment_targets.repo_path` in `backend/app/db/models.py`; the agent re-checks the target in `agent/internal/channel/deploy.go`) |
 | `remote` | string | Git remote name the agent fetches |
 | `branch` | string | Branch the target tracks |
 | `service_kind` | `systemd` \| `compose` | Which restart argv the agent uses |
 | `service_name` | string | Unit name or compose service name |
 | `compose_file` | string \| null | `deployment_targets.compose_file`; the file the compose restart argv names — see [Member provenance](#member-provenance) |
+| `rejection_reason` | string \| null | The agent's refusal text when the host's last `config.sync` push refused this target — its `repo_path` or `compose_file` lies outside the deployable paths the host's local `agent.yaml` `deployment_targets` grant — and `null` when the agent refused nothing; a later push the agent accepts clears it — see [Member provenance](#member-provenance) |
 
 A deployment row (`GET /api/v1/deployments`, `{deployment}`) is `Deployment`:
 `{id, host_id, target_id, requested_by, kind, from_sha, to_sha, status, started_at,
@@ -875,7 +896,10 @@ stated below (`IncidentRead.host_name` with its computed `host` mirror).
 | 25 | `HostSummary.token_revoked_at` | `UtcDatetime \| null` | `app.schemas.hosts.HostRead` · TS `HostSummary` | `host_tokens.revoked_at` (`backend/app/db/models.py`). The instant the host's token was revoked, `null` while it is live — creation and rotation both leave it `null` (`backend/app/api/routes_hosts.py`) — so the Settings screen can show the token's "revoked" value (`frontend/src/features/settings/HostTokensPanel.tsx`); `null` when the host has no `host_tokens` row or the response's projection does not read the table |
 | 26 | `SlaHostReport.incident_downtime_seconds` and `SlaFleetReport.incident_downtime_seconds` | number, default `0.0` | `app.schemas.reports.SlaHostReport`, `app.schemas.reports.SlaFleetReport` · backend-only: no dashboard type carries it | The contractual `downtime_seconds` stays interval-derived from `host_status_events` (`backend/app/services/uptime.py`), and a host down with a silenced or absent alert still counts its downtime. This member carries the alert-instance-derived figure beside it (`backend/app/services/sla.py`): per host, the seconds each counted, overlapping instance covers inside the window (`started_at` to `resolved_at` or the window end, clipped at both ends); on the fleet row, the sum of the per-host figures. Backend-only — the dashboard type is not changed and the screen keeps rendering `downtime_seconds` |
 | 27 | `LogSourceRead.allowed_root` | required `string` | `app.schemas.hosts.LogSourceRead` · TS `LogSource` | `log_sources.allowed_root` (`backend/app/db/models.py`). The root `app.security.allowlist.validate_log_path` confines `path` to and the agent re-checks before opening a file; echoed on the wire because the dashboard's edit form shows the root a source is saved against. Not a secret — the create request body carries the same value — and no response member is derived from it |
-| 28 | `ServiceRead.process` | `string \| null`, default `null` | `app.schemas.services.ServiceRead` · backend-only: no dashboard type carries it | The process name `backend/app/services/discovery.py` resolved for the service — the report's process table first, else the owner of its listening socket (`backend/app/schemas/agent.py`) — reported on the read path because §0.10.2 row 5's observable names it ("nginx and redis both listed with signature, process name, listening ports and `ok`"); not a stored column, because the running process is the evidence and a stored copy would outlive it (`backend/app/db/models.py` carries no process column). `null` when the host named neither — a service matched only by a systemd unit or an agent signal |
+| 28 | `ServiceRead.process` | `string \| null`, default `null` | `app.schemas.services.ServiceRead` · TS `Service` | The process name `backend/app/services/discovery.py` resolved for the service — the report's process table first, else the owner of its listening socket (`backend/app/schemas/agent.py`) — reported on the read path because §0.10.2 row 5's observable names it ("nginx and redis both listed with signature, process name, listening ports and `ok`"); not a stored column, because the running process is the evidence and a stored copy would outlive it (`backend/app/db/models.py` carries no process column). `null` when the host named neither — a service matched only by a systemd unit or an agent signal. The dashboard's `Service` type declares it, and the Services tab's Unit / process cell (`frontend/src/features/host/ServicesTab.tsx`) renders it on a systemd-less host, falling back to `display_name` when it is null |
+| 29 | `HostDetail.config_sync` | `ConfigSyncStatus \| null`, default `null`; `{status, at, rejected, error}` with `rejected: ConfigSyncRejection[]` (`{list, index, id, reason}`) | `app.schemas.hosts.HostDetail` · TS `HostDetailResponse` | The outcome of the host's last `config.sync` push as its agent answered it, recorded in process memory by `app.services.config_sync` from the agent's `response` frame (`backend/app/api/routes_hosts.py` `push_config_sync`): `status` is `applied`, `partial` or `failed`, `at` a `UtcDatetime`, `rejected` the refused entries and `error` the bounded failure line. Not a stored column: it is a fact about the live answer, so a restart forgets it and `null` means no push outcome was recorded in this process. Additive to plan 0.7.3's `{host, counts, latest_metrics}`, and the one place a refusal that is not the whole push stays visible beside the counts it did not include |
+| 30 | `LogSourceRead.rejection_reason` | `string \| null`, default `null` | `app.schemas.hosts.LogSourceRead` · TS `LogSource` | The agent's refusal text for this source from the host's last `config.sync` outcome, filled by the handlers from `app.services.config_sync.rejections_for(host.id, "log_sources")` (`backend/app/api/routes_hosts.py`); `null` when the agent refused nothing. Kept because a refused source and one not read yet both carry `last_seen_size: null`, so nothing else distinguishes them (plan 0.14.1) |
+| 31 | `DeploymentTargetRead.rejection_reason` | `string \| null`, default `null` | `app.schemas.deployments.DeploymentTargetRead` · TS `DeploymentTarget` | The agent's refusal text for this target from the host's last `config.sync` outcome, filled by `app.api.routes_deployments` from `app.services.config_sync.rejections_for(host.id, "deployment_targets")`; `null` when the agent refused nothing. The agent anchors pushed `repo_path` and `compose_file` to what its local `agent.yaml` grants, so a stored target can still be one the host will not deploy (plan 0.4.3) |
 
 ### Notes on individual members
 
@@ -1204,9 +1228,29 @@ applies it on the next cycle without a restart. The frame's payload is the confi
 object itself, with top-level `log_sources`, `deployment_targets` and `service_checks`
 keys — the object the agent applies and persists — never a wrapper object around it.
 
-The agent validates every pushed path against its local `allowed_roots` and refuses
-anything outside them, so a compromised control plane cannot turn the agent into a file
-reader for arbitrary paths.
+The agent anchors every pushed path to the paths its local `agent.yaml` grants: a log
+source's `path` and every one of its `allowed_roots` entries must lie inside a root the
+local `log_sources` already grant, and a deployment target's `repo_path` and `compose_file`
+must lie inside the `repo_path` or `compose_file` one of the local `deployment_targets`
+already declare. A push may narrow those paths but can never widen them, so a compromised
+control plane cannot turn the agent into a file reader, a `git` runner or a `docker compose`
+runner for arbitrary paths.
+
+A refused entry does not fail the push. The agent admits the valid entries, drops the
+offending ones, persists and applies the admitted subset, and answers in its `response`
+frame with the counts it admitted — `{"applied": true, "log_sources": n,
+"deployment_targets": n, "service_checks": n}` — plus, when it refused any, a `rejected`
+array of `{list, index, id, reason}` records: `list` one of `log_sources`,
+`deployment_targets` or `service_checks`, `index` the entry's position in the pushed list,
+`id` the entry's own id as the push named it, and `reason` the agent's refusal text. No new
+frame type carries this answer: `response` is the existing frame type. The control plane
+records the outcome per host and surfaces it — `config_sync` on `GET /api/v1/hosts/{id}`
+and `rejection_reason` on a refused log source or deployment target — and logs one warning
+naming the host and how many entries were refused, never a path or a payload member. A
+push the agent refuses whole (a malformed frame, an unknown field, trailing data or an
+oversized payload) answers with `invalid_payload` on its `response` frame, and one that
+never answers is recorded as `failed` with its error line; the stored configuration stands
+either way and the agent applies it on its next sync.
 
 ## Readiness probe
 

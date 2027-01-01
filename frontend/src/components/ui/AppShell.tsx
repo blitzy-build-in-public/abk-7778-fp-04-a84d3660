@@ -48,7 +48,10 @@
  *   inside `<main>`. The focus ring is left to the global `*:focus-visible`
  *   rule; nothing here suppresses or restates it, and the move uses
  *   `preventScroll` so the header above the landmark is not scrolled out of the
- *   viewport on arrival.
+ *   viewport on arrival. That same effect resets the document scroll to the top
+ *   on every real navigation, so a route change — a host opened from the fleet
+ *   table, a host tab switch — starts at the top of its screen instead of
+ *   inheriting the offset of the route before it.
  * - **The shell opens the one shared stream, so every screen can be told live
  *   from stale.** `useStream()` connects while a session is signed in, and this
  *   header renders what it reports — the first connect, a reconnect in
@@ -57,12 +60,21 @@
  *   block. Screens keep only subscribing topics, and an operator on any route
  *   can tell whether the numbers in front of them are pushed or fallback-polled
  *   (plan 0.4.5, 0.7.5).
- * - **The sidebar and the content share one line only while the viewport can
- *   hold both.** The shell is a wrapping flex row whose content column asks for
- *   a basis derived from the spacing scale, so a narrow viewport gives the
- *   content a line of its own at full width instead of squeezing it beside the
- *   sidebar, and the sticky rail inside the sidebar keeps travelling the whole
- *   page while the two are side by side (see {@link SHELL_STYLE}).
+ * - **The navigation collapses on a narrow viewport.** Above the breakpoint the
+ *   shell is one nowrap flex row: a fixed-width sidebar — its width derived
+ *   from the spacing scale, never from its active label — carries the sticky
+ *   rail beside the content column, and the row stretches the sidebar to the
+ *   full shell height so its shadow never stops at content height. At or below
+ *   the breakpoint the sidebar becomes a full-width top bar whose navigation is
+ *   collapsed behind one "Menu" button and rendered only while open, so the
+ *   header and the screen below it stay above the fold on a phone (see
+ *   {@link SHELL_STYLE} and {@link NARROW_VIEWPORT_QUERY}).
+ * - **One shared width bounds every screen.** The header, the banner and
+ *   `<main>` sit inside the content frame, capped at twenty-four steps of the
+ *   spacing scale and centred in the content column. A wide monitor therefore
+ *   aligns the screen chrome and the screen body to the same column on every
+ *   route, instead of each screen choosing a cap of its own (see
+ *   {@link CONTENT_FRAME_STYLE}).
  *
  * Styling is inline `CSSProperties` built from `theme.ts` tokens only (plan
  * 0.6.5): no colour, length, radius, shadow or font literal is written here, and
@@ -83,7 +95,7 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
-import { NavLink, useLocation, useNavigate } from 'react-router';
+import { Link, useLocation, useNavigate } from 'react-router';
 
 import { HostScopeSelector } from '../../features/fleet/HostScopeSelector';
 import type { FleetHostScope } from '../../features/fleet/HostScopeSelector';
@@ -165,6 +177,12 @@ const SKIP_LINK_LABEL = 'Skip to content';
 
 /** Id of the `<main>` element the skip link targets. */
 const MAIN_ID = 'fv-main';
+
+/** Id of the primary navigation landmark the narrow-layout toggle controls. */
+const NAV_ID = 'fv-primary-nav';
+
+/** Visible label of the narrow-layout navigation toggle. */
+const MENU_LABEL = 'Menu';
 
 /** Shown while the session is unresolved — the same sentence the route guard uses. */
 const CHECKING_SESSION_MESSAGE = 'Checking your session…';
@@ -259,32 +277,48 @@ const TITLE_SEPARATOR = ' — ';
  * deeper path — `/hosts/<id>/metrics`, `/hosts/<id>/terminal` — resolves to the
  * host screen its route family belongs to. `/hosts` with no id names the same
  * segment and so carries the same title, while the catch-all not-found route
- * names a segment this map does not hold and carries the bare product name.
+ * names a segment this map does not hold and is titled with
+ * {@link NOT_FOUND_SCREEN_NAME}.
+ *
+ * A `Map` rather than an object literal because a segment is the address's own
+ * text: `/toString` names an inherited property on an object, which would title
+ * the catch-all with a function's source instead of the not-found screen's name.
  */
-const ROUTE_SCREEN_NAMES: Readonly<Record<string, string>> = {
-  [HOST_ROUTE_ROOT]: 'Hosts',
-  logs: 'Logs',
-  alerts: 'Alerts',
-  topology: 'Topology',
-  deployments: 'Deployments',
-  uptime: 'Uptime',
-  settings: 'Settings',
-};
+const ROUTE_SCREEN_NAMES: ReadonlyMap<string, string> = new Map([
+  [HOST_ROUTE_ROOT, 'Hosts'],
+  ['logs', 'Logs'],
+  ['alerts', 'Alerts'],
+  ['topology', 'Topology'],
+  ['deployments', 'Deployments'],
+  ['uptime', 'Uptime'],
+  ['settings', 'Settings'],
+]);
+
+/**
+ * The screen name of the catch-all route: the screen the route table serves for
+ * any address it does not name (plan 0.6.5, 0.14.1). Exported because
+ * `router.tsx` renders it as that screen's level-1 heading as well as carrying
+ * it in the title, so the heading and the tab cannot drift into two spellings of
+ * one screen.
+ */
+export const NOT_FOUND_SCREEN_NAME = 'Page not found';
 
 /**
  * The `document.title` for one pathname: "<Screen> — Fleetview" for a route the
- * map names, and the bare product name for a path it does not — the catch-all
- * not-found screen, which has no screen of its own to name. The query string is
- * not part of a pathname, so a filtered view keeps the title of the screen it
- * filters.
+ * map names, and "<not-found screen> — Fleetview" for a path it does not, which
+ * is the catch-all route `router.tsx` serves: the tab then names the screen the
+ * operator is looking at instead of keeping `index.html`'s bare product name.
+ * The index route names no first segment and carries the fleet screen's name.
+ * The query string is not part of a pathname, so a filtered view keeps the title
+ * of the screen it filters.
  */
 function documentTitleForPath(pathname: string): string {
   const [firstSegment] = pathname.split('/').filter((segment) => segment !== '');
   if (firstSegment === undefined) {
     return `${FLEET_SCREEN_NAME}${TITLE_SEPARATOR}${BRAND_LABEL}`;
   }
-  const screenName = ROUTE_SCREEN_NAMES[firstSegment];
-  return screenName === undefined ? BRAND_LABEL : `${screenName}${TITLE_SEPARATOR}${BRAND_LABEL}`;
+  const screenName = ROUTE_SCREEN_NAMES.get(firstSegment) ?? NOT_FOUND_SCREEN_NAME;
+  return `${screenName}${TITLE_SEPARATOR}${BRAND_LABEL}`;
 }
 
 /* ============================================================================
@@ -373,39 +407,92 @@ function streamNoticeMessage(
 }
 
 /* ============================================================================
+ * Narrow-viewport layout
+ * ========================================================================== */
+
+/**
+ * The narrow-layout breakpoint sits one pixel below twelve 64px spacing steps
+ * (768px): the width at which the fixed sidebar plus the content column's
+ * eight-step basis no longer fit side by side, so the shell switches to its
+ * stacked top-bar layout. Derived from the spacing scale rather than written as
+ * a bare length (plan 0.6.3, 0.6.5).
+ */
+const NARROW_VIEWPORT_MAX_WIDTH_PX = spacePx[8] * 12 - 1;
+
+/** The media query the shell matches to choose its narrow layout. */
+const NARROW_VIEWPORT_QUERY = `(max-width: ${String(NARROW_VIEWPORT_MAX_WIDTH_PX)}px)`;
+
+/**
+ * Whether the viewport is narrow enough for the collapsed top-bar layout.
+ *
+ * State starts from `matchMedia`'s synchronous answer so a narrow screen never
+ * paints the desktop layout first, and the effect subscribes to `change` so a
+ * resize moves the shell between the two layouts without a reload. A host that
+ * answers the query false — including the test setup, which pins every viewport
+ * query to no match — renders the desktop layout.
+ */
+function useNarrowViewport(): boolean {
+  const [narrow, setNarrow] = useState<boolean>(
+    () => window.matchMedia(NARROW_VIEWPORT_QUERY).matches,
+  );
+
+  useEffect(() => {
+    const media = window.matchMedia(NARROW_VIEWPORT_QUERY);
+    const handleChange = (event: MediaQueryListEvent): void => {
+      setNarrow(event.matches);
+    };
+    media.addEventListener('change', handleChange);
+    return () => {
+      media.removeEventListener('change', handleChange);
+    };
+  }, []);
+
+  return narrow;
+}
+
+/* ============================================================================
  * Styles — token references only (plan 0.6.5)
  * ========================================================================== */
 
 /**
- * The page frame: the sidebar and the content column as one wrapping flex row.
+ * The desktop page frame: the fixed sidebar and the content column as one
+ * nowrap flex row, used above the narrow breakpoint.
  *
- * Side by side while the viewport can hold both, and wrapped the moment it
- * cannot: the content column's own basis (`CONTENT_BASIS`) plus the sidebar's
- * width no longer fit in one line, so the content takes a full-width line below
- * the sidebar instead of being squeezed into what is left beside it. A fixed
- * two-track grid held the sidebar's 136px track at every viewport and left the
- * content column 254px wide at 390px — narrower than a card — so tables scrolled
- * inside every panel and words broke mid-token. Wrapping derives from the
- * spacing scale, so no media query and no new breakpoint token is introduced
- * (plan 0.6.3, 0.6.5).
+ * The row never wraps: below the breakpoint the layout itself changes to a top
+ * bar rather than letting the content fall under an uncollapsed sidebar, so the
+ * header and the screen below it stay inside the first viewport.
  *
- * `alignItems: 'stretch'` is what keeps the sidebar's sticky rail travelling the
- * whole page while the two sit side by side: the single line is as tall as the
- * content column, so the `<aside>` stretches to that height and the rail has
- * somewhere to stick. Once the content has wrapped below it, the sidebar's line
- * is only as tall as the sidebar itself, so sticky has no slack to travel and
- * the stacked sidebar scrolls away with the page instead of covering the
- * content. `alignContent: 'flex-start'` keeps the lines packed to the top rather
- * than spreading whatever spare height the shell has between them.
+ * `alignItems: 'stretch'` makes the `<aside>` as tall as the row — which is at
+ * least the shell's `minHeight: '100%'` — so on a short page the sidebar and its
+ * shadow run the full viewport height instead of stopping at content height and
+ * leaving a stray line across the sidebar. It also gives the sticky rail its
+ * travel range: the rail sticks to the viewport top while the content column
+ * scrolls past it (plan 0.6.3, 0.6.5).
  *
  * `position: relative` is the containing block of the skip link.
  */
 const SHELL_STYLE: CSSProperties = {
   position: 'relative',
   display: 'flex',
-  flexWrap: 'wrap',
+  flexWrap: 'nowrap',
   alignItems: 'stretch',
-  alignContent: 'flex-start',
+  minHeight: '100%',
+  backgroundColor: colors.bg,
+  color: colors.text,
+  fontFamily: fonts.body,
+};
+
+/**
+ * The narrow page frame (at or below {@link NARROW_VIEWPORT_QUERY}): the top bar
+ * and the content column stacked in one full-width column. The shell still
+ * fills the viewport height so the top bar and the page share one background,
+ * and `alignItems: 'stretch'` keeps the bar full width.
+ */
+const SHELL_NARROW_STYLE: CSSProperties = {
+  position: 'relative',
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'stretch',
   minHeight: '100%',
   backgroundColor: colors.bg,
   color: colors.text,
@@ -434,39 +521,38 @@ const SKIP_LINK_BASE_STYLE: CSSProperties = {
 };
 
 /**
- * The sidebar: the shell's own-width column, painted the shell background, which
- * holds the sticky rail that carries the brand and the primary navigation.
+ * The desktop sidebar: the fixed-width column, painted the shell background,
+ * which holds the sticky rail that carries the brand and the primary
+ * navigation.
  *
- * `minWidth: 'max-content'` keeps the column at the width of its longest link
- * and `flex: '0 0 auto'` keeps it there — it neither grows into the space the
- * content column leaves behind nor shrinks below its own labels. The sticky
+ * Its inline size is derived from the spacing scale — two 64px steps plus one
+ * 24px step (152px) — and written as a fixed size instead of
+ * `minWidth: 'max-content'`, so the column is the same width on every route:
+ * an auto-sized column widened by the few pixels the active link's semibold
+ * weight adds, shifting the content beside it on each navigation. The sticky
  * position, the viewport height and the scroll belong to
- * {@link SIDEBAR_RAIL_STYLE} instead of to this element: the `<aside>` has to be
- * free to stretch to the shell row's height while the two columns sit side by
- * side (that height is the rail's travel range) and to be only as tall as the
- * rail once the content has wrapped below it. Separation from the content column
- * is the `shadows` token — the design layer exports no border-width token for
- * surfaces (plan 0.6.5).
+ * {@link SIDEBAR_RAIL_STYLE}; this element stretches to the shell row's height
+ * through the shell's `alignItems: 'stretch'`, which keeps the shadow running
+ * to the viewport bottom on a short page and gives the rail its travel range.
+ * Separation from the content column is the `shadows` token — the design layer
+ * exports no border-width token for surfaces (plan 0.6.5).
  */
 const SIDEBAR_STYLE: CSSProperties = {
   flex: '0 0 auto',
-  minWidth: 'max-content',
+  inlineSize: `calc(${space[8]} * 2 + ${space[5]})`,
   backgroundColor: colors.bg,
   boxShadow: shadows[1],
 };
 
 /**
- * The rail inside the sidebar: the brand and the `<nav>`, stuck to the top of
- * the viewport while the sidebar's column has height to travel.
+ * The rail inside the desktop sidebar: the brand and the `<nav>`, stuck to the
+ * top of the viewport while the sidebar's column has height to travel.
  *
- * `maxHeight: '100vh'` rather than a fixed block size is deliberate both ways: a
- * rail that filled the viewport would keep the sidebar a viewport tall even on
- * the wrapped layout, where the sidebar sits above the content and must take
- * only its own height — the height is a viewport unit because the spacing scale
- * holds absolute lengths only. `overflowY: 'auto'` keeps every link reachable
- * when the rail is taller than the viewport, and `zIndex.sticky` is the design
- * layer's sticky layer, so the rail stays over the content it scrolls past
- * (plan 0.6.3).
+ * `maxHeight: '100vh'` bounds the rail to the viewport — the height is a
+ * viewport unit because the spacing scale holds absolute lengths only — and
+ * `overflowY: 'auto'` keeps every link reachable when the rail is taller than
+ * the viewport. `zIndex.sticky` is the design layer's sticky layer, so the rail
+ * stays over the content it scrolls past (plan 0.6.3).
  */
 const SIDEBAR_RAIL_STYLE: CSSProperties = {
   position: 'sticky',
@@ -479,11 +565,39 @@ const SIDEBAR_RAIL_STYLE: CSSProperties = {
   paddingInline: space[3],
   maxHeight: '100vh',
   overflowY: 'auto',
-  minWidth: 'max-content',
 };
 
-const BRAND_STYLE: CSSProperties = {
-  paddingInline: space[3],
+/**
+ * The narrow-layout sidebar: a full-width top bar painted the shell background,
+ * separated from the content below it by the same shadow the desktop sidebar
+ * draws at its inline edge. The navigation stacks under the bar row only while
+ * the menu toggle holds it open (see {@link SIDEBAR_BAR_STYLE} and
+ * {@link NAV_NARROW_STYLE}).
+ */
+const SIDEBAR_NARROW_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  width: '100%',
+  backgroundColor: colors.bg,
+  boxShadow: shadows[1],
+};
+
+/**
+ * The single row at the top of the narrow sidebar: the brand on the inline
+ * start and the Menu toggle on the inline end, padded on the spacing scale so
+ * the bar sits on the same two-step gutter the header and `<main>` use.
+ */
+const SIDEBAR_BAR_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: space[3],
+  paddingBlock: space[3],
+  paddingInline: space[5],
+};
+
+/** The brand's type treatment, shared by the desktop rail and the narrow bar. */
+const BRAND_BASE_STYLE: CSSProperties = {
   color: colors.text,
   fontFamily: fonts.body,
   fontSize: fontSizes.md,
@@ -492,10 +606,31 @@ const BRAND_STYLE: CSSProperties = {
   whiteSpace: 'nowrap',
 };
 
+/**
+ * The brand inside the desktop rail: the rail's own inline padding already
+ * indents it, so it takes the same `space[3]` inset the nav links do and its
+ * text lines up with theirs.
+ */
+const BRAND_STYLE: CSSProperties = {
+  ...BRAND_BASE_STYLE,
+  paddingInline: space[3],
+};
+
 const NAV_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
   gap: space[1],
+};
+
+/**
+ * The expanded navigation under the narrow top bar: the same stacked links,
+ * inset to the bar's `space[5]` gutter and ending above the content with a
+ * `space[3]` bottom padding so the last link does not touch the shadow edge.
+ */
+const NAV_NARROW_STYLE: CSSProperties = {
+  ...NAV_STYLE,
+  paddingInline: space[5],
+  paddingBottom: space[3],
 };
 
 const NAV_LINK_BASE_STYLE: CSSProperties = {
@@ -515,20 +650,21 @@ const NAV_LINK_BASE_STYLE: CSSProperties = {
  * The narrowest comfortable content column, from the spacing scale: eight 64px
  * steps (512). Written as a multiple of the scale rather than a bare length, the
  * same derivation `TopologyPage` uses for its columns (plan 0.6.3, plan 0.6.5).
- * With the sidebar's own width beside it the shell row can hold both down to
- * about 648px; below that the column wraps onto a line of its own and grows to
- * the full viewport, which is what keeps cards readable at 390px.
+ * With the fixed sidebar beside it the desktop row holds both down to the
+ * narrow breakpoint; at or below it the stacked layout gives the column the
+ * full viewport width instead.
  */
 const CONTENT_BASIS = `${String(spacePx[8] * 8)}px`;
 
 /**
- * The content column: header, banner and `<main>` stacked vertically.
+ * The content column: the shared content frame stacked in one column.
  *
- * The flex basis states the width the column asks for before it wraps, while
- * `flexGrow` takes whatever is left on the wide layout and `flexShrink` lets the
- * column fit a viewport narrower than its basis. `minWidth: 0` is what keeps a
- * wide table or chart inside `<main>`, where it scrolls, rather than widening
- * the column past the shell.
+ * The flex basis states the width the column asks for on the desktop row, while
+ * `flexGrow` takes whatever is left beside the fixed sidebar and `flexShrink`
+ * lets the column fit a viewport narrower than its basis; in the narrow layout
+ * the column is the shell's full width. `minWidth: 0` is what keeps a wide table
+ * or chart inside `<main>`, where it scrolls, rather than widening the column
+ * past the shell.
  */
 const CONTENT_STYLE: CSSProperties = {
   flexGrow: 1,
@@ -538,6 +674,31 @@ const CONTENT_STYLE: CSSProperties = {
   flexDirection: 'column',
   minWidth: 0,
   backgroundColor: colors.bg,
+};
+
+/**
+ * The one readable-width frame every screen shares: the header, the banner and
+ * `<main>` are laid out inside it, so the shell's chrome and the screen below it
+ * align at the same width from screen to screen.
+ *
+ * Twenty-four 64px steps of the spacing scale is the one readable-width cap the
+ * shell applies to every screen, so no screen picks a cap of its own and the
+ * header, the banner and the body stay aligned to one column.
+ * `marginInline: 'auto'` centres the frame in the content column, so a viewport
+ * wider than the frame carries the same gutter on each side instead of stretching
+ * the columns inside it; the header and `<main>` keep their `space[5]` padding,
+ * so the content sits `space[5]` inside the frame on every screen. `minWidth: 0`
+ * lets a wide table or chart scroll inside `<main>` instead of widening the
+ * frame.
+ */
+const CONTENT_FRAME_STYLE: CSSProperties = {
+  width: '100%',
+  maxInlineSize: `calc(${space[8]} * 24)`,
+  marginInline: 'auto',
+  display: 'flex',
+  flexDirection: 'column',
+  flex: '1 1 auto',
+  minWidth: 0,
 };
 
 const HEADER_STYLE: CSSProperties = {
@@ -659,34 +820,125 @@ function navLinkStyle(isActive: boolean, hovered: boolean): CSSProperties {
   };
 }
 
+/**
+ * Whether a sidebar destination owns the screen the current pathname names.
+ *
+ * Fleet (`to === '/'`) owns the host detail routes as well as its own index:
+ * `/hosts/<id>` and `/hosts/<id>/<section>` are opened from the fleet table and
+ * read as the fleet section of the navigation, so a host screen fills the Fleet
+ * link instead of leaving every destination resting. Every other destination
+ * owns its own path and the paths beneath it, so a nested screen keeps its
+ * section marked.
+ *
+ * Compared on whole segments rather than with a bare `startsWith`: a path like
+ * `/logs-archive` names a different screen and must not light up Logs. This is
+ * the shell's own rule, not `NavLink`'s prefix match, which reads `to="/"` as
+ * an empty prefix that no path but `/` satisfies.
+ */
+function navDestinationIsActive(to: string, pathname: string): boolean {
+  if (to === '/') {
+    return (
+      pathname === '/' ||
+      pathname === `/${HOST_ROUTE_ROOT}` ||
+      pathname.startsWith(`/${HOST_ROUTE_ROOT}/`)
+    );
+  }
+  return pathname === to || pathname.startsWith(`${to}/`);
+}
+
 /** Props of {@link SidebarLink}: one destination of the primary navigation. */
 interface SidebarLinkProps {
   readonly to: string;
   readonly label: string;
+  /** Called when the link is activated, so the narrow menu can close. */
+  readonly onNavigate?: () => void;
 }
 
 /**
- * One sidebar destination. `NavLink` supplies the active state and, through its
- * own default, `aria-current="page"`; this component only maps the active and
- * hovered states onto tokens. Hover lives in component state because inline
- * styles cannot express `:hover`, the same technique `Button` uses.
+ * One sidebar destination. The active state is derived here from the pathname
+ * and published as `aria-current="page"` alongside the active styling, so the
+ * visual fill and the state a screen reader announces are the same answer.
+ * `Link` rather than `NavLink`: `NavLink` writes its own `aria-current` from its
+ * route match after spreading the props it was given, so it would both overwrite
+ * the state computed here and refuse to treat `/hosts/<id>` as part of Fleet
+ * (the same trap `Tabs` documents for its routed tabs). Hover lives in component
+ * state because inline styles cannot express `:hover`, the same technique
+ * `Button` uses.
  */
-function SidebarLink({ to, label }: SidebarLinkProps): ReactElement {
+function SidebarLink({ to, label, onNavigate }: SidebarLinkProps): ReactElement {
   const [hovered, setHovered] = useState(false);
+  const { pathname } = useLocation();
+  const active = navDestinationIsActive(to, pathname);
 
   return (
-    <NavLink
+    <Link
       to={to}
-      style={({ isActive }) => navLinkStyle(isActive, hovered)}
+      aria-current={active ? 'page' : undefined}
+      style={navLinkStyle(active, hovered)}
       onMouseEnter={() => {
         setHovered(true);
       }}
       onMouseLeave={() => {
         setHovered(false);
       }}
+      onClick={onNavigate}
     >
       {label}
-    </NavLink>
+    </Link>
+  );
+}
+
+/** Props of {@link NarrowSidebar}: the role-filtered links and the extra slot. */
+interface NarrowSidebarProps {
+  readonly navItems: readonly ShellNavItem[];
+  readonly nav?: ReactNode;
+}
+
+/**
+ * The narrow-layout sidebar: a full-width top bar carrying the brand and one
+ * `Menu` toggle, with the primary navigation collapsed until the toggle opens
+ * it.
+ *
+ * Mounted only while the viewport is narrow and keyed by the pathname by its
+ * caller, so a route change remounts it collapsed and a switch back from the
+ * desktop layout mounts it collapsed too: the open menu is a transient
+ * disclosure, never state that outlives the screen or layout it was opened
+ * over. While collapsed the `<nav>` is not rendered at all, so its links leave
+ * the tab order and the bar takes only the height of its one row, keeping the
+ * header's host picker and the screen below inside the first viewport.
+ */
+function NarrowSidebar({ navItems, nav }: NarrowSidebarProps): ReactElement {
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  const closeMenu = (): void => {
+    setMenuOpen(false);
+  };
+
+  return (
+    <aside style={SIDEBAR_NARROW_STYLE}>
+      <div style={SIDEBAR_BAR_STYLE}>
+        <span style={BRAND_BASE_STYLE}>{BRAND_LABEL}</span>
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-expanded={menuOpen}
+          aria-controls={NAV_ID}
+          onClick={() => {
+            setMenuOpen((open) => !open);
+          }}
+        >
+          {MENU_LABEL}
+        </Button>
+      </div>
+      {menuOpen ? (
+        <nav id={NAV_ID} aria-label={NAV_LABEL} style={NAV_NARROW_STYLE}>
+          {navItems.map((item) => (
+            <SidebarLink key={item.to} to={item.to} label={item.label} onNavigate={closeMenu} />
+          ))}
+          {nav}
+        </nav>
+      ) : null}
+    </aside>
   );
 }
 
@@ -704,6 +956,7 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
   } = useStream();
   const location = useLocation();
   const navigate = useNavigate();
+  const narrow = useNarrowViewport();
   const [skipLinkVisible, setSkipLinkVisible] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
   // The pathname the shell last announced, or `null` until the first effect has
@@ -724,8 +977,17 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
   // in normal flow: the browser's default scroll-into-view on focus would drag
   // the header's host picker, session block and log-out control out of the
   // viewport by their own height on every navigation. The landmark still takes
-  // focus, so the keyboard path and the screen-reader position both move; the
-  // viewport stays where the operator left it.
+  // focus, so the keyboard path and the screen-reader position both move.
+  //
+  // The document scroll is therefore reset explicitly, below: with the focus
+  // move suppressed, nothing else would bring the new route to the top, so a
+  // host opened from the fleet table would arrive mid-page with its header and
+  // tab bar off-screen, and a host tab switch would inherit the offset of the
+  // tab it left. The reset runs on every real navigation — sidebar link, host
+  // picker, host tab, browser back/forward — wherever focus landed. The first
+  // render and a query-string-only change return before it, so an initial deep
+  // link keeps the browser's own scroll restoration and a filtered view keeps
+  // its place.
   useEffect(() => {
     document.title = documentTitleForPath(location.pathname);
 
@@ -737,6 +999,8 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
       return;
     }
     announcedPathnameRef.current = location.pathname;
+
+    window.scrollTo(0, 0);
 
     // A route change the screen itself caused has already put focus where it
     // belongs: a routed tab activated from the keyboard focuses the tab it
@@ -791,7 +1055,7 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
   const navItems = NAV_ITEMS.filter((item) => item.adminOnly !== true || isAdmin);
 
   return (
-    <div style={SHELL_STYLE}>
+    <div style={narrow ? SHELL_NARROW_STYLE : SHELL_STYLE}>
       {/*
        * The keyboard route past the sidebar: first in the tab order, invisible
        * and inert until it takes focus, then painted over the shell.
@@ -816,106 +1080,117 @@ export function AppShell({ nav, children, alertBanner }: AppShellProps): ReactEl
         {SKIP_LINK_LABEL}
       </a>
 
-      <aside style={SIDEBAR_STYLE}>
-        <div style={SIDEBAR_RAIL_STYLE}>
-          <span style={BRAND_STYLE}>{BRAND_LABEL}</span>
-          <nav aria-label={NAV_LABEL} style={NAV_STYLE}>
-            {navItems.map((item) => (
-              <SidebarLink key={item.to} to={item.to} label={item.label} />
-            ))}
-            {nav}
-          </nav>
-        </div>
-      </aside>
+      {narrow ? (
+        <NarrowSidebar key={location.pathname} navItems={navItems} nav={nav} />
+      ) : (
+        <aside style={SIDEBAR_STYLE}>
+          <div style={SIDEBAR_RAIL_STYLE}>
+            <span style={BRAND_STYLE}>{BRAND_LABEL}</span>
+            <nav id={NAV_ID} aria-label={NAV_LABEL} style={NAV_STYLE}>
+              {navItems.map((item) => (
+                <SidebarLink key={item.to} to={item.to} label={item.label} />
+              ))}
+              {nav}
+            </nav>
+          </div>
+        </aside>
+      )}
 
       <div style={CONTENT_STYLE}>
-        <header style={HEADER_STYLE}>
-          {/*
-           * Only the Host control renders in the header. The label filter and
-           * the host search are applied by the screens that own them
-           * (`FleetOverviewPage` sends a label as `GET /hosts?label=` and
-           * filters its own rows by the search term), so a header copy of
-           * either would be a control whose value nothing consumes. The scope
-           * itself is controlled from the location: the picker renders the host
-           * the URL names, and a pick navigates.
-           */}
-          <HostScopeSelector
-            compact
-            showLabel={false}
-            showSearch={false}
-            value={{ hostId: hostScope.hostId, label: null, search: '' }}
-            onChange={handleHostScopeChange}
-          />
-          <div style={HEADER_SPACER_STYLE} />
-          <div style={SESSION_STYLE}>
-            {status === 'unknown' ? (
-              <StateMessage kind="loading" message={CHECKING_SESSION_MESSAGE} />
-            ) : null}
-
-            {signedInUser === null ? null : (
-              <>
-                <span style={EMAIL_STYLE}>{signedInUser.email}</span>
-                {/*
-                 * Every role takes the neutral tone. Role is an administrative
-                 * fact about the session, never a health signal, and plan 0.7.5
-                 * reserves the status fills for status — a red badge always means
-                 * something is wrong. An operator is not a warning and an admin is
-                 * not "up", so the label carries the role and the fill carries no
-                 * state at all.
-                 */}
-                <StatusBadge tone="neutral" label={signedInUser.role} />
-              </>
-            )}
-
-            {lastError === null ? null : (
-              <span role="alert" style={SESSION_ERROR_STYLE}>
-                {lastError}
-              </span>
-            )}
-
+        {/*
+         * One shared frame bounds the readable column: the header, the
+         * fleet-wide banner and the routed screen all sit inside it, so every
+         * screen aligns to the same width instead of each choosing its own cap.
+         */}
+        <div style={CONTENT_FRAME_STYLE}>
+          <header style={HEADER_STYLE}>
             {/*
-             * The shared stream's state, when there is something to say. Only
-             * the refused states — a rejected ticket, an expired session — are
-             * an alert: they will not recover on their own and the operator has
-             * to act. A connect, a reconnect in flight and an overflow the
-             * server reported are announced politely, so a notice arriving
-             * mid-sentence does not interrupt. The tone follows how far the
-             * stream has fallen: critical once it has stopped, the readable
-             * warning tone while it is degraded.
+             * Only the Host control renders in the header. The label filter and
+             * the host search are applied by the screens that own them
+             * (`FleetOverviewPage` sends a label as `GET /hosts?label=` and
+             * filters its own rows by the search term), so a header copy of
+             * either would be a control whose value nothing consumes. The scope
+             * itself is controlled from the location: the picker renders the host
+             * the URL names, and a pick navigates.
              */}
-            {streamNotice === null ? null : (
-              <span
-                role={streamStatus === 'error' ? 'alert' : 'status'}
-                aria-live={streamStatus === 'error' ? undefined : 'polite'}
-                style={
-                  streamStatus === 'error' ? STREAM_STOPPED_STYLE : STREAM_DEGRADED_STYLE
-                }
-              >
-                {streamNotice}
-              </span>
-            )}
+            <HostScopeSelector
+              compact
+              showLabel={false}
+              showSearch={false}
+              value={{ hostId: hostScope.hostId, label: null, search: '' }}
+              onChange={handleHostScopeChange}
+            />
+            <div style={HEADER_SPACER_STYLE} />
+            <div style={SESSION_STYLE}>
+              {status === 'unknown' ? (
+                <StateMessage kind="loading" message={CHECKING_SESSION_MESSAGE} />
+              ) : null}
 
-            {status === 'anonymous' ? null : (
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={!authenticated}
-                disabledReason={authenticated ? undefined : LOGOUT_UNAVAILABLE_REASON}
-                onClick={() => {
-                  void logout();
-                }}
-              >
-                {LOGOUT_LABEL}
-              </Button>
-            )}
-          </div>
-        </header>
+              {signedInUser === null ? null : (
+                <>
+                  <span style={EMAIL_STYLE}>{signedInUser.email}</span>
+                  {/*
+                   * Every role takes the neutral tone. Role is an administrative
+                   * fact about the session, never a health signal, and plan 0.7.5
+                   * reserves the status fills for status — a red badge always means
+                   * something is wrong. An operator is not a warning and an admin is
+                   * not "up", so the label carries the role and the fill carries no
+                   * state at all.
+                   */}
+                  <StatusBadge tone="neutral" label={signedInUser.role} />
+                </>
+              )}
 
-        {alertBanner}
+              {lastError === null ? null : (
+                <span role="alert" style={SESSION_ERROR_STYLE}>
+                  {lastError}
+                </span>
+              )}
 
-        <main ref={mainRef} id={MAIN_ID} tabIndex={-1} style={MAIN_STYLE}>
-          {children}
-        </main>
+              {/*
+               * The shared stream's state, when there is something to say. Only
+               * the refused states — a rejected ticket, an expired session — are
+               * an alert: they will not recover on their own and the operator has
+               * to act. A connect, a reconnect in flight and an overflow the
+               * server reported are announced politely, so a notice arriving
+               * mid-sentence does not interrupt. The tone follows how far the
+               * stream has fallen: critical once it has stopped, the readable
+               * warning tone while it is degraded.
+               */}
+              {streamNotice === null ? null : (
+                <span
+                  role={streamStatus === 'error' ? 'alert' : 'status'}
+                  aria-live={streamStatus === 'error' ? undefined : 'polite'}
+                  style={
+                    streamStatus === 'error' ? STREAM_STOPPED_STYLE : STREAM_DEGRADED_STYLE
+                  }
+                >
+                  {streamNotice}
+                </span>
+              )}
+
+              {status === 'anonymous' ? null : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={!authenticated}
+                  disabledReason={authenticated ? undefined : LOGOUT_UNAVAILABLE_REASON}
+                  onClick={() => {
+                    void logout();
+                  }}
+                >
+                  {LOGOUT_LABEL}
+                </Button>
+              )}
+            </div>
+          </header>
+
+          {alertBanner}
+
+          <main ref={mainRef} id={MAIN_ID} tabIndex={-1} style={MAIN_STYLE}>
+            {children}
+          </main>
+        </div>
       </div>
     </div>
   );

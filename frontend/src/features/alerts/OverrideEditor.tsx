@@ -700,10 +700,16 @@ function OverrideEditorDialog({
   const hostSelectDisabled = saving || lockHost;
 
   const editingExisting = selectedOverride !== undefined;
+  /**
+   * The title names the rule as well as the host, so an operator opening the
+   * dialog from the rules table reads which rule the override tunes and for
+   * which host (plan 0.7.5 "override per host"). With no host to pick — an
+   * empty fleet list — only the rule is left to name.
+   */
   const dialogTitle =
     selectedHost === undefined
-      ? 'Add override'
-      : `${editingExisting ? 'Edit' : 'Add'} override — ${selectedHost.name}`;
+      ? `Add override — ${rule.name}`
+      : `${editingExisting ? 'Edit' : 'Add'} override — ${rule.name} on ${selectedHost.name}`;
 
   const clearFieldError = (field: OverrideField): void => {
     setFieldErrors((previous) => {

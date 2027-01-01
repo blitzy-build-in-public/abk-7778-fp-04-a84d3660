@@ -2575,21 +2575,74 @@ async def test_list_alerts_filters_by_state_host_and_window() -> None:
     assert "LIMIT 2000" in sql
 
 
+def _instance_row(**overrides: Any) -> tuple[Any, ...]:
+    """One row of ``list_alerts``'s instance select, in the order it selects its columns.
+
+    The statement selects the instance's columns and then the two members the outer
+    join brings from its state row, so the tuple is built from the module's own field
+    list: a column added to that list shows up here rather than silently shifting a
+    value onto the wrong member.
+    """
+    values: dict[str, Any] = {
+        "id": INSTANCE_ID,
+        "host_id": HOST_ID,
+        "rule_id": RULE_ID,
+        "target": "",
+        "state": FIRING,
+        "severity": "critical",
+        "started_at": NOW,
+        "acknowledged_at": None,
+        "acknowledged_by": None,
+        "resolved_at": None,
+        "silenced_until": None,
+        "silence_reason": None,
+        "value": None,
+        "breach_count": None,
+    }
+    values.update(overrides)
+    return tuple(values[field] for field in alerting._INSTANCE_FIELDS)
+
+
+def _rule_row(**overrides: Any) -> tuple[Any, ...]:
+    """One row of ``list_alerts``'s rule select, in the order it selects its columns."""
+    rule = _rule(**overrides)
+    return tuple(getattr(rule, field) for field in alerting._RULE_FIELDS)
+
+
+def _host_row(**overrides: Any) -> tuple[Any, ...]:
+    """One row of ``list_alerts``'s host select, in the order it selects its columns."""
+    values: dict[str, Any] = {
+        "id": HOST_ID,
+        "name": "web-1",
+        "status": "up",
+        "last_report_at": NOW,
+        "report_interval_seconds": 30,
+        "clock_offset_ms": None,
+        "agent_version": "0.1.0",
+        "labels": {},
+        "open_alerts": 0,
+    }
+    values.update(overrides)
+    return tuple(values[field] for field in alerting._HOST_FIELDS)
+
+
 async def test_list_alerts_returns_each_instance_with_its_rule_host_and_stored_state(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    rule = _rule()
-    host = _host()
-    open_cpu = _instance(id=11, state=FIRING, target="")
-    open_mount = _instance(id=12, state=PENDING, target="/data")
-    resolved = _instance(id=13, state=RESOLVED, resolved_at=NOW)
-    orphan_rule = _instance(id=14, rule_id=99)
-    orphan_host = _instance(id=15, host_id=OTHER_HOST_ID)
+    """One instance row carries its rule, its host and the state its outer join joined."""
     session = _Session(
-        _rows(open_cpu, open_mount, resolved, orphan_rule, orphan_host),
-        _rows(rule),
-        _rows((host, 2)),
-        _rows(_state(breach_count=3, state=FIRING, last_value=95.0, last_evaluated_at=NOW)),
+        _rows(
+            # The instance's own row carries the observed value and breach count the
+            # outer join brings in: an open instance with a state row, an open one
+            # without, a resolved one whose state row has moved on, and two orphans.
+            _instance_row(id=11, state=FIRING, target="", value=95.0, breach_count=3),
+            _instance_row(id=12, state=PENDING, target="/data"),
+            _instance_row(id=13, state=RESOLVED, resolved_at=NOW),
+            _instance_row(id=14, rule_id=99),
+            _instance_row(id=15, host_id=OTHER_HOST_ID),
+        ),
+        _rows(_rule_row()),
+        _rows(_host_row(open_alerts=2)),
     )
     with caplog.at_level(logging.DEBUG, logger="app.services.alerting"):
         alerts = await alerting.list_alerts(session)
@@ -2607,4 +2660,7 @@ async def test_list_alerts_returns_each_instance_with_its_rule_host_and_stored_s
     skipped = _alerting_records(caplog, logging.DEBUG)
     assert [record.instance_id for record in skipped] == [14, 15]
     assert all("skipped" in record.getMessage() for record in skipped)
-    assert len(session.statements) == 4
+    assert len(session.statements) == 3
+    # The observed value and breach count arrive from the instance's own state row.
+    assert "LEFT OUTER JOIN alert_rule_state" in session.sqls[0]
+    assert "alert_rule_state.host_id = alert_instances.host_id" in session.sqls[0]

@@ -30,7 +30,13 @@ Two contracts this module owns, and why they are shaped the way they are:
   effective configuration through ``app.agent_hub.registry.registry.request``
   afterwards. Any push failure is logged as a warning and answered ``False``; the
   stored change stands, and the agent applies it on reconnect (plan 0.4.2). An
-  offline host is the ordinary case of that and is not warned about.
+  offline host is the ordinary case of that and is not warned about. The agent's
+  answer is recorded in ``app.services.config_sync`` and surfaced on the reads —
+  ``GET /hosts/{id}`` carries the outcome and each refused log source or
+  deployment target carries its refusal text — because the agent anchors every
+  pushed path to the host's local grants and drops only the entries outside them,
+  so a stored row the host refused must not read like one it has not read yet
+  (plan 0.4.3, plan 0.14.1).
 
 Reads are single statements. ``GET /hosts`` and ``GET /hosts/{id}`` select named
 host columns plus correlated subqueries — the host token's last four characters
@@ -114,6 +120,8 @@ from app.influx.queries import Resolution, metric_query
 from app.schemas.common import AppError, ErrorCode, new_ulid, validated_host_id
 from app.schemas.hosts import (
     AgentTokenResponse,
+    ConfigSyncRejection,
+    ConfigSyncStatus,
     HostCreate,
     HostCreated,
     HostDetail,
@@ -134,7 +142,7 @@ from app.schemas.logs import LogBackfillRequest, LogBackfillResponse
 from app.schemas.services import ServiceProbeRequest, ServiceProbeResponse
 from app.security.allowlist import validate_log_path
 from app.security.tokens import auth_failures, mint_agent_token
-from app.services import actions, discovery, realtime, topology
+from app.services import actions, config_sync, discovery, realtime, topology
 from app.services import logs as log_service
 
 __all__ = ["push_config_sync", "router"]
@@ -700,8 +708,19 @@ def _log_source_sizes(host_id: str) -> dict[int, int]:
     return sizes
 
 
-def _log_source_read(source: LogSource, sizes: Mapping[int, int]) -> LogSourceRead:
-    """Build the response for one configured log source."""
+def _log_source_read(
+    source: LogSource,
+    sizes: Mapping[int, int],
+    refusals: Mapping[str, str],
+) -> LogSourceRead:
+    """Build the response for one configured log source.
+
+    ``sizes`` maps a source id to the file size the agent last reported for it and
+    ``refusals`` maps a source id — as the pushed configuration named it, which is
+    the row's own id in decimal — to the agent's refusal text from the host's last
+    ``config.sync`` push. Both are keyless facts with no column, so a source the
+    agent has neither read nor refused renders both as ``None``.
+    """
     return LogSourceRead(
         id=source.id,
         name=source.name,
@@ -709,6 +728,34 @@ def _log_source_read(source: LogSource, sizes: Mapping[int, int]) -> LogSourceRe
         allowed_root=source.allowed_root,
         enabled=source.enabled,
         last_seen_size=sizes.get(source.id),
+        rejection_reason=refusals.get(str(source.id)),
+    )
+
+
+def _config_sync_status(host_id: str) -> ConfigSyncStatus | None:
+    """Map the outcome of ``host_id``'s last ``config.sync`` push to its response model.
+
+    ``None`` when this backend process has recorded no push outcome for the host —
+    the ordinary state before its first configuration write, and the only reading
+    that means "not known" rather than "accepted". The refusals keep the agent's
+    own bounded text and nothing else (plan 0.14.1).
+    """
+    outcome = config_sync.outcome_for(host_id)
+    if outcome is None:
+        return None
+    return ConfigSyncStatus(
+        status=outcome.status,
+        at=outcome.at,
+        rejected=[
+            ConfigSyncRejection(
+                list=entry.list,
+                index=entry.index,
+                id=entry.id,
+                reason=entry.reason,
+            )
+            for entry in outcome.rejected
+        ],
+        error=outcome.error,
     )
 
 
@@ -811,6 +858,17 @@ async def push_config_sync(session: AsyncSession, host: Host) -> bool:
     payload or a token (plan 0.14.1). A failure that is not an ``AppError`` is a
     defect rather than a push failure, so it propagates.
 
+    The agent's answer is recorded in ``app.services.config_sync`` either way, so
+    a refusal is visible where the stored configuration is read:
+    :func:`_config_sync_status` answers the outcome on ``GET /hosts/{id}``, and the
+    log-source and deployment-target reads mark the refused rows. The agent anchors
+    every pushed path to what its local ``agent.yaml`` grants and refuses only the
+    entries outside those grants, applying the rest (plan 0.4.3), so an accepted
+    push whose answer carries refusals is recorded as ``partial`` and logged as one
+    warning naming the host and the number of refused entries — never a path and
+    never the payload. A push that failed whole is recorded as ``failed`` with its
+    bounded error line.
+
     The frame's id is minted here: ``config_sync_frame`` carries none because a
     ``config.sync`` frame is identified by its type alone, while the registry
     correlates the agent's ``response`` with the id it echoed (plan 0.4.5's
@@ -820,7 +878,7 @@ async def push_config_sync(session: AsyncSession, host: Host) -> bool:
     frame = config_sync_frame(payload)
     frame.id = new_ulid()
     try:
-        await registry.request(host.id, frame, timeout=_CONFIG_SYNC_TIMEOUT)
+        answer = await registry.request(host.id, frame, timeout=_CONFIG_SYNC_TIMEOUT)
     except AppError as error:
         if error.code is ErrorCode.agent_offline:
             # No control channel right now: the ordinary case for a host that is
@@ -830,6 +888,7 @@ async def push_config_sync(session: AsyncSession, host: Host) -> bool:
         # answered must not turn a stored write into a failed request — a retry
         # of the same write would collide with the row it stored. The line carries
         # the host and the code, never the frame's payload or any credential.
+        config_sync.record_failed(host.id, error.message)
         logger.warning(
             "config.sync push failed for host_id=%s: code=%s",
             host.id,
@@ -837,6 +896,18 @@ async def push_config_sync(session: AsyncSession, host: Host) -> bool:
             extra={"host_id": host.id, "error_code": str(error.code)},
         )
         return False
+    outcome = config_sync.record_applied(host.id, answer.payload)
+    if outcome.status == config_sync.STATUS_PARTIAL:
+        # The push landed and the agent refused some of its entries. The line
+        # names the host and how many entries were refused; the reasons are kept
+        # in the recorded outcome for the reads that surface them, so no path and
+        # no payload text reaches this log record (plan 0.14.1).
+        logger.warning(
+            "config.sync push accepted with refused entries for host_id=%s: %d entry(ies)",
+            host.id,
+            len(outcome.rejected),
+            extra={"host_id": host.id, "rejected": len(outcome.rejected)},
+        )
     return True
 
 
@@ -1014,6 +1085,12 @@ async def get_host(
     The path id is gated by :func:`app.schemas.common.validated_host_id` before
     the read: a malformed id is ``422 invalid_host_id``, while a well-formed id
     that names no host is ``404 not_found``.
+
+    ``config_sync`` is the outcome of the host's last ``config.sync`` push as its
+    agent answered it, read from the process-local record
+    ``app.services.config_sync`` holds: it names the entries the agent refused
+    while applying the rest, and it is ``null`` before this backend process has
+    recorded any push outcome for the host.
     """
     host_id = validated_host_id(id)
     found = await _read_host_detail(session, host_id)
@@ -1021,7 +1098,12 @@ async def get_host(
         raise _host_not_found(host_id)
     host_read, counts = found
     latest = await _latest_metrics(host_read.id)
-    return HostDetail(host=host_read, counts=counts, latest_metrics=latest)
+    return HostDetail(
+        host=host_read,
+        counts=counts,
+        latest_metrics=latest,
+        config_sync=_config_sync_status(host_read.id),
+    )
 
 
 @router.patch("/{id}", response_model=HostResponse)
@@ -1234,14 +1316,23 @@ async def list_log_sources(
     At most ``_MAX_HOST_SUBRESOURCE_ROWS`` (200) sources are returned: plan 0.7.3
     publishes the list as a flat array with no pagination, so the ceiling bounds
     what one request reads for a host.
+
+    Each row's ``rejection_reason`` is the agent's refusal text from the host's
+    last ``config.sync`` push when that push refused the source, and ``null`` when
+    it did not — the one thing that tells a source the host would not take from a
+    source it simply has not read yet. The rows are built by
+    ``app.services.logs.log_sources_for_host`` and only that member is filled in
+    here, from the process-local record ``app.services.config_sync`` holds.
     """
     host = await _get_host(session, id)
-    return await log_service.log_sources_for_host(
+    rows = await log_service.log_sources_for_host(
         session,
         host.id,
         sizes=_log_source_sizes(host.id),
         limit=_MAX_HOST_SUBRESOURCE_ROWS,
     )
+    refusals = config_sync.rejections_for(host.id, config_sync.LIST_LOG_SOURCES)
+    return [row.model_copy(update={"rejection_reason": refusals.get(str(row.id))}) for row in rows]
 
 
 @router.post("/{id}/log-sources", response_model=LogSourceResponse, status_code=201)
@@ -1258,7 +1349,12 @@ async def create_log_source(
     stored value is the normalised path and never the raw request text (plan
     0.7.2). The push is best-effort for an offline host: the row is committed
     first, and the agent applies the change when it next connects (plan 0.4.2).
-    The stored source is answered under ``source``, as plan 0.7.3 publishes it.
+    An agent that refuses the new source because its path lies outside the roots
+    its local ``agent.yaml`` grants answers the push with the refusal, which
+    ``push_config_sync`` records and this response repeats on the source's
+    ``rejection_reason`` — so the row that was stored is distinguishable from one
+    the host simply has not read yet. The stored source is answered under
+    ``source``, as plan 0.7.3 publishes it.
     """
     host = await _get_host(session, id)
     clash = (
@@ -1287,7 +1383,13 @@ async def create_log_source(
         raise _conflict(_LOG_SOURCE_NAME_CONFLICT, host_id=host.id, name=body.name) from error
 
     await push_config_sync(session, host)
-    return LogSourceResponse(source=_log_source_read(source, _log_source_sizes(host.id)))
+    return LogSourceResponse(
+        source=_log_source_read(
+            source,
+            _log_source_sizes(host.id),
+            config_sync.rejections_for(host.id, config_sync.LIST_LOG_SOURCES),
+        )
+    )
 
 
 @router.patch("/{id}/log-sources/{sid}", response_model=LogSourceResponse)
@@ -1308,7 +1410,10 @@ async def update_log_source(
     streams following it ended with the documented ``source removed`` end frame
     once the change is committed; a request that neither disables nor repoints it
     leaves them open. The updated source is answered under ``source``, as plan
-    0.7.3 publishes it.
+    0.7.3 publishes it, with the agent's refusal text on ``rejection_reason`` when
+    the push that followed the write refused it — disabling or repointing an
+    un-appliable source is what lets the rest of the host's configuration apply
+    again.
     """
     host = await _get_host(session, id)
     source = (
@@ -1342,7 +1447,13 @@ async def update_log_source(
     if source.enabled is False or source.path != previous_path:
         _end_tail_streams(host.id, source.id)
     await push_config_sync(session, host)
-    return LogSourceResponse(source=_log_source_read(source, _log_source_sizes(host.id)))
+    return LogSourceResponse(
+        source=_log_source_read(
+            source,
+            _log_source_sizes(host.id),
+            config_sync.rejections_for(host.id, config_sync.LIST_LOG_SOURCES),
+        )
+    )
 
 
 # --------------------------------------------------------- host service-check routes

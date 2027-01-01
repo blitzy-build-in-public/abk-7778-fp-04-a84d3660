@@ -16,13 +16,12 @@
  *   state and age is what an operator needs.
  * - The component is presentational. Hosts arrive as props from the query the
  *   screen owns (plan 0.4.5, 0.14.1); nothing here fetches, subscribes or polls.
- *   The one timer is `useNow`, a display clock tick that redraws the age labels
- *   between reports.
+ *   The one timer is the shared `useNow` display clock (`hooks/useNow.ts`), a
+ *   one-second tick that redraws the age labels between reports.
  * - Every colour, length, font and radius comes from `theme.ts` (plan 0.6.5).
  *   The table itself is the `Table` primitive and every state is a badge or a
  *   state message, so no raw `<table>` or control exists in this file.
  */
-import { useEffect, useState } from 'react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
 import { useNavigate } from 'react-router';
 
@@ -32,6 +31,7 @@ import type { SparklineTone } from '../../components/charts/Sparkline';
 import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
+import { useNow } from '../../hooks/useNow';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 
 /* ============================================================================
@@ -62,13 +62,6 @@ export const CLOCK_SKEW_WARNING_MS = 60_000;
 /* ============================================================================
  * Internal constants — values that are not design tokens
  * ========================================================================== */
-
-/**
- * How often the age labels are redrawn. A display tick, not a poll: the rows
- * themselves come from the screen's query and its pushed invalidations (plan
- * 0.4.5).
- */
-const NOW_TICK_MS = 15_000;
 
 /** Milliseconds in a second: a unit conversion, not a design value. */
 const MS_PER_SECOND = 1_000;
@@ -154,8 +147,18 @@ const NAME_CELL_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
+/**
+ * The host name stays on one line: `Table`'s body cells wrap on
+ * `overflow-wrap: break-word`, which in the six-column geometry (name 24 %) at
+ * 768 px splits a hyphenated name such as `qa-empty-host` over three lines. With
+ * `nowrap` the column's min-content width is the whole name, so typical names
+ * fit compactly and a name too long for the screen widens the table into
+ * `Table`'s own horizontal scroll region instead of collapsing the column. The
+ * label line beneath keeps wrapping, so a long label list cannot do the same.
+ */
 const NAME_STYLE: CSSProperties = {
   color: colors.text,
+  whiteSpace: 'nowrap',
 };
 
 /** The label line under the name: small and muted so the name leads. */
@@ -336,27 +339,12 @@ function notReportingTitle(host: HostSummary): string {
  * ========================================================================== */
 
 /**
- * The browser's clock, redrawn every `intervalMs` (15 s by default).
- *
- * A display tick, not server state: it exists so an age label keeps counting
- * between two reports and a host becomes visibly stale without a refetch. The
- * one interval is cleared on unmount, and the initial value is read once
- * through `useState`'s initialiser so a re-render never re-reads the clock.
+ * The shared one-second display clock, re-exported so a screen that already
+ * imports the fleet table keeps taking its clock from here — the fleet page
+ * reads `useNow` from this module and so runs the same 1 s tick as the host
+ * header and the alert queue (`hooks/useNow.ts`, plan 0.7.5).
  */
-export function useNow(intervalMs: number = NOW_TICK_MS): number {
-  const [now, setNow] = useState<number>(() => Date.now());
-
-  useEffect(() => {
-    const handle = setInterval(() => {
-      setNow(Date.now());
-    }, intervalMs);
-    return () => {
-      clearInterval(handle);
-    };
-  }, [intervalMs]);
-
-  return now;
-}
+export { useNow };
 
 /* ============================================================================
  * Cell contents

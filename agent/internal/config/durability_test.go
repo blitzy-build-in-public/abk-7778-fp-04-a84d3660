@@ -205,6 +205,9 @@ func TestApplySyncEffectivePersistsPayload(t *testing.T) {
 			Path:         filepath.Join(root, "app.log"),
 			AllowedRoots: []string{root},
 		}},
+		// The local file grants the checkout the payload below names, so the
+		// pushed deployment target is admitted rather than refused.
+		DeploymentTargets: testManagedPayload(root).DeploymentTargets,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate on the test configuration: %v", err)
@@ -221,9 +224,12 @@ func TestApplySyncEffectivePersistsPayload(t *testing.T) {
 		t.Fatalf("marshal config.sync payload: %v", err)
 	}
 
-	next, err := cfg.ApplySync(encoded)
+	next, rejected, err := cfg.ApplySync(encoded)
 	if err != nil {
 		t.Fatalf("ApplySync: %v", err)
+	}
+	if len(rejected) != 0 {
+		t.Fatalf("ApplySync rejected %+v, want every pushed entry admitted", rejected)
 	}
 	if !reflect.DeepEqual(next.LogSources, payload.LogSources) {
 		t.Errorf("adopted log sources = %+v, want %+v", next.LogSources, payload.LogSources)
@@ -247,7 +253,7 @@ func TestApplySyncEffectivePersistsPayload(t *testing.T) {
 	assertOnlyEffectiveFile(t, stateDir)
 }
 
-func TestApplySyncEffectiveRejectedPushLeavesFileUnchanged(t *testing.T) {
+func TestApplySyncEffectiveHoldsTheAdmittedSubset(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "app.log"), []byte("line\n"), 0o600); err != nil {
 		t.Fatalf("create app.log: %v", err)
@@ -275,35 +281,49 @@ func TestApplySyncEffectiveRejectedPushLeavesFileUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal accepted payload: %v", err)
 	}
-	if _, err := cfg.ApplySync(encoded); err != nil {
+	if _, rejected, err := cfg.ApplySync(encoded); err != nil {
 		t.Fatalf("ApplySync of the accepted payload: %v", err)
-	}
-	before, err := os.ReadFile(EffectivePath(stateDir))
-	if err != nil {
-		t.Fatalf("read effective file: %v", err)
+	} else if len(rejected) != 0 {
+		t.Fatalf("ApplySync of the accepted payload rejected %+v, want none", rejected)
 	}
 
-	// A push naming a root the host never granted is refused before anything is
-	// written, so the effective file still holds the accepted payload.
-	rejected := SyncPayload{LogSources: []LogSource{{
-		ID:           "outside",
-		Path:         filepath.Join(outside, "app.log"),
-		AllowedRoots: []string{outside},
-	}}}
-	encoded, err = json.Marshal(rejected)
+	// A push holding one anchored source and one source outside every granted
+	// root applies only what it may: the refused entry is left out of the
+	// configuration and out of the effective file, so a restart cannot resurrect
+	// it, while the valid sibling is persisted as pushed.
+	mixed := SyncPayload{LogSources: []LogSource{
+		{
+			ID:           "outside",
+			Path:         filepath.Join(outside, "app.log"),
+			AllowedRoots: []string{outside},
+		},
+		{
+			ID:           "kept",
+			Path:         filepath.Join(root, "kept.log"),
+			AllowedRoots: []string{root},
+		},
+	}}
+	encoded, err = json.Marshal(mixed)
 	if err != nil {
-		t.Fatalf("marshal rejected payload: %v", err)
+		t.Fatalf("marshal mixed payload: %v", err)
 	}
-	if _, err := cfg.ApplySync(encoded); err == nil {
-		t.Fatalf("ApplySync of an out-of-anchor payload = nil error, want a rejection")
+	next, rejected, err := cfg.ApplySync(encoded)
+	if err != nil {
+		t.Fatalf("ApplySync of the mixed payload: %v", err)
+	}
+	if len(rejected) != 1 || rejected[0].List != ListLogSources || rejected[0].ID != "outside" {
+		t.Fatalf("rejections = %+v, want the one out-of-anchor source", rejected)
+	}
+	if len(next.LogSources) != 1 || next.LogSources[0].ID != "kept" {
+		t.Errorf("adopted log sources = %+v, want only the kept source", next.LogSources)
 	}
 
-	after, err := os.ReadFile(EffectivePath(stateDir))
+	stored, err := LoadEffective(stateDir)
 	if err != nil {
-		t.Fatalf("re-read effective file: %v", err)
+		t.Fatalf("LoadEffective: %v", err)
 	}
-	if string(after) != string(before) {
-		t.Errorf("effective file changed after a rejected push:\nbefore: %s\nafter:  %s", before, after)
+	if len(stored.LogSources) != 1 || stored.LogSources[0].ID != "kept" {
+		t.Errorf("effective log sources = %+v, want only the admitted source", stored.LogSources)
 	}
 	assertOnlyEffectiveFile(t, stateDir)
 }

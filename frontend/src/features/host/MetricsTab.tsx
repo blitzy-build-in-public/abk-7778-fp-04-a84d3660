@@ -25,16 +25,30 @@
  *   an error state with a retry, never an empty chart.
  *
  * Polling is `useHostMetrics`' own 30-second cadence, one report interval
- * (plan 0.4.5): this file starts no timer and overrides no interval. The tab
+ * (plan 0.4.5): this file starts no timer and overrides no interval. The poll
+ * itself re-reads only the trailing slice of a raw window (`api/queries.ts`),
+ * so the bytes each poll costs do not grow with the selected range. The tab
  * performs no host action (plan 0.9.2) — the only controls it holds are the
  * `TimeRangePicker` and the retry buttons of its error states.
+ *
+ * What the charts draw is bounded (`MAX_PLOTTED_ROWS`): a raw 6 h window holds
+ * 720 samples per series and a 30 d 5 m window 8,640, and Recharts lays out
+ * every row it is handed. The series passed to a chart are therefore reduced by
+ * min/max bucketing (`thinChartSeries`), which keeps peaks and threshold
+ * crossings while the breakdown table and the latest values still read the
+ * untrimmed points. Each chart is a memoised `MetricChart` whose props stay
+ * referentially stable while its family's data is unchanged, so one family's
+ * response does not redraw the other three, and it is drawn from a deferred
+ * copy of its series (`DeferredMetricChart`) so a switch that changes every
+ * family at once is committed as a transition in slices rather than as one
+ * long task.
  *
  * Every colour, spacing, font and length comes from `theme.ts` (plan 0.6.5).
  * No raw `<button>`, `<input>`, `<select>` or `<table>` appears here: the
  * controls and the breakdown grid are the `TimeRangePicker`, `StateMessage`,
  * `StatusBadge` and `Table` primitives.
  */
-import { useMemo, useState } from 'react';
+import { memo, useDeferredValue, useMemo, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
 import { useParams } from 'react-router';
 
@@ -48,7 +62,12 @@ import type {
   SeriesPoint,
 } from '../../api/types';
 import { MetricChart, formatMetricValue } from '../../components/charts/MetricChart';
-import type { MetricChartSeries, MetricUnit } from '../../components/charts/MetricChart';
+import type {
+  MetricChartPoint,
+  MetricChartProps,
+  MetricChartSeries,
+  MetricUnit,
+} from '../../components/charts/MetricChart';
 import { TimeRangePicker } from '../../components/charts/TimeRangePicker';
 import { StatusBadge } from '../../components/ui/Badge';
 import { Card } from '../../components/ui/Card';
@@ -123,6 +142,25 @@ const EM_DASH = '—';
 
 /** The y-domain of a percentage chart (plan 0.6.2): percentages live in 0–100. */
 const PERCENT_DOMAIN: [number, number] = [0, 100];
+
+/**
+ * Most rows one drawn chart is handed. The server answers a 6 h raw window
+ * with 720 samples per series (one per 30 s report, plan 0.4.4) and a 30 d 5 m
+ * window with 8,640, and Recharts lays out every row it is given — the 6 h
+ * range switch spent a 91 ms long task drawing them. 240 rows is at least
+ * three pixels per row across a desktop plot, so peaks and threshold crossings
+ * still read; it sits above the 120 rows a raw hour holds, so the default
+ * range is never thinned, and below the 288 rows a 24 h 5 m window holds, so
+ * every range stays bounded.
+ */
+export const MAX_PLOTTED_ROWS = 240;
+
+/**
+ * The series of a chart with nothing to plot. One shared array, so the
+ * memoised chart's `series` prop is the same reference on every render and an
+ * empty Disk or Network card is not redrawn whenever the tab re-renders.
+ */
+const EMPTY_SERIES: MetricChartSeries[] = [];
 
 /* ============================================================================
  * Threshold lookup — the rule rows the evaluator reads
@@ -210,6 +248,166 @@ function breachesThreshold(value: number | null, thresholds: readonly ThresholdI
   return thresholds.some((threshold) =>
     threshold.comparison === 'lt' ? value < threshold.value : value > threshold.value,
   );
+}
+
+/* ============================================================================
+ * Bounded plotting — at most MAX_PLOTTED_ROWS rows per chart
+ * ========================================================================== */
+
+/** A sample with the instant it sits at, in epoch milliseconds. */
+interface PreparedSample {
+  readonly ms: number;
+  readonly value: number;
+  readonly point: SeriesPoint | MetricChartPoint;
+}
+
+/** One series' samples that carry a readable timestamp, ascending by time. */
+interface PreparedSeries {
+  readonly samples: readonly PreparedSample[];
+}
+
+/** A point's instant in epoch milliseconds; the wire sends ISO text, a screen may hold numbers. */
+function sampleMs(point: SeriesPoint | MetricChartPoint): number {
+  return typeof point[0] === 'number' ? point[0] : Date.parse(point[0]);
+}
+
+/**
+ * Reduces a chart's series to at most `rowCap` plotted rows by min/max
+ * bucketing over the union of their timestamps.
+ *
+ * Why bucketing rather than every Nth sample: a spike or a threshold crossing
+ * can fall between any two dropped samples, and an operator reading a chart to
+ * see how close a host came to its alert threshold must not be shown a line
+ * that never reached it. Each bucket therefore keeps, for every series, the
+ * timestamp of its lowest and its highest value, so both extremes survive, and
+ * each series' first and last timestamp are kept as well, so every line still
+ * spans its own extent.
+ *
+ * The buckets are cut from the *union* of the series' timestamps, so the rows a
+ * chart is handed are shared by all its series: a series keeps its own points
+ * at the kept timestamps and loses nothing else, so thinning never introduces a
+ * `null` row between a series' own samples — which `connectNulls={false}` would
+ * draw as a break.
+ *
+ * At or below the cap the input is returned unchanged — the same array
+ * reference — so an unchanged family keeps the prop identity the memoised chart
+ * compares. Above it, a series that held points never comes back empty and a
+ * one-sample series keeps its single point, so an empty window and a
+ * single-sample marker both still render. `rowCap` must leave room for each
+ * series' two extents and one bucket's extremes (`4 * series.length` rows);
+ * `MAX_PLOTTED_ROWS` leaves far more, and a smaller cap still keeps the
+ * extrema of a single bucket.
+ */
+export function thinChartSeries(
+  series: MetricChartSeries[],
+  rowCap: number = MAX_PLOTTED_ROWS,
+): MetricChartSeries[] {
+  if (series.length === 0) {
+    return series;
+  }
+
+  const prepared: PreparedSeries[] = series.map((entry) => {
+    // The chart's own normalisation: one point per instant, the last value
+    // winning, and a point with no readable timestamp left out of the rows.
+    const byMs = new Map<number, PreparedSample>();
+    for (const point of entry.points) {
+      const ms = sampleMs(point);
+      if (Number.isFinite(ms)) {
+        byMs.set(ms, { ms, value: point[1], point });
+      }
+    }
+    return { samples: [...byMs.values()].sort((left, right) => left.ms - right.ms) };
+  });
+
+  const timestampSet = new Set<number>();
+  for (const item of prepared) {
+    for (const sample of item.samples) {
+      timestampSet.add(sample.ms);
+    }
+  }
+  const timestamps = [...timestampSet].sort((left, right) => left - right);
+  if (timestamps.length <= rowCap) {
+    return series;
+  }
+
+  // The extent of every series is kept unconditionally, so a line never loses
+  // its own start or end; the rest of the row budget is shared between buckets.
+  const kept = new Set<number>();
+  for (const item of prepared) {
+    const first = item.samples[0];
+    const last = item.samples[item.samples.length - 1];
+    if (first !== undefined) {
+      kept.add(first.ms);
+    }
+    if (last !== undefined) {
+      kept.add(last.ms);
+    }
+  }
+
+  // Each bucket keeps at most two timestamps per series, so the budget left
+  // after the extents decides how many buckets the rows are cut into.
+  const bucketCount = Math.max(1, Math.floor((rowCap - kept.size) / (2 * prepared.length)));
+  const bucketOfMs = new Map<number, number>();
+  for (let index = 0; index < timestamps.length; index += 1) {
+    const ms = timestamps[index];
+    if (ms !== undefined) {
+      const bucket = Math.floor((index * bucketCount) / timestamps.length);
+      bucketOfMs.set(ms, Math.min(bucketCount - 1, bucket));
+    }
+  }
+
+  for (const item of prepared) {
+    let bucket = -1;
+    let lowest: PreparedSample | undefined;
+    let highest: PreparedSample | undefined;
+    const keepExtremes = (): void => {
+      if (lowest !== undefined) {
+        kept.add(lowest.ms);
+      }
+      if (highest !== undefined) {
+        kept.add(highest.ms);
+      }
+    };
+    for (const sample of item.samples) {
+      const sampleBucket = bucketOfMs.get(sample.ms) ?? 0;
+      if (sampleBucket !== bucket) {
+        keepExtremes();
+        bucket = sampleBucket;
+        lowest = undefined;
+        highest = undefined;
+      }
+      if (!Number.isFinite(sample.value)) {
+        continue;
+      }
+      if (lowest === undefined || sample.value < lowest.value) {
+        lowest = sample;
+      }
+      if (highest === undefined || sample.value > highest.value) {
+        highest = sample;
+      }
+    }
+    keepExtremes();
+  }
+
+  return series.map((entry, index) => {
+    const item = prepared[index];
+    if (item === undefined) {
+      return entry;
+    }
+    let points: Array<SeriesPoint | MetricChartPoint> = item.samples
+      .filter((sample) => kept.has(sample.ms))
+      .map((sample) => sample.point);
+    // A series that held points never comes back empty: an empty series loses
+    // its line and reads as "no data in this window", so the first point of a
+    // series whose samples all lacked a readable timestamp is kept instead.
+    if (points.length === 0 && entry.points.length > 0) {
+      const firstPoint = entry.points[0];
+      if (firstPoint !== undefined) {
+        points = [firstPoint];
+      }
+    }
+    return { ...entry, points };
+  });
 }
 
 /* ============================================================================
@@ -349,8 +547,13 @@ function groupDiskMounts(series: readonly MetricSeries[]): DiskMount[] {
       usedPercent: latestValue(usedPoints),
       freeBytes: latestValue(group.fields.get(DISK_FIELD_FREE_BYTES)?.points ?? []),
       inodesFree: latestValue(group.fields.get(DISK_FIELD_INODES_FREE)?.points ?? []),
+      // Only the drawn series is thinned: `usedPercent`, `freeBytes` and
+      // `inodesFree` above read the newest sample of the untrimmed points, and
+      // the breakdown table shows those.
       chartSeries:
-        usedPoints.length === 0 ? [] : [{ key: DISK_SERIES_KEY, label, points: usedPoints }],
+        usedPoints.length === 0
+          ? []
+          : thinChartSeries([{ key: DISK_SERIES_KEY, label, points: usedPoints }]),
     });
   }
   return mounts;
@@ -407,7 +610,7 @@ function groupNetInterfaces(series: readonly MetricSeries[]): NetInterface[] {
         color: chartColors.net,
       });
     }
-    interfaces.push({ key: label, chartSeries });
+    interfaces.push({ key: label, chartSeries: thinChartSeries(chartSeries) });
   }
   return interfaces;
 }
@@ -640,6 +843,45 @@ function DiskBreakdown({
  * ========================================================================== */
 
 /**
+ * `MetricChart` memoised for this tab. Four family reads settle one after the
+ * other and the range anchor slides every report interval, so the tab renders
+ * several times per poll; without memoising, each of those renders would redraw
+ * every mounted chart — a 6 h raw chart lays out hundreds of rows — including
+ * the families whose data did not change. The props compared here are all
+ * referentially stable while a family's response is unchanged: the series come
+ * from a `useMemo` per query response (thinned inside it), the thresholds from
+ * a `useMemo` per rules response, the y-domain, empty sentence and empty series
+ * are module constants, and unit, title, loading and resolution label are
+ * primitives compared by value.
+ */
+const MemoMetricChart = memo(MetricChart);
+
+/**
+ * One chart of the tab: `MemoMetricChart` drawn from a deferred copy of its
+ * series.
+ *
+ * A range switch changes all four families at once — a cached range answers
+ * from the cache the moment the button is pressed — and a poll's four responses
+ * can settle in one batch, so nine Recharts charts are redrawn in a single
+ * commit. Each chart is several milliseconds of main-thread work, which is what
+ * makes a switch a long task. Holding the series back by one deferred value
+ * makes React render the charts as a transition and yield between them, so the
+ * tab's headings, range buttons and tables still update in the urgent render
+ * while the nine plots are drawn in time slices.
+ *
+ * While the deferred render is pending the chart keeps the series it already
+ * had — the same thing `keepPreviousData` shows while a ranged read is in
+ * flight — so nothing blanks. `useDeferredValue` returns the value it is given
+ * on the first render, so a chart mounted with its data in hand draws at once.
+ */
+const DeferredMetricChart = memo(function DeferredMetricChart(
+  props: MetricChartProps,
+): ReactElement {
+  const series = useDeferredValue(props.series);
+  return <MemoMetricChart {...props} series={series} />;
+});
+
+/**
  * The Metrics tab: CPU, memory, disk and network for the host named in the
  * route, each chart drawn against the alert thresholds of the rules that judge
  * it, and the resolution the server chose named on every chart.
@@ -698,12 +940,18 @@ export function MetricsTab(): ReactElement {
     [rules, hostId],
   );
 
+  // The drawn series are thinned to `MAX_PLOTTED_ROWS` rows here, in the same
+  // `useMemo` that builds them: the result keeps its identity while the family's
+  // response is unchanged, which is what lets the memoised chart skip a render,
+  // and the latest values below still read the untrimmed points.
   const cpuSeries = useMemo<MetricChartSeries[]>(() => {
     if (cpuQuery.data === undefined) {
       return [];
     }
     const points = cpuTotalPoints(cpuQuery.data.series);
-    return points.length === 0 ? [] : [{ key: CPU_SERIES_KEY, label: 'total', points }];
+    return points.length === 0
+      ? []
+      : thinChartSeries([{ key: CPU_SERIES_KEY, label: 'total', points }]);
   }, [cpuQuery.data]);
 
   const memSeries = useMemo<MetricChartSeries[]>(() => {
@@ -714,7 +962,7 @@ export function MetricsTab(): ReactElement {
     if (used === undefined || used.points.length === 0) {
       return [];
     }
-    return [{ key: MEM_SERIES_KEY, label: 'used', points: used.points }];
+    return thinChartSeries([{ key: MEM_SERIES_KEY, label: 'used', points: used.points }]);
   }, [memQuery.data]);
 
   const cpuLatest = useMemo<Map<string, number> | null>(
@@ -749,7 +997,11 @@ export function MetricsTab(): ReactElement {
   // One chart per filesystem and per interface, because `MetricChart` keys both
   // the row column it plots and the family colour by a series' `key`: two
   // filesystems keyed `disk` would share one column, and the second would
-  // overwrite the first.
+  // overwrite the first. Each of those charts is titled in the same
+  // "<family> usage" form CPU and Memory already use, with the mount or the
+  // interface after the em dash `MetricChart`'s accessible name separates its
+  // parts with (plan 0.7.5), so a card holding several charts says which one an
+  // operator is reading and a card with nothing to plot still names its family.
   const diskCharts = diskMounts.filter((mount) => mount.chartSeries.length > 0);
   const netCharts = netInterfaces.filter((entry) => entry.chartSeries.length > 0);
 
@@ -764,7 +1016,7 @@ export function MetricsTab(): ReactElement {
         <div style={CARD_BODY_STYLE}>
           {cpuQuery.error === null ? (
             <>
-              <MetricChart
+              <DeferredMetricChart
                 title="CPU usage"
                 series={cpuSeries}
                 unit="%"
@@ -788,7 +1040,7 @@ export function MetricsTab(): ReactElement {
         <div style={CARD_BODY_STYLE}>
           {memQuery.error === null ? (
             <>
-              <MetricChart
+              <DeferredMetricChart
                 title="Memory usage"
                 series={memSeries}
                 unit="%"
@@ -817,8 +1069,9 @@ export function MetricsTab(): ReactElement {
           ) : (
             <>
               {diskCharts.length === 0 ? (
-                <MetricChart
-                  series={[]}
+                <DeferredMetricChart
+                  title="Disk usage"
+                  series={EMPTY_SERIES}
                   unit="%"
                   yDomain={PERCENT_DOMAIN}
                   loading={diskQuery.isLoading}
@@ -827,8 +1080,9 @@ export function MetricsTab(): ReactElement {
                 />
               ) : (
                 diskCharts.map((mount) => (
-                  <MetricChart
+                  <DeferredMetricChart
                     key={mount.key}
+                    title={`Disk usage — ${mount.label}`}
                     series={mount.chartSeries}
                     unit="%"
                     yDomain={PERCENT_DOMAIN}
@@ -856,8 +1110,9 @@ export function MetricsTab(): ReactElement {
           ) : netCharts.length === 0 ? (
             // The network family has no alert rule in plan 0.4.6, so no chart
             // here ever draws a threshold line.
-            <MetricChart
-              series={[]}
+            <DeferredMetricChart
+              title="Network usage"
+              series={EMPTY_SERIES}
               unit="B/s"
               loading={netQuery.isLoading}
               emptyMessage={EMPTY_WINDOW_MESSAGE}
@@ -865,8 +1120,9 @@ export function MetricsTab(): ReactElement {
             />
           ) : (
             netCharts.map((entry) => (
-              <MetricChart
+              <DeferredMetricChart
                 key={entry.key}
+                title={`Network usage — ${entry.key}`}
                 series={entry.chartSeries}
                 unit="B/s"
                 loading={netQuery.isLoading}

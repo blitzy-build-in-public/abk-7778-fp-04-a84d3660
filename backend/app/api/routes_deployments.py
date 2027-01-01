@@ -151,7 +151,7 @@ from app.schemas.deployments import (
     RollbackResponse,
 )
 from app.security.tickets import Ticket, TicketResource
-from app.services import deployments
+from app.services import config_sync, deployments
 
 __all__ = ["router"]
 
@@ -398,6 +398,13 @@ async def list_deployment_targets(
     with an empty list — an operator who has not configured a target yet sees that,
     not a failure — while an id that names no host is ``404 not_found``: asking about a
     host that does not exist should not read like a host with no targets.
+
+    Each row's ``rejection_reason`` is the agent's refusal text from the host's last
+    ``config.sync`` push when that push refused the target — its ``repo_path`` or
+    ``compose_file`` lies outside the deployable paths the host's local ``agent.yaml``
+    grants — and ``None`` when it did not (plan 0.4.3). It is filled here from the
+    process-local record ``app.services.config_sync`` holds, keyed by the target id as
+    decimal text.
     """
     host = await _get_host(session, id)
     rows = (
@@ -407,7 +414,13 @@ async def list_deployment_targets(
             .order_by(DeploymentTarget.id)
         )
     ).scalars()
-    return [DeploymentTargetRead.model_validate(row) for row in rows]
+    refusals = config_sync.rejections_for(host.id, config_sync.LIST_DEPLOYMENT_TARGETS)
+    return [
+        DeploymentTargetRead.model_validate(row).model_copy(
+            update={"rejection_reason": refusals.get(str(row.id))}
+        )
+        for row in rows
+    ]
 
 
 @router.post(
@@ -440,7 +453,11 @@ async def create_deployment_target(
     token (plan 0.14.1); an offline agent is answered ``False`` without a warning and
     applies the configuration when it next connects (plan 0.4.2). The created target is
     answered under ``target``, the wrapper plan 0.7.3 publishes for this create and the
-    API's other single-object write responses use, at ``201``.
+    API's other single-object write responses use, at ``201``, with the agent's refusal
+    text on ``rejection_reason`` when the push that followed the write refused the
+    target: the agent deploys only checkouts inside the paths the host's local
+    ``agent.yaml`` grants (plan 0.4.3), so a stored target the host refused says so
+    instead of reading like one it has not received yet.
     """
     host = await _get_host(session, id)
     target = DeploymentTarget(
@@ -455,7 +472,12 @@ async def create_deployment_target(
     session.add(target)
     await session.commit()
     await push_config_sync(session, host)
-    return DeploymentTargetResponse(target=DeploymentTargetRead.model_validate(target))
+    refusals = config_sync.rejections_for(host.id, config_sync.LIST_DEPLOYMENT_TARGETS)
+    return DeploymentTargetResponse(
+        target=DeploymentTargetRead.model_validate(target).model_copy(
+            update={"rejection_reason": refusals.get(str(target.id))}
+        )
+    )
 
 
 # ------------------------------------------------------------------ deployment routes

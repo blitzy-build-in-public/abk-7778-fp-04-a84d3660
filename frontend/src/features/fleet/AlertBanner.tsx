@@ -143,12 +143,23 @@ const SEVERITY_TONES: Record<AlertSeverity, StatusTone> = {
  * row still holds one line. `colors.critical` is deliberately absent from the
  * surface: the token set paints status through the badge tone, and the bar
  * takes `colors.surface` with a `colors.border` edge in both states.
+ *
+ * The bar carries the page gutter itself: `AppShell` mounts it raw in the
+ * content column, between the header and `<main>`, so without a margin it spans
+ * the column edge to edge while every card sits inside `<main>`'s `space[5]`
+ * padding. `marginInline: space[5]` matches that 24 px card inset on both
+ * sides and `marginBlockStart: space[5]` keeps the same 24 px off the header;
+ * there is no bottom margin because `<main>`'s own top padding already leaves
+ * the 24 px gap below the bar that it gives every card. `minWidth: 0` stays so
+ * the bar still shrinks inside a narrow column rather than widening it.
  */
 const BAR_STYLE: CSSProperties = {
   display: 'flex',
   flexWrap: 'wrap',
   alignItems: 'center',
   gap: space[2],
+  marginBlockStart: space[5],
+  marginInline: space[5],
   paddingBlock: space[1],
   paddingInline: space[3],
   backgroundColor: colors.surface,

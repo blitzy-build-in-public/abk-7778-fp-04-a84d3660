@@ -32,10 +32,14 @@ Four decisions are recorded here because a reader would otherwise expect the opp
   ``admin`` would leave a fleet nobody can administer, because every route that could
   restore an admin — this one included — is admin-only; that one change is refused with
   ``409 conflict``. Everything else follows the request's fields verbatim.
-* **A deactivated account loses access by being refused, not by revoking its sessions.**
-  Its next request fails :func:`app.api.deps.get_current_user` on ``is_active`` (plan
-  0.3.2), which is the mechanism the plan relies on, so nothing here reaches into
-  ``sessions``.
+* **A credential or status change ends every live credential the account holds.** Setting
+  a password or deactivating an account revokes that account's live ``sessions`` rows in
+  the same transaction as the change, so a refresh cookie captured beforehand cannot mint
+  another access token for the rest of its 7-day life (plan 0.7.2), and after the commit
+  voids its outstanding single-use tickets and closes its open dashboard sockets, the
+  teardown logout performs (plan 0.4.5). A role-only change revokes nothing:
+  :func:`app.api.deps.get_current_user` reads ``users.role`` on every request, so the next
+  request already sees the new role (plan 0.3.2).
 
 Both mutations answer with :class:`~app.schemas.users.UserResponse` — plan 0.7.3's
 ``{user}`` shape, which the dashboard client reads — and ``GET /users`` answers with a
@@ -51,19 +55,23 @@ logic worth its own module, and this surface has none.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import Any, Final
 
 from fastapi import APIRouter, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import AdminDep, SessionDep
 from app.db.models import Role as DbRole
+from app.db.models import Session as SessionRow
 from app.db.models import User
 from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
 from app.schemas.users import UserCreate, UserRead, UserResponse, UserUpdate
 from app.security.passwords import hash_password
+from app.security.tickets import tickets
+from app.services import realtime
 
 __all__ = ["router"]
 
@@ -94,6 +102,13 @@ _MAX_USER_ROWS: Final[int] = 500
 _EMAIL_TAKEN: Final[str] = "an account with this email address already exists"
 _LAST_ADMIN: Final[str] = "the last active admin account cannot be demoted or deactivated"
 _USER_NOT_FOUND: Final[str] = "no user has this id"
+
+# The close reasons the realtime hub carries on the frame that ends an account's open
+# dashboard sockets when its live credentials are withdrawn (plan 0.4.5). Fixed strings,
+# never anything the request wrote: the frame tells the browser why it was closed without
+# echoing a field of the payload back to it.
+_CREDENTIALS_CHANGED: Final[str] = "credentials changed"
+_ACCOUNT_DEACTIVATED: Final[str] = "account deactivated"
 
 # The two refusals every route here can answer with, declared so the OpenAPI document
 # describes them: FastAPI documents only the success shape otherwise. The 401 is
@@ -263,9 +278,17 @@ async def update_user(
 
     A supplied password is hashed exactly as it is on creation — on a worker thread, so the
     event loop keeps serving while argon2 runs — and reaches nothing else.
-    Sessions of a deactivated account are deliberately left alone:
-    :func:`app.api.deps.get_current_user` refuses that account's next request on
-    ``is_active`` (plan 0.3.2), which is the plan's mechanism for it.
+
+    Setting a password or deactivating the account revokes every live credential it holds.
+    Its unrevoked ``sessions`` rows are revoked in the same transaction as the change, so a
+    refresh cookie captured beforehand cannot mint another access token for the rest of the
+    refresh TTL (plan 0.7.2); after the commit, its outstanding single-use tickets are
+    voided before its dashboard sockets are closed (plan 0.4.5, plan 0.3.2), the order
+    logout uses so no ticket can open a socket after the close. When one request sets both
+    a password and ``is_active: false`` that is a single revocation pass, and the close
+    reason is ``"credentials changed"``. A role-only change and a reactivation revoke
+    nothing: :func:`app.api.deps.get_current_user` reads the role on every request, and a
+    reactivated account has no live session to end.
     """
     user = await session.get(User, id)
     if user is None:
@@ -300,6 +323,33 @@ async def update_user(
     if "password" in changes:
         user.password_hash = await asyncio.to_thread(hash_password, changes["password"])
 
+    # A new password or deactivation invalidates everything the account could still present:
+    # a stolen refresh cookie would otherwise keep minting access tokens for the rest of its
+    # 7-day life, and a signed-in socket would outlive the deactivation (plan 0.7.2, 0.4.5).
+    # The session rows are revoked in the change's own transaction, so the credential and
+    # the revocation land together or not at all. A role change needs none of this —
+    # ``get_current_user`` reads ``users.role`` per request (plan 0.3.2) — and neither does
+    # a reactivation, which only ever restores access.
+    revokes = "password" in changes or ("is_active" in changes and not new_active)
+    if revokes:
+        await session.execute(
+            update(SessionRow)
+            .where(SessionRow.user_id == user.id, SessionRow.revoked_at.is_(None))
+            .values(revoked_at=datetime.now(UTC))
+        )
+
     await session.commit()
+
+    if revokes:
+        # Tickets first, sockets second: a ticket presented between a socket close and a
+        # ticket revocation could open a socket nothing afterwards closes.
+        await tickets.revoke_for_user(user.id)
+        # The module-level hop through ``realtime`` rather than a bound import of its
+        # ``hub`` is deliberate: ``realtime.reset_hub`` rebinds that name, and a bound
+        # import would leave this route closing sockets on a hub the process no longer
+        # publishes to.
+        reason = _CREDENTIALS_CHANGED if "password" in changes else _ACCOUNT_DEACTIVATED
+        await realtime.hub.close_user(user.id, reason=reason)
+
     await session.refresh(user)
     return UserResponse(user=UserRead.model_validate(user))

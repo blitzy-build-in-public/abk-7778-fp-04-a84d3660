@@ -46,6 +46,12 @@
  * control, never retries and never falls back to poll-only, while the row's
  * stored excerpt still renders (AAP 0.4.5, 0.7.5, 0.14.1).
  *
+ * A finished run's summary line reports the duration the shared formatter
+ * (`format.ts`) gives, and never a figure of its own: a run that finished inside
+ * its first second reads `Duration <1s`, and a run of about a second reads
+ * `Duration 1s` — the same strings the history table and the host tab's
+ * current-commit card print for the same record (AAP 0.7.5).
+ *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub from
  * `test/render.tsx` and its own WebSocket registry, renders through
  * `renderWithProviders`, and resets the shared stream and session stores
@@ -171,6 +177,20 @@ const RUNNING_EXCERPT_ROW: Deployment = {
   ...DEPLOYMENT,
   output_excerpt: 'stored excerpt line\n',
 };
+
+/**
+ * The durations the finished-run summary must report beside the shared
+ * formatter's label: the sub-second run both reviews found reading `Duration 1s`
+ * here and `0s` in the history row, and a run of about a second.
+ */
+const FINISHED_DURATION_CASES: readonly {
+  readonly label: string;
+  readonly finishedAt: string;
+  readonly expected: string;
+}[] = [
+  { label: 'a sub-second run', finishedAt: '2026-05-04T10:15:00.533Z', expected: '<1s' },
+  { label: 'a run of about a second', finishedAt: '2026-05-04T10:15:01.019Z', expected: '1s' },
+];
 
 /** One form of the id a caller may hand the panel. */
 interface IdForm {
@@ -553,4 +573,24 @@ describe('DeploymentProgress: a deployment the progress socket reports as not fo
     expect(fetchStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
     expect(registry.instances).toHaveLength(1);
   });
+});
+
+/* ============================================================================
+ * A finished run's duration
+ * ========================================================================== */
+
+describe("DeploymentProgress: a finished run's duration", () => {
+  it.each(FINISHED_DURATION_CASES)(
+    'reports $expected in the summary for $label',
+    async ({ finishedAt, expected }) => {
+      installStub([{ ...TERMINAL_ROW, finished_at: finishedAt }]);
+
+      renderWithProviders(<DeploymentProgress deploymentId={DEPLOYMENT_ID} />);
+
+      // The list already holds the finished row, so the summary line is on
+      // screen without a frame from the socket — and reads exactly what the
+      // shared formatter gives for this record's span.
+      expect(await screen.findByText(`Duration ${expected}`)).toBeInTheDocument();
+    },
+  );
 });

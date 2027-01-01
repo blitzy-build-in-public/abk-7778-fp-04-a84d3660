@@ -140,6 +140,31 @@ def test_log_path_accepts_a_root_reached_through_a_symlink(tmp_path: Path) -> No
     assert validate_log_path(str(candidate), str(link)) == str(candidate)
 
 
+def test_log_path_accepts_a_symlinked_file_inside_the_root(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    (root / "inner").mkdir(parents=True)
+    (root / "inner" / "app.log").write_text("line\n")
+    candidate = root / "app.log"
+    candidate.symlink_to(root / "inner" / "app.log")
+
+    assert validate_log_path(str(candidate), str(root)) == str(candidate)
+
+
+def test_log_path_refuses_a_symlink_that_resolves_to_the_root(tmp_path: Path) -> None:
+    """A symlink lexically inside the root that resolves onto the root names a directory."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "inner.log").write_text("line\n")
+    (root / "self").symlink_to(root)
+
+    error = _rejection(validate_log_path, str(root / "self"), str(root))
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 400
+    assert error.message == (
+        "log path must be absolute, contain no '..' segment and lie inside its allowed root"
+    )
+
+
 @pytest.mark.parametrize(
     ("path", "root", "expected"),
     [
@@ -147,9 +172,6 @@ def test_log_path_accepts_a_root_reached_through_a_symlink(tmp_path: Path) -> No
         ("/var/log/fleetview/app.log", "/var/log", "/var/log/fleetview/app.log"),
         ("/var/log//fleetview/app.log", "/var/log", "/var/log/fleetview/app.log"),
         ("/var/log/app.log", "/var/log/", "/var/log/app.log"),
-        ("/var/log/", "/var/log", "/var/log"),
-        ("/var/log", "/var/log", "/var/log"),
-        ("/var/logs", "/var/logs", "/var/logs"),
         ("/var/log/../log/app.log", "/var/log", "/var/log/app.log"),
         ("/etc/passwd", "/", "/etc/passwd"),
     ],
@@ -174,6 +196,28 @@ def test_log_path_normalises_and_accepts_a_contained_path(
 )
 def test_log_path_refuses_escape_and_relative_arguments(path: str, root: str) -> None:
     assert _rejection(validate_log_path, path, root).code is ErrorCode.validation_error
+
+
+@pytest.mark.parametrize(
+    ("path", "root"),
+    [
+        pytest.param("/var/log", "/var/log", id="the-root-itself"),
+        pytest.param("/var/log/", "/var/log", id="the-root-with-a-trailing-slash"),
+        pytest.param("/var/log", "/var/log/", id="the-root-against-a-trailing-slash-root"),
+        pytest.param("/var/logs", "/var/logs", id="a-root-sharing-a-prefix-with-another"),
+        pytest.param("/var/log/.", "/var/log", id="a-dot-segment-resolving-to-the-root"),
+        pytest.param("/", "/", id="the-filesystem-root-itself"),
+    ],
+)
+def test_log_path_refuses_the_root_itself(path: str, root: str) -> None:
+    """A log source names a file inside the root, so the root directory is refused."""
+    error = _rejection(validate_log_path, path, root)
+    assert error.code is ErrorCode.validation_error
+    assert error.status_code == 400
+    assert error.message == (
+        "log path must be absolute, contain no '..' segment and lie inside its allowed root"
+    )
+    assert path not in error.message
 
 
 @pytest.mark.parametrize(

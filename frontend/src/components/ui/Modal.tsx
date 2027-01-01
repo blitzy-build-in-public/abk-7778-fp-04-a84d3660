@@ -325,6 +325,10 @@ function isPresent(node: ReactNode): boolean {
  * Modal
  * ========================================================================== */
 
+/**
+ * Props of {@link Modal}: the dialog's open state, title, body, dismissal
+ * callback and optional footer and description.
+ */
 export interface ModalProps {
   /** Whether the dialog is in the document. While false the component renders nothing at all. */
   open: boolean;
@@ -510,8 +514,16 @@ export function Modal({
  * ConfirmDialog
  * ========================================================================== */
 
+/**
+ * The tone of a {@link ConfirmDialog}'s confirm action: `danger` for an
+ * irreversible action, `primary` otherwise.
+ */
 export type ConfirmDialogVariant = 'danger' | 'primary';
 
+/**
+ * Props of {@link ConfirmDialog}: the question it asks, the two actions and the
+ * pending state that keeps it open.
+ */
 export interface ConfirmDialogProps {
   open: boolean;
   title: string;

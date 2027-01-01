@@ -30,8 +30,8 @@
  * Every case runs the real component over the repository's own doubles —
  * `test/render.tsx`'s fetch stub and fake WebSocket (AAP 0.5.4 pins no mocking
  * library) — with the clock pinned and the timers faked, so the page's
- * 15-second `useNow` tick and its 15-second fleet poll never depend on the wall
- * clock and a failure is a defect rather than a flake (AAP 0.14.2).
+ * one-second `useNow` display tick and its 15-second fleet poll never depend on
+ * the wall clock and a failure is a defect rather than a flake (AAP 0.14.2).
  */
 import type { QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, screen, within } from '@testing-library/react';
@@ -614,8 +614,8 @@ beforeEach(() => {
   resetAuthForTests();
   resetStreamForTests();
   // AAP 0.14.2: no wall clock. The clock pins "now" for report ages and the
-  // fake timers hold back the page's 15-second tick and its 15-second poll, so
-  // neither runs unless a case advances them.
+  // fake timers hold back the page's one-second display tick and its 15-second
+  // poll, so neither runs unless a case advances them.
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
 });
@@ -823,7 +823,9 @@ describe('FleetOverviewPage — the controlled host scope', () => {
     mountPage(fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }));
     await waitForTwoHostTable();
 
-    fireEvent.change(screen.getByLabelText('Host'), { target: { value: DB_ID } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Host scope' }), {
+      target: { value: DB_ID },
+    });
 
     await waitUntil(() => {
       expect(screen.getByText(HOST_DETAIL_WITNESS)).toBeInTheDocument();

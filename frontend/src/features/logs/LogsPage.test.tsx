@@ -446,10 +446,10 @@ describe('LogsPage: the cross-host search', () => {
       expect(logRequests(stub)).toHaveLength(1);
     });
     await waitFor(() => {
-      expect(screen.getByLabelText('Host')).toBeEnabled();
+      expect(screen.getByLabelText('Filter by host')).toBeEnabled();
     });
 
-    fireEvent.change(screen.getByLabelText('Host'), { target: { value: HOST_A } });
+    fireEvent.change(screen.getByLabelText('Filter by host'), { target: { value: HOST_A } });
     fireEvent.change(screen.getByLabelText('Level'), { target: { value: 'error' } });
     fireEvent.change(screen.getByLabelText('Query'), { target: { value: '  payment-gateway  ' } });
 
@@ -875,10 +875,10 @@ describe('LogsPage: the live tail', () => {
     renderWithProviders(<LogsPage />);
     await screen.findByText(FIRST_ROW.message);
     await waitFor(() => {
-      expect(screen.getByLabelText('Host')).toBeEnabled();
+      expect(screen.getByLabelText('Filter by host')).toBeEnabled();
     });
 
-    fireEvent.change(screen.getByLabelText('Host'), { target: { value: HOST_A } });
+    fireEvent.change(screen.getByLabelText('Filter by host'), { target: { value: HOST_A } });
     fireEvent.click(screen.getByRole('button', { name: 'Search' }));
 
     await waitFor(() => {
@@ -919,7 +919,7 @@ describe('LogsPage: the live tail', () => {
 
     // A source belongs to one host: submitting another host filter ends the tail
     // instead of leaving a stream running for a host the search no longer names.
-    fireEvent.change(screen.getByLabelText('Host'), { target: { value: HOST_B } });
+    fireEvent.change(screen.getByLabelText('Filter by host'), { target: { value: HOST_B } });
     fireEvent.click(screen.getByRole('button', { name: 'Search' }));
 
     expect(
@@ -951,10 +951,10 @@ describe('LogsPage: the live tail', () => {
     renderWithProviders(<LogsPage />);
     await screen.findByText(FIRST_ROW.message);
     await waitFor(() => {
-      expect(screen.getByLabelText('Host')).toBeEnabled();
+      expect(screen.getByLabelText('Filter by host')).toBeEnabled();
     });
 
-    fireEvent.change(screen.getByLabelText('Host'), { target: { value: HOST_A } });
+    fireEvent.change(screen.getByLabelText('Filter by host'), { target: { value: HOST_A } });
     fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     await waitFor(() => {
       expect(screen.getByLabelText('Tail source')).toBeEnabled();
@@ -1026,7 +1026,7 @@ describe('LogsPage: the live tail', () => {
     renderWithProviders(<LogsPage />);
     await screen.findByText(FIRST_ROW.message);
     await waitFor(() => {
-      expect(screen.getByLabelText('Host')).toBeEnabled();
+      expect(screen.getByLabelText('Filter by host')).toBeEnabled();
     });
 
     // With no host chosen at all the card still names the missing host.
@@ -1046,7 +1046,7 @@ describe('LogsPage: the live tail', () => {
 
     // A host picked in the Host select without pressing Search names the
     // search that loads its sources rather than claiming no host is chosen.
-    fireEvent.change(screen.getByLabelText('Host'), { target: { value: HOST_A } });
+    fireEvent.change(screen.getByLabelText('Filter by host'), { target: { value: HOST_A } });
 
     expect(
       await screen.findByText("Choose Search above to load this host's log sources."),
@@ -1089,10 +1089,10 @@ describe('LogsPage: the live tail', () => {
     renderWithProviders(<LogsPage />);
     await screen.findByText(FIRST_ROW.message);
     await waitFor(() => {
-      expect(screen.getByLabelText('Host')).toBeEnabled();
+      expect(screen.getByLabelText('Filter by host')).toBeEnabled();
     });
 
-    fireEvent.change(screen.getByLabelText('Host'), { target: { value: HOST_A } });
+    fireEvent.change(screen.getByLabelText('Filter by host'), { target: { value: HOST_A } });
     fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     await waitFor(() => {
       expect(screen.getByLabelText('Tail source')).toBeEnabled();

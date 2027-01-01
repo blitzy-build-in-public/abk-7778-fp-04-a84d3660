@@ -142,6 +142,13 @@ log_sources:
 #   service_name: the systemd unit or the compose service to restart.
 #   compose_file: absolute path of the compose file; required for and only
 #                 validated on a "compose" target.
+# These targets are also the host's grant for config.sync pushes: a pushed
+# target's repo_path and compose_file must lie inside the repo_path or
+# compose_file of a target listed here. A push may narrow the deployable paths
+# but can never widen or add one, so a host that lists no target grants no
+# deployable path and refuses every pushed target. A refused entry is dropped
+# from the pushed list and reported in the agent's answer while the rest of the
+# push applies.
 # Default: none (no deploy target).
 deployment_targets:
   - id: web-app

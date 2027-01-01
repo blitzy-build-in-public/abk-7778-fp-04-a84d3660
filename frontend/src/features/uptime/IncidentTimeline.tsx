@@ -20,7 +20,7 @@
  * - Grouped by local calendar day. One module-level `Intl.DateTimeFormat`
  *   renders the day heading and one renders the row time; the timeline is
  *   absolute time, never "3 minutes ago".
- * - A row is the time, the host, a kind label, the summary and — only when
+ * - A row is the time, the host, a kind badge, the summary and — only when
  *   the row came from an alert — a link to it. The host name links to
  *   `/hosts/{host_id}`, the route that exists. The alert link carries
  *   `?alert=<id>` from `Incident['alert_id']`: `AlertsPage` reads that
@@ -28,11 +28,23 @@
  *   the link promises is delivered rather than left to the operator to find.
  *   A row with no `alert_id` shows no link rather than a dead one (AAP 0.7.5 —
  *   the panel states its own gaps).
- * - A kind is a vocabulary label, not a status: colour means host or alert
- *   status (AAP 0.7.5), so no kind is tinted. `Incident['kind']` is a plain
- *   string on the wire so a new backend event cannot break an older bundle
- *   (see `frontend/src/api/types.ts`), which is why the label map is total over
- *   today's kinds and `kindLabel` humanises anything else.
+ * - The kind is a `StatusBadge` filled with the tone its meaning earns, so a
+ *   status colour says the same thing here as everywhere else (AAP 0.7.5 — a
+ *   red badge always means something is wrong): a host going down takes the
+ *   `down` tone and an alert firing or a deployment failing `critical`, which
+ *   are the same critical fill, while a host coming back and an alert
+ *   resolving are `up`, an acknowledgement is `warning` and a silenced alert is
+ *   `neutral`. `Incident['kind']` is a plain string on the wire so a new
+ *   backend event cannot break an older bundle (see
+ *   `frontend/src/api/types.ts`), which is why the label and tone maps cover
+ *   today's kinds and `kindLabel`/`kindTone` carry anything else through
+ *   humanised and neutral rather than failing.
+ * - A summary is the backend's sentence with the one machine-readable token it
+ *   carries humanised: a host-down interval's cause is a controlled snake_case
+ *   token (`app.services.uptime.OPEN_REASONS`) that the API writes as
+ *   `"{host} went down ({reason})"`, so the trailing reason reads as words —
+ *   `(silence)` becomes `(stopped reporting)` — while every other summary,
+ *   including an alert's parenthesised target, is rendered exactly as it came.
  * - `undefined` rows is the loading surface, `[]` is the complete answer "no
  *   incidents in this window", and a non-empty error replaces the list. Rows
  *   already on screen stay while a new window loads.
@@ -46,6 +58,8 @@ import type { CSSProperties, ReactElement } from 'react';
 import { Link } from 'react-router';
 
 import type { Incident, SlaWindow } from '../../api/types';
+import { StatusBadge } from '../../components/ui/Badge';
+import type { StatusTone } from '../../components/ui/Badge';
 import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import {
@@ -135,6 +149,114 @@ function kindLabel(kind: string): string {
     return 'Event';
   }
   return `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
+}
+
+/**
+ * The tone each kind is drawn in, from the same vocabulary every other status
+ * surface uses (`StatusTone` in `components/ui/Badge.tsx`): a fault is
+ * `critical`, a recovery is `up`, an acknowledgement is `warning` and a
+ * silenced alert is `neutral` because silencing is an administrative act, not a
+ * change in the alert's state (AAP 0.4.6, 0.7.5).
+ *
+ * `host_down` takes `down` rather than `critical` for the reason the badge
+ * documents: `down` is the fill for a host that has gone silent and is the same
+ * critical colour, so a host-down entry and a firing alert read alike while the
+ * tone names what happened. A kind outside this map — one a newer backend sends
+ * — is drawn `neutral` instead of borrowing a colour it has not earned.
+ */
+const KIND_TONES: Readonly<Record<string, StatusTone>> = {
+  host_down: 'down',
+  host_up: 'up',
+  alert_firing: 'critical',
+  alert_acknowledged: 'warning',
+  alert_resolved: 'up',
+  alert_silenced: 'neutral',
+  deployment_failed: 'critical',
+};
+
+/**
+ * The tone for a kind: the mapped one when there is one, `neutral` otherwise,
+ * so an unrecognised event still renders with a label and no false alarm.
+ */
+function kindTone(kind: string): StatusTone {
+  return KIND_TONES[kind] ?? 'neutral';
+}
+
+/**
+ * The wording each controlled reason token becomes on screen. The tokens are
+ * the vocabulary `GET /api/v1/incidents` puts inside a host-down summary —
+ * `app.services.uptime.OPEN_REASONS` on the backend — and the codes the
+ * liveness sweep, channel presence and the interval closer actually record
+ * (`silence`, `agent_disconnected`, `host_down`, `closed`, `auth_failed`).
+ */
+const REASON_LABELS: Readonly<Record<string, string>> = {
+  silence: 'stopped reporting',
+  agent_disconnected: 'agent disconnected',
+  host_down: 'host down',
+  closed: 'interval closed',
+  auth_failed: 'authentication failed',
+};
+
+/**
+ * The shape a reason token has: lower-case snake_case, the pattern
+ * `app.services.uptime._REASON_PATTERN` enforces on the backend
+ * (`^[a-z][a-z0-9_]{0,63}$`, bound omitted here because a token of any length
+ * is still a token to humanise).
+ */
+const REASON_TOKEN = /^[a-z][a-z0-9_]*$/;
+
+/**
+ * The marker a host-down summary carries ahead of its reason. The backend
+ * builds that row as `"{host} went down ({reason})"`
+ * (`backend/app/services/sla.py`), and no other timeline kind uses the shape:
+ * an alert summary reads `"{rule} {verb} on {host}"` with its target appended
+ * as a second parenthetical.
+ */
+const DOWN_SUMMARY_MARKER = ' went down (';
+
+/**
+ * A timeline summary with its raw reason token humanised.
+ *
+ * Only one shape is rewritten: a summary the backend built as
+ * `"{host} went down ({reason})"` whose **trailing** parenthetical holds a
+ * controlled reason token. `silence` becomes `stopped reporting` and the rest
+ * of the known vocabulary is in {@link REASON_LABELS}; any other snake_case
+ * token has its underscores turned into spaces (`custom_reason` → `custom
+ * reason`). Everything else is returned verbatim: a trailing parenthetical
+ * that is not a token — an alert's target such as `(/)`, `(nginx.service)` or
+ * `(CPU above 90%)`, or a plain word like `(disk)` that names no known reason
+ * — and any summary that is not a host-down sentence at all. Nothing before
+ * the reason is touched, so the host name and the sentence around it stay the
+ * backend's own words.
+ */
+function humaniseSummary(summary: string): string {
+  if (!summary.endsWith(')')) {
+    return summary;
+  }
+  const markerAt = summary.lastIndexOf(DOWN_SUMMARY_MARKER);
+  if (markerAt === -1) {
+    return summary;
+  }
+  // The parenthetical the marker opens must be the one that closes the string:
+  // an earlier ')' means the trailing text belongs to some other clause.
+  const open = markerAt + DOWN_SUMMARY_MARKER.length - 1;
+  const close = summary.length - 1;
+  if (summary.indexOf(')', open) !== close) {
+    return summary;
+  }
+
+  const token = summary.slice(open + 1, close);
+  if (!REASON_TOKEN.test(token)) {
+    return summary;
+  }
+  const known = REASON_LABELS[token];
+  // A snake_case token is a controlled code whatever its spelling; a plain
+  // lower-case word with no underscore and no mapping is ordinary prose.
+  const wording = known ?? (token.includes('_') ? token.replaceAll('_', ' ') : null);
+  if (wording === null) {
+    return summary;
+  }
+  return `${summary.slice(0, open + 1)}${wording})`;
 }
 
 /** Milliseconds for an ISO-8601 timestamp, or `null` when it names no instant. */
@@ -340,21 +462,13 @@ const HOST_STYLE: CSSProperties = {
  * The host link stays muted rather than taking the anchor colour the `a` rule
  * in `tokens.css` paints with `--fv-color-link` (`colors.link`): HOST_STYLE
  * sets `color: colors.textMuted` inline, which overrides that rule. Because
- * the time and kind beside it carry the same muted tone, the link keeps a
- * resting underline so it stays distinguishable from them while it remains
- * muted for the vertical scan.
+ * the time beside it carries the same muted tone, the link keeps a resting
+ * underline so it stays distinguishable from the time while it remains muted
+ * for the vertical scan.
  */
 const HOST_LINK_STYLE: CSSProperties = {
   ...HOST_STYLE,
   textDecoration: 'underline',
-};
-
-const KIND_STYLE: CSSProperties = {
-  flex: 'none',
-  color: colors.textMuted,
-  fontSize: fontSizes.xs,
-  lineHeight: lineHeight.normal,
-  overflowWrap: 'break-word',
 };
 
 /** The widest element of the row: it grows into whatever space the row leaves. */
@@ -404,7 +518,7 @@ interface IncidentRowProps {
   readonly incident: Incident;
 }
 
-/** One timeline entry: time, host, kind label, summary and its alert link. */
+/** One timeline entry: time, host, kind badge, summary and its alert link. */
 function IncidentRow({ incident }: IncidentRowProps): ReactElement {
   const ms = parseInstant(incident.at);
   // A timestamp the browser cannot parse still shows the value the server sent
@@ -426,8 +540,8 @@ function IncidentRow({ incident }: IncidentRowProps): ReactElement {
       ) : hostLabel !== null && hostLabel !== '' ? (
         <span style={HOST_STYLE}>{hostLabel}</span>
       ) : null}
-      <span style={KIND_STYLE}>{kindLabel(incident.kind)}</span>
-      <span style={SUMMARY_STYLE}>{incident.summary}</span>
+      <StatusBadge tone={kindTone(incident.kind)} label={kindLabel(incident.kind)} />
+      <span style={SUMMARY_STYLE}>{humaniseSummary(incident.summary)}</span>
       {incident.alert_id === null ? null : (
         <Link
           to={`/alerts?alert=${encodeURIComponent(String(incident.alert_id))}`}

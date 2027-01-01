@@ -11,19 +11,23 @@ URL-safe token, the ``$argon2id$`` encoding that never contains the plaintext, b
 paths (an explicit keyword argument and the configured value, the latter against a real
 ``Settings`` as well as a stub), the quiet ``False`` for every rejected credential —
 including an empty token or hash, which is refused before the pepper is resolved — and the
-tracker's threshold semantics.
+tracker's threshold semantics. It also pins the verification memoisation: both outcomes
+cached, a token or pepper rotation and the TTL each forcing a fresh digest, the bounded LRU
+order, one digest per credential under concurrency and the cap on digests running at once.
 
 No test needs its own environment. The pepper arrives through the keyword argument, through
 a ``get_settings`` stub monkeypatched onto the module, or through the session ``settings``
 fixture; the token is random so only its properties are asserted, and the process-wide
-``auth_failures`` singleton is reset before and after every test so no failure count leaks
-into another module.
+``auth_failures`` singleton and the memoisation maps are reset before and after every test
+so no failure count or cached outcome leaks into another module or test.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import string
+import threading
+import time
 from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -107,6 +111,35 @@ def _clean_process_tracker() -> Iterator[None]:
         yield
     finally:
         auth_failures.reset_all()
+
+
+@pytest.fixture(autouse=True)
+def _clean_verification_cache() -> Iterator[None]:
+    """Keep memoised outcomes and in-flight pending entries out of every test."""
+    tokens._verify_cache.clear()
+    tokens._verify_pending.clear()
+    try:
+        yield
+    finally:
+        tokens._verify_cache.clear()
+        tokens._verify_pending.clear()
+
+
+def _count_verifications(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Route ``passwords.verify_password`` through a counter; return the calls it recorded.
+
+    The real verifier still runs beneath the wrapper, so every assertion about the digest
+    count is made against genuine argon2id outcomes rather than a canned bool.
+    """
+    calls: list[tuple[str, str]] = []
+    real = tokens.passwords.verify_password
+
+    def _counting(password: str, hash: str) -> bool:
+        calls.append((password, hash))
+        return real(password, hash)
+
+    monkeypatch.setattr(tokens.passwords, "verify_password", _counting)
+    return calls
 
 
 @pytest.fixture
@@ -321,6 +354,248 @@ def test_verify_refuses_an_unusable_stored_hash_without_raising(
     configured_pepper: str, stored: str
 ) -> None:
     assert verify_agent_token("a-token", stored) is False
+
+
+# ------------------------------------------------------- verification memoisation
+
+
+def test_an_accepted_outcome_is_served_from_the_cache(
+    minted: MintedAgentToken, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second request with the same credential reuses the first digest's accepted outcome."""
+    calls = _count_verifications(monkeypatch)
+
+    assert verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER) is True
+    assert verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER) is True
+
+    assert len(calls) == 1, "the repeated credential must cost no second argon2id digest"
+    assert len(tokens._verify_cache) == 1
+    (key,) = tokens._verify_cache
+    assert key[0] == minted.token_hash
+    assert isinstance(key[1], bytes) and len(key[1]) == 32, "the key holds a SHA-256 digest"
+    assert minted.token not in repr(key), "the plaintext token is never part of a cached key"
+    assert tokens._verify_pending == {}
+
+
+def test_a_rejected_outcome_is_cached_too(
+    minted: MintedAgentToken, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refusal is as pure a function of the credential as an acceptance, so it is cached."""
+    calls = _count_verifications(monkeypatch)
+    wrong = _mutate_first(minted.token)
+
+    assert verify_agent_token(wrong, minted.token_hash, pepper=PEPPER) is False
+    assert verify_agent_token(wrong, minted.token_hash, pepper=PEPPER) is False
+
+    assert len(calls) == 1
+    assert len(tokens._verify_cache) == 1
+
+
+def test_a_rotated_stored_hash_forces_a_fresh_verification(
+    minted: MintedAgentToken, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rotating the token rewrites ``token_hash``, which is half the cache key."""
+    calls = _count_verifications(monkeypatch)
+    rotated = mint_agent_token(pepper=PEPPER)
+
+    assert verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER) is True
+    assert verify_agent_token(minted.token, rotated.token_hash, pepper=PEPPER) is False
+    assert len(calls) == 2, "the new stored hash must not reuse the old hash's outcome"
+    # The first credential's own outcome is still cached under its own key.
+    assert verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER) is True
+    assert len(calls) == 2
+    assert len(tokens._verify_cache) == 2
+
+
+def test_a_rotated_pepper_forces_a_fresh_verification(
+    minted: MintedAgentToken, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rotating the pepper changes the digest of the peppered token in the cache key."""
+    calls = _count_verifications(monkeypatch)
+
+    assert verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER) is True
+    assert verify_agent_token(minted.token, minted.token_hash, pepper=OTHER_PEPPER) is False
+
+    assert len(calls) == 2, "a different pepper must not reuse the first pepper's outcome"
+    assert len(tokens._verify_cache) == 2
+
+
+def test_a_cached_outcome_stands_until_the_ttl_expires(
+    minted: MintedAgentToken, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hit inside the TTL costs no digest; a call past it drops the entry and re-verifies."""
+    now = [1000.0]
+    monkeypatch.setattr(tokens, "_monotonic", lambda: now[0])
+    calls = _count_verifications(monkeypatch)
+
+    assert verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER) is True
+    assert len(calls) == 1
+
+    now[0] += tokens._VERIFY_CACHE_TTL_SECONDS - 1
+    assert verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER) is True
+    assert len(calls) == 1, "an entry inside its TTL is served without a digest"
+    assert len(tokens._verify_cache) == 1
+
+    now[0] += 2
+    assert verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER) is True
+    assert len(calls) == 2, "a stale entry is deleted and verified afresh"
+    assert len(tokens._verify_cache) == 1, "the fresh outcome replaces the expired one"
+    (entry,) = tokens._verify_cache.values()
+    assert entry[0] == now[0] + tokens._VERIFY_CACHE_TTL_SECONDS
+
+
+def test_the_cache_is_bounded_and_evicts_the_least_recently_used_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past the cap the oldest entry goes; a hit refreshes an entry's place in the order."""
+    monkeypatch.setattr(tokens, "_VERIFY_CACHE_MAX_ENTRIES", 2)
+    calls: list[tuple[str, str]] = []
+
+    def _refuse(password: str, hash: str) -> bool:
+        calls.append((password, hash))
+        return False
+
+    monkeypatch.setattr(tokens.passwords, "verify_password", _refuse)
+
+    for name in ("hash-oldest", "hash-middle", "hash-newest"):
+        assert verify_agent_token("a-token", name, pepper=PEPPER) is False
+
+    assert len(calls) == 3
+    assert len(tokens._verify_cache) == tokens._VERIFY_CACHE_MAX_ENTRIES == 2
+    assert [key[0] for key in tokens._verify_cache] == ["hash-middle", "hash-newest"]
+
+    # A hit moves the entry to the young end, so the next insert evicts what is now
+    # actually the oldest entry rather than the one that arrived first.
+    assert verify_agent_token("a-token", "hash-middle", pepper=PEPPER) is False
+    assert len(calls) == 3, "the hit is served from the cache"
+    assert verify_agent_token("a-token", "hash-later", pepper=PEPPER) is False
+    assert len(calls) == 4
+    assert [key[0] for key in tokens._verify_cache] == ["hash-middle", "hash-later"]
+
+
+def test_concurrent_callers_for_one_credential_run_a_single_digest(
+    minted: MintedAgentToken, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second request for a credential already being verified waits for that digest."""
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[tuple[str, str]] = []
+    real = tokens.passwords.verify_password
+
+    def _gated(password: str, hash: str) -> bool:
+        calls.append((password, hash))
+        entered.set()
+        if not release.wait(timeout=10.0):
+            raise RuntimeError("the leader's digest was never released")
+        return real(password, hash)
+
+    monkeypatch.setattr(tokens.passwords, "verify_password", _gated)
+    results: list[bool] = []
+
+    def _verify() -> None:
+        results.append(verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER))
+
+    leader = threading.Thread(target=_verify)
+    leader.start()
+    assert entered.wait(timeout=10.0), "the leader never reached the digest"
+
+    follower = threading.Thread(target=_verify)
+    follower.start()
+    # The follower has nothing left to do but find the leader's pending event and wait on
+    # it; the short settle keeps the release from racing its arrival at that wait.
+    time.sleep(0.05)
+    assert len(calls) == 1, "the follower must not start a second digest"
+    assert follower.is_alive(), "the follower is waiting on the leader's pending entry"
+
+    release.set()
+    leader.join(timeout=10.0)
+    follower.join(timeout=10.0)
+
+    assert not leader.is_alive() and not follower.is_alive()
+    assert results == [True, True]
+    assert len(calls) == 1, "both callers share the leader's single argon2id digest"
+    assert len(tokens._verify_cache) == 1
+    assert tokens._verify_pending == {}
+
+
+def test_no_more_than_four_digests_run_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A burst of distinct credentials is capped at ``_VERIFY_MAX_CONCURRENT_KDFS`` digests."""
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    calls = 0
+    start = threading.Barrier(12)
+
+    def _slow(password: str, hash: str) -> bool:
+        nonlocal active, calls, peak
+        with lock:
+            active += 1
+            calls += 1
+            peak = max(peak, active)
+        time.sleep(0.05)
+        with lock:
+            active -= 1
+        return True
+
+    monkeypatch.setattr(tokens.passwords, "verify_password", _slow)
+    outcomes: list[bool] = []
+
+    def _verify(index: int) -> None:
+        start.wait(timeout=10.0)
+        outcomes.append(verify_agent_token(f"token-{index}", f"hash-{index}", pepper=PEPPER))
+
+    threads = [threading.Thread(target=_verify, args=(index,)) for index in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert outcomes == [True] * 12, "every credential was verified"
+    assert calls == 12
+    assert 1 <= peak <= tokens._VERIFY_MAX_CONCURRENT_KDFS
+    assert tokens._verify_pending == {}
+
+
+def test_a_token_that_cannot_be_encoded_is_refused_without_a_digest(
+    minted: MintedAgentToken, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lone surrogate cannot match any stored hash, so it is refused before any work."""
+    calls = _count_verifications(monkeypatch)
+
+    assert verify_agent_token("\ud800", minted.token_hash, pepper=PEPPER) is False
+
+    assert calls == []
+    assert tokens._verify_cache == {}
+    assert tokens._verify_pending == {}
+
+
+def test_a_raising_digest_caches_nothing_and_leaves_no_pending_entry(
+    minted: MintedAgentToken, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A digest that raises propagates, caches nothing and clears its pending entry."""
+    calls: list[str] = []
+    failure = RuntimeError("argon2id could not allocate its memory")
+    real = tokens.passwords.verify_password
+
+    def _failing(password: str, hash: str) -> bool:
+        calls.append(password)
+        if len(calls) == 1:
+            raise failure
+        return real(password, hash)
+
+    monkeypatch.setattr(tokens.passwords, "verify_password", _failing)
+
+    with pytest.raises(RuntimeError) as raised:
+        verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER)
+
+    assert raised.value is failure
+    assert tokens._verify_cache == {}
+    assert tokens._verify_pending == {}
+
+    assert verify_agent_token(minted.token, minted.token_hash, pepper=PEPPER) is True
+    assert len(calls) == 2, "the second call is a fresh leader rather than a cached outcome"
+    assert len(tokens._verify_cache) == 1
 
 
 # --------------------------------------------------------------- AgentAuthFailureTracker

@@ -797,13 +797,14 @@ export function DeployForm({
           // `aria-invalid` and points it at the message, which the selector's
           // own furniture has no seam for; `compact` keeps the selector from
           // rendering a second, competing label for the same control.
-          <Field label="Host" error={errors.host} required>
+          <Field label="Deploy host" error={errors.host} required>
             <HostScopeSelector
               value={scope}
               onChange={handleScopeChange}
               showLabel={false}
               showSearch={false}
               compact
+              hostLabel="Deploy host"
               ariaLabel="Deploy host"
             />
           </Field>

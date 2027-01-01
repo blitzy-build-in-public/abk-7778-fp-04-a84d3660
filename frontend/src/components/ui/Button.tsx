@@ -38,6 +38,11 @@ import {
 export type ButtonVariant = 'primary' | 'secondary' | 'danger' | 'ghost';
 export type ButtonSize = 'sm' | 'md';
 
+/**
+ * Props of {@link Button}: every native `<button>` attribute passes through
+ * untouched, plus the variant, size, loading and disabled-reason options that
+ * select the token palette.
+ */
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   /** Visual weight; defaults to `primary`. */
   variant?: ButtonVariant;
@@ -95,9 +100,12 @@ interface VariantTone {
  * `secondary` takes the `colors.control` fill and a `borderWidth` rule in
  * `colors.border` — the fill-and-border pair `Field` gives every control — so
  * the button keeps a well of its own and a visible edge inside a `Card` or
- * `StateMessage` panel, whose `surface` fill it previously shared with no
- * border of its own. The filled variants carry a body of colour and `ghost` is
- * a deliberate bare-text action, so those three keep `none`.
+ * `StateMessage` panel, whose `surface` fill it would otherwise share with no
+ * border of its own. `ghost` steps its hover fill to `colors.border` and its
+ * pressed fill to `colors.neutral`, because a hover fill equal to `surface`
+ * would be invisible on the `Card` and header surfaces it sits on. The filled
+ * variants carry a body of colour and `ghost` is a deliberate bare-text
+ * action, so those three keep `none`.
  * A11Y: colors.text on colors.primary computes 4.2:1, below the WCAG AA 4.5:1
  * guidance for normal text; the palette carries no on-primary token, so the
  * pair is kept as the design layer defines it for designer review.
@@ -128,8 +136,8 @@ const VARIANT_TONES: Record<ButtonVariant, VariantTone> = {
     color: colors.text,
     background: 'transparent',
     border: 'none',
-    hover: colors.surface,
-    pressed: colors.border,
+    hover: colors.border,
+    pressed: colors.neutral,
   },
 };
 
@@ -205,6 +213,10 @@ function resolveBackground(
   return tone.background;
 }
 
+/**
+ * The dashboard's only `<button>`: native button attributes spread onto the
+ * element untouched and every visual value comes from `theme.ts` tokens.
+ */
 export function Button({
   variant = 'primary',
   size = 'md',

@@ -14,11 +14,11 @@
  *    three panels in the order an administrator sets a fleet up —
  *    `Users`, `Host agent tokens`, `Notification channels` — and all three
  *    panels read their own endpoint once.
- * 2. A session below admin (`operator`, `viewer`) reads `RoleGate`'s reason in
- *    place of the whole page, heading included, and sends none of the three
- *    admin-only reads: apart from the session bootstrap and the shared stream's
- *    ticket, which every authenticated session mints (plan 0.4.5), nothing
- *    speaks to the API.
+ * 2. A session below admin (`operator`, `viewer`) reads `RoleGate`'s reason
+ *    inside an explanatory panel headed by the page title, mounts none of the
+ *    panels and sends none of the admin-only reads: apart from the session
+ *    bootstrap and the shared stream's ticket, which every authenticated
+ *    session mints (plan 0.4.5), nothing speaks to the API.
  * 3. While the session is unresolved the page paints nothing at all — a denial
  *    announced then would tell an admin they lack a role they hold — and the
  *    page appears once the admin session resolves.
@@ -380,11 +380,22 @@ describe('SettingsPage — a session below admin', () => {
 
       expect(await screen.findByRole('status')).toHaveTextContent(ROLE_REASON);
 
-      // The heading and the panels live inside the gate: a non-admin reads
-      // `RoleGate`'s reason in place of the whole page, never a title over an
-      // empty settings shell that looks broken.
-      expect(screen.queryByRole('heading', { name: PAGE_TITLE })).toBeNull();
-      expect(screen.queryByRole('region', { name: PAGE_TITLE })).toBeNull();
+      // A non-admin reads an explanatory panel, not a lone grey line: the gate
+      // renders the reason inside a `Card` headed by the page's own `<h1>`, so
+      // the screen keeps its title and its heading level while its panels stay
+      // unmounted — never a title over an empty settings shell that looks
+      // broken. The heading and the reason share the one panel section; the
+      // section carries no accessible name of its own, because `Card` renders a
+      // caller-supplied heading untouched and unlabelled (plan 0.6.2).
+      const titleHeading = screen.getByRole('heading', { level: 1, name: PAGE_TITLE });
+      const reason = screen.getByRole('status');
+      const panel = reason.closest('section');
+      expect(panel).not.toBeNull();
+      expect(panel).toBe(titleHeading.closest('section'));
+      expect(reason).toHaveTextContent(ROLE_REASON);
+      // The panel names the screen and says why it is shut: the lead sentence
+      // and every administration panel stay inside the unmounted gate.
+      expect(screen.queryByText(PAGE_LEAD)).toBeNull();
       for (const heading of PANEL_HEADINGS) {
         expect(screen.queryByRole('heading', { name: heading })).toBeNull();
       }

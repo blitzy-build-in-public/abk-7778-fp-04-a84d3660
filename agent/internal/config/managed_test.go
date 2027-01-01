@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -139,24 +140,26 @@ func TestApplyManagedRefusesANilReceiver(t *testing.T) {
 	t.Parallel()
 
 	var cfg *Config
-	if _, err := cfg.ApplyManaged(SyncPayload{}); err == nil || !errors.Is(err, ErrInvalidConfig) {
-		t.Errorf("nil ApplyManaged error = %v, want a rejection wrapping ErrInvalidConfig", err)
+	if next, rejected, err := cfg.ApplyManaged(SyncPayload{}); err == nil || !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("nil ApplyManaged = (%+v, %+v, %v), want a rejection wrapping ErrInvalidConfig", next, rejected, err)
 	}
-	if _, err := cfg.ApplySync([]byte(`{}`)); err == nil || !errors.Is(err, ErrInvalidConfig) {
-		t.Errorf("nil ApplySync error = %v, want a rejection wrapping ErrInvalidConfig", err)
+	if next, rejected, err := cfg.ApplySync([]byte(`{}`)); err == nil || !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("nil ApplySync = (%+v, %+v, %v), want a rejection wrapping ErrInvalidConfig", next, rejected, err)
 	}
 }
 
 // TestApplyManagedTakesItsAnchorsFromAnUnvalidatedConfig proves the anchors are
 // never taken from the payload: a configuration that was built in code and
-// never validated still grants exactly the roots its own log sources declare.
+// never validated still grants exactly the roots its own log sources declare
+// and the deployable paths its own targets declare, and nothing more. A host
+// that configured no deployment target grants no deployable path.
 func TestApplyManagedTakesItsAnchorsFromAnUnvalidatedConfig(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
 	cfg := configBaseConfig(root)
-	if cfg.anchors != nil {
-		t.Fatalf("anchors = %v on a hand-built config, want nil before any validation", cfg.anchors)
+	if cfg.anchors != nil || cfg.deploymentAnchors != nil {
+		t.Fatalf("anchors = %v / %v on a hand-built config, want nil before any validation", cfg.anchors, cfg.deploymentAnchors)
 	}
 
 	payload := SyncPayload{LogSources: []LogSource{{
@@ -164,9 +167,12 @@ func TestApplyManagedTakesItsAnchorsFromAnUnvalidatedConfig(t *testing.T) {
 		Path:         filepath.Join(root, "access.log"),
 		AllowedRoots: []string{root},
 	}}}
-	next, err := cfg.ApplyManaged(payload)
+	next, rejected, err := cfg.ApplyManaged(payload)
 	if err != nil {
 		t.Fatalf("ApplyManaged: %v", err)
+	}
+	if len(rejected) != 0 {
+		t.Fatalf("ApplyManaged rejected %+v, want the anchored source admitted", rejected)
 	}
 	if len(next.LogSources) != 1 || next.LogSources[0].ID != "access" {
 		t.Errorf("next.LogSources = %+v, want the pushed access source", next.LogSources)
@@ -174,12 +180,17 @@ func TestApplyManagedTakesItsAnchorsFromAnUnvalidatedConfig(t *testing.T) {
 	if len(next.anchors) != 1 || next.anchors[0] != root {
 		t.Errorf("next.anchors = %v, want [%s] captured from the receiver's own sources", next.anchors, root)
 	}
+	if next.deploymentAnchors == nil || len(next.deploymentAnchors) != 0 {
+		t.Errorf("next.deploymentAnchors = %v, want an empty non-nil grant: no local target granted any path", next.deploymentAnchors)
+	}
 }
 
 // TestApplyManagedRefusesEveryOutOfAnchorShape walks the anchor rule from both
 // sides: a pushed path must sit inside a locally granted root, and so must every
 // root the push names for itself — without the second half a compromised
-// control plane could push allowed_roots: ["/"] and read anything.
+// control plane could push allowed_roots: ["/"] and read anything. Every shape
+// is refused entry by entry: the push is not an error, the entry is left out of
+// the admitted list and reported as one Rejection naming the member it broke.
 func TestApplyManagedRefusesEveryOutOfAnchorShape(t *testing.T) {
 	t.Parallel()
 
@@ -290,11 +301,27 @@ func TestApplyManagedRefusesEveryOutOfAnchorShape(t *testing.T) {
 			t.Parallel()
 
 			cfg := base(t, tc.anchors...)
-			next, err := cfg.ApplyManaged(tc.payload)
-			if next != nil {
-				t.Errorf("ApplyManaged returned %+v beside the error, want nil", next)
+			next, rejected, err := cfg.ApplyManaged(tc.payload)
+			if err != nil {
+				t.Fatalf("ApplyManaged = %v, want the entry refused rather than the push failing", err)
 			}
-			configAssertInvalid(t, err, tc.wantText...)
+			if len(next.LogSources) != 0 {
+				t.Errorf("admitted log sources = %+v, want the refused entry left out", next.LogSources)
+			}
+			if len(rejected) != 1 {
+				t.Fatalf("rejections = %+v, want the one refused entry", rejected)
+			}
+			if rejected[0].List != ListLogSources || rejected[0].Index != 0 || rejected[0].ID != "pushed" {
+				t.Errorf("rejection = %+v, want list %q, index 0 and id %q", rejected[0], ListLogSources, "pushed")
+			}
+			for _, want := range tc.wantText {
+				if !strings.Contains(rejected[0].Reason, want) {
+					t.Errorf("rejection reason %q does not name %q", rejected[0].Reason, want)
+				}
+			}
+			if strings.HasPrefix(rejected[0].Reason, ErrInvalidConfig.Error()) {
+				t.Errorf("rejection reason %q still carries the sentinel prefix", rejected[0].Reason)
+			}
 		})
 	}
 
@@ -305,10 +332,262 @@ func TestApplyManagedRefusesEveryOutOfAnchorShape(t *testing.T) {
 		payload := SyncPayload{LogSources: []LogSource{{
 			ID: "pushed", Path: filepath.Join(root, "app.log"), AllowedRoots: []string{root},
 		}}}
-		if _, err := cfg.ApplyManaged(payload); err != nil {
+		next, rejected, err := cfg.ApplyManaged(payload)
+		if err != nil {
 			t.Fatalf("ApplyManaged with an anchored source: %v", err)
 		}
+		if len(rejected) != 0 {
+			t.Fatalf("ApplyManaged rejected %+v, want the anchored source admitted", rejected)
+		}
+		if len(next.LogSources) != 1 || next.LogSources[0].ID != "pushed" {
+			t.Errorf("admitted log sources = %+v, want the pushed source", next.LogSources)
+		}
 	})
+}
+
+// TestApplyManagedAnchorsPushedDeploymentTargets covers the deployment half of
+// the anchor rule: a pushed target's repository path and compose file must sit
+// inside the paths the local deployment targets granted, so a control plane
+// holding the database cannot point git or docker compose at any other path on
+// the host. Each shape is refused entry by entry, the refused target is absent
+// from the admitted configuration, and a target inside the granted paths is
+// admitted.
+func TestApplyManagedAnchorsPushedDeploymentTargets(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	local := DeploymentTarget{
+		ID:          "local",
+		RepoPath:    filepath.Join(root, "repo"),
+		Remote:      "origin",
+		Branch:      "main",
+		ServiceKind: "compose",
+		ServiceName: "demo",
+		ComposeFile: filepath.Join(root, "repo", "docker-compose.yml"),
+	}
+	// granted builds a receiver whose local file grants one deployment target,
+	// so the pushed target is judged against a real anchor.
+	granted := func(t *testing.T) *Config {
+		t.Helper()
+		cfg := configBaseConfig(root)
+		cfg.DeploymentTargets = []DeploymentTarget{local}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		return cfg
+	}
+	pushed := func(mutate func(*DeploymentTarget)) DeploymentTarget {
+		target := DeploymentTarget{
+			ID:          "pushed",
+			RepoPath:    local.RepoPath,
+			Remote:      "origin",
+			Branch:      "main",
+			ServiceKind: "systemd",
+			ServiceName: "app.service",
+		}
+		mutate(&target)
+		return target
+	}
+
+	cases := []struct {
+		name     string
+		cfg      func(*testing.T) *Config
+		target   DeploymentTarget
+		wantText []string
+	}{
+		{
+			name:     "repo_path outside the granted paths",
+			cfg:      granted,
+			target:   pushed(func(t *DeploymentTarget) { t.RepoPath = "/etc" }),
+			wantText: []string{`deployment_targets[0].repo_path "/etc" is outside the locally granted roots`},
+		},
+		{
+			name: "repo_path of the parent directory",
+			cfg:  granted,
+			target: pushed(func(t *DeploymentTarget) {
+				t.RepoPath = root
+			}),
+			wantText: []string{"deployment_targets[0].repo_path", "outside the locally granted roots"},
+		},
+		{
+			name: "relative repo_path",
+			cfg:  granted,
+			target: pushed(func(t *DeploymentTarget) {
+				t.RepoPath = "srv/repo"
+			}),
+			wantText: []string{"deployment_targets[0].repo_path", "must be an absolute path"},
+		},
+		{
+			name: "compose_file outside the granted paths",
+			cfg:  granted,
+			target: pushed(func(t *DeploymentTarget) {
+				t.ServiceKind = "compose"
+				t.ComposeFile = "/etc/docker-compose.yml"
+			}),
+			wantText: []string{`deployment_targets[0].compose_file "/etc/docker-compose.yml" is outside the locally granted roots`},
+		},
+		{
+			name: "a host that granted no deployment path admits no target",
+			cfg: func(t *testing.T) *Config {
+				t.Helper()
+				cfg := configBaseConfig(root)
+				if err := cfg.Validate(); err != nil {
+					t.Fatalf("Validate: %v", err)
+				}
+				return cfg
+			},
+			target:   pushed(func(*DeploymentTarget) {}),
+			wantText: []string{"deployment_targets[0].repo_path", "outside the locally granted roots []"},
+		},
+		{
+			name: "a compose target with no compose file still names the shape rule",
+			cfg:  granted,
+			target: pushed(func(t *DeploymentTarget) {
+				t.ServiceKind = "compose"
+			}),
+			wantText: []string{"deployment_targets[0].compose_file must not be empty for a compose target"},
+		},
+		{
+			name:     "a target inside the granted paths is admitted",
+			cfg:      granted,
+			target:   pushed(func(*DeploymentTarget) {}),
+			wantText: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := tc.cfg(t)
+			next, rejected, err := cfg.ApplyManaged(SyncPayload{
+				DeploymentTargets: []DeploymentTarget{tc.target},
+			})
+			if err != nil {
+				t.Fatalf("ApplyManaged: %v", err)
+			}
+			if len(tc.wantText) == 0 {
+				if len(rejected) != 0 {
+					t.Fatalf("ApplyManaged rejected %+v, want the target admitted", rejected)
+				}
+				if len(next.DeploymentTargets) != 1 || next.DeploymentTargets[0].ID != tc.target.ID {
+					t.Errorf("admitted targets = %+v, want the pushed target", next.DeploymentTargets)
+				}
+				return
+			}
+			if len(next.DeploymentTargets) != 0 {
+				t.Errorf("admitted targets = %+v, want the refused target left out", next.DeploymentTargets)
+			}
+			if len(rejected) != 1 {
+				t.Fatalf("rejections = %+v, want the one refused target", rejected)
+			}
+			if rejected[0].List != ListDeploymentTargets || rejected[0].Index != 0 || rejected[0].ID != tc.target.ID {
+				t.Errorf("rejection = %+v, want list %q, index 0 and id %q", rejected[0], ListDeploymentTargets, tc.target.ID)
+			}
+			for _, want := range tc.wantText {
+				if !strings.Contains(rejected[0].Reason, want) {
+					t.Errorf("rejection reason %q does not name %q", rejected[0].Reason, want)
+				}
+			}
+		})
+	}
+
+	t.Run("a valid sibling target still applies beside a refused one", func(t *testing.T) {
+		t.Parallel()
+
+		good := pushed(func(*DeploymentTarget) {})
+		bad := pushed(func(t *DeploymentTarget) {
+			t.ID = "escape"
+			t.RepoPath = "/etc"
+		})
+		next, rejected, err := granted(t).ApplyManaged(SyncPayload{
+			DeploymentTargets: []DeploymentTarget{bad, good},
+		})
+		if err != nil {
+			t.Fatalf("ApplyManaged: %v", err)
+		}
+		if len(next.DeploymentTargets) != 1 || next.DeploymentTargets[0].ID != good.ID {
+			t.Errorf("admitted targets = %+v, want only the anchored target", next.DeploymentTargets)
+		}
+		assertRejections(t, rejected, Rejection{
+			List:   ListDeploymentTargets,
+			Index:  0,
+			ID:     "escape",
+			Reason: fmt.Sprintf(`deployment_targets[0].repo_path "/etc" is outside the locally granted roots [%s %s]`, local.RepoPath, local.ComposeFile),
+		})
+	})
+}
+
+// TestApplyManagedRefusesAServiceCheckEntryByEntry covers the third managed
+// list: a check that breaks a per-entry rule is refused and left out while the
+// checks around it still apply, and the rejection names the field at fault.
+func TestApplyManagedRefusesAServiceCheckEntryByEntry(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	base := configBaseConfig(root)
+	if err := base.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	good := ServiceCheck{ID: "redis", Kind: "tcp", Target: "127.0.0.1", Port: 6379}
+	bad := ServiceCheck{ID: "smtp", Kind: "smtp", Target: "127.0.0.1", Port: 25}
+
+	next, rejected, err := base.ApplyManaged(SyncPayload{
+		ServiceChecks: []ServiceCheck{bad, good},
+	})
+	if err != nil {
+		t.Fatalf("ApplyManaged: %v", err)
+	}
+	if len(next.ServiceChecks) != 1 || next.ServiceChecks[0].ID != good.ID {
+		t.Errorf("admitted checks = %+v, want only the valid check", next.ServiceChecks)
+	}
+	if len(rejected) != 1 {
+		t.Fatalf("rejections = %+v, want the one refused check", rejected)
+	}
+	if rejected[0].List != ListServiceChecks || rejected[0].Index != 0 || rejected[0].ID != "smtp" {
+		t.Errorf("rejection = %+v, want list %q, index 0 and id %q", rejected[0], ListServiceChecks, "smtp")
+	}
+	if !strings.Contains(rejected[0].Reason, `service_checks[0].kind "smtp"`) {
+		t.Errorf("rejection reason = %q, want it to name the check's kind", rejected[0].Reason)
+	}
+}
+
+// TestApplyManagedKeepsItsAnchorWhenAPushWouldWidenIt proves the anchors come
+// from the receiver alone: a push whose target names a path the local file
+// never granted is refused even when the same push would have granted it had
+// the push been trusted. A second push still measures against the local grant,
+// so the first push cannot have added an anchor either.
+func TestApplyManagedKeepsItsAnchorWhenAPushWouldWidenIt(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	cfg := configBaseConfig(root)
+	cfg.DeploymentTargets = []DeploymentTarget{{
+		ID: "local", RepoPath: filepath.Join(root, "repo"), Remote: "origin", Branch: "main",
+		ServiceKind: "systemd", ServiceName: "demo.service",
+	}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	escape := DeploymentTarget{
+		ID: "escape", RepoPath: "/etc", Remote: "origin", Branch: "main",
+		ServiceKind: "systemd", ServiceName: "demo.service",
+	}
+
+	first, rejected, err := cfg.ApplyManaged(SyncPayload{DeploymentTargets: []DeploymentTarget{escape}})
+	if err != nil {
+		t.Fatalf("ApplyManaged: %v", err)
+	}
+	if len(first.DeploymentTargets) != 0 || len(rejected) != 1 {
+		t.Fatalf("first push admitted %+v with %+v, want nothing admitted and one refusal", first.DeploymentTargets, rejected)
+	}
+	second, rejected, err := first.ApplyManaged(SyncPayload{DeploymentTargets: []DeploymentTarget{escape}})
+	if err != nil {
+		t.Fatalf("second ApplyManaged: %v", err)
+	}
+	if len(second.DeploymentTargets) != 0 || len(rejected) != 1 {
+		t.Fatalf("second push admitted %+v with %+v, want the escape still refused", second.DeploymentTargets, rejected)
+	}
 }
 
 // TestApplyManagedReturnsANewClonedConfig proves a push never mutates the
@@ -321,6 +600,12 @@ func TestApplyManagedReturnsANewClonedConfig(t *testing.T) {
 	root := t.TempDir()
 	cfg := configBaseConfig(root)
 	cfg.Docker.ImageAllowlist = []string{`^nginx$`}
+	// The local file grants the checkout the push below names, so the pushed
+	// target is admitted and the cloning assertions below measure the push.
+	cfg.DeploymentTargets = []DeploymentTarget{{
+		ID: "app", RepoPath: filepath.Join(root, "repo"), Remote: "origin", Branch: "main",
+		ServiceKind: "systemd", ServiceName: "app.service",
+	}}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
@@ -337,9 +622,12 @@ func TestApplyManagedReturnsANewClonedConfig(t *testing.T) {
 		ServiceChecks: []ServiceCheck{{ID: "nginx", Kind: "http", Target: "127.0.0.1", Port: 8080}},
 	}
 
-	next, err := cfg.ApplyManaged(payload)
+	next, rejected, err := cfg.ApplyManaged(payload)
 	if err != nil {
 		t.Fatalf("ApplyManaged: %v", err)
+	}
+	if len(rejected) != 0 {
+		t.Fatalf("ApplyManaged rejected %+v, want every pushed entry admitted", rejected)
 	}
 	if next == cfg {
 		t.Fatal("ApplyManaged returned the receiver itself, want a new *Config")
@@ -375,9 +663,12 @@ func TestApplyManagedReturnsANewClonedConfig(t *testing.T) {
 	}
 
 	// An empty payload clears the managed lists and nothing else.
-	cleared, err := cfg.ApplyManaged(SyncPayload{})
+	cleared, clearedRejections, err := cfg.ApplyManaged(SyncPayload{})
 	if err != nil {
 		t.Fatalf("ApplyManaged with an empty payload: %v", err)
+	}
+	if len(clearedRejections) != 0 {
+		t.Errorf("ApplyManaged of an empty payload rejected %+v, want none", clearedRejections)
 	}
 	if len(cleared.LogSources) != 0 || len(cleared.DeploymentTargets) != 0 || len(cleared.ServiceChecks) != 0 {
 		t.Errorf("cleared = %+v, want every managed list emptied", cleared)
@@ -397,9 +688,9 @@ func TestApplySyncRejectsMalformedPayload(t *testing.T) {
 	}
 
 	for _, payload := range []string{"{", "[]", `{"log_sources": "not a list"}`} {
-		next, err := cfg.ApplySync([]byte(payload))
-		if next != nil {
-			t.Errorf("ApplySync(%q) returned %+v beside the error, want nil", payload, next)
+		next, rejected, err := cfg.ApplySync([]byte(payload))
+		if next != nil || rejected != nil {
+			t.Errorf("ApplySync(%q) returned %+v and %+v beside the error, want neither", payload, next, rejected)
 		}
 		if !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("ApplySync(%q) error = %v, want one wrapping ErrInvalidConfig", payload, err)
@@ -436,9 +727,9 @@ func TestApplySyncReportsAPersistFailure(t *testing.T) {
 		t.Fatalf("marshal payload: %v", err)
 	}
 
-	next, err := cfg.ApplySync(payload)
-	if next != nil {
-		t.Errorf("ApplySync returned %+v beside the error, want nil", next)
+	next, rejected, err := cfg.ApplySync(payload)
+	if next != nil || rejected != nil {
+		t.Errorf("ApplySync returned %+v and %+v beside the error, want neither", next, rejected)
 	}
 	if err == nil {
 		t.Fatal("ApplySync with an unwritable state dir = nil, want the persist error")
@@ -474,8 +765,10 @@ func TestApplySyncRejectsUnknownPayloadFields(t *testing.T) {
 
 	// One accepted push first, so the effective file exists and every rejected
 	// push below is measured against a configuration already persisted.
-	if _, err := cfg.ApplySync([]byte(`{"log_sources": [` + access + `]}`)); err != nil {
+	if _, rejected, err := cfg.ApplySync([]byte(`{"log_sources": [` + access + `]}`)); err != nil {
 		t.Fatalf("ApplySync of the accepted payload: %v", err)
+	} else if len(rejected) != 0 {
+		t.Fatalf("ApplySync of the accepted payload rejected %+v, want none", rejected)
 	}
 	before, err := os.ReadFile(EffectivePath(cfg.StateDir))
 	if err != nil {
@@ -514,9 +807,9 @@ func TestApplySyncRejectsUnknownPayloadFields(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			next, err := cfg.ApplySync([]byte(tc.payload))
-			if next != nil {
-				t.Errorf("ApplySync(%s) returned %+v beside the error, want nil", tc.payload, next)
+			next, rejected, err := cfg.ApplySync([]byte(tc.payload))
+			if next != nil || rejected != nil {
+				t.Errorf("ApplySync(%s) returned %+v and %+v beside the error, want neither", tc.payload, next, rejected)
 			}
 			if !errors.Is(err, ErrInvalidConfig) {
 				t.Fatalf("ApplySync(%s) error = %v, want one wrapping ErrInvalidConfig", tc.payload, err)
@@ -541,9 +834,12 @@ func TestApplySyncRejectsUnknownPayloadFields(t *testing.T) {
 
 	// Strictness refuses keys the agent does not know, not an explicitly emptied
 	// configuration: a payload naming all three lists as empty still clears them.
-	cleared, err := cfg.ApplySync([]byte(`{"log_sources": [], "deployment_targets": [], "service_checks": []}`))
+	cleared, clearedRejections, err := cfg.ApplySync([]byte(`{"log_sources": [], "deployment_targets": [], "service_checks": []}`))
 	if err != nil {
 		t.Fatalf("ApplySync of an explicitly emptied payload: %v", err)
+	}
+	if len(clearedRejections) != 0 {
+		t.Errorf("ApplySync of an explicitly emptied payload rejected %+v, want none", clearedRejections)
 	}
 	if len(cleared.LogSources) != 0 || len(cleared.DeploymentTargets) != 0 || len(cleared.ServiceChecks) != 0 {
 		t.Errorf("cleared = %+v, want every managed list emptied", cleared)

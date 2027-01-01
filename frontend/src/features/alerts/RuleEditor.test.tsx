@@ -33,7 +33,12 @@
  * What is deliberately not asserted: that the client refuses everything the
  * server refuses. It does not — a value that slips past this shape check earns
  * the server's `422`, which lands on the field that owns it. The last cases
- * cover that path for both `details` shapes the backend's envelope can carry.
+ * cover that path for both `details` shapes the backend's envelope can carry,
+ * and the `409` cases pin the conflict envelope: this API names the conflicting
+ * field by its value (`details: {name: "CPU high"}`), so the editor flags that
+ * field with the envelope's own sentence instead of repeating the operator's
+ * input, and falls back to a form-level sentence when the conflict names no
+ * field it can show.
  *
  * The edit-mode cases pin the stored target a threshold rule may carry: the
  * API accepts and returns a target on any rule (plan 0.7.2, 0.7.3), so a `gt`
@@ -177,6 +182,58 @@ const SAVED_RULE: AlertRule = {
 /** The server's sentence for a threshold it refused (plan 0.7.2 bounds 0–100). */
 const SERVER_THRESHOLD_SENTENCE = 'must be between 0 and 100';
 
+/** The server's sentence for a rule name another rule already holds (plan 0.7.3). */
+const DUPLICATE_NAME_SENTENCE = 'an alert rule with this name already exists';
+
+/** The sentence the editor falls back to when the envelope carries no message of its own. */
+const SAVE_FAILED_SENTENCE = 'The rule could not be saved.';
+
+/**
+ * The `details` shapes a `409` conflict can carry. This API's name conflict puts
+ * the conflicting field's value where a `422` puts a message
+ * (`{"name": "CPU high"}`), which must flag the field and show the envelope's
+ * own sentence rather than the typed value; a conflict carrying message-bearing
+ * details supplies the field's sentence directly.
+ */
+const CONFLICT_DETAIL_SHAPES: readonly {
+  readonly shape: string;
+  readonly details: Record<string, unknown>;
+}[] = [
+  { shape: 'the field-keyed conflicting value this API sends', details: { name: RULE_NAME } },
+  {
+    shape: 'message-bearing field details',
+    details: { fields: { name: DUPLICATE_NAME_SENTENCE } },
+  },
+];
+
+/**
+ * The `409` shapes that still have to say something with no field-level
+ * sentence: a conflict naming nothing this form can flag, and one whose
+ * envelope message is empty.
+ */
+const CONFLICT_FALLBACK_SHAPES: readonly {
+  readonly shape: string;
+  readonly details: Record<string, unknown>;
+  readonly message: string;
+  readonly sentence: string;
+  readonly nameFlagged: boolean;
+}[] = [
+  {
+    shape: 'naming no field this form shows',
+    details: { rule_id: 5 },
+    message: DUPLICATE_NAME_SENTENCE,
+    sentence: DUPLICATE_NAME_SENTENCE,
+    nameFlagged: false,
+  },
+  {
+    shape: 'naming the field with an empty message',
+    details: { name: RULE_NAME },
+    message: '',
+    sentence: SAVE_FAILED_SENTENCE,
+    nameFlagged: true,
+  },
+];
+
 /**
  * A `gt` rule carrying a target the API accepted and stored — the seeded disk
  * rule's mount path (plan 0.7.2, 0.7.3).
@@ -286,6 +343,17 @@ function updated(call: FetchCall): StubResponse {
 
 /** The handler table a case uses when an edit is expected to succeed. */
 const EDITED_HANDLERS: FetchStubHandlers = { [UPDATE_HANDLER_KEY]: updated };
+
+/** The `409 conflict` envelope the backend sends when a rule name is already taken (plan 0.7.3). */
+function conflict(
+  details: Record<string, unknown>,
+  message: string = DUPLICATE_NAME_SENTENCE,
+): StubResponse {
+  return {
+    status: 409,
+    body: { error: { code: 'conflict', message, details } },
+  };
+}
 
 /**
  * Renders the editor over `handlers`: the create endpoint by default, and an
@@ -617,6 +685,70 @@ describe('RuleEditor: a server 422 lands on the field that owns it', () => {
 
       expect(screen.getByLabelText(THRESHOLD_LABEL)).toHaveAttribute('aria-invalid', 'true');
       expect(screen.getByRole('dialog', { name: CREATE_DIALOG_NAME })).toBeInTheDocument();
+      expect(stub.calls).toHaveLength(1);
+      expect(onSaved).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
+});
+
+/* ============================================================================
+ * A 409 conflict explains itself; it never repeats what the operator typed
+ * ========================================================================== */
+
+describe('RuleEditor: a server 409 conflict explains itself on the field it names', () => {
+  it.each(CONFLICT_DETAIL_SHAPES)(
+    'shows the envelope message on the name field for $shape',
+    async ({ details }) => {
+      const { stub, onSaved, onClose } = mountEditor({
+        [CREATE_HANDLER_KEY]: () => conflict(details),
+      });
+
+      fillValidFields(CHANNEL_SLACK);
+      save();
+
+      await waitFor(() => {
+        expect(screen.getByRole('alert')).toHaveTextContent(DUPLICATE_NAME_SENTENCE);
+      });
+
+      expect(screen.getByLabelText(NAME_LABEL)).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByLabelText(NAME_LABEL)).toHaveValue(RULE_NAME);
+      expect(screen.getByLabelText(NAME_LABEL)).toHaveFocus();
+      // The conflicting value is the operator's own input: it must never render
+      // as the reason the save was refused.
+      expect(screen.queryByText(RULE_NAME)).toBeNull();
+      expect(screen.getByRole('dialog', { name: CREATE_DIALOG_NAME })).toBeInTheDocument();
+      expect(stub.callsFor('POST', CREATE_PATH_PATTERN)).toHaveLength(1);
+      expect(stub.calls).toHaveLength(1);
+      expect(onSaved).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(CONFLICT_FALLBACK_SHAPES)(
+    'still explains the refusal for a conflict $shape',
+    async ({ details, message, sentence, nameFlagged }) => {
+      const { stub, onSaved, onClose } = mountEditor({
+        [CREATE_HANDLER_KEY]: () => conflict(details, message),
+      });
+
+      fillValidFields(CHANNEL_SLACK);
+      save();
+
+      await waitFor(() => {
+        expect(screen.getByRole('alert')).toHaveTextContent(sentence);
+      });
+
+      const name = screen.getByLabelText(NAME_LABEL);
+      if (nameFlagged) {
+        expect(name).toHaveAttribute('aria-invalid', 'true');
+      } else {
+        expect(name).not.toHaveAttribute('aria-invalid', 'true');
+      }
+      expect(screen.queryByText(RULE_NAME)).toBeNull();
+      expect(screen.getByLabelText(NAME_LABEL)).toHaveValue(RULE_NAME);
+      expect(screen.getByRole('dialog', { name: CREATE_DIALOG_NAME })).toBeInTheDocument();
+      expect(stub.callsFor('POST', CREATE_PATH_PATTERN)).toHaveLength(1);
       expect(stub.calls).toHaveLength(1);
       expect(onSaved).not.toHaveBeenCalled();
       expect(onClose).not.toHaveBeenCalled();

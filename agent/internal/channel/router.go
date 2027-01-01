@@ -1637,15 +1637,26 @@ func redactedErrorString(token string, err error) string {
 	return errString(errors.New(reporter.RedactToken(token, err.Error())))
 }
 
-// onConfigSync applies a pushed configuration: it validates and persists the
-// push through Config.ApplySync (which refuses an unknown key against the
-// host's local trust anchors), installs it, updates the deployer's targets and
-// the backfill handler, and tells the caller so the report loop adopts it. The
-// answer is a response frame echoing the push's id, which is what the control
-// plane waits on (backend/app/api/routes_hosts.py `push_config_sync`).
+// onConfigSync applies a pushed configuration: it admits and persists the push
+// through Config.ApplySync (which anchors every pushed path to the host's local
+// grants and refuses an unknown key), installs it, updates the deployer's
+// targets and the backfill handler, and tells the caller so the report loop
+// adopts it. The answer is a response frame echoing the push's id, which is
+// what the control plane waits on (backend/app/api/routes_hosts.py
+// `push_config_sync`).
+//
+// A push whose decode fails whole — not a JSON object, an unknown field, trailing
+// data — or that fails Validate is answered with an invalid_payload error, as
+// before, and its record scrubs the agent token through redactedErrorString. A
+// push whose individual entries are refused still applies: the valid entries are
+// installed and persisted, and the response payload carries the counts plus one
+// `rejected` member per refused entry, so the control plane can record and
+// surface which stored configuration this host would not take. The rejection
+// travels in the existing response frame — the frame vocabulary is closed
+// (AAP §0.7.3) — and the journal record keeps the reasons readable.
 func (r *Router) onConfigSync(_ context.Context, f Frame) {
 	current := r.Config()
-	next, err := current.ApplySync(f.Payload)
+	next, rejected, err := current.ApplySync(f.Payload)
 	if err != nil {
 		r.logger().Warn("config.sync refused", slog.String("error", redactedErrorString(r.opts.Token, err)))
 		r.answerError(f, CodeInvalidPayload, err.Error())
@@ -1670,5 +1681,24 @@ func (r *Router) onConfigSync(_ context.Context, f Frame) {
 		slog.Int("deployment_targets", len(next.DeploymentTargets)),
 		slog.Int("service_checks", len(next.ServiceChecks)),
 	)
-	r.answer(f, map[string]any{"applied": true})
+	if len(rejected) > 0 {
+		reasons := make([]string, 0, len(rejected))
+		for _, entry := range rejected {
+			reasons = append(reasons, entry.Reason)
+		}
+		r.logger().Warn("config.sync refused some entries",
+			slog.Int("rejected", len(rejected)),
+			slog.String("reasons", strings.Join(reasons, "; ")),
+		)
+	}
+	answer := map[string]any{
+		"applied":            true,
+		"log_sources":        len(next.LogSources),
+		"deployment_targets": len(next.DeploymentTargets),
+		"service_checks":     len(next.ServiceChecks),
+	}
+	if len(rejected) > 0 {
+		answer["rejected"] = rejected
+	}
+	r.answer(f, answer)
 }

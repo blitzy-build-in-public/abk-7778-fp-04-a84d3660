@@ -32,9 +32,12 @@
  *   immediate feedback, blocks the request when it fails and moves focus to the
  *   first invalid control. The server's `422` — and a `409` that names a field —
  *   still lands on the control that owns the field, because the server's
- *   validation is the authority (plan 0.7.2). Any detail this form cannot
- *   attribute is shown at the top of the dialog rather than dropped, and no
- *   failure closes the dialog or discards what the operator typed.
+ *   validation is the authority (plan 0.7.2). A `409` names the field by the
+ *   value that collided (`{"name": "…"}`, plan 0.7.3) rather than by a sentence,
+ *   so it flags the field and shows the envelope's `message` there instead of
+ *   repeating the operator's own input. Any detail this form cannot attribute is
+ *   shown at the top of the dialog rather than dropped, and no failure closes
+ *   the dialog or discards what the operator typed.
  *
  * What this form deliberately cannot say: no SMTP host, port, credential or
  * Slack webhook URL (environment-only, plan 0.4.7) and no grouping, escalation,
@@ -42,7 +45,10 @@
  * plan 0.9.2). `channel_config` carries recipients and nothing else.
  *
  * Every visual value comes from `theme.ts`, every control is one of the `Field`
- * primitives (plan 0.6.5), and the footer's Save button is a native
+ * primitives (plan 0.6.5), and the fields sit in a responsive grid — two
+ * columns at the dialog's desktop width, one when the dialog narrows — so the
+ * whole create form and its footer fit inside the viewport instead of pushing
+ * Cancel and Save rule below the fold. The footer's Save button is a native
  * `type="submit"` associated with the form through its `form` attribute,
  * because `Modal` renders the footer outside the children it wraps.
  */
@@ -556,9 +562,18 @@ function buildSubmission(draft: Draft): Submission {
  * Server detail mapping
  * ========================================================================== */
 
+/** Which refusal the envelope came from: a `422`'s validation or a conflict (`409`). */
+type DetailMode = 'validation' | 'conflict';
+
 /** What the server's `details` field said, split into field-scoped and free-standing messages. */
 interface MappedDetails {
   readonly fieldErrors: FieldErrors;
+  /**
+   * Fields a conflict named by their value rather than by a sentence: a `409`
+   * puts the conflicting field's value where a `422` puts its message, so the
+   * caller flags the field and puts the envelope's own message on it.
+   */
+  readonly conflictFields: readonly FieldKey[];
   readonly messages: string[];
 }
 
@@ -631,12 +646,23 @@ const ENTRY_METADATA_KEYS: ReadonlySet<string> = new Set([
  * - anything else, including `null`, which yields no field messages so the
  *   caller falls back to `error.message`.
  *
+ * A `422` carries messages, so every scalar is a sentence for the field its key
+ * names. A `409` carries the conflicting field's *value* instead — the name
+ * another rule already holds (`{"name": "CPU high"}`, plan 0.7.3) — so only a
+ * sentence the server wrote (`fields`, `errors`, a FastAPI `loc`/`msg` entry)
+ * may become field message text. Every other scalar names its field in
+ * `conflictFields` and its value is never shown: repeating the operator's own
+ * input under the field explains nothing, while the envelope's `message` says
+ * why the save was refused.
+ *
  * No detail is dropped: one that names no field this form knows lands in
  * `messages`, which the caller renders as a form-level error.
  */
-function mapValidationDetails(details: unknown): MappedDetails {
+function mapValidationDetails(details: unknown, mode: DetailMode = 'validation'): MappedDetails {
   const fieldErrors: FieldErrors = {};
+  const conflictFields: FieldKey[] = [];
   const messages: string[] = [];
+  const conflict = mode === 'conflict';
 
   const record = (field: FieldKey | null, message: string): void => {
     if (field === null) {
@@ -650,7 +676,44 @@ function mapValidationDetails(details: unknown): MappedDetails {
     messages.push(message);
   };
 
-  const assign = (key: string, value: unknown): void => {
+  const flag = (field: FieldKey | null): void => {
+    if (field !== null && !conflictFields.includes(field)) {
+      conflictFields.push(field);
+    }
+  };
+
+  /** A record carrying its own `msg`/`message` is a sentence, not an echoed value. */
+  const carriesOwnMessage = (value: Record<string, unknown>): boolean =>
+    firstMessage(value['msg']) !== null || firstMessage(value['message']) !== null;
+
+  // `messageBearing` is false only inside a conflict's field-keyed values: there
+  // a scalar names the field to flag, and only a nested entry with its own
+  // message is text. Validation mode passes true everywhere, so a `422` keeps
+  // its own mapping unchanged.
+  const assign = (key: string, value: unknown, messageBearing: boolean): void => {
+    if (!messageBearing) {
+      if (isRecord(value)) {
+        if (carriesOwnMessage(value)) {
+          const ownMessage = firstMessage(value);
+          if (ownMessage !== null) {
+            record(aliasFor(key), ownMessage);
+          }
+          return;
+        }
+        for (const [childKey, childValue] of Object.entries(value)) {
+          assign(`${key}.${childKey}`, childValue, false);
+        }
+        return;
+      }
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          assign(key, item, false);
+        }
+        return;
+      }
+      flag(aliasFor(key));
+      return;
+    }
     const message = firstMessage(value);
     if (message !== null) {
       record(aliasFor(key), message);
@@ -658,7 +721,7 @@ function mapValidationDetails(details: unknown): MappedDetails {
     }
     if (isRecord(value)) {
       for (const [childKey, childValue] of Object.entries(value)) {
-        assign(`${key}.${childKey}`, childValue);
+        assign(`${key}.${childKey}`, childValue, true);
       }
       return;
     }
@@ -667,17 +730,17 @@ function mapValidationDetails(details: unknown): MappedDetails {
         if (isRecord(item)) {
           for (const [childKey, childValue] of Object.entries(item)) {
             if (!ENTRY_METADATA_KEYS.has(childKey)) {
-              assign(`${key}.${childKey}`, childValue);
+              assign(`${key}.${childKey}`, childValue, true);
             }
           }
         } else {
-          assign(key, item);
+          assign(key, item, true);
         }
       }
     }
   };
 
-  const visitEntry = (entry: unknown): void => {
+  const visitEntry = (entry: unknown, messageBearing: boolean): void => {
     if (typeof entry === 'string') {
       if (entry.trim() !== '') {
         messages.push(entry);
@@ -708,6 +771,8 @@ function mapValidationDetails(details: unknown): MappedDetails {
       key = loc;
     }
 
+    // An entry's `msg` is the server's sentence in either mode: even a conflict
+    // may carry one, and it is never the operator's echoed value.
     const message = firstMessage(entry['msg']) ?? firstMessage(entry['message']);
     if (message !== null) {
       record(key === null ? null : aliasFor(key), message);
@@ -718,11 +783,11 @@ function mapValidationDetails(details: unknown): MappedDetails {
       if (ENTRY_METADATA_KEYS.has(entryKey)) {
         continue;
       }
-      assign(key === null ? entryKey : `${key}.${entryKey}`, entryValue);
+      assign(key === null ? entryKey : `${key}.${entryKey}`, entryValue, messageBearing);
     }
   };
 
-  const visit = (value: unknown): void => {
+  const visit = (value: unknown, messageBearing: boolean): void => {
     if (value === null || value === undefined) {
       return;
     }
@@ -734,7 +799,7 @@ function mapValidationDetails(details: unknown): MappedDetails {
     }
     if (Array.isArray(value)) {
       for (const entry of value) {
-        visitEntry(entry);
+        visitEntry(entry, messageBearing);
       }
       return;
     }
@@ -746,18 +811,21 @@ function mapValidationDetails(details: unknown): MappedDetails {
     for (const wrapper of wrappers) {
       const wrapped = value[wrapper];
       if (wrapped !== undefined && wrapped !== null) {
-        visit(wrapped);
+        // `fields` and `errors` hold the server's sentences in either mode, so
+        // even a conflict's details inside them are messages rather than values.
+        const nestedBearing = messageBearing || wrapper === 'fields' || wrapper === 'errors';
+        visit(wrapped, nestedBearing);
       }
     }
     for (const [key, entry] of Object.entries(value)) {
       if (!wrappers.includes(key)) {
-        assign(key, entry);
+        assign(key, entry, messageBearing);
       }
     }
   };
 
-  visit(details);
-  return { fieldErrors, messages };
+  visit(details, !conflict);
+  return { fieldErrors, conflictFields, messages };
 }
 
 /**
@@ -795,17 +863,56 @@ function joinMessages(parts: readonly string[]): string {
  * Styles — theme.ts tokens only (plan 0.6.5)
  * ========================================================================== */
 
+/**
+ * The narrowest a field column may be before the form drops to one column:
+ * three `space[8]` steps (192 px), the same token arithmetic `Modal` uses for
+ * its width, so the dialog is two columns at its desktop width (528 px of
+ * content, 1280×900 viewport) and one column when the dialog narrows to a
+ * phone width (279 px at 375 px).
+ */
+const FORM_COLUMN_MIN = `calc(${space[8]} * 3)`;
+
+/**
+ * The field grid. A single stack of every field is taller than the dialog's
+ * maximum height at 1280×900, which clipped the Enabled select and pushed
+ * Cancel and Save rule below the fold; two columns with the tighter `space[3]`
+ * gap keep the whole form — the create shape and the longest edit shape, which
+ * adds recipients and a target — and its footer inside the viewport, and
+ * `auto-fit` collapses the grid to one column when the dialog narrows. The
+ * `min(…, 100%)` floor is what keeps that single column inside a surface
+ * narrower than the minimum itself, so the form never scrolls sideways. Every
+ * gap is a `theme.ts` spacing token (plan 0.6.3, 0.6.5).
+ */
 const formStyle: CSSProperties = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: space[4],
+  display: 'grid',
+  gridTemplateColumns: `repeat(auto-fit, minmax(min(${FORM_COLUMN_MIN}, 100%), 1fr))`,
+  gap: space[3],
   minWidth: 0,
 };
 
-/** The unit is a read-only fact about the metric, so it is a description row rather than a control. */
+/**
+ * A row that spans every column: the rule's name is one wide value, and a
+ * form-level failure speaks for the whole form. The wrapper is what carries the
+ * span, because `Field` and `StateMessage` take no style. Only these two span:
+ * every other control takes one column, so no row is left half empty and the
+ * richest edit form — one that shows both recipients and a target — still fits
+ * inside the dialog's maximum height.
+ */
+const fullRowStyle: CSSProperties = {
+  gridColumn: '1 / -1',
+  minWidth: 0,
+};
+
+/**
+ * The unit is a read-only fact about the metric, so it is a description row
+ * rather than a control. It takes one column beside the Threshold field it
+ * describes and sits on that control's baseline (`alignSelf: 'end'`), so it
+ * reads as the threshold's unit rather than as a caption between rows.
+ */
 const unitRowStyle: CSSProperties = {
   display: 'flex',
   alignItems: 'baseline',
+  alignSelf: 'end',
   gap: space[2],
   margin: 0,
 };
@@ -930,8 +1037,11 @@ function RuleEditorDialog({ rule, onClose, onSaved }: RuleEditorDialogProps): Re
    * Turns a rejected save into what the operator sees. The server's validation
    * is the authority (plan 0.7.2), so a `422` — and a `409` whose details name a
    * field — lands on the control that owns that field; anything unattributable
-   * is shown at the top of the dialog. The dialog stays open with the draft
-   * intact whatever the failure was.
+   * is shown at the top of the dialog. A `409` names the field by the value that
+   * collided rather than by a sentence, so it flags that field and shows the
+   * envelope's own `message` on it — the operator's input is never repeated as
+   * the reason it was refused. The dialog stays open with the draft intact
+   * whatever the failure was.
    */
   const applyFailure = (error: unknown): void => {
     if (!(error instanceof ApiRequestError)) {
@@ -941,11 +1051,23 @@ function RuleEditorDialog({ rule, onClose, onSaved }: RuleEditorDialogProps): Re
     }
 
     if (error.status === 422 || error.status === 409) {
-      const mapped = mapValidationDetails(error.details);
+      const conflict = error.status === 409;
+      const mapped = mapValidationDetails(error.details, conflict ? 'conflict' : 'validation');
+      const fieldErrors: FieldErrors = { ...mapped.fieldErrors };
+      if (conflict) {
+        // The envelope's sentence is the reason; it goes on each field the
+        // conflict named, and at the form level when no field was named.
+        const conflictMessage = error.message.trim() === '' ? MESSAGE_SAVE_FAILED : error.message;
+        for (const field of mapped.conflictFields) {
+          if (fieldErrors[field] === undefined) {
+            fieldErrors[field] = conflictMessage;
+          }
+        }
+      }
       const shown: FieldErrors = {};
       const leftover: string[] = [...mapped.messages];
       for (const field of FIELD_ORDER) {
-        const message = mapped.fieldErrors[field];
+        const message = fieldErrors[field];
         if (message === undefined) {
           continue;
         }
@@ -1085,18 +1207,24 @@ function RuleEditorDialog({ rule, onClose, onSaved }: RuleEditorDialogProps): Re
         Enter in a text field still submits, because it is a real form.
       */}
       <form id={formId} onSubmit={handleSubmit} noValidate style={formStyle}>
-        {formError === null ? null : <StateMessage kind="error" message={formError} />}
+        {formError === null ? null : (
+          <div style={fullRowStyle}>
+            <StateMessage kind="error" message={formError} />
+          </div>
+        )}
 
-        <Field label="Name" htmlFor={controlId('name')} error={errors.name} required>
-          <TextInput
-            id={controlId('name')}
-            name="name"
-            value={draft.name}
-            onChange={(event) => changeDraft({ name: event.target.value }, ['name'])}
-            autoComplete="off"
-            maxLength={NAME_MAX_LENGTH}
-          />
-        </Field>
+        <div style={fullRowStyle}>
+          <Field label="Name" htmlFor={controlId('name')} error={errors.name} required>
+            <TextInput
+              id={controlId('name')}
+              name="name"
+              value={draft.name}
+              onChange={(event) => changeDraft({ name: event.target.value }, ['name'])}
+              autoComplete="off"
+              maxLength={NAME_MAX_LENGTH}
+            />
+          </Field>
+        </div>
 
         <Field label="Metric" htmlFor={controlId('metric')} error={errors.metric} required>
           <Select

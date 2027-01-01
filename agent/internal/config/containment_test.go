@@ -276,23 +276,26 @@ func TestManagedLogSourceSymlink(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			next, err := receiver.ApplyManaged(SyncPayload{LogSources: []LogSource{tc.source}})
+			next, rejected, err := receiver.ApplyManaged(SyncPayload{LogSources: []LogSource{tc.source}})
+			if err != nil {
+				t.Fatalf("ApplyManaged() = %v, want the push admitted with the entry refused", err)
+			}
 			if tc.wantErr {
-				if !errors.Is(err, ErrInvalidConfig) {
-					t.Fatalf("ApplyManaged() = %v, want an error wrapping ErrInvalidConfig", err)
+				if len(next.LogSources) != 0 {
+					t.Fatalf("ApplyManaged() log sources = %+v, want the refused entry left out", next.LogSources)
+				}
+				if len(rejected) != 1 {
+					t.Fatalf("ApplyManaged() rejections = %+v, want the one refused entry", rejected)
 				}
 				for _, want := range tc.wantSubstr {
-					if !strings.Contains(err.Error(), want) {
-						t.Fatalf("ApplyManaged() error %q does not mention %q", err.Error(), want)
+					if !strings.Contains(rejected[0].Reason, want) {
+						t.Fatalf("rejection reason %q does not mention %q", rejected[0].Reason, want)
 					}
-				}
-				if next != nil {
-					t.Fatalf("ApplyManaged() returned %+v alongside an error", next)
 				}
 				return
 			}
-			if err != nil {
-				t.Fatalf("ApplyManaged() = %v, want nil", err)
+			if len(rejected) != 0 {
+				t.Fatalf("ApplyManaged() rejected %+v, want the entry admitted", rejected)
 			}
 			if len(next.LogSources) != 1 || next.LogSources[0].Path != tc.source.Path {
 				t.Fatalf("ApplyManaged() log sources = %+v, want the pushed source", next.LogSources)

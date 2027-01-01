@@ -13,8 +13,13 @@
  *   disconnected (plan 0.6.4 gap 3, 0.7.5).
  * - The frame vocabulary of plan 0.4.5 (`input`, `resize`, `pause`, `resume`,
  *   `close` out; `data`, `exit`, `closed` in), the ttyd high/low water-mark
- *   flow control and the close-code policy (`1000`, `1001`, `4401`, `4403`,
- *   `4408`).
+ *   flow control and the close-code policy (`1000`, `1001`, `1011`, `1012`,
+ *   `4401`, `4403`, `4408`).
+ * - The keyboard contract: xterm sends Tab and Shift+Tab to the PTY, so plain
+ *   Tab reaches the shell for completion while Shift+Tab leaves the terminal
+ *   for the previous focusable control. The chord is stated in a hint beneath
+ *   the surface, referenced by `aria-describedby`, because a shortcut nothing
+ *   announces does not free a keyboard user from the terminal (plan 0.6.5).
  * - The session's credential rule: the socket address comes only from
  *   `wsUrl(path, ticket)` in `api/client.ts`. The ticket is single-use, 60 s
  *   and bound to this session and its user, and an access token never appears
@@ -38,7 +43,7 @@ import '@xterm/xterm/css/xterm.css';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XtermTerminal } from '@xterm/xterm';
 import type { IDisposable } from '@xterm/xterm';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
 
 import { wsUrl as buildSocketUrl } from '../../api/client';
@@ -79,6 +84,7 @@ export type TerminalState = 'connecting' | 'open' | 'reconnecting' | 'closed';
 export type TerminalCloseReason =
   | 'exit' // the PTY process ended (server `exit` frame)
   | 'host_restarted' // close code 1001, or a server `closed` frame with reason `host_restarted` or `agent_restarted`
+  | 'backend_restarted' // close code 1012, or a server `closed` frame with reason `backend_restarted`: the control plane restarted and every session was lost (plan 0.4.5)
   | 'session_expired' // close code 4408, or the local idle watchdog
   | 'auth_error' // close codes 4401 / 4403 - missing, expired, used or foreign ticket
   | 'connection_lost' // transient drop with no way back: spent ticket or exhausted retry budget
@@ -138,6 +144,17 @@ const SCROLLBACK_LINES = 5_000;
 /** WebSocket close codes from the plan's terminal transport (0.4.5). */
 const WS_CLOSE_NORMAL = 1000;
 const WS_CLOSE_GOING_AWAY = 1001;
+/**
+ * The agent-error code `docs/api.md` gives the terminal socket: the agent
+ * failed the stream and the browser can do nothing about it.
+ */
+const WS_CLOSE_UNEXPECTED = 1011;
+/**
+ * The dashboard stream's service-restart code (plan 0.7.3), observed on the
+ * terminal socket when the backend restarts: every session is lost and only a
+ * new one can bring the shell back (plan 0.4.5).
+ */
+const WS_CLOSE_SERVICE_RESTART = 1012;
 const WS_CLOSE_TICKET_INVALID = 4401;
 const WS_CLOSE_TICKET_FOREIGN = 4403;
 const WS_CLOSE_SESSION_EXPIRED = 4408;
@@ -156,8 +173,15 @@ export interface TerminalProps {
   rows?: number;
   /** Idle before the session is closed; default {@link DEFAULT_IDLE_TIMEOUT_MS}. */
   idleTimeoutMs?: number;
-  /** Called once per session when it ends with a known reason; never on unmount. */
-  onClose?: (reason: TerminalCloseReason) => void;
+  /**
+   * Called once per session when it ends with a known reason; never on unmount.
+   * The second argument is the WebSocket close code that ended the session —
+   * `1000`, `1001`, `1011`, `1012`, `4401`, `4403` or `4408` — and `null` when
+   * no code reached the browser, which is the socket address the browser
+   * refused to open. A server `closed` frame reports the code the backend pairs
+   * with its reason.
+   */
+  onClose?: (reason: TerminalCloseReason, closeCode: number | null) => void;
   /** Called with the PTY exit code when the server's `exit` frame arrives. */
   onExit?: (code: number) => void;
 }
@@ -199,11 +223,13 @@ interface ClosedPresentation {
   detail: string;
 }
 
-/** The close reason plus the optional detail and exit code it carries. */
+/** The close reason plus the detail, exit code and close code it carries. */
 interface MachineCloseInfo {
   reason: TerminalCloseReason;
   detail?: string;
   exitCode?: number;
+  /** The WebSocket close code that ended the session; `null` when none reached the browser. */
+  closeCode?: number | null;
 }
 
 /** The rendered half of the state machine: one snapshot keyed by session. */
@@ -297,6 +323,40 @@ function byteLength(value: string): number {
 }
 
 /**
+ * The close code the backend's `_stream_end_ending` pairs with a server
+ * `closed` frame reason: `agent_restarted` and `host_restarted` close `1001`,
+ * `session_expired` closes `4408`, `backend_restarted` closes `1012`,
+ * `agent_error` closes `1011`, and every other reason — `idle_timeout`,
+ * `closed_by_operator`, `peer_silent`, a reason a newer agent adds verbatim —
+ * closes `1000`.
+ */
+function closeCodeForServerReason(reason: string): number {
+  switch (reason) {
+    case 'agent_restarted':
+    case 'host_restarted':
+      return WS_CLOSE_GOING_AWAY;
+    case 'session_expired':
+      return WS_CLOSE_SESSION_EXPIRED;
+    case 'backend_restarted':
+      return WS_CLOSE_SERVICE_RESTART;
+    case 'agent_error':
+      return WS_CLOSE_UNEXPECTED;
+    default:
+      return WS_CLOSE_NORMAL;
+  }
+}
+
+/**
+ * The one console record of a session close, and the only diagnostic channel
+ * the frontend lint config allows: it permits `console.warn` and
+ * `console.error` only. The line carries the reason and the close code alone —
+ * never the ticket, the session's frames or anything the operator typed.
+ */
+function logSessionClose(reason: TerminalCloseReason, closeCode: number | null): void {
+  console.warn(`terminal session closed: reason=${reason} close_code=${String(closeCode ?? 'none')}`);
+}
+
+/**
  * Parses one server frame, returning `null` for anything this bundle does not
  * understand. An unparsable frame, an unknown `type` or a future binary
  * encoding is ignored rather than thrown: the backend may add frame types and
@@ -365,6 +425,25 @@ function mountRenderer(container: HTMLDivElement, cols: number, rows: number): M
       allowProposedApi: false,
     });
     term = created;
+    // Shift+Tab is the one chord that leaves the terminal: xterm consumes both
+    // Tab and Shift+Tab and sends them to the PTY, which would leave a keyboard
+    // user with no way back to the controls above the shell. Returning false
+    // only makes xterm skip its own handling — it does not call
+    // `preventDefault` — so the browser's default Tab navigation moves focus to
+    // the previous focusable control. Plain Tab is never intercepted, because
+    // the shell needs it for completion, and only keydown is matched so the
+    // keypress that follows the same chord is not mistaken for it.
+    created.attachCustomKeyEventHandler(
+      (event) =>
+        !(
+          event.type === 'keydown' &&
+          event.key === 'Tab' &&
+          event.shiftKey &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !event.metaKey
+        ),
+    );
     const fitAddon = new FitAddon();
     created.loadAddon(fitAddon);
     created.open(container);
@@ -449,6 +528,20 @@ const SURFACE_STYLE: CSSProperties = {
   borderRadius: radii.sm,
 };
 
+/**
+ * The keyboard hint beneath the field, stating the one chord that leaves the
+ * terminal. It is rendered in every state, because the surface stays mounted
+ * when the session closes.
+ */
+const KEYBOARD_HINT_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+};
+
 /** The follow-up sentence beneath a closed state's message. */
 const CLOSE_DETAIL_STYLE: CSSProperties = {
   margin: 0,
@@ -480,6 +573,17 @@ function bannerText(state: BannerState, droppedFrames: number, reconnectAttempt:
 }
 
 /**
+ * The follow-up sentence of a closed state, prefixed by the close code the
+ * browser saw. The code is what makes a disconnected session diagnosable
+ * (plan 0.7.5), so it leads the detail line and the case's own sentence
+ * follows it.
+ */
+function closeDetail(closeInfo: MachineCloseInfo | null, followUp: string): string {
+  const closeCode = closeInfo?.closeCode;
+  return typeof closeCode === 'number' ? `Close code ${String(closeCode)}. ${followUp}` : followUp;
+}
+
+/**
  * Maps a close reason to the visible end state the operator sees instead of a
  * dead prompt (plan 0.7.5). Recovery is `onClose` plus a new session, which is
  * why no closed state carries a retry action.
@@ -491,39 +595,45 @@ function presentClosed(closeInfo: MachineCloseInfo | null): ClosedPresentation {
       return {
         kind: 'empty',
         message: `Shell exited with code ${String(closeInfo?.exitCode ?? 0)}.`,
-        detail: 'Open a new session to continue.',
+        detail: closeDetail(closeInfo, 'Open a new session to continue.'),
       };
     case 'host_restarted':
       return {
         kind: 'error',
         message: 'Disconnected - host restarted.',
-        detail: 'Open a new session to continue.',
+        detail: closeDetail(closeInfo, 'Open a new session to continue.'),
+      };
+    case 'backend_restarted':
+      return {
+        kind: 'error',
+        message: 'Disconnected - backend restarted.',
+        detail: closeDetail(closeInfo, 'Open a new session to continue.'),
       };
     case 'session_expired':
       return {
         kind: 'empty',
         message: 'Session expired.',
-        detail: 'Open a new session to continue.',
+        detail: closeDetail(closeInfo, 'Open a new session to continue.'),
       };
     case 'auth_error':
       return {
         kind: 'error',
         message:
           'Terminal session unauthorised - the ticket was missing, expired, already used or issued for another session.',
-        detail: 'Sign in again, then open a new session.',
+        detail: closeDetail(closeInfo, 'Sign in again, then open a new session.'),
       };
     case 'connection_lost':
       return {
         kind: 'error',
         message: 'Connection lost - could not reconnect.',
-        detail: 'Open a new session to continue.',
+        detail: closeDetail(closeInfo, 'Open a new session to continue.'),
       };
     case 'closed': {
       const detail = closeInfo?.detail ?? 'connection closed';
       return {
         kind: 'error',
         message: `Disconnected - ${detail}.`,
-        detail: 'Open a new session to continue.',
+        detail: closeDetail(closeInfo, 'Open a new session to continue.'),
       };
     }
   }
@@ -547,7 +657,8 @@ function ClosedState({ closeInfo }: { closeInfo: MachineCloseInfo | null }): Rea
  * The interactive terminal for one session. The parent owns session creation
  * (the terminal-session endpoint), the role gate and the "open a new session"
  * control; this component owns the transport, the frames and the four visible
- * states.
+ * states. Shift+Tab leaves the terminal and reaches the previous focusable
+ * control, and the hint beneath the surface states that chord.
  */
 export function Terminal({
   sessionId,
@@ -560,6 +671,7 @@ export function Terminal({
   onExit,
 }: TerminalProps): ReactElement {
   const sessionKey = `${sessionId}:${ticket}`;
+  const keyboardHintId = useId();
   const [machine, setMachine] = useState<Machine>(() => ({
     key: sessionKey,
     state: 'connecting',
@@ -695,7 +807,7 @@ export function Terminal({
         }
         // The watchdog ends the session exactly as the server's 4408 close would.
         sendFrame(session, { type: 'close' } satisfies TerminalClientFrame);
-        resolveClosed(session, 'session_expired');
+        resolveClosed(session, 'session_expired', { closeCode: WS_CLOSE_SESSION_EXPIRED });
         closeSocket(session);
       }, timeout);
     };
@@ -762,12 +874,16 @@ export function Terminal({
       applyFlow(session);
     };
 
-    const notifyClose = (session: Session, reason: TerminalCloseReason): void => {
+    const notifyClose = (
+      session: Session,
+      reason: TerminalCloseReason,
+      closeCode: number | null,
+    ): void => {
       if (session.closeNotified) {
         return;
       }
       session.closeNotified = true;
-      onCloseRef.current?.(reason);
+      onCloseRef.current?.(reason, closeCode);
     };
 
     const closeSocket = (session: Session): void => {
@@ -788,7 +904,7 @@ export function Terminal({
     const resolveClosed = (
       session: Session,
       reason: TerminalCloseReason,
-      extra: { detail?: string; exitCode?: number } = {},
+      extra: { detail?: string; exitCode?: number; closeCode?: number | null } = {},
     ): void => {
       if (session.disposed || session.closed) {
         return;
@@ -797,8 +913,10 @@ export function Terminal({
       clearIdle(session);
       clearReconnect(session);
       clearResize(session);
-      setLifecycle(session, 'closed', { closeInfo: { reason, ...extra } });
-      notifyClose(session, reason);
+      const closeInfo: MachineCloseInfo = { reason, ...extra };
+      setLifecycle(session, 'closed', { closeInfo });
+      logSessionClose(reason, closeInfo.closeCode ?? null);
+      notifyClose(session, reason, closeInfo.closeCode ?? null);
     };
 
     const handleExit = (session: Session, exitCode: number): void => {
@@ -809,10 +927,14 @@ export function Terminal({
       clearIdle(session);
       clearReconnect(session);
       clearResize(session);
-      setLifecycle(session, 'closed', { closeInfo: { reason: 'exit', exitCode } });
+      // The server closes the socket 1000 after the exit frame (plan 0.7.3).
+      setLifecycle(session, 'closed', {
+        closeInfo: { reason: 'exit', exitCode, closeCode: WS_CLOSE_NORMAL },
+      });
+      logSessionClose('exit', WS_CLOSE_NORMAL);
       onExitRef.current?.(exitCode);
       closeSocket(session);
-      notifyClose(session, 'exit');
+      notifyClose(session, 'exit', WS_CLOSE_NORMAL);
     };
 
     const handleClosedFrame = (session: Session, reason: string): void => {
@@ -821,18 +943,24 @@ export function Terminal({
       }
       // The server names an agent cancellation `agent_restarted` (plan 0.4.5: a
       // host or agent restart is one end state) and closes with code 1001; it
-      // gets the host-restart presentation rather than the raw wire word.
+      // gets the host-restart presentation rather than the raw wire word. An
+      // idle timeout is the session expiring, and a backend restart is its own
+      // end state because the control plane lost every session (plan 0.4.5).
       const mapped: TerminalCloseReason =
         reason === 'agent_restarted' || reason === 'host_restarted'
           ? 'host_restarted'
-          : reason === 'session_expired'
+          : reason === 'session_expired' || reason === 'idle_timeout'
             ? 'session_expired'
-            : 'closed';
-      resolveClosed(
-        session,
-        mapped,
-        mapped === 'closed' ? { detail: reason === '' ? 'connection closed' : reason } : {},
-      );
+            : reason === 'backend_restarted'
+              ? 'backend_restarted'
+              : 'closed';
+      const extra: { detail?: string; closeCode: number } = {
+        closeCode: closeCodeForServerReason(reason),
+      };
+      if (mapped === 'closed') {
+        extra.detail = reason === '' ? 'connection closed' : reason;
+      }
+      resolveClosed(session, mapped, extra);
       closeSocket(session);
     };
 
@@ -847,20 +975,25 @@ export function Terminal({
       clearIdle(session);
       switch (event.code) {
         case WS_CLOSE_NORMAL:
-          resolveClosed(session, 'closed', { detail: 'connection closed' });
+          resolveClosed(session, 'closed', { detail: 'connection closed', closeCode: event.code });
           return;
         case WS_CLOSE_GOING_AWAY:
           // The host or agent restarted: only a new session can bring the shell back.
-          resolveClosed(session, 'host_restarted');
+          resolveClosed(session, 'host_restarted', { closeCode: event.code });
+          return;
+        case WS_CLOSE_SERVICE_RESTART:
+          // The control plane restarted and every session was lost (plan 0.4.5):
+          // the dashboard stream's service-restart code reaches this socket too.
+          resolveClosed(session, 'backend_restarted', { closeCode: event.code });
           return;
         case WS_CLOSE_TICKET_INVALID:
         case WS_CLOSE_TICKET_FOREIGN:
           // The ticket is single-use; retrying an auth failure is a busy loop
           // against a verdict that cannot change.
-          resolveClosed(session, 'auth_error');
+          resolveClosed(session, 'auth_error', { closeCode: event.code });
           return;
         case WS_CLOSE_SESSION_EXPIRED:
-          resolveClosed(session, 'session_expired');
+          resolveClosed(session, 'session_expired', { closeCode: event.code });
           return;
         default:
           break;
@@ -874,7 +1007,7 @@ export function Terminal({
       // that one is retried with capped exponential backoff while the budget
       // lasts, then given up visibly.
       if (session.ticketSpent) {
-        resolveClosed(session, 'connection_lost');
+        resolveClosed(session, 'connection_lost', { closeCode: event.code });
         return;
       }
       if (session.reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
@@ -892,7 +1025,7 @@ export function Terminal({
         }, delay);
         return;
       }
-      resolveClosed(session, 'connection_lost');
+      resolveClosed(session, 'connection_lost', { closeCode: event.code });
     };
 
     const openSocket = (session: Session): void => {
@@ -914,7 +1047,8 @@ export function Terminal({
         // the same address cannot succeed, so the session resolves to closed on
         // the next task rather than throwing out of the effect.
         queueMicrotask(() => {
-          resolveClosed(session, 'closed', { detail: 'could not open connection' });
+          // The browser refused the address, so no close code ever existed.
+          resolveClosed(session, 'closed', { detail: 'could not open connection', closeCode: null });
         });
         return;
       }
@@ -1210,10 +1344,14 @@ export function Terminal({
         ref={containerRef}
         role="group"
         aria-label="Interactive terminal"
+        aria-describedby={keyboardHintId}
         data-session-state={state}
         data-accepting-input={canAcceptInput(state) ? 'true' : 'false'}
         style={SURFACE_STYLE}
       />
+      <p id={keyboardHintId} style={KEYBOARD_HINT_STYLE}>
+        Tab is sent to the shell. Shift+Tab moves focus out of the terminal.
+      </p>
     </div>
   );
 }

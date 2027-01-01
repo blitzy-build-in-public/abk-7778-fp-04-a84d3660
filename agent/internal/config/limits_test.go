@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -137,8 +137,9 @@ func TestValidateLogSourcesCap(t *testing.T) {
 }
 
 // TestApplyRejectsOversizedPushedLists proves the caps hold for a config.sync
-// push and not only for the startup YAML, and that a rejected push persists
-// nothing.
+// push and not only for the startup YAML: a pushed list past the ceiling has
+// its further entries refused with a reason naming the ceiling, the entries up
+// to the cap are admitted, and the effective file holds that admitted subset.
 func TestApplyRejectsOversizedPushedLists(t *testing.T) {
 	root := t.TempDir()
 	lists := []struct {
@@ -167,8 +168,16 @@ func TestApplyRejectsOversizedPushedLists(t *testing.T) {
 			if err := base.Validate(); err != nil {
 				t.Fatalf("base Validate: %v", err)
 			}
-			if _, err := base.ApplyManaged(tc.build(tc.limit)); err != nil {
+			payload := tc.build(tc.limit)
+			next, rejected, err := base.ApplyManaged(payload)
+			if err != nil {
 				t.Fatalf("ApplyManaged with %d %s: %v", tc.limit, tc.name, err)
+			}
+			if len(rejected) != 0 {
+				t.Fatalf("ApplyManaged with %d %s rejected %+v, want none", tc.limit, tc.name, rejected)
+			}
+			if got := limitsAdmitted(next, tc.name); got != tc.limit {
+				t.Errorf("admitted %d %s, want %d", got, tc.name, tc.limit)
 			}
 		})
 		t.Run(tc.name+"/over_cap_rejected", func(t *testing.T) {
@@ -179,20 +188,67 @@ func TestApplyRejectsOversizedPushedLists(t *testing.T) {
 			for _, n := range []int{tc.limit + 1, 4096} {
 				payload := tc.build(n)
 
-				_, err := base.ApplyManaged(payload)
-				limitsAssertRejection(t, err, tc.name)
+				next, rejected, err := base.ApplyManaged(payload)
+				if err != nil {
+					t.Fatalf("ApplyManaged with %d %s: %v", n, tc.name, err)
+				}
+				if got := limitsAdmitted(next, tc.name); got != tc.limit {
+					t.Errorf("admitted %d %s, want the cap of %d", got, tc.name, tc.limit)
+				}
+				if len(rejected) != n-tc.limit {
+					t.Fatalf("rejected %d %s, want %d", len(rejected), tc.name, n-tc.limit)
+				}
+				limitsAssertCeilingReason(t, rejected, tc.name, tc.limit)
 
 				body, marshalErr := json.Marshal(payload)
 				if marshalErr != nil {
 					t.Fatalf("marshal payload: %v", marshalErr)
 				}
-				_, err = base.ApplySync(body)
-				limitsAssertRejection(t, err, tc.name)
-
-				if _, statErr := os.Stat(EffectivePath(base.StateDir)); !errors.Is(statErr, os.ErrNotExist) {
-					t.Fatalf("rejected push of %d %s touched %s: stat error = %v", n, tc.name, EffectivePath(base.StateDir), statErr)
+				applied, syncRejected, err := base.ApplySync(body)
+				if err != nil {
+					t.Fatalf("ApplySync with %d %s: %v", n, tc.name, err)
+				}
+				if got := limitsAdmitted(applied, tc.name); got != tc.limit {
+					t.Errorf("ApplySync admitted %d %s, want the cap of %d", got, tc.name, tc.limit)
+				}
+				if len(syncRejected) != n-tc.limit {
+					t.Fatalf("ApplySync rejected %d %s, want %d", len(syncRejected), tc.name, n-tc.limit)
+				}
+				stored, loadErr := LoadEffective(base.StateDir)
+				if loadErr != nil {
+					t.Fatalf("LoadEffective after the capped push: %v", loadErr)
+				}
+				if got := limitsAdmitted(&Config{LogSources: stored.LogSources, ServiceChecks: stored.ServiceChecks}, tc.name); got != tc.limit {
+					t.Errorf("effective file holds %d %s, want the admitted cap of %d", got, tc.name, tc.limit)
 				}
 			}
 		})
+	}
+}
+
+// limitsAdmitted counts the entries of the list a case pushed that made it into
+// the configuration.
+func limitsAdmitted(cfg *Config, list string) int {
+	if list == "service_checks" {
+		return len(cfg.ServiceChecks)
+	}
+	return len(cfg.LogSources)
+}
+
+// limitsAssertCeilingReason checks that every over-cap rejection names its list
+// and the ceiling, and that the entries are refused in pushed order from the
+// first one past the cap.
+func limitsAssertCeilingReason(t *testing.T, rejected []Rejection, list string, limit int) {
+	t.Helper()
+	for i, entry := range rejected {
+		if entry.List != list {
+			t.Fatalf("rejection %d names list %q, want %q", i, entry.List, list)
+		}
+		if want := limit + i; entry.Index != want {
+			t.Fatalf("rejection %d names index %d, want the pushed index %d", i, entry.Index, want)
+		}
+		if !strings.Contains(entry.Reason, strconv.Itoa(limit)) {
+			t.Fatalf("rejection %d reason %q does not name the ceiling %d", i, entry.Reason, limit)
+		}
 	}
 }

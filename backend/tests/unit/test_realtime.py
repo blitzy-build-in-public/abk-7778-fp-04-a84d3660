@@ -29,6 +29,8 @@ network, no event loop beyond the test's own and no configuration:
   makes it raise;
 * ``stats`` reports connections, the collapsed per-role count, queued envelopes,
   distinct topics and total drops;
+* registering a connection caps the send buffer of the socket behind it when the ASGI
+  server's transport can be reached, and leaves the connection serving when it cannot;
 * importing the module with no environment set exits cleanly and pulls in no store,
   no router and no agent hub.
 """
@@ -38,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import socket
 import subprocess
 import sys
 from collections import OrderedDict
@@ -984,6 +987,153 @@ def test_the_constants_match_the_plan() -> None:
     assert CLOSE_SERVICE_RESTART == 1012
     assert realtime.SERVER_PING_INTERVAL_SECONDS == 25
     assert realtime.MAX_KNOWN_HOSTS == realtime.MAX_KNOWN_DEPLOYMENTS == 10_000
+
+
+# ------------------------------------------------------------------ outbound bound
+
+
+class _FakeSocket:
+    """A socket that records the options set on it, or refuses every one of them."""
+
+    def __init__(self, *, error: OSError | None = None) -> None:
+        self.options: list[tuple[int, int, int]] = []
+        self.error = error
+
+    def setsockopt(self, level: int, option: int, value: int) -> None:
+        """Record one option, or raise the error this socket was built to refuse."""
+        if self.error is not None:
+            raise self.error
+        self.options.append((level, option, value))
+
+
+class _FakeTransport:
+    """The slice of an asyncio transport that hands back the connection's socket."""
+
+    def __init__(self, sock: Any) -> None:
+        self._sock = sock
+
+    def get_extra_info(self, name: str) -> Any:
+        """Answer the socket only, which is the one name the hub asks for."""
+        assert name == "socket"
+        return self._sock
+
+
+class _FakeProtocol:
+    """The slice of an ASGI server's websocket protocol that owns the transport."""
+
+    def __init__(self, sock: Any) -> None:
+        self.transport = _FakeTransport(sock)
+
+    async def asgi_send(self, message: Mapping[str, Any]) -> None:
+        """Stand in for the server's bound ASGI send callable."""
+        del message
+
+
+class _ServerBackedSocket(RecordingSocket):
+    """A recording socket that also carries the ``send`` the ASGI server handed over.
+
+    Starlette's ``WebSocket`` keeps the server's send callable on ``_send``; the hub
+    reads the connection's socket through it, so a test that wants the hub to find a
+    transport supplies one here.
+    """
+
+    def __init__(self, send: Any) -> None:
+        super().__init__()
+        self._send = send
+
+
+def test_register_caps_the_outbound_buffer_of_the_connections_socket() -> None:
+    hub = RealtimeHub()
+    sock = _FakeSocket()
+    ws = _ServerBackedSocket(_FakeProtocol(sock).asgi_send)
+
+    hub.register(ws, 1, "viewer", now=NOW)
+
+    assert sock.options == [
+        (
+            socket.SOL_SOCKET,
+            socket.SO_SNDBUF,
+            realtime.MAX_OUTBOUND_SOCKET_BUFFER_BYTES,
+        )
+    ]
+
+
+def test_the_socket_is_found_through_the_exception_handlers_send_wrapper() -> None:
+    """Starlette wraps the server's send in a closure; the cap still reaches the socket."""
+    hub = RealtimeHub()
+    sock = _FakeSocket()
+    server_send = _FakeProtocol(sock).asgi_send
+
+    def wrap_app_handling_exceptions(send: Any) -> Any:
+        async def sender(message: Any) -> None:
+            await send(message)
+
+        return sender
+
+    ws = _ServerBackedSocket(wrap_app_handling_exceptions(server_send))
+
+    hub.register(ws, 1, "viewer", now=NOW)
+
+    assert sock.options == [
+        (socket.SOL_SOCKET, socket.SO_SNDBUF, realtime.MAX_OUTBOUND_SOCKET_BUFFER_BYTES)
+    ]
+
+
+def test_register_caps_nothing_when_the_connection_carries_no_asgi_send() -> None:
+    """A socket the server hides leaves the stream serving, with no option to cap."""
+    hub = RealtimeHub()
+    subscriber, ws = _subscriber(hub, user_id=1)
+
+    assert subscriber.ws is ws
+    assert hub.stats()["connections"] == 1
+
+
+def test_register_tolerates_a_transport_that_exposes_no_socket() -> None:
+    hub = RealtimeHub()
+    ws = _ServerBackedSocket(_FakeProtocol(None).asgi_send)
+
+    subscriber = hub.register(ws, 1, "viewer", now=NOW)
+
+    assert hub.stats()["connections"] == 1
+    assert subscriber.ws is ws
+
+
+def test_a_socket_that_refuses_the_option_leaves_the_connection_registered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hub = RealtimeHub()
+    sock = _FakeSocket(error=OSError("operation not supported"))
+    ws = _ServerBackedSocket(_FakeProtocol(sock).asgi_send)
+
+    with caplog.at_level(logging.DEBUG, logger="app.services.realtime"):
+        subscriber = hub.register(ws, 1, "viewer", now=NOW)
+
+    assert subscriber.ws is ws
+    assert hub.stats()["connections"] == 1
+    assert "send buffer could not be capped" in caplog.text
+
+
+def test_a_send_callable_that_cannot_be_inspected_leaves_the_connection_registered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The lookup is guarded too: a server whose send cannot be read never fails a login."""
+
+    class _Hostile:
+        """A send callable whose every inspection raises, standing in for another server."""
+
+        @property
+        def __closure__(self) -> Any:
+            raise RuntimeError("no closure here")
+
+    hub = RealtimeHub()
+    ws = _ServerBackedSocket(_Hostile())
+
+    with caplog.at_level(logging.DEBUG, logger="app.services.realtime"):
+        subscriber = hub.register(ws, 1, "viewer", now=NOW)
+
+    assert subscriber.ws is ws
+    assert hub.stats()["connections"] == 1
+    assert "send buffer could not be capped" in caplog.text
 
 
 # ------------------------------------------------------------------------ import check

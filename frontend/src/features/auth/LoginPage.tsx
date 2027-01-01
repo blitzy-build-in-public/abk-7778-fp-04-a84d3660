@@ -11,11 +11,14 @@
  *
  * Composition follows the design-layer contract (plan 0.6.2, 0.6.5):
  *
- * - There is no native form element and no raw input in this file: the two
- *   fields are `Field` + `TextInput`, the action is `Button` and every outcome
- *   is `StateMessage`, all inside one `Card`. The keyboard path a form element
- *   would provide — Enter submits — is wired by hand on both inputs, and it is
- *   inert while a request is in flight or a 429 countdown is running.
+ * - There is no raw input in this file: the two fields are `Field` +
+ *   `TextInput`, the action is `Button` and every outcome is `StateMessage` or
+ *   the compact alert panel below, all inside one `Card`. A native `<form>`
+ *   wraps the controls, so Enter submits through the browser's own implicit
+ *   submission, password managers and assistive technology meet the credential
+ *   pair as one form, and the submit is inert while a request is in flight or a
+ *   429 countdown is running. `noValidate` keeps the browser from painting its
+ *   own bubbles: the field messages below are the product's copy.
  * - Every colour, space, type and radius value comes from `theme.ts`; no
  *   literal is written here. The global `*:focus-visible` ring of
  *   `styles/tokens.css` is the focus indicator and is neither restated nor
@@ -50,7 +53,7 @@
  *   scope, so the screen offers exactly one path in: email, password, sign in.
  */
 import { useEffect, useRef, useState } from 'react';
-import type { CSSProperties, ChangeEvent, KeyboardEvent, ReactElement } from 'react';
+import type { CSSProperties, ChangeEvent, FormEvent, ReactElement } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 
 import { ApiRequestError } from '../../api/client';
@@ -59,7 +62,15 @@ import { Card } from '../../components/ui/Card';
 import { Field, TextInput } from '../../components/ui/Field';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { bootstrapAuth, useAuth } from '../../hooks/useAuth';
-import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import {
+  borderWidth,
+  colors,
+  fonts,
+  fontSizes,
+  lineHeight,
+  radii,
+  space,
+} from '../../theme';
 
 /* ============================================================================
  * Wording and fixed values — no design values live here (plan 0.6.5)
@@ -99,6 +110,32 @@ const UNREACHABLE_MESSAGE = 'Cannot reach the control plane.';
  * identically, or the form becomes an account-enumeration oracle (plan 0.7.3).
  */
 const INVALID_CREDENTIALS_MESSAGE = 'Invalid email or password.';
+
+/**
+ * Field copy for a value the form cannot send. The server's validator wording
+ * ("Value error, not a valid email address: An email address must have an
+ * @-sign.", "String should have at least 1 character") describes pydantic's
+ * schema rather than what the operator has to do, so the screen never renders
+ * it: these sentences are the product's own, chosen from the value submitted.
+ */
+const EMAIL_REQUIRED_MESSAGE = 'Enter your email.';
+const EMAIL_INVALID_MESSAGE = 'Enter a valid email address.';
+const PASSWORD_REQUIRED_MESSAGE = 'Enter your password.';
+const PASSWORD_TOO_LONG_MESSAGE = 'Password must be 256 characters or fewer.';
+
+/**
+ * The server's own password ceiling (`LoginRequest.password`, max_length 256,
+ * backend/app/schemas/auth.py); the screen mirrors it so an over-long value is
+ * refused before the request leaves the browser.
+ */
+const PASSWORD_MAX_LENGTH = 256;
+
+/**
+ * Last-resort sentence for a `422` whose `details` name no field this screen
+ * renders: the refusal is still shown, in designed copy instead of the
+ * envelope's "the request failed validation".
+ */
+const VALIDATION_FALLBACK_MESSAGE = 'Check your email and password and try again.';
 
 /* ============================================================================
  * Target-path guard
@@ -186,8 +223,10 @@ function isLoginField(value: unknown): value is LoginField {
 /**
  * The first readable message inside a field's detail value. The backend may
  * send a bare string, a list of strings (one per failed constraint) or an
- * object carrying the text under `message`, `msg` or `error`. The server's
- * wording is returned untouched — never rewritten, never replaced.
+ * object carrying the text under `message`, `msg` or `error`. Only the presence
+ * of a message matters now: the text is used to tell which field the server
+ * refused, and the row the operator reads is the designed copy
+ * {@link designedFieldErrors} selects, never the validator's own sentence.
  */
 function messageFromDetail(value: unknown): string | undefined {
   if (typeof value === 'string') {
@@ -232,8 +271,8 @@ function fieldFromLocation(location: unknown): LoginField | undefined {
  * without guessing: a field-to-message map (`{email: "…"}`), that map under
  * `fields` (`{fields: {email: "…"}}`), and a FastAPI-style loc/msg list
  * (`{errors: [{loc: ["body", "email"], msg: "…"}]}`). Anything that names no
- * field this screen shows is ignored, and the caller then falls back to the
- * envelope's message rather than dropping the server's text.
+ * field this screen shows is ignored, and the caller then shows its own
+ * form-level sentence rather than the envelope's validator text.
  */
 function fieldErrorsFromDetails(details: Record<string, unknown> | null): FieldErrors {
   if (details === null) {
@@ -277,6 +316,72 @@ function fieldErrorsFromDetails(details: Record<string, unknown> | null): FieldE
     mapped.password = found.password;
   }
   return mapped;
+}
+
+/**
+ * Whether a value is shaped like an email address at all: text, one `@`, and
+ * text after it. The server's `EmailAddress` check stays the authority — this
+ * only refuses what no server would accept, so the operator reads the sentence
+ * without waiting a round trip for it.
+ */
+function looksLikeEmail(value: string): boolean {
+  const at = value.indexOf('@');
+  if (at <= 0 || at === value.length - 1) {
+    return false;
+  }
+  return value.indexOf('@', at + 1) === -1;
+}
+
+/**
+ * The designed copy for the values this screen refuses before sending: a blank
+ * email or password, an email with no address shape, and a password past the
+ * server's ceiling. Every other refusal is the server's to make.
+ */
+function loginFieldErrors(emailValue: string, passwordValue: string): FieldErrors {
+  const errors: { email?: string; password?: string } = {};
+  if (emailValue === '') {
+    errors.email = EMAIL_REQUIRED_MESSAGE;
+  } else if (!looksLikeEmail(emailValue)) {
+    errors.email = EMAIL_INVALID_MESSAGE;
+  }
+  if (passwordValue === '') {
+    errors.password = PASSWORD_REQUIRED_MESSAGE;
+  } else if (passwordValue.length > PASSWORD_MAX_LENGTH) {
+    errors.password = PASSWORD_TOO_LONG_MESSAGE;
+  }
+  return errors;
+}
+
+/**
+ * The designed copy for the fields a `422` named. `cited` says which fields the
+ * server refused; which sentence each field gets depends on the value that was
+ * submitted, so a blank field always reads "Enter your …" and a refused value
+ * reads what is wrong with it. The server's own sentence is never rendered.
+ */
+function designedFieldErrors(
+  cited: FieldErrors,
+  emailValue: string,
+  passwordValue: string,
+): FieldErrors {
+  const errors: { email?: string; password?: string } = {};
+  if (cited.email !== undefined) {
+    errors.email = emailValue === '' ? EMAIL_REQUIRED_MESSAGE : EMAIL_INVALID_MESSAGE;
+  }
+  if (cited.password !== undefined) {
+    errors.password = passwordValue === '' ? PASSWORD_REQUIRED_MESSAGE : PASSWORD_TOO_LONG_MESSAGE;
+  }
+  return errors;
+}
+
+/** The first field of the pair that carries a message, so focus can reach it. */
+function firstInvalidField(errors: FieldErrors): LoginField | undefined {
+  if (errors.email !== undefined) {
+    return 'email';
+  }
+  if (errors.password !== undefined) {
+    return 'password';
+  }
+  return undefined;
 }
 
 /**
@@ -330,6 +435,28 @@ const FORM_STYLE: CSSProperties = {
 };
 
 /**
+ * The alert panel a refused sign-in paints in place of a `StateMessage`: a
+ * `control` well ringed in the critical token with the readable critical text
+ * tone, so the failure reads as distinct from the `surface` card it sits in
+ * without the state message's centred box and full-step padding. Every value is
+ * a `theme.ts` token (plan 0.6.5); `control` carries `criticalText` at 7.29:1.
+ */
+const ALERT_STYLE: CSSProperties = {
+  margin: 0,
+  paddingBlock: space[2],
+  paddingInline: space[3],
+  backgroundColor: colors.control,
+  color: colors.criticalText,
+  border: `${borderWidth} solid ${colors.critical}`,
+  borderRadius: radii.sm,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+  minInlineSize: 0,
+};
+
+/**
  * `Card` renders a caller-supplied heading element untouched, so the screen
  * passes an `<h1>`: the page has exactly one heading and no level is skipped
  * above the panels the dashboard shell renders later.
@@ -354,11 +481,12 @@ interface LoginNoticeProps {
 }
 
 /**
- * The form-level notice, or nothing. `StateMessage` gives an error its
- * `role="alert"` live region, so the outcome is announced as well as drawn; the
- * retry action is offered only where retrying is what the operator can do — an
- * unreachable control plane, or a session that could not be resolved — never a
- * refused credential.
+ * The form-level notice, or nothing. Either form carries `role="alert"`, so the
+ * outcome is announced as well as drawn. A retryable notice — an unreachable
+ * control plane, or a session that could not be resolved — is a `StateMessage`
+ * with the retry action; a refused sign-in is the compact alert panel, which is
+ * bordered in the critical token and left-aligned so it reads as the answer to
+ * this form rather than as a page of its own.
  */
 function LoginNotice({ notice, onRetry }: LoginNoticeProps): ReactElement | null {
   if (notice === null) {
@@ -367,7 +495,11 @@ function LoginNotice({ notice, onRetry }: LoginNoticeProps): ReactElement | null
   if (notice.retryable) {
     return <StateMessage kind="error" message={notice.text} onRetry={onRetry} />;
   }
-  return <StateMessage kind="error" message={notice.text} />;
+  return (
+    <p role="alert" style={ALERT_STYLE}>
+      {notice.text}
+    </p>
+  );
 }
 
 /**
@@ -394,6 +526,7 @@ export function LoginPage(): ReactElement {
   // number rather than a nullable flag so the countdown and the "is the button
   // usable" question read the same value.
   const [rateLimitSeconds, setRateLimitSeconds] = useState(0);
+  const emailRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
 
   const waiting = rateLimitSeconds > 0;
@@ -422,10 +555,26 @@ export function LoginPage(): ReactElement {
     }
   }, [status, target, navigate]);
 
+  // Moves focus to the first field carrying a message, so a keyboard or
+  // screen-reader operator lands on the control that needs fixing and its
+  // `aria-describedby` message is read with it.
+  const focusField = (field: LoginField): void => {
+    if (field === 'email') {
+      emailRef.current?.focus();
+      return;
+    }
+    passwordRef.current?.focus();
+  };
+
   // Classify the failure `useAuth().login` re-threw. The hook keeps the API
   // client's error intact, so the status, the envelope's details and the 429
-  // wait are all still readable here.
-  const applyFailure = (error: unknown): void => {
+  // wait are all still readable here. `submitted` is the pair of values the
+  // attempt carried, which selects the field copy: the server's validator
+  // wording is never rendered (see `designedFieldErrors`).
+  const applyFailure = (
+    error: unknown,
+    submitted: { readonly email: string; readonly password: string },
+  ): void => {
     if (error instanceof ApiRequestError) {
       if (error.status === 0 || error.code === 'network_error') {
         // `api/client.ts` normalises a request that never reached the server —
@@ -463,14 +612,18 @@ export function LoginPage(): ReactElement {
         return;
       }
       if (error.status === 422) {
-        const mapped = fieldErrorsFromDetails(error.details);
-        if (mapped.email !== undefined || mapped.password !== undefined) {
-          setFieldErrors(mapped);
+        const cited = fieldErrorsFromDetails(error.details);
+        const designed = designedFieldErrors(cited, submitted.email, submitted.password);
+        const firstInvalid = firstInvalidField(designed);
+        if (firstInvalid !== undefined) {
+          setFieldErrors(designed);
+          focusField(firstInvalid);
           return;
         }
-        // `details` named no field this screen renders; the envelope's message
-        // still reaches the operator instead of being dropped.
-        setFormError({ text: messageOf(error), retryable: false });
+        // `details` named no field this screen renders: the refusal still
+        // reaches the operator, in the screen's own words rather than the
+        // envelope's "the request failed validation".
+        setFormError({ text: VALIDATION_FALLBACK_MESSAGE, retryable: false });
         return;
       }
       setFormError({ text: messageOf(error), retryable: false });
@@ -484,12 +637,25 @@ export function LoginPage(): ReactElement {
 
   const submit = async (): Promise<void> => {
     // The double-submit guard lives here rather than on the button alone: the
-    // Enter path on either input reaches this function without touching it.
+    // form's own submit on Enter reaches this function without touching it.
     if (submitting || waiting) {
       return;
     }
     const emailValue = email.trim();
     const passwordValue = password;
+
+    // A value the screen can refuse itself never reaches the server: the
+    // operator reads the product's copy instead of pydantic's and no request is
+    // spent on it.
+    const invalid = loginFieldErrors(emailValue, passwordValue);
+    const invalidField = firstInvalidField(invalid);
+    if (invalidField !== undefined) {
+      setLoginAttempted(true);
+      setFormError(null);
+      setFieldErrors(invalid);
+      focusField(invalidField);
+      return;
+    }
 
     setSubmitting(true);
     setLoginAttempted(true);
@@ -507,29 +673,47 @@ export function LoginPage(): ReactElement {
       // The token is `useAuth`'s alone; this screen never touches it.
       void navigate(target, { replace: true });
     } catch (error) {
-      applyFailure(error);
+      applyFailure(error, { email: emailValue, password: passwordValue });
     } finally {
       setSubmitting(false);
     }
   };
 
-  // The keyboard path a native form element would otherwise provide. Enter in
-  // either field submits; the guards inside `submit` keep it inert while a
-  // request is in flight or a 429 countdown is running.
-  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
-    if (event.key !== 'Enter') {
-      return;
-    }
+  // The form's own submit path: the action is `type="submit"`, so a click and
+  // the browser's implicit submission on Enter both land here. The guards
+  // inside `submit` keep it inert while a request is in flight or a 429
+  // countdown is running.
+  const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
     void submit();
   };
 
+  // Editing either field retires the outcome of the attempt that named it: the
+  // refused-credentials panel and that field's message describe the values that
+  // were submitted, so neither may outlive the first keystroke that changes
+  // them. A retryable notice stays — its Retry action is what clears it — and
+  // the 429 countdown is left alone, because the wait is the server's and ends
+  // at zero.
+  const clearStaleFeedback = (field: LoginField): void => {
+    setFormError((current) => (current !== null && !current.retryable ? null : current));
+    setFieldErrors((current) => {
+      if (current[field] === undefined) {
+        return current;
+      }
+      const next: { email?: string; password?: string } = { ...current };
+      delete next[field];
+      return next;
+    });
+  };
+
   const handleEmailChange = (event: ChangeEvent<HTMLInputElement>): void => {
     setEmail(event.target.value);
+    clearStaleFeedback('email');
   };
 
   const handlePasswordChange = (event: ChangeEvent<HTMLInputElement>): void => {
     setPassword(event.target.value);
+    clearStaleFeedback('password');
   };
 
   // Clears the unreachable notice and puts the operator back on the password
@@ -595,23 +779,31 @@ export function LoginPage(): ReactElement {
     <main style={SCREEN_STYLE}>
       <div style={COLUMN_STYLE}>
         <Card title={<h1 style={TITLE_STYLE}>{TITLE}</h1>}>
-          <div style={FORM_STYLE} aria-busy={submitting ? true : undefined}>
+          {/*
+            The credential pair sits in a real `<form>`: the browser's implicit
+            submission on Enter is the submit path, a password manager meets the
+            two fields as one login form, and Chrome no longer reports the
+            password field as stray. `noValidate` leaves the messages to the
+            screen — the field rows below are the product's copy, not the
+            browser's bubbles. `Field` still marks both controls required, so
+            the requirement is carried by semantics.
+          */}
+          <form
+            style={FORM_STYLE}
+            aria-busy={submitting ? true : undefined}
+            onSubmit={handleSubmit}
+            noValidate
+          >
             <LoginNotice notice={notice} onRetry={retryNotice} />
-            {/*
-              No native form element wraps these controls — the primitives own
-              every input and button — so the requirement is carried the way
-              `Field` wires it: the `required` marker beside the label plus the
-              rule `Field` hands its control, and Enter handled on both inputs.
-            */}
             <Field label={EMAIL_LABEL} required error={fieldErrors.email}>
               <TextInput
+                ref={emailRef}
                 name="email"
                 type="email"
                 autoComplete="username"
                 autoFocus
                 value={email}
                 onChange={handleEmailChange}
-                onKeyDown={handleKeyDown}
               />
             </Field>
             <Field label={PASSWORD_LABEL} required error={fieldErrors.password}>
@@ -622,21 +814,17 @@ export function LoginPage(): ReactElement {
                 autoComplete="current-password"
                 value={password}
                 onChange={handlePasswordChange}
-                onKeyDown={handleKeyDown}
               />
             </Field>
             <Button
-              type="button"
+              type="submit"
               variant="primary"
               loading={submitting}
               disabled={submitting || waiting}
-              onClick={() => {
-                void submit();
-              }}
             >
               {SUBMIT_LABEL}
             </Button>
-          </div>
+          </form>
         </Card>
       </div>
     </main>

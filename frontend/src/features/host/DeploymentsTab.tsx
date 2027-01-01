@@ -69,6 +69,7 @@ import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 import { DeployForm } from '../deployments/DeployForm';
 import { DeploymentProgress } from '../deployments/DeploymentProgress';
 import { DeploymentTable } from '../deployments/DeploymentTable';
+import { formatDeploymentDuration, formatDeploymentTimestamp } from '../deployments/format';
 
 /* ============================================================================
  * Wording — copy, not design: every visual value is a `theme.ts` token below.
@@ -128,16 +129,11 @@ const KIND_LABELS: Record<Deployment['kind'], string> = {
 };
 
 /* ============================================================================
- * Constants — units, geometry and formatting; none of them a design value
+ * Constants — geometry and formatting; none of them a design value
  * ========================================================================== */
 
 /** Characters of a commit sha the card shows; the full value rides in `title`. */
 const SHORT_SHA_LENGTH = 7;
-
-/** Time unit conversions for the duration label. */
-const MS_PER_SECOND = 1_000;
-const SECONDS_PER_MINUTE = 60;
-const MINUTES_PER_HOUR = 60;
 
 /** Separates the parts of the current-commit meta line. */
 const META_SEPARATOR = ' · ';
@@ -153,17 +149,6 @@ const TARGET_WIDTHS = {
   serviceAction: '28%',
   targetId: '14%',
 } as const;
-
-/**
- * One formatter with an explicit locale: the browser's default locale changes
- * field order and separators, so leaving it unset would lay the same instant
- * out differently on two machines. Times stay in the viewer's own zone, which
- * is what an operator comparing a deployment against a log expects.
- */
-const TIMESTAMP_FORMATTER = new Intl.DateTimeFormat('en-GB', {
-  dateStyle: 'short',
-  timeStyle: 'medium',
-});
 
 /**
  * One stable empty list per read while its query holds no data: a fresh `[]`
@@ -194,60 +179,20 @@ function abbreviate(sha: string): string {
   return sha.slice(0, SHORT_SHA_LENGTH);
 }
 
-/** An ISO-8601 timestamp in the operator's locale, or `null` when it cannot be parsed. */
-function timestampLabel(value: string): string | null {
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed)) {
-    return null;
-  }
-  return TIMESTAMP_FORMATTER.format(new Date(parsed));
-}
-
-/**
- * How long a deployment took: `42s` under a minute, `3m 12s` under an hour and
- * `1h 04m` above it.
- */
-function formatElapsed(elapsedMs: number): string {
-  const totalSeconds = Math.floor(elapsedMs / MS_PER_SECOND);
-  if (totalSeconds < SECONDS_PER_MINUTE) {
-    return `${String(totalSeconds)}s`;
-  }
-  const totalMinutes = Math.floor(totalSeconds / SECONDS_PER_MINUTE);
-  if (totalMinutes < MINUTES_PER_HOUR) {
-    return `${String(totalMinutes)}m ${String(totalSeconds % SECONDS_PER_MINUTE)}s`;
-  }
-  const hours = Math.floor(totalMinutes / MINUTES_PER_HOUR);
-  const minutes = totalMinutes % MINUTES_PER_HOUR;
-  return `${String(hours)}h ${String(minutes).padStart(2, '0')}m`;
-}
-
-/**
- * The recorded duration of a deployment, or `null` while `finished_at` is
- * absent or either timestamp cannot be parsed. A negative span — a clock
- * corrected mid-run — is clamped to zero rather than shown as negative.
- */
-function durationLabel(deployment: Deployment): string | null {
-  if (deployment.finished_at === null) {
-    return null;
-  }
-  const started = Date.parse(deployment.started_at);
-  const finished = Date.parse(deployment.finished_at);
-  if (!Number.isFinite(started) || !Number.isFinite(finished)) {
-    return null;
-  }
-  return formatElapsed(Math.max(0, finished - started));
-}
-
 /**
  * The one-line summary under the current commit: when it was deployed, when the
- * run finished and how long it took. Each part is dropped when the record does
- * not carry it, so the sentence never prints a placeholder for a timestamp.
+ * run finished and how long it took, each read from the same shared formatters
+ * the history table uses so one record reads identically on both. Each part is
+ * dropped when the record does not carry it, so the sentence never prints a
+ * placeholder for a timestamp.
  */
 function metaLine(deployment: Deployment): string {
-  const started = timestampLabel(deployment.started_at);
+  const started = formatDeploymentTimestamp(deployment.started_at);
   const finished =
-    deployment.finished_at === null ? null : timestampLabel(deployment.finished_at);
-  const duration = durationLabel(deployment);
+    deployment.finished_at === null
+      ? null
+      : formatDeploymentTimestamp(deployment.finished_at);
+  const duration = formatDeploymentDuration(deployment.started_at, deployment.finished_at);
   const parts: string[] = [
     `${KIND_LABELS[deployment.kind]} started ${started ?? UNKNOWN_VALUE}`,
   ];

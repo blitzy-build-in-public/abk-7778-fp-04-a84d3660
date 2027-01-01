@@ -48,6 +48,13 @@
  *   fill, the focus ring and the cell text carry the affordance. Without
  *   `onRowClick` a row takes no tab stop, no handler and no hover state.
  *
+ * - Supplying `selectedRowKey` makes the table selection-aware: the row whose
+ *   `rowKey` equals it carries `aria-selected="true"` and a `color-mix()` fill
+ *   of `colors.primary` over `colors.surface` that takes precedence over the
+ *   hover fill, and every other row carries `aria-selected="false"`. Without
+ *   the prop — the default — no `aria-selected` attribute is emitted and every
+ *   row keeps the fill it had.
+ *
  * - A click that starts inside an interactive descendant (a Link, a Button, a
  *   form field) does not also activate the row: the row's handler inspects the
  *   event target and returns when the target sits inside such a descendant, so
@@ -148,6 +155,14 @@ export interface TableProps<Row> {
   loading?: boolean;
   /** Makes each row a click, hover and keyboard target (Enter/Space). Omitted: rows are inert. */
   onRowClick?: (row: Row) => void;
+  /**
+   * When provided, the table is selection-aware: the row whose `rowKey` equals
+   * this value carries `aria-selected="true"` and the selection fill, every
+   * other row carries `aria-selected="false"`, and `null` marks none selected.
+   * When undefined (the default) no `aria-selected` attribute is emitted
+   * anywhere and every existing table behaves exactly as before.
+   */
+  selectedRowKey?: string | null;
   /** Accessible name of the table, rendered as a `<caption>` inside the table itself. */
   caption?: string;
   /**
@@ -284,6 +299,18 @@ const INTERACTIVE_ROW_HOVER_FILL = colors.control;
 const ROW_HOVER_TRANSITION = `background-color ${transition}`;
 
 /**
+ * Share of `--fv-color-primary` in a selected row's fill; the rest is
+ * `surface`. This is the same blend `Tabs` derives its selected-tab fill from
+ * (`SELECTED_FILL`) and `LogViewer` its search-hit fill (`HIGHLIGHT_FILL`),
+ * which keeps `colors.text` on the fill at 9.7:1 — above the design layer's
+ * 4.5:1 minimum — and writes no colour literal (plan 0.6.3, 0.6.5).
+ */
+const SELECTED_PRIMARY_PERCENT = 22;
+
+/** The fill of the row whose `rowKey` matches `selectedRowKey`. */
+const SELECTED_ROW_FILL = `color-mix(in srgb, ${colors.primary} ${SELECTED_PRIMARY_PERCENT}%, ${colors.surface})`;
+
+/**
  * Elements inside a cell that own their own pointer and keyboard activation. A
  * click landing anywhere within one of them belongs to that widget, not to the
  * row's `onRowClick`.
@@ -382,18 +409,30 @@ function bodyCellStyle<Row>(column: TableColumn<Row>): CSSProperties {
  * {@link ROW_HOVER_TRANSITION}; only an interactive row ever receives hover,
  * so an inert row's style is exactly the band it always had.
  *
+ * A selected row — the one whose `rowKey` matches `selectedRowKey` — paints
+ * {@link SELECTED_ROW_FILL} in place of both its band and the hover fill, so
+ * hovering a selected row does not read as deselected; every other row keeps
+ * the fills above.
+ *
  * An interactive row is a tab stop, so it carries the focus ring inset for the
  * reason stated on {@link FOCUS_RING_INSET_OFFSET}: the row spans the scroll
  * box, and the ring drawn outward would lose its left and right sides to the
  * box's clip.
  */
-function rowStyle(index: number, interactive: boolean, hovered: boolean): CSSProperties {
+function rowStyle(
+  index: number,
+  interactive: boolean,
+  hovered: boolean,
+  selected: boolean,
+): CSSProperties {
   return {
-    backgroundColor: hovered
-      ? INTERACTIVE_ROW_HOVER_FILL
-      : index % 2 === 1
-        ? colors.bg
-        : colors.surface,
+    backgroundColor: selected
+      ? SELECTED_ROW_FILL
+      : hovered
+        ? INTERACTIVE_ROW_HOVER_FILL
+        : index % 2 === 1
+          ? colors.bg
+          : colors.surface,
     transition: interactive ? ROW_HOVER_TRANSITION : undefined,
     cursor: interactive ? INTERACTIVE_ROW_CURSOR : undefined,
     outlineOffset: interactive ? FOCUS_RING_INSET_OFFSET : undefined,
@@ -442,10 +481,14 @@ export function Table<Row>({
   empty,
   loading = false,
   onRowClick,
+  selectedRowKey,
   caption,
   maxHeight,
 }: TableProps<Row>): ReactElement {
   const interactive = onRowClick !== undefined;
+  // Selection is a contract the caller opts into: without `selectedRowKey` no
+  // row emits `aria-selected` and no row paints the selection fill.
+  const selectionAware = selectedRowKey !== undefined;
   const bounded = maxHeight !== undefined;
   // Inline styles cannot express `:hover`, so the hovered row lives in state,
   // keyed by `rowKey` so the fill stays with the row it belongs to through a
@@ -516,11 +559,13 @@ export function Table<Row>({
             rows.map((row, index) => {
               const key = rowKey(row);
               const hovered = interactive && hoveredRowKey === key;
+              const selected = selectionAware && selectedRowKey === key;
               return (
                 <tr
                   key={key}
+                  aria-selected={selectionAware ? selected : undefined}
                   tabIndex={interactive ? 0 : undefined}
-                  style={rowStyle(index, interactive, hovered)}
+                  style={rowStyle(index, interactive, hovered, selected)}
                   onMouseEnter={
                     interactive
                       ? () => {

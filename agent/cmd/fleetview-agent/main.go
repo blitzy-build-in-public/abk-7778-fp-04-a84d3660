@@ -244,10 +244,12 @@ func loadConfig(path string) (*config.Config, error) {
 // configuration a previous config.sync push persisted.
 //
 // The effective file can only narrow the pushed lists against the local file's
-// trust anchors (config.ApplyManaged refuses anything the local file does not
-// grant). A missing effective file is the ordinary state of a host that has
-// never been edited; a corrupt one is logged and ignored, because a bad state
-// file must never stop the agent from starting.
+// trust anchors (config.ApplyManaged admits an entry only inside the paths the
+// local file grants). An entry it refuses means the persisted file holds
+// configuration this agent will not apply, so the whole file is ignored and the
+// agent starts from the YAML configuration. A missing effective file is the
+// ordinary state of a host that has never been edited; a corrupt one is logged
+// and ignored, because a bad state file must never stop the agent from starting.
 //
 // It runs after readToken because both records it can write name the effective
 // file under state_dir, and state_dir's path can carry the agent token: the
@@ -265,7 +267,18 @@ func adoptEffectiveConfig(cfg *config.Config, token string, logger *slog.Logger)
 		}
 		return cfg
 	}
-	next, err := cfg.ApplyManaged(payload)
+	next, rejected, err := cfg.ApplyManaged(payload)
+	if err == nil && len(rejected) > 0 {
+		// A persisted file one of whose entries the local configuration no
+		// longer admits is a file this agent does not accept as a whole: the
+		// refusal text is built from the entry reasons, which already name the
+		// field and the locally granted paths and carry no payload content.
+		reasons := make([]string, 0, len(rejected))
+		for _, entry := range rejected {
+			reasons = append(reasons, entry.Reason)
+		}
+		err = errors.New(strings.Join(reasons, "; "))
+	}
 	if err != nil {
 		logger.Warn("ignoring an effective configuration this agent no longer accepts",
 			slog.String("path", reporter.RedactToken(token, config.EffectivePath(cfg.StateDir))),

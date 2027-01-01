@@ -19,16 +19,30 @@
  *
  * An error is also announced, not merely described: the message paragraph is a
  * `role="alert"` live region on the same id the control names, so a message
- * that appears after a failed submit reaches assistive technology while focus
- * is still on the submit control, and the hint stays static help. And because
- * `controlStyle` paints fill, border and text colour inline — overriding the
- * user agent's own disabled appearance — each control carries its own disabled
- * state, the dimmed treatment `Button` uses.
+ * that appears after a failed submit reaches assistive technology as soon as
+ * it renders, and the hint stays static help. And because `controlStyle` paints
+ * fill, border and text colour inline — overriding the user agent's own
+ * disabled appearance — each control carries its own disabled state, the
+ * dimmed treatment `Button` uses.
+ *
+ * The invalid state is painted, not only announced: `aria-invalid` puts the
+ * critical status tone on the control's border while a valid control keeps the
+ * resting border token, and a field whose error appears on a later render moves
+ * focus to its control unless an `aria-invalid="true"` control already holds
+ * focus. Hover is the pointer affordance the invalid state outranks: hovering a
+ * valid control steps its border to the neutral token over the `transition`
+ * motion token, leaving restores the resting edge, an invalid control keeps
+ * the critical border while hovered, and a caller's own
+ * `onMouseEnter`/`onMouseLeave` still runs because the primitive runs it before
+ * its own. The palette expectations compare the rendered value with the stored
+ * form of the same `theme.ts` token, because jsdom's CSSOM normalises hex
+ * colours to `rgb(...)`.
  */
-import { render } from '@testing-library/react';
+import { fireEvent, render } from '@testing-library/react';
 import type { ReactElement } from 'react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { borderWidth, colors, transition } from '../../theme';
 import { Field, Select, TextArea, TextInput } from './Field';
 
 /** The three elements the primitives render; every one of them is labelable. */
@@ -52,6 +66,45 @@ const CONTROLS: readonly ControlCase[] = [
     ),
   },
   { name: 'TextArea', renderControl: (id) => <TextArea id={id} /> },
+];
+
+/** The pointer handlers a call site may pass to a control. */
+interface ControlPointerHandlers {
+  readonly onMouseEnter?: () => void;
+  readonly onMouseLeave?: () => void;
+}
+
+/** One primitive rendered with the pointer handlers the hover cases pass. */
+interface HoverCase {
+  readonly name: string;
+  readonly renderControl: (handlers: ControlPointerHandlers) => ReactElement;
+}
+
+const HOVER_CONTROLS: readonly HoverCase[] = [
+  { name: 'TextInput', renderControl: (handlers) => <TextInput {...handlers} /> },
+  {
+    name: 'Select',
+    renderControl: (handlers) => (
+      <Select {...handlers}>
+        <option value="up">up</option>
+      </Select>
+    ),
+  },
+  { name: 'TextArea', renderControl: (handlers) => <TextArea {...handlers} /> },
+];
+
+/** One primitive rendered disabled, for the case that a disabled control takes no hover step. */
+const DISABLED_HOVER_CONTROLS: readonly HoverCase[] = [
+  { name: 'TextInput', renderControl: (handlers) => <TextInput {...handlers} disabled /> },
+  {
+    name: 'Select',
+    renderControl: (handlers) => (
+      <Select {...handlers} disabled>
+        <option value="up">up</option>
+      </Select>
+    ),
+  },
+  { name: 'TextArea', renderControl: (handlers) => <TextArea {...handlers} disabled /> },
 ];
 
 /** The one control a rendered tree holds, narrowed to its element type. */
@@ -87,6 +140,15 @@ function describedByIds(control: ControlElement): string[] {
 /** The `<label>`s the DOM itself associates with a control — its accessible name source. */
 function labelsOf(control: ControlElement): HTMLLabelElement[] {
   return Array.from(control.labels ?? []);
+}
+
+/** A `theme.ts` hex token in the `rgb(...)` form jsdom's CSSOM stores it as. */
+function rgbOf(hex: string): string {
+  const value = hex.replace('#', '');
+  const red = Number.parseInt(value.slice(0, 2), 16);
+  const green = Number.parseInt(value.slice(2, 4), 16);
+  const blue = Number.parseInt(value.slice(4, 6), 16);
+  return `rgb(${red}, ${green}, ${blue})`;
 }
 
 describe('Field label binding', () => {
@@ -407,6 +469,206 @@ describe('Field error announcement', () => {
     expect(describedByIds(control)).toEqual([alert.id]);
     expect(control.getAttribute('aria-invalid')).toBe('true');
     expect(container.querySelectorAll('p')).toHaveLength(1);
+  });
+});
+
+describe('control invalid styling', () => {
+  it.each(CONTROLS)('$name: an invalid control draws the critical border', ({
+    renderControl,
+  }) => {
+    const { container } = render(
+      <Field label="Host name" error="Host name is required">
+        {renderControl()}
+      </Field>,
+    );
+
+    const control = queryControl(container);
+
+    expect(control.getAttribute('aria-invalid')).toBe('true');
+    expect(control.style.borderColor).toBe(rgbOf(colors.critical));
+    expect(getComputedStyle(control).borderColor).toBe(rgbOf(colors.critical));
+    // Only the colour carries the state: the width and style stay the shared
+    // control rule.
+    expect(control.style.borderWidth).toBe(borderWidth);
+    expect(control.style.borderStyle).toBe('solid');
+  });
+
+  it.each(CONTROLS)('$name: a valid control keeps the resting border token', ({
+    renderControl,
+  }) => {
+    const { container } = render(<Field label="Host name">{renderControl()}</Field>);
+
+    const control = queryControl(container);
+
+    expect(control.hasAttribute('aria-invalid')).toBe(false);
+    expect(control.style.borderColor).toBe(rgbOf(colors.border));
+    expect(getComputedStyle(control).borderColor).toBe(rgbOf(colors.border));
+  });
+
+  it.each([true, 'true'] as const)(
+    'a control given aria-invalid=%s of its own draws the critical border',
+    (value) => {
+      const { container } = render(<TextInput aria-invalid={value} />);
+
+      expect(queryControl(container).style.borderColor).toBe(rgbOf(colors.critical));
+    },
+  );
+
+  it('a control given aria-invalid={false} keeps the resting border', () => {
+    const { container } = render(<TextInput aria-invalid={false} />);
+
+    expect(queryControl(container).style.borderColor).toBe(rgbOf(colors.border));
+  });
+});
+
+describe('control hover affordance', () => {
+  it.each(HOVER_CONTROLS)(
+    '$name: hovering steps the border to the neutral tone and leaving restores it',
+    ({ renderControl }) => {
+      const onMouseEnter = vi.fn();
+      const onMouseLeave = vi.fn();
+      const { container } = render(
+        <Field label="Host name">{renderControl({ onMouseEnter, onMouseLeave })}</Field>,
+      );
+
+      const control = queryControl(container);
+      expect(control.style.borderColor).toBe(rgbOf(colors.border));
+      expect(control.style.transition).toBe(`border-color ${transition}`);
+
+      fireEvent.mouseEnter(control);
+      expect(control.style.borderColor).toBe(rgbOf(colors.neutral));
+      expect(getComputedStyle(control).borderColor).toBe(rgbOf(colors.neutral));
+
+      fireEvent.mouseLeave(control);
+      expect(control.style.borderColor).toBe(rgbOf(colors.border));
+
+      // The caller's own pointer handlers run beside the primitive's state.
+      expect(onMouseEnter).toHaveBeenCalledTimes(1);
+      expect(onMouseLeave).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(HOVER_CONTROLS)(
+    '$name: an invalid control keeps the critical border while hovered',
+    ({ renderControl }) => {
+      const { container } = render(
+        <Field label="Host name" error="Host name is required">
+          {renderControl({})}
+        </Field>,
+      );
+
+      const control = queryControl(container);
+      expect(control.style.borderColor).toBe(rgbOf(colors.critical));
+
+      fireEvent.mouseEnter(control);
+      expect(control.style.borderColor).toBe(rgbOf(colors.critical));
+
+      fireEvent.mouseLeave(control);
+      expect(control.style.borderColor).toBe(rgbOf(colors.critical));
+    },
+  );
+
+  it.each(DISABLED_HOVER_CONTROLS)(
+    '$name: a disabled control keeps the resting border while hovered',
+    ({ renderControl }) => {
+      const { container } = render(<Field label="Host name">{renderControl({})}</Field>);
+
+      const control = queryControl(container);
+      expect(control.style.borderColor).toBe(rgbOf(colors.border));
+
+      fireEvent.mouseEnter(control);
+      expect(control.style.borderColor).toBe(rgbOf(colors.border));
+
+      fireEvent.mouseLeave(control);
+      expect(control.style.borderColor).toBe(rgbOf(colors.border));
+    },
+  );
+});
+
+/** Two fields side by side, each carrying the error its argument supplies. */
+function TwoFieldForm({
+  firstError,
+  secondError,
+}: {
+  readonly firstError?: string;
+  readonly secondError?: string;
+}): ReactElement {
+  return (
+    <>
+      <Field label="First" error={firstError}>
+        <TextInput />
+      </Field>
+      <Field label="Second" error={secondError}>
+        <TextInput />
+      </Field>
+    </>
+  );
+}
+
+/** The two inputs a `TwoFieldForm` renders, in document order. */
+function twoInputs(container: HTMLElement): [HTMLInputElement, HTMLInputElement] {
+  const inputs = Array.from(container.querySelectorAll('input'));
+  const first = inputs[0];
+  const second = inputs[1];
+  if (first === undefined || second === undefined) {
+    throw new Error('the form rendered fewer than two inputs');
+  }
+  return [first, second];
+}
+
+describe('Field focus on invalid', () => {
+  it.each(CONTROLS)('$name: an error that appears on a later render focuses the control', ({
+    renderControl,
+  }) => {
+    const { container, rerender } = render(<Field label="Host name">{renderControl()}</Field>);
+
+    const control = queryControl(container);
+    expect(document.activeElement).toBe(document.body);
+
+    rerender(
+      <Field label="Host name" error="Host name is required">
+        {renderControl()}
+      </Field>,
+    );
+
+    expect(control.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(control);
+  });
+
+  it('focuses the first invalid control when two fields turn invalid together', () => {
+    const { container, rerender } = render(<TwoFieldForm />);
+    const [first, second] = twoInputs(container);
+    expect(document.activeElement).toBe(document.body);
+
+    rerender(<TwoFieldForm firstError="First is required" secondError="Second is required" />);
+
+    expect(second.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(first);
+    expect(document.activeElement).not.toBe(second);
+  });
+
+  it('leaves focus with the invalid control when a second field turns invalid', () => {
+    const { container, rerender } = render(<TwoFieldForm />);
+    const [first, second] = twoInputs(container);
+
+    rerender(<TwoFieldForm firstError="First is required" />);
+    expect(document.activeElement).toBe(first);
+
+    rerender(<TwoFieldForm firstError="First is required" secondError="Second is required" />);
+
+    expect(second.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(first);
+  });
+
+  it('does not move focus for a field that already carries an error on its first render', () => {
+    const { container } = render(
+      <Field label="Host name" error="Host name is required">
+        <TextInput />
+      </Field>,
+    );
+
+    expect(queryControl(container).getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(document.body);
   });
 });
 

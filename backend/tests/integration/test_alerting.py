@@ -1930,7 +1930,7 @@ async def test_list_alerts_drops_an_instance_whose_rule_vanished_during_the_read
 ) -> None:
     """An instance orphaned by a rule deleted mid-read is no longer an alert.
 
-    The four statements of ``list_alerts`` run back to back inside the call, so the race
+    The statements of ``list_alerts`` run back to back inside the call, so the race
     is driven at the seam it is visible at: the rule read answers nothing for the rule.
     """
     await _add_rule(db)

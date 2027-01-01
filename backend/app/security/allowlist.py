@@ -263,16 +263,43 @@ def validate_host_name(name: str) -> str:
     return name
 
 
+def _strictly_inside(path: str, root: str) -> bool:
+    """Return whether ``path`` lies strictly below ``root`` on a path boundary.
+
+    A log source names a file inside its allowed root, never a directory, so
+    equality is not containment: a source naming the root is accepted, pushed and
+    applied, and the host then opens a directory, ships nothing and reports no
+    error. ``root.rstrip("/") + "/"`` gives "/" for a root of "/" and leaves no
+    trailing slash to double up, so the one prefix test needs no special case —
+    and "/" itself is not strictly inside the filesystem root.
+    """
+    return path != root and path.startswith(root.rstrip("/") + "/")
+
+
 def validate_log_path(path: str, allowed_root: str) -> str:
-    """Return the normalised ``path`` when it lies inside ``allowed_root``, else raise.
+    """Return the normalised ``path`` when it lies strictly inside ``allowed_root``, else raise.
 
     Both arguments are normalised with :func:`posixpath.normpath` first, so
     ``/var/log/../log/app.log`` is judged as ``/var/log/app.log``, and the
     absolute-path requirement then rejects anything that resolved to a relative
-    path. Containment is decided on a **path boundary** — ``path == root`` or
+    path. Containment is decided on a **path boundary** —
     ``path.startswith(root + "/")`` — never on a bare string prefix, because
     ``/var/logs-evil/app.log`` shares a prefix with ``/var/logs`` and would
     otherwise pass.
+
+    Containment is **strict**: a log source names a file inside its root, not the
+    root directory itself, so the root, the root with a trailing slash and a ``.``
+    path normalising to the root are all refused. A source naming the root passes a
+    containment test, is pushed and applied, and then ships nothing with no
+    diagnostic anywhere, which is why the rule is strict here. For a root of ``/``
+    every absolute path other than ``/`` itself lies strictly below it, so ``/``
+    alone is refused.
+
+    A directory strictly **below** the root is a different matter and is not
+    detectable here: the control plane cannot stat the host's filesystem (AAP
+    0.4.3), so this gate refuses only the root itself and any path or symlink that
+    resolves onto it. Whether a contained path names a regular file is the agent's
+    check when it opens the source.
 
     That lexical test alone cannot meet AAP 0.4.3's rule that logs are opened
     only under the configured ``allowed_roots``: a symlink inside the root that
@@ -280,12 +307,13 @@ def validate_log_path(path: str, allowed_root: str) -> str:
     lexical checks pass, the root and the path are therefore resolved with
     :func:`posixpath.realpath` — on Linux the very same function as
     :func:`os.path.realpath`, and this module already imports ``posixpath`` for
-    its host-path handling — and the same boundary test is applied to the
+    its host-path handling — and the same strict boundary test is applied to the
     resolved pair, so a symlink leaving the root is refused whether dangling or
-    not while a symlink that stays inside it is accepted. The lexical checks run
-    first because resolving a relative root or path would depend on the process's
-    working directory. Containment is decided on the resolved paths; the
-    lexically **normalised** path is what is returned, so
+    not and a symlink resolving to the root itself is refused as well, while a
+    symlink whose target stays strictly inside the root is accepted. The lexical
+    checks run first because resolving a relative root or path would depend on
+    the process's working directory. Containment is decided on the resolved
+    paths; the lexically **normalised** path is what is returned, so
     ``/var/log/../log/app.log`` still comes back as ``/var/log/app.log``.
 
     This is the first gate, not the only one: the agent re-checks the same rule
@@ -297,22 +325,20 @@ def validate_log_path(path: str, allowed_root: str) -> str:
         _fail(ErrorCode.validation_error, _NUL_BYTE_RULE)
     root = posixpath.normpath(allowed_root)
     normalised = posixpath.normpath(path)
-    # `rstrip("/") + "/"` gives "/" for a root of "/" and leaves no trailing
-    # slash to double up, so the boundary test needs no special case.
-    prefix = root.rstrip("/") + "/"
     if (
         not posixpath.isabs(normalised)
         or not posixpath.isabs(root)
         or ".." in normalised.split("/")
-        or (normalised != root and not normalised.startswith(prefix))
+        or not _strictly_inside(normalised, root)
     ):
         _fail(ErrorCode.validation_error, _LOG_PATH_RULE)
     # The lexical test cannot see a symlink inside the root pointing out of it,
-    # so containment is decided again on the resolved paths (AAP 0.4.3). Both
-    # arguments are absolute by now, so resolution does not depend on the cwd.
+    # so containment is decided again on the resolved paths (AAP 0.4.3), with the
+    # same strictness: a symlink resolving onto the root names a directory too.
+    # Both arguments are absolute by now, so resolution does not depend on the cwd.
     resolved_root = posixpath.realpath(root)
     resolved = posixpath.realpath(normalised)
-    if resolved != resolved_root and not resolved.startswith(resolved_root.rstrip("/") + "/"):
+    if not _strictly_inside(resolved, resolved_root):
         _fail(ErrorCode.validation_error, _LOG_PATH_RULE)
     return normalised
 

@@ -3,7 +3,7 @@
  * screen (plan 0.6.2, 0.7.5, 0.14.2).
  *
  * The shell owns the one piece of chrome every route shares, so the cases below
- * pin the four contracts the shell carries for the whole application:
+ * pin the contracts the shell carries for the whole application:
  *
  * - The host scope is driven by the URL. The header's picker renders the host
  *   the pathname names, picking another host navigates to that host's route and
@@ -22,12 +22,21 @@
  *   landmark and rewrites `document.title` from the new screen's name, while
  *   the first render sets only the title — the browser's own focus target on an
  *   initial deep link is left alone — and a query-string-only change moves
- *   nothing.
- * - The layout wraps rather than squeezing. The shell is a wrapping flex row
- *   whose content column asks for a basis derived from the spacing scale, so a
- *   narrow viewport gives the content a full-width line of its own, and the
- *   sticky viewport-height rail lives inside the sidebar column rather than
- *   being the column, so the stacked sidebar takes only its own height.
+ *   nothing. The same navigation resets the document scroll to the top, so a
+ *   host opened from the fleet table or a host tab switch starts at the top of
+ *   its screen, while the first render and a query-string-only change leave the
+ *   scroll position alone.
+ * - The navigation marks the screen in hand. Exactly one sidebar destination
+ *   carries `aria-current="page"` and the active fill, and the Fleet destination
+ *   owns the host detail routes as well as its own index, so a host screen marks
+ *   Fleet active instead of leaving every link resting.
+ * - The layout is responsive. Above the narrow breakpoint the shell is one
+ *   nowrap row: a fixed-width sidebar — sized from the spacing scale, so no
+ *   active label can shift it — holds the sticky viewport-height rail beside
+ *   the content column, and the row stretches the sidebar to the full shell
+ *   height. At or below the breakpoint the sidebar becomes a full-width top bar
+ *   whose primary navigation is collapsed behind a Menu toggle and rendered
+ *   only while open, so the header and the screen below it stay above the fold.
  *
  * Every case runs the real component over the repository's own doubles —
  * `test/render.tsx`'s fetch stub and fake WebSocket (plan 0.5.4 pins no mocking
@@ -47,7 +56,7 @@ import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests, useStream } from '../../hooks/useStream';
 import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, WebSocketFakeRegistry } from '../../test/render';
-import { spacePx, zIndex } from '../../theme';
+import { colors, fontWeights, space, spacePx, zIndex } from '../../theme';
 import { AppShell } from './AppShell';
 import { Tabs } from './Tabs';
 
@@ -77,6 +86,9 @@ const OPERATOR: AuthUser = {
   email: ['operator', 'fleetview.local'].join('@'),
   role: 'operator',
 };
+
+/** The same identity holding the admin role, which owns the Settings link. */
+const ADMIN_USER: AuthUser = { ...OPERATOR, role: 'admin' };
 
 /** The one-use ticket the stubbed `POST /api/v1/stream/tickets` hands back. */
 const STREAM_TICKET = { ticket: 'stream-ticket-1', expires_at: '2026-05-04T10:16:30Z' };
@@ -116,17 +128,21 @@ const FLEET_TITLE = 'Fleet — Fleetview';
 const LOGS_TITLE = 'Logs — Fleetview';
 const HOSTS_TITLE = 'Hosts — Fleetview';
 
+/** The media query the shell matches to switch to its narrow top-bar layout. */
+const NARROW_MEDIA_QUERY = `(max-width: ${String(spacePx[8] * 12 - 1)}px)`;
+
 /** Wording the shell owns, asserted verbatim so a reworded notice fails its case. */
 const CONNECTING_MESSAGE = 'Connecting live updates…';
 const RECONNECTING_MESSAGE = 'Live updates disconnected — reconnecting…';
 const TICKET_REJECTED_MESSAGE = 'Your stream ticket was rejected — sign in again.';
 
 /**
- * The sentence a socket the server closed for good used to leave in the header.
- * A `1000` close is the server's, not the session's, so the shell must never
- * render it for a signed-in session (plan 0.4.5, plan 0.7.3).
+ * The stopped-stream sentence the shell must never render: a regression guard
+ * for a `1000` close from the server while the session is signed in — a `1000`
+ * close is the server's, not the session's, so the stream hook keeps retrying
+ * and the header shows the reconnecting status instead (plan 0.4.5, plan 0.7.3).
  */
-const RETIRED_STOPPED_MESSAGE = 'Live updates stopped — reload the page to reconnect.';
+const STOPPED_STREAM_MESSAGE = 'Live updates stopped — reload the page to reconnect.';
 
 /** The sentence the stream hook records when a subscription would pass the topic cap. */
 const TOPIC_LIMIT_MESSAGE = 'stream topic limit reached (50) — close another panel';
@@ -150,6 +166,48 @@ function sessionHandlers(): FetchStubHandlers {
     'GET /api/v1/auth/me': () => ({ body: OPERATOR }),
     'POST /api/v1/stream/tickets': () => ({ body: STREAM_TICKET }),
     'GET /api/v1/hosts': () => ({ body: HOSTS }),
+  };
+}
+
+/**
+ * Install a controllable `window.matchMedia` double for a layout case: the
+ * shell's narrow query answers `matches`, every other query answers false, and
+ * the returned setter flips the answer and notifies the subscribed listeners
+ * the way a resize does. Vitest restores the spy after each case
+ * (`restoreMocks`), so the desktop-answering stub returns for the next one.
+ */
+function installNarrowViewport(matches: boolean): (next: boolean) => void {
+  let current = matches;
+  const listeners = new Set<(event: MediaQueryListEvent) => void>();
+  const listFor = (query: string): MediaQueryList =>
+    ({
+      get matches(): boolean {
+        return query === NARROW_MEDIA_QUERY ? current : false;
+      },
+      media: query,
+      onchange: null,
+      addEventListener: (_type: string, listener: unknown): void => {
+        if (typeof listener === 'function') {
+          listeners.add(listener as (event: MediaQueryListEvent) => void);
+        }
+      },
+      removeEventListener: (_type: string, listener: unknown): void => {
+        if (typeof listener === 'function') {
+          listeners.delete(listener as (event: MediaQueryListEvent) => void);
+        }
+      },
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => false,
+    });
+
+  vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => listFor(query));
+
+  return (next: boolean): void => {
+    current = next;
+    for (const listener of listeners) {
+      listener({ matches: next, media: NARROW_MEDIA_QUERY } as MediaQueryListEvent);
+    }
   };
 }
 
@@ -232,19 +290,22 @@ let registry: WebSocketFakeRegistry | undefined;
  * Install the fetch and WebSocket doubles and render the shell at `route`,
  * without waiting for anything: a case that asserts the first notice has to read
  * the tree before the stub answers. `extra` renders beside the routed child, for
- * a case that needs a second stream consumer inside the shell.
+ * a case that needs a second stream consumer inside the shell, and
+ * `alertBanner` fills the shell's banner slot for a case that asserts where that
+ * slot lands.
  */
 function mountShell(
   route: string,
   handlers: FetchStubHandlers = {},
   extra?: ReactNode,
+  alertBanner?: ReactNode,
 ): ShellHarness {
   const fetchStub = createFetchStub({ ...sessionHandlers(), ...handlers });
   fetchStub.install();
   const socketRegistry = installWebSocketFake();
   const { queryClient, unmount } = renderWithProviders(
     <>
-      <AppShell>
+      <AppShell alertBanner={alertBanner}>
         <p>{CHILD_WITNESS}</p>
         {extra}
       </AppShell>
@@ -294,7 +355,7 @@ function header(): HTMLElement {
 
 /** The header's host picker, named the way compact mode names it. */
 function hostSelect(): HTMLElement {
-  return screen.getByRole('combobox', { name: 'Host' });
+  return screen.getByRole('combobox', { name: 'Host scope' });
 }
 
 /**
@@ -493,7 +554,7 @@ describe('AppShell — the host scope picker', () => {
     mountShell('/');
     await waitForHostOptions();
 
-    expect(screen.getByRole('combobox', { name: 'Host' })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Host scope' })).toBeInTheDocument();
     // Both controls are applied by the screens that own them (`GET /hosts?label=`
     // on the fleet overview, a client-side host search in its table), so a
     // header copy would be a field whose value nothing consumes.
@@ -578,9 +639,9 @@ describe('AppShell — the live-updates notice', () => {
       expect(within(header()).getByRole('status')).toHaveTextContent(RECONNECTING_MESSAGE);
     });
     // A retry the hook is healing by itself is a status, never an alert, and the
-    // sentence that told the operator to reload the page is gone for good.
+    // header never falls back to the stopped-stream sentence.
     expect(within(header()).queryByRole('alert')).toBeNull();
-    expect(within(header()).queryByText(RETIRED_STOPPED_MESSAGE)).toBeNull();
+    expect(within(header()).queryByText(STOPPED_STREAM_MESSAGE)).toBeNull();
   });
 
   it.each<{ readonly dropped: number; readonly sentence: string }>([
@@ -652,9 +713,9 @@ describe('AppShell — route-change focus and document title', () => {
     { route: `/hosts/${WEB_ID}`, title: HOSTS_TITLE },
     { route: `/hosts/${WEB_ID}/metrics`, title: HOSTS_TITLE },
     { route: `/hosts/${WEB_ID}/terminal`, title: HOSTS_TITLE },
-    // A path the route table's catch-all serves has no screen of its own to
-    // name, so the title is the bare product name.
-    { route: '/not-a-screen/deeper', title: INDEX_TITLE },
+    // A path the route table's catch-all serves is titled with the name of the
+    // screen that serves it, so the tab never keeps the bare product name.
+    { route: '/not-a-screen/deeper', title: 'Page not found — Fleetview' },
   ])('titles the document from the first path segment ($route → $title)', ({ route, title }) => {
     mountShell(route);
     expect(document.title).toBe(title);
@@ -764,39 +825,258 @@ describe('AppShell — route-change focus and document title', () => {
 });
 
 /* ============================================================================
- * The layout: a wrapping shell with a sticky rail inside the sidebar
+ * The route-change scroll reset: a new screen starts at the top
  * ========================================================================== */
 
+describe('AppShell — route-change scroll reset', () => {
+  it('scrolls the document to the top when a sidebar link opens another screen', async () => {
+    const scrollSpy = vi.spyOn(window, 'scrollTo');
+    mountShell('/');
+    expect(scrollSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('link', { name: 'Logs' }));
+
+    await waitUntil(() => {
+      expect(screen.getByText('path /logs')).toBeInTheDocument();
+    });
+    // The focus move into `<main>` suppresses the browser's own scroll, so the
+    // explicit reset is what stops the offset of the route left behind — a host
+    // opened mid-table, say — from carrying into the new screen.
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+    expect(scrollSpy).toHaveBeenCalledWith(0, 0);
+  });
+
+  it('scrolls the document to the top when the host picker navigates', async () => {
+    const scrollSpy = vi.spyOn(window, 'scrollTo');
+    mountShell(`/hosts/${WEB_ID}/metrics`);
+    await waitForHostOptions();
+    expect(scrollSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(hostSelect(), { target: { value: DB_ID } });
+
+    await waitUntil(() => {
+      expect(screen.getByText(`path /hosts/${DB_ID}/metrics`)).toBeInTheDocument();
+    });
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+    expect(scrollSpy).toHaveBeenCalledWith(0, 0);
+  });
+
+  it('scrolls the document to the top when a routed tab switches host section', async () => {
+    const scrollSpy = vi.spyOn(window, 'scrollTo');
+    mountShell(`/hosts/${WEB_ID}/metrics`, {}, <RoutedTabsWitness />);
+    expect(scrollSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Containers' }));
+
+    await waitUntil(() => {
+      expect(screen.getByText('path /hosts/one/containers')).toBeInTheDocument();
+    });
+    // A tab switch changes the pathname, so the new section starts at its top
+    // even though the tab list keeps the keyboard focus it moved itself.
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+    expect(scrollSpy).toHaveBeenCalledWith(0, 0);
+  });
+
+  it.each(['/', `/hosts/${WEB_ID}/terminal`])(
+    'leaves the browser scroll position alone on first render (%s)',
+    (route) => {
+      const scrollSpy = vi.spyOn(window, 'scrollTo');
+      mountShell(route);
+
+      // An initial deep link keeps the browser's own scroll restoration: the
+      // first render sets the title and returns before any navigation work.
+      expect(scrollSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves the scroll position alone when only the query string changes', async () => {
+    const scrollSpy = vi.spyOn(window, 'scrollTo');
+    mountShell(
+      '/alerts',
+      {},
+      <>
+        <SearchWitness />
+        <QueryOnlyLink to="/alerts?alert=7" />
+      </>,
+    );
+    expect(scrollSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('link', { name: 'narrow the view' }));
+
+    await waitUntil(() => {
+      expect(screen.getByText('search ?alert=7')).toBeInTheDocument();
+    });
+    // A filtered view is the screen already on view, so the operator stays
+    // where they were reading rather than being thrown back to the top.
+    expect(scrollSpy).not.toHaveBeenCalled();
+  });
+});
+
+/* ============================================================================
+ * The active navigation item: one destination marked for the screen in hand
+ * ========================================================================== */
+
+/** Every primary navigation destination in sidebar order; Settings is admin-only. */
+const NAV_LABELS: readonly string[] = [
+  'Fleet',
+  'Logs',
+  'Alerts',
+  'Topology',
+  'Deployments',
+  'Uptime',
+  'Settings',
+];
+
+/**
+ * The `rgb(...)` form jsdom's CSSOM stores a hex token as, derived from the
+ * token itself so the expectation follows `theme.ts` rather than repeating it.
+ */
+function rgbOf(hex: string): string {
+  const value = hex.replace('#', '');
+  const red = Number.parseInt(value.slice(0, 2), 16);
+  const green = Number.parseInt(value.slice(2, 4), 16);
+  const blue = Number.parseInt(value.slice(4, 6), 16);
+  return `rgb(${red}, ${green}, ${blue})`;
+}
+
+/** One case of the active-item rule: where the shell is and which link owns it. */
+interface NavActiveCase {
+  readonly name: string;
+  readonly route: string;
+  readonly activeLabel: string;
+}
+
+describe('AppShell — the active navigation item', () => {
+  it.each<NavActiveCase>([
+    {
+      // A host screen is opened from the fleet table and reads as the fleet
+      // section of the navigation, so Fleet carries the state on every host tab.
+      name: 'marks Fleet active on a host metrics route',
+      route: `/hosts/${WEB_ID}/metrics`,
+      activeLabel: 'Fleet',
+    },
+    {
+      name: 'marks Fleet active on a host containers route',
+      route: `/hosts/${WEB_ID}/containers`,
+      activeLabel: 'Fleet',
+    },
+    {
+      name: 'marks Fleet active on the fleet overview',
+      route: '/',
+      activeLabel: 'Fleet',
+    },
+    {
+      name: 'marks Alerts active on the alerts screen',
+      route: '/alerts',
+      activeLabel: 'Alerts',
+    },
+  ])('$name and leaves every other destination resting', async ({ route, activeLabel }) => {
+    // The admin session owns the Settings link, so mounting as an admin puts all
+    // seven destinations in the nav and the case can count every one of them.
+    mountShell(route, { 'GET /api/v1/auth/me': () => ({ body: ADMIN_USER }) });
+    const nav = screen.getByRole('navigation', { name: 'Primary' });
+    await waitUntil(() => {
+      expect(within(nav).getByRole('link', { name: 'Settings' })).toBeInTheDocument();
+    });
+    expect(within(nav).getAllByRole('link')).toHaveLength(NAV_LABELS.length);
+
+    for (const label of NAV_LABELS) {
+      const link = within(nav).getByRole('link', { name: label });
+      if (label === activeLabel) {
+        expect(link.getAttribute('aria-current'), `aria-current of ${label}`).toBe('page');
+        expect(link.style.color, `colour of ${label}`).toBe(rgbOf(colors.text));
+        expect(link.style.backgroundColor, `fill of ${label}`).toBe(rgbOf(colors.surface));
+        expect(link.style.fontWeight, `weight of ${label}`).toBe(
+          String(fontWeights.semibold),
+        );
+      } else {
+        expect(link.hasAttribute('aria-current'), `aria-current of ${label}`).toBe(false);
+        expect(link.style.color, `colour of ${label}`).toBe(rgbOf(colors.textMuted));
+        expect(link.style.backgroundColor, `fill of ${label}`).toBe('transparent');
+        expect(link.style.fontWeight, `weight of ${label}`).toBe(String(fontWeights.regular));
+      }
+    }
+  });
+
+  it('marks the destination on a host screen in the narrow menu too', () => {
+    installNarrowViewport(true);
+    mountShell(`/hosts/${WEB_ID}/metrics`);
+
+    // The narrow layout renders the same links behind the Menu toggle, so the
+    // collapsed menu carries the same active state as the desktop rail.
+    fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+    const nav = screen.getByRole('navigation', { name: 'Primary' });
+    const fleet = within(nav).getByRole('link', { name: 'Fleet' });
+
+    expect(fleet).toHaveAttribute('aria-current', 'page');
+    expect(fleet.style.color).toBe(rgbOf(colors.text));
+    expect(within(nav).getByRole('link', { name: 'Logs' }).hasAttribute('aria-current')).toBe(false);
+  });
+});
+
+/* ============================================================================
+ * The layout: a fixed sidebar beside the content column, collapsed on narrow
+ * ========================================================================== */
+
+/**
+ * The value jsdom's CSSOM stores for a declaration, produced by handing the
+ * derived expression to a detached element: `calc(${space[8]} * 24)` folds to
+ * `calc(1536px)` and `calc(${space[8]} * 2 + ${space[5]})` to `calc(152px)`.
+ * Deriving the expectation this way keeps it tied to the spacing scale instead
+ * of repeating the normalised spelling here.
+ */
+function cssomValue(
+  property: 'inlineSize' | 'maxInlineSize' | 'marginInline' | 'width',
+  value: string,
+): string {
+  const probe = document.createElement('div');
+  probe.style[property] = value;
+  const stored = probe.style[property];
+  if (stored === '') {
+    throw new Error(`jsdom stored nothing for ${property}: ${value}`);
+  }
+  return stored;
+}
+
+/** The shell's sidebar, found by its landmark role in either layout. */
+function sidebar(): HTMLElement {
+  return screen.getByRole('complementary');
+}
+
 describe('AppShell — the shell layout', () => {
-  it('wraps the content column onto its own line and keeps the sticky rail inside the aside', () => {
+  it('lays the fixed-width sidebar and the content column on one nowrap row', () => {
     mountShell('/settings');
 
-    const contentColumn = mainLandmark().parentElement;
-    const shell = contentColumn?.parentElement ?? null;
-    if (contentColumn === null || shell === null) {
-      throw new Error('the shell rendered no content column around its <main> landmark');
+    const aside = sidebar();
+    const shell = aside.parentElement;
+    const frame = mainLandmark().parentElement;
+    const contentColumn = frame?.parentElement ?? null;
+    if (shell === null || frame === null || contentColumn === null) {
+      throw new Error('the shell rendered no row around its sidebar and <main> landmark');
     }
 
-    // jsdom performs no layout, so the wrap is asserted where it is produced: a
-    // wrapping flex row whose content column asks for a basis derived from the
-    // spacing scale. Eight 64px steps (512) plus the sidebar's own width no
-    // longer fits a narrow viewport, which is what moves the content onto a
-    // full-width line of its own instead of squeezing it beside the sidebar.
+    // jsdom performs no layout, so the desktop frame is asserted where it is
+    // produced: a nowrap flex row that stretches every child to its full height.
     expect(shell.style.display).toBe('flex');
-    expect(shell.style.flexWrap).toBe('wrap');
+    expect(shell.style.flexWrap).toBe('nowrap');
     expect(shell.style.alignItems).toBe('stretch');
-    expect(shell.style.alignContent).toBe('flex-start');
+    expect(shell.style.alignContent).toBe('');
     expect(shell.style.position).toBe('relative');
-    expect(contentColumn.style.flexBasis).toBe(`${String(spacePx[8] * 8)}px`);
-    expect(contentColumn.style.flexGrow).toBe('1');
-    expect(contentColumn.style.flexShrink).toBe('1');
+    expect(shell.style.minHeight).toBe('100%');
 
-    const aside = screen.getByRole('complementary');
+    // The sidebar takes no more room than its fixed width and never sizes itself
+    // from its widest link, so an active semibold label cannot shift the content
+    // beside it from one route to the next.
+    expect(aside.style.flex).toBe('0 0 auto');
+    expect(aside.style.inlineSize).toBe(
+      cssomValue('inlineSize', `calc(${space[8]} * 2 + ${space[5]})`),
+    );
+    expect(aside.style.minWidth).toBe('');
+
     // The sticky, viewport-height rail is inside the aside rather than being the
-    // aside itself: the column has to stretch to the shell row's height while it
-    // stands beside the content (the rail's travel range) and to take only its
-    // own height once the content has wrapped below it, so a rail sized to the
-    // viewport would leave the stacked sidebar a viewport tall.
+    // aside itself: `alignItems: 'stretch'` and `minHeight: '100%'` already
+    // stretch the aside to the full viewport height on a short page, so the rail
+    // only has to stick within it.
     expect(aside.children).toHaveLength(1);
     expect(aside.getAttribute('style') ?? '').not.toContain('100vh');
     const rail = aside.firstElementChild as HTMLElement;
@@ -805,9 +1085,186 @@ describe('AppShell — the shell layout', () => {
     expect(rail.style.zIndex).toBe(String(zIndex.sticky));
     expect(rail.style.maxHeight).toBe('100vh');
     expect(rail.style.overflowY).toBe('auto');
+    expect(rail.style.minWidth).toBe('');
     // The rail carries the brand and the one primary navigation landmark, so the
     // landmark's accessible name and its keyboard path survive the wrapper.
     expect(within(rail).getByRole('navigation', { name: 'Primary' })).toBeInTheDocument();
     expect(within(rail).getByText('Fleetview')).toBeInTheDocument();
+
+    expect(contentColumn.style.flexGrow).toBe('1');
+    expect(contentColumn.style.flexShrink).toBe('1');
+    expect(contentColumn.style.flexBasis).toBe(`${String(spacePx[8] * 8)}px`);
+    expect(contentColumn.style.display).toBe('flex');
+    expect(contentColumn.style.flexDirection).toBe('column');
+    // jsdom normalises the numeric zero of `minWidth: 0` to its length form.
+    expect(contentColumn.style.minWidth).toBe('0px');
+
+    // One shared frame inside the column bounds every screen at twenty-four
+    // steps of the spacing scale — the width Settings used to cap itself at —
+    // and centres it, so the header and the routed screen align on a wide
+    // monitor instead of each screen choosing a width of its own.
+    expect(frame.style.width).toBe('100%');
+    expect(frame.style.maxInlineSize).toBe(
+      cssomValue('maxInlineSize', `calc(${space[8]} * 24)`),
+    );
+    expect(frame.style.marginInline).toBe('auto');
+    expect(frame.style.display).toBe('flex');
+    expect(frame.style.flexDirection).toBe('column');
+    expect(frame.style.flex).toBe('1 1 auto');
+    expect(frame.style.minWidth).toBe('0px');
+    expect(frame.firstElementChild).toBe(header());
+    expect(frame.lastElementChild).toBe(mainLandmark());
+    // The routed screen's own padding is unchanged, so inside the frame the
+    // content runs 1488px wide on a 1920px viewport.
+    expect(mainLandmark().style.padding).toBe(space[5]);
+  });
+
+  it('puts the fleet alert banner inside the shared content frame', () => {
+    const BANNER_WITNESS = 'fleet-wide firing banner';
+    mountShell('/alerts', {}, undefined, <p key="banner">{BANNER_WITNESS}</p>);
+
+    const frame = mainLandmark().parentElement;
+    if (frame === null) {
+      throw new Error('the shell rendered no content frame around its <main> landmark');
+    }
+
+    // The banner slot sits between the header and the routed screen, inside the
+    // frame, so the banner is bounded by the same readable width and reads as
+    // part of the screen rather than as a strip of its own width.
+    const children = Array.from(frame.children);
+    expect(children).toHaveLength(3);
+    expect(children[0]).toBe(header());
+    expect(children[2]).toBe(mainLandmark());
+    expect(children[1]?.textContent).toBe(BANNER_WITNESS);
+  });
+
+  it.each(['/alerts', '/deployments'])(
+    'keeps the sidebar the same fixed width whatever route is active (%s)',
+    (route) => {
+      mountShell(route);
+      const aside = sidebar();
+
+      // The active link is semibold on one route and not the other; the aside is
+      // a fixed size derived from the spacing scale rather than max-content, so
+      // its width cannot drift with the active label.
+      expect(aside.style.inlineSize).toBe(
+        cssomValue('inlineSize', `calc(${space[8]} * 2 + ${space[5]})`),
+      );
+      expect(aside.style.minWidth).toBe('');
+    },
+  );
+});
+
+describe('AppShell — the narrow-viewport layout', () => {
+  it.each(['/alerts', '/deployments'])(
+    'collapses the navigation behind a Menu button in a full-width top bar (%s)',
+    (route) => {
+      installNarrowViewport(true);
+      mountShell(route);
+
+      const aside = sidebar();
+      const shell = aside.parentElement;
+      expect(shell?.style.display).toBe('flex');
+      expect(shell?.style.flexDirection).toBe('column');
+      expect(shell?.style.alignItems).toBe('stretch');
+      expect(shell?.style.minHeight).toBe('100%');
+
+      expect(aside.style.width).toBe('100%');
+      expect(aside.style.flexDirection).toBe('column');
+      // No sticky, viewport-height rail in the top bar.
+      expect(aside.getAttribute('style') ?? '').not.toContain('100vh');
+      expect(within(aside).getByText('Fleetview')).toBeInTheDocument();
+
+      const menu = within(aside).getByRole('button', { name: 'Menu' });
+      expect(menu).toHaveAttribute('aria-expanded', 'false');
+      expect(menu).toHaveAttribute('aria-controls', 'fv-primary-nav');
+      // Collapsed by default: the nav is not rendered at all, so its links leave
+      // the tab order and the bar stays one row tall above the header.
+      expect(screen.queryByRole('navigation', { name: 'Primary' })).toBeNull();
+      expect(screen.queryByRole('link', { name: 'Fleet' })).toBeNull();
+    },
+  );
+
+  it('opens the Primary nav with every link on Menu click and closes it when a link is activated', async () => {
+    installNarrowViewport(true);
+    mountShell('/', {
+      'GET /api/v1/auth/me': () => ({ body: ADMIN_USER }),
+    });
+
+    const menu = screen.getByRole('button', { name: 'Menu' });
+    fireEvent.click(menu);
+
+    expect(menu).toHaveAttribute('aria-expanded', 'true');
+    const nav = screen.getByRole('navigation', { name: 'Primary' });
+    expect(nav).toHaveAttribute('id', 'fv-primary-nav');
+    // Settings is admin-only, so wait for the admin session to resolve before
+    // counting all seven destinations.
+    await waitUntil(() => {
+      expect(within(nav).getByRole('link', { name: 'Settings' })).toBeInTheDocument();
+    });
+    expect(within(nav).getAllByRole('link')).toHaveLength(7);
+
+    // Activating the link of the route already on view still closes the menu.
+    fireEvent.click(within(nav).getByRole('link', { name: 'Fleet' }));
+    expect(screen.queryByRole('navigation', { name: 'Primary' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Menu' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+
+    // Navigating to another route lands on a collapsed top bar.
+    fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+    const expandedNav = screen.getByRole('navigation', { name: 'Primary' });
+    fireEvent.click(within(expandedNav).getByRole('link', { name: 'Logs' }));
+
+    await waitUntil(() => {
+      expect(screen.getByText('path /logs')).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('navigation', { name: 'Primary' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Menu' })).toHaveAttribute('aria-expanded', 'false');
+    expect(within(sidebar()).getByText('Fleetview')).toBeInTheDocument();
+  });
+
+  it('closes the open menu when another route change lands', async () => {
+    installNarrowViewport(true);
+    mountShell('/alerts');
+    await waitForHostOptions();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+    expect(screen.getByRole('navigation', { name: 'Primary' })).toBeInTheDocument();
+
+    fireEvent.change(hostSelect(), { target: { value: WEB_ID } });
+
+    await waitUntil(() => {
+      expect(screen.getByText(`path /hosts/${WEB_ID}`)).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('navigation', { name: 'Primary' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Menu' })).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('resets the menu when the viewport crosses the breakpoint', () => {
+    const setViewport = installNarrowViewport(true);
+    mountShell('/alerts');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
+    expect(screen.getByRole('navigation', { name: 'Primary' })).toBeInTheDocument();
+
+    act(() => {
+      setViewport(false);
+    });
+    // The desktop layout has no Menu toggle; its sticky rail carries the nav.
+    expect(screen.queryByRole('button', { name: 'Menu' })).toBeNull();
+    const desktopAside = sidebar();
+    expect(desktopAside.style.inlineSize).toBe(
+      cssomValue('inlineSize', `calc(${space[8]} * 2 + ${space[5]})`),
+    );
+    expect(within(desktopAside).getByRole('navigation', { name: 'Primary' })).toBeInTheDocument();
+
+    act(() => {
+      setViewport(true);
+    });
+    // Rotating back to a narrow viewport starts collapsed rather than reopening.
+    expect(screen.getByRole('button', { name: 'Menu' })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('navigation', { name: 'Primary' })).toBeNull();
   });
 });

@@ -85,7 +85,7 @@ interface TerminalOptions {
   readonly ticket?: string;
   readonly cols?: number;
   readonly rows?: number;
-  readonly onClose?: (reason: TerminalCloseReason) => void;
+  readonly onClose?: (reason: TerminalCloseReason, closeCode: number | null) => void;
   readonly onExit?: (code: number) => void;
 }
 
@@ -341,6 +341,58 @@ describe('terminal input gate', () => {
 });
 
 /* ============================================================================
+ * The keyboard escape (AAP 0.6.5: every control keeps a keyboard path)
+ * ========================================================================== */
+
+describe('terminal keyboard escape', () => {
+  it('leaves Shift+Tab to the browser and still sends plain Tab to the PTY', () => {
+    const { container } = render(terminalElement());
+    const socket = registry.last();
+    act(() => {
+      socket.emitOpen();
+    });
+
+    const textarea = keyboardSurface(container);
+    // A Shift+Tab keydown must reach the browser untouched: xterm skips its own
+    // handling without preventing the default, so Tab navigation moves focus to
+    // the previous focusable control and no backtab reaches the shell.
+    const shiftTab = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      code: 'Tab',
+      keyCode: 9,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      textarea.dispatchEvent(shiftTab);
+    });
+    expect(shiftTab.defaultPrevented).toBe(false);
+    expect(countFrames(socket, 'input')).toBe(0);
+
+    // Plain Tab is the shell's completion key: it must still be sent as `\t`.
+    act(() => {
+      fireEvent.keyDown(textarea, { key: 'Tab', code: 'Tab', keyCode: 9 });
+    });
+    expect(countFrames(socket, 'input')).toBe(1);
+    expect(sentFrames(socket)).toContainEqual({ type: 'input', data: '\t' });
+  });
+
+  it('describes the terminal surface with the hint that names the Shift+Tab chord', () => {
+    const { container } = render(terminalElement());
+    const surface = sessionSurface(container);
+    const describedBy = surface.getAttribute('aria-describedby');
+    expect(describedBy).not.toBeNull();
+
+    const hint = [...container.querySelectorAll<HTMLElement>('[id]')].find(
+      (element) => element.id === describedBy,
+    );
+    expect(hint?.textContent).toContain('Tab is sent to the shell.');
+    expect(hint?.textContent).toContain('Shift+Tab moves focus out of the terminal.');
+  });
+});
+
+/* ============================================================================
  * Close codes, close reasons and end states (AAP 0.4.5, 0.7.5)
  * ========================================================================== */
 
@@ -354,6 +406,7 @@ interface CloseCodeCase {
 const CLOSE_CODE_CASES: readonly CloseCodeCase[] = [
   { code: 1000, reason: 'closed', text: 'Disconnected - connection closed.' },
   { code: 1001, reason: 'host_restarted', text: 'Disconnected - host restarted.' },
+  { code: 1012, reason: 'backend_restarted', text: 'Disconnected - backend restarted.' },
   { code: 4401, reason: 'auth_error', text: 'Terminal session unauthorised' },
   { code: 4403, reason: 'auth_error', text: 'Terminal session unauthorised' },
   { code: 4408, reason: 'session_expired', text: 'Session expired.' },
@@ -362,16 +415,34 @@ const CLOSE_CODE_CASES: readonly CloseCodeCase[] = [
 interface ClosedFrameCase {
   readonly reason: string;
   readonly expected: TerminalCloseReason;
+  readonly code: number;
   readonly text: string;
 }
 
 /** Server `closed` frames: the named reasons, and any other rendered verbatim. */
 const CLOSED_FRAME_CASES: readonly ClosedFrameCase[] = [
-  { reason: 'host_restarted', expected: 'host_restarted', text: 'Disconnected - host restarted.' },
-  { reason: 'agent_restarted', expected: 'host_restarted', text: 'Disconnected - host restarted.' },
-  { reason: 'session_expired', expected: 'session_expired', text: 'Session expired.' },
-  { reason: 'kernel panic', expected: 'closed', text: 'Disconnected - kernel panic.' },
-  { reason: '', expected: 'closed', text: 'Disconnected - connection closed.' },
+  {
+    reason: 'host_restarted',
+    expected: 'host_restarted',
+    code: 1001,
+    text: 'Disconnected - host restarted.',
+  },
+  {
+    reason: 'agent_restarted',
+    expected: 'host_restarted',
+    code: 1001,
+    text: 'Disconnected - host restarted.',
+  },
+  {
+    reason: 'backend_restarted',
+    expected: 'backend_restarted',
+    code: 1012,
+    text: 'Disconnected - backend restarted.',
+  },
+  { reason: 'session_expired', expected: 'session_expired', code: 4408, text: 'Session expired.' },
+  { reason: 'idle_timeout', expected: 'session_expired', code: 1000, text: 'Session expired.' },
+  { reason: 'kernel panic', expected: 'closed', code: 1000, text: 'Disconnected - kernel panic.' },
+  { reason: '', expected: 'closed', code: 1000, text: 'Disconnected - connection closed.' },
 ];
 
 describe('terminal close codes and end states', () => {
@@ -390,8 +461,9 @@ describe('terminal close codes and end states', () => {
       });
 
       expect(onClose).toHaveBeenCalledTimes(1);
-      expect(onClose).toHaveBeenCalledWith(reason);
+      expect(onClose).toHaveBeenCalledWith(reason, code);
       expect(statusText(container)).toContain(text);
+      expect(statusText(container)).toContain(`Close code ${String(code)}.`);
       expect(sessionSurface(container).getAttribute('data-session-state')).toBe('closed');
       expect(sessionSurface(container).getAttribute('data-accepting-input')).toBe('false');
 
@@ -405,7 +477,7 @@ describe('terminal close codes and end states', () => {
 
   it.each(CLOSED_FRAME_CASES)(
     'renders a server closed frame with reason "$reason" as $expected',
-    ({ reason, expected, text }) => {
+    ({ reason, expected, code, text }) => {
       const onClose = vi.fn();
       const { container } = render(terminalElement({ onClose }));
       const socket = registry.last();
@@ -416,11 +488,12 @@ describe('terminal close codes and end states', () => {
       deliver(socket, { type: 'closed', reason });
 
       expect(statusText(container)).toContain(text);
+      expect(statusText(container)).toContain(`Close code ${String(code)}.`);
       expect(statusText(container)).toContain('Open a new session to continue.');
       expect(sessionSurface(container).getAttribute('data-session-state')).toBe('closed');
       expect(sessionSurface(container).getAttribute('data-accepting-input')).toBe('false');
       expect(onClose).toHaveBeenCalledTimes(1);
-      expect(onClose).toHaveBeenCalledWith(expected);
+      expect(onClose).toHaveBeenCalledWith(expected, code);
 
       act(() => {
         vi.advanceTimersByTime(PAST_ALL_RETRIES_MS);
@@ -442,11 +515,12 @@ describe('terminal close codes and end states', () => {
     deliver(socket, { type: 'exit', exit_code: 137 });
 
     expect(statusText(container)).toContain('Shell exited with code 137.');
+    expect(statusText(container)).toContain('Close code 1000.');
     expect(statusText(container)).toContain('Open a new session to continue.');
     expect(onExit).toHaveBeenCalledTimes(1);
     expect(onExit).toHaveBeenCalledWith(137);
     expect(onClose).toHaveBeenCalledTimes(1);
-    expect(onClose).toHaveBeenCalledWith('exit');
+    expect(onClose).toHaveBeenCalledWith('exit', 1000);
     expect(sessionSurface(container).getAttribute('data-session-state')).toBe('closed');
     expect(sessionSurface(container).getAttribute('data-accepting-input')).toBe('false');
 
@@ -484,12 +558,69 @@ describe('terminal close codes and end states', () => {
     });
 
     expect(statusText(container)).toContain('Session expired.');
+    expect(statusText(container)).toContain('Close code 4408.');
     expect(sessionSurface(container).getAttribute('data-session-state')).toBe('closed');
     expect(countFrames(socket, 'close')).toBe(1);
     expect(onClose).toHaveBeenCalledTimes(1);
-    expect(onClose).toHaveBeenCalledWith('session_expired');
+    expect(onClose).toHaveBeenCalledWith('session_expired', 4408);
     expect(socket.closeCalls).toEqual([{ code: 1000, reason: '' }]);
   });
+});
+
+/* ============================================================================
+ * The console record of a close (AAP 0.7.5: a failure is never silent)
+ * ========================================================================== */
+
+interface ConsoleRecordCase {
+  readonly label: string;
+  readonly end: (socket: FakeWebSocket) => void;
+  readonly line: string;
+}
+
+const CONSOLE_RECORD_CASES: readonly ConsoleRecordCase[] = [
+  {
+    label: 'a backend-restart socket close',
+    end: (socket) => {
+      socket.emitClose(1012, 'service restart');
+    },
+    line: 'terminal session closed: reason=backend_restarted close_code=1012',
+  },
+  {
+    label: 'a server closed frame with reason idle_timeout',
+    end: (socket) => {
+      socket.emitMessage(JSON.stringify({ type: 'closed', reason: 'idle_timeout' }));
+    },
+    line: 'terminal session closed: reason=session_expired close_code=1000',
+  },
+];
+
+describe('terminal close console record', () => {
+  it.each(CONSOLE_RECORD_CASES)(
+    'logs one diagnostic line for $label that names the reason and the close code',
+    ({ end, line }) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      render(terminalElement());
+      const socket = registry.last();
+      act(() => {
+        socket.emitOpen();
+      });
+
+      act(() => {
+        end(socket);
+      });
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(line);
+      // The exact line is the assertion: no ticket, frame payload or typed
+      // text can be in it.
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain(TICKET);
+
+      act(() => {
+        vi.advanceTimersByTime(PAST_ALL_RETRIES_MS);
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 /* ============================================================================
@@ -571,7 +702,7 @@ describe('terminal reconnect policy', () => {
     expect(statusText(container)).toContain('Connection lost - could not reconnect.');
     expect(sessionSurface(container).getAttribute('data-session-state')).toBe('closed');
     expect(onClose).toHaveBeenCalledTimes(1);
-    expect(onClose).toHaveBeenCalledWith('connection_lost');
+    expect(onClose).toHaveBeenCalledWith('connection_lost', 1006);
 
     act(() => {
       vi.advanceTimersByTime(PAST_ALL_RETRIES_MS);
@@ -603,7 +734,7 @@ describe('terminal reconnect policy', () => {
     expect(statusText(container)).toContain('Connection lost - could not reconnect.');
     expect(sessionSurface(container).getAttribute('data-session-state')).toBe('closed');
     expect(onClose).toHaveBeenCalledTimes(1);
-    expect(onClose).toHaveBeenCalledWith('connection_lost');
+    expect(onClose).toHaveBeenCalledWith('connection_lost', 1006);
 
     act(() => {
       vi.advanceTimersByTime(PAST_ALL_RETRIES_MS);
@@ -630,7 +761,7 @@ describe('terminal reconnect policy', () => {
     expect(statusText(container)).toContain('Terminal session unauthorised');
     expect(sessionSurface(container).getAttribute('data-session-state')).toBe('closed');
     expect(onClose).toHaveBeenCalledTimes(1);
-    expect(onClose).toHaveBeenCalledWith('auth_error');
+    expect(onClose).toHaveBeenCalledWith('auth_error', 4401);
 
     act(() => {
       vi.advanceTimersByTime(PAST_ALL_RETRIES_MS);

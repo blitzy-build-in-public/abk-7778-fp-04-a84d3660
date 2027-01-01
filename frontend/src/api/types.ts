@@ -333,11 +333,46 @@ export interface HostLatestMetrics {
   net_sent_bps: number | null;
 }
 
+/**
+ * Outcome of the host's last `config.sync` push: `applied` when the agent
+ * admitted every pushed entry, `partial` when it admitted the push and refused
+ * at least one entry, or `failed` when the push got no accepted answer.
+ */
+export type ConfigSyncState = 'applied' | 'partial' | 'failed';
+
+/**
+ * One pushed configuration entry the host's agent refused: `list` is one of
+ * `log_sources`, `deployment_targets` or `service_checks`, `index` its position
+ * in the pushed list, `id` the entry's own id as the push named it, and
+ * `reason` the agent's refusal text.
+ */
+export interface ConfigSyncRejection {
+  list: string;
+  index: number | null;
+  id: string;
+  reason: string;
+}
+
+/**
+ * The outcome of the host's last `config.sync` push as its agent answered it
+ * (`GET /api/v1/hosts/{id}`, additive to plan 0.7.3's host detail). `null` on
+ * the response before any push outcome was recorded in this backend process;
+ * `error` carries the bounded failure line of a `failed` push.
+ */
+export interface ConfigSyncStatus {
+  status: ConfigSyncState;
+  at: string;
+  rejected: ConfigSyncRejection[];
+  error: string | null;
+}
+
 /** Response of `GET /api/v1/hosts/{id}`. */
 export interface HostDetailResponse {
   host: HostSummary;
   counts: HostCounts;
   latest_metrics: HostLatestMetrics;
+  /** The last `config.sync` outcome the agent answered; null before any push. */
+  config_sync?: ConfigSyncStatus | null;
 }
 
 /**
@@ -379,6 +414,12 @@ export interface LogSource {
   allowed_root: string;
   enabled: boolean;
   last_seen_size: number | null;
+  /**
+   * The agent's refusal text when the host's last `config.sync` push refused
+   * this source, null when it refused nothing; it tells a refused source from
+   * one that has simply not been read yet.
+   */
+  rejection_reason?: string | null;
 }
 
 /**
@@ -856,7 +897,7 @@ export type ServiceStatus = 'ok' | 'degraded' | 'down' | 'unknown';
 /**
  * A discovered service (`GET /api/v1/services`). `unit` is null on a host
  * without systemd — the simulated hosts (plan 0.10.1) — where discovery falls
- * back to process and listening-port signatures, so the UI renders "process"
+ * back to process and listening-port signatures, so the UI renders `process`
  * instead of a unit name. `status` is `unknown` until the service's first
  * health check reports; `ports` comes from the agent's listening-socket
  * inventory on each report.
@@ -866,6 +907,13 @@ export interface Service {
   signature: string;
   display_name: string;
   unit: string | null;
+  /**
+   * The process name discovery resolved for the service — the report's process
+   * table first, else the listening-socket owner — or `null` when the host
+   * named neither. Backend `ServiceRead.process`; the Services tab's Unit /
+   * process cell renders it on a systemd-less host.
+   */
+  process: string | null;
   first_seen_at: string;
   last_seen_at: string;
   status: ServiceStatus;
@@ -1002,6 +1050,12 @@ export interface DeploymentTarget {
   service_kind: ServiceKind;
   service_name: string;
   compose_file: string | null;
+  /**
+   * The agent's refusal text when the host's last `config.sync` push refused
+   * this target — its `repo_path` or `compose_file` lies outside what the
+   * host's local `agent.yaml` grants — and null when it refused nothing.
+   */
+  rejection_reason?: string | null;
 }
 
 /** Body of `POST /api/v1/hosts/{id}/deployment-targets`. */

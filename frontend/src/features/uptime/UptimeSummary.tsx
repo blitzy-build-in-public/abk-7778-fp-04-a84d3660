@@ -6,9 +6,25 @@
  * selected window — with the three figures the plan names: availability
  * percent, downtime and incident count. It is also the folder's single
  * formatter home: `SlaReportTable` and `UptimePage` import `formatPercent`,
- * `formatDurationSeconds` and `formatCount` from here, so no second spelling
- * of a percentage or a duration can drift between the summary and the table
- * beneath it.
+ * `formatAvailabilityPercent`, `formatTargetPercent`, `formatDurationSeconds`
+ * and `formatCount` from here, so no second spelling of a percentage or a
+ * duration can drift between the summary and the table beneath it.
+ *
+ * - An availability percentage is printed with `formatAvailabilityPercent`,
+ *   never with the fixed-decimal `formatPercent`: it shows the smallest number
+ *   of decimals at which the printed figure compares to the target the same
+ *   way the raw value does, so 99.8970 % against a 99.9 % target reads
+ *   `99.897%` beside "Below target" rather than a rounded `99.90%` that looks
+ *   like it meets the target. The verdict stays the raw comparison, which is
+ *   what makes the figure and the verdict agree by construction. When that raw
+ *   comparison falls short the value and its "Below target" line both carry
+ *   `colors.criticalText` (the tint the SLA table's availability cells use),
+ *   while a figure meeting the target keeps `colors.text` and a muted
+ *   "Meets target" line; the verdict stays in the DOM as text, so colour is
+ *   never the only cue.
+ * - The target itself is printed with `formatTargetPercent`, which widens past
+ *   one decimal only when the target needs it (`99.9%`, but `99.95%`), so a
+ *   two-decimal target is never shown as `100.0%`.
  *
  * Four facts the panel states rather than leaving an operator to guess:
  *
@@ -94,9 +110,12 @@ const WINDOW_BOUND_FORMAT = new Intl.DateTimeFormat('en-US', {
 });
 
 /**
- * A percentage with no space before the sign: `99.94%`, `100.00%`, `0.00%`.
- * `null`, `undefined` and any non-finite value render `—` rather than `NaN%`,
- * so a figure the server could not compute never reads as a real one.
+ * A percentage with no space before the sign, rounded to a fixed number of
+ * decimals: `99.94%`, `100.00%`, `0.00%`. `null`, `undefined` and any
+ * non-finite value render `—` rather than `NaN%`, so a figure the server could
+ * not compute never reads as a real one. Availability percentages judged
+ * against a report target go through {@link formatAvailabilityPercent} instead,
+ * which picks a precision that cannot contradict the verdict.
  */
 export function formatPercent(value: number | null | undefined, digits = 2): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -107,6 +126,90 @@ export function formatPercent(value: number | null | undefined, digits = 2): str
   // during render.
   const precision = Number.isInteger(digits) && digits >= 0 && digits <= 100 ? digits : 2;
   return `${value.toFixed(precision)}%`;
+}
+
+/**
+ * Decimals an availability figure starts at: the two the folder has always
+ * shown, so an ordinary value (`99.75%`, `100.00%`, `99.88%`) reads unchanged.
+ */
+const AVAILABILITY_MIN_DECIMALS = 2;
+
+/**
+ * Most decimals an availability figure may take to agree with its verdict.
+ * `toFixed` itself accepts up to 100, and 20 is the widest span over which a
+ * double's decimal expansion still carries meaning (a double holds about 17
+ * significant digits). A raw availability so close to the target that even 20
+ * decimals round across it — within 1e-20 — is printed at this bound rather
+ * than never rendering; the verdict remains the raw comparison.
+ */
+const AVAILABILITY_MAX_DECIMALS = 20;
+
+/** Decimals a target is printed with at minimum: the one `Target 99.9%` has always had. */
+const TARGET_MIN_DECIMALS = 1;
+
+/**
+ * Most decimals a target is printed with to represent it exactly. Six is past
+ * any percentage an operator types into the target field (`99.95`, `99.999`);
+ * a target no width in this span represents exactly falls back to one decimal.
+ */
+const TARGET_MAX_DECIMALS = 6;
+
+/**
+ * An availability percentage printed at a precision that agrees with the
+ * report's target verdict.
+ *
+ * A row is judged on the raw value — `value >= target`, the comparison the SLA
+ * table's `isMeetingTarget` and the summary's own `meetsTarget` both make —
+ * while the printed figure is rounded. Rounding 99.8970 to two decimals yields
+ * `99.90%`, which reads as meeting a 99.9 % target the row is judged below.
+ * This formatter therefore picks the smallest number of decimals, starting at
+ * two, at which the rounded figure compares to `target` the same way the raw
+ * value does, and returns `${value.toFixed(digits)}%`. Ordinary values are
+ * unchanged (`99.75` against 99.9 -> `99.75%`, `100` against 99.9 ->
+ * `100.00%`), while `99.897` against 99.9 renders `99.897%` (99.897 < 99.9,
+ * agreeing with the verdict) and `99.8999` renders `99.8999%`. The search is
+ * bounded by `AVAILABILITY_MAX_DECIMALS` (20); a non-finite value renders `—`.
+ */
+export function formatAvailabilityPercent(
+  value: number | null | undefined,
+  target: number,
+): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return EM_DASH;
+  }
+  const rawMeetsTarget = value >= target;
+  for (let digits = AVAILABILITY_MIN_DECIMALS; digits <= AVAILABILITY_MAX_DECIMALS; digits += 1) {
+    if ((Number(value.toFixed(digits)) >= target) === rawMeetsTarget) {
+      return `${value.toFixed(digits)}%`;
+    }
+  }
+  return `${value.toFixed(AVAILABILITY_MAX_DECIMALS)}%`;
+}
+
+/**
+ * A target percentage printed at the narrowest width that represents it
+ * exactly.
+ *
+ * The target is echoed in three places — the page's "Target in use" context
+ * line, the summary's target note and the SLA table's header note. A fixed one
+ * decimal rounds a two-decimal target (`99.95`) to `100.0%`, stating a target
+ * nobody entered; this formatter prints the smallest number of decimals from
+ * one up to `TARGET_MAX_DECIMALS` (six) at which the printed figure equals the
+ * target's own value: `99.9` -> `99.9%`, `99.5` -> `99.5%`, `100` -> `100.0%`,
+ * `99.95` -> `99.95%`, `99.99` -> `99.99%`. A target that no width in that span
+ * represents exactly falls back to one decimal, and a non-finite target renders
+ * `—`.
+ */
+export function formatTargetPercent(target: number): string {
+  if (!Number.isFinite(target)) {
+    return EM_DASH;
+  }
+  for (let digits = TARGET_MIN_DECIMALS; digits <= TARGET_MAX_DECIMALS; digits += 1) {
+    if (Number(target.toFixed(digits)) === target) {
+      return `${target.toFixed(digits)}%`;
+    }
+  }
+  return formatPercent(target, TARGET_MIN_DECIMALS);
 }
 
 /**
@@ -380,6 +483,8 @@ interface FigureProps {
   detail?: string;
   /** Colour of the value; defaults to `colors.text`. */
   valueColor?: string;
+  /** Colour of the detail line; defaults to `colors.textMuted`. */
+  detailColor?: string;
 }
 
 /**
@@ -387,13 +492,21 @@ interface FigureProps {
  * optionally with a muted detail line. The wrapper `div` is what HTML allows
  * inside a `<dl>` to group a term with its definition.
  */
-function Figure({ label, value, detail, valueColor = colors.text }: FigureProps): ReactElement {
+function Figure({
+  label,
+  value,
+  detail,
+  valueColor = colors.text,
+  detailColor = colors.textMuted,
+}: FigureProps): ReactElement {
   return (
     <div style={FIGURE_STYLE}>
       <dt style={LABEL_STYLE}>{label}</dt>
       <dd style={VALUE_CELL_STYLE}>
         <span style={{ ...VALUE_STYLE, color: valueColor }}>{value}</span>
-        {detail === undefined ? null : <span style={DETAIL_STYLE}>{detail}</span>}
+        {detail === undefined ? null : (
+          <span style={{ ...DETAIL_STYLE, color: detailColor }}>{detail}</span>
+        )}
       </dd>
     </div>
   );
@@ -438,7 +551,7 @@ export function UptimeSummary(props: UptimeSummaryProps): ReactElement {
       : `Availability figures for ${scopeLabel}, ${windowText}`;
 
   const errorMessage = error === null || error === '' ? null : error;
-  const targetText = `Availability target ${formatPercent(target, 1)} — a report parameter, not a stored commitment`;
+  const targetText = `Availability target ${formatTargetPercent(target)} — a report parameter, not a stored commitment`;
   const contextText = windowText === null ? targetText : `Window ${windowText} · ${targetText}`;
 
   let content: ReactElement;
@@ -451,6 +564,11 @@ export function UptimeSummary(props: UptimeSummaryProps): ReactElement {
   } else {
     const percentFinite = Number.isFinite(totals.availability_percent);
     const meetsTarget = percentFinite && totals.availability_percent >= target;
+    // A finite availability below the target carries the critical text tone on
+    // its verdict line as well as its value, the same tint the SLA table's
+    // availability cells use; a figure meeting the target keeps the muted
+    // detail tone because the design layer has no success-text token.
+    const belowTarget = percentFinite && !meetsTarget;
     // The same figure the SLA table's downtime column carries, derived from the
     // totals the availability percentage beside it is computed from.
     const downtimeSeconds = unavailableSeconds(totals);
@@ -469,12 +587,18 @@ export function UptimeSummary(props: UptimeSummaryProps): ReactElement {
         <dl style={LIST_STYLE}>
           <Figure
             label="Availability"
-            value={formatPercent(totals.availability_percent)}
+            // Printed at a precision that agrees with the raw comparison the
+            // verdict makes, so the figure and "Below target" cannot contradict
+            // each other.
+            value={formatAvailabilityPercent(totals.availability_percent, target)}
             // The verdict is text, so nothing relies on colour alone; the tint
             // reinforces it with the readable critical tone (`colors.critical`
             // measures 2.76:1 on the dark surfaces and is a status fill only).
+            // The verdict line beneath the figure carries the same tone when
+            // the figure is below target, and stays muted when it meets it.
             detail={percentFinite ? (meetsTarget ? 'Meets target' : 'Below target') : undefined}
-            valueColor={percentFinite && !meetsTarget ? colors.criticalText : colors.text}
+            valueColor={belowTarget ? colors.criticalText : colors.text}
+            detailColor={belowTarget ? colors.criticalText : colors.textMuted}
           />
           <Figure
             label="Downtime"

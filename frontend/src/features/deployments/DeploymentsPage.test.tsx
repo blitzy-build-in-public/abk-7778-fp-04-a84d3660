@@ -30,6 +30,11 @@
  * 5. The history window: the page keeps the window it opened on and issues no
  *    further history request across report intervals (AAP 0.4.5), so the read
  *    is on demand per query and never re-keys on the anchor timer.
+ * 6. Re-anchoring on creation: a deploy from the form and a confirmed rollback
+ *    each move the window's anchor to the instant the row was created, so the
+ *    next history read covers the new row's `started_at` and the row appears in
+ *    the History table without a reload (AAP 0.7.5, finding F03), while the
+ *    window still spans the chosen range and carries no resolution parameter.
  *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub from
  * `test/render.tsx` and its own WebSocket registry, renders through
@@ -37,7 +42,10 @@
  * stream and session stores around it, so no cache, handler table, socket or
  * topic survives a case. Nothing reaches the network, the cases run on real
  * timers except the report-interval case, which installs a fake clock from its
- * own `beforeEach`, and no assertion depends on another case's order.
+ * own `beforeEach`, and the re-anchor cases, which pin only `Date` with
+ * `vi.setSystemTime` so the wall clock can move past a created deployment's
+ * `started_at` while the fetch stub and Testing Library keep real timers. No
+ * assertion depends on another case's order.
  */
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -55,6 +63,7 @@ import type {
   FetchCall,
   FetchStub,
   FetchStubHandlers,
+  StubHandler,
   StubResponse,
   WebSocketFakeRegistry,
 } from '../../test/render';
@@ -418,7 +427,7 @@ describe('DeploymentsPage: the Deploy panel', () => {
     expect(
       await within(region(DEPLOY_CARD)).findByRole('combobox', { name: 'Deployment target' }),
     ).toBeInTheDocument();
-    expect(within(region(DEPLOY_CARD)).getByRole('combobox', { name: 'Host' })).toBeInTheDocument();
+    expect(within(region(DEPLOY_CARD)).getByRole('combobox', { name: 'Deploy host' })).toBeInTheDocument();
     expect(within(region(DEPLOY_CARD)).getByRole('textbox', { name: 'Revision' })).toBeInTheDocument();
     expect(within(region(DEPLOY_CARD)).getByRole('button', { name: DEPLOY_CARD })).toBeInTheDocument();
     expect(within(region(DEPLOY_CARD)).queryByText(OPERATOR_ONLY_REASON)).toBeNull();
@@ -522,7 +531,7 @@ describe('DeploymentsPage: the history filters', () => {
     expect(lastHistorySearch(stub).get('host_id')).toBeNull();
     expect(lastHistorySearch(stub).get('status')).toBeNull();
 
-    fireEvent.change(within(filters()).getByRole('combobox', { name: 'Host' }), {
+    fireEvent.change(within(filters()).getByRole('combobox', { name: 'Filter by host' }), {
       target: { value: HOST_B.id },
     });
     await waitFor(() => {
@@ -575,7 +584,7 @@ describe('DeploymentsPage: the history filters', () => {
     });
 
     expect(await within(filters()).findByRole('option', { name: HOST_B.name })).toBeInTheDocument();
-    fireEvent.change(within(filters()).getByRole('combobox', { name: 'Host' }), {
+    fireEvent.change(within(filters()).getByRole('combobox', { name: 'Filter by host' }), {
       target: { value: HOST_B.id },
     });
     await waitFor(() => {
@@ -589,7 +598,7 @@ describe('DeploymentsPage: the history filters', () => {
     void queryClient.invalidateQueries({ queryKey: ['hosts'] });
 
     await waitFor(() => {
-      expect(within(filters()).getByRole('combobox', { name: 'Host' })).toHaveValue('');
+      expect(within(filters()).getByRole('combobox', { name: 'Filter by host' })).toHaveValue('');
     });
     await waitFor(() => {
       expect(historyCalls(stub)).toHaveLength(3);
@@ -624,7 +633,7 @@ describe('DeploymentsPage: following a deployment', () => {
     // The form asks for a host first, then offers that host's targets.
     const deploy = region(DEPLOY_CARD);
     await within(deploy).findByRole('combobox', { name: 'Deployment target' });
-    fireEvent.change(within(deploy).getByRole('combobox', { name: 'Host' }), {
+    fireEvent.change(within(deploy).getByRole('combobox', { name: 'Deploy host' }), {
       target: { value: HOST_A.id },
     });
     expect(await within(deploy).findByRole('option', { name: TARGET_LABEL })).toBeInTheDocument();
@@ -732,6 +741,190 @@ describe('DeploymentsPage: following a deployment', () => {
     await waitFor(() => {
       expect(registry.byUrl(ROLLBACK_STREAM_PATH)).toBeDefined();
     });
+  });
+});
+
+/* ============================================================================
+ * Re-anchoring the history window when this page creates a deployment (F03)
+ * ========================================================================== */
+
+describe('DeploymentsPage: creating a deployment re-anchors the history window (AAP 0.7.5)', () => {
+  /** The instant the page mounts on: the window the history opens on ends here. */
+  const MOUNTED_AT = Date.parse('2026-05-04T10:15:00Z');
+  /** A minute later, when the operator starts the deploy or the rollback. */
+  const CREATED_AT = Date.parse('2026-05-04T10:16:00Z');
+  const CREATED_AT_ISO = new Date(CREATED_AT).toISOString();
+
+  /** The row the deploy creates: it begins after the window the page opened on. */
+  const STARTED_ROW: Deployment = {
+    ...RUNNING_ROW,
+    id: 31,
+    to_sha: SHA_NEXT,
+    started_at: CREATED_AT_ISO,
+  };
+
+  /** The row the rollback creates: its own record, beginning a minute after mount. */
+  const ROLLED_BACK_ROW: Deployment = {
+    ...ROLLBACK_ROW,
+    id: 41,
+    started_at: CREATED_AT_ISO,
+  };
+
+  beforeEach(() => {
+    // Only `Date` is faked: the wall clock moves past a deployment's
+    // `started_at` while the fetch stub, Query's notify timer and Testing
+    // Library's own waits stay on real timers.
+    vi.setSystemTime(MOUNTED_AT);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /**
+   * A `GET /api/v1/deployments` handler behaving like the server: a windowed
+   * history read returns only the rows whose `started_at` falls inside
+   * `[from, to]`, so a window that ends before a row began cannot show it; the
+   * unfiltered read `DeploymentProgress` makes returns every row.
+   */
+  function serverWindow(rows: readonly Deployment[]): StubHandler {
+    return (call) => {
+      const params = new URL(call.url).searchParams;
+      const from = params.get('from');
+      const to = params.get('to');
+      if (from === null || to === null) {
+        return { body: rows };
+      }
+      const start = Date.parse(from);
+      const end = Date.parse(to);
+      return {
+        body: rows.filter((row) => {
+          const startedAt = Date.parse(row.started_at);
+          return startedAt >= start && startedAt <= end;
+        }),
+      };
+    };
+  }
+
+  it('re-anchors the window after a deploy from the form so the new row enters the history', async () => {
+    const { stub } = mountPage({
+      'GET /api/v1/hosts': () => ({ body: [HOST_A] }),
+      'GET /api/v1/hosts/:id/deployment-targets': () => ({ body: [TARGET] }),
+      'GET /api/v1/deployments': serverWindow([STARTED_ROW]),
+      'POST /api/v1/deployments': () => ({
+        body: { deployment_id: STARTED_ROW.id, status: 'running' },
+      }),
+      'POST /api/v1/stream/tickets': () => ({ body: TICKET }),
+    });
+
+    // The history opens on the 24-hour window ending at mount, which predates
+    // the row staged here, so the table starts empty.
+    expect(await within(region(HISTORY_CARD)).findByText(EMPTY_HISTORY_MESSAGE)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(historyCalls(stub)).toHaveLength(1);
+    });
+    const opened = lastHistorySearch(stub);
+    expect(opened.get('to')).toBe(new Date(MOUNTED_AT).toISOString());
+    expect(windowSpanMs(opened)).toBe(DAY_MS);
+
+    // The deploy starts a minute later: the mount-time window's `to` now
+    // predates the row the deploy creates.
+    vi.setSystemTime(CREATED_AT);
+
+    const deploy = region(DEPLOY_CARD);
+    fireEvent.change(within(deploy).getByRole('combobox', { name: 'Deploy host' }), {
+      target: { value: HOST_A.id },
+    });
+    expect(await within(deploy).findByRole('option', { name: TARGET_LABEL })).toBeInTheDocument();
+    fireEvent.change(within(deploy).getByRole('combobox', { name: 'Deployment target' }), {
+      target: { value: String(TARGET.id) },
+    });
+    fireEvent.click(within(deploy).getByRole('button', { name: DEPLOY_CARD }));
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: DEPLOY_CARD }));
+    await waitFor(() => {
+      expect(stub.callsFor('POST', '/api/v1/deployments')).toHaveLength(1);
+    });
+
+    // The page re-anchored the fixed window to the instant it created the row,
+    // so the next history read ends there, still spans 24 hours, and its `to`
+    // covers the deployment's `started_at`.
+    await waitFor(() => {
+      expect(lastHistorySearch(stub).get('to')).toBe(CREATED_AT_ISO);
+    });
+    const reanchored = lastHistorySearch(stub);
+    const to = reanchored.get('to');
+    if (to === null) {
+      throw new Error('the re-anchored request carried no to');
+    }
+    expect(Date.parse(to)).toBeGreaterThanOrEqual(Date.parse(STARTED_ROW.started_at));
+    expect(windowSpanMs(reanchored)).toBe(DAY_MS);
+    expect(reanchored.get('from')).toBe(new Date(CREATED_AT - DAY_MS).toISOString());
+    expect(reanchored.get('host_id')).toBeNull();
+    expect(reanchored.get('status')).toBeNull();
+
+    // The row the deploy created is now rendered in the History table.
+    const table = await within(region(HISTORY_CARD)).findByRole('table', { name: HISTORY_TABLE });
+    expect(await within(table).findByText('running')).toBeInTheDocument();
+    expect(within(table).getByText(SHA_NEXT.slice(0, 7))).toBeInTheDocument();
+    expect(within(table).queryByText(EMPTY_HISTORY_MESSAGE)).toBeNull();
+    expectNoResolutionParams(stub);
+  });
+
+  it('re-anchors the window after a confirmed rollback so the rollback row enters the history', async () => {
+    const { stub } = mountPage({
+      'GET /api/v1/hosts': () => ({ body: [HOST_A] }),
+      'GET /api/v1/hosts/:id/deployment-targets': () => ({ body: [TARGET] }),
+      'GET /api/v1/deployments': serverWindow([SUCCEEDED_ROW, ROLLED_BACK_ROW]),
+      'POST /api/v1/deployments/:id/rollback': () => ({
+        body: { deployment_id: ROLLED_BACK_ROW.id },
+      }),
+      'POST /api/v1/stream/tickets': () => ({ body: TICKET }),
+    });
+
+    // The window ending at mount holds the finished row but not the rollback
+    // row, whose `started_at` is still a minute away.
+    const table = await within(region(HISTORY_CARD)).findByRole('table', { name: HISTORY_TABLE });
+    fireEvent.click(await within(table).findByRole('button', { name: 'Roll back' }));
+    await waitFor(() => {
+      expect(historyCalls(stub)).toHaveLength(1);
+    });
+    expect(lastHistorySearch(stub).get('to')).toBe(new Date(MOUNTED_AT).toISOString());
+    expect(within(table).getByText('succeeded')).toBeInTheDocument();
+    expect(within(table).queryByText('Rollback')).toBeNull();
+
+    // The rollback is created a minute later, after the mount-time window's end.
+    vi.setSystemTime(CREATED_AT);
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Roll back' }));
+    await waitFor(() => {
+      expect(stub.callsFor('POST', '/api/v1/deployments/:id/rollback')).toHaveLength(1);
+    });
+
+    // The re-anchored window ends at the instant the rollback row was created
+    // and still spans the chosen 24 hours.
+    await waitFor(() => {
+      expect(lastHistorySearch(stub).get('to')).toBe(CREATED_AT_ISO);
+    });
+    const reanchored = lastHistorySearch(stub);
+    const to = reanchored.get('to');
+    if (to === null) {
+      throw new Error('the re-anchored request carried no to');
+    }
+    expect(Date.parse(to)).toBeGreaterThanOrEqual(Date.parse(ROLLED_BACK_ROW.started_at));
+    expect(windowSpanMs(reanchored)).toBe(DAY_MS);
+    expect(reanchored.get('from')).toBe(new Date(CREATED_AT - DAY_MS).toISOString());
+
+    // Both rows are in the History table: the finished deploy and the rollback
+    // the operator just started.
+    expect(await within(table).findByText('Rollback')).toBeInTheDocument();
+    expect(within(table).getByText('running')).toBeInTheDocument();
+    expect(within(table).getByText('succeeded')).toBeInTheDocument();
+    // Both rows resolve their host through the fleet list.
+    expect(within(table).getAllByText(HOST_A.name)).toHaveLength(2);
+    expectNoResolutionParams(stub);
   });
 });
 

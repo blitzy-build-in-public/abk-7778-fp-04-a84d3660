@@ -27,13 +27,24 @@
  * Styling obeys the design-layer contract (plan 0.6.5): every colour, length,
  * radius and shadow comes from `theme.ts` and no literal is written here. A
  * control paints the `control` fill — a step below the `surface` a `Card`
- * paints — and draws `borderWidth` of `colors.border`, so a field inside a
- * panel has both a distinct well and a visible edge. The global
+ * paints — and draws `borderWidth` of `colors.border` at rest, so a field
+ * inside a panel has both a distinct well and a visible edge. The global
  * `*:focus-visible` ring in `styles/tokens.css` is the one focus indicator:
  * this file never suppresses it with `outline: 'none'`. Because `controlStyle`
  * paints that palette inline, overriding the appearance a browser gives a
  * disabled control on its own, each control reads its `disabled` prop and dims
  * itself the way `Button` does.
+ *
+ * A control's border carries its state: an `aria-invalid` control draws
+ * `colors.critical` — the critical status tone, which measures 3.1:1 on the
+ * `control` fill and so clears the 3:1 non-text minimum — in place of the
+ * resting `colors.border` edge, and a hovered valid control steps one neutral
+ * shade lighter to `colors.neutral`. The critical tone outranks the hover step,
+ * because an error is a state the operator has to act on while hover only
+ * echoes the pointer; the `transition` token carries that border change.
+ * `Field` takes focus for its control when its error appears, so a failed
+ * submit puts the operator on the first control that needs correcting instead
+ * of leaving them on the submit button.
  */
 import {
   createContext,
@@ -42,12 +53,15 @@ import {
   useId,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import type {
   AriaAttributes,
   CSSProperties,
   InputHTMLAttributes,
+  MouseEvent,
+  MouseEventHandler,
   ReactElement,
   ReactNode,
   Ref,
@@ -64,6 +78,7 @@ import {
   radii,
   shadows,
   space,
+  transition,
 } from '../../theme';
 
 /** The `aria-invalid` value the React types accept; `undefined` omits the attribute. */
@@ -104,10 +119,12 @@ const requiredMarkerStyle: CSSProperties = {
 
 /**
  * Shared by all three controls: the `control` fill — one step below the
- * `surface` a `Card` paints — a `borderWidth` rule in `colors.border` and the
- * first elevation step, so a control inside a panel has both a well of its own
- * and a visible edge. The rule also replaces the browser's own inset border
- * that Chrome would otherwise paint as a 2px grey frame around every field.
+ * `surface` a `Card` paints — a `borderWidth` rule whose resting colour is
+ * `colors.border`, and the first elevation step, so a control inside a panel
+ * has both a well of its own and a visible edge. The rule also replaces the
+ * browser's own inset border that Chrome would otherwise paint as a 2px grey
+ * frame around every field. The `transition` token carries the border-colour
+ * change and nothing else.
  */
 const controlStyle: CSSProperties = {
   width: '100%',
@@ -121,7 +138,24 @@ const controlStyle: CSSProperties = {
   border: `${borderWidth} solid ${colors.border}`,
   borderRadius: radii.sm,
   boxShadow: shadows[1],
+  transition: `border-color ${transition}`,
 };
+
+/**
+ * The border colour of a control in its current state. An invalid control
+ * draws `colors.critical` — the status tone for a value the operator has to
+ * correct, which measures 3.1:1 on the `control` fill and so clears the 3:1
+ * non-text minimum — in place of the resting `colors.border` edge, and a
+ * hovered valid control steps one neutral shade lighter to `colors.neutral`.
+ * The critical tone outranks the hover step: an error is a state the operator
+ * has to act on, while hover only echoes the pointer.
+ */
+function resolveControlBorder(invalid: boolean, hovered: boolean): string {
+  if (invalid) {
+    return colors.critical;
+  }
+  return hovered ? colors.neutral : colors.border;
+}
 
 /** A textarea starts from the control box and is the one control a user may resize. */
 const textAreaStyle: CSSProperties = {
@@ -220,6 +254,10 @@ interface ControlIdClaim {
   readonly id: string;
 }
 
+/**
+ * Props of {@link Field}: one label, an optional hint and error, and the control
+ * that reads its wiring from the field.
+ */
 export interface FieldProps {
   /** Label content, rendered in a real `<label>` bound to the control's id. */
   label: ReactNode;
@@ -250,7 +288,9 @@ export interface FieldProps {
  * Wraps one control with its label, hint and error, and publishes the wiring
  * its control reads from `FieldContext`. The label is bound to the id the
  * control actually renders: the id that control registered when it carries one
- * of its own, otherwise `htmlFor`, otherwise the id generated here.
+ * of its own, otherwise `htmlFor`, otherwise the id generated here. A field
+ * whose error appears moves focus to its control, unless another control
+ * already marked invalid holds focus.
  */
 export function Field({
   label,
@@ -261,6 +301,7 @@ export function Field({
   children,
 }: FieldProps): ReactElement {
   const generatedId = useId();
+  const fieldRef = useRef<HTMLDivElement>(null);
   // One generated base id feeds the control id (unless `htmlFor` supplies it)
   // and both description ids, so two `Field`s on one screen cannot collide.
   const baseId = `fv-field-${generatedId}`;
@@ -295,6 +336,34 @@ export function Field({
     undefined;
   const invalid = errorText !== undefined;
 
+  // A failed submit must put the operator on the first control that needs
+  // correcting, so the field whose error appears takes focus for its control.
+  // The previous-invalid ref bounds the move to that transition: a field
+  // rendered with an error already in place, or re-rendered under the same
+  // error, leaves focus where the operator put it. Siblings run their layout
+  // effects in document order, so when several fields turn invalid together
+  // the first focuses its control and every later one finds an
+  // `aria-invalid="true"` control already focused and leaves it there. A form
+  // that places focus itself during submit (the rule editor, the users panel)
+  // lands on the control first and finds it already marked invalid here, so
+  // its choice stands.
+  const wasInvalid = useRef(invalid);
+  useLayoutEffect(() => {
+    const previouslyInvalid = wasInvalid.current;
+    wasInvalid.current = invalid;
+    if (!invalid || previouslyInvalid) {
+      return;
+    }
+    const active = document.activeElement;
+    if (active instanceof Element && active.closest('[aria-invalid="true"]') !== null) {
+      return;
+    }
+    const control = fieldRef.current?.querySelector('input, select, textarea');
+    if (control instanceof HTMLElement) {
+      control.focus();
+    }
+  }, [invalid]);
+
   // A registration beats `htmlFor`: `useControlWiring` gives a control's own
   // `id` precedence over the context id, so `htmlFor` only reaches the DOM as
   // the control's id when the control carries none of its own. Where a caller
@@ -313,7 +382,7 @@ export function Field({
 
   return (
     <FieldContext.Provider value={contextValue}>
-      <div style={fieldStyle}>
+      <div ref={fieldRef} style={fieldStyle}>
         <div style={labelRowStyle}>
           <label htmlFor={labelForId} style={labelStyle}>
             {label}
@@ -337,9 +406,10 @@ export function Field({
         ) : null}
         {errorText === undefined ? null : (
           // `role="alert"` makes the message a live region, so an error that
-          // appears after a failed submit is announced while focus is still on
-          // the submit control; `aria-describedby` alone only reaches assistive
-          // technology once focus lands on the control. `role="alert"` already
+          // appears after a failed submit is announced as soon as it renders,
+          // whether or not focus has reached the control yet;
+          // `aria-describedby` alone reaches assistive technology only while
+          // the control itself holds focus. `role="alert"` already
           // implies `aria-live`, so the attribute is not repeated. The id stays
           // because the control's `aria-describedby` still points at this
           // element. The hint is deliberately not a live region: it is static
@@ -416,10 +486,70 @@ function useControlWiring(own: ControlOwnProps): ControlWiring {
   };
 }
 
+/**
+ * Whether a control's `aria-invalid` marks it as a value the operator has to
+ * correct. The attribute carries the flag as the boolean `true` or its string
+ * spelling, and either one puts the control in the invalid state this file
+ * paints; an omitted attribute, `false` and the `grammar`/`spelling` hints are
+ * not that state.
+ */
+function isInvalidControl(ariaInvalid: AriaInvalid | undefined): boolean {
+  return ariaInvalid === true || ariaInvalid === 'true';
+}
+
+/** Hover state of one control, beside the pointer handlers that drive it. */
+interface ControlHover<ElementType extends HTMLElement> {
+  readonly hovered: boolean;
+  readonly onMouseEnter: MouseEventHandler<ElementType>;
+  readonly onMouseLeave: MouseEventHandler<ElementType>;
+}
+
+/**
+ * Pointer-hover state for one control. Inline styles cannot express `:hover`,
+ * so the state lives in component state and is driven by the pointer events —
+ * the approach `Button` takes. Each handler runs the caller's handler first,
+ * so a call site's own pointer logic is never overwritten.
+ *
+ * Only an `interactive` control takes the hover step: a disabled control has
+ * no action to preview, so it keeps its resting border, as a disabled `Button`
+ * keeps its resting fill. The state is gated on return as well, so a control
+ * disabled while the pointer rests on it drops the hover step at once.
+ */
+function useControlHover<ElementType extends HTMLElement>(
+  onMouseEnter: MouseEventHandler<ElementType> | undefined,
+  onMouseLeave: MouseEventHandler<ElementType> | undefined,
+  interactive: boolean,
+): ControlHover<ElementType> {
+  const [hovered, setHovered] = useState(false);
+
+  const handleMouseEnter = (event: MouseEvent<ElementType>): void => {
+    onMouseEnter?.(event);
+    if (interactive) {
+      setHovered(true);
+    }
+  };
+
+  const handleMouseLeave = (event: MouseEvent<ElementType>): void => {
+    onMouseLeave?.(event);
+    setHovered(false);
+  };
+
+  return {
+    hovered: interactive && hovered,
+    onMouseEnter: handleMouseEnter,
+    onMouseLeave: handleMouseLeave,
+  };
+}
+
 /* ============================================================================
  * TextInput
  * ========================================================================== */
 
+/**
+ * Props of {@link TextInput}: every native `<input>` attribute passes through,
+ * its label, description and invalid state come from the enclosing
+ * {@link Field}, and styling is token-only.
+ */
 export interface TextInputProps extends InputHTMLAttributes<HTMLInputElement> {
   /**
    * React 19 takes `ref` as an ordinary prop of a function component; it points
@@ -442,6 +572,8 @@ export function TextInput({
   'aria-invalid': ariaInvalid,
   required,
   disabled,
+  onMouseEnter,
+  onMouseLeave,
   ...rest
 }: TextInputProps): ReactElement {
   const wiring = useControlWiring({
@@ -450,6 +582,8 @@ export function TextInput({
     ariaInvalid,
     required,
   });
+  const invalid = isInvalidControl(wiring.ariaInvalid);
+  const hover = useControlHover(onMouseEnter, onMouseLeave, disabled !== true);
 
   return (
     <input
@@ -460,9 +594,12 @@ export function TextInput({
       aria-describedby={wiring.describedBy}
       aria-invalid={wiring.ariaInvalid}
       required={wiring.required}
+      onMouseEnter={hover.onMouseEnter}
+      onMouseLeave={hover.onMouseLeave}
       style={{
         ...controlStyle,
         ...(disabled === true ? disabledControlStyle : {}),
+        borderColor: resolveControlBorder(invalid, hover.hovered),
         ...style,
       }}
     />
@@ -473,6 +610,11 @@ export function TextInput({
  * Select
  * ========================================================================== */
 
+/**
+ * Props of {@link Select}: every native `<select>` attribute passes through,
+ * its label, description and invalid state come from the enclosing
+ * {@link Field}, and styling is token-only.
+ */
 export interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
   /** React 19 ref prop; it points at the `<select>`. */
   ref?: Ref<HTMLSelectElement>;
@@ -491,6 +633,8 @@ export function Select({
   'aria-invalid': ariaInvalid,
   required,
   disabled,
+  onMouseEnter,
+  onMouseLeave,
   ...rest
 }: SelectProps): ReactElement {
   const wiring = useControlWiring({
@@ -499,6 +643,8 @@ export function Select({
     ariaInvalid,
     required,
   });
+  const invalid = isInvalidControl(wiring.ariaInvalid);
+  const hover = useControlHover(onMouseEnter, onMouseLeave, disabled !== true);
 
   return (
     <select
@@ -509,9 +655,12 @@ export function Select({
       aria-describedby={wiring.describedBy}
       aria-invalid={wiring.ariaInvalid}
       required={wiring.required}
+      onMouseEnter={hover.onMouseEnter}
+      onMouseLeave={hover.onMouseLeave}
       style={{
         ...controlStyle,
         ...(disabled === true ? disabledControlStyle : {}),
+        borderColor: resolveControlBorder(invalid, hover.hovered),
         ...style,
       }}
     />
@@ -522,6 +671,11 @@ export function Select({
  * TextArea
  * ========================================================================== */
 
+/**
+ * Props of {@link TextArea}: every native `<textarea>` attribute passes
+ * through, its label, description and invalid state come from the enclosing
+ * {@link Field}, and styling is token-only.
+ */
 export interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   /** React 19 ref prop; it points at the `<textarea>`. */
   ref?: Ref<HTMLTextAreaElement>;
@@ -539,6 +693,8 @@ export function TextArea({
   'aria-invalid': ariaInvalid,
   required,
   disabled,
+  onMouseEnter,
+  onMouseLeave,
   ...rest
 }: TextAreaProps): ReactElement {
   const wiring = useControlWiring({
@@ -547,6 +703,8 @@ export function TextArea({
     ariaInvalid,
     required,
   });
+  const invalid = isInvalidControl(wiring.ariaInvalid);
+  const hover = useControlHover(onMouseEnter, onMouseLeave, disabled !== true);
 
   return (
     <textarea
@@ -557,9 +715,12 @@ export function TextArea({
       aria-describedby={wiring.describedBy}
       aria-invalid={wiring.ariaInvalid}
       required={wiring.required}
+      onMouseEnter={hover.onMouseEnter}
+      onMouseLeave={hover.onMouseLeave}
       style={{
         ...textAreaStyle,
         ...(disabled === true ? disabledControlStyle : {}),
+        borderColor: resolveControlBorder(invalid, hover.hovered),
         ...style,
       }}
     />

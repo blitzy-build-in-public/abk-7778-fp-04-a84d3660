@@ -863,7 +863,7 @@ export function ContainerList({
 
       {/* The pull is an operator action (plan 0.7.3): a viewer reads why the
           control is unavailable instead of a form the server would refuse. */}
-      <RoleGate required="operator">
+      <RoleGate required="operator" title="Pull image">
         <ImagePullForm hostId={hostId} disabledReason={pullReason} onPulled={handlePulled} />
       </RoleGate>
 

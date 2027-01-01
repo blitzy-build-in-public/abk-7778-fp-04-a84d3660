@@ -54,6 +54,7 @@ import { Toast } from '../../components/ui/Toast';
 import type { ToastTone } from '../../components/ui/Toast';
 import { useStream } from '../../hooks/useStream';
 import { colors, fonts, fontSizes, lineHeight, radii, space, spacePx } from '../../theme';
+import { formatDeploymentDuration } from './format';
 
 /* ============================================================================
  * Buffer, retry and layout constants
@@ -286,33 +287,6 @@ function lastNonEmptyLine(lines: readonly string[]): string | null {
 /** The 7-character short form a commit sha is shown as; the full value is the tooltip. */
 function shortSha(sha: string): string {
   return sha.slice(0, 7);
-}
-
-/**
- * The run's duration as `"1m 12s"`, or `null` while the run has no finish
- * timestamp or either timestamp is unparsable. Rounded to whole seconds,
- * clamped at zero so a clock step cannot print a negative duration.
- */
-function formatDuration(startedAt: string, finishedAt: string | null): string | null {
-  if (finishedAt === null) {
-    return null;
-  }
-  const started = Date.parse(startedAt);
-  const finished = Date.parse(finishedAt);
-  if (Number.isNaN(started) || Number.isNaN(finished)) {
-    return null;
-  }
-  const totalSeconds = Math.max(0, Math.round((finished - started) / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) {
-    return `${String(hours)}h ${String(minutes)}m`;
-  }
-  if (minutes > 0) {
-    return `${String(minutes)}m ${String(seconds)}s`;
-  }
-  return `${String(seconds)}s`;
 }
 
 /**
@@ -983,7 +957,9 @@ function DeploymentOutputStream({
 
   const badge = STATUS_BADGES[status];
   const failingStep = status === 'failed' ? lastNonEmptyLine(displayedLines) : null;
-  const duration = terminal ? formatDuration(row.started_at, row.finished_at) : null;
+  const duration = terminal
+    ? formatDeploymentDuration(row.started_at, row.finished_at)
+    : null;
 
   return (
     <>

@@ -30,6 +30,10 @@ What the suite pins, and why each pin matters:
   refused ``403`` for ``logs`` and ``containers``; an operator mints both parameterised
   surfaces; a parameter set the resource does not accept is ``422`` with the uniform
   envelope and mints nothing; the minted value never reaches a log record or a header.
+* **The mint is limited per user.** Sixty mints a minute pass for one authenticated user,
+  the sixty-first is ``429 rate_limited`` with ``Retry-After`` and adds no ticket to the
+  table, a second user's mint is answered ``201``, and the limit's bucket is its own: an
+  exhausted log-search allowance of the same user leaves the mint at full allowance.
 * **The stream socket.** A subscribe followed by a publish delivers the hub's envelope
   unchanged (``v=1``, ``type``, ``topic``, ``seq=1``, ``data``); an inbound ``ping``
   produces no frame; malformed JSON and a message ``SubscribeMessage`` refuses leave the
@@ -71,7 +75,7 @@ from fastapi.responses import JSONResponse
 import app.settings as settings_module
 from app.agent_hub import registry as hub_registry
 from app.api import deps, routes_system
-from app.api.deps import get_settings_dep
+from app.api.deps import SEARCH_LIMIT, get_settings_dep, rate_limit_key
 from app.db import session as db_session
 from app.db.session import get_session
 from app.influx import client as influx_client
@@ -80,6 +84,7 @@ from app.schemas.system import WorkerStatus
 from app.security import jwt as jwt_module
 from app.security.jwt import REFRESH_COOKIE_NAME, create_access_token, format_refresh_cookie
 from app.security.passwords import hash_password
+from app.security.ratelimit import TICKETS_PER_USER, Limiter
 from app.security.tickets import TicketResource, params_digest, reset_tickets, tickets
 from app.services import health as health_module
 from app.services import ingest, realtime
@@ -154,8 +159,9 @@ class _Scalars:
 class FakeSession:
     """The request-scoped session as the routes and their dependencies use it.
 
-    ``get`` answers the user row ``get_current_user`` loads by primary key, ``execute``
-    answers the ``(session, user)`` join ``_socket_user`` runs for a browser socket, and
+    ``get`` answers the user row ``get_current_user`` loads by primary key — carrying the id
+    the token asked for and the configured role — ``execute`` answers the ``(session, user)``
+    join ``_socket_user`` runs for a browser socket, and
     ``scalars`` answers the ``SELECT hosts.id`` lookup the stream route runs for a
     ``host:<id>`` topic the hub's known-host cache has not been told about: the ids it
     returns are ``host_ids``, which defaults to none so a lookup finds no host row unless
@@ -169,14 +175,14 @@ class FakeSession:
         row: tuple[object, object] | None = None,
         host_ids: Sequence[str] = (),
     ) -> None:
-        self.user = SimpleNamespace(id=USER_ID, role=role, is_active=True)
+        self.role = role
         self.row = row
         self.host_ids = list(host_ids)
         self.statements: list[object] = []
         self.lookups: list[object] = []
 
-    async def get(self, _entity: object, _ident: object) -> object:
-        return self.user
+    async def get(self, _entity: object, ident: object) -> object:
+        return SimpleNamespace(id=ident, role=self.role, is_active=True)
 
     async def execute(self, statement: object) -> _Result:
         self.statements.append(statement)
@@ -311,10 +317,12 @@ async def _noop_tick() -> None:
 
 
 async def _app_error_response(_request: Request, error: AppError) -> JSONResponse:
-    """Render an ``AppError`` as the uniform envelope at its status code, as ``app.main`` does."""
+    """Render an ``AppError`` as the uniform envelope, headers included, as ``app.main`` does."""
+    rendered = error.http_response()
     return JSONResponse(
-        status_code=error.status_code,
-        content=error.envelope().model_dump(mode="json"),
+        status_code=rendered.status_code,
+        content=rendered.body,
+        headers=rendered.headers,
     )
 
 
@@ -370,9 +378,9 @@ async def _request(
         return await client.request(method, path, json=payload, headers=headers)
 
 
-def _bearer(role: str = "viewer") -> dict[str, str]:
+def _bearer(role: str = "viewer", *, user_id: int = USER_ID) -> dict[str, str]:
     """Return the ``Authorization`` header carrying a live access token for ``role``."""
-    token, _expires_in = create_access_token(user_id=USER_ID, role=role)
+    token, _expires_in = create_access_token(user_id=user_id, role=role)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -902,6 +910,116 @@ async def test_the_mint_requires_a_bearer_token() -> None:
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthorized"
     assert len(tickets) == 0
+
+
+def _frozen_clock() -> float:
+    """Return one constant instant, so no bucket refills while a test runs."""
+    return 1_000.0
+
+
+async def _mint(app: FastAPI, headers: dict[str, str]) -> httpx.Response:
+    """Post one ``stream``-resource ticket request to ``app``."""
+    return await _request(
+        app,
+        "POST",
+        "/api/v1/stream/tickets",
+        payload={"resource": "stream"},
+        headers=headers,
+    )
+
+
+def test_the_openapi_operation_documents_the_ticket_mint_limit() -> None:
+    """The 429 the mint answers is in the operation, with its ``Retry-After`` header."""
+    operation = _build_app(FakeSession()).openapi()["paths"]["/api/v1/stream/tickets"]["post"]
+
+    documented = operation["responses"]["429"]
+    assert documented["headers"]["Retry-After"]["schema"] == {"type": "integer"}
+    assert "60 ticket mints per 60 seconds per user" in documented["description"]
+    assert "Retry-After" in documented["description"]
+
+
+async def test_the_sixty_first_ticket_mint_in_a_minute_is_rate_limited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sixty mints a minute pass per user; the sixty-first is ``429`` with ``Retry-After``.
+
+    The dependency's limiter is replaced with one on a pinned clock — the same seam the
+    search and terminal suites use on their own routers — so only the count decides the
+    answer. The refused call adds no ticket to the table, and the bucket is the caller's
+    own: a second user's mint is still answered ``201``.
+    """
+    monkeypatch.setattr(routes_system, "limiter", Limiter(clock=_frozen_clock))
+    app = _build_app(FakeSession())
+    allowed, window = TICKETS_PER_USER
+    assert (allowed, window) == (60, timedelta(minutes=1)), "the published ticket-mint limit"
+
+    for _ in range(allowed):
+        accepted = await _mint(app, _bearer("viewer"))
+        assert accepted.status_code == 201, accepted.text
+    assert len(tickets) == allowed
+
+    refused = await _mint(app, _bearer("viewer"))
+
+    assert refused.status_code == 429
+    assert refused.json()["error"]["code"] == "rate_limited"
+    assert 1 <= int(refused.headers["Retry-After"]) <= int(window.total_seconds())
+    assert len(tickets) == allowed, "the refused mint added a ticket"
+
+    other = await _mint(app, _bearer("viewer", user_id=OTHER_USER_ID))
+    assert other.status_code == 201, "another user's allowance is untouched"
+
+    # The role gate runs before the limiter, so a surface the caller may not open is still
+    # answered 403 on an exhausted bucket rather than being masked by the 429.
+    refused_surface = await _request(
+        app,
+        "POST",
+        "/api/v1/stream/tickets",
+        payload={"resource": "logs", "params": {"host_id": HOST_ID, "source_id": SOURCE_ID}},
+        headers=_bearer("viewer"),
+    )
+    assert refused_surface.status_code == 403
+
+
+async def test_an_exhausted_search_allowance_does_not_refuse_a_ticket_mint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ticket-mint bucket is the caller's own, not the one log search spends.
+
+    Both published limits are 60 a minute for one user, so the bucket's key is what keeps
+    them apart: sixty searches spend the search allowance and leave the mint untouched.
+    """
+    limiter = Limiter(clock=_frozen_clock)
+    monkeypatch.setattr(routes_system, "limiter", limiter)
+    search_key = rate_limit_key("user", USER_ID, *SEARCH_LIMIT)
+    for _ in range(SEARCH_LIMIT[0]):
+        limiter.check(search_key, *SEARCH_LIMIT)
+    with pytest.raises(AppError):
+        limiter.check(search_key, *SEARCH_LIMIT)
+    app = _build_app(FakeSession())
+
+    response = await _mint(app, _bearer("viewer"))
+
+    assert response.status_code == 201, response.text
+    assert len(tickets) == 1
+
+
+async def test_an_exhausted_ticket_mint_allowance_leaves_the_search_allowance_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The separation holds the other way: spent mints do not spend a search token."""
+    limiter = Limiter(clock=_frozen_clock)
+    monkeypatch.setattr(routes_system, "limiter", limiter)
+    app = _build_app(FakeSession())
+
+    for _ in range(TICKETS_PER_USER[0]):
+        assert (await _mint(app, _bearer("viewer"))).status_code == 201
+    assert (await _mint(app, _bearer("viewer"))).status_code == 429
+
+    # The search allowance is still whole: a shared bucket would have refused the first of
+    # these sixty with the limiter's ``AppError``.
+    search_key = rate_limit_key("user", USER_ID, *SEARCH_LIMIT)
+    for _ in range(SEARCH_LIMIT[0]):
+        limiter.check(search_key, *SEARCH_LIMIT)
 
 
 # --- WS /api/v1/stream, driven over the ASGI protocol ----------------------------

@@ -19,6 +19,11 @@
  *    still opens over a rendered history, so an unreachable host record never
  *    leaves the rollback control inert (AAP 0.14.1).
  *
+ * 3. The current-commit card and the history row describe one deployment with
+ *    one duration and one timestamp format: both strings come from the shared
+ *    `format.ts` helpers, so the card cannot round or re-locale a figure the row
+ *    prints differently (AAP 0.7.5).
+ *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub from
  * `test/render.tsx` and its own WebSocket registry, renders through
  * `renderWithProviders` inside a fresh query cache under a route supplying the
@@ -52,6 +57,7 @@ import type {
   StubResponse,
   WebSocketFakeRegistry,
 } from '../../test/render';
+import { formatDeploymentDuration, formatDeploymentTimestamp } from '../deployments/format';
 import { DeploymentsTab } from './DeploymentsTab';
 
 /* ============================================================================
@@ -148,6 +154,7 @@ const DEPLOYMENT: Deployment = {
  * wording.
  */
 const DEPLOY_CARD = 'Deploy';
+const CURRENT_COMMIT_CARD = 'Current commit';
 const HISTORY_CARD = 'History';
 const HISTORY_TABLE = 'Deployment history';
 const ROLLBACK_LABEL = 'Roll back';
@@ -314,5 +321,41 @@ describe('DeploymentsTab: the host-scoped confirmations', () => {
     expect(
       within(dialog).getByRole('heading', { name: `Roll back ${HOST_ID}?` }),
     ).toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * One duration and one timestamp format across the tab
+ * ========================================================================== */
+
+describe('DeploymentsTab: the current commit and its history row', () => {
+  it('prints the same duration and started timestamp in the card and the row', async () => {
+    mountTab(loadedHandlers());
+
+    const table = await within(region(HISTORY_CARD)).findByRole('table', {
+      name: HISTORY_TABLE,
+    });
+
+    // The expectations are computed by the shared formatter rather than spelled
+    // as literals, so the case asserts the two surfaces agree with each other in
+    // whatever zone it runs, not that this machine's clock offset is one value.
+    const duration = formatDeploymentDuration(DEPLOYMENT.started_at, DEPLOYMENT.finished_at);
+    const started = formatDeploymentTimestamp(DEPLOYMENT.started_at);
+    const finished = formatDeploymentTimestamp(DEPLOYMENT.finished_at);
+    if (duration === null || started === null || finished === null) {
+      throw new Error('the fixture deployment must carry parsable timestamps');
+    }
+    expect(duration).toBe('42s');
+
+    // The history row's DURATION cell and its STARTED timestamp.
+    expect(await within(table).findByText(duration)).toBeInTheDocument();
+    expect(within(table).getByText(started)).toHaveAttribute('datetime', DEPLOYMENT.started_at);
+
+    // The current-commit card's meta line carries those same strings, not a
+    // second rounding or a second locale for the same record.
+    const meta = await within(region(CURRENT_COMMIT_CARD)).findByText(/^Deploy started /);
+    expect(meta).toHaveTextContent(`started ${started}`);
+    expect(meta).toHaveTextContent(`finished ${finished}`);
+    expect(meta).toHaveTextContent(`duration ${duration}`);
   });
 });

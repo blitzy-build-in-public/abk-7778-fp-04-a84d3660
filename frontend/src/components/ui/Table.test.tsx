@@ -19,6 +19,10 @@
  *   while the pointer is over it and transitions that fill over the `transition`
  *   token, and leaves activation to an interactive descendant inside a cell;
  *   without it a row is inert and keeps its alternating fill on hover.
+ * - Supplying `selectedRowKey` makes the table selection-aware: the matching
+ *   row carries `aria-selected="true"` and the `color-mix()` selection fill,
+ *   which outranks the hover fill, and every other row carries
+ *   `aria-selected="false"`; without it no row emits `aria-selected`.
  * - `caption` names the table, and `align` and `width` reach the cells as the
  *   caller wrote them.
  * - The table owns the horizontal scroll region a table wider than its screen
@@ -209,6 +213,23 @@ function rgbOf(hex: string): string {
   return `rgb(${red}, ${green}, ${blue})`;
 }
 
+/** Share of `--fv-color-primary` in a selected row's fill (plan 0.6.3). */
+const SELECTED_ROW_PRIMARY_PERCENT = 22;
+
+/** The remaining share, which the selected row's fill takes from `surface`. */
+const SELECTED_ROW_SURFACE_PERCENT = 100 - SELECTED_ROW_PRIMARY_PERCENT;
+
+/**
+ * A selected row's fill as jsdom's CSSOM stores it: the component writes
+ * `color-mix()` over the hex tokens and jsdom serialises each token to `rgb()`,
+ * spelling out the complementary percentage the component leaves implicit.
+ */
+function selectedRowFill(): string {
+  const primary = `${rgbOf(colors.primary)} ${SELECTED_ROW_PRIMARY_PERCENT}%`;
+  const surface = `${rgbOf(colors.surface)} ${SELECTED_ROW_SURFACE_PERCENT}%`;
+  return `color-mix(in srgb, ${primary}, ${surface})`;
+}
+
 /* ============================================================================
  * Render helpers and harnesses
  * ========================================================================== */
@@ -228,6 +249,23 @@ function renderTable(rows: readonly Row[], options: PlainTableOptions = {}): HTM
       rowKey={rowKeyOf}
       empty={options.empty}
       loading={options.loading}
+    />,
+  );
+  return container;
+}
+
+/**
+ * Renders an interactive table made selection-aware with `selectedRowKey`, and
+ * returns its container.
+ */
+function renderSelectableTable(selectedRowKey: string | null): HTMLElement {
+  const { container } = renderWithProviders(
+    <Table
+      columns={COLUMNS}
+      rows={[...ROWS]}
+      rowKey={rowKeyOf}
+      onRowClick={() => undefined}
+      selectedRowKey={selectedRowKey}
     />,
   );
   return container;
@@ -778,6 +816,57 @@ describe('Table', () => {
         expect(header.style.top).toBe('');
         expect(header.style.zIndex).toBe('');
       }
+    });
+  });
+
+  describe('selectedRowKey', () => {
+    it('marks the matching row selected with the selection fill and keeps it on hover', () => {
+      const container = renderSelectableTable(ROW_B.id);
+      const firstRow = rowOf(container, ROW_A.id);
+      const selectedRow = rowOf(container, ROW_B.id);
+      const thirdRow = rowOf(container, ROW_C.id);
+
+      // The row whose key matches is the selected one; the others say they are
+      // not, so assistive technology reads the same state the fill paints.
+      expect(selectedRow).toHaveAttribute('aria-selected', 'true');
+      expect(firstRow).toHaveAttribute('aria-selected', 'false');
+      expect(thirdRow).toHaveAttribute('aria-selected', 'false');
+      expect(selectedRow.style.backgroundColor).toBe(selectedRowFill());
+      // The non-selected rows keep their alternating bands: index 0 and index 2
+      // sit on `surface`, index 1 on `bg`.
+      expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.surface));
+      expect(thirdRow.style.backgroundColor).toBe(rgbOf(colors.surface));
+
+      // Hovering the selected row keeps the selection fill rather than swapping
+      // to the hover fill, so it never reads as deselected.
+      fireEvent.mouseEnter(selectedRow);
+      expect(selectedRow.style.backgroundColor).toBe(selectedRowFill());
+      fireEvent.mouseLeave(selectedRow);
+      expect(selectedRow.style.backgroundColor).toBe(selectedRowFill());
+
+      // A non-selected interactive row still takes the hover fill.
+      fireEvent.mouseEnter(firstRow);
+      expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.control));
+      expect(selectedRow.style.backgroundColor).toBe(selectedRowFill());
+    });
+
+    it('emits no aria-selected when the prop is undefined and false on every row when null', () => {
+      const plain = renderInteractiveTable(ROWS).container;
+      for (const row of dataRows(plain)) {
+        expect(row).not.toHaveAttribute('aria-selected');
+      }
+
+      // `null` is selection-aware with nothing selected: every row says so, and
+      // no row paints the selection fill.
+      const selectable = renderSelectableTable(null);
+      const rows = dataRows(selectable);
+      expect(rows).toHaveLength(ROWS.length);
+      for (const row of rows) {
+        expect(row).toHaveAttribute('aria-selected', 'false');
+        expect(row.style.backgroundColor).not.toBe(selectedRowFill());
+      }
+      const firstRow = rowOf(selectable, ROW_A.id);
+      expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.surface));
     });
   });
 });

@@ -13,6 +13,20 @@
  * asserts the error state survives the whole request, with no loading table and
  * no loading marker on screen, then recovers to the rows when the poll answers.
  *
+ * The Unit / process cell names the process the API reports for a service on a
+ * systemd-less host (`service.process`, AAP 0.10.2 row 5): redis shows
+ * `redis-server` rather than its display name, and a service the host resolved
+ * no process for falls back to `display_name`.
+ *
+ * The Last check timestamp is held to one line in the wide layout (vis-F16,
+ * vis-F63) and the table drops to its compact three-column set below the
+ * measured region width, carrying the unit/process and listening ports in the
+ * Service cell so the health badge stays visible at 375 (vis-F86).
+ *
+ * Selecting a row (vis-F15) marks it `aria-selected="true"` with the selection
+ * fill, marks the other rows `aria-selected="false"`, keeps the caption suffix
+ * and mounts that service's health history, on a pointer click and on Enter.
+ *
  * The probe sits behind `<RoleGate required="operator">` and posts to
  * `POST /api/v1/hosts/{id}/probe` with no body. The cases below assert that an
  * operator's press issues exactly one such request, that its per-check answer
@@ -42,6 +56,7 @@ import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
 import { createFetchStub, renderWithProviders } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
+import { colors } from '../../theme';
 import { ServicesTab } from './ServicesTab';
 
 /* ============================================================================
@@ -91,6 +106,8 @@ function serviceRow(
   signature: string,
   displayName: string,
   status: ServiceWithStatus['status'],
+  process: string | null,
+  ports: readonly number[] = [80],
 ): ServiceWithStatus {
   return {
     service: {
@@ -99,10 +116,13 @@ function serviceRow(
       display_name: displayName,
       // Every simulated host reports no systemd unit (AAP 0.4.3, 0.10.1).
       unit: null,
+      // The process discovery resolved for the service, or null when the host
+      // named none (AAP 0.10.2 row 5).
+      process,
       first_seen_at: '2026-05-04T09:00:00.000Z',
       last_seen_at: '2026-05-04T10:15:00.000Z',
       status,
-      ports: [80],
+      ports: [...ports],
     },
     status,
     last_check: '2026-05-04T10:15:00.000Z',
@@ -110,8 +130,11 @@ function serviceRow(
 }
 
 /** The two services the held poll answers with. */
-const SERVICE_NGINX = serviceRow(1, 'nginx', 'nginx', 'ok');
-const SERVICE_REDIS = serviceRow(2, 'redis', 'redis', 'degraded');
+const SERVICE_NGINX = serviceRow(1, 'nginx', 'nginx', 'ok', 'nginx');
+const SERVICE_REDIS = serviceRow(2, 'redis', 'redis', 'degraded', 'redis-server');
+
+/** A service whose host named neither a unit nor a process and that listens on no port. */
+const SERVICE_NO_PORTS = serviceRow(3, 'postgres', 'PostgreSQL', 'ok', null, []);
 
 /**
  * The addresses the fixture sessions sign in with, assembled at run time so no
@@ -251,6 +274,45 @@ function mountTab(
   return stub;
 }
 
+/**
+ * Replaces the harness's `ResizeObserver` with one the case drives itself, and
+ * returns the trigger that reports `width` to every observer the component
+ * constructed. The harness reports the fixed 1024 px box, which keeps the wide
+ * layout; a case that wants the compact layout fires a narrow width here after
+ * the table has rendered.
+ */
+function stubResizedWidth(width: number): () => void {
+  const callbacks: ResizeObserverCallback[] = [];
+
+  class ControlledResizeObserver implements ResizeObserver {
+    constructor(callback: ResizeObserverCallback) {
+      callbacks.push(callback);
+    }
+
+    observe(): void {
+      // The case fires the notification itself, inside its own `act`.
+    }
+
+    unobserve(): void {
+      // Nothing to release.
+    }
+
+    disconnect(): void {
+      // Nothing to release.
+    }
+  }
+
+  vi.stubGlobal('ResizeObserver', ControlledResizeObserver);
+  return () => {
+    const entry = { contentRect: { width } } as unknown as ResizeObserverEntry;
+    act(() => {
+      for (const callback of callbacks) {
+        callback([entry], {} as ResizeObserver);
+      }
+    });
+  };
+}
+
 /** Waits for the role gate to resolve and clicks "Run probe". */
 async function clickRunProbe(): Promise<void> {
   await waitUntil(() => {
@@ -344,6 +406,237 @@ describe('ServicesTab: a failed read stays on screen while its poll is in flight
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByText(SERVICES_FAILURE)).toBeNull();
     expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+  });
+});
+
+/* ============================================================================
+ * The Unit / process cell (AAP 0.10.2 row 5)
+ * ========================================================================== */
+
+/** The second line of a systemd-less Unit / process cell. */
+const NO_SYSTEMD_UNIT_LABEL = 'no systemd unit';
+
+/** The services table: the tab's first table, ahead of the health history card. */
+function servicesTable(): HTMLElement {
+  const table = screen.getAllByRole('table')[0];
+  if (table === undefined) {
+    throw new Error('the tab rendered no services table');
+  }
+  return table;
+}
+
+/** One body row of the services table, by its position below the header row. */
+function serviceRowAt(index: number): HTMLElement {
+  const row = within(servicesTable()).getAllByRole('row')[index + 1];
+  if (row === undefined) {
+    throw new Error(`the services table rendered no row ${index}`);
+  }
+  return row;
+}
+
+/**
+ * A `theme.ts` hex token as jsdom's CSSOM serialises it in `element.style`, so
+ * the selection-fill assertion compares the token the row painted rather than a
+ * second colour literal.
+ */
+function rgbOf(hex: string): string {
+  const value = hex.replace('#', '');
+  const red = Number.parseInt(value.slice(0, 2), 16);
+  const green = Number.parseInt(value.slice(2, 4), 16);
+  const blue = Number.parseInt(value.slice(4, 6), 16);
+  return `rgb(${red}, ${green}, ${blue})`;
+}
+
+/** Share of `--fv-color-primary` in a selected row's fill (plan 0.6.3). */
+const SELECTED_ROW_PRIMARY_PERCENT = 22;
+
+/** The remaining share, which the selection fill takes from `surface`. */
+const SELECTED_ROW_SURFACE_PERCENT = 100 - SELECTED_ROW_PRIMARY_PERCENT;
+
+/**
+ * A selected row's fill as jsdom's CSSOM stores it: `Table` writes
+ * `color-mix()` over the hex tokens and jsdom serialises each token to `rgb()`,
+ * spelling out the complementary percentage the component leaves implicit.
+ */
+function selectedRowFill(): string {
+  const primary = `${rgbOf(colors.primary)} ${SELECTED_ROW_PRIMARY_PERCENT}%`;
+  const surface = `${rgbOf(colors.surface)} ${SELECTED_ROW_SURFACE_PERCENT}%`;
+  return `color-mix(in srgb, ${primary}, ${surface})`;
+}
+
+/** The Unit / process cell of a services row: its second column. */
+function unitProcessCellOf(row: HTMLElement): HTMLElement {
+  const cell = row.querySelectorAll('td')[1];
+  if (cell === undefined) {
+    throw new Error('the services row rendered no Unit / process cell');
+  }
+  return cell;
+}
+
+describe('ServicesTab: the Unit / process cell names the reported process', () => {
+  it('renders the process the API reports rather than the display name', async () => {
+    mountTab(() => ({ body: [SERVICE_NGINX, SERVICE_REDIS] }));
+
+    await waitUntil(() => {
+      expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(3);
+    });
+
+    // redis: display name `redis`, process `redis-server` — the cell names the
+    // process, which is the value §0.10.2 row 5 lists.
+    const redisCell = unitProcessCellOf(serviceRowAt(1));
+    expect(within(redisCell).getByText('redis-server')).toBeInTheDocument();
+    expect(within(redisCell).queryByText('redis')).toBeNull();
+    expect(redisCell).toHaveTextContent(NO_SYSTEMD_UNIT_LABEL);
+
+    // nginx: the two coincide, so the cell reads the same either way.
+    const nginxCell = unitProcessCellOf(serviceRowAt(0));
+    expect(within(nginxCell).getByText('nginx')).toBeInTheDocument();
+    expect(nginxCell).toHaveTextContent(NO_SYSTEMD_UNIT_LABEL);
+  });
+
+  it('falls back to the display name when the host reported no process', async () => {
+    const SERVICE_POSTGRES = serviceRow(3, 'postgres', 'PostgreSQL', 'ok', null);
+    mountTab(() => ({ body: [SERVICE_POSTGRES] }));
+
+    await waitUntil(() => {
+      expect(within(screen.getByRole('table')).getByText(NO_SYSTEMD_UNIT_LABEL)).toBeInTheDocument();
+    });
+
+    const cell = unitProcessCellOf(serviceRowAt(0));
+    expect(within(cell).getByText('PostgreSQL')).toBeInTheDocument();
+    expect(cell).toHaveTextContent(NO_SYSTEMD_UNIT_LABEL);
+  });
+});
+
+/* ============================================================================
+ * The Last check timestamp (vis-F16, vis-F63)
+ * ========================================================================== */
+
+/** The `<time>` a services row's Last check cell renders. */
+function lastCheckTimeOf(row: HTMLElement): HTMLTimeElement {
+  const time = row.querySelector('time');
+  if (time === null) {
+    throw new Error('the services row rendered no Last check timestamp');
+  }
+  return time;
+}
+
+describe('ServicesTab: the Last check timestamp', () => {
+  it('holds the timestamp on a single line in the wide layout', async () => {
+    mountTab(() => ({ body: [SERVICE_NGINX, SERVICE_REDIS] }));
+
+    await waitUntil(() => {
+      expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(3);
+    });
+
+    // The wide column has room for the whole `14:02:11 · 12 s ago` string, so
+    // the timestamp is held to one line instead of wrapping to two or three.
+    expect(lastCheckTimeOf(serviceRowAt(0)).style.whiteSpace).toBe('nowrap');
+    expect(lastCheckTimeOf(serviceRowAt(1)).style.whiteSpace).toBe('nowrap');
+  });
+});
+
+describe('ServicesTab: the compact layout in a narrow region (vis-F86)', () => {
+  it('drops to three columns and carries the process and ports in the Service cell', async () => {
+    const REPORT_WIDTH_PX = 279;
+    const fireNarrow = stubResizedWidth(REPORT_WIDTH_PX);
+    mountTab(() => ({ body: [SERVICE_NGINX, SERVICE_REDIS, SERVICE_NO_PORTS] }));
+
+    await waitUntil(() => {
+      expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(4);
+    });
+
+    fireNarrow();
+
+    await waitUntil(() => {
+      expect(within(screen.getByRole('table')).getAllByRole('columnheader')).toHaveLength(3);
+    });
+
+    const table = screen.getByRole('table');
+    expect(within(table).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
+      'Service',
+      'Health',
+      'Last check',
+    ]);
+
+    // The audit and port values the wide Unit / process and Ports columns show
+    // move into the Service cell's third line, so no value is lost at 375.
+    const nginxRow = serviceRowAt(0);
+    expect(within(nginxRow).getByText('nginx · ports 80')).toBeInTheDocument();
+    const redisRow = serviceRowAt(1);
+    expect(within(redisRow).getByText('redis-server · ports 80')).toBeInTheDocument();
+    const noPortsRow = serviceRowAt(2);
+    expect(within(noPortsRow).getByText('PostgreSQL · no listening ports')).toBeInTheDocument();
+
+    // The health badge stays on screen and the timestamp is free to wrap inside
+    // its narrow column instead of widening the table past its region.
+    expect(within(redisRow).getByText('degraded')).toBeInTheDocument();
+    expect(lastCheckTimeOf(redisRow).style.whiteSpace).toBe('');
+  });
+
+  it('keeps the wide five-column layout while the region is wide', async () => {
+    mountTab(() => ({ body: [SERVICE_NGINX, SERVICE_REDIS] }));
+
+    await waitUntil(() => {
+      expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(3);
+    });
+
+    // The harness reports 1024 px, above the compact threshold.
+    expect(within(screen.getByRole('table')).getAllByRole('columnheader')).toHaveLength(5);
+  });
+});
+
+/* ============================================================================
+ * Row selection (vis-F15)
+ * ========================================================================== */
+
+/** Health-history answer the selection cases need once the card mounts. */
+const EMPTY_HEALTH_EVENTS = { events: [] };
+
+describe('ServicesTab: selecting a row', () => {
+  it('marks the clicked row selected, paints it and keeps the caption and history', async () => {
+    mountTab(() => ({ body: [SERVICE_NGINX, SERVICE_REDIS] }), {
+      handlers: { 'GET /api/v1/services/:id/health': () => ({ body: EMPTY_HEALTH_EVENTS }) },
+    });
+
+    await waitUntil(() => {
+      expect(within(servicesTable()).getAllByRole('row')).toHaveLength(3);
+    });
+
+    // Nothing is selected yet: the table is selection-aware and every row says
+    // it is not the selected one.
+    expect(serviceRowAt(0)).toHaveAttribute('aria-selected', 'false');
+    expect(serviceRowAt(1)).toHaveAttribute('aria-selected', 'false');
+
+    fireEvent.click(serviceRowAt(1));
+
+    await waitUntil(() => {
+      expect(serviceRowAt(1)).toHaveAttribute('aria-selected', 'true');
+    });
+    expect(serviceRowAt(0)).toHaveAttribute('aria-selected', 'false');
+    expect(serviceRowAt(1).style.backgroundColor).toBe(selectedRowFill());
+    // The selection is still named in the caption suffix, and the selected
+    // service's health history mounts beneath the table.
+    expect(servicesTable()).toHaveAccessibleName('Discovered services — redis selected');
+    expect(screen.getByRole('table', { name: 'Health history for redis' })).toBeInTheDocument();
+  });
+
+  it('selects the focused row on Enter', async () => {
+    mountTab(() => ({ body: [SERVICE_NGINX, SERVICE_REDIS] }), {
+      handlers: { 'GET /api/v1/services/:id/health': () => ({ body: EMPTY_HEALTH_EVENTS }) },
+    });
+
+    await waitUntil(() => {
+      expect(within(servicesTable()).getAllByRole('row')).toHaveLength(3);
+    });
+
+    fireEvent.keyDown(serviceRowAt(0), { key: 'Enter' });
+
+    await waitUntil(() => {
+      expect(serviceRowAt(0)).toHaveAttribute('aria-selected', 'true');
+    });
+    expect(serviceRowAt(1)).toHaveAttribute('aria-selected', 'false');
+    expect(serviceRowAt(0).style.backgroundColor).toBe(selectedRowFill());
   });
 });
 

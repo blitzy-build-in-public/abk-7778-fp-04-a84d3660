@@ -201,6 +201,13 @@ type Config struct {
 	// when the file is loaded and are the only authority a config.sync push
 	// draws on; see ApplyManaged.
 	anchors []string
+	// deploymentAnchors are the deployable paths the local YAML file granted:
+	// every local deployment target's repo_path and its non-empty compose_file.
+	// They are recorded once, beside the log roots, so a config.sync push may
+	// narrow the targets the host deploys but never widen them — a pushed
+	// repo_path or compose_file outside these is refused before git or docker
+	// compose runs against it (AAP §0.4.3).
+	deploymentAnchors []string
 }
 
 // LogSource is one log file the agent may follow. It carries JSON tags because
@@ -312,6 +319,38 @@ type SyncPayload struct {
 	DeploymentTargets []DeploymentTarget `json:"deployment_targets"`
 	// ServiceChecks replaces the configured service checks wholesale.
 	ServiceChecks []ServiceCheck `json:"service_checks"`
+}
+
+// The three managed lists a config.sync push carries, named the way the push
+// names them. A Rejection names one of these so the control plane can attribute
+// a refusal to the list it came from.
+const (
+	// ListLogSources is the pushed log_sources list.
+	ListLogSources = "log_sources"
+	// ListDeploymentTargets is the pushed deployment_targets list.
+	ListDeploymentTargets = "deployment_targets"
+	// ListServiceChecks is the pushed service_checks list.
+	ListServiceChecks = "service_checks"
+)
+
+// Rejection names one entry of a config.sync push the agent refused, so the
+// control plane can show which stored configuration the host did not accept
+// instead of treating a refused push as one it has not read yet (AAP §0.14.1).
+// The agent admits the entries around it: one refused path never wedges the
+// rest of a push.
+type Rejection struct {
+	// List is the pushed list the refused entry came from: one of
+	// ListLogSources, ListDeploymentTargets or ListServiceChecks.
+	List string `json:"list"`
+	// Index is the entry's position in the pushed list, counting from zero.
+	Index int `json:"index"`
+	// ID is the entry's own id as the push named it, empty when the push left
+	// it empty.
+	ID string `json:"id"`
+	// Reason is the agent's own refusal message, without the ErrInvalidConfig
+	// sentinel prefix, for example: `log_sources[2].path "/etc/passwd" is
+	// outside the locally granted roots [/var/log/fleetview]`.
+	Reason string `json:"reason"`
 }
 
 // rawConfig mirrors Config for decoding, with the fields whose interval and
@@ -492,15 +531,18 @@ func applyDefaults(c *Config) {
 	}
 }
 
-// trustAnchors records the log roots the local YAML file granted. A config.sync
-// push may narrow what this host reads but never widen it, so the anchors are
-// captured once and never recomputed: recomputing them on a merged config would
-// adopt the pushed roots as the host's own authority.
+// trustAnchors records what the local YAML file granted: the log roots of its
+// log sources and the deployable paths of its deployment targets. A config.sync
+// push may narrow what this host reads and deploys but never widen it, so both
+// anchor sets are captured once and never recomputed: recomputing them on a
+// merged config would adopt the pushed paths as the host's own authority.
 func (c *Config) trustAnchors() {
-	if c.anchors != nil {
-		return
+	if c.anchors == nil {
+		c.anchors = anchorsFrom(c.LogSources)
 	}
-	c.anchors = anchorsFrom(c.LogSources)
+	if c.deploymentAnchors == nil {
+		c.deploymentAnchors = deploymentAnchorsFrom(c.DeploymentTargets)
+	}
 }
 
 // anchorsFrom collects the roots granted by a set of log sources. The result
@@ -511,6 +553,23 @@ func anchorsFrom(sources []LogSource) []string {
 	anchors := make([]string, 0, len(sources))
 	for _, s := range sources {
 		anchors = append(anchors, s.AllowedRoots...)
+	}
+	return anchors
+}
+
+// deploymentAnchorsFrom collects the deployable paths granted by a set of
+// deployment targets: each target's repository path and, when it names one, its
+// compose file. The result is non-nil even when no target was granted, for the
+// same reason anchorsFrom's is: a host that configured no deployment target
+// grants no deployable path and must refuse every pushed target rather than
+// fall back to anchoring a push against itself.
+func deploymentAnchorsFrom(targets []DeploymentTarget) []string {
+	anchors := make([]string, 0, len(targets)*2)
+	for _, t := range targets {
+		anchors = append(anchors, t.RepoPath)
+		if t.ComposeFile != "" {
+			anchors = append(anchors, t.ComposeFile)
+		}
 	}
 	return anchors
 }
@@ -622,18 +681,29 @@ func validateLogSources(sources []LogSource) error {
 	}
 	seen := make(map[string]int, len(sources))
 	for i, s := range sources {
-		if s.ID == "" {
-			return invalidf("log_sources[%d].id must not be empty", i)
-		}
-		if first, dup := seen[s.ID]; dup {
-			return invalidf("log_sources[%d].id %q is already used by log_sources[%d]", i, s.ID, first)
-		}
-		seen[s.ID] = i
-		if err := validateLogSourcePaths(i, s); err != nil {
+		if err := validateLogSourceEntry(i, s, seen); err != nil {
 			return err
 		}
+		seen[s.ID] = i
 	}
 	return nil
+}
+
+// validateLogSourceEntry applies the per-entry rules to one log source: its
+// identity, non-empty and unique among the entries already accepted, and its
+// path against its own allowed_roots. A config.sync push runs the same rules
+// entry by entry through admitLogSources, so a stored list and a pushed list
+// are judged alike; only the anchor rule is added on the push path. The caller
+// records the accepted id in seen, so an entry that fails here never claims its
+// id against a later one.
+func validateLogSourceEntry(i int, s LogSource, seen map[string]int) error {
+	if s.ID == "" {
+		return invalidf("log_sources[%d].id must not be empty", i)
+	}
+	if first, dup := seen[s.ID]; dup {
+		return invalidf("log_sources[%d].id %q is already used by log_sources[%d]", i, s.ID, first)
+	}
+	return validateLogSourcePaths(i, s)
 }
 
 // validateLogSourcePaths checks one log source's path against its own roots.
@@ -723,37 +793,49 @@ func ResolveLogPath(path string, allowedRoots []string) (string, error) {
 func validateDeploymentTargets(targets []DeploymentTarget) error {
 	seen := make(map[string]int, len(targets))
 	for i, t := range targets {
-		if t.ID == "" {
-			return invalidf("deployment_targets[%d].id must not be empty", i)
-		}
-		if first, dup := seen[t.ID]; dup {
-			return invalidf("deployment_targets[%d].id %q is already used by deployment_targets[%d]", i, t.ID, first)
+		if err := validateDeploymentTargetEntry(i, t, seen); err != nil {
+			return err
 		}
 		seen[t.ID] = i
-		if !filepath.IsAbs(t.RepoPath) {
-			return invalidf("deployment_targets[%d].repo_path %q must be an absolute path", i, t.RepoPath)
+	}
+	return nil
+}
+
+// validateDeploymentTargetEntry applies the per-entry rules to one deployment
+// target: its identity, the absolute repository path, the remote, branch,
+// restart kind and name, and the compose file a compose target requires. A
+// config.sync push runs the same rules entry by entry through
+// admitDeploymentTargets, which adds the anchor rule on top.
+func validateDeploymentTargetEntry(i int, t DeploymentTarget, seen map[string]int) error {
+	if t.ID == "" {
+		return invalidf("deployment_targets[%d].id must not be empty", i)
+	}
+	if first, dup := seen[t.ID]; dup {
+		return invalidf("deployment_targets[%d].id %q is already used by deployment_targets[%d]", i, t.ID, first)
+	}
+	if !filepath.IsAbs(t.RepoPath) {
+		return invalidf("deployment_targets[%d].repo_path %q must be an absolute path", i, t.RepoPath)
+	}
+	if t.Remote == "" {
+		return invalidf("deployment_targets[%d].remote must not be empty", i)
+	}
+	if t.Branch == "" {
+		return invalidf("deployment_targets[%d].branch must not be empty", i)
+	}
+	switch t.ServiceKind {
+	case "systemd", "compose":
+	default:
+		return invalidf("deployment_targets[%d].service_kind %q must be %q or %q", i, t.ServiceKind, "systemd", "compose")
+	}
+	if t.ServiceName == "" {
+		return invalidf("deployment_targets[%d].service_name must not be empty", i)
+	}
+	if t.ServiceKind == "compose" {
+		if t.ComposeFile == "" {
+			return invalidf("deployment_targets[%d].compose_file must not be empty for a compose target", i)
 		}
-		if t.Remote == "" {
-			return invalidf("deployment_targets[%d].remote must not be empty", i)
-		}
-		if t.Branch == "" {
-			return invalidf("deployment_targets[%d].branch must not be empty", i)
-		}
-		switch t.ServiceKind {
-		case "systemd", "compose":
-		default:
-			return invalidf("deployment_targets[%d].service_kind %q must be %q or %q", i, t.ServiceKind, "systemd", "compose")
-		}
-		if t.ServiceName == "" {
-			return invalidf("deployment_targets[%d].service_name must not be empty", i)
-		}
-		if t.ServiceKind == "compose" {
-			if t.ComposeFile == "" {
-				return invalidf("deployment_targets[%d].compose_file must not be empty for a compose target", i)
-			}
-			if !filepath.IsAbs(t.ComposeFile) {
-				return invalidf("deployment_targets[%d].compose_file %q must be an absolute path", i, t.ComposeFile)
-			}
+		if !filepath.IsAbs(t.ComposeFile) {
+			return invalidf("deployment_targets[%d].compose_file %q must be an absolute path", i, t.ComposeFile)
 		}
 	}
 	return nil
@@ -770,34 +852,52 @@ func validateServiceChecks(checks []ServiceCheck) error {
 	}
 	seen := make(map[string]int, len(checks))
 	for i, s := range checks {
-		key := s.ID
-		if key == "" {
-			key = s.Name
+		if err := validateServiceCheckEntry(i, s, seen); err != nil {
+			return err
 		}
-		if key == "" {
-			return invalidf("service_checks[%d].id must not be empty", i)
-		}
-		if first, dup := seen[key]; dup {
-			return invalidf("service_checks[%d].id %q is already used by service_checks[%d]", i, key, first)
-		}
-		seen[key] = i
-		switch s.Kind {
-		case "tcp", "http", "process":
-		default:
-			return invalidf("service_checks[%d].kind %q must be one of %q, %q or %q", i, s.Kind, "tcp", "http", "process")
-		}
-		if s.Target == "" {
-			return invalidf("service_checks[%d].target must not be empty", i)
-		}
-		if s.Kind == "tcp" && (s.Port < 1 || s.Port > 65535) {
-			return invalidf("service_checks[%d].port %d must be between 1 and 65535 for a tcp check", i, s.Port)
-		}
-		if s.Port < 0 || s.Port > 65535 {
-			return invalidf("service_checks[%d].port %d must be between 0 and 65535", i, s.Port)
-		}
-		if s.IntervalSeconds < 0 || s.IntervalSeconds > 3600 {
-			return invalidf("service_checks[%d].interval_seconds %d must be between 0 and 3600", i, s.IntervalSeconds)
-		}
+		seen[serviceCheckKey(s)] = i
+	}
+	return nil
+}
+
+// serviceCheckKey is the identity a check is known by: its id, falling back to
+// its name, so either one alone is enough and the pair must still be unique
+// across the list.
+func serviceCheckKey(s ServiceCheck) string {
+	if s.ID != "" {
+		return s.ID
+	}
+	return s.Name
+}
+
+// validateServiceCheckEntry applies the per-entry rules to one health check:
+// its identity, the kind vocabulary, a non-empty target, the port rules the
+// kind implies and the interval bound. A config.sync push runs the same rules
+// entry by entry through admitServiceChecks.
+func validateServiceCheckEntry(i int, s ServiceCheck, seen map[string]int) error {
+	key := serviceCheckKey(s)
+	if key == "" {
+		return invalidf("service_checks[%d].id must not be empty", i)
+	}
+	if first, dup := seen[key]; dup {
+		return invalidf("service_checks[%d].id %q is already used by service_checks[%d]", i, key, first)
+	}
+	switch s.Kind {
+	case "tcp", "http", "process":
+	default:
+		return invalidf("service_checks[%d].kind %q must be one of %q, %q or %q", i, s.Kind, "tcp", "http", "process")
+	}
+	if s.Target == "" {
+		return invalidf("service_checks[%d].target must not be empty", i)
+	}
+	if s.Kind == "tcp" && (s.Port < 1 || s.Port > 65535) {
+		return invalidf("service_checks[%d].port %d must be between 1 and 65535 for a tcp check", i, s.Port)
+	}
+	if s.Port < 0 || s.Port > 65535 {
+		return invalidf("service_checks[%d].port %d must be between 0 and 65535", i, s.Port)
+	}
+	if s.IntervalSeconds < 0 || s.IntervalSeconds > 3600 {
+		return invalidf("service_checks[%d].interval_seconds %d must be between 0 and 3600", i, s.IntervalSeconds)
 	}
 	return nil
 }
@@ -913,60 +1013,94 @@ func LoadEffective(stateDir string) (SyncPayload, error) {
 	return p, nil
 }
 
-// ApplyManaged validates the managed subset a config.sync frame carries against
-// the trust anchors this configuration was loaded with and returns a new
-// *Config that carries it. The receiver is never modified: the report loop and
-// the collectors keep using the configuration they hold until the caller adopts
-// the returned one. Nothing is persisted here — ApplySync persists.
-func (c *Config) ApplyManaged(p SyncPayload) (*Config, error) {
+// ApplyManaged admits the managed subset a config.sync frame carries against the
+// trust anchors this configuration was loaded with and returns a new *Config
+// carrying the entries it admitted, together with a Rejection for every entry it
+// refused. Every pushed path — a log source's path and allowed_roots, a
+// deployment target's repo_path and compose_file — must sit inside a path the
+// local YAML file granted, and every entry must satisfy the same per-entry rules
+// Validate applies to a stored list; a push may narrow what this host reads and
+// deploys but never widen it, so a compromised control plane cannot turn the
+// agent into a file reader for arbitrary paths or run git against an arbitrary
+// checkout (AAP §0.4.3).
+//
+// Admission is per entry: a refused entry is left out of the admitted list and
+// reported, and the entries around it still apply, so one un-appliable source
+// never wedges every later configuration change for the host. Rejections are
+// returned in pushed order within each list. An error is returned only for a nil
+// receiver, an unforeseen Validate failure on the admitted result, or the decode
+// step of ApplySync — a push whose entries are all refused is not an error, and
+// its admitted lists are empty, because a push replaces all three lists
+// wholesale.
+//
+// The receiver is never modified: the report loop and the collectors keep using
+// the configuration they hold until the caller adopts the returned one. Nothing
+// is persisted here — ApplySync persists.
+func (c *Config) ApplyManaged(p SyncPayload) (*Config, []Rejection, error) {
 	if c == nil {
-		return nil, invalidf("config must not be nil")
+		return nil, nil, invalidf("config must not be nil")
 	}
 	// A receiver that was never validated still grants exactly what its own
-	// local log sources declare; a push is never what defines the anchors.
+	// local configuration declares; a push is never what defines the anchors.
 	anchors := c.anchors
 	if anchors == nil {
 		anchors = anchorsFrom(c.LogSources)
 	}
-	if err := validateManagedLogSources(anchors, p.LogSources); err != nil {
-		return nil, err
+	deploymentAnchors := c.deploymentAnchors
+	if deploymentAnchors == nil {
+		deploymentAnchors = deploymentAnchorsFrom(c.DeploymentTargets)
 	}
+
+	var rejected []Rejection
+	logSources := admitLogSources(anchors, p.LogSources, &rejected)
+	deploymentTargets := admitDeploymentTargets(deploymentAnchors, p.DeploymentTargets, &rejected)
+	serviceChecks := admitServiceChecks(p.ServiceChecks, &rejected)
 
 	next := *c
+	// Both anchor sets are copied onto the adopted configuration before Validate
+	// runs: Validate's trustAnchors would otherwise compute the deployment
+	// anchors from the pushed list, which would let a push grant itself a path.
 	next.anchors = anchors
-	next.LogSources = cloneLogSources(p.LogSources)
-	next.DeploymentTargets = cloneDeploymentTargets(p.DeploymentTargets)
-	next.ServiceChecks = cloneServiceChecks(p.ServiceChecks)
+	next.deploymentAnchors = deploymentAnchors
+	next.LogSources = cloneLogSources(logSources)
+	next.DeploymentTargets = cloneDeploymentTargets(deploymentTargets)
+	next.ServiceChecks = cloneServiceChecks(serviceChecks)
 	if err := next.Validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &next, nil
+	return &next, rejected, nil
 }
 
-// ApplySync decodes a config.sync payload, applies it through ApplyManaged, and
-// only when that succeeds persists the accepted payload to
-// <state_dir>/config.effective.json so a restart resumes from it. The decode is
-// strict — see decodeSyncPayload — because the payload is the managed
-// configuration object itself: an unknown JSON field, such as the wrapper a
-// reshaped push would add, would otherwise be ignored and leave a zero-value
-// payload that clears all three managed lists. On any error the receiver and
-// the effective file are left untouched.
-func (c *Config) ApplySync(payload []byte) (*Config, error) {
+// ApplySync decodes a config.sync payload, admits it through ApplyManaged, and
+// persists the entries that were admitted to <state_dir>/config.effective.json
+// so a restart resumes from them. The decode is strict — see decodeSyncPayload —
+// because the payload is the managed configuration object itself: an unknown
+// JSON field, such as the wrapper a reshaped push would add, would otherwise be
+// ignored and leave a zero-value payload that clears all three managed lists.
+// The effective file holds the admitted subset, never the raw pushed payload, so
+// a restart cannot resurrect an entry the agent refused. On any error the
+// receiver and the effective file are left untouched.
+func (c *Config) ApplySync(payload []byte) (*Config, []Rejection, error) {
 	if c == nil {
-		return nil, invalidf("config must not be nil")
+		return nil, nil, invalidf("config must not be nil")
 	}
 	p, err := decodeSyncPayload(payload)
 	if err != nil {
-		return nil, fmt.Errorf("%w: decode config.sync payload: %w", ErrInvalidConfig, err)
+		return nil, nil, fmt.Errorf("%w: decode config.sync payload: %w", ErrInvalidConfig, err)
 	}
-	next, err := c.ApplyManaged(p)
+	next, rejected, err := c.ApplyManaged(p)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err := writeEffective(next.StateDir, p); err != nil {
-		return nil, err
+	applied := SyncPayload{
+		LogSources:        next.LogSources,
+		DeploymentTargets: next.DeploymentTargets,
+		ServiceChecks:     next.ServiceChecks,
 	}
-	return next, nil
+	if err := writeEffective(next.StateDir, applied); err != nil {
+		return nil, nil, err
+	}
+	return next, rejected, nil
 }
 
 // decodeSyncPayload decodes a config.sync payload into the managed subset. The
@@ -1005,45 +1139,179 @@ func decodeSyncPayload(payload []byte) (SyncPayload, error) {
 	return p, nil
 }
 
-// validateManagedLogSources enforces the anchor rule on a pushed configuration.
+// admitLogSources applies the anchor rule and the per-entry rules to a pushed
+// log-source list and returns the entries this host accepts, appending one
+// Rejection per refused entry in pushed order.
+//
 // A pushed source's path must sit inside a locally granted root, and so must
 // every root the push names for itself: without the second half a compromised
 // control plane could push allowed_roots: ["/"] and read anything, which would
 // make the guard decorative. A host that granted no local root therefore
 // accepts no pushed source, which is intended — the host administrator grants
 // the roots and the dashboard only chooses among them.
-func validateManagedLogSources(anchors []string, sources []LogSource) error {
+//
+// At most MaxLogSources entries are admitted: a pushed list past the cap has its
+// further entries refused with a reason naming the ceiling, so one push cannot
+// fan out more tailer readers than the configuration file may carry.
+func admitLogSources(anchors []string, sources []LogSource, rejected *[]Rejection) []LogSource {
+	if sources == nil {
+		return nil
+	}
+	admitted := make([]LogSource, 0, len(sources))
+	seen := make(map[string]int, len(sources))
 	for i, s := range sources {
-		if !filepath.IsAbs(s.Path) {
-			return invalidf("log_sources[%d].path %q must be an absolute path", i, s.Path)
+		if len(admitted) >= MaxLogSources {
+			rejectEntry(rejected, ListLogSources, i, s.ID,
+				invalidf("log_sources must not carry more than %d entries, got %d", MaxLogSources, len(sources)))
+			continue
 		}
-		if hasDotDotElement(s.Path) {
-			return invalidf("log_sources[%d].path %q must not contain a %q element", i, s.Path, "..")
+		if err := validateManagedLogSourceAnchors(i, s, anchors); err != nil {
+			rejectEntry(rejected, ListLogSources, i, s.ID, err)
+			continue
 		}
-		inside, err := withinAnyRoot(anchors, s.Path)
-		if err != nil {
-			return invalidf("log_sources[%d].path %q cannot be resolved against the locally granted roots %v: %v", i, s.Path, anchors, err)
+		if err := validateLogSourceEntry(i, s, seen); err != nil {
+			rejectEntry(rejected, ListLogSources, i, s.ID, err)
+			continue
 		}
-		if !inside {
-			return invalidf("log_sources[%d].path %q is outside the locally granted roots %v", i, s.Path, anchors)
-		}
-		for j, root := range s.AllowedRoots {
-			if !filepath.IsAbs(root) {
-				return invalidf("log_sources[%d].allowed_roots[%d] %q must be an absolute path", i, j, root)
-			}
-			if hasDotDotElement(root) {
-				return invalidf("log_sources[%d].allowed_roots[%d] %q must not contain a %q element", i, j, root, "..")
-			}
-			rootInside, err := withinAnyRoot(anchors, root)
-			if err != nil {
-				return invalidf("log_sources[%d].allowed_roots[%d] %q cannot be resolved against the locally granted roots %v: %v", i, j, root, anchors, err)
-			}
-			if !rootInside {
-				return invalidf("log_sources[%d].allowed_roots[%d] %q is outside the locally granted roots %v", i, j, root, anchors)
-			}
+		seen[s.ID] = i
+		admitted = append(admitted, s)
+	}
+	return admitted
+}
+
+// validateManagedLogSourceAnchors checks one pushed log source against the
+// locally granted log roots: its path, and every root it names for itself.
+func validateManagedLogSourceAnchors(i int, s LogSource, anchors []string) error {
+	pathField := fmt.Sprintf("log_sources[%d].path", i)
+	if err := validatePathWithinAnchors(pathField, s.Path, anchors); err != nil {
+		return err
+	}
+	for j, root := range s.AllowedRoots {
+		rootField := fmt.Sprintf("log_sources[%d].allowed_roots[%d]", i, j)
+		if err := validatePathWithinAnchors(rootField, root, anchors); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// validatePathWithinAnchors checks one pushed path against the locally granted
+// roots: it must be absolute, free of ".." elements, resolvable and inside at
+// least one anchor. field is the pushed member the message names — for example
+// "log_sources[2].path" or "deployment_targets[0].compose_file" — so a refusal
+// says which entry and which member it refuses.
+func validatePathWithinAnchors(field, value string, anchors []string) error {
+	if !filepath.IsAbs(value) {
+		return invalidf("%s %q must be an absolute path", field, value)
+	}
+	if hasDotDotElement(value) {
+		return invalidf("%s %q must not contain a %q element", field, value, "..")
+	}
+	inside, err := withinAnyRoot(anchors, value)
+	if err != nil {
+		return invalidf("%s %q cannot be resolved against the locally granted roots %v: %v", field, value, anchors, err)
+	}
+	if !inside {
+		return invalidf("%s %q is outside the locally granted roots %v", field, value, anchors)
+	}
+	return nil
+}
+
+// admitDeploymentTargets applies the anchor rule and the per-entry rules to a
+// pushed deployment-target list and returns the entries this host accepts,
+// appending one Rejection per refused entry in pushed order.
+//
+// A pushed target's repository path and, when it names one, its compose file
+// must sit inside a path the local deployment targets granted. That is what
+// keeps git and docker compose away from a path the host administrator never
+// configured: the pushed list may narrow the deployable paths, never extend
+// them (AAP §0.4.3).
+func admitDeploymentTargets(
+	anchors []string,
+	targets []DeploymentTarget,
+	rejected *[]Rejection,
+) []DeploymentTarget {
+	if targets == nil {
+		return nil
+	}
+	admitted := make([]DeploymentTarget, 0, len(targets))
+	seen := make(map[string]int, len(targets))
+	for i, t := range targets {
+		if err := validateManagedDeploymentAnchors(i, t, anchors); err != nil {
+			rejectEntry(rejected, ListDeploymentTargets, i, t.ID, err)
+			continue
+		}
+		if err := validateDeploymentTargetEntry(i, t, seen); err != nil {
+			rejectEntry(rejected, ListDeploymentTargets, i, t.ID, err)
+			continue
+		}
+		seen[t.ID] = i
+		admitted = append(admitted, t)
+	}
+	return admitted
+}
+
+// validateManagedDeploymentAnchors checks one pushed deployment target against
+// the locally granted deployable paths: its repository path, and its compose
+// file when the push names one. A compose target whose compose_file is empty is
+// left to validateDeploymentTargetEntry, which refuses it with the message the
+// startup YAML gets.
+func validateManagedDeploymentAnchors(i int, t DeploymentTarget, anchors []string) error {
+	repoField := fmt.Sprintf("deployment_targets[%d].repo_path", i)
+	if err := validatePathWithinAnchors(repoField, t.RepoPath, anchors); err != nil {
+		return err
+	}
+	if t.ComposeFile == "" {
+		return nil
+	}
+	composeField := fmt.Sprintf("deployment_targets[%d].compose_file", i)
+	return validatePathWithinAnchors(composeField, t.ComposeFile, anchors)
+}
+
+// admitServiceChecks applies the per-entry rules to a pushed service-check list
+// and returns the entries this host accepts, appending one Rejection per refused
+// entry in pushed order. At most MaxServiceChecks entries are admitted: every
+// check costs one probe on each report cycle, so one push cannot fan out more
+// probes than the configuration file may carry.
+func admitServiceChecks(checks []ServiceCheck, rejected *[]Rejection) []ServiceCheck {
+	if checks == nil {
+		return nil
+	}
+	admitted := make([]ServiceCheck, 0, len(checks))
+	seen := make(map[string]int, len(checks))
+	for i, s := range checks {
+		if len(admitted) >= MaxServiceChecks {
+			rejectEntry(rejected, ListServiceChecks, i, s.ID,
+				invalidf("service_checks must not carry more than %d entries, got %d", MaxServiceChecks, len(checks)))
+			continue
+		}
+		if err := validateServiceCheckEntry(i, s, seen); err != nil {
+			rejectEntry(rejected, ListServiceChecks, i, s.ID, err)
+			continue
+		}
+		seen[serviceCheckKey(s)] = i
+		admitted = append(admitted, s)
+	}
+	return admitted
+}
+
+// rejectEntry records one refused pushed entry: where it sat in the push, the
+// id the push gave it, and the refusal text itself without the ErrInvalidConfig
+// sentinel prefix.
+func rejectEntry(rejected *[]Rejection, list string, index int, id string, err error) {
+	*rejected = append(*rejected, Rejection{
+		List:   list,
+		Index:  index,
+		ID:     id,
+		Reason: rejectionReason(err),
+	})
+}
+
+// rejectionReason renders a validation error as the refusal text a Rejection
+// carries: the agent's own message, without the sentinel prefix every
+// validation error starts with.
+func rejectionReason(err error) string {
+	return strings.TrimPrefix(err.Error(), ErrInvalidConfig.Error()+": ")
 }
 
 // writeEffective atomically writes the managed subset to the effective file.

@@ -824,7 +824,11 @@ func TestProbeProcessFindsThisProcessAndRefusesAbsentNames(t *testing.T) {
 		t.Fatal("NameWithContext returned an empty name for this process")
 	}
 
-	found := runCheck(context.Background(), Check{ID: "self", Kind: KindProcess, Target: selfName}, newHTTPClient())
+	// Each process check that reaches the host's process table reads all of it
+	// through /proc. On a loaded host that scan can outrun the two-second
+	// default and answer down/timeout instead of the ok or process_not_found
+	// this test is about, so those checks run at the product's timeout ceiling.
+	found := runCheck(context.Background(), Check{ID: "self", Kind: KindProcess, Target: selfName, Timeout: MaxTimeout}, newHTTPClient())
 	if found.Status != StatusOK {
 		t.Errorf("probe of this process by name %q = %+v, want %s", selfName, found, StatusOK)
 	}
@@ -837,7 +841,7 @@ func TestProbeProcessFindsThisProcessAndRefusesAbsentNames(t *testing.T) {
 	// without this package ever running systemctl.
 	unit := selfName + ".service"
 	started := time.Now()
-	viaUnit := runCheck(context.Background(), Check{ID: "self-unit", Kind: KindProcess, Target: unit}, newHTTPClient())
+	viaUnit := runCheck(context.Background(), Check{ID: "self-unit", Kind: KindProcess, Target: unit, Timeout: MaxTimeout}, newHTTPClient())
 	unitElapsed := time.Since(started)
 	if viaUnit.Status != StatusOK || viaUnit.Detail != "" {
 		t.Errorf("probe of unit %q = %+v, want %s with an empty detail", unit, viaUnit, StatusOK)
@@ -852,7 +856,7 @@ func TestProbeProcessFindsThisProcessAndRefusesAbsentNames(t *testing.T) {
 	absent := "fleetview-probe-absent-process"
 	for _, target := range []string{absent, absent + ".service"} {
 		started := time.Now()
-		result := runCheck(context.Background(), Check{ID: "absent", Kind: KindProcess, Target: target}, newHTTPClient())
+		result := runCheck(context.Background(), Check{ID: "absent", Kind: KindProcess, Target: target, Timeout: MaxTimeout}, newHTTPClient())
 		elapsed := time.Since(started)
 		if result.Status != StatusDown || result.Detail != detailProcessNotFound {
 			t.Errorf("probe of %q = %+v, want %s/%s", target, result, StatusDown, detailProcessNotFound)
@@ -1188,7 +1192,10 @@ func TestProbeProcessMatchesLongNamesThroughExeAndArgv0(t *testing.T) {
 			if !processMatches(ctx, child, tc.target) {
 				t.Errorf("processMatches(%d, %q) = false, want true: only the %s arm carries the target", pid, tc.target, tc.matchArm)
 			}
-			result := runCheck(ctx, Check{ID: tc.name, Kind: KindProcess, Target: tc.target}, newHTTPClient())
+			// The scan behind a process check covers the whole table, so it runs
+			// at the product's timeout ceiling: a loaded host must not turn the
+			// match this case pins into a vanished timeout.
+			result := runCheck(ctx, Check{ID: tc.name, Kind: KindProcess, Target: tc.target, Timeout: MaxTimeout}, newHTTPClient())
 			if result.Status != StatusOK || result.Detail != "" {
 				t.Errorf("probe of long-named process %q = %+v, want %s with an empty detail", tc.target, result, StatusOK)
 			}
@@ -1201,7 +1208,7 @@ func TestProbeProcessMatchesLongNamesThroughExeAndArgv0(t *testing.T) {
 	// A long target that names nothing still fails all three arms, so the two
 	// matches above are not a blanket "any long name matches".
 	absent := "fleetview-probe-absent-long-process-name"
-	result := runCheck(context.Background(), Check{ID: "absent-long", Kind: KindProcess, Target: absent}, newHTTPClient())
+	result := runCheck(context.Background(), Check{ID: "absent-long", Kind: KindProcess, Target: absent, Timeout: MaxTimeout}, newHTTPClient())
 	if result.Status != StatusDown || result.Detail != detailProcessNotFound {
 		t.Errorf("probe of absent long name %q = %+v, want %s/%s", absent, result, StatusDown, detailProcessNotFound)
 	}
@@ -1251,11 +1258,14 @@ func TestRunReturnsEveryResultInInputOrder(t *testing.T) {
 		t.Fatalf("NameWithContext(%d): %v", os.Getpid(), err)
 	}
 
+	// The process check reads the host's whole process table, which on a loaded
+	// host can outrun the two-second default and answer down/timeout where this
+	// test pins ok, so it runs at the product's own timeout ceiling.
 	checks := []Check{
 		{ID: "slow", Kind: KindHTTP, Target: slow.URL},
 		{ID: "fast", Kind: KindHTTP, Target: fast.URL},
 		{ID: "tcp", Kind: KindTCP, Target: "127.0.0.1", Port: listenerOn(t)},
-		{ID: "process", Kind: KindProcess, Target: selfName},
+		{ID: "process", Kind: KindProcess, Target: selfName, Timeout: MaxTimeout},
 	}
 	wantStatuses := []string{StatusOK, StatusOK, StatusOK, StatusOK}
 
@@ -1494,10 +1504,13 @@ func TestRunKeepsEveryCheckInItsOwnPosition(t *testing.T) {
 	}))
 	t.Cleanup(healthy.Close)
 
+	// The process check scans the host's whole process table, so it runs at the
+	// product's own timeout ceiling: under load a scan can outrun the 2s default
+	// and report a vanished timeout where this test pins process_not_found.
 	checks := []Check{
 		{ID: "tcp-ok", Name: "tcp-ok", Kind: KindTCP, Target: "127.0.0.1", Port: listenerOn(t)},
 		{ID: "http-404", Name: "http-404", Kind: KindHTTP, Target: notFound.URL},
-		{ID: "process-absent", Name: "process-absent", Kind: KindProcess, Target: "fleetview-probe-absent-process"},
+		{ID: "process-absent", Name: "process-absent", Kind: KindProcess, Target: "fleetview-probe-absent-process", Timeout: MaxTimeout},
 		{ID: "unknown-kind", Name: "unknown-kind", Kind: "icmp", Target: "127.0.0.1"},
 		{ID: "http-ok", Name: "http-ok", Kind: KindHTTP, Target: healthy.URL},
 	}

@@ -215,6 +215,7 @@ from app.security.allowlist import validate_host_name
 from app.services import (
     actions,
     alerting,
+    config_sync,
     deployments,
     discovery,
     ingest,
@@ -1814,6 +1815,11 @@ async def _reset_process_singletons() -> None:
     notifications_service.reset_notifications()
     discovery.reset_discovery_state()
     logs.reset_logs_state()
+    # The outcome of each host's last ``config.sync`` push lives in process memory keyed by
+    # host id, so an outcome one test recorded would otherwise still answer the next test's
+    # host detail: ``db_clean`` truncates with ``RESTART IDENTITY`` and host ids are freshly
+    # minted ULIDs, but a test that records against a fixed id would carry it across.
+    config_sync.reset()
     # The five-failure agent-token revocation counter is process state too.
     tokens.auth_failures.reset_all()
     # The log-record factory is process state as well: the application lifespan installs

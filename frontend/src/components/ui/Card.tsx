@@ -20,6 +20,10 @@ import { colors, fonts, fontSizes, lineHeight, radii, shadows, space } from '../
 /** A caller-supplied heading element this component renders instead of its own `<h2>`. */
 const HEADING_TAG = /^h[1-6]$/;
 
+/**
+ * Props of {@link Card}: an optional heading, an actions slot, a footer and the
+ * panel content.
+ */
 export interface CardProps {
   /**
    * Heading content. Rendered as an `<h2>` so every panel is reachable by

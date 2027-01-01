@@ -244,6 +244,13 @@ class DeploymentTargetRead(BaseModel):
 
     The host itself is the path parameter of that endpoint, so the row carries
     no ``host_id``. ``compose_file`` is present only on a ``compose`` target.
+
+    ``rejection_reason`` is the agent's refusal text when the host's last
+    ``config.sync`` push refused this target — its ``repo_path`` or
+    ``compose_file`` lies outside the deployable paths the host's local
+    ``agent.yaml`` grants — and ``None`` when the agent refused nothing. The agent
+    anchors pushed deployment paths exactly as it anchors log paths, so a target
+    can be stored here and still be one the host will not deploy (plan 0.4.3).
     """
 
     model_config = ConfigDict(extra="forbid", from_attributes=True)
@@ -255,6 +262,7 @@ class DeploymentTargetRead(BaseModel):
     service_kind: ServiceKind
     service_name: str
     compose_file: str | None = None
+    rejection_reason: str | None = None
 
 
 class DeploymentTargetResponse(BaseModel):

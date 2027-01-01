@@ -1132,9 +1132,19 @@ func TestValidateAcceptsEveryDocumentedShape(t *testing.T) {
 // is judged against a realistic anchor.
 const syncAnchor = "/var/log/fleetview"
 
-// syncBase loads a configuration that grants syncAnchor and keeps its state in a
-// fresh directory, so a push is accepted or refused against a real anchor and
-// its effective file lands nowhere a test has to clean up.
+// syncRepo and syncComposeFile are the deployment paths a base configuration
+// grants for the config.sync cases: the checkout and the compose file
+// deploy/agent/agent.yaml.example names, so a pushed target is judged against
+// the same anchors a real host carries.
+const (
+	syncRepo        = "/srv/app"
+	syncComposeFile = "/srv/app/docker-compose.yml"
+)
+
+// syncBase loads a configuration that grants syncAnchor and the deployment
+// paths syncRepo and syncComposeFile, and keeps its state in a fresh directory,
+// so a push is admitted or refused against real anchors and its effective file
+// lands nowhere a test has to clean up.
 func syncBase(t *testing.T) (*Config, string) {
 	t.Helper()
 
@@ -1146,7 +1156,15 @@ log_sources:
   - id: app
     path: %s/app.log
     allowed_roots: [%s]
-`, stateDir, syncAnchor, syncAnchor)))
+deployment_targets:
+  - id: api
+    repo_path: %s
+    remote: origin
+    branch: main
+    service_kind: compose
+    service_name: api
+    compose_file: %s
+`, stateDir, syncAnchor, syncAnchor, syncRepo, syncComposeFile)))
 	if err != nil {
 		t.Fatalf("Load base config: %v", err)
 	}
@@ -1170,12 +1188,15 @@ func TestApplySyncPersistsAndReloads(t *testing.T) {
 }`, syncAnchor, syncAnchor)
 
 	before := snapshotConfig(base)
-	next, err := base.ApplySync([]byte(payload))
+	next, rejected, err := base.ApplySync([]byte(payload))
 	if err != nil {
 		t.Fatalf("ApplySync: %v", err)
 	}
 	if next == nil {
 		t.Fatal("ApplySync returned no configuration and no error")
+	}
+	if len(rejected) != 0 {
+		t.Fatalf("ApplySync rejected %+v, want every pushed entry admitted", rejected)
 	}
 
 	if len(next.LogSources) != 1 || next.LogSources[0].ID != "app" || next.LogSources[0].Path != syncAnchor+"/app.log" {
@@ -1228,9 +1249,12 @@ func TestApplySyncPersistsAndReloads(t *testing.T) {
 		t.Errorf("reloaded payload = %+v, want the pushed one %+v", reloaded, pushed)
 	}
 
-	restarted, err := base.ApplyManaged(reloaded)
+	restarted, rejected, err := base.ApplyManaged(reloaded)
 	if err != nil {
 		t.Fatalf("ApplyManaged of the reloaded payload: %v", err)
+	}
+	if len(rejected) != 0 {
+		t.Fatalf("ApplyManaged of the reloaded payload rejected %+v, want none", rejected)
 	}
 	if !reflect.DeepEqual(restarted.LogSources, next.LogSources) ||
 		!reflect.DeepEqual(restarted.DeploymentTargets, next.DeploymentTargets) ||
@@ -1239,37 +1263,84 @@ func TestApplySyncPersistsAndReloads(t *testing.T) {
 	}
 }
 
-// TestApplySyncRejectsOutOfAnchorPath covers the anchor rule: a pushed source
-// outside the roots the host administrator granted is refused, the receiver is
-// untouched, and an effective file is neither created nor overwritten.
-func TestApplySyncRejectsOutOfAnchorPath(t *testing.T) {
+// TestApplySyncRefusesAnOutOfAnchorEntry covers the anchor rule and the shape of
+// a refusal: a pushed entry outside the roots the host administrator granted is
+// left out of the admitted configuration and reported as one Rejection naming
+// the list, the pushed index, the pushed id and the agent's own message, while
+// the entries around it still apply. The receiver is untouched, and the
+// effective file holds the admitted subset rather than the raw push.
+func TestApplySyncRefusesAnOutOfAnchorEntry(t *testing.T) {
 	t.Parallel()
 
 	payload := []byte(fmt.Sprintf(`{"log_sources":[{"id":"shadow","path":"/etc/shadow","allowed_roots":["%s"]}]}`, syncAnchor))
 
-	t.Run("no effective file is created", func(t *testing.T) {
+	t.Run("the refused entry is reported and left out of the admitted list", func(t *testing.T) {
 		t.Parallel()
 
 		base, stateDir := syncBase(t)
 		before := snapshotConfig(base)
 
-		next, err := base.ApplySync(payload)
-		if err == nil {
-			t.Fatalf("ApplySync = %+v, want a rejection of the out-of-anchor path", next)
+		next, rejected, err := base.ApplySync(payload)
+		if err != nil {
+			t.Fatalf("ApplySync = %v, want the push admitted with its one entry refused", err)
 		}
-		if next != nil {
-			t.Errorf("ApplySync returned %+v beside its error, want no configuration", next)
+		if next == nil {
+			t.Fatal("ApplySync returned no configuration and no error")
 		}
-		configAssertInvalid(t, err, "log_sources[0].path", "/etc/shadow", "outside the locally granted roots")
+		if len(next.LogSources) != 0 {
+			t.Errorf("admitted log sources = %+v, want the refused source left out", next.LogSources)
+		}
+		assertRejections(t, rejected, Rejection{
+			List:   ListLogSources,
+			Index:  0,
+			ID:     "shadow",
+			Reason: fmt.Sprintf(`log_sources[0].path "/etc/shadow" is outside the locally granted roots [%s]`, syncAnchor),
+		})
 		if after := snapshotConfig(base); !reflect.DeepEqual(before, after) {
-			t.Errorf("a refused push changed its receiver:\nbefore: %+v\nafter:  %+v", before, after)
+			t.Errorf("an applied push changed its receiver:\nbefore: %+v\nafter:  %+v", before, after)
 		}
-		if _, statErr := os.Stat(EffectivePath(stateDir)); !errors.Is(statErr, fs.ErrNotExist) {
-			t.Errorf("stat effective file = %v, want it absent after a refused push", statErr)
+		effective, err := LoadEffective(stateDir)
+		if err != nil {
+			t.Fatalf("LoadEffective: %v", err)
+		}
+		if len(effective.LogSources) != 0 {
+			t.Errorf("effective log sources = %+v, want the admitted subset (none)", effective.LogSources)
 		}
 	})
 
-	t.Run("an existing effective file is left byte for byte", func(t *testing.T) {
+	t.Run("a valid sibling entry still applies", func(t *testing.T) {
+		t.Parallel()
+
+		base, stateDir := syncBase(t)
+		mixed := []byte(fmt.Sprintf(
+			`{"log_sources":[`+
+				`{"id":"shadow","path":"/etc/shadow","allowed_roots":["/etc"]},`+
+				`{"id":"kept","path":"%s/kept.log","allowed_roots":["%s"]}]}`,
+			syncAnchor, syncAnchor))
+
+		next, rejected, err := base.ApplySync(mixed)
+		if err != nil {
+			t.Fatalf("ApplySync = %v, want the valid sibling admitted", err)
+		}
+		if len(next.LogSources) != 1 || next.LogSources[0].ID != "kept" {
+			t.Errorf("admitted log sources = %+v, want only the kept source", next.LogSources)
+		}
+		assertRejections(t, rejected, Rejection{
+			List:   ListLogSources,
+			Index:  0,
+			ID:     "shadow",
+			Reason: fmt.Sprintf(`log_sources[0].path "/etc/shadow" is outside the locally granted roots [%s]`, syncAnchor),
+		})
+		effective, err := LoadEffective(stateDir)
+		if err != nil {
+			t.Fatalf("LoadEffective: %v", err)
+		}
+		if len(effective.LogSources) != 1 || effective.LogSources[0].ID != "kept" {
+			t.Errorf("effective log sources = %+v, want the admitted subset", effective.LogSources)
+		}
+	})
+
+	t.Run("an existing effective file is replaced by the admitted subset", func(t *testing.T) {
 		t.Parallel()
 
 		base, stateDir := syncBase(t)
@@ -1279,23 +1350,44 @@ func TestApplySyncRejectsOutOfAnchorPath(t *testing.T) {
 		sentinel := fmt.Sprintf(`{"log_sources":[{"id":"kept","path":"%s/kept.log","allowed_roots":["%s"]}]}`+"\n", syncAnchor, syncAnchor)
 		configWriteFile(t, EffectivePath(stateDir), sentinel)
 
-		if _, err := base.ApplySync(payload); err == nil {
-			t.Fatal("ApplySync of an out-of-anchor path = nil, want a rejection")
-		}
-		got, err := os.ReadFile(EffectivePath(stateDir))
+		next, rejected, err := base.ApplySync(payload)
 		if err != nil {
-			t.Fatalf("read effective file: %v", err)
+			t.Fatalf("ApplySync = %v, want the push admitted with its one entry refused", err)
 		}
-		if string(got) != sentinel {
-			t.Errorf("effective file = %q, want the previous bytes %q", got, sentinel)
+		if len(next.LogSources) != 0 || len(rejected) != 1 {
+			t.Fatalf("ApplySync admitted %+v with %+v, want nothing admitted and one refusal", next, rejected)
+		}
+		got, err := LoadEffective(stateDir)
+		if err != nil {
+			t.Fatalf("LoadEffective: %v", err)
+		}
+		if len(got.LogSources) != 0 {
+			t.Errorf("effective log sources = %+v, want the admitted subset (none)", got.LogSources)
 		}
 	})
 }
 
-// TestApplySyncRejectsPushedRootEscape is the guard that keeps the anchor rule
+// assertRejections compares the rejections a push returned against the ones the
+// case expects, member by member, so a refusal that names the wrong list, index,
+// id or message fails.
+func assertRejections(t *testing.T, got []Rejection, want ...Rejection) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("rejections = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("rejection[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// TestApplySyncRefusesAPushedRootEscape is the guard that keeps the anchor rule
 // from being decorative: without it a compromised control plane could push
 // allowed_roots: ["/"] beside its own log path and read anything on the host.
-func TestApplySyncRejectsPushedRootEscape(t *testing.T) {
+// The pushed source is refused entry by entry and the refusal names the widened
+// root it named for itself.
+func TestApplySyncRefusesAPushedRootEscape(t *testing.T) {
 	t.Parallel()
 
 	t.Run("a pushed root of the filesystem is refused", func(t *testing.T) {
@@ -1305,13 +1397,21 @@ func TestApplySyncRejectsPushedRootEscape(t *testing.T) {
 		before := snapshotConfig(base)
 
 		payload := fmt.Sprintf(`{"log_sources":[{"id":"app","path":"%s/app.log","allowed_roots":["/"]}]}`, syncAnchor)
-		next, err := base.ApplySync([]byte(payload))
-		if err == nil {
-			t.Fatalf("ApplySync = %+v, want a rejection of the widened root", next)
+		next, rejected, err := base.ApplySync([]byte(payload))
+		if err != nil {
+			t.Fatalf("ApplySync = %v, want the widened root refused entry by entry", err)
 		}
-		configAssertInvalid(t, err, "log_sources[0]", "allowed_roots[0]", "outside the locally granted roots")
+		if len(next.LogSources) != 0 {
+			t.Errorf("admitted log sources = %+v, want the refused source left out", next.LogSources)
+		}
+		assertRejections(t, rejected, Rejection{
+			List:   ListLogSources,
+			Index:  0,
+			ID:     "app",
+			Reason: fmt.Sprintf(`log_sources[0].allowed_roots[0] "/" is outside the locally granted roots [%s]`, syncAnchor),
+		})
 		if after := snapshotConfig(base); !reflect.DeepEqual(before, after) {
-			t.Errorf("a refused push changed its receiver:\nbefore: %+v\nafter:  %+v", before, after)
+			t.Errorf("an applied push changed its receiver:\nbefore: %+v\nafter:  %+v", before, after)
 		}
 	})
 
@@ -1320,11 +1420,19 @@ func TestApplySyncRejectsPushedRootEscape(t *testing.T) {
 
 		base, _ := syncBase(t)
 		payload := fmt.Sprintf(`{"log_sources":[{"id":"app","path":"%s/app.log","allowed_roots":["/var/log"]}]}`, syncAnchor)
-		next, err := base.ApplySync([]byte(payload))
-		if err == nil {
-			t.Fatalf("ApplySync = %+v, want a rejection of a root above the grant", next)
+		next, rejected, err := base.ApplySync([]byte(payload))
+		if err != nil {
+			t.Fatalf("ApplySync = %v, want the root above the grant refused entry by entry", err)
 		}
-		configAssertInvalid(t, err, "log_sources[0].allowed_roots[0]", "/var/log", "outside the locally granted roots")
+		if len(next.LogSources) != 0 {
+			t.Errorf("admitted log sources = %+v, want the refused source left out", next.LogSources)
+		}
+		assertRejections(t, rejected, Rejection{
+			List:   ListLogSources,
+			Index:  0,
+			ID:     "app",
+			Reason: fmt.Sprintf(`log_sources[0].allowed_roots[0] "/var/log" is outside the locally granted roots [%s]`, syncAnchor),
+		})
 	})
 
 	t.Run("a host that granted no root accepts no source", func(t *testing.T) {
@@ -1337,11 +1445,19 @@ func TestApplySyncRejectsPushedRootEscape(t *testing.T) {
 		}
 
 		payload := fmt.Sprintf(`{"log_sources":[{"id":"app","path":"%s/app.log","allowed_roots":["%s"]}]}`, syncAnchor, syncAnchor)
-		if _, err := base.ApplySync([]byte(payload)); err == nil {
-			t.Fatal("ApplySync on a host with no granted root = nil, want a rejection")
-		} else {
-			configAssertInvalid(t, err, "log_sources[0].path", "outside the locally granted roots")
+		next, rejected, err := base.ApplySync([]byte(payload))
+		if err != nil {
+			t.Fatalf("ApplySync = %v, want the source refused entry by entry", err)
 		}
+		if len(next.LogSources) != 0 {
+			t.Errorf("admitted log sources = %+v, want no source admitted on a host that granted nothing", next.LogSources)
+		}
+		assertRejections(t, rejected, Rejection{
+			List:   ListLogSources,
+			Index:  0,
+			ID:     "app",
+			Reason: fmt.Sprintf(`log_sources[0].path "%s/app.log" is outside the locally granted roots []`, syncAnchor),
+		})
 	})
 }
 
@@ -1381,12 +1497,12 @@ func TestApplySyncRejectsUnknownFields(t *testing.T) {
 			base, stateDir := syncBase(t)
 			before := snapshotConfig(base)
 
-			next, err := base.ApplySync([]byte(tc.payload))
+			next, rejected, err := base.ApplySync([]byte(tc.payload))
 			if err == nil {
 				t.Fatalf("ApplySync = %+v, want a rejection of the unknown field", next)
 			}
-			if next != nil {
-				t.Errorf("ApplySync returned %+v beside its error, want no configuration", next)
+			if next != nil || rejected != nil {
+				t.Errorf("ApplySync returned %+v and %+v beside its error, want neither", next, rejected)
 			}
 			configAssertInvalid(t, err, "decode config.sync payload", tc.want)
 			if after := snapshotConfig(base); !reflect.DeepEqual(before, after) {
@@ -1424,12 +1540,12 @@ func TestApplySyncRejectsMalformedJSON(t *testing.T) {
 			base, stateDir := syncBase(t)
 			before := snapshotConfig(base)
 
-			next, err := base.ApplySync([]byte(tc.payload))
+			next, rejected, err := base.ApplySync([]byte(tc.payload))
 			if err == nil {
 				t.Fatalf("ApplySync(%q) = %+v, want a rejection", tc.payload, next)
 			}
-			if next != nil {
-				t.Errorf("ApplySync returned %+v beside its error, want no configuration", next)
+			if next != nil || rejected != nil {
+				t.Errorf("ApplySync returned %+v and %+v beside its error, want neither", next, rejected)
 			}
 			configAssertInvalid(t, err, "decode config.sync payload")
 			if after := snapshotConfig(base); !reflect.DeepEqual(before, after) {
@@ -1450,17 +1566,23 @@ func TestApplyManagedDoesNotPersist(t *testing.T) {
 
 	root := t.TempDir()
 	base := configBaseConfig(root)
+	// The local file grants the checkout the push below names, so the pushed
+	// target sits inside a granted deployment path and is admitted.
+	base.DeploymentTargets = []DeploymentTarget{validTarget(root)}
 	if err := base.Validate(); err != nil {
 		t.Fatalf("Validate base config: %v", err)
 	}
 
-	next, err := base.ApplyManaged(SyncPayload{
+	next, rejected, err := base.ApplyManaged(SyncPayload{
 		LogSources:        []LogSource{validSource(root)},
 		DeploymentTargets: []DeploymentTarget{validTarget(root)},
 		ServiceChecks:     []ServiceCheck{validCheck()},
 	})
 	if err != nil {
 		t.Fatalf("ApplyManaged: %v", err)
+	}
+	if len(rejected) != 0 {
+		t.Fatalf("ApplyManaged rejected %+v, want every pushed entry admitted", rejected)
 	}
 	if len(next.LogSources) != 1 || len(next.DeploymentTargets) != 1 || len(next.ServiceChecks) != 1 {
 		t.Fatalf("ApplyManaged returned %+v, want all three pushed lists", next)
@@ -1591,9 +1713,12 @@ func TestApplySyncDoesNotCarryHostSettings(t *testing.T) {
 			base, stateDir := syncBase(t)
 			before := snapshotConfig(base)
 
-			next, err := base.ApplySync([]byte(tc.payload))
+			next, rejected, err := base.ApplySync([]byte(tc.payload))
 			if err == nil {
 				t.Fatalf("ApplySync = %+v, want a rejection of %s", next, tc.key)
+			}
+			if next != nil || rejected != nil {
+				t.Errorf("ApplySync returned %+v and %+v beside its error, want neither", next, rejected)
 			}
 			configAssertInvalid(t, err, "decode config.sync payload", tc.key)
 

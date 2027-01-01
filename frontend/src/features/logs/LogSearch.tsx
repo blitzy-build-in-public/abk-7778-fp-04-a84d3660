@@ -1055,7 +1055,7 @@ export function LogSearch({
         */}
         <form onSubmit={handleSubmit} noValidate style={FORM_STYLE}>
           <div style={FILTERS_STYLE}>
-            <Field label="Host" htmlFor={controlId('host')} hint={hostHint}>
+            <Field label="Filter by host" htmlFor={controlId('host')} hint={hostHint}>
               <Select
                 id={controlId('host')}
                 name="host"

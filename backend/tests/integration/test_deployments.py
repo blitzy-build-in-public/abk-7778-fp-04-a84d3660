@@ -464,6 +464,7 @@ async def test_a_hosts_deployment_targets_are_listed_for_a_viewer(
             "service_kind": "compose",
             "service_name": "demo",
             "compose_file": COMPOSE_FILE,
+            "rejection_reason": None,
         },
         {
             "id": int(systemd.id),
@@ -473,6 +474,7 @@ async def test_a_hosts_deployment_targets_are_listed_for_a_viewer(
             "service_kind": "systemd",
             "service_name": "worker.service",
             "compose_file": None,
+            "rejection_reason": None,
         },
     ]
 

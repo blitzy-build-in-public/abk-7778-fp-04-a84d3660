@@ -18,6 +18,10 @@
  * inherits (the empty field sends `null`), and an `absent` rule's process
  * target round-trips through the field and the `PUT`.
  *
+ * The dialog title names the rule as well as the host it overrides — an
+ * operator opening it from the rules table reads which rule the override tunes
+ * — and names only the rule when the fleet list holds no host to pick.
+ *
  * Determinism (plan 0.14.2): each case installs its own fetch stub from
  * `test/render.tsx` and renders through `renderWithProviders`, so no query
  * cache or handler table outlives it; the stub builds a real `Response`, so
@@ -50,8 +54,11 @@ const HOST_A_NAME = 'sim-host-a';
 const HOST_B_ID = '01JQZ3H8N0SIMHOSTBYYYYYYYY';
 const HOST_B_NAME = 'sim-host-b';
 
+/** One fleet row as the screen passes it from its single `useHosts()` query. */
+type HostOption = { id: string; name: string };
+
 /** The fleet list the screen passes from its single `useHosts()` query. */
-const HOSTS: readonly { id: string; name: string }[] = [
+const HOSTS: readonly HostOption[] = [
   { id: HOST_A_ID, name: HOST_A_NAME },
   { id: HOST_B_ID, name: HOST_B_NAME },
 ];
@@ -174,12 +181,14 @@ function overridePath(ruleId: number, hostId: string): string {
 /**
  * Renders the open dialog over `handlers` for `ruleWithOverrides`. `initialHostId`
  * preselects the host the screen opened the dialog on; `null` leaves the first
- * fleet host preselected, as the screen does.
+ * fleet host preselected, as the screen does. `hosts` is the fleet list the
+ * screen passes, overridable to render the dialog with no host to pick.
  */
 function mountEditor(
   ruleWithOverrides: AlertRuleWithOverrides,
   initialHostId: string | null = null,
   handlers: FetchStubHandlers = SAVED_HANDLERS,
+  hosts: readonly HostOption[] = HOSTS,
 ): EditorHarness {
   const stub = createFetchStub(handlers);
   stub.install();
@@ -189,7 +198,7 @@ function mountEditor(
     <OverrideEditor
       open
       ruleWithOverrides={ruleWithOverrides}
-      hosts={[...HOSTS]}
+      hosts={[...hosts]}
       initialHostId={initialHostId}
       onClose={onClose}
       onSaved={onSaved}
@@ -229,7 +238,9 @@ describe('OverrideEditor: a threshold rule keeps its per-host target', () => {
     );
 
     expect(
-      screen.getByRole('dialog', { name: `Edit override — ${HOST_A_NAME}` }),
+      screen.getByRole('dialog', {
+        name: `Edit override — ${DISK_RULE.name} on ${HOST_A_NAME}`,
+      }),
     ).toBeInTheDocument();
 
     // The stored target is visible and editable, not blanked and disabled.
@@ -423,5 +434,22 @@ describe('OverrideEditor: an absent rule override carries its process target', (
       target: null,
       enabled: null,
     });
+  });
+});
+
+/* ============================================================================
+ * The dialog title names the rule, and the host once one is selected
+ * ========================================================================== */
+
+describe('OverrideEditor: the dialog title names the rule and host', () => {
+  it('names only the rule when the fleet list offers no host to override', () => {
+    mountEditor({ rule: DISK_RULE, overrides: [] }, null, SAVED_HANDLERS, []);
+
+    expect(
+      screen.getByRole('dialog', { name: `Add override — ${DISK_RULE.name}` }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('No hosts are registered yet, so there is nothing to override.'),
+    ).toBeInTheDocument();
   });
 });

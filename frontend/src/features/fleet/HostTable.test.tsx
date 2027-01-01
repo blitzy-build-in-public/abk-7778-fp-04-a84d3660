@@ -318,3 +318,27 @@ describe('HostTable trend sparkline (AAP 0.6.2)', () => {
     expect(container.querySelector('[role="img"]')).toBeNull();
   });
 });
+
+/**
+ * A hyphenated name is what a host row reads at 768 px: the six-column geometry
+ * gives the name 24 % of a narrow table, and `Table`'s body cells wrap on
+ * `overflow-wrap: break-word`, so without a nowrap declaration the hyphens split
+ * `qa-empty-host` over three lines.
+ */
+describe('HostTable host name column', () => {
+  it('keeps a hyphenated host name on one line', () => {
+    const { container } = renderWithProviders(
+      <HostTable hosts={[{ ...host('a', 0), name: 'qa-empty-host' }]} />,
+    );
+    const [row] = bodyRows(container);
+    if (row === undefined) {
+      throw new Error('the table rendered no host row');
+    }
+
+    const name = within(row).getByText('qa-empty-host');
+
+    // Read as an inline declaration, the same way the alert-count cases read
+    // their colour: jsdom's CSSOM stores the keyword verbatim.
+    expect(name.style.whiteSpace).toBe('nowrap');
+  });
+});

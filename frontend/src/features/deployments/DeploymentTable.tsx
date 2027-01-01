@@ -19,8 +19,11 @@
  * - A failed deployment shows the failing step the agent streamed — the last
  *   non-empty line of `output_excerpt` — under its status badge, and keeps its
  *   previous commit as the rollback target (AAP 0.7.5).
- * - Duration reads the recorded timestamps and no wall clock ticks it: the row
- *   is a record, not a timer, so the screen stays deterministic (AAP 0.14.2).
+ * - Duration and start time come from the shared `format.ts` helpers the
+ *   progress panel and the host tab's current-commit card also read, so one
+ *   record is described the same way on every surface. Duration reads the
+ *   recorded timestamps and no wall clock ticks it: the row is a record, not a
+ *   timer, so the screen stays deterministic (AAP 0.14.2).
  *
  * The rollback control:
  *
@@ -58,6 +61,7 @@ import type { TableColumn } from '../../components/ui/Table';
 import { Toast } from '../../components/ui/Toast';
 import { colors, fontSizes, lineHeight, space } from '../../theme';
 import { RoleGate } from '../auth/RoleGate';
+import { formatDeploymentDuration, formatDeploymentTimestamp } from './format';
 
 /* ============================================================================
  * Module constants
@@ -77,11 +81,6 @@ const FAILING_STEP_MAX_LENGTH = 120;
 
 /** Placeholder for a cell with nothing recorded. */
 const PLACEHOLDER = '—';
-
-/** Time unit conversions for the duration label; not design values. */
-const MS_PER_SECOND = 1_000;
-const SECONDS_PER_MINUTE = 60;
-const MINUTES_PER_HOUR = 60;
 
 /** Rollback control labels. */
 const ROLLBACK_LABEL = 'Roll back';
@@ -112,12 +111,6 @@ const KIND_LABELS: Record<Deployment['kind'], string> = {
   deploy: 'Deploy',
   rollback: 'Rollback',
 };
-
-/** `started_at` formatter: the operator's locale, short date and medium time (AAP 0.7.5). */
-const STARTED_FORMATTER = new Intl.DateTimeFormat(undefined, {
-  dateStyle: 'short',
-  timeStyle: 'medium',
-});
 
 /**
  * Column widths, as percentages of the table: layout geometry rather than
@@ -181,56 +174,6 @@ const DIALOG_ERROR_STYLE: CSSProperties = {
 /** First seven characters of a commit sha; a shorter string is returned whole. */
 function abbreviate(sha: string): string {
   return sha.slice(0, SHORT_SHA_LENGTH);
-}
-
-/** Epoch milliseconds of an ISO-8601 timestamp, or `null` when it cannot be parsed. */
-function parseTimestamp(value: string | null): number | null {
-  if (value === null || value === '') {
-    return null;
-  }
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-/**
- * How long a deployment took: `42s` under a minute, `3m 12s` under an hour and
- * `1h 04m` above it (AAP 0.7.5).
- */
-function formatElapsed(elapsedMs: number): string {
-  const totalSeconds = Math.floor(elapsedMs / MS_PER_SECOND);
-  if (totalSeconds < SECONDS_PER_MINUTE) {
-    return `${totalSeconds}s`;
-  }
-  const totalMinutes = Math.floor(totalSeconds / SECONDS_PER_MINUTE);
-  if (totalMinutes < MINUTES_PER_HOUR) {
-    return `${totalMinutes}m ${totalSeconds % SECONDS_PER_MINUTE}s`;
-  }
-  const hours = Math.floor(totalMinutes / MINUTES_PER_HOUR);
-  const minutes = totalMinutes % MINUTES_PER_HOUR;
-  return `${hours}h ${String(minutes).padStart(2, '0')}m`;
-}
-
-/**
- * The recorded duration of a deployment, or `null` while `finished_at` is
- * absent or either timestamp cannot be parsed. A negative span — a clock
- * corrected mid-run — is clamped to zero rather than shown as negative.
- */
-function durationLabel(deployment: Deployment): string | null {
-  const startedAt = parseTimestamp(deployment.started_at);
-  const finishedAt = parseTimestamp(deployment.finished_at);
-  if (startedAt === null || finishedAt === null) {
-    return null;
-  }
-  return formatElapsed(Math.max(0, finishedAt - startedAt));
-}
-
-/** `started_at` in the operator's locale, or `null` when it cannot be parsed. */
-function startedLabel(value: string): string | null {
-  const parsed = parseTimestamp(value);
-  if (parsed === null) {
-    return null;
-  }
-  return STARTED_FORMATTER.format(new Date(parsed));
 }
 
 /**
@@ -404,9 +347,12 @@ function StatusCell({ deployment }: { readonly deployment: Deployment }): ReactE
   );
 }
 
-/** Recorded duration, or a placeholder while the deployment is still running. */
+/**
+ * Recorded duration from the shared formatter, or a placeholder while the
+ * deployment is still running (AAP 0.7.5).
+ */
 function DurationCell({ deployment }: { readonly deployment: Deployment }): ReactElement {
-  const duration = durationLabel(deployment);
+  const duration = formatDeploymentDuration(deployment.started_at, deployment.finished_at);
   if (duration === null) {
     return (
       <span aria-hidden="true" style={MUTED_STYLE}>
@@ -417,9 +363,12 @@ function DurationCell({ deployment }: { readonly deployment: Deployment }): Reac
   return <span>{duration}</span>;
 }
 
-/** `started_at` in the operator's locale, or a placeholder when it cannot be parsed. */
+/**
+ * `started_at` from the shared formatter, or a placeholder when it cannot be
+ * parsed (AAP 0.7.5).
+ */
 function StartedCell({ deployment }: { readonly deployment: Deployment }): ReactElement {
-  const label = startedLabel(deployment.started_at);
+  const label = formatDeploymentTimestamp(deployment.started_at);
   if (label === null) {
     return (
       <span aria-hidden="true" style={MUTED_STYLE}>

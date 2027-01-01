@@ -858,6 +858,7 @@ async def test_a_config_sync_push_failure_still_stores_the_target_once(
         "service_kind",
         "service_name",
         "compose_file",
+        "rejection_reason",
     ]
     assert {key: value for key, value in target.items() if key != "id"} == {
         "repo_path": "/srv/app-release",
@@ -866,6 +867,7 @@ async def test_a_config_sync_push_failure_still_stores_the_target_once(
         "service_kind": "systemd",
         "service_name": "fleetview-demo.service",
         "compose_file": None,
+        "rejection_reason": None,
     }
     assert [host_id for host_id, _frame in fake_registry.sent] == [host.id]
     assert [frame.type for _host_id, frame in fake_registry.sent] == [FrameType.CONFIG_SYNC]
@@ -887,6 +889,90 @@ async def test_a_config_sync_push_failure_still_stores_the_target_once(
         assert pushed_value not in message
     assert "token" not in message.lower()
     assert TEST_JWT_SECRET not in message
+
+
+async def test_a_refused_deployment_target_is_marked_on_the_list_and_cleared_later(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    make_host: Any,
+    make_deployment_target: Any,
+    fake_registry: FakeAgentRegistry,
+) -> None:
+    """A target the host's agent refused is marked on the list, its accepted sibling null.
+
+    The agent anchors every pushed ``repo_path`` and ``compose_file`` to the deployment
+    paths its local ``agent.yaml`` grants and reports the entries it refused in its
+    ``response`` frame (plan 0.4.3). The create answer carries the newly stored row with
+    no refusal of its own, the list marks the refused row with the agent's refusal text,
+    and a later push the agent accepts clears the mark.
+    """
+    host, _token = await make_host()
+    existing = await make_deployment_target(host)
+    fake_registry.register(host.id)
+    reason = (
+        'deployment_targets[0].repo_path "/srv/app" is outside the locally granted roots '
+        '["/srv/deploy"]'
+    )
+
+    fake_registry.expect(
+        "config.sync",
+        {
+            "applied": True,
+            "log_sources": 0,
+            "deployment_targets": 2,
+            "service_checks": 0,
+            "rejected": [
+                {
+                    "list": "deployment_targets",
+                    "index": 0,
+                    "id": str(existing.id),
+                    "reason": reason,
+                }
+            ],
+        },
+    )
+    created = await client.post(
+        f"/api/v1/hosts/{host.id}/deployment-targets",
+        json={
+            "repo_path": "/srv/deploy",
+            "remote": "origin",
+            "branch": "main",
+            "service_kind": "systemd",
+            "service_name": "fleetview-demo.service",
+        },
+        headers=admin_headers,
+    )
+    assert created.status_code == 201, created.text
+    target = created.json()["target"]
+    assert target["rejection_reason"] is None
+
+    listed = await client.get(
+        f"/api/v1/hosts/{host.id}/deployment-targets",
+        headers=admin_headers,
+    )
+    assert listed.status_code == 200
+    rows = {row["id"]: row for row in listed.json()}
+    assert rows[int(existing.id)]["rejection_reason"] == reason
+    assert rows[int(target["id"])]["rejection_reason"] is None
+
+    fake_registry.expect("config.sync", {"applied": True, "deployment_targets": 2})
+    second = await client.post(
+        f"/api/v1/hosts/{host.id}/deployment-targets",
+        json={
+            "repo_path": "/srv/deploy",
+            "remote": "origin",
+            "branch": "release",
+            "service_kind": "systemd",
+            "service_name": "fleetview-demo.service",
+        },
+        headers=admin_headers,
+    )
+    assert second.status_code == 201, second.text
+    listed_after = await client.get(
+        f"/api/v1/hosts/{host.id}/deployment-targets",
+        headers=admin_headers,
+    )
+    assert [row["rejection_reason"] for row in listed_after.json()] == [None, None, None]
 
 
 # ---------------------------------------------------- rollback host-action rate limit

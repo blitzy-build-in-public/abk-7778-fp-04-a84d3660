@@ -25,6 +25,18 @@ The decisions a reader would otherwise reasonably take the other way:
   with ``403``. The handler inspects no role itself (plan 0.14.1), and
   :meth:`app.security.tickets.TicketStore.mint` enforces the same map a second time, so a
   ticket can never open a surface the caller could not have opened directly.
+* **The ticket-mint limit is this route's own dependency, on its own bucket.** The mint
+  carries :data:`app.security.ratelimit.TICKETS_PER_USER` — 60 mints a minute for the
+  authenticated caller — so an exhausted allowance is answered ``429 rate_limited`` with
+  ``Retry-After`` before a ticket is minted: the ticket table holds at most 10,000 entries
+  and evicts the soonest-to-expire, so an unmetered mint loop could evict other users'
+  pending tickets. The six limits plan 0.7.3 names are aliased in ``app.api.deps``; the
+  plan names no ticket-mint limit, so the tuple's only home is
+  :mod:`app.security.ratelimit` and the dependency is declared here. It names the limit in
+  its bucket key because the published limit has the same 60-a-minute-per-user shape as
+  the log-search limit and :func:`app.api.deps.rate_limit_key` keys a bucket by the
+  principal, the limit and the window alone — sixty searches would otherwise refuse a
+  stream ticket, and sixty mints a search.
 * **A ticket value is never logged, echoed or recorded.** It is a bearer credential for its
   60-second life (plan 0.4.5), so the value exists in this process only in the response
   body that answers the mint. The one debug line written here names the resource and the
@@ -112,6 +124,7 @@ from app.schemas.system import (
     SlackChannelStatus,
 )
 from app.schemas.users import Role
+from app.security.ratelimit import TICKETS_PER_USER, limiter
 from app.security.tickets import Ticket, TicketResource, tickets
 from app.services import health, realtime
 from app.settings import redact
@@ -130,6 +143,11 @@ _ERROR_DESCRIPTIONS: Final[dict[int, str]] = {
         "The request body failed validation. The uniform error envelope carries the "
         "detail in `details`."
     ),
+    429: (
+        f"The limit of {TICKETS_PER_USER[0]} ticket mints per "
+        f"{int(TICKETS_PER_USER[1].total_seconds())} seconds per user is exhausted. "
+        "`Retry-After` carries the number of seconds to wait."
+    ),
 }
 
 
@@ -138,11 +156,24 @@ def _error_responses(*codes: int) -> dict[int | str, dict[str, Any]]:
 
     Built per route rather than shared as a module constant because FastAPI updates the
     mapping it is handed in place, so one dict reused across routes would accumulate
-    another route's entries.
+    another route's entries. A ``429`` also documents the ``Retry-After`` header the
+    application's ``AppError`` handler puts on the wire.
     """
-    return {
-        code: {"model": ErrorEnvelope, "description": _ERROR_DESCRIPTIONS[code]} for code in codes
-    }
+    responses: dict[int | str, dict[str, Any]] = {}
+    for code in codes:
+        entry: dict[str, Any] = {
+            "model": ErrorEnvelope,
+            "description": _ERROR_DESCRIPTIONS[code],
+        }
+        if code == 429:
+            entry["headers"] = {
+                "Retry-After": {
+                    "description": "Seconds to wait before the next ticket-mint request.",
+                    "schema": {"type": "integer"},
+                }
+            }
+        responses[code] = entry
+    return responses
 
 
 # ------------------------------------------------------------------ health and channels
@@ -217,17 +248,50 @@ async def channel_status(_user: AdminDep, settings: SettingsDep) -> ChannelStatu
 
 # ------------------------------------------------------------------------- stream ticket
 
+# The name the ticket-mint limit's bucket carries. ``app.api.deps.rate_limit_key`` names a
+# bucket after the principal kind, the principal, the limit and the window alone, and the
+# six limits it applies share no shape; the ticket-mint limit is 60 a minute per user, the
+# shape the log-search limit already has, so a key from that helper alone would put one
+# user's searches and their ticket mints in one bucket. Naming the limit keeps each
+# published limit its own budget without changing ``app.api.deps``.
+_TICKET_MINT_BUCKET: Final[str] = "stream-ticket-mint"
+
+
+def _ticket_mint_key(user_id: int) -> str:
+    """Return the limiter key of one user's ticket-mint allowance."""
+    limit, window = TICKETS_PER_USER
+    return f"user:{user_id}:{_TICKET_MINT_BUCKET}:{limit}:{int(window.total_seconds())}"
+
+
+async def _limit_ticket_mint(user: Annotated[User, Depends(require_ticket_surface)]) -> None:
+    """Spend one of the caller's ticket-mint tokens, or answer ``429`` before any mint.
+
+    :data:`app.security.ratelimit.TICKETS_PER_USER` is the published limit — 60 mints a
+    minute for one authenticated user. It is a dependency rather than a check inside the
+    handler, so an exhausted allowance is refused before the handler runs and no ticket is
+    minted (plan 0.14.1). The caller arrives through
+    :func:`app.api.deps.require_ticket_surface` first, so a request the caller's role does
+    not allow is answered ``403`` and spends nothing of the allowance.
+
+    The refusal is the limiter's own :class:`~app.schemas.common.AppError` — code
+    ``rate_limited`` at ``429``, with the wait in ``details["retry_after"]``, which
+    ``app.main``'s handler renders as ``Retry-After`` — and nothing here catches or
+    rewrites it.
+    """
+    limiter.check(_ticket_mint_key(user.id), *TICKETS_PER_USER)
+
 
 @router.post(
     "/stream/tickets",
     response_model=TicketResponse,
     status_code=201,
     summary="Mint a single-use WebSocket ticket",
-    responses=_error_responses(401, 403, 422),
+    responses=_error_responses(401, 403, 422, 429),
 )
 async def mint_stream_ticket(
     body: TicketRequest,
     user: Annotated[User, Depends(require_ticket_surface)],
+    _rate_limit: None = Depends(_limit_ticket_mint),
 ) -> TicketResponse:
     """Mint one single-use 60-second ticket for the socket surface ``body.resource`` names.
 
@@ -236,6 +300,13 @@ async def mint_stream_ticket(
     and ``containers`` — and refuses a caller below it with ``403`` before this handler
     runs; no role is inspected here (plan 0.14.1). :meth:`app.security.tickets.TicketStore.mint`
     enforces the same map again, so neither gate alone decides who may open a surface.
+
+    The mint is limited to 60 requests a minute for one authenticated user
+    (:data:`app.security.ratelimit.TICKETS_PER_USER`): the table holds at most 10,000
+    tickets and evicts the soonest-to-expire when it is full, so an unmetered loop could
+    evict every other user's pending ticket. The allowance is spent by
+    :func:`_limit_ticket_mint` before this handler runs, so the sixty-first mint in a
+    minute is answered ``429 rate_limited`` with ``Retry-After`` and mints nothing.
 
     ``TicketRequest`` validates the parameter set for the resource and canonicalises the
     source id it carries, so the digest the ticket is bound to is the text the socket's

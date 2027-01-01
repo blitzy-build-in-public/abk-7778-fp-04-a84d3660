@@ -52,11 +52,15 @@
  *   units — into a `Blob` downloaded through an object URL, named by
  *   `slaCsvFilename` from the report's window. No endpoint is involved and the
  *   server is asked for nothing: the rows are already client-side, and plan
- *   0.9.2 excludes no such capability. The control is disabled, with the reason
- *   stated beside it, while the SLA report failed to load, while it is still in
- *   flight, and while it carries no host in scope. Maintenance windows,
- *   escalation policies and notification preferences are excluded; silencing an
- *   alert lives on the Alerts page, and this screen only reports.
+ *   0.9.2 excludes no such capability. The browser's own download affordance is
+ *   invisible to the page, so the action confirms itself with the shared `Toast`
+ *   primitive (plan 0.6.2, 0.14.1) naming what was exported and the file it was
+ *   named — the screen owns that toast because `Toast` has no provider. The
+ *   control is disabled, with the reason stated beside it, while the SLA report
+ *   failed to load, while it is still in flight, and while it carries no host
+ *   in scope. Maintenance windows, escalation policies and notification
+ *   preferences are excluded; silencing an alert lives on the Alerts page, and
+ *   this screen only reports.
  *
  * Every colour, spacing, radius, shadow, font size and line height comes from
  * `theme.ts` (plan 0.6.5), and no raw `<button>`, `<input>`, `<select>` or
@@ -76,13 +80,14 @@ import { TimeRangePicker } from '../../components/charts/TimeRangePicker';
 import { Button } from '../../components/ui/Button';
 import { Field, TextInput } from '../../components/ui/Field';
 import { StateMessage } from '../../components/ui/StateMessage';
+import { Toast } from '../../components/ui/Toast';
 import { RANGE_OPTIONS, useMetricRange } from '../../hooks/useMetricRange';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 import { EMPTY_FLEET_HOST_SCOPE, HostScopeSelector } from '../fleet/HostScopeSelector';
 import type { FleetHostScope } from '../fleet/HostScopeSelector';
 import { IncidentTimeline } from './IncidentTimeline';
 import { SlaReportTable, slaCsvFilename, slaReportCsv } from './SlaReportTable';
-import { UptimeSummary, formatPercent } from './UptimeSummary';
+import { UptimeSummary, formatTargetPercent } from './UptimeSummary';
 
 /* ============================================================================
  * Wording and fixed values — no design values live here (plan 0.6.5)
@@ -128,6 +133,9 @@ const EXPORT_LABEL = 'Export';
 
 /** The export action's own text: what it writes is the SLA table (plan 0.7.5). */
 const EXPORT_ACTION = 'Export CSV';
+
+/** Leads the export's success toast, which names the file the download was given. */
+const EXPORT_CONFIRMATION_PREFIX = 'Exported SLA report as ';
 
 /**
  * Why the export is unavailable, in the order an operator meets the three
@@ -413,10 +421,33 @@ const HOST_SLOT_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
-/** The target field keeps its natural width: it holds one number. */
+/**
+ * The target field's slot: one width for the field whatever its hint or error
+ * says, and one height reserved for the error the field may need to show.
+ *
+ * A `flex: 0 1 auto` basis sized the slot to the max-content of the `Field`'s
+ * children, so the wider error paragraph pushed it from the 260.94 px the hint
+ * needed to 285.14 px and shifted the sibling Export slot along the wrapping
+ * parameters row. The basis is fixed instead at four of the largest spacing
+ * step plus one small step — `4 × 64 + 8 = 264 px`, within a few pixels of the
+ * hint's own width, so the one-line hint still fits — while `flexShrink: 1`
+ * with `minWidth: 0` still lets the slot shrink inside a row narrower than it
+ * (the 279 px card body at 375 px holds 264 px without shrinking).
+ *
+ * The reserved height keeps the rows and cards below from jumping when the
+ * error appears: label 12 px × 1.25 = 15 px; control 14 px × 1.5 = 21 px plus
+ * `space[2]` padding above and below (16 px) plus a 1 px border each side
+ * (2 px) = 39 px; hint 12 px × 1.5 = 18 px; the error wrapped over two lines at
+ * the 264 px basis 2 × 12 px × 1.5 = 36 px; and the three `space[1]` gaps
+ * between label, control, hint and error 3 × 4 px = 12 px — 120 px in all,
+ * inside `2 × 64 = 128 px`.
+ */
 const TARGET_SLOT_STYLE: CSSProperties = {
-  flex: '0 1 auto',
+  flexGrow: 0,
+  flexShrink: 1,
+  flexBasis: `calc(${space[8]} * 4 + ${space[2]})`,
   minWidth: 0,
+  minHeight: `calc(${space[8]} * 2)`,
 };
 
 /** The failure sentence beneath the page-level error state's own message. */
@@ -434,14 +465,30 @@ const ERROR_DETAIL_STYLE: CSSProperties = {
  * ========================================================================== */
 
 /**
+ * The export's confirmation: the message the success toast shows once the CSV
+ * has been handed to the browser, or `null` while no export has run or the
+ * operator has dismissed the last one. `Toast` has no provider (plan 0.6.2), so
+ * this page owns the one outcome it reports.
+ */
+interface ExportToastState {
+  readonly message: string;
+}
+
+/**
  * The Uptime & SLA screen: three report parameters above three panels that each
  * state their own loading, empty and failed surfaces.
  *
- * The page holds the committed parameters and the target draft in local state
- * and nothing else — every figure on screen comes straight from a query result
- * (plan 0.14.1). Its one page-level state is the failure of both reports at
- * once, which leaves every panel without data; otherwise a failed report
- * degrades the panels that read it and the rest stay usable.
+ * The page holds the committed parameters, the target draft and the export
+ * confirmation toast in local state and nothing else — every figure on screen
+ * comes straight from a query result (plan 0.14.1). Its one page-level state is
+ * the failure of both reports at once, which leaves every panel without data;
+ * otherwise a failed report degrades the panels that read it and the rest stay
+ * usable.
+ *
+ * The export toast reports the outcome of an action the screen ran, in the
+ * shape `Toast` is built for (plan 0.6.2): the primitive deliberately has no
+ * provider or queue, so the screen that owns the action owns its toast, clears
+ * it on dismissal and renders nothing when no action has run.
  */
 export function UptimePage(): ReactElement {
   const windowLabelId = useId();
@@ -466,6 +513,7 @@ export function UptimePage(): ReactElement {
   const [draft, setDraft] = useState<string>(String(DEFAULT_TARGET));
   const [target, setTarget] = useState<number>(DEFAULT_TARGET);
   const [draftError, setDraftError] = useState<string | null>(null);
+  const [exportToast, setExportToast] = useState<ExportToastState | null>(null);
 
   const uptimeQuery = useUptime(
     hostId === null ? requestedWindow : { ...requestedWindow, host_id: hostId },
@@ -513,14 +561,18 @@ export function UptimePage(): ReactElement {
     void slaQuery.refetch();
   };
 
-  // The export writes the report on screen and nothing else: the rows are
-  // already here, so no request is issued and no state changes.
+  // The export writes the report on screen and asks the server for nothing: the
+  // rows are already here. The browser's download affordance is invisible to
+  // the page, so the outcome is reported in a toast naming the file the download
+  // was given — and no toast is raised on the paths that return early.
   const handleExport = (): void => {
     const report = slaQuery.data;
     if (report === undefined) {
       return;
     }
-    downloadCsv(slaReportCsv(report), slaCsvFilename(report));
+    const filename = slaCsvFilename(report);
+    downloadCsv(slaReportCsv(report), filename);
+    setExportToast({ message: `${EXPORT_CONFIRMATION_PREFIX}${filename}` });
   };
 
   const targetError = draftError ?? serverTargetMessage(slaQuery.error);
@@ -530,7 +582,7 @@ export function UptimePage(): ReactElement {
   const contextText =
     `Scope: ${scopeLabel}` +
     ` · Window: ${windowText}` +
-    ` · Target in use: ${formatPercent(target, 1)}`;
+    ` · Target in use: ${formatTargetPercent(target)}`;
 
   const uptimeError = errorText(uptimeQuery.error);
   const slaError = errorText(slaQuery.error);
@@ -572,6 +624,7 @@ export function UptimePage(): ReactElement {
             showHost
             showSearch
             showLabel={false}
+            hostLabel={HOST_SCOPE_LABEL}
             ariaLabel={HOST_SCOPE_LABEL}
           />
         </div>
@@ -653,6 +706,16 @@ export function UptimePage(): ReactElement {
             window={slaQuery.data?.window ?? requestedWindow}
           />
         </>
+      )}
+
+      {exportToast === null ? null : (
+        <Toast
+          tone="success"
+          message={exportToast.message}
+          onDismiss={() => {
+            setExportToast(null);
+          }}
+        />
       )}
     </section>
   );

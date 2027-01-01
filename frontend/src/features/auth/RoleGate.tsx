@@ -8,6 +8,13 @@
  * no role arrives from a prop: the only role this file receives is the one the
  * caller requires, never the one the user holds.
  *
+ * Two shapes of denial, one reason. A gate around a button or a table cell
+ * renders the reason as a bare muted line, which is all an inline action has
+ * room for. A gate that stands in for a whole panel — the Terminal section, the
+ * image-pull card, the Settings screen — passes `title`, and the reason renders
+ * inside the design layer's `Card` under that heading, so a denied screen keeps
+ * the heading it would have had instead of collapsing to one grey line.
+ *
  * Both prop names are honoured on purpose. `router.tsx` gates the admin-only
  * settings route as `<RoleGate role="admin">` while the screens write
  * `<RoleGate required="operator">`; the props union below accepts either, so
@@ -23,6 +30,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 
 import type { Role } from '../../api/types';
+import { Card } from '../../components/ui/Card';
 import { useAuth } from '../../hooks/useAuth';
 import { colors, fonts, fontSizes, lineHeight } from '../../theme';
 
@@ -30,6 +38,14 @@ import { colors, fonts, fontSizes, lineHeight } from '../../theme';
 export type RoleGateProps = {
   /** Rendered instead of the default reason when the signed-in user may not act. */
   fallback?: ReactNode;
+  /**
+   * Heading of the explanatory panel a denial renders instead of the gated
+   * surface. A string becomes the `Card`'s own `<h2>`, which names the panel; a
+   * heading element — the page's `<h1>`, for instance — is rendered untouched
+   * at its own level, as `Card` does for any caller-supplied heading. Omitted,
+   * the denial is the bare reason line an inline action gate wants.
+   */
+  title?: ReactNode;
   /** The gated control or panel; rendered only when the signed-in user may act. */
   children: ReactNode;
 } & ({ required: Role; role?: Role } | { role: Role; required?: Role });
@@ -48,10 +64,28 @@ const REASON_STYLE: CSSProperties = {
 };
 
 /**
- * Renders `children` when the signed-in user holds the required role or better,
- * and otherwise names the role that is needed.
+ * Whether `title` names a panel. `Card` renders no heading for `false`, `null`,
+ * `undefined` and `''`, so the gate treats the same values as absent: a falsy
+ * title would otherwise wrap the reason in an unheaded panel instead of the
+ * bare line its caller asked for.
  */
-export function RoleGate({ required, role, fallback, children }: RoleGateProps): ReactNode {
+function hasTitle(title: ReactNode): boolean {
+  return title !== null && title !== undefined && title !== '' && typeof title !== 'boolean';
+}
+
+/**
+ * Renders `children` when the signed-in user holds the required role or better,
+ * and otherwise names the role that is needed — in a `Card` headed by `title`
+ * when the gate replaces a screen or a panel, and as a bare line when it
+ * replaces a single control.
+ */
+export function RoleGate({
+  required,
+  role,
+  fallback,
+  title,
+  children,
+}: RoleGateProps): ReactNode {
   // Called before any early return: the hook subscribes this component to the
   // session store, so the gate re-renders once the session resolves.
   const { status, canAct } = useAuth();
@@ -75,11 +109,21 @@ export function RoleGate({ required, role, fallback, children }: RoleGateProps):
 
   // `role="status"` is the polite live region, so the reason is announced as
   // well as painted; adding `aria-live` on top would declare a second one.
-  return (
+  const reason = (
     <span role="status" style={REASON_STYLE}>
       {`Requires the ${requiredRole} role`}
     </span>
   );
+
+  // A screen or panel gate names what it replaced: the reason sits in the
+  // design layer's `Card` headed by the surface's own title, so a denied
+  // visitor reads an explanatory panel that keeps the heading rather than one
+  // grey line. An inline gate passes no title and keeps the bare line.
+  if (hasTitle(title)) {
+    return <Card title={title}>{reason}</Card>;
+  }
+
+  return reason;
 }
 
 /**

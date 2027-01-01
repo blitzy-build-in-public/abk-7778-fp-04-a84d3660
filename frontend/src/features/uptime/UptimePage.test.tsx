@@ -19,7 +19,9 @@
  * - Export the SLA table (`Export CSV`) — the report already on screen is
  *   serialised to CSV in the browser and named from the report's window,
  *   issuing no request; the control states why it is disabled while the report
- *   failed, is still loading, or carries no host in scope.
+ *   failed, is still loading, or carries no host in scope. The action confirms
+ *   itself in one status `Toast` naming the exported file, which its own
+ *   Dismiss button clears.
  *
  * Four rules the cases pin beyond the actions themselves:
  *
@@ -37,14 +39,32 @@
  *   window whose judged host-time holds time no interval covers therefore
  *   reads the same in both, rather than `0s` in the summary beside an
  *   availability below 100 %.
- * - The target is printed with one decimal everywhere it appears: the context
- *   line, the summary's note and the SLA table's header note (`Target 99.9%`).
+ * - The target is printed with the fewest decimals (at least one) that
+ *   represent it exactly, everywhere it appears: the context line, the
+ *   summary's note and the SLA table's header note (`Target 99.9%`,
+ *   `Target 99.95%`).
+ * - An availability figure agrees with the verdict beside it: the SLA table
+ *   and the summary print it at the smallest precision (two decimals at least)
+ *   at which the rounded figure compares to the target the way the raw value
+ *   does, so 99.897 % reads `99.897%` beside "Below target" for a 99.9 %
+ *   target rather than a rounded `99.90%`.
+ * - A figure below the target is tinted consistently: the SLA table's
+ *   availability cell and the summary's availability value and verdict line
+ *   carry the critical text tone when the raw percentage is finite and below
+ *   the target, while a figure meeting it keeps the body tone and a muted
+ *   verdict line.
+ * - The fleet roll-up's Available, Total and Downtime figures are sums of the
+ *   per-host rows and say so: each carries a muted `sum` qualifier in the
+ *   table, the narrow card and the CSV, and the footnote states the rule.
  *
  * Every case installs its own fetch stub, renders inside a fresh query cache
  * and pins the clock to one fixed instant, so no cache entry, request or timer
  * outlives it (AAP 0.14.2). The export cases additionally stub the two object
  * URL functions and the anchor's `click` — jsdom implements none of them — and
- * restore them in their own `afterEach`.
+ * restore them in their own `afterEach`. The narrow-panel cases replace the
+ * harness's `ResizeObserver` with one that reports a 500 px panel body — jsdom
+ * lays nothing out, so that observer is the only width the report can see —
+ * and restore the harness's own in their `afterEach`.
  */
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -61,7 +81,10 @@ import type {
 import { REPORT_INTERVAL_MS } from '../../hooks/useMetricRange';
 import { createFetchStub, renderWithProviders } from '../../test/render';
 import type { FetchCall, FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
+import { colors } from '../../theme';
+import { slaReportCsv } from './SlaReportTable';
 import { UptimePage } from './UptimePage';
+import { formatAvailabilityPercent, formatTargetPercent } from './UptimeSummary';
 
 /* ============================================================================
  * Fixed clock and the windows derived from it
@@ -113,19 +136,36 @@ const EXPORT_FAILED_REASON = 'The SLA report could not be loaded';
 const EXPORT_LOADING_REASON = 'Waiting for the SLA report to load';
 const EXPORT_EMPTY_REASON = 'No hosts in scope for this window';
 
+/**
+ * The report's ten column labels, in the table's own order: the table's header
+ * cells, the CSV file's header row and the narrow layout's figure labels all
+ * state exactly these.
+ */
+const SLA_COLUMN_LABELS = [
+  'Host',
+  'Available',
+  'Total',
+  'Downtime',
+  'Availability (intervals)',
+  'Incidents',
+  'MTTA',
+  'MTTR',
+  'Target',
+  'Reconciliation (samples)',
+];
+
 /** The export's header row: the table's ten columns, in the table's own order. */
-const CSV_HEADER_LINE =
-  'Host,Available (duration),Total (duration),Downtime (duration),Availability (intervals),' +
-  'Incidents,MTTA (duration),MTTR (duration),Target,Reconciliation (samples)';
+const CSV_HEADER_LINE = SLA_COLUMN_LABELS.join(',');
 
 /**
  * The file the default fixtures export: the header, the fleet roll-up, then the
  * hosts worst availability first, each record terminated with CRLF — the same
- * order, figures and units the table renders.
+ * order, figures and units the table renders, the fleet row's summed durations
+ * carrying the `sum` qualifier its cells carry.
  */
 const EXPECTED_CSV =
   `${CSV_HEADER_LINE}\r\n` +
-  'Fleet — time-weighted,1h 59m,2h,9s,99.88%,1,2m,10m,below target,not totalled\r\n' +
+  'Fleet — time-weighted,sum 1h 59m,sum 2h,sum 9s,99.88%,1,2m,10m,below target,not totalled\r\n' +
   'web-1,59m 51s,1h,9s,99.75%,1,2m,10m,below target,120\r\n' +
   'db-1,1h,1h,0s,100.00%,0,not measured,not measured,meets target,120\r\n';
 
@@ -155,6 +195,19 @@ function expectedContext(scope: string, from: string, to: string, target: string
   const fromText = `${BOUND_FORMAT.format(new Date(from))} UTC`;
   const toText = `${BOUND_FORMAT.format(new Date(to))} UTC`;
   return `Scope: ${scope} · Window: ${fromText} → ${toText} · Target in use: ${target}`;
+}
+
+/**
+ * jsdom's CSSOM normalises an inline hex colour to `rgb()`, so an expectation
+ * about a rendered colour is derived from the `theme.ts` token the component
+ * was handed rather than restated as a literal.
+ */
+function rgbOf(hex: string): string {
+  const value = hex.replace('#', '');
+  const red = Number.parseInt(value.slice(0, 2), 16);
+  const green = Number.parseInt(value.slice(2, 4), 16);
+  const blue = Number.parseInt(value.slice(4, 6), 16);
+  return `rgb(${red}, ${green}, ${blue})`;
 }
 
 /* ============================================================================
@@ -793,7 +846,7 @@ describe('UptimePage — the report parameters', () => {
     await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
 
     const scopeGroup = screen.getByRole('group', { name: 'Report host scope' });
-    const hostSelect = within(scopeGroup).getByLabelText('Host');
+    const hostSelect = within(scopeGroup).getByLabelText('Report host scope');
     await within(scopeGroup).findByRole('option', { name: 'web-1 (up)' });
 
     fireEvent.change(hostSelect, { target: { value: WEB_HOST.id } });
@@ -824,6 +877,47 @@ describe('UptimePage — the report parameters', () => {
     );
     expect(within(summaryPanel()).getByText('web-1')).toBeInTheDocument();
     expect(hostSelect).toHaveValue(WEB_HOST.id);
+  });
+});
+
+/* ============================================================================
+ * The target field holds a stable slot (vis-F46)
+ * ========================================================================== */
+
+describe('UptimePage — the target field holds a stable slot', () => {
+  /** The parameter slot wrapping the target field, found up from its control. */
+  function targetSlot(input: HTMLElement): HTMLElement {
+    const field = input.parentElement;
+    const slot = field?.parentElement;
+    if (slot === null || slot === undefined) {
+      throw new Error('expected the target control to sit inside a parameter slot');
+    }
+    return slot;
+  }
+
+  it('sizes the slot from a fixed basis with a reserved error height', async () => {
+    installStub();
+    renderWithProviders(<UptimePage />);
+    await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+
+    const input = screen.getByLabelText('Availability target');
+    const slot = targetSlot(input);
+    expect(within(slot).getByText('Availability target')).toBeInTheDocument();
+
+    // The basis is a length rather than the children's max-content width, so
+    // the wider error message cannot widen the slot, and the height is
+    // reserved so the row cannot grow when the error appears.
+    expect(slot.style.flexGrow).toBe('0');
+    expect(slot.style.flexShrink).toBe('1');
+    expect(slot.style.flexBasis).not.toBe('');
+    expect(slot.style.flexBasis).not.toBe('auto');
+    expect(slot.style.minHeight).not.toBe('');
+    expect(slot.style.minHeight).not.toBe('auto');
+
+    // The export action stays a sibling inside the parameters row.
+    const parameters = screen.getByRole('group', { name: 'Report parameters' });
+    expect(parameters).toContainElement(slot);
+    expect(within(parameters).getByRole('button', { name: EXPORT_ACTION })).toBeInTheDocument();
   });
 });
 
@@ -1109,7 +1203,8 @@ describe('UptimePage — the summary downtime and the SLA table agree', () => {
     const summaryDowntime = within(summary).getByText('7s');
     expect(within(summary).queryByText('0s')).toBeNull();
 
-    // The SLA table's fleet roll-up carries that same 7 s for the same window.
+    // The SLA table's fleet roll-up carries that same 7 s for the same window,
+    // behind the muted `sum` qualifier its summed durations carry.
     const table = await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
     const fleetRow = within(table)
       .getAllByRole('row')
@@ -1124,8 +1219,287 @@ describe('UptimePage — the summary downtime and the SLA table agree', () => {
       .findIndex((header) => header.textContent?.startsWith('Downtime') === true);
     expect(downtimeColumn).toBeGreaterThan(-1);
     const fleetDowntime = within(fleetRow).getAllByRole('cell')[downtimeColumn];
-    expect(fleetDowntime?.textContent).toBe('7s');
-    expect(summaryDowntime.textContent).toBe(fleetDowntime?.textContent);
+    expect(summaryDowntime.textContent).toBe('7s');
+    expect(fleetDowntime?.textContent).toBe('sum 7s');
+  });
+});
+
+/* ============================================================================
+ * Availability figures agree with the target verdict (ux-F10)
+ * ========================================================================== */
+
+describe('UptimePage — availability figures agree with the target verdict', () => {
+  /**
+   * A host at 99.897 %: below the 99.9 % target, yet `99.90%` at the two
+   * decimals a fixed formatter prints — a figure that read as meeting it. The
+   * one-hour window keeps the durations ordinary (`59m 56s` of `1h`).
+   */
+  const NEAR_TARGET_ROW: SlaHostReport = {
+    ...WEB_ROW,
+    available_seconds: 3596.292,
+    total_seconds: 3600,
+    downtime_seconds: 3.708,
+    availability_percent: 99.897,
+    meets_target: false,
+  };
+
+  const NEAR_TARGET_UPTIME: UptimeResponse = {
+    intervals: [],
+    totals: {
+      total_seconds: 3600,
+      up_seconds: 3596.292,
+      down_seconds: 3.708,
+      availability_percent: 99.897,
+    },
+  };
+
+  it.each([
+    [100, 99.9, '100.00%'],
+    [99.75, 99.9, '99.75%'],
+    [99.88, 99.9, '99.88%'],
+    [99.897, 99.9, '99.897%'],
+    [99.8999, 99.9, '99.8999%'],
+    [null, 99.9, '—'],
+  ])('formats availability %s against target %s as %s', (value, target, expected) => {
+    expect(formatAvailabilityPercent(value, target)).toBe(expected);
+  });
+
+  it.each([
+    [99.9, '99.9%'],
+    [99.5, '99.5%'],
+    [100, '100.0%'],
+    [99.95, '99.95%'],
+    [99.99, '99.99%'],
+  ])('formats target %s as %s', (target, expected) => {
+    expect(formatTargetPercent(target)).toBe(expected);
+  });
+
+  it('prints 99.897% beside Below target, never the rounded 99.90%', async () => {
+    installStub({
+      'GET /api/v1/uptime': () => ({ body: NEAR_TARGET_UPTIME }),
+      'GET /api/v1/reports/sla': (call) => ({
+        body: {
+          ...slaReportFor(call),
+          per_host: [NEAR_TARGET_ROW],
+          fleet: fleetRollup([NEAR_TARGET_ROW]),
+        },
+      }),
+    });
+    renderWithProviders(<UptimePage />);
+
+    // The summary prints the figure at the precision its raw verdict needs.
+    const summary = summaryPanel();
+    await within(summary).findByText('99.897%');
+    expect(within(summary).getByText('Below target')).toBeInTheDocument();
+    expect(within(summary).queryByText('99.90%')).toBeNull();
+
+    // The host row and the fleet roll-up (99.897 % is its own computed ratio)
+    // both carry that figure beside the same verdict.
+    const table = await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+    expect(within(table).getAllByText('99.897%')).toHaveLength(2);
+    expect(within(table).getAllByText('below target')).toHaveLength(2);
+    expect(within(table).queryByText('99.90%')).toBeNull();
+
+    // The CSV projection carries the figure the screen shows, and the fleet
+    // row's summed durations carry their qualifier.
+    const report: SlaReportResponse = {
+      per_host: [NEAR_TARGET_ROW],
+      fleet: fleetRollup([NEAR_TARGET_ROW]),
+      incidents: [],
+      window: { from: FROM_ONE_HOUR, to: NOW_ISO },
+      target: DEFAULT_TARGET,
+    };
+    expect(slaReportCsv(report)).toBe(
+      `${CSV_HEADER_LINE}\r\n` +
+        'Fleet — time-weighted,sum 59m 56s,sum 1h,sum 3s,99.897%,1,2m,10m,below target,not totalled\r\n' +
+        'web-1,59m 56s,1h,3s,99.897%,1,2m,10m,below target,120\r\n',
+    );
+  });
+
+  it('prints a two-decimal target exactly and judges the rows against it', async () => {
+    const stub = installStub();
+    renderWithProviders(<UptimePage />);
+    await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+
+    const input = screen.getByLabelText('Availability target');
+    fireEvent.change(input, { target: { value: '99.95' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    // The report is asked for 99.95, and the target reads `99.95%` in the card
+    // header, the context line and the summary's note — never the rounded
+    // `100.0%` a fixed one-decimal formatter printed.
+    await within(slaPanel()).findByText('Target 99.95%');
+    const slaCall = callAt(stub.callsFor('GET', '/api/v1/reports/sla'), 1);
+    expect(paramsOf(slaCall).get('target')).toBe('99.95');
+    expect(contextLine().textContent).toBe(
+      expectedContext('Fleet', FROM_ONE_HOUR, NOW_ISO, '99.95%'),
+    );
+    expect(screen.queryByText('Target 100.0%')).toBeNull();
+
+    const summary = summaryPanel();
+    expect(
+      within(summary).getByText(/Availability target 99\.95% — a report parameter/),
+    ).toBeInTheDocument();
+    expect(within(summary).getByText('Below target')).toBeInTheDocument();
+
+    // Against 99.95: web-1 (99.75 %) and the 99.88 % roll-up are below target,
+    // and db-1 (100.00 %) meets it.
+    const table = within(slaPanel()).getByRole('table', { name: /SLA report by host/ });
+    expect(within(table).getAllByText('below target')).toHaveLength(2);
+    expect(within(table).getAllByText('meets target')).toHaveLength(1);
+    expect(within(table).getByText('99.75%')).toBeInTheDocument();
+    expect(within(table).getByText('99.88%')).toBeInTheDocument();
+    expect(within(table).getByText('100.00%')).toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * Availability figures are colour-coded against the target (vis-F46)
+ * ========================================================================== */
+
+describe('UptimePage — availability figures carry the critical tone below target', () => {
+  /** The index of the column whose rendered header starts with `prefix`. */
+  function columnOf(table: HTMLElement, prefix: string): number {
+    const index = within(table)
+      .getAllByRole('columnheader')
+      .findIndex((header) => header.textContent?.startsWith(prefix) === true);
+    if (index < 0) {
+      throw new Error(`expected the SLA table to carry a ${prefix} column`);
+    }
+    return index;
+  }
+
+  /** The cell of the row naming `hostName` in the column headed `prefix`. */
+  function cellOf(table: HTMLElement, hostName: string, prefix: string): HTMLElement {
+    const row = within(table)
+      .getAllByRole('row')
+      .find((candidate) => within(candidate).queryByText(hostName) !== null);
+    if (row === undefined) {
+      throw new Error(`expected the SLA table to render a row for ${hostName}`);
+    }
+    const cell = within(row).getAllByRole('cell')[columnOf(table, prefix)];
+    if (cell === undefined) {
+      throw new Error(`expected a ${prefix} cell for ${hostName}`);
+    }
+    return cell;
+  }
+
+  it('tints a below-target availability cell and leaves a meeting one in the body tone', async () => {
+    installStub();
+    renderWithProviders(<UptimePage />);
+    const table = await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+
+    // web-1 is 99.75 % against the 99.9 % target: the figure carries the
+    // readable critical tone the summary's availability figure uses.
+    const webFigure = within(cellOf(table, 'web-1', 'Availability')).getByText('99.75%');
+    expect(webFigure).toHaveStyle({ color: colors.criticalText });
+
+    // db-1 is 100.00 %: it meets the target and keeps the ordinary body tone.
+    const dbFigure = within(cellOf(table, 'db-1', 'Availability')).getByText('100.00%');
+    expect(dbFigure).toHaveStyle({ color: colors.text });
+  });
+
+  it('tints the summary Below target line and leaves Meets target muted', async () => {
+    installStub();
+    renderWithProviders(<UptimePage />);
+    const summary = summaryPanel();
+    await within(summary).findByText('99.75%');
+
+    const below = within(summary).getByText('Below target');
+    expect(below).toHaveStyle({ color: colors.criticalText });
+
+    // A committed target the figure meets (99.5 against 99.75) leaves the
+    // verdict line muted, with no critical tint.
+    const input = screen.getByLabelText('Availability target');
+    fireEvent.change(input, { target: { value: '99.5' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    const meets = await within(summary).findByText('Meets target');
+    expect(meets).toHaveStyle({ color: colors.textMuted });
+    expect(meets).not.toHaveStyle({ color: colors.criticalText });
+  });
+});
+
+/* ============================================================================
+ * The fleet roll-up's durations are labelled sums (ux-F11)
+ * ========================================================================== */
+
+describe('UptimePage — the fleet roll-up labels its summed durations', () => {
+  /** The SLA table's fleet roll-up row, found by the label its host cell carries. */
+  function fleetRowOf(table: HTMLElement): HTMLElement {
+    const row = within(table)
+      .getAllByRole('row')
+      .find((candidate) => within(candidate).queryByText('Fleet — time-weighted') !== null);
+    if (row === undefined) {
+      throw new Error('expected the SLA table to render its fleet roll-up row');
+    }
+    return row;
+  }
+
+  /** The host row a host name labels. */
+  function hostRowOf(table: HTMLElement, hostName: string): HTMLElement {
+    const row = within(table)
+      .getAllByRole('row')
+      .find((candidate) => within(candidate).queryByText(hostName) !== null);
+    if (row === undefined) {
+      throw new Error(`expected the SLA table to render a row for ${hostName}`);
+    }
+    return row;
+  }
+
+  /** The index of the column whose rendered header starts with `prefix`. */
+  function columnOf(table: HTMLElement, prefix: string): number {
+    const index = within(table)
+      .getAllByRole('columnheader')
+      .findIndex((header) => header.textContent?.startsWith(prefix) === true);
+    if (index < 0) {
+      throw new Error(`expected the SLA table to carry a ${prefix} column`);
+    }
+    return index;
+  }
+
+  /** One cell of a row, throwing rather than reading past the end. */
+  function cellAt(row: HTMLElement, index: number): HTMLElement {
+    const cell = within(row).getAllByRole('cell')[index];
+    if (cell === undefined) {
+      throw new Error(`expected a cell at index ${String(index)}`);
+    }
+    return cell;
+  }
+
+  it('prefixes the fleet row’s duration figures with a muted sum qualifier', async () => {
+    installStub();
+    renderWithProviders(<UptimePage />);
+    const table = await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+    const fleetRow = fleetRowOf(table);
+
+    const availableCell = cellAt(fleetRow, columnOf(table, 'Available'));
+    expect(availableCell.textContent).toBe('sum 1h 59m');
+    expect(cellAt(fleetRow, columnOf(table, 'Total')).textContent).toBe('sum 2h');
+    expect(cellAt(fleetRow, columnOf(table, 'Downtime')).textContent).toBe('sum 9s');
+
+    // The qualifier is muted text in front of the value (theme.ts token).
+    expect(within(availableCell).getByText('sum').style.color).toBe(rgbOf(colors.textMuted));
+
+    // A host row states its durations alone.
+    const webRow = hostRowOf(table, 'web-1');
+    expect(cellAt(webRow, columnOf(table, 'Available')).textContent).toBe('59m 51s');
+    expect(cellAt(webRow, columnOf(table, 'Total')).textContent).toBe('1h');
+    expect(cellAt(webRow, columnOf(table, 'Downtime')).textContent).toBe('9s');
+    expect(within(webRow).queryByText('sum')).toBeNull();
+  });
+
+  it('states in the footnote that the fleet durations are sums across the hosts in scope', async () => {
+    installStub();
+    renderWithProviders(<UptimePage />);
+    await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+
+    const footnote = within(slaPanel()).getByText(
+      /sums of the per-host figures across the hosts in scope/,
+    );
+    expect(footnote).toHaveTextContent('host-time');
+    expect(footnote).toHaveTextContent('time-weighted from those sums');
+    expect(footnote).toHaveTextContent('not totalled for the fleet');
   });
 });
 
@@ -1202,6 +1576,30 @@ describe('UptimePage — the SLA table export', () => {
     expect(stub.callsFor('GET', '/api/v1/incidents')).toHaveLength(0);
   });
 
+  it('confirms the download in a status toast naming the exported file', async () => {
+    installStub();
+    renderWithProviders(<UptimePage />);
+    await within(slaPanel()).findByRole('table', { name: /SLA report by host/ });
+
+    // Nothing is announced before the action runs.
+    expect(screen.queryByText(/^Exported SLA report as /)).toBeNull();
+
+    fireEvent.click(exportButton());
+
+    // The download itself is unchanged, and the toast reports it in the
+    // primitive's polite live region, naming the file the browser was given.
+    expect(exportedFilename(capture)).toBe(EXPECTED_FILENAME);
+    const toast = await screen.findByText(`Exported SLA report as ${EXPECTED_FILENAME}`);
+    expect(toast).toHaveAttribute('role', 'status');
+    expect(toast).toHaveAttribute('aria-live', 'polite');
+
+    // The toast's own Dismiss clears the confirmation.
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByText(/^Exported SLA report as /)).toBeNull();
+
+    await runRevokeTimer();
+  });
+
   it('is disabled with its reason while the SLA report is still loading', () => {
     installStub({
       'GET /api/v1/reports/sla': () => new Promise<StubResponse>(() => undefined),
@@ -1266,9 +1664,161 @@ describe('UptimePage — the SLA table export', () => {
 
     expect(await exportedBlob(capture).text()).toBe(
       `${CSV_HEADER_LINE}\r\n` +
-        'Fleet — time-weighted,59m 51s,1h,9s,99.75%,1,2m,10m,below target,not totalled\r\n' +
+        'Fleet — time-weighted,sum 59m 51s,sum 1h,sum 9s,99.75%,1,2m,10m,below target,not totalled\r\n' +
         `"web, ""edge"" 1",59m 51s,1h,9s,99.75%,1,2m,10m,below target,120\r\n`,
     );
     await runRevokeTimer();
+  });
+});
+
+/* ============================================================================
+ * The SLA report on a narrow panel — every column stays reachable (plan 0.7.5)
+ * ========================================================================== */
+
+/**
+ * The panel body width a narrow case reports, in px. It is below the narrowest
+ * panel that holds the ten-column table (1,024 px), so the report renders as
+ * one card per row instead of as a table.
+ */
+const NARROW_PANEL_WIDTH = 500;
+
+/**
+ * A `ResizeObserver` that reports `NARROW_PANEL_WIDTH` the moment it is asked
+ * to observe. jsdom has no layout engine and measures nothing, so the observer
+ * is the only width the report can be given, and fixing it here keeps the
+ * case's layout identical in every run (AAP 0.14.2).
+ */
+class NarrowPanelResizeObserver implements ResizeObserver {
+  private readonly callback: ResizeObserverCallback;
+  private readonly observed = new Set<Element>();
+
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+  }
+
+  observe(target: Element): void {
+    this.observed.add(target);
+    const entry = {
+      target,
+      contentRect: {
+        width: NARROW_PANEL_WIDTH,
+        height: 0,
+        top: 0,
+        left: 0,
+        bottom: 0,
+        right: NARROW_PANEL_WIDTH,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      },
+    } as unknown as ResizeObserverEntry;
+    // Delivered synchronously, as the harness's own stub does, so the panel
+    // settles before the case asserts anything.
+    this.callback([entry], this);
+  }
+
+  unobserve(target: Element): void {
+    this.observed.delete(target);
+  }
+
+  disconnect(): void {
+    this.observed.clear();
+  }
+}
+
+/** The observer `src/test/setup.ts` installed, restored after every narrow case. */
+const HARNESS_RESIZE_OBSERVER = globalThis.ResizeObserver;
+
+describe('UptimePage — the SLA report on a narrow panel', () => {
+  beforeEach(() => {
+    globalThis.ResizeObserver = NarrowPanelResizeObserver;
+  });
+
+  afterEach(() => {
+    globalThis.ResizeObserver = HARNESS_RESIZE_OBSERVER;
+  });
+
+  /** The card of the row a heading names, throwing when the list carries none. */
+  function cardNamed(cards: readonly HTMLElement[], heading: string): HTMLElement {
+    const card = cards.find(
+      (candidate) =>
+        within(candidate).queryByRole('heading', { level: 3, name: heading }) !== null,
+    );
+    if (card === undefined) {
+      throw new Error(`expected the narrow SLA report to draw a card headed ${heading}`);
+    }
+    return card;
+  }
+
+  it('draws the report as row cards carrying every column of the table', async () => {
+    const stub = installStub();
+    renderWithProviders(<UptimePage />);
+
+    // No table at all: the panel is narrower than the table's ten columns need,
+    // and the same rows arrive as a list named by the table's own caption.
+    const sla = slaPanel();
+    const list = await within(sla).findByRole('list', { name: /SLA report by host/ });
+    expect(within(sla).queryByRole('table')).toBeNull();
+
+    // The rows keep the table's order — the fleet roll-up first, then the hosts
+    // worst availability first — each named by its card's heading.
+    const cards = within(list).getAllByRole('listitem');
+    expect(cards).toHaveLength(3);
+    expect(
+      cards.map((card) => within(card).getByRole('heading', { level: 3 }).textContent),
+    ).toEqual(['Fleet — time-weighted', 'web-1', 'db-1']);
+
+    // Every one of the table's ten columns is a labelled figure on every card,
+    // under the label the table heads that column with, so nothing is dropped
+    // at a narrow width.
+    for (const card of cards) {
+      expect(Array.from(card.querySelectorAll('dt')).map((term) => term.textContent)).toEqual(
+        SLA_COLUMN_LABELS,
+      );
+    }
+
+    // The figures are the table's own: the verdicts, the mean times and the
+    // reconciliation count read on the card that owns them — including the
+    // columns a narrow table pushed off-screen.
+    const fleetCard = cardNamed(cards, 'Fleet — time-weighted');
+    expect(within(fleetCard).getByText('2 hosts, 1 below target')).toBeInTheDocument();
+    expect(within(fleetCard).getByText('below target')).toBeInTheDocument();
+    expect(within(fleetCard).getByLabelText(/not totalled/)).toBeInTheDocument();
+    // The fleet card's duration figures carry the same muted `sum` qualifier
+    // the table's fleet row does: the narrow layout uses the same renderers.
+    expect(within(fleetCard).getAllByText('sum')).toHaveLength(3);
+    expect(within(fleetCard).getByText('Available').nextElementSibling?.textContent).toBe(
+      'sum 1h 59m',
+    );
+
+    const webCard = cardNamed(cards, 'web-1');
+    expect(within(webCard).getByText('99.75%')).toBeInTheDocument();
+    expect(within(webCard).getByText('2m')).toBeInTheDocument();
+    expect(within(webCard).getByText('10m')).toBeInTheDocument();
+    expect(within(webCard).getByText('below target')).toBeInTheDocument();
+
+    const dbCard = cardNamed(cards, 'db-1');
+    expect(within(dbCard).getByText('100.00%')).toBeInTheDocument();
+    expect(within(dbCard).getByText('meets target')).toBeInTheDocument();
+    expect(within(dbCard).getAllByText('not measured')).toHaveLength(2);
+
+    // The report came in the same single request as on a wide panel.
+    expect(stub.callsFor('GET', '/api/v1/reports/sla')).toHaveLength(1);
+  });
+
+  it('states the empty scope on a narrow panel instead of drawing an empty list', async () => {
+    installStub({
+      'GET /api/v1/reports/sla': (call) => ({
+        body: { ...slaReportFor(call), per_host: [], fleet: fleetRollup([]), incidents: [] },
+      }),
+    });
+    renderWithProviders(<UptimePage />);
+
+    // No host in scope: the panel states the empty scope exactly as the wide
+    // layout does, with neither a list nor a table beneath it.
+    const sla = slaPanel();
+    expect(await within(sla).findByText(EMPTY_SLA)).toBeInTheDocument();
+    expect(within(sla).queryByRole('list')).toBeNull();
+    expect(within(sla).queryByRole('table')).toBeNull();
   });
 });

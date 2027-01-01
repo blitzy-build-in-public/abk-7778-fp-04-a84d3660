@@ -43,7 +43,7 @@ import type { CSSProperties, ReactElement } from 'react';
 import { Suspense, lazy } from 'react';
 import { Link, Outlet, Route, Routes } from 'react-router';
 
-import { AppShell } from './components/ui/AppShell';
+import { AppShell, NOT_FOUND_SCREEN_NAME } from './components/ui/AppShell';
 import { StateMessage } from './components/ui/StateMessage';
 import { AlertsPage } from './features/alerts/AlertsPage';
 import { LoginPage } from './features/auth/LoginPage';
@@ -59,7 +59,7 @@ import { ServicesTab } from './features/host/ServicesTab';
 import { LogsPage } from './features/logs/LogsPage';
 import { SettingsPage } from './features/settings/SettingsPage';
 import { UptimePage } from './features/uptime/UptimePage';
-import { colors, fonts, fontSizes, lineHeight } from './theme';
+import { colors, fonts, fontSizes, lineHeight, space } from './theme';
 
 /* ============================================================================
  * Lazily loaded screens — the four that own the heavy vendor chunks
@@ -98,6 +98,13 @@ const NOT_FOUND_MESSAGE = 'This screen does not exist.';
 /** Label of the link back to the dashboard's home screen. */
 const NOT_FOUND_LINK_LABEL = 'Back to the fleet';
 
+/**
+ * Id of the not-found heading, so the region holding it is named by that
+ * heading — the pairing every other screen uses for its page title — and the
+ * heading is the accessible name a screen reader announces for the region.
+ */
+const NOT_FOUND_TITLE_ID = 'fv-not-found-title';
+
 /** The role `/settings` requires: the screen administers accounts and credentials. */
 const SETTINGS_ROLE = 'admin';
 
@@ -119,6 +126,38 @@ const NOT_FOUND_LINK_STYLE: CSSProperties = {
   textDecoration: 'underline',
 };
 
+/**
+ * The not-found page column: the screen's heading above the state message, one
+ * `space[5]` step apart, in the same column — flex column, flexible width,
+ * body type — every other screen opens with (plan 0.6.3, 0.6.5).
+ */
+const NOT_FOUND_ROOT_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[5],
+  minWidth: 0,
+  color: colors.text,
+  fontFamily: fonts.body,
+};
+
+/**
+ * The not-found screen's level-1 heading. It carries the page title's own size
+ * from the token scale — the `fontSizes.xl` + `lineHeight.tight` pair every
+ * other screen's h1 uses (plan 0.6.3, 0.6.5) — and resets the browser's default
+ * heading margin so the column's gap is the only spacing above the message. No
+ * weight token is set, matching the other screens' h1s, which keep the browser's
+ * heading weight.
+ */
+const NOT_FOUND_TITLE_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xl,
+  lineHeight: lineHeight.tight,
+  minWidth: 0,
+  overflowWrap: 'break-word',
+};
+
 /* ============================================================================
  * Route-level components
  * ========================================================================== */
@@ -128,10 +167,10 @@ const NOT_FOUND_LINK_STYLE: CSSProperties = {
  * around the matched child route.
  *
  * `AppShell` is the layout element of the route table rather than a wrapper in
- * `App.tsx`: it renders `NavLink`s and reads the current location to decide the
- * active item and the host scope, which only resolves under a router — and
- * `App.tsx` sits above the router, owning the query cache, the history router
- * and the error boundary.
+ * `App.tsx`: it renders the primary navigation links and reads the current
+ * location to decide the active item — `aria-current` alongside the fill — and
+ * the host scope, which only resolves under a router — and `App.tsx` sits above
+ * the router, owning the query cache, the history router and the error boundary.
  *
  * The firing-alert banner is handed to `AppShell`'s `alertBanner` slot here
  * rather than imported inside the shell, so the shell's own dependency surface
@@ -154,16 +193,29 @@ function ShellLayout(): ReactElement {
 
 /**
  * The fallback for an address no route names. It states that the screen does
- * not exist and offers the link back to the fleet overview, rather than
- * rendering an empty shell that reads as a broken application (plan 0.14.1).
+ * not exist, names the screen with a level-1 heading and offers the link back to
+ * the fleet overview, rather than rendering an empty shell that reads as a
+ * broken application (plan 0.6.5, 0.14.1).
+ *
+ * The heading is the service this screen gives an operator who mistypes an
+ * address: `StateMessage` explains the state in a sentence and a marker, which
+ * no assistive-technology heading navigation reaches, so the screen names itself
+ * through the same h1 every other screen opens with, and the shell's title for
+ * this path (`NOT_FOUND_SCREEN_NAME` + " — Fleetview") and the heading read the
+ * same words.
  */
 function NotFoundScreen(): ReactElement {
   return (
-    <StateMessage kind="empty" message={NOT_FOUND_MESSAGE}>
-      <Link to={FLEET_PATH} style={NOT_FOUND_LINK_STYLE}>
-        {NOT_FOUND_LINK_LABEL}
-      </Link>
-    </StateMessage>
+    <section aria-labelledby={NOT_FOUND_TITLE_ID} style={NOT_FOUND_ROOT_STYLE}>
+      <h1 id={NOT_FOUND_TITLE_ID} style={NOT_FOUND_TITLE_STYLE}>
+        {NOT_FOUND_SCREEN_NAME}
+      </h1>
+      <StateMessage kind="empty" message={NOT_FOUND_MESSAGE}>
+        <Link to={FLEET_PATH} style={NOT_FOUND_LINK_STYLE}>
+          {NOT_FOUND_LINK_LABEL}
+        </Link>
+      </StateMessage>
+    </section>
   );
 }
 
@@ -216,7 +268,7 @@ export function AppRoutes(): ReactElement {
           <Route
             path="settings"
             element={
-              <RoleGate role={SETTINGS_ROLE}>
+              <RoleGate role={SETTINGS_ROLE} title="Settings">
                 <SettingsPage />
               </RoleGate>
             }

@@ -30,10 +30,11 @@
  *   the rows before they arrive: `GET /api/v1/alerts` has no `open` value to
  *   ask the API for (plan 0.7.3), so the queue receives every state and keeps
  *   the ones that are not `resolved`.
- * - **The clock is the render's, not a timer's.** Ages are measured against the
- *   `now` the caller passes, or the instant of the render when it passes none,
- *   so the 30 s alert poll (plan 0.4.5) refreshes every age as it re-renders the
- *   rows. No timer is started here: a second clock would be a second data path.
+ * - **Ages tick on the shared display clock.** Ages are measured against the
+ *   `now` the caller passes, or the shared 1 s clock (`hooks/useNow.ts`) when it
+ *   passes none, so an age keeps counting between the 30 s alert polls (plan
+ *   0.4.5) without a refetch. The tick is a display only: it starts no request
+ *   and changes no data path.
  * - **Nothing is silently empty.** A failed query renders `StateMessage
  *   kind="error"` with its retry action in place of the table, so a failure
  *   never reads as "no alerts"; zero rows is the `empty` state; and a value the
@@ -74,6 +75,7 @@ import {
   rangeToWindow,
 } from '../../hooks/useMetricRange';
 import type { TimeRange } from '../../hooks/useMetricRange';
+import { useNow } from '../../hooks/useNow';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 
 /* ============================================================================
@@ -631,22 +633,6 @@ function withHost(filters: AlertFilters, hostId: string): AlertFilters {
   return { ...filters, host_id: hostId };
 }
 
-/**
- * The browser's clock, for the one thing this file measures against it: the age
- * of an open instance.
- *
- * It is read through this helper rather than inline in the component so that
- * `react-hooks/purity`, which rejects `Date.now()` in a render, treats it as the
- * display read it is. It cannot be captured once at mount, because an age frozen
- * at mount would stop advancing between the screen's 30 s polls, and it cannot be
- * a timer either, because a second clock is a second data path (plan 0.4.5). The
- * value formats text only: it drives no state and starts no request.
- */
-function displayClockMs(): number {
-  return Date.now();
-}
-
-
 /* ============================================================================
  * Props
  * ========================================================================== */
@@ -671,7 +657,7 @@ export interface AlertTableProps {
   onFiltersChange: (next: AlertFilters) => void;
   /** The host filter's options, from the page's single `useHosts()` call. */
   hosts: { id: string; name: string }[];
-  /** The instant ages and silences are measured against. Defaults to the render's clock. */
+  /** The instant ages and silences are measured against. Defaults to the shared 1 s display clock. */
   now?: number;
   /**
    * The action column. Supplied, the column is rendered and `actions(row)` fills
@@ -895,7 +881,9 @@ export function AlertTable({
 
   // One instant per render: every row's age and every silence is measured
   // against the same moment, and a window the picker writes starts from it.
-  const nowMs = now ?? displayClockMs();
+  // The shared 1 s clock redraws the ages between the screen's 30 s polls.
+  const liveNow = useNow();
+  const nowMs = now ?? liveNow;
   const currentRange = rangeFromWindow(filters) ?? chosenRange;
   const errorMessage = error === null || error === '' ? null : error;
   const scope = stateScope ?? DEFAULT_STATE_SCOPE;

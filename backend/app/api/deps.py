@@ -25,10 +25,12 @@ security contracts are stated once here:
   spent or expired and ``4403`` when it was minted for another user, another surface or
   another parameter set.
 * **0.7.3 — the published limits and the scheme separation.** :func:`rate_limit`
-  applies the six limits fixed in :mod:`app.security.ratelimit`, and the two schemes
-  never accept each other's credentials: agent routes carry agent tokens only and
-  dashboard routes carry access JWTs only, because neither verifier can authenticate
-  the other's credential.
+  applies the six limits plan 0.7.3 publishes, each fixed in
+  :mod:`app.security.ratelimit`; the seventh tuple declared there, the ticket-mint
+  limit, is applied by its own route in ``app.api.routes_system``. The two schemes never
+  accept each other's credentials: agent routes carry agent tokens only and dashboard
+  routes carry access JWTs only, because neither verifier can authenticate the other's
+  credential.
 * **0.14.2 — secrets only from the environment, redacted by filter.** No token, cookie
   value, header value or ticket value appears in a log record, an exception message or
   ``details``. Ticket values are the ones to watch: they are bearer credentials for
@@ -173,9 +175,12 @@ REFRESH_COOKIE_NAME: Final[str] = _JWT_REFRESH_COOKIE_NAME
 # re-check can never disagree about which surface needs which role.
 SURFACE_ROLE: Final[dict[TicketResource, str]] = dict(RESOURCE_REQUIRED_ROLE)
 
-# The six published limits (plan 0.7.3), named here so no router invents a number: a
+# The six limits plan 0.7.3 publishes, named here so no router invents a number: a
 # route writes ``Depends(rate_limit(*LOGIN_LIMIT, key="ip"))`` and nothing else. Each
 # aliases the tuple ``app.security.ratelimit`` declares, so the budget has one home.
+# The seventh tuple there (``TICKETS_PER_USER``) is the ticket-mint limit, applied by
+# ``app.api.routes_system`` on a bucket key of its own; the plan publishes no
+# ticket-mint limit for this module to alias.
 LOGIN_LIMIT: Final[tuple[int, timedelta]] = LOGIN_PER_IP
 AGENT_REPORTS_LIMIT: Final[tuple[int, timedelta]] = REPORTS_PER_HOST
 AGENT_LOGS_LIMIT: Final[tuple[int, timedelta]] = LOGS_BATCHES_PER_HOST
@@ -683,13 +688,14 @@ async def _deny(websocket: WebSocket, code: int, reason: str) -> NoReturn:
     the ticket in ``?ticket=`` never reaches a log record.
 
     The record is written at debug, not info: a refused handshake is caller-driven and
-    nothing rate-limits socket connects — ``POST /api/v1/stream/tickets`` carries no
-    limit of its own, and the ten-a-minute limit on terminal session creation covers
-    only the terminal ticket — so an info record per refusal on this shared helper would
-    let an unauthenticated client drive unbounded log volume on every
-    ticket-authenticated socket. Its structured fields are ``path`` (the socket's path
-    only, never its query string, which carries ``?ticket=``), ``close_code`` and
-    ``reason``, matching the terminal router's own refusal record.
+    unmetered — the sixty-a-minute ticket-mint limit on ``POST /api/v1/stream/tickets``
+    bounds how many tickets one user can mint, not how often a handshake is attempted,
+    and the ten-a-minute limit on terminal session creation covers only the terminal
+    ticket — so an info record per refusal on this shared helper would let an
+    unauthenticated client drive unbounded log volume on every ticket-authenticated
+    socket. Its structured fields are ``path`` (the socket's path only, never its query
+    string, which carries ``?ticket=``), ``close_code`` and ``reason``, matching the
+    terminal router's own refusal record.
     """
     logger.debug(
         "browser socket handshake refused",

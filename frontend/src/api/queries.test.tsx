@@ -44,6 +44,7 @@ import { ApiRequestError } from './client';
 import {
   hostDetailQueryOptions,
   hostMetricsQueryOptions,
+  mergeMetricWindows,
   queryKeys,
   useAckAlert,
   useAlertRules,
@@ -679,7 +680,11 @@ describe('hostMetricsQueryOptions', () => {
     // Only `family`, `from` and `to` reach the wire: the server picks the
     // resolution from the window and accepts no client-supplied step, bucket or
     // resolution (AAP 0.6.4, 0.7.3).
-    await options.queryFn({ signal: new AbortController().signal });
+    await options.queryFn({
+      signal: new AbortController().signal,
+      client: createTestQueryClient(),
+      queryKey: options.queryKey,
+    });
     const call = await firstCall(stub);
     expect(call.method).toBe('GET');
     expect(requestTarget(call)).toBe(
@@ -690,6 +695,190 @@ describe('hostMetricsQueryOptions', () => {
     // One report interval: the 30 s chart poll of AAP 0.4.5, the cadence
     // `useHostMetrics` has always run at.
     expect(options.refetchInterval).toBe(30_000);
+  });
+
+  it('leaves incremental polling off unless a caller asks for it', async () => {
+    const stub = createFetchStub({ '*': () => METRIC_RESPONSE });
+    stub.install();
+
+    // The fleet overview's sparkline fan-out spreads these options straight
+    // into `useQueries` and passes no options object, so its read stays the
+    // plain full-window fetch it was: no cache lookup, no tail request.
+    const options = hostMetricsQueryOptions(HOST_ID, {
+      family: 'cpu',
+      from: FROM,
+      to: TO,
+      rangeKey: '1h',
+    });
+    const client = createTestQueryClient();
+    client.setQueryData(queryKeys.hostMetrics(HOST_ID, 'cpu', '1h'), RAW_SERIES);
+
+    await options.queryFn({
+      signal: new AbortController().signal,
+      client,
+      queryKey: options.queryKey,
+    });
+    const call = await firstCall(stub);
+    expect(requestTarget(call)).toBe(
+      `/api/v1/hosts/${HOST_ID}/metrics?family=cpu&${FROM_QS}&${TO_QS}`,
+    );
+  });
+});
+
+/* ============================================================================
+ * Merging an incremental raw-tail read into the cached window
+ * ========================================================================== */
+
+describe('mergeMetricWindows', () => {
+  /** One raw response holding a single series with the given points. */
+  function response(
+    points: ReadonlyArray<[string, number]>,
+    options: { field?: string; tag?: Record<string, string>; resolution?: MetricResponse['resolution'] } = {},
+  ): MetricResponse {
+    return {
+      resolution: options.resolution ?? 'raw',
+      series: [
+        {
+          field: options.field ?? 'usage_idle',
+          tag: options.tag ?? { cpu: 'cpu-total' },
+          points: points.map(([timestamp, value]): [string, number] => [timestamp, value]),
+        },
+      ],
+    };
+  }
+
+  it('sorts the merged window, lets the tail win a shared instant and prunes both edges', () => {
+    const previous = response([
+      ['2026-05-04T09:14:00.000Z', 1],
+      ['2026-05-04T09:45:00.000Z', 2],
+      ['2026-05-04T10:15:00.000Z', 3],
+    ]);
+    const tail = response([
+      ['2026-05-04T10:15:00.000Z', 9],
+      ['2026-05-04T10:15:30.000Z', 4],
+      ['2026-05-04T10:16:00.000Z', 5],
+    ]);
+
+    const merged = mergeMetricWindows(previous, tail, FROM, TO);
+
+    expect(merged.resolution).toBe('raw');
+    expect(merged.series).toHaveLength(1);
+    // 09:14 is older than `from` and 10:16 is later than `to`, so the sliding
+    // window keeps neither; 10:15 appears in both reads and the tail's value
+    // wins; the points come back ascending.
+    expect(merged.series[0]?.points).toEqual([
+      ['2026-05-04T09:45:00.000Z', 2],
+      ['2026-05-04T10:15:00.000Z', 9],
+      ['2026-05-04T10:15:30.000Z', 4],
+    ]);
+    // Neither input is mutated: the cache entry the merge reads stays as the
+    // server sent it.
+    expect(previous.series[0]?.points).toHaveLength(3);
+    expect(tail.series[0]?.points).toHaveLength(3);
+  });
+
+  it('matches series by field and tag map, appends a tail-only series and keeps the window resolution', () => {
+    const mountA = { device: '/dev/vda1', path: '/', fstype: 'ext4' };
+    const mountB = { device: '/dev/vdb1', path: '/data', fstype: 'ext4' };
+    const mountC = { device: '/dev/vdc1', path: '/srv', fstype: 'xfs' };
+    const previous: MetricResponse = {
+      resolution: 'raw',
+      series: [
+        {
+          field: 'used_percent',
+          tag: mountA,
+          points: [['2026-05-04T10:14:00.000Z', 40]],
+        },
+        {
+          field: 'used_percent',
+          tag: mountB,
+          points: [['2026-05-04T10:14:00.000Z', 60]],
+        },
+      ],
+    };
+    // The tail echoes a coarser resolution — the echo describes the narrow tail
+    // window, not the chart's window — and writes mount A's tags in another key
+    // order, which is still the same series.
+    const tail: MetricResponse = {
+      resolution: '5m',
+      series: [
+        {
+          field: 'used_percent',
+          tag: { fstype: 'ext4', path: '/', device: '/dev/vda1' },
+          points: [
+            ['2026-05-04T10:14:00.000Z', 41],
+            ['2026-05-04T10:15:30.000Z', 42],
+          ],
+        },
+        {
+          field: 'used_percent',
+          tag: mountC,
+          points: [['2026-05-04T10:15:30.000Z', 10]],
+        },
+      ],
+    };
+
+    const merged = mergeMetricWindows(previous, tail, FROM, TO);
+
+    expect(merged.resolution).toBe('raw');
+    expect(merged.series.map((entry) => entry.tag.path)).toEqual(['/', '/data', '/srv']);
+    expect(merged.series[0]?.points).toEqual([
+      ['2026-05-04T10:14:00.000Z', 41],
+      ['2026-05-04T10:15:30.000Z', 42],
+    ]);
+    expect(merged.series[1]?.points).toEqual([['2026-05-04T10:14:00.000Z', 60]]);
+    expect(merged.series[2]?.points).toEqual([['2026-05-04T10:15:30.000Z', 10]]);
+  });
+
+  it('drops a point whose timestamp cannot be read', () => {
+    const previous = response([
+      ['not-a-timestamp', 1],
+      ['2026-05-04T10:15:00.000Z', 2],
+    ]);
+    const tail = response([['2026-05-04T10:15:30.000Z', 3]]);
+
+    const merged = mergeMetricWindows(previous, tail, FROM, TO);
+
+    expect(merged.series[0]?.points).toEqual([
+      ['2026-05-04T10:15:00.000Z', 2],
+      ['2026-05-04T10:15:30.000Z', 3],
+    ]);
+  });
+
+  it('drops a series left with no point inside the window', () => {
+    // A filesystem that stopped reporting: its samples age out of the sliding
+    // window while the tail still writes another mount. The server answers no
+    // series at all for a mount the window never mentions, so the merge drops
+    // it rather than leaving an empty series that reads as a row of em dashes.
+    const mounted: MetricResponse['series'][number] = {
+      field: 'used_percent',
+      tag: { device: '/dev/vda1', path: '/', fstype: 'ext4' },
+      points: [['2026-05-04T10:15:00.000Z', 40]],
+    };
+    const removed: MetricResponse['series'][number] = {
+      field: 'used_percent',
+      tag: { device: '/dev/vdb1', path: '/old', fstype: 'ext4' },
+      points: [['2026-05-04T09:00:00.000Z', 70]],
+    };
+    const previous: MetricResponse = { resolution: 'raw', series: [mounted, removed] };
+    const tail: MetricResponse = {
+      resolution: 'raw',
+      series: [
+        {
+          field: 'used_percent',
+          tag: { device: '/dev/vda1', path: '/', fstype: 'ext4' },
+          points: [['2026-05-04T10:15:30.000Z', 41]],
+        },
+      ],
+    };
+
+    const merged = mergeMetricWindows(previous, tail, FROM, TO);
+
+    expect(merged.series.map((entry) => entry.tag.path)).toEqual(['/']);
+    expect(merged.series[0]?.points).toEqual([
+      ['2026-05-04T10:15:00.000Z', 40],
+      ['2026-05-04T10:15:30.000Z', 41],
+    ]);
   });
 });
 
@@ -1314,6 +1503,208 @@ describe('read hooks: poll cadences (AAP 0.4.5)', () => {
     expect(stub.calls).toHaveLength(2);
 
     unmount();
+  });
+
+  /* --------------------------------------------------------------------------
+   * The 30 s poll of a raw chart window: `useHostMetrics` keeps the cadence
+   * AAP 0.4.5 sets and re-reads only the trailing slice of the window, merging
+   * it into the cached response (perf finding F11 on the 6 h raw range).
+   * ------------------------------------------------------------------------ */
+
+  describe('useHostMetrics: an incremental poll of a raw window', () => {
+    /** The window one report interval after [FROM, TO], the slide `useMetricRange` makes. */
+    const SLID_FROM = '2026-05-04T09:16:00.000Z';
+    const SLID_TO = '2026-05-04T10:16:00.000Z';
+
+    /** The raw window's first answer: four samples, the oldest at the old left edge. */
+    const WINDOW_RESPONSE: MetricResponse = {
+      resolution: 'raw',
+      series: [
+        {
+          field: 'usage_idle',
+          tag: { cpu: 'cpu-total' },
+          points: [
+            ['2026-05-04T09:15:30.000Z', 10],
+            ['2026-05-04T10:14:00.000Z', 20],
+            ['2026-05-04T10:15:00.000Z', 30],
+            ['2026-05-04T10:15:30.000Z', 40],
+          ],
+        },
+      ],
+    };
+
+    /** The 90 s tail answering one report interval later. */
+    const TAIL_RESPONSE: MetricResponse = {
+      resolution: 'raw',
+      series: [
+        {
+          field: 'usage_idle',
+          tag: { cpu: 'cpu-total' },
+          points: [
+            ['2026-05-04T10:15:30.000Z', 45],
+            ['2026-05-04T10:16:00.000Z', 50],
+          ],
+        },
+      ],
+    };
+
+    /**
+     * Fires the 30 s poll timer and flushes everything it sets off: the fetch,
+     * its resolve, the query's zero-delay notify timer and the render that
+     * follows, so a case can assert on what the hook handed back.
+     */
+    async function pollOnce(): Promise<void> {
+      await advance(30_000);
+      await settle();
+      await advance(1);
+      await settle();
+    }
+
+    it('asks only for the trailing 90 s and merges it into the cached window', async () => {
+      let requests = 0;
+      const stub = createFetchStub({
+        'GET /api/v1/hosts/:id/metrics': () => {
+          requests += 1;
+          return { body: requests === 1 ? WINDOW_RESPONSE : TAIL_RESPONSE };
+        },
+      });
+      stub.install();
+
+      const queryClient = createTestQueryClient();
+      const { result, rerender, unmount } = renderHook(
+        ({ from, to }: { from: string; to: string }) =>
+          useHostMetrics(HOST_ID, { family: 'cpu', from, to, rangeKey: '6h' }),
+        { wrapper: providerFor(queryClient), initialProps: { from: FROM, to: TO } },
+      );
+      await settle();
+      expect(stub.calls).toHaveLength(1);
+      expect(result.current.data).toEqual(WINDOW_RESPONSE);
+
+      // The window slides one report interval forward and the poll timer fires:
+      // the request covers the trailing 90 s of the slid window, not its 6 h.
+      rerender({ from: SLID_FROM, to: SLID_TO });
+      await pollOnce();
+
+      expect(stub.calls).toHaveLength(2);
+      const tailCall = stub.calls[1];
+      if (tailCall === undefined) {
+        throw new Error('the 30 s poll made no request');
+      }
+      expect(requestTarget(tailCall)).toBe(
+        `/api/v1/hosts/${HOST_ID}/metrics?family=cpu&from=2026-05-04T10%3A14%3A30.000Z&to=2026-05-04T10%3A16%3A00.000Z`,
+      );
+
+      // The cached data is the whole slid window: the older samples are kept,
+      // the sample older than the new `from` is pruned, the shared instant
+      // carries the tail's value and the newest sample is the tail's.
+      const expected: MetricResponse = {
+        resolution: 'raw',
+        series: [
+          {
+            field: 'usage_idle',
+            tag: { cpu: 'cpu-total' },
+            points: [
+              ['2026-05-04T10:14:00.000Z', 20],
+              ['2026-05-04T10:15:00.000Z', 30],
+              ['2026-05-04T10:15:30.000Z', 45],
+              ['2026-05-04T10:16:00.000Z', 50],
+            ],
+          },
+        ],
+      };
+      expect(result.current.data).toEqual(expected);
+      expect(queryClient.getQueryData(queryKeys.hostMetrics(HOST_ID, 'cpu', '6h'))).toEqual(
+        expected,
+      );
+      unmount();
+    });
+
+    it('polls the whole window of a rolled-up range', async () => {
+      const stub = createFetchStub({ '*': () => ({ body: ROLLED_SERIES }) });
+      stub.install();
+
+      const { unmount } = renderQueryHook(() =>
+        useHostMetrics(HOST_ID, { family: 'cpu', from: FROM, to: TO, rangeKey: '24h' }),
+      );
+      await settle();
+      await pollOnce();
+
+      // A 5m window is a tenth of the raw one and its samples are already
+      // averages, so there is nothing to shave: the poll is the full window.
+      expect(stub.calls).toHaveLength(2);
+      const pollCall = stub.calls[1];
+      if (pollCall === undefined) {
+        throw new Error('the 30 s poll made no request');
+      }
+      expect(requestTarget(pollCall)).toBe(
+        `/api/v1/hosts/${HOST_ID}/metrics?family=cpu&${FROM_QS}&${TO_QS}`,
+      );
+      unmount();
+    });
+
+    it('reads the whole window again when the cached response is older than the tail span', async () => {
+      const stub = createFetchStub({ '*': () => ({ body: RAW_SERIES }) });
+      stub.install();
+
+      // A raw response cached two minutes ago — a hidden tab, or a poll that
+      // failed past the 90 s tail. A 90 s tail could not close that gap, so the
+      // read covers the whole window and the chart heals.
+      const queryClient = createTestQueryClient({ gcTime: 5 * 60_000 });
+      vi.setSystemTime(NOW - 2 * 60_000);
+      queryClient.setQueryData(queryKeys.hostMetrics(HOST_ID, 'cpu', '6h'), RAW_SERIES);
+      vi.setSystemTime(NOW);
+
+      const { unmount } = renderQueryHook(
+        () => useHostMetrics(HOST_ID, { family: 'cpu', from: FROM, to: TO, rangeKey: '6h' }),
+        queryClient,
+      );
+      await settle();
+
+      expect(stub.calls).toHaveLength(1);
+      const call = stub.calls[0];
+      if (call === undefined) {
+        throw new Error('the mount made no request');
+      }
+      expect(requestTarget(call)).toBe(
+        `/api/v1/hosts/${HOST_ID}/metrics?family=cpu&${FROM_QS}&${TO_QS}`,
+      );
+      unmount();
+    });
+
+    it('re-reads the whole window when the server answered the tail from a coarser bucket', async () => {
+      let requests = 0;
+      const stub = createFetchStub({
+        'GET /api/v1/hosts/:id/metrics': () => {
+          requests += 1;
+          return { body: requests === 2 ? ROLLED_SERIES : RAW_SERIES };
+        },
+      });
+      stub.install();
+
+      const { result, unmount } = renderQueryHook(() =>
+        useHostMetrics(HOST_ID, { family: 'cpu', from: FROM, to: TO, rangeKey: '6h' }),
+      );
+      await settle();
+      await pollOnce();
+
+      // The tail asked for the trailing 90 s, was answered at 5m, and was
+      // discarded: merging 5-minute means into raw samples would be wrong, so
+      // the window is read again in full and that answer is what is cached.
+      expect(stub.calls).toHaveLength(3);
+      const tailCall = stub.calls[1];
+      const fullCall = stub.calls[2];
+      if (tailCall === undefined || fullCall === undefined) {
+        throw new Error(`expected a tail and a full request, saw ${String(stub.calls.length)}`);
+      }
+      expect(requestTarget(tailCall)).toBe(
+        `/api/v1/hosts/${HOST_ID}/metrics?family=cpu&from=2026-05-04T10%3A14%3A00.000Z&${TO_QS}`,
+      );
+      expect(requestTarget(fullCall)).toBe(
+        `/api/v1/hosts/${HOST_ID}/metrics?family=cpu&${FROM_QS}&${TO_QS}`,
+      );
+      expect(result.current.data).toEqual(RAW_SERIES);
+      unmount();
+    });
   });
 
   it('keeps the previous series on screen while a newly chosen range loads', async () => {

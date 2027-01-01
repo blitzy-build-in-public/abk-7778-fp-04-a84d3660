@@ -133,6 +133,7 @@ def _target_row(**overrides: object) -> dict[str, object]:
         "service_kind": "systemd",
         "service_name": "nginx.service",
         "compose_file": None,
+        "rejection_reason": None,
     }
     row.update(overrides)
     return row

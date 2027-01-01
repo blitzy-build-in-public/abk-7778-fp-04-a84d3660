@@ -42,7 +42,7 @@
  * case; fixtures are fixed ULIDs and timestamps; no case reads the wall clock
  * and no case depends on another's order.
  */
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import type { ReactElement } from 'react';
 import { useLocation } from 'react-router';
@@ -75,9 +75,32 @@ import type {
   WebSocketFakeRegistry,
 } from './test/render';
 
+/**
+ * Async budget for every `findBy*` and `waitFor` in this file. Each case mounts
+ * the real route table, so a query settles only after the suspense boundary's
+ * lazy chunk and the stubbed reads behind it have resolved — 1.2-1.8s on a
+ * loaded host, past Testing Library's 1000ms default. Five seconds keeps the
+ * waits inside vitest's 10000ms `testTimeout` (vitest.config.ts) without
+ * changing what any assertion expects.
+ */
+configure({ asyncUtilTimeout: 5000 });
+
 /* ============================================================================
  * Fixtures
  * ========================================================================== */
+
+/**
+ * How long an async query may wait for the tree at a route to settle. Every
+ * case mounts the whole `AppRoutes` inside the real shell and query cache, so
+ * the first render of a route is the heaviest thing in the suite: the session
+ * bootstrap resolves, the shell mounts and the screen's own reads land before
+ * the element a case asserts on exists. Under the coverage run's v8
+ * instrumentation that sequence has been observed to take over a second on a
+ * busy host, which is the default `findBy*` budget; the bound is raised here,
+ * for this file only, so a loaded CI worker does not fail a case whose screen
+ * does render. Nothing waits longer once the element appears.
+ */
+configure({ asyncUtilTimeout: 5_000 });
 
 /** A host id in the ULID form `hosts.id` carries. */
 const HOST_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1W';
@@ -277,6 +300,16 @@ const LOGS_SOURCES_TITLE = 'Log sources';
 const NOT_FOUND_MESSAGE = 'This screen does not exist.';
 const NOT_FOUND_LINK_LABEL = 'Back to the fleet';
 
+/**
+ * The not-found screen's own name: its level-1 heading, and the screen name the
+ * shell writes into `document.title` for the catch-all route.
+ */
+const NOT_FOUND_SCREEN_NAME = 'Page not found';
+const NOT_FOUND_TITLE = 'Page not found — Fleetview';
+
+/** The title `index.html` ships with, which a fresh page load carries into the tab. */
+const INDEX_TITLE = 'Fleetview';
+
 /** The lazily loaded Topology screen's title: its level-1 heading and its nav link's name. */
 const TOPOLOGY_TITLE = 'Topology';
 
@@ -302,6 +335,11 @@ beforeEach(() => {
   resetAuthForTests();
   resetStreamForTests();
   registry = installWebSocketFake();
+  // The document survives between cases in one worker while the shell writes
+  // `document.title` on every route it mounts, so each case starts from what a
+  // fresh page load carries: a title an earlier case left behind is not proof
+  // that the shell wrote one here (plan 0.14.2).
+  document.title = INDEX_TITLE;
 });
 
 afterEach(() => {
@@ -683,10 +721,16 @@ describe('AppRoutes: a screen split out of the initial bundle', () => {
  * ========================================================================== */
 
 describe('AppRoutes: an address no route names', () => {
-  it('renders the not-found state inside the shell rather than a blank screen', async () => {
+  it.each([
+    // An address of no route's making, and one whose single segment is the name
+    // of a property every object inherits: the title map must not resolve the
+    // latter to a function's source, so the same screen and title serve both.
+    '/no-such-screen',
+    '/toString',
+  ])('renders the not-found state inside the shell at %s rather than a blank screen', async (route) => {
     installStub({ ...sessionHandlers(OPERATOR), ...SHELL_HANDLERS });
 
-    mountRoutes('/no-such-screen');
+    mountRoutes(route);
 
     expect(await screen.findByText(NOT_FOUND_MESSAGE)).toBeInTheDocument();
     const backLink = screen.getByRole('link', { name: NOT_FOUND_LINK_LABEL });
@@ -695,8 +739,24 @@ describe('AppRoutes: an address no route names', () => {
     // The shell is still mounted, so the operator keeps the navigation.
     const nav = screen.getByRole('navigation', { name: PRIMARY_NAV_LABEL });
     expect(within(nav).getByRole('link', { name: 'Fleet' })).toHaveAttribute('href', '/');
-    expect(within(screen.getByRole('main')).getByText(NOT_FOUND_MESSAGE)).toBeInTheDocument();
-    expect(screen.getByTestId(LOCATION_TEST_ID)).toHaveTextContent('/no-such-screen');
+
+    const main = screen.getByRole('main');
+    expect(within(main).getByText(NOT_FOUND_MESSAGE)).toBeInTheDocument();
+
+    // The screen names itself with the level-1 heading every other screen opens
+    // with, and that heading is the only one on the page: no level 2 or 3 is
+    // rendered, so heading navigation lands on the page's own name.
+    expect(
+      within(main).getByRole('heading', { level: 1, name: NOT_FOUND_SCREEN_NAME }),
+    ).toBeInTheDocument();
+    expect(within(main).getAllByRole('heading')).toHaveLength(1);
+
+    // The tab names the screen as well instead of keeping `index.html`'s bare
+    // brand. The shell writes the title in an effect, so the case waits for it.
+    await waitFor(() => {
+      expect(document.title).toBe(NOT_FOUND_TITLE);
+    });
+    expect(screen.getByTestId(LOCATION_TEST_ID)).toHaveTextContent(route);
   });
 });
 

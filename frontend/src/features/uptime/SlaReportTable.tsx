@@ -4,7 +4,13 @@
  *
  * The panel renders `GET /api/v1/reports/sla`: one row per host in scope and
  * the fleet's time-weighted roll-up as the first row of the same table, so an
- * operator reads the aggregate in the same units as the hosts beneath it.
+ * operator reads the aggregate in the same units as the hosts beneath it. The
+ * roll-up's Available, Total and Downtime figures are sums of the per-host rows
+ * — host-time, so a one-hour window over three hosts totals up to three hours
+ * — while its availability percentage and target verdict are time-weighted
+ * from those sums. The row's three duration cells therefore carry a muted `sum`
+ * qualifier before the value, the CSV projection states the same words, and the
+ * footnote spells the rule out.
  *
  * The rule this component exists to keep true: contractual availability is the
  * interval-derived `availability_percent` — computed from `host_status_events`
@@ -13,12 +19,22 @@
  * the interval history. The two never mix here:
  *
  * - The availability column is headed "Availability (intervals)" and carries
- *   `availability_percent` and nothing else.
- * - The reconciliation column is headed "Reconciliation"; its cells read
- *   `2,880 samples` with the unit muted, its column caption names InfluxDB and
- *   calls it a cross-check only, and the footnote under the table repeats the
- *   reading. A `null` count renders `—` with `not available`, never `0`: a null
- *   means the store did not answer, which is not the same as zero samples.
+ *   `availability_percent` and nothing else. The figure is printed with
+ *   `formatAvailabilityPercent`, which widens past two decimals only as far as
+ *   the Target column's raw comparison needs, so a row can never show
+ *   `99.90%` beside "below target" for a 99.9 % target (`99.897%` instead).
+ *   That same raw comparison tints the figure: a finite percentage below
+ *   `report.target` is drawn in `colors.criticalText`, the readable critical
+ *   tone the summary's availability figure uses, while a row that meets the
+ *   target keeps `colors.text` and a non-finite figure (the em dash) is never
+ *   painted as a shortfall. The tint reinforces the Target badge's words and
+ *   is never the only cue.
+ * - The reconciliation column is headed "Reconciliation (samples)"; its cells
+ *   read `2,880 samples` with the unit muted, its column caption names InfluxDB
+ *   and calls it a cross-check only, and the footnote under the table repeats
+ *   the reading. A `null` count renders `—` with `not available`, never `0`: a
+ *   null means the store did not answer, which is not the same as zero
+ *   samples.
  * - Nothing is computed from that count, the rows are never sorted by it, and
  *   no total of it is emitted — the fleet row shows a dash with its own label
  *   rather than a sum.
@@ -36,27 +52,53 @@
  * owns the control that downloads it, and nothing is exported from the server:
  * the rows are already here.
  *
+ * Two presentations, chosen by the measured width of the panel body rather
+ * than by a viewport media query — what has to hold the report is the panel,
+ * and the sidebar and gutters give the same viewport different panel widths.
+ * From `WIDE_LAYOUT_MIN_PX` up the report is the ten-column table; below it the
+ * same rows, in the same order, become stacked cards carrying every column of
+ * the table as a labelled figure. Nothing is dropped at a narrow width: a
+ * 375-wide screen reads the same ten figures a 1,280-wide viewport shows as
+ * columns (AAP 0.7.5). The measurement is a `ResizeObserver` on the panel body,
+ * with the width unknown — so wide — until one arrives, because the table is
+ * the better reading whenever the panel can hold it.
+ *
  * Four states, in order of precedence: a failed request, a first load with no
  * report yet, a report whose `per_host` is empty (through the `Table`
- * primitive's own empty surface, so the table never shows an empty body), and
- * the table itself. A refetch over a report already on screen keeps the rows
- * visible rather than blanking them.
+ * primitive's own empty surface on a wide panel and the same `StateMessage` on
+ * a narrow one, so neither presentation shows an empty body), and the report
+ * itself. A refetch over a report already on screen keeps the rows visible
+ * rather than blanking them.
  *
  * Every colour, spacing, font size, font weight and line height comes from
  * `theme.ts` (AAP 0.6.5), and this file writes no raw table, button, input or
  * select element — those live in the UI primitives under `components/ui/`.
  */
 import type { CSSProperties, ReactElement } from 'react';
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { SlaFleetReport, SlaHostReport, SlaReportResponse } from '../../api/types';
 import { StatusBadge } from '../../components/ui/Badge';
 import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
-import type { TableColumn } from '../../components/ui/Table';
-import { colors, fonts, fontSizes, fontWeights, lineHeight, space } from '../../theme';
-import { formatCount, formatDurationSeconds, formatPercent } from './UptimeSummary';
+import type { TableAlign, TableColumn } from '../../components/ui/Table';
+import {
+  colors,
+  fonts,
+  fontSizes,
+  fontWeights,
+  lineHeight,
+  radii,
+  space,
+  spacePx,
+} from '../../theme';
+import {
+  formatAvailabilityPercent,
+  formatCount,
+  formatDurationSeconds,
+  formatTargetPercent,
+} from './UptimeSummary';
 
 /* ============================================================================
  * Props
@@ -88,6 +130,13 @@ export interface SlaReportTableProps {
 const TITLE = 'SLA report';
 
 /**
+ * The host column's heading: the one column that names its row rather than
+ * stating a figure. The same word heads it in the table, in the CSV file and
+ * in the stacked row cards of the narrow layout.
+ */
+const HOST_COLUMN_LABEL = 'Host';
+
+/**
  * Accessible name of the table, rendered as its `<caption>` inside the table
  * itself. It names both sources so the reconciliation column cannot be read as
  * the availability figure.
@@ -106,9 +155,23 @@ const UPDATING_LABEL = 'Updating…';
 /**
  * The fleet roll-up's row label. "time-weighted" states that the percentage is
  * computed from the summed seconds, not as a mean of the per-host percentages
- * (`SlaFleetReport` in `backend/app/schemas/reports.py`).
+ * (`SlaFleetReport` in `backend/app/schemas/reports.py`), so a hundred healthy
+ * hosts do not outvote one that was down. The row's Available, Total and
+ * Downtime durations are sums of the per-host durations, not a window length,
+ * which each of those cells states with the muted `sum` qualifier below and the
+ * footnote explains.
  */
 const FLEET_LABEL = 'Fleet — time-weighted';
+
+/**
+ * The muted qualifier directly before the fleet row's duration figures. The
+ * backend's `SlaFleetReport` sums `available_seconds`, `total_seconds` and
+ * `downtime_seconds` across the hosts in scope (`backend/app/services/sla.py`),
+ * so a one-hour window over three hosts carries up to three hours of host-time.
+ * The trailing space belongs to the text so the table cell, the narrow card and
+ * the CSV field state the same words: `sum 1h 59m`.
+ */
+const FLEET_SUM_QUALIFIER = 'sum ';
 
 /** Rendered in place of a figure the report does not carry. */
 const EM_DASH = '—';
@@ -144,11 +207,14 @@ const BELOW_TARGET_LABEL = 'below target';
 const FLEET_ROW_KEY = 'fleet:time-weighted';
 
 /**
- * The muted line beneath the table: how to read the two figures an operator is
+ * The muted line beneath the table: how to read the figures an operator is
  * most likely to confuse, and the two gaps the panel states rather than hides.
  */
 const FOOTNOTE =
   'Availability is derived from host availability intervals (host_status_events) for the selected window. ' +
+  'The Fleet row’s Available, Total and Downtime figures are sums of the per-host figures across the ' +
+  'hosts in scope — host-time, so a one-hour window over three hosts totals up to three hours — while ' +
+  'its availability percentage and target verdict are time-weighted from those sums. ' +
   'The Reconciliation column shows the InfluxDB sample count at one-hour resolution for each host as a ' +
   'cross-check only: it is never used to compute availability and it is not totalled for the fleet. ' +
   'The target is a report parameter, not a stored per-host commitment. ' +
@@ -209,6 +275,39 @@ const STACK_STYLE: CSSProperties = {
 };
 
 /**
+ * Minimum content width of the host column: 1.75 of the largest spacing step,
+ * 112 px, which is a 136 px column once the cell's 24 px of inline padding is
+ * added.
+ *
+ * The cell needs it: in the auto table layout a column may shrink to its
+ * longest unbreakable word, which for this cell is `weighted` inside the fleet
+ * label — 66 px of content, 90 px of column. That width wrapped "Fleet —
+ * time-weighted" and the scope line under it over three lines each, and the
+ * primitive's `overflow-wrap: break-word` split host names ("sim-host-" / "b")
+ * and "not measured" mid-word. 112 px holds "time-weighted" and "sim-host-b"
+ * whole, so the fleet label takes two lines at most and a host name none.
+ */
+const HOST_CELL_MIN_WIDTH = `calc(${space[8]} * 1.75)`;
+
+/**
+ * The host column's proposed width, 2.5 of the largest spacing step: 160 px.
+ * `TableColumn.width` is a proposal in auto table layout, so the browser grows
+ * the column past it while the panel has width to give away and never shrinks
+ * it below `HOST_CELL_MIN_WIDTH`.
+ */
+const HOST_COLUMN_WIDTH = `calc(${space[8]} * 2.5)`;
+
+/**
+ * The host cell's content: the fleet label over its scope line, or the host's
+ * name, always at least `HOST_CELL_MIN_WIDTH` wide. A flex column so the cell
+ * text is a block box the minimum width applies to.
+ */
+const HOST_CELL_STYLE: CSSProperties = {
+  ...STACK_STYLE,
+  minWidth: HOST_CELL_MIN_WIDTH,
+};
+
+/**
  * Tabular figures: keeps a column of durations and percentages from shifting
  * width between rows and between refetches.
  */
@@ -241,13 +340,13 @@ const FLEET_LABEL_STYLE: CSSProperties = {
  * Lets a column header wrap between its name and its unit qualifier.
  *
  * The `Table` primitive sets `white-space: nowrap` on header cells, which is
- * right for short headers but makes ten of them wider than the card at a
- * 1,280-wide viewport, which pushed the Target verdict and the Reconciliation
- * column the panel exists to show out of view. Wrapping the header text keeps
- * every unit stated while cutting the table's minimum width by roughly a
- * quarter, which brings all ten columns inside that viewport with no
- * horizontal scrolling (measured in Chrome: the table fills the panel's 1,184
- * content width exactly, header row 46 tall over two lines).
+ * right for short headers but would make ten of them wider than the panel at a
+ * 1,280-wide viewport: the Target verdict and the Reconciliation cross-check
+ * the panel exists to show would sit out of view. Wrapping each header between
+ * its name and its unit keeps every label readable and lets a column's minimum
+ * width come from its longest word rather than from its whole heading, which is
+ * what lets all ten columns fit the panel's 1,049 px body at 1,280 with no
+ * horizontal scrolling.
  */
 const HEADER_WRAP_STYLE: CSSProperties = {
   whiteSpace: 'normal',
@@ -267,6 +366,137 @@ const FOOTNOTE_STYLE: CSSProperties = {
   flex: '1 1 auto',
   minWidth: 0,
   overflowWrap: 'break-word',
+};
+
+/* ----------------------------------------------------------------------------
+ * Narrow layout — the same rows, every column as a labelled figure
+ * ------------------------------------------------------------------------- */
+
+/**
+ * The narrowest panel body that holds the ten-column table with nothing
+ * clipped: 1,024 px, sixteen of the design layer's largest spacing step
+ * (`spacePx[8]`, 64 px).
+ *
+ * A table column cannot shrink below its longest unbreakable word, and the ten
+ * columns' minimums sum to 1,018 px, so a panel of 1,024 px still shows all ten
+ * columns and their figures while anything narrower would scroll the last
+ * column out of view behind a scrollbar the primitive does not draw. The panel
+ * body measures 1,049 px at the 1,280-wide viewport the screen is designed for,
+ * above this line, and 537 px at 768 and 279 px at 375, both below it, where
+ * the same rows become cards.
+ */
+const WIDE_LAYOUT_MIN_PX = spacePx[8] * 16;
+
+/** The narrow layout's rows as a list: one card per row, the fleet roll-up first. */
+const NARROW_LIST_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[3],
+  margin: 0,
+  padding: 0,
+  listStyle: 'none',
+};
+
+/**
+ * One row's card. It takes the `colors.bg` well the table's header band and
+ * alternating rows paint, so each row reads as one block against the card's
+ * `colors.surface`, separated by spacing and a radius rather than a rule.
+ */
+const NARROW_CARD_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[3],
+  padding: space[3],
+  backgroundColor: colors.bg,
+  borderRadius: radii.sm,
+  minWidth: 0,
+};
+
+/**
+ * A row's figures, wrapped into as many columns as the card holds: two of the
+ * largest spacing step (128 px) is the narrowest a figure may be, and `min()`
+ * keeps the single track inside a card narrower than that, so no figure is
+ * pushed out of the card and the card never scrolls sideways.
+ */
+const NARROW_GRID_STYLE: CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: `repeat(auto-fit, minmax(min(calc(${space[8]} * 2), 100%), 1fr))`,
+  gap: space[3],
+  margin: 0,
+  minWidth: 0,
+};
+
+/**
+ * The row's identity, first in its grid and spanning every column of it: the
+ * host column is the card's heading rather than a figure beside the others.
+ */
+const NARROW_HOST_FIGURE_STYLE: CSSProperties = {
+  gridColumn: '1 / -1',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  minWidth: 0,
+};
+
+/** One figure of a row: its column label over its value. */
+const NARROW_FIGURE_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  minWidth: 0,
+};
+
+/**
+ * A figure's label: the wording, muted colour, size and weight the table's
+ * header cells carry, so a figure reads the same in either presentation. It
+ * wraps like a header does and, unlike a header, has no `nowrap` to override:
+ * the primitive's own header style owns that.
+ */
+const NARROW_LABEL_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  fontWeight: fontWeights.semibold,
+  lineHeight: lineHeight.tight,
+  textTransform: 'uppercase',
+};
+
+/** A figure's value: the table's body text, with no default `<dd>` margin. */
+const NARROW_VALUE_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'break-word',
+  minWidth: 0,
+};
+
+/** The host column's value: the row's heading over the fleet's scope line. */
+const NARROW_HOST_VALUE_STYLE: CSSProperties = {
+  margin: 0,
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  minWidth: 0,
+};
+
+/** A host row's heading: the host's name, weighted so the card is named first. */
+const NARROW_HOST_HEADING_STYLE: CSSProperties = {
+  margin: 0,
+  color: colors.text,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.sm,
+  fontWeight: fontWeights.semibold,
+  lineHeight: lineHeight.tight,
+  overflowWrap: 'break-word',
+  minWidth: 0,
+};
+
+/** The fleet row's heading: the same heading, muted as its table cell is. */
+const NARROW_FLEET_HEADING_STYLE: CSSProperties = {
+  ...NARROW_HOST_HEADING_STYLE,
+  color: colors.textMuted,
 };
 
 /* ============================================================================
@@ -289,6 +519,44 @@ function renderGap(label: string): ReactElement {
 /** A numeric cell, set in tabular figures. */
 function renderFigure(text: string): ReactElement {
   return <span style={NUMERIC_STYLE}>{text}</span>;
+}
+
+/**
+ * The availability cell: the interval-derived percentage in tabular figures,
+ * tinted with the readable critical tone when the row's raw percentage is
+ * finite and below the report's target — the same comparison the Target badge
+ * makes — and left in the body tone otherwise. The tint states the shortfall
+ * in the same colour the summary's availability figure uses, so the two panels
+ * agree, while the Target badge's words still carry the verdict and a figure
+ * the report could not compute (the em dash) is never painted red.
+ */
+function renderAvailabilityCell(row: SlaRow, target: number): ReactElement {
+  const percent = figuresOf(row).availability_percent;
+  const belowTarget = Number.isFinite(percent) && percent < target;
+  return (
+    <span style={{ ...NUMERIC_STYLE, color: belowTarget ? colors.criticalText : colors.text }}>
+      {formatAvailabilityPercent(percent, target)}
+    </span>
+  );
+}
+
+/**
+ * A duration figure of a row. The fleet roll-up's Available, Total and Downtime
+ * figures are sums of the per-host rows, so its figure carries the muted `sum`
+ * qualifier directly before the value; a host row states its duration alone.
+ * Either form is one inline string to a reader — `sum 1h 59m`, `59m 51s`.
+ */
+function renderDurationFigure(row: SlaRow, seconds: number): ReactElement {
+  const text = formatDurationSeconds(seconds);
+  if (row.kind !== 'fleet') {
+    return renderFigure(text);
+  }
+  return (
+    <span style={NUMERIC_STYLE}>
+      <span style={MUTED_DETAIL_STYLE}>{FLEET_SUM_QUALIFIER}</span>
+      {text}
+    </span>
+  );
 }
 
 /**
@@ -317,18 +585,19 @@ function downtimeMinutesDetail(seconds: number): string | null {
 /**
  * The host column: the host's display name, or the fleet roll-up's label and
  * scope line. The fleet row is a muted aggregate, never a host-name styled row
- * and never a link.
+ * and never a link. Both forms keep `HOST_CELL_MIN_WIDTH` so the column can
+ * never be squeezed to the width of a single word.
  */
 function renderHostCell(row: SlaRow): ReactElement {
   if (row.kind === 'fleet') {
     return (
-      <div style={STACK_STYLE}>
+      <div style={HOST_CELL_STYLE}>
         <span style={FLEET_LABEL_STYLE}>{FLEET_LABEL}</span>
         <span style={MUTED_DETAIL_STYLE}>{fleetScopeDetail(row.fleet)}</span>
       </div>
     );
   }
-  return <span>{row.host.host_name}</span>;
+  return <span style={HOST_CELL_STYLE}>{row.host.host_name}</span>;
 }
 
 /** Downtime: the duration, plus its rounded minutes once it reaches a minute. */
@@ -337,7 +606,7 @@ function renderDowntimeCell(row: SlaRow): ReactElement {
   const minutes = downtimeMinutesDetail(seconds);
   return (
     <div style={{ ...STACK_STYLE, ...NUMERIC_STYLE }}>
-      <span>{formatDurationSeconds(seconds)}</span>
+      {renderDurationFigure(row, seconds)}
       {minutes === null ? null : <span style={MUTED_DETAIL_STYLE}>{minutes}</span>}
     </div>
   );
@@ -367,7 +636,10 @@ function renderMeanTimeCell(seconds: number | null | undefined): ReactElement {
 /**
  * Whether a row meets the report's target. This is the one comparison the
  * target column and the CSV projection both make, so neither can judge a host
- * differently: a non-finite percentage never meets a target.
+ * differently: a non-finite percentage never meets a target. The availability
+ * figure beside the verdict is printed with `formatAvailabilityPercent`, which
+ * takes this same raw comparison as its reference, so the figure and the badge
+ * cannot disagree.
  */
 function isMeetingTarget(row: SlaRow, target: number): boolean {
   const percent = figuresOf(row).availability_percent;
@@ -421,8 +693,9 @@ function renderReconciliationCell(row: SlaRow): ReactElement {
 
 /**
  * The text of a column's heading: its name, followed by its unit in
- * parentheses when it has one. Shared with the CSV projection's header row, so
- * the file and the screen qualify a column the same way.
+ * parentheses when it has one. `buildColumns`, the CSV projection's header row
+ * and the narrow layout's figure labels all take their wording from here, so
+ * the table, the file and the stacked cards cannot name a column differently.
  */
 function columnLabel(name: string, unit?: string): string {
   return unit === undefined ? name : `${name} (${unit})`;
@@ -437,70 +710,121 @@ function header(name: string, unit?: string): ReactElement {
 }
 
 /**
- * The ten columns, in the order the panel reads: identity, the interval-derived
- * figures, the target verdict, then the reconciliation cross-check last so it
- * can never sit where the availability figure belongs. Numeric columns are
- * right-aligned through the primitive's `align` prop and their headers state
- * the unit.
+ * One figure column of the report: the nine columns that follow the host
+ * column. The same spec drives the table's header and cells, the CSV header
+ * row and the narrow layout's labelled figures, so the three cannot state
+ * different columns, in a different order, under different labels.
+ */
+interface FigureColumn {
+  /** Stable column identity: React's key for the cell and the figure. */
+  readonly key: string;
+  /** The column's name, before its unit qualifier. */
+  readonly name: string;
+  /**
+   * Qualifier naming what the figure is measured from, printed in parentheses
+   * after the name — `Availability (intervals)` and `Reconciliation (samples)`
+   * are kept so neither figure can be read as the other. The duration columns
+   * carry none: the values state their own unit (`1h 59m`, `9s`, `2m`), and
+   * restating it in the header cost the five of them about 90 px of minimum
+   * width the panel does not have at a 1,280-wide viewport.
+   */
+  readonly unit?: string;
+  /** Numeric figures are right-aligned; the target verdict reads from the left. */
+  readonly align?: TableAlign;
+  /** The cell content for one row, judged against the report's target. */
+  readonly render: (row: SlaRow, target: number) => ReactElement;
+}
+
+/**
+ * The nine figure columns after the host column, in the order the panel reads
+ * them: the interval-derived figures, the target verdict, then the
+ * reconciliation cross-check last so it can never sit where the availability
+ * figure belongs.
+ */
+const FIGURE_COLUMNS: readonly FigureColumn[] = [
+  {
+    key: 'available',
+    name: 'Available',
+    align: 'right',
+    render: (row) => renderDurationFigure(row, figuresOf(row).available_seconds),
+  },
+  {
+    key: 'total',
+    name: 'Total',
+    align: 'right',
+    // Shown as the server computed it: the backend clips the total to the
+    // host's registered_at, so a new host legitimately has a short total, and
+    // sums the fleet's total across the hosts in scope (`sum`-qualified).
+    render: (row) => renderDurationFigure(row, figuresOf(row).total_seconds),
+  },
+  {
+    key: 'downtime',
+    name: 'Downtime',
+    align: 'right',
+    render: renderDowntimeCell,
+  },
+  {
+    key: 'availability',
+    name: 'Availability',
+    unit: 'intervals',
+    align: 'right',
+    // Printed at a precision that agrees with the raw comparison the Target
+    // column judges, so 99.897 against 99.9 reads `99.897%` beside "below
+    // target" rather than a rounded `99.90%` that appears to meet it, and
+    // tinted with the critical text tone while that comparison falls short.
+    render: renderAvailabilityCell,
+  },
+  {
+    key: 'incidents',
+    name: 'Incidents',
+    align: 'right',
+    render: (row) => renderFigure(formatCount(figuresOf(row).incident_count)),
+  },
+  {
+    key: 'mtta',
+    name: 'MTTA',
+    align: 'right',
+    render: (row) => renderMeanTimeCell(figuresOf(row).mtta_seconds),
+  },
+  {
+    key: 'mttr',
+    name: 'MTTR',
+    align: 'right',
+    render: (row) => renderMeanTimeCell(figuresOf(row).mttr_seconds),
+  },
+  {
+    key: 'target',
+    name: 'Target',
+    render: (row, target) => renderTargetCell(row, target),
+  },
+  {
+    key: 'reconciliation',
+    name: 'Reconciliation',
+    unit: 'samples',
+    align: 'right',
+    render: renderReconciliationCell,
+  },
+];
+
+/**
+ * The ten columns of the table, in the order the panel reads: the host column,
+ * then `FIGURE_COLUMNS`. Numeric columns are right-aligned through the
+ * primitive's `align` prop.
  */
 function buildColumns(target: number): TableColumn<SlaRow>[] {
   return [
-    { key: 'host', header: header('Host'), render: renderHostCell },
     {
-      key: 'available',
-      header: header('Available', 'duration'),
-      align: 'right',
-      render: (row) => renderFigure(formatDurationSeconds(figuresOf(row).available_seconds)),
+      key: 'host',
+      header: header(HOST_COLUMN_LABEL),
+      width: HOST_COLUMN_WIDTH,
+      render: renderHostCell,
     },
-    {
-      key: 'total',
-      header: header('Total', 'duration'),
-      align: 'right',
-      // Shown as the server computed it: the backend clips the total to the
-      // host's registered_at, so a new host legitimately has a short total.
-      render: (row) => renderFigure(formatDurationSeconds(figuresOf(row).total_seconds)),
-    },
-    {
-      key: 'downtime',
-      header: header('Downtime', 'duration'),
-      align: 'right',
-      render: renderDowntimeCell,
-    },
-    {
-      key: 'availability',
-      header: header('Availability', 'intervals'),
-      align: 'right',
-      render: (row) => renderFigure(formatPercent(figuresOf(row).availability_percent)),
-    },
-    {
-      key: 'incidents',
-      header: header('Incidents'),
-      align: 'right',
-      render: (row) => renderFigure(formatCount(figuresOf(row).incident_count)),
-    },
-    {
-      key: 'mtta',
-      header: header('MTTA', 'duration'),
-      align: 'right',
-      render: (row) => renderMeanTimeCell(figuresOf(row).mtta_seconds),
-    },
-    {
-      key: 'mttr',
-      header: header('MTTR', 'duration'),
-      align: 'right',
-      render: (row) => renderMeanTimeCell(figuresOf(row).mttr_seconds),
-    },
-    {
-      key: 'target',
-      header: header('Target'),
-      render: (row) => renderTargetCell(row, target),
-    },
-    {
-      key: 'reconciliation',
-      header: header('Reconciliation', 'samples'),
-      align: 'right',
-      render: renderReconciliationCell,
-    },
+    ...FIGURE_COLUMNS.map((column) => ({
+      key: column.key,
+      header: header(column.name, column.unit),
+      align: column.align,
+      render: (row: SlaRow) => column.render(row, target),
+    })),
   ];
 }
 
@@ -554,6 +878,74 @@ function rowKeyOf(row: SlaRow): string {
 }
 
 /* ============================================================================
+ * Narrow layout — one card per row, every column of the table as a figure
+ * ========================================================================== */
+
+/**
+ * One row of the narrow layout: a card whose heading is the row's name — the
+ * host's name, or the fleet label over its scope line — and whose figures are
+ * every column of the table, each labelled with that column's own label. The
+ * host column is the card's heading rather than a figure beside the others, so
+ * a narrow reader still meets the row's name first, and the figure it heads
+ * carries the `Host` label the table's first column header does.
+ */
+function renderNarrowRow(row: SlaRow, target: number): ReactElement {
+  return (
+    <li key={rowKeyOf(row)} style={NARROW_CARD_STYLE}>
+      <dl style={NARROW_GRID_STYLE}>
+        <div style={NARROW_HOST_FIGURE_STYLE}>
+          <dt style={NARROW_LABEL_STYLE}>{columnLabel(HOST_COLUMN_LABEL)}</dt>
+          <dd style={NARROW_HOST_VALUE_STYLE}>
+            <h3
+              style={
+                row.kind === 'fleet' ? NARROW_FLEET_HEADING_STYLE : NARROW_HOST_HEADING_STYLE
+              }
+            >
+              {row.kind === 'fleet' ? FLEET_LABEL : row.host.host_name}
+            </h3>
+            {row.kind === 'fleet' ? (
+              <span style={MUTED_DETAIL_STYLE}>{fleetScopeDetail(row.fleet)}</span>
+            ) : null}
+          </dd>
+        </div>
+        {FIGURE_COLUMNS.map((column) => (
+          <div key={column.key} style={NARROW_FIGURE_STYLE}>
+            <dt style={NARROW_LABEL_STYLE}>{columnLabel(column.name, column.unit)}</dt>
+            <dd style={NARROW_VALUE_STYLE}>{column.render(row, target)}</dd>
+          </div>
+        ))}
+      </dl>
+    </li>
+  );
+}
+
+/**
+ * The narrow layout's body: the rows as an ordered list of cards, named with
+ * the caption the table carries so a reader knows which report they are in and
+ * what its two figures are measured from. With no row to show it draws the same
+ * two `StateMessage` surfaces the `Table` primitive draws in its state cell —
+ * loading while a report is still on its way, the empty sentence otherwise.
+ */
+function renderNarrowBody(
+  rows: readonly SlaRow[],
+  target: number,
+  loading: boolean,
+): ReactElement {
+  if (rows.length === 0) {
+    return loading ? (
+      <StateMessage kind="loading" />
+    ) : (
+      <StateMessage kind="empty" message={EMPTY_MESSAGE} />
+    );
+  }
+  return (
+    <ol aria-label={TABLE_CAPTION} style={NARROW_LIST_STYLE}>
+      {rows.map((row) => renderNarrowRow(row, target))}
+    </ol>
+  );
+}
+
+/* ============================================================================
  * CSV projection — the table on screen as the file UptimePage downloads
  * ========================================================================== */
 
@@ -577,20 +969,13 @@ function csvRecord(fields: readonly string[]): string {
 
 /**
  * The CSV projection's header row: the ten columns `buildColumns` declares, in
- * the same order and with the same unit qualifiers. `columnLabel` formats both,
- * so the file cannot head a column differently from the screen.
+ * the same order and under the same labels, built from the same
+ * `HOST_COLUMN_LABEL`, `FIGURE_COLUMNS` and `columnLabel` the screen uses, so
+ * the file cannot head a column differently from the table.
  */
 const CSV_HEADER_FIELDS: readonly string[] = [
-  columnLabel('Host'),
-  columnLabel('Available', 'duration'),
-  columnLabel('Total', 'duration'),
-  columnLabel('Downtime', 'duration'),
-  columnLabel('Availability', 'intervals'),
-  columnLabel('Incidents'),
-  columnLabel('MTTA', 'duration'),
-  columnLabel('MTTR', 'duration'),
-  columnLabel('Target'),
-  columnLabel('Reconciliation', 'samples'),
+  columnLabel(HOST_COLUMN_LABEL),
+  ...FIGURE_COLUMNS.map((column) => columnLabel(column.name, column.unit)),
 ];
 
 /**
@@ -612,18 +997,30 @@ function reconciliationText(row: SlaRow): string {
 }
 
 /**
+ * A row's duration field in the CSV projection: the same words the screen
+ * renders. The fleet roll-up's durations are sums of the per-host rows, so its
+ * fields carry the `sum` qualifier its cells do; a host row states the duration
+ * alone.
+ */
+function durationText(row: SlaRow, seconds: number): string {
+  const text = formatDurationSeconds(seconds);
+  return row.kind === 'fleet' ? `${FLEET_SUM_QUALIFIER}${text}` : text;
+}
+
+/**
  * One CSV record's fields: the figures the table renders for that row, in the
  * table's column order. The fleet row names itself with `FLEET_LABEL`, exactly
- * as its host cell does.
+ * as its host cell does, and qualifies its summed durations with `sum` as its
+ * cells do.
  */
 function csvRowFields(row: SlaRow, target: number): string[] {
   const figures = figuresOf(row);
   return [
     row.kind === 'fleet' ? FLEET_LABEL : row.host.host_name,
-    formatDurationSeconds(figures.available_seconds),
-    formatDurationSeconds(figures.total_seconds),
-    formatDurationSeconds(figures.downtime_seconds),
-    formatPercent(figures.availability_percent),
+    durationText(row, figures.available_seconds),
+    durationText(row, figures.total_seconds),
+    durationText(row, figures.downtime_seconds),
+    formatAvailabilityPercent(figures.availability_percent, target),
     formatCount(figures.incident_count),
     meanTimeText(figures.mtta_seconds),
     meanTimeText(figures.mttr_seconds),
@@ -692,6 +1089,48 @@ export function SlaReportTable(props: SlaReportTableProps): ReactElement {
   }, [report]);
 
   const hasRows = view.rows.length > 0;
+  const showsReport = errorMessage === null && report !== undefined;
+
+  /*
+   * The panel body's measured width decides which presentation the report
+   * takes: the table from `WIDE_LAYOUT_MIN_PX` up, the stacked cards below it.
+   * It is measured rather than queried with a media query because the panel,
+   * not the viewport, is what has to hold the ten columns. A width of 0 — jsdom
+   * lays nothing out — or no `ResizeObserver` at all leaves the table in place:
+   * the wide layout states the whole report, so a width that is not known never
+   * narrows it.
+   */
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const [bodyWidth, setBodyWidth] = useState<number | null>(null);
+
+  useLayoutEffect(() => {
+    const bodyElement = bodyRef.current;
+    if (!showsReport || bodyElement === null || typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+    const measure = (width: number): void => {
+      if (width > 0) {
+        // Only a width the layout depends on is worth a re-render.
+        setBodyWidth((previous) => (previous === width ? previous : width));
+      }
+    };
+    // Measured before the browser paints: the observer's own first notification
+    // arrives after a frame, and no frame should paint a table into a panel too
+    // narrow to show its last column.
+    measure(bodyElement.getBoundingClientRect().width);
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry !== undefined) {
+        measure(entry.contentRect.width);
+      }
+    });
+    observer.observe(bodyElement);
+    return () => {
+      observer.disconnect();
+    };
+  }, [showsReport]);
+
+  const narrow = bodyWidth !== null && bodyWidth > 0 && bodyWidth < WIDE_LAYOUT_MIN_PX;
 
   let body: ReactElement;
   if (errorMessage !== null) {
@@ -708,22 +1147,27 @@ export function SlaReportTable(props: SlaReportTableProps): ReactElement {
       // horizontal scroll region (`components/ui/Table.tsx`), and an ancestor
       // with `overflow-x: auto` would be a second scroller that clips that
       // region's own focus ring — so this wrapper sets no style at all. It
-      // carries `aria-busy` and nothing else, because the primitive takes no
-      // busy prop and its loading row is deliberately suppressed while rows
-      // exist (`loading={loading && !hasRows}`).
-      <div aria-busy={loading ? true : undefined}>
-        <Table<SlaRow>
-          columns={view.columns}
-          rows={view.rows}
-          rowKey={rowKeyOf}
-          // The report on screen carries its own in-flight affordance — the
-          // `aria-busy` above and the header's `Updating…` note — so the
-          // primitive's loading row is suppressed while rows exist and
-          // `loading` is passed only when there is nothing to show yet.
-          loading={loading && !hasRows}
-          empty={EMPTY_MESSAGE}
-          caption={TABLE_CAPTION}
-        />
+      // carries `aria-busy` and the ref the panel body's width is measured
+      // through, and nothing else, because the primitive takes no busy prop and
+      // its loading row is deliberately suppressed while rows exist
+      // (`loading={loading && !hasRows}`).
+      <div aria-busy={loading ? true : undefined} ref={bodyRef}>
+        {narrow ? (
+          renderNarrowBody(view.rows, report.target, loading)
+        ) : (
+          <Table<SlaRow>
+            columns={view.columns}
+            rows={view.rows}
+            rowKey={rowKeyOf}
+            // The report on screen carries its own in-flight affordance — the
+            // `aria-busy` above and the header's `Updating…` note — so the
+            // primitive's loading row is suppressed while rows exist and
+            // `loading` is passed only when there is nothing to show yet.
+            loading={loading && !hasRows}
+            empty={EMPTY_MESSAGE}
+            caption={TABLE_CAPTION}
+          />
+        )}
       </div>
     );
   }
@@ -732,7 +1176,7 @@ export function SlaReportTable(props: SlaReportTableProps): ReactElement {
     report === undefined ? undefined : (
       <>
         {loading && hasRows ? <span style={HEADER_NOTE_STYLE}>{UPDATING_LABEL}</span> : null}
-        <span style={HEADER_NOTE_STYLE}>Target {formatPercent(report.target, 1)}</span>
+        <span style={HEADER_NOTE_STYLE}>Target {formatTargetPercent(report.target)}</span>
       </>
     );
 

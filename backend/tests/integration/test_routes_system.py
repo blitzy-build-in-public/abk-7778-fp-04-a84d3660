@@ -8,8 +8,10 @@ viewer with ``database.ok`` true from a real ``SELECT 1`` while a store that can
 reached reports ``storage_unavailable`` and still answers 200; the channel status is exactly
 ``{email: {enabled, from}, slack: {enabled}}`` for an admin and ``403`` for a viewer; a
 viewer's ``stream`` ticket is consumable exactly once and then refused; a viewer is refused
-a ``logs`` ticket while an operator gets one bound to the host and source it names; and no
-ticket value reaches a log record or a response header.
+a ``logs`` ticket while an operator gets one bound to the host and source it names; sixty
+ticket mints a minute pass for one user while the sixty-first answers ``429 rate_limited``
+with ``Retry-After`` and mints nothing; and no ticket value reaches a log record or a
+response header.
 
 The harness is the shared one in ``tests/conftest.py``: the schema is truncated around every
 test, the application is ``app.main.create_app`` driven through ``httpx.ASGITransport``
@@ -27,6 +29,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,8 +37,10 @@ import httpx
 import pytest
 
 from app import static_bundle
+from app.api import routes_system as routes_system_module
 from app.api.deps import get_settings_dep
 from app.schemas.common import AppError, ErrorCode
+from app.security.ratelimit import TICKETS_PER_USER, Limiter
 from app.security.tickets import TicketResource, params_digest, tickets
 from app.services import health as health_module
 from app.services import notifications
@@ -293,3 +298,53 @@ async def test_an_operator_mints_a_containers_ticket_for_a_real_host(
         params=params,
     )
     assert consumed.params_digest == params_digest(params)
+
+
+def _frozen_clock() -> float:
+    """Return one constant instant, so no bucket refills while a test runs."""
+    return 1_000.0
+
+
+async def test_the_sixty_first_ticket_mint_in_a_minute_is_rate_limited(
+    client: httpx.AsyncClient,
+    viewer_headers: dict[str, str],
+    operator_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sixty mints a minute pass per user and the sixty-first is ``429`` with ``Retry-After``.
+
+    The limit is a dependency on the route and its limiter is replaced with one on a pinned
+    clock — the same seam the search and terminal suites use on their own routers — so only
+    the count decides the answer. The refused call mints nothing, and a second authenticating
+    user's mint is answered ``201`` because the bucket is keyed on the principal.
+    """
+    monkeypatch.setattr(routes_system_module, "limiter", Limiter(clock=_frozen_clock))
+    allowed, window = TICKETS_PER_USER
+    assert (allowed, window) == (60, timedelta(minutes=1)), "the published ticket-mint limit"
+
+    for _ in range(allowed):
+        accepted = await client.post(
+            "/api/v1/stream/tickets",
+            json={"resource": "stream"},
+            headers=viewer_headers,
+        )
+        assert accepted.status_code == 201, accepted.text
+    assert len(tickets) == allowed
+
+    refused = await client.post(
+        "/api/v1/stream/tickets",
+        json={"resource": "stream"},
+        headers=viewer_headers,
+    )
+
+    assert refused.status_code == 429, refused.text
+    assert refused.json()["error"]["code"] == ErrorCode.rate_limited.value
+    assert 1 <= int(refused.headers["Retry-After"]) <= int(window.total_seconds())
+    assert len(tickets) == allowed, "the refused mint added a ticket"
+
+    other = await client.post(
+        "/api/v1/stream/tickets",
+        json={"resource": "stream"},
+        headers=operator_headers,
+    )
+    assert other.status_code == 201, "another user's allowance is untouched"

@@ -11,9 +11,10 @@
  * - An empty service list is an empty state, never an error (plan 0.7.5): a
  *   host with no recognised service says so and names why a service appears.
  * - A host without systemd reports `unit: null` (plan 0.4.3, 0.10.1). Every
- *   simulated host is one, so the Unit / process column names the process from
- *   the service's own `display_name` alongside its listening ports instead of
- *   leaving the cell blank, and the table says once that the host has no units.
+ *   simulated host is one, so the Unit / process column names the process the
+ *   API reports in `service.process`, falling back to `display_name` when the
+ *   host named no process, alongside its listening ports instead of leaving the
+ *   cell blank, and the table says once that the host has no units.
  * - A failed read keeps its error through the 30 s poll. TanStack Query's
  *   query-core clears `error` and reports `status: 'pending'` while it fetches
  *   a query that holds no `data` (`fetchState`), so the poll that follows a
@@ -37,13 +38,14 @@
  * red badge still means something is wrong (plan 0.7.5).
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, ReactElement } from 'react';
+import type { CSSProperties, ReactElement, RefObject } from 'react';
 import { useParams } from 'react-router';
 
 import type { ApiRequestError } from '../../api/client';
 import { useRunProbe, useServiceHealth, useServices } from '../../api/queries';
 import type { TimeWindow } from '../../api/queries';
 import type {
+  Service,
   ServiceHealthEvent,
   ServiceProbeResult,
   ServiceStatus,
@@ -123,6 +125,15 @@ const NO_SYSTEMD_NOTICE =
 /** Second line of the Unit / process cell on a systemd-less host. */
 const NO_SYSTEMD_UNIT_LABEL = 'no systemd unit';
 
+/** Separates the unit/process name from its ports in the compact Service cell. */
+const CELL_VALUE_SEPARATOR = ' · ';
+
+/** The word before the listening ports on the compact Service cell's third line. */
+const PORTS_LABEL = 'ports ';
+
+/** Said instead of `ports …` when the compact Service cell's service listens on none. */
+const NO_PORTS_LABEL = 'no listening ports';
+
 /** Marks the selected row in the services table's caption. */
 const SELECTED_LABEL = 'selected';
 
@@ -177,13 +188,38 @@ const DISPLAY_TICK_MS = 1_000;
  * Column widths, as percentages of the table: the caller's own geometry,
  * forwarded verbatim by `Table` to the header and body cells. Widths are layout
  * rather than design values.
+ *
+ * `lastCheck` carries the largest share because the single-line timestamp
+ * (`14:02:11 · 12 s ago`) needs ~193 px: at the wide layout's 1049 px region
+ * (1280 viewport) 26% leaves ~249 px of content beside the cell padding. A
+ * region below {@link COMPACT_LAYOUT_WIDTH_PX} uses the compact widths instead.
  */
 const SERVICE_COLUMN_WIDTHS = {
-  service: '26%',
-  unit: '26%',
-  ports: '16%',
-  health: '14%',
-  lastCheck: '18%',
+  service: '22%',
+  unit: '24%',
+  ports: '12%',
+  health: '16%',
+  lastCheck: '26%',
+} as const;
+
+/**
+ * Width, in CSS pixels, of the services card body below which the table drops
+ * from the five-column layout to the compact three-column one (vis-F86).
+ *
+ * Measured in Chrome: the five-column table's min-content is ~565 px for the
+ * simulated host's statuses and ~595 px with a `degraded` badge, so no region
+ * at or above this threshold scrolls sideways. The 537 px region at 768 and the
+ * 279 px region at 375 are both below it; the compact set's min-content is its
+ * three nowrap headers plus the widest badge (~279 px with `degraded`, ~249 px
+ * for the simulated host's `ok` rows), so it fits the 279 px region.
+ */
+const COMPACT_LAYOUT_WIDTH_PX = 640;
+
+/** Column widths of the compact layout, as percentages of the table. */
+const SERVICE_COMPACT_COLUMN_WIDTHS = {
+  service: '30%',
+  health: '20%',
+  lastCheck: '50%',
 } as const;
 
 const HEALTH_COLUMN_WIDTHS = {
@@ -264,11 +300,34 @@ const styles = {
     lineHeight: lineHeight.tight,
     overflowWrap: 'break-word',
   },
+  /**
+   * The compact layout's third Service line: the unit or process name and the
+   * listening ports, set like `secondary` but breakable anywhere so a long
+   * monospace name still fits the 279 px region at 375 (vis-F86).
+   */
+  secondaryWrapped: {
+    color: colors.textMuted,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.xs,
+    lineHeight: lineHeight.tight,
+    overflowWrap: 'anywhere',
+  },
   /** Identifiers, port lists, unit names and timestamps: the monospace stack. */
   mono: {
     color: colors.text,
     fontFamily: fonts.mono,
     overflowWrap: 'break-word',
+  },
+  /**
+   * The wide layout's timestamp: the monospace stack held to one line, so the
+   * check time and its age never split across two or three lines. The compact
+   * layout keeps `mono` so the timestamp can wrap inside a narrow column.
+   */
+  time: {
+    color: colors.text,
+    fontFamily: fonts.mono,
+    overflowWrap: 'break-word',
+    whiteSpace: 'nowrap',
   },
   /** A sentence beneath the table, set apart from the rows without a rule. */
   notice: {
@@ -367,6 +426,26 @@ function portsText(ports: readonly number[]): string {
   return ports.length === 0 ? PLACEHOLDER : ports.join(', ');
 }
 
+/**
+ * The unit or process a row is named by in the compact layout: the systemd unit
+ * when the host reported one, else the process the API resolved for the
+ * service, else the display name — the same precedence the wide layout's Unit /
+ * process cell and Service cell carry across their two columns.
+ */
+function unitOrProcessText(service: Service): string {
+  return service.unit ?? service.process ?? service.display_name;
+}
+
+/**
+ * The listening ports as the compact Service cell's third line reads them, e.g.
+ * `ports 6379`, or the words a service listening on none reads instead of the
+ * wide cell's placeholder: `[]` is a fact (plan 0.7.3) and the narrow layout
+ * has room to say it.
+ */
+function compactPortsText(ports: readonly number[]): string {
+  return ports.length === 0 ? NO_PORTS_LABEL : `${PORTS_LABEL}${ports.join(', ')}`;
+}
+
 /** Whole milliseconds as the Latency cell reads them; absent stays a placeholder. */
 function latencyText(latencyMs: number | null): string {
   if (latencyMs === null || !Number.isFinite(latencyMs)) {
@@ -461,6 +540,58 @@ function useDisplayClock(): number {
 }
 
 /* ============================================================================
+ * Layout width
+ * ========================================================================== */
+
+/**
+ * True while the services card's body is narrower than
+ * {@link COMPACT_LAYOUT_WIDTH_PX}, so the table can drop to its compact column
+ * set (vis-F86).
+ *
+ * The width is read from the body's own box rather than from a viewport media
+ * query: the card's width follows the shell's sidebar and the host header as
+ * well as the window, so only the box the table lives in says whether the five
+ * columns fit. `clientWidth` gives the first value, then a `ResizeObserver`
+ * reports every change — a window resize, or the sidebar collapsing — and is
+ * disconnected on unmount. A zero width (the first paint before layout, or a
+ * hidden tab) says nothing about the region and leaves the choice as it was; a
+ * host without `ResizeObserver` keeps the wide layout. `active` is the state of
+ * the body's mount: when an error swaps the body out and a successful retry
+ * brings it back, the observer reattaches to the new element.
+ */
+function useCompactTable(ref: RefObject<HTMLDivElement | null>, active: boolean): boolean {
+  const [compact, setCompact] = useState(false);
+
+  useEffect(() => {
+    const container = ref.current;
+    if (!active || container === null) {
+      return undefined;
+    }
+    const apply = (width: number): void => {
+      if (width > 0) {
+        setCompact(width < COMPACT_LAYOUT_WIDTH_PX);
+      }
+    };
+    apply(container.clientWidth);
+    if (typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry !== undefined) {
+        apply(entry.contentRect.width);
+      }
+    });
+    observer.observe(container);
+    return () => {
+      observer.disconnect();
+    };
+  }, [ref, active]);
+
+  return compact;
+}
+
+/* ============================================================================
  * Cells
  * ========================================================================== */
 
@@ -468,6 +599,12 @@ function useDisplayClock(): number {
 interface LastCheckCellProps {
   lastCheck: string | null;
   now: number;
+  /**
+   * True in the wide layout, where the column holds the whole timestamp on one
+   * line. False in the compact layout, where the timestamp wraps instead of
+   * widening the table past its region.
+   */
+  nowrap: boolean;
 }
 
 /**
@@ -478,15 +615,19 @@ interface LastCheckCellProps {
  * `last_check: null` (plan 0.7.3) and reads the placeholder. A check time ahead
  * of the browser's clock — skew, not silence — is clamped to an age of zero
  * rather than printed negative.
+ *
+ * The wide layout draws the timestamp on one line (`styles.time`): the column
+ * is wide enough for the whole string, so a split line would only cost row
+ * height. The compact layout lets it wrap inside the column.
  */
-function LastCheckCell({ lastCheck, now }: LastCheckCellProps): ReactElement {
+function LastCheckCell({ lastCheck, now, nowrap }: LastCheckCellProps): ReactElement {
   const at = lastCheck === null ? null : parseTimestamp(lastCheck);
   if (at === null) {
     return <span style={styles.muted}>{PLACEHOLDER}</span>;
   }
   const age = Math.max(0, now - at);
   return (
-    <time dateTime={lastCheck ?? undefined} style={styles.mono}>
+    <time dateTime={lastCheck ?? undefined} style={nowrap ? styles.time : styles.mono}>
       {`${CLOCK_FORMATTER.format(new Date(at))}${TIME_AGE_SEPARATOR}${formatAge(age)} ago`}
     </time>
   );
@@ -701,6 +842,109 @@ function ServiceHealthHistory({
 }
 
 /* ============================================================================
+ * Column sets
+ * ========================================================================== */
+
+/**
+ * The five-column services table: service, unit or process, ports, health and
+ * last check. It is the layout for every card body at least
+ * {@link COMPACT_LAYOUT_WIDTH_PX} wide, where its min-content fits, and it
+ * holds the Last check timestamp to one line.
+ */
+function wideServiceColumns(now: number): TableColumn<ServiceWithStatus>[] {
+  return [
+    {
+      key: 'service',
+      header: SERVICE_HEADERS.service,
+      width: SERVICE_COLUMN_WIDTHS.service,
+      render: (row) => (
+        <span style={styles.stacked}>
+          <span>{row.service.display_name}</span>
+          <span style={styles.secondary}>{row.service.signature}</span>
+        </span>
+      ),
+    },
+    {
+      key: 'unit',
+      header: SERVICE_HEADERS.unit,
+      width: SERVICE_COLUMN_WIDTHS.unit,
+      render: (row) =>
+        row.service.unit === null ? (
+          // Plan 0.4.3/0.10.1: no systemd unit to name, so the cell names the
+          // process the API reports for the service — falling back to
+          // `display_name` when the host named none — and says why there is no
+          // unit. Plan 0.10.2 row 5 lists the process name beside signature,
+          // ports and health.
+          <span style={styles.stacked}>
+            <span style={styles.mono}>{row.service.process ?? row.service.display_name}</span>
+            <span style={styles.secondary}>{NO_SYSTEMD_UNIT_LABEL}</span>
+          </span>
+        ) : (
+          <span style={styles.mono}>{row.service.unit}</span>
+        ),
+    },
+    {
+      key: 'ports',
+      header: SERVICE_HEADERS.ports,
+      width: SERVICE_COLUMN_WIDTHS.ports,
+      render: (row) => <span style={styles.mono}>{portsText(row.service.ports)}</span>,
+    },
+    {
+      key: 'health',
+      header: SERVICE_HEADERS.health,
+      width: SERVICE_COLUMN_WIDTHS.health,
+      render: (row) => <StatusBadge tone={serviceStatusTone(row.status)} label={row.status} />,
+    },
+    {
+      key: 'last-check',
+      header: SERVICE_HEADERS.lastCheck,
+      width: SERVICE_COLUMN_WIDTHS.lastCheck,
+      render: (row) => <LastCheckCell lastCheck={row.last_check} now={now} nowrap />,
+    },
+  ];
+}
+
+/**
+ * The compact three-column services table used below
+ * {@link COMPACT_LAYOUT_WIDTH_PX} (vis-F86): service, health and last check.
+ *
+ * The unit or process name and the listening ports move into the Service cell's
+ * third line so no value the wide table shows is lost, and the Last check
+ * timestamp wraps inside its column instead of widening the table past the
+ * region. The headers are the wide table's own words.
+ */
+function compactServiceColumns(now: number): TableColumn<ServiceWithStatus>[] {
+  return [
+    {
+      key: 'service',
+      header: SERVICE_HEADERS.service,
+      width: SERVICE_COMPACT_COLUMN_WIDTHS.service,
+      render: (row) => (
+        <span style={styles.stacked}>
+          <span>{row.service.display_name}</span>
+          <span style={styles.secondary}>{row.service.signature}</span>
+          <span style={styles.secondaryWrapped}>
+            {`${unitOrProcessText(row.service)}${CELL_VALUE_SEPARATOR}${compactPortsText(row.service.ports)}`}
+          </span>
+        </span>
+      ),
+    },
+    {
+      key: 'health',
+      header: SERVICE_HEADERS.health,
+      width: SERVICE_COMPACT_COLUMN_WIDTHS.health,
+      render: (row) => <StatusBadge tone={serviceStatusTone(row.status)} label={row.status} />,
+    },
+    {
+      key: 'last-check',
+      header: SERVICE_HEADERS.lastCheck,
+      width: SERVICE_COMPACT_COLUMN_WIDTHS.lastCheck,
+      render: (row) => <LastCheckCell lastCheck={row.last_check} now={now} nowrap={false} />,
+    },
+  ];
+}
+
+/* ============================================================================
  * Services tab
  * ========================================================================== */
 
@@ -726,8 +970,9 @@ interface RetainedFailure {
  * It reads the host id from the route and the services from
  * `GET /api/v1/services?host_id=`; the tab holds no server state of its own
  * (plan 0.14.1) — the only local state is which row is selected, the display
- * clock and the last read failure, held only while the cache holds no rows for
- * this host so a poll cannot blank the error state. The on-demand probe's
+ * clock, the measured card width that picks the column set, and the last read
+ * failure, held only while the cache holds no rows for this host so a poll
+ * cannot blank the error state. The on-demand probe's
  * outcome is the mutation's own state (`useRunProbe`) and is shown only for the
  * host it ran against; the table it refreshes reaches the new health through
  * the `['services']` invalidation, never through a local copy of the result.
@@ -752,6 +997,8 @@ export function ServicesTab(): ReactElement {
   const [selectedServiceId, setSelectedServiceId] = useState<number | null>(null);
   const [lastFailure, setLastFailure] = useState<RetainedFailure | null>(null);
   const now = useDisplayClock();
+  // The card body whose width picks the column set (vis-F86).
+  const bodyRef = useRef<HTMLDivElement | null>(null);
 
   // query-core's `fetchState` clears `error` and sets `status: 'pending'` on
   // every fetch of a query that holds no `data`
@@ -776,6 +1023,7 @@ export function ServicesTab(): ReactElement {
   const retained =
     lastFailure !== null && lastFailure.hostId === hostId ? lastFailure.error : null;
   const shownError = services.error ?? (services.data === undefined ? retained : null);
+  const compactLayout = useCompactTable(bodyRef, shownError === null);
   const rows = services.data ?? EMPTY_SERVICES;
   const selectedService =
     selectedServiceId === null
@@ -802,53 +1050,9 @@ export function ServicesTab(): ReactElement {
       ? SERVICES_CAPTION
       : `${SERVICES_CAPTION} — ${selectedService.service.display_name} ${SELECTED_LABEL}`;
 
-  const columns: TableColumn<ServiceWithStatus>[] = [
-    {
-      key: 'service',
-      header: SERVICE_HEADERS.service,
-      width: SERVICE_COLUMN_WIDTHS.service,
-      render: (row) => (
-        <span style={styles.stacked}>
-          <span>{row.service.display_name}</span>
-          <span style={styles.secondary}>{row.service.signature}</span>
-        </span>
-      ),
-    },
-    {
-      key: 'unit',
-      header: SERVICE_HEADERS.unit,
-      width: SERVICE_COLUMN_WIDTHS.unit,
-      render: (row) =>
-        row.service.unit === null ? (
-          // Plan 0.4.3/0.10.1: no systemd unit to name, so the cell names the
-          // process the service was matched from and says why there is no unit.
-          <span style={styles.stacked}>
-            <span style={styles.mono}>{row.service.display_name}</span>
-            <span style={styles.secondary}>{NO_SYSTEMD_UNIT_LABEL}</span>
-          </span>
-        ) : (
-          <span style={styles.mono}>{row.service.unit}</span>
-        ),
-    },
-    {
-      key: 'ports',
-      header: SERVICE_HEADERS.ports,
-      width: SERVICE_COLUMN_WIDTHS.ports,
-      render: (row) => <span style={styles.mono}>{portsText(row.service.ports)}</span>,
-    },
-    {
-      key: 'health',
-      header: SERVICE_HEADERS.health,
-      width: SERVICE_COLUMN_WIDTHS.health,
-      render: (row) => <StatusBadge tone={serviceStatusTone(row.status)} label={row.status} />,
-    },
-    {
-      key: 'last-check',
-      header: SERVICE_HEADERS.lastCheck,
-      width: SERVICE_COLUMN_WIDTHS.lastCheck,
-      render: (row) => <LastCheckCell lastCheck={row.last_check} now={now} />,
-    },
-  ];
+  const columns: TableColumn<ServiceWithStatus>[] = compactLayout
+    ? compactServiceColumns(now)
+    : wideServiceColumns(now);
 
   return (
     <div style={styles.root}>
@@ -866,7 +1070,7 @@ export function ServicesTab(): ReactElement {
             }}
           />
         ) : (
-          <div style={styles.body}>
+          <div style={styles.body} ref={bodyRef}>
             <div style={styles.probeBar}>
               {/* Plan 0.7.5: the probe is an operator action, so a viewer reads
                   why it is unavailable instead of facing a dead control. */}
@@ -903,6 +1107,9 @@ export function ServicesTab(): ReactElement {
               onRowClick={(row) => {
                 setSelectedServiceId(row.service.id);
               }}
+              selectedRowKey={
+                selectedService === null ? null : String(selectedService.service.id)
+              }
               caption={caption}
             />
             {hasNoSystemd ? <p style={styles.notice}>{NO_SYSTEMD_NOTICE}</p> : null}

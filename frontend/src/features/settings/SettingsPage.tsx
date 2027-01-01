@@ -39,11 +39,11 @@
  *   `/settings` in `RoleGate role="admin"`, and the gate is repeated around the
  *   whole page — heading and lead sentence included — so mounting this component
  *   anywhere else (a component test, a future route) still keeps the panels
- *   from mounting and from issuing their reads. A role that
- *   may not open the screen reads `RoleGate`'s own reason in place of the page,
- *   never an empty settings shell that looks broken (plan 0.7.5). During session
- *   bootstrap the gate renders nothing at all, and the route guard owns the
- *   loading state meanwhile.
+ *   from mounting and from issuing their reads. A role that may not open the
+ *   screen reads `RoleGate`'s own reason inside a panel headed by the page's
+ *   own heading, never an empty settings shell that looks broken (plan 0.7.5).
+ *   During session bootstrap the gate renders nothing at all, and the route
+ *   guard owns the loading state meanwhile.
  * - **No secret is read, held or passed here** (plan 0.4.7). The page renders
  *   panels and nothing else: it never touches an agent token, a password, an
  *   SMTP value or a webhook URL, and it passes every panel no props at all.
@@ -93,13 +93,13 @@ const styles = {
     gap: space[6],
     inlineSize: '100%',
     /**
-     * DESIGN_SYSTEM_GAP: `theme.ts` exports no layout-width token, so the column
-     * is bounded by composing the largest spacing step — twenty-four of it —
-     * as `LoginPage` does, rather than writing a length literal here. It keeps
-     * the tables readable on a wide monitor and the column full width on a
-     * phone.
+     * DESIGN_SYSTEM_GAP: `theme.ts` exports no layout-width token. The
+     * readable-width cap belongs to the shell's shared content frame in
+     * `AppShell` (twenty-four steps of the largest spacing step, centred in the
+     * content column), so every screen — this one included — aligns to the same
+     * column on a wide monitor and stays full width on a phone; this screen
+     * adds no cap of its own.
      */
-    maxInlineSize: `calc(${space[8]} * 24)`,
     minInlineSize: 0,
     color: colors.text,
     fontFamily: fonts.body,
@@ -137,8 +137,10 @@ const styles = {
 
 /**
  * The `/settings` route: the admin `RoleGate` around one page heading, its lead
- * sentence and the administration panels. It renders no control, holds no state
- * and issues no request of its own.
+ * sentence and the administration panels. The heading is also the gate's own
+ * panel title, so a role below admin reads the reason inside a panel headed
+ * "Settings" rather than a lone grey line. It renders no control, holds no
+ * state and issues no request of its own.
  */
 export function SettingsPage(): ReactElement {
   // Names the region from the heading it already renders, so a screen reader
@@ -146,12 +148,19 @@ export function SettingsPage(): ReactElement {
   const titleId = useId();
 
   return (
-    <RoleGate required="admin">
+    <RoleGate
+      required="admin"
+      title={
+        <h1 style={styles.title}>
+          {PAGE_TITLE}
+        </h1>
+      }
+    >
       <section aria-labelledby={titleId} style={styles.root}>
         {/*
-          The heading and its lead sentence live inside the gate with the
-          panels: a non-admin reads `RoleGate`'s reason in place of the whole
-          page rather than a title over an empty shell.
+          An admin reads the heading, its lead sentence and the panels; a
+          non-admin reads the reason inside the gate's panel under that same
+          heading, never a title over an empty shell.
         */}
         <header style={styles.header}>
           <h1 id={titleId} style={styles.title}>

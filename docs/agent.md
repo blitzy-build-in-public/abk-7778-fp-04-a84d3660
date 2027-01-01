@@ -352,6 +352,13 @@ with a resolved commit), and the restart is `systemctl restart <service_name>` o
 A host with no booted systemd refuses a `systemd` target with `systemd_unavailable` before any git
 work is done, which is why the simulated hosts take the `compose` path.
 
+The local `deployment_targets` are also the host's grant for pushed deployment targets: a
+`config.sync` push may narrow what the host deploys to the `repo_path` and `compose_file` paths
+these targets already declare, and a pushed target whose `repo_path` or `compose_file` lies
+outside them is refused, dropped from the pushed list and reported in the agent's answer while
+the rest of the push applies. A host that lists no deployment target grants no deployable path
+and refuses every pushed target.
+
 ### `service_checks`
 
 Health checks the host administrator adds on top of automatic service discovery. Their results
@@ -441,13 +448,26 @@ list entries the index as well.
 ### The `allowed_roots` guard and `config.sync`
 
 The control plane manages `log_sources`, `deployment_targets` and `service_checks` from the
-dashboard and pushes them over a `config.sync` frame. The agent validates every pushed path
-against its local `allowed_roots` and refuses anything outside them, so a compromised control
-plane cannot turn the agent into a file reader for arbitrary paths. A push replaces those three
-lists wholesale, is refused if it would grant a log root the local file does not already carry,
-and is persisted to `<state_dir>/config.effective.json` so the agent adopts it on its next cycle
-without a restart. A restart reads `agent.yaml` first and reconciles the effective file against
-it, and a corrupt effective file is logged and ignored rather than stopping the agent.
+dashboard and pushes them over a `config.sync` frame. The agent anchors every pushed path to
+the paths its local `agent.yaml` grants: a log source's `path` and every one of its
+`allowed_roots` entries must lie inside a root the local `log_sources` already grant, and a
+deployment target's `repo_path` and `compose_file` must lie inside the `repo_path` or
+`compose_file` of one of the local `deployment_targets`. A push may narrow those paths but can
+never widen them, so a compromised control plane cannot turn the agent into a file reader, a
+`git` runner or a `docker compose` runner for arbitrary paths.
+
+A refused entry does not disrupt the host or the rest of the push. The agent admits the valid
+entries, drops the offending ones, replaces the three lists wholesale with the admitted subset,
+and persists that subset to `<state_dir>/config.effective.json` so it adopts it on its next
+cycle without a restart. Its answer carries the counts it admitted — `log_sources`,
+`deployment_targets`, `service_checks` — and, when it refused any, a `rejected` array naming
+each refused entry's `list`, `index`, `id` and `reason`; the refusal is logged as a warning
+that carries the reasons and never the pushed payload. A push whose every entry is refused is
+applied as an empty configuration, exactly as wholesale replacement always has been. A push the
+agent refuses whole — a malformed frame, an unknown field or trailing data — is answered with
+an `invalid_payload` error and changes nothing. A restart reads `agent.yaml` first and
+reconciles the effective file against it, and a corrupt effective file is logged and ignored
+rather than stopping the agent.
 
 Everything else — `backend_url`, `host_id`, `token_file`, `report_interval`, `state_dir`,
 `spool_max_bytes`, `pty`, `docker` and `synthetic` — is host administrator configuration and can

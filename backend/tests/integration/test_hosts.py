@@ -92,8 +92,9 @@ HOST_READ_KEYS: frozenset[str] = frozenset(
     }
 )
 
-#: The three members of ``HostDetail`` and the four counts it carries (plan 0.7.3).
-HOST_DETAIL_KEYS: frozenset[str] = frozenset({"host", "counts", "latest_metrics"})
+#: The three members of ``HostDetail``, the four counts it carries (plan 0.7.3) and the
+#: additive outcome of the host's last ``config.sync`` push (plan 0.4.3, plan 0.14.1).
+HOST_DETAIL_KEYS: frozenset[str] = frozenset({"host", "counts", "latest_metrics", "config_sync"})
 HOST_COUNT_KEYS: frozenset[str] = frozenset(
     {"open_alerts", "services", "deployments", "log_sources"}
 )
@@ -743,7 +744,15 @@ async def test_a_log_source_is_created_by_an_admin_and_read_by_a_viewer(
     body = created.json()
     assert set(body) == {"source"}
     source = body["source"]
-    assert set(source) == {"id", "name", "path", "allowed_root", "enabled", "last_seen_size"}
+    assert set(source) == {
+        "id",
+        "name",
+        "path",
+        "allowed_root",
+        "enabled",
+        "last_seen_size",
+        "rejection_reason",
+    }
     assert source["name"] == "app"
     assert source["path"] == LOG_PATH
     assert source["allowed_root"] == LOG_ROOT
@@ -776,6 +785,9 @@ async def test_a_log_path_must_be_absolute_and_inside_its_allowed_root(
         # let ``/var/logs-evil`` through as if it lay under ``/var/logs``.
         ("prefix", "/var/logs-evil/app.log", "/var/logs"),
         ("traversal", f"{LOG_ROOT}/../secrets/app.log", LOG_ROOT),
+        # A source names a file inside the root: the root itself is a directory, so a
+        # row naming it would be applied and tail nothing.
+        ("root", LOG_ROOT, LOG_ROOT),
     )
     for label, path, root in cases:
         response = await client.post(
@@ -881,6 +893,132 @@ async def test_an_offline_host_still_stores_its_configuration(
     listed = await client.get(f"{HOSTS}/{host.id}/log-sources", headers=viewer_headers)
     assert listed.status_code == 200
     assert [source["name"] for source in listed.json()] == ["app"]
+
+    # An offline host has no answer to record, so the read carries no outcome at all:
+    # null here means "not pushed yet", never "refused".
+    detail = await client.get(f"{HOSTS}/{host.id}", headers=viewer_headers)
+    assert detail.status_code == 200
+    assert detail.json()["config_sync"] is None
+
+
+async def test_a_partial_config_sync_answer_is_surfaced_until_a_later_push_is_accepted(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    make_host: Any,
+    fake_registry: Any,
+) -> None:
+    """A refused source is distinguishable from an unread one, and a later push clears it.
+
+    The agent admits the push and refuses only the entry outside the roots its local
+    ``agent.yaml`` grants, reporting it in its ``response`` frame (plan 0.4.3, 0.14.1).
+    The control plane records that answer: ``GET /hosts/{id}`` carries it as
+    ``config_sync`` with status ``partial`` and the refused entry, and the refused
+    log-source row carries ``rejection_reason`` while its accepted sibling stays null.
+    Both rows have ``last_seen_size`` null, so the refusal is the only thing that tells
+    them apart. A later push the agent accepts leaves status ``applied`` with no
+    refusals, and the row's ``rejection_reason`` is null again.
+    """
+    host, _token = await make_host(name="partial-host")
+    fake_registry.register(host.id)
+    fake_registry.expect("config.sync", {"applied": True, "log_sources": 1})
+
+    first = await client.post(
+        f"{HOSTS}/{host.id}/log-sources",
+        json={"name": "app", "path": LOG_PATH, "allowed_root": LOG_ROOT},
+        headers=admin_headers,
+    )
+    assert first.status_code == 201, first.text
+    refused_id = int(first.json()["source"]["id"])
+    reason = (
+        f'log_sources[0].path "/etc/passwd" is outside the locally granted roots ["{LOG_ROOT}"]'
+    )
+
+    fake_registry.expect(
+        "config.sync",
+        {
+            "applied": True,
+            "log_sources": 2,
+            "deployment_targets": 0,
+            "service_checks": 0,
+            "rejected": [
+                {"list": "log_sources", "index": 0, "id": str(refused_id), "reason": reason}
+            ],
+        },
+    )
+    second = await client.post(
+        f"{HOSTS}/{host.id}/log-sources",
+        json={"name": "escaped", "path": "/etc/passwd", "allowed_root": "/etc"},
+        headers=admin_headers,
+    )
+    assert second.status_code == 201, second.text
+    accepted_id = int(second.json()["source"]["id"])
+
+    detail = await client.get(f"{HOSTS}/{host.id}", headers=viewer_headers)
+    assert detail.status_code == 200
+    status = detail.json()["config_sync"]
+    assert set(status) == {"status", "at", "rejected", "error"}
+    assert status["status"] == "partial"
+    assert status["error"] is None
+    assert datetime.fromisoformat(status["at"]).utcoffset() is not None
+    assert status["rejected"] == [
+        {"list": "log_sources", "index": 0, "id": str(refused_id), "reason": reason}
+    ]
+
+    listed = await client.get(f"{HOSTS}/{host.id}/log-sources", headers=viewer_headers)
+    assert listed.status_code == 200
+    rows = {row["id"]: row for row in listed.json()}
+    assert rows[refused_id]["rejection_reason"] == reason
+    assert rows[accepted_id]["rejection_reason"] is None
+    assert rows[refused_id]["last_seen_size"] is None
+    assert rows[accepted_id]["last_seen_size"] is None
+
+    fake_registry.expect("config.sync", {"applied": True, "log_sources": 2})
+    third = await client.post(
+        f"{HOSTS}/{host.id}/log-sources",
+        json={"name": "metrics", "path": f"{LOG_ROOT}/metrics.log", "allowed_root": LOG_ROOT},
+        headers=admin_headers,
+    )
+    assert third.status_code == 201, third.text
+
+    cleared = await client.get(f"{HOSTS}/{host.id}", headers=viewer_headers)
+    assert cleared.status_code == 200
+    cleared_status = cleared.json()["config_sync"]
+    assert cleared_status["status"] == "applied"
+    assert cleared_status["rejected"] == []
+    assert cleared_status["error"] is None
+    listed_after = await client.get(f"{HOSTS}/{host.id}/log-sources", headers=viewer_headers)
+    assert [row["rejection_reason"] for row in listed_after.json()] == [None, None, None]
+
+
+async def test_a_failed_config_sync_push_is_surfaced_as_a_failed_outcome(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    make_host: Any,
+    fake_registry: Any,
+) -> None:
+    """A push that never got an answer is ``failed`` with its bounded line, not silent."""
+    host, _token = await make_host(name="failed-push-host")
+    fake_registry.register(host.id)
+    fake_registry.expect_error("config.sync", "agent did not answer within 10.0s")
+
+    created = await client.post(
+        f"{HOSTS}/{host.id}/log-sources",
+        json={"name": "app", "path": LOG_PATH, "allowed_root": LOG_ROOT},
+        headers=admin_headers,
+    )
+    assert created.status_code == 201, created.text
+
+    detail = await client.get(f"{HOSTS}/{host.id}", headers=viewer_headers)
+    assert detail.status_code == 200
+    status = detail.json()["config_sync"]
+    assert status["status"] == "failed"
+    assert status["error"] == "agent did not answer within 10.0s"
+    assert status["rejected"] == []
+
+    listed = await client.get(f"{HOSTS}/{host.id}/log-sources", headers=viewer_headers)
+    assert [row["rejection_reason"] for row in listed.json()] == [None]
 
 
 async def test_service_checks_round_trip_and_accept_only_three_kinds(

@@ -1084,52 +1084,102 @@ func TestRouter(t *testing.T) {
 		cfg := harnessConfig(t, filepath.Join(t.TempDir(), "state"), logSourceYAML)
 		h := newHarness(t, RouterOptions{Config: cfg, Logger: logger, OnConfig: applier.adopt}, "")
 
-		// A push naming a path outside the roots this host granted is refused
-		// whole; the refusal names the offending field and never echoes the
-		// rest of the payload.
+		// A push naming an out-of-root log source and a deployment target the
+		// host never granted is admitted around those entries: the valid
+		// service check installs, the refusals travel in the existing response
+		// frame, and neither the logger nor the answer echoes the rest of the
+		// payload.
 		const marker = "MARKER-NEVER-ECHOED"
 		push := `{"log_sources":[{"id":"9","path":"/etc/shadow","allowed_roots":["/var/log/fleetview"]}],` +
-			`"deployment_targets":[],` +
+			`"deployment_targets":[{"id":"7","repo_path":"/etc","remote":"origin","branch":"main","service_kind":"systemd","service_name":"demo.service"}],` +
 			`"service_checks":[{"id":"1","name":"` + marker + `","kind":"tcp","target":"127.0.0.1","port":80}]}`
 		h.send(Frame{ID: "cs-bad", Type: TypeConfigSync, Payload: json.RawMessage(push)})
 		resp := h.nextForRequest("cs-bad")
 		if resp.Type != TypeResponse {
 			t.Fatalf("answer type = %q, want response", resp.Type)
 		}
-		if got := errorCode(t, resp); got != CodeInvalidPayload {
-			t.Errorf("code = %q, want %q", got, CodeInvalidPayload)
+		if resp.Error != nil {
+			t.Fatalf("a push with refused entries was answered with an error: %+v", resp.Error)
 		}
-		if len(resp.Payload) != 0 {
-			t.Errorf("a refused push was answered with a body: %s", resp.Payload)
+		var partial struct {
+			Applied           bool               `json:"applied"`
+			LogSources        int                `json:"log_sources"`
+			DeploymentTargets int                `json:"deployment_targets"`
+			ServiceChecks     int                `json:"service_checks"`
+			Rejected          []config.Rejection `json:"rejected"`
 		}
-		line := logs.waitForLine(t, "level=WARN", "log_sources[0].path")
+		if err := json.Unmarshal(resp.Payload, &partial); err != nil {
+			t.Fatalf("decode config.sync answer %s: %v", resp.Payload, err)
+		}
+		if !partial.Applied {
+			t.Errorf("config.sync answer = %s, want applied true", resp.Payload)
+		}
+		if partial.LogSources != 0 || partial.DeploymentTargets != 0 || partial.ServiceChecks != 1 {
+			t.Errorf("admitted counts = %d/%d/%d, want 0/0/1", partial.LogSources, partial.DeploymentTargets, partial.ServiceChecks)
+		}
+		if len(partial.Rejected) != 2 {
+			t.Fatalf("rejected = %+v, want the refused log source and deployment target", partial.Rejected)
+		}
+		if got := partial.Rejected[0]; got.List != config.ListLogSources || got.Index != 0 || got.ID != "9" {
+			t.Errorf("first rejection = %+v, want the refused log source", got)
+		}
+		for _, want := range []string{"log_sources[0].path", "/etc/shadow", "outside the locally granted roots"} {
+			if !strings.Contains(partial.Rejected[0].Reason, want) {
+				t.Errorf("log-source rejection %q does not name %q", partial.Rejected[0].Reason, want)
+			}
+		}
+		if got := partial.Rejected[1]; got.List != config.ListDeploymentTargets || got.Index != 0 || got.ID != "7" {
+			t.Errorf("second rejection = %+v, want the refused deployment target", got)
+		}
+		if !strings.Contains(partial.Rejected[1].Reason, "deployment_targets[0].repo_path") {
+			t.Errorf("deployment-target rejection %q does not name the checkout", partial.Rejected[1].Reason)
+		}
+		for _, rejection := range partial.Rejected {
+			if strings.Contains(rejection.Reason, marker) {
+				t.Errorf("the refusal echoed a payload it refused: %s", rejection.Reason)
+			}
+		}
+		line := logs.waitForLine(t, "level=WARN", "config.sync refused", "log_sources[0].path")
 		if strings.Contains(line, marker) {
 			t.Errorf("the refusal echoed a payload it refused: %s", line)
 		}
 		h.expectNoFrame(quietWindow)
 
-		// A push that grants itself a wider root, and one carrying a field this
-		// build does not know, are refused the same way: the host's own file is
-		// the only authority a push draws on, and an unknown key is refused
-		// rather than dropped.
-		for _, bad := range []string{
-			`{"log_sources":[{"id":"9","path":"/etc/shadow","allowed_roots":["/etc"]}],"deployment_targets":[],"service_checks":[]}`,
-			`{"log_sources":[{"id":"9","path":"/var/log/fleetview/app.log","allowed_roots":["/var/log/fleetview"],"unexpected":1}],"deployment_targets":[],"service_checks":[]}`,
-		} {
-			h.send(Frame{ID: "cs-bad-2", Type: TypeConfigSync, Payload: json.RawMessage(bad)})
-			refused := h.nextForRequest("cs-bad-2")
-			if got := errorCode(t, refused); got != CodeInvalidPayload {
-				t.Errorf("push %s code = %q, want %q", bad, got, CodeInvalidPayload)
-			}
+		// The valid sibling applied: the check is the configuration the router
+		// holds, the applier was handed it once, and the effective file carries
+		// the admitted subset rather than the raw push.
+		if got := h.router.Config(); len(got.LogSources) != 0 || len(got.DeploymentTargets) != 0 || len(got.ServiceChecks) != 1 {
+			t.Errorf("configuration after the push = %+v, want only the admitted check", got)
 		}
-		if got := h.router.Config(); len(got.LogSources) != 1 || got.LogSources[0].ID != "1" {
-			t.Errorf("a refused push changed the configuration: %+v", got.LogSources)
+		adopted := applier.configs()
+		if len(adopted) != 1 || len(adopted[0].ServiceChecks) != 1 || len(adopted[0].LogSources) != 0 {
+			t.Errorf("OnConfig received %d configurations, want once with the admitted subset", len(adopted))
 		}
-		if n := len(applier.configs()); n != 0 {
-			t.Errorf("OnConfig ran %d times for refused pushes, want 0", n)
+		effective, err := config.LoadEffective(cfg.StateDir)
+		if err != nil {
+			t.Fatalf("the effective configuration was not persisted: %v", err)
 		}
-		if _, err := os.Stat(config.EffectivePath(cfg.StateDir)); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("a refused push wrote the effective file: %v", err)
+		if len(effective.LogSources) != 0 || len(effective.DeploymentTargets) != 0 || len(effective.ServiceChecks) != 1 {
+			t.Errorf("persisted payload = %+v, want the admitted subset only", effective)
+		}
+
+		// A push carrying a field this build does not know is still refused
+		// whole: an unknown key is refused rather than dropped, so a reshaped
+		// payload cannot clear the managed lists.
+		h.send(Frame{
+			ID:      "cs-bad-2",
+			Type:    TypeConfigSync,
+			Payload: json.RawMessage(`{"log_sources":[{"id":"9","path":"/var/log/fleetview/app.log","allowed_roots":["/var/log/fleetview"],"unexpected":1}],"deployment_targets":[],"service_checks":[]}`),
+		})
+		refused := h.nextForRequest("cs-bad-2")
+		if got := errorCode(t, refused); got != CodeInvalidPayload {
+			t.Errorf("unknown-field push code = %q, want %q", got, CodeInvalidPayload)
+		}
+		if len(refused.Payload) != 0 {
+			t.Errorf("a wholly refused push was answered with a body: %s", refused.Payload)
+		}
+		if n := len(applier.configs()); n != 1 {
+			t.Errorf("OnConfig ran %d times after the wholly refused push, want 1", n)
 		}
 
 		// An accepted push installs the configuration, hands it to the applier
@@ -1144,7 +1194,9 @@ func TestRouter(t *testing.T) {
 			t.Fatalf("config.sync refused: %+v", resp.Error)
 		}
 		var applied struct {
-			Applied bool `json:"applied"`
+			Applied    bool  `json:"applied"`
+			LogSources int   `json:"log_sources"`
+			Rejected   []any `json:"rejected"`
 		}
 		if err := json.Unmarshal(resp.Payload, &applied); err != nil {
 			t.Fatalf("decode config.sync answer %s: %v", resp.Payload, err)
@@ -1152,14 +1204,20 @@ func TestRouter(t *testing.T) {
 		if !applied.Applied {
 			t.Errorf("config.sync answer = %s, want applied true", resp.Payload)
 		}
+		if applied.LogSources != 1 {
+			t.Errorf("config.sync answer = %s, want the one admitted log source", resp.Payload)
+		}
+		if applied.Rejected != nil {
+			t.Errorf("config.sync answer = %s, want no rejected member on a fully admitted push", resp.Payload)
+		}
 		if got := h.router.Config(); len(got.LogSources) != 1 || got.LogSources[0].ID != "2" {
 			t.Errorf("log sources after the push = %+v, want the pushed source", got.LogSources)
 		}
-		adopted := applier.configs()
-		if len(adopted) != 1 || len(adopted[0].LogSources) != 1 || adopted[0].LogSources[0].ID != "2" {
-			t.Errorf("OnConfig received %d configurations, want once with the pushed one", len(adopted))
+		adopted = applier.configs()
+		if len(adopted) != 2 || len(adopted[1].LogSources) != 1 || adopted[1].LogSources[0].ID != "2" {
+			t.Errorf("OnConfig received %d configurations, want the second carrying the pushed source", len(adopted))
 		}
-		effective, err := config.LoadEffective(cfg.StateDir)
+		effective, err = config.LoadEffective(cfg.StateDir)
 		if err != nil {
 			t.Fatalf("the effective configuration was not persisted: %v", err)
 		}

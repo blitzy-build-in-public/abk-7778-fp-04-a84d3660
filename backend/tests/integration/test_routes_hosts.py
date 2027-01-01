@@ -375,7 +375,15 @@ async def test_post_log_source_answers_the_source_wrapper(
     body = response.json()
     assert list(body) == ["source"]
     source = body["source"]
-    assert list(source) == ["id", "name", "path", "allowed_root", "enabled", "last_seen_size"]
+    assert list(source) == [
+        "id",
+        "name",
+        "path",
+        "allowed_root",
+        "enabled",
+        "last_seen_size",
+        "rejection_reason",
+    ]
     assert isinstance(source["id"], int)
     assert {key: source[key] for key in source if key != "id"} == {
         "name": "nginx-error",
@@ -383,6 +391,7 @@ async def test_post_log_source_answers_the_source_wrapper(
         "allowed_root": "/var/log",
         "enabled": True,
         "last_seen_size": None,
+        "rejection_reason": None,
     }
 
 
@@ -426,6 +435,7 @@ async def test_patch_log_source_answers_the_wrapper_with_the_reported_size(
             "allowed_root": "/var/log",
             "enabled": False,
             "last_seen_size": REPORTED_SIZE,
+            "rejection_reason": None,
         }
     }
 
@@ -464,6 +474,7 @@ async def test_list_log_sources_answers_the_flat_array(
             "allowed_root": "/var/log",
             "enabled": True,
             "last_seen_size": None,
+            "rejection_reason": None,
         }
     ]
 
@@ -907,6 +918,110 @@ async def test_a_stored_log_source_stands_when_the_config_sync_push_fails(
     assert str(code) in record.getMessage()
     assert getattr(record, "host_id", None) == database.host_id
     assert getattr(record, "error_code", None) == str(code)
+
+
+async def test_a_refused_log_source_surfaces_on_the_reads_and_warns_with_the_count_only(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    database: _Database,
+    fake_registry: FakeAgentRegistry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A push the agent accepted with one refusal marks that row and logs no path.
+
+    The agent answers ``{"applied": true, "rejected": [...]}`` when it refused an entry
+    and applied the rest (plan 0.4.3). The control plane records that answer, marks the
+    refused row with the agent's bounded refusal text on the list and on the ``PATCH``
+    answer, leaves its accepted sibling null, and logs exactly one warning naming the
+    host and the number of refused entries — never a path and never a payload member
+    (plan 0.14.1). A later push the agent accepts clears the mark.
+    """
+    fake_registry.expect("config.sync", {"applied": True, "log_sources": 1})
+    refused_id = await _create_log_source(
+        client,
+        database,
+        admin_headers,
+        name="app",
+        path="/var/log/app.log",
+    )
+    reason = 'log_sources[0].path "/etc/passwd" is outside the locally granted roots ["/var/log"]'
+
+    fake_registry.expect(
+        "config.sync",
+        {
+            "applied": True,
+            "log_sources": 2,
+            "deployment_targets": 0,
+            "service_checks": 0,
+            "rejected": [
+                {"list": "log_sources", "index": 0, "id": str(refused_id), "reason": reason}
+            ],
+        },
+    )
+    with caplog.at_level(logging.WARNING, logger="app.api.routes_hosts"):
+        created = await client.request(
+            "POST",
+            f"/api/v1/hosts/{database.host_id}/log-sources",
+            json={"name": "escaped", "path": "/etc/passwd", "allowed_root": "/etc"},
+            headers=admin_headers,
+        )
+    assert created.status_code == 201
+    accepted_id = int(created.json()["source"]["id"])
+    assert created.json()["source"]["rejection_reason"] is None
+
+    listed = await client.request(
+        "GET",
+        f"/api/v1/hosts/{database.host_id}/log-sources",
+        headers=admin_headers,
+    )
+    rows = {row["id"]: row for row in listed.json()}
+    assert rows[refused_id]["rejection_reason"] == reason
+    assert rows[accepted_id]["rejection_reason"] is None
+
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert database.host_id in message
+    assert "1" in message
+    assert "/etc/passwd" not in message
+    assert "log_sources[0].path" not in message
+    assert getattr(warnings[0], "host_id", None) == database.host_id
+    assert getattr(warnings[0], "rejected", None) == 1
+
+    fake_registry.expect(
+        "config.sync",
+        {
+            "applied": True,
+            "log_sources": 2,
+            "rejected": [
+                {"list": "log_sources", "index": 1, "id": str(accepted_id), "reason": reason}
+            ],
+        },
+    )
+    patched = await client.request(
+        "PATCH",
+        f"/api/v1/hosts/{database.host_id}/log-sources/{accepted_id}",
+        json={"enabled": False},
+        headers=admin_headers,
+    )
+    assert patched.status_code == 200
+    assert patched.json()["source"]["rejection_reason"] == reason
+
+    fake_registry.expect("config.sync", {"applied": True, "log_sources": 2})
+    cleared = await client.request(
+        "PATCH",
+        f"/api/v1/hosts/{database.host_id}/log-sources/{accepted_id}",
+        json={"enabled": True},
+        headers=admin_headers,
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["source"]["rejection_reason"] is None
+    listed_after = await client.request(
+        "GET",
+        f"/api/v1/hosts/{database.host_id}/log-sources",
+        headers=admin_headers,
+    )
+    assert [row["rejection_reason"] for row in listed_after.json()] == [None, None]
 
 
 # ------------------------------------------ post-commit side effects: agent auth count

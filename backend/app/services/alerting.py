@@ -79,13 +79,14 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Final
+from typing import Any, Final
 
 from pydantic import ValidationError
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, case, cast, func, literal, null, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import lazyload, selectinload
+from sqlalchemy.orm import selectinload
 
 from app.db.models import (
     AlertEvent,
@@ -95,6 +96,7 @@ from app.db.models import (
     AlertRuleState,
     Comparison,
     Host,
+    HostLabel,
     Metric,
 )
 from app.schemas.agent import AgentReport
@@ -2107,6 +2109,58 @@ async def put_override(
 
 # ------------------------------------------------------------------- alert reads
 
+# The ``alert_instances`` columns and the two members that arrive from the state
+# row, in the order :func:`list_alerts` selects them. Listing the field names next
+# to the columns is what lets one row be validated into its read model without a
+# per-field attribute lookup: the two tuples line up index for index, and the
+# ``strict`` zip that pairs them fails loudly if either side ever drifts.
+_INSTANCE_COLUMNS: Final[tuple[Any, ...]] = tuple(AlertInstance.__table__.c)
+_INSTANCE_FIELDS: Final[tuple[str, ...]] = (
+    *(column.name for column in _INSTANCE_COLUMNS),
+    "value",
+    "breach_count",
+)
+
+# The ``alert_rules`` columns, which are exactly the members ``AlertRuleRead``
+# declares, for the same reason.
+_RULE_COLUMNS: Final[tuple[Any, ...]] = tuple(AlertRule.__table__.c)
+_RULE_FIELDS: Final[tuple[str, ...]] = tuple(column.name for column in _RULE_COLUMNS)
+
+# The ``hosts`` columns one alert row's host is built from, plus the two members
+# that are computed rather than stored. ``registered_at`` is deliberately absent:
+# ``HostRead`` declares no such member and the model refuses a key it does not
+# declare, and the host token's metadata belongs to the settings projection that
+# reads ``host_tokens`` — here it stays ``None``, as it did when the host was
+# validated from its row.
+_HOST_COLUMNS: Final[tuple[Any, ...]] = tuple(
+    Host.__table__.c[name]
+    for name in (
+        "id",
+        "name",
+        "status",
+        "last_report_at",
+        "report_interval_seconds",
+        "clock_offset_ms",
+        "agent_version",
+    )
+)
+_HOST_FIELDS: Final[tuple[str, ...]] = (
+    *(column.name for column in _HOST_COLUMNS),
+    "labels",
+    "open_alerts",
+)
+
+
+def _row_mapping(fields: Sequence[str], row: Sequence[Any]) -> dict[str, Any]:
+    """Pair one result row with the field names its columns were selected for.
+
+    A mapping of the model's own field names is the shape pydantic validates
+    fastest, and building it from the row's tuple form costs one zip rather than
+    one attribute read per field through SQLAlchemy's row proxy — which is what a
+    page of a thousand instances would otherwise pay a thousand times.
+    """
+    return dict(zip(fields, row, strict=True))
+
 
 async def list_alerts(
     session: AsyncSession,
@@ -2131,17 +2185,39 @@ async def list_alerts(
 
     Each row carries the rule, and a :class:`HostRead` built with its labels and
     its count of open alerts, so the alert screen renders one row without a
-    second request. The queries are batched — instances, then their rules, then
-    their hosts with that count, then their state rows — so a page of alerts
-    costs the same statements whatever its size.
+    second request. The queries are batched — the instances with their state
+    rows, then their rules, then their hosts with their labels and that count —
+    so a page of alerts costs the same three statements whatever its size, and
+    the read neither loads an ORM instance nor rebuilds a model after building
+    it: each row is selected as the columns its read model declares and
+    validated once (see :func:`_row_mapping`).
 
     An open instance carries the observed ``value`` and the ``breach_count`` of
     its ``alert_rule_state`` row; a resolved instance carries neither, because
     the row has moved on to a later evaluation and recovery reset the count to 0
     (plan 0.4.6). An open instance whose state row is absent keeps both ``None``:
-    a fabricated 0 would claim the evaluator had counted no breach.
+    a fabricated 0 would claim the evaluator had counted no breach. Both members
+    are read from the instance's own state row by the outer join, which is exact
+    because ``alert_rule_state`` is keyed on ``(host_id, rule_id, target)`` — the
+    triple an instance is identified by.
     """
-    stmt = select(AlertInstance)
+    is_resolved = AlertInstance.state == RESOLVED
+    stmt = (
+        select(
+            *_INSTANCE_COLUMNS,
+            case((is_resolved, null()), else_=AlertRuleState.last_value).label("value"),
+            case((is_resolved, null()), else_=AlertRuleState.breach_count).label("breach_count"),
+        )
+        .select_from(AlertInstance)
+        .outerjoin(
+            AlertRuleState,
+            and_(
+                AlertRuleState.host_id == AlertInstance.host_id,
+                AlertRuleState.rule_id == AlertInstance.rule_id,
+                AlertRuleState.target == AlertInstance.target,
+            ),
+        )
+    )
     if state is not None:
         stmt = stmt.where(AlertInstance.state == state)
     if host_id is not None:
@@ -2153,28 +2229,25 @@ async def list_alerts(
             or_(AlertInstance.resolved_at.is_(None), AlertInstance.resolved_at >= _as_utc(start))
         )
     stmt = stmt.order_by(AlertInstance.started_at.desc(), AlertInstance.id.desc()).limit(MAX_ALERTS)
-    instances = (await session.execute(stmt)).scalars().all()
-    if not instances:
+    rows = (await session.execute(stmt)).all()
+    if not rows:
         return []
+    instances = [_row_mapping(_INSTANCE_FIELDS, row) for row in rows]
 
-    rule_ids = {int(instance.rule_id) for instance in instances}
-    host_ids = {str(instance.host_id) for instance in instances}
+    rule_ids = {int(instance["rule_id"]) for instance in instances}
+    host_ids = {str(instance["host_id"]) for instance in instances}
 
-    rule_rows = (
-        (
-            await session.execute(
-                # The overrides are not loaded: no alert row shows them, and a
-                # selectin load would cost a statement for nothing.
-                select(AlertRule)
-                .options(lazyload(AlertRule.overrides))
-                .where(AlertRule.id.in_(rule_ids))
-            )
-        )
-        .scalars()
-        .all()
-    )
-    rules = {int(rule.id): AlertRuleRead.model_validate(rule) for rule in rule_rows}
+    # The rules as their own columns: no override is loaded, because no alert row
+    # shows one and a selectin load would cost a statement for nothing.
+    rules: dict[int, AlertRuleRead] = {}
+    rule_rows = await session.execute(select(*_RULE_COLUMNS).where(AlertRule.id.in_(rule_ids)))
+    for row in rule_rows.all():
+        rule_mapping = _row_mapping(_RULE_FIELDS, row)
+        rules[int(rule_mapping["id"])] = AlertRuleRead.model_validate(rule_mapping)
 
+    # The host's labels arrive as one JSON object aggregated by the database and
+    # its open-alert count as a correlated count, so a row of the alert list
+    # still needs no second query for either.
     open_count = (
         select(func.count())
         .select_from(AlertInstance)
@@ -2182,57 +2255,49 @@ async def list_alerts(
         .correlate(Host)
         .scalar_subquery()
     )
+    label_object = (
+        select(
+            func.coalesce(
+                func.jsonb_object_agg(HostLabel.key, HostLabel.value),
+                cast(literal("{}"), JSONB),
+            )
+        )
+        .where(HostLabel.host_id == Host.id)
+        .correlate(Host)
+        .scalar_subquery()
+        .label("labels")
+    )
     host_rows = (
         await session.execute(
-            select(Host, open_count.label("open_alerts")).where(Host.id.in_(host_ids))
+            select(*_HOST_COLUMNS, label_object, open_count.label("open_alerts")).where(
+                Host.id.in_(host_ids)
+            )
         )
     ).all()
     hosts: dict[str, HostRead] = {}
-    for host, open_alerts in host_rows:
-        hosts[str(host.id)] = HostRead.model_validate(host).model_copy(
-            update={"open_alerts": int(open_alerts)}
-        )
-
-    state_rows = (
-        (
-            await session.execute(
-                select(AlertRuleState).where(
-                    AlertRuleState.host_id.in_(host_ids),
-                    AlertRuleState.rule_id.in_(rule_ids),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    stored: dict[tuple[str, int, str], tuple[float | None, int]] = {
-        (str(row.host_id), int(row.rule_id), str(row.target)): (
-            row.last_value,
-            int(row.breach_count),
-        )
-        for row in state_rows
-    }
+    for row in host_rows:
+        host_mapping = _row_mapping(_HOST_FIELDS, row)
+        hosts[str(host_mapping["id"])] = HostRead.model_validate(host_mapping)
 
     alerts: list[AlertWithContext] = []
     for instance in instances:
-        rule_read = rules.get(int(instance.rule_id))
-        host_read = hosts.get(str(instance.host_id))
+        rule_read = rules.get(int(instance["rule_id"]))
+        host_read = hosts.get(str(instance["host_id"]))
         if rule_read is None or host_read is None:
             # A host or rule deleted between the statements cascaded the
             # instance away underneath this read; it is no longer an alert.
             logger.debug(
                 "alert instance skipped: its host or rule was removed during the read",
-                extra={"instance_id": int(instance.id)},
+                extra={"instance_id": int(instance["id"])},
             )
             continue
-        read = AlertInstanceRead.model_validate(instance)
-        if str(instance.state) != RESOLVED:
-            key = (str(instance.host_id), int(instance.rule_id), str(instance.target))
-            entry = stored.get(key)
-            if entry is not None:
-                last_value, breach_count = entry
-                read = _with_stored_state(read, last_value=last_value, breach_count=breach_count)
-        alerts.append(AlertWithContext(instance=read, rule=rule_read, host=host_read))
+        alerts.append(
+            AlertWithContext(
+                instance=AlertInstanceRead.model_validate(instance),
+                rule=rule_read,
+                host=host_read,
+            )
+        )
     return alerts
 
 

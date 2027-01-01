@@ -279,6 +279,7 @@ OPERATOR_CASES: tuple[RoleCase, ...] = (
 
 VIEWER_CASES: tuple[RoleCase, ...] = (
     RoleCase("GET", "/api/v1/hosts", "viewer"),
+    RoleCase("GET", "/api/v1/hosts/summary", "viewer"),
     RoleCase("GET", "/api/v1/hosts/{id}", "viewer"),
     RoleCase("GET", "/api/v1/hosts/{id}/containers", "viewer"),
     RoleCase("GET", "/api/v1/hosts/{id}/deployment-targets", "viewer"),

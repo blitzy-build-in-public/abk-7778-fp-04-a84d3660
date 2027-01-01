@@ -49,6 +49,9 @@ from app.schemas.hosts import (
     HostLatestMetrics,
     HostRead,
     HostResponse,
+    HostSummaryList,
+    HostSummaryMetrics,
+    HostSummaryRow,
     HostUpdate,
     LogSourceCreate,
     LogSourceRead,
@@ -1489,6 +1492,12 @@ _MODEL_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
     (ConfigSyncRejection, _config_sync_rejection()),
     (ConfigSyncStatus, {"status": "applied", "at": NOW, "rejected": [], "error": None}),
     (HostDetail, {"host": _host_payload()}),
+    (HostSummaryMetrics, {"cpu_percent": 1.5}),
+    (HostSummaryRow, {"host": _host_payload(), "metrics": {"cpu_percent": 1.5}}),
+    (
+        HostSummaryList,
+        {"total": 2, "hosts": [{"host": _host_payload(), "metrics": {"cpu_percent": 1.5}}]},
+    ),
     (HostCreated, {"host": _host_payload(), "agent_token": "one-time-agent-token"}),
     (AgentTokenResponse, {"agent_token": "rotated-agent-token"}),
     (

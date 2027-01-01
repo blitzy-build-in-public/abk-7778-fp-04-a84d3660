@@ -514,6 +514,8 @@ export function DeploymentsTab(): ReactElement {
             loading={targetsQuery.isLoading}
             empty={NO_TARGETS_MESSAGE}
             caption={TARGETS_CAPTION}
+            /* The card heading already names the table; the caption is its accessible name. */
+            showCaption={false}
           />
         )}
       </Card>

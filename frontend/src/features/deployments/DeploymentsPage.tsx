@@ -139,7 +139,13 @@ const EMPTY_FLEET_MESSAGE = 'No hosts are enrolled yet.';
 const LOADING_HOSTS_MESSAGE = 'Loading hosts…';
 const HOSTS_ERROR_FALLBACK = 'The host list could not be loaded.';
 
+/**
+ * The empty history's two sentences: a window that answered with no deployment
+ * says so, and a window narrowed by the host or status filter says the filters
+ * are why nothing matched (finding F42).
+ */
 const EMPTY_HISTORY_MESSAGE = 'No deployments in this window.';
+const EMPTY_HISTORY_FILTERED_MESSAGE = 'No deployments match these filters in this window.';
 const HISTORY_ERROR_FALLBACK = 'The deployment history could not be loaded.';
 
 /**
@@ -163,6 +169,20 @@ function failureMessage(error: unknown, fallback: string): string {
     return error.message;
   }
   return fallback;
+}
+
+/**
+ * The sentence the history table shows when it holds no deployment: the
+ * unfiltered window's own sentence, or the filtered one once the operator has
+ * narrowed the window by host or status (finding F42). The caller passes the
+ * applied filters rather than the raw form state: a host filter naming a host
+ * that has left the fleet has already fallen back to "all hosts" and filters
+ * nothing.
+ */
+function historyEmptyMessage(hostFiltered: boolean, statusFiltered: boolean): string {
+  return hostFiltered || statusFiltered
+    ? EMPTY_HISTORY_FILTERED_MESSAGE
+    : EMPTY_HISTORY_MESSAGE;
 }
 
 /* ============================================================================
@@ -493,7 +513,10 @@ export function DeploymentsPage(): ReactElement {
             <DeploymentTable
               deployments={rows}
               loading={history.isLoading}
-              emptyMessage={EMPTY_HISTORY_MESSAGE}
+              emptyMessage={historyEmptyMessage(
+                activeHostFilter !== ANY_OPTION_VALUE,
+                statusFilter !== STATUS_ANY,
+              )}
               hostNames={hostNames}
               onRolledBack={(result) => {
                 // The table announced the rollback with its own toast and the

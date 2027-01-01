@@ -174,15 +174,27 @@ const COLUMN_HEADERS = {
 /**
  * Column widths, as percentages of the table: layout geometry rather than
  * design values, forwarded verbatim by `Table` to the header and body cells.
- * The actions column carries no width so it sizes to its control.
+ *
+ * The six data columns claim 62 % between them and hand the remainder to the
+ * actions column, which carries no percentage of its own. `Table` lays the grid
+ * out `auto`, so a percentage is a floor and a column whose content is wider
+ * keeps its content width: among the six, only `ports` and `uptime` actually
+ * follow their percentage at desktop width. Measured on a 1280 px viewport in
+ * the 1032 px card: the actions column takes about 286 px — enough for the four
+ * controls on one row (249.45 px) with room to spare — and the table sits
+ * inside the card with no horizontal scroll. At 768 and 375 the six data
+ * columns are already at their content width, so the pinned actions column
+ * collapses to its own floor (about 96 px, the widest single control) and the
+ * data columns keep 82 % and 66 % of the scroll region visible beside it
+ * (plan 0.7.5).
  */
 const COLUMN_WIDTHS = {
-  name: '18%',
-  state: '10%',
-  image: '20%',
-  ports: '16%',
-  uptime: '12%',
-  labels: '14%',
+  name: '14%',
+  state: '8%',
+  image: '13%',
+  ports: '9%',
+  uptime: '9%',
+  labels: '9%',
 } as const;
 
 /** Characters of the container id shown beneath its name; the full id stays in `title`. */
@@ -786,11 +798,14 @@ export function ContainerList({
 
     // Rows are not clickable (no `onRowClick` on `Table`): plan 0.9.2 exposes
     // no container detail route, so the action cell is the only interactive
-    // area and the tab order runs down its controls.
+    // area and the tab order runs down its controls. The column is pinned to
+    // the scroll region's trailing edge (`pin: 'end'`), so those controls stay
+    // on screen at 768 and 375 where the data columns scroll behind them.
     const actionsColumn: TableColumn<Container> = {
       key: 'actions',
       header: COLUMN_HEADERS.actions,
       align: 'right',
+      pin: 'end',
       render: (container) => (
         <div style={ACTIONS_CELL_STYLE}>
           <ContainerActions

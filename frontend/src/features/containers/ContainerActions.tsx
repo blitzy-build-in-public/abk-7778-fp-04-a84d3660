@@ -10,7 +10,7 @@
  * container, and no free-text or "advanced" verb may be added: this button set
  * is the whole reach the browser has into a host's daemon.
  *
- * Four rules shape the code:
+ * Five rules shape the code:
  *
  * - **Destructive actions are confirmed (plan 0.6.2).** `stop` and `restart`
  *   open `ConfirmDialog` from `components/ui/Modal.tsx` with `variant="danger"`,
@@ -18,17 +18,42 @@
  *   directly because it takes nothing away.
  * - **The daemon is the source of truth (plan 0.14.1).** Nothing is written
  *   into the query cache optimistically: `useContainerAction` invalidates the
- *   host's container list in its own `onSuccess`, and the toast reports the verb
- *   and the `audit_id` of the `host_actions` row the control plane recorded
- *   (plan 0.4.3). No mutation result is kept in state.
+ *   host's container list in its own `onSuccess`, and the toast names the verb
+ *   and the container. The `audit_id` of the `host_actions` row the control
+ *   plane recorded (plan 0.4.3) stays on the response the parent receives: the
+ *   audit row is the server's record, never operator-facing copy. No mutation
+ *   result is kept in state.
  * - **A viewer reads the reason, not a dead control (plan 0.7.5).** The controls
  *   sit inside `RoleGate`, so a viewer is told the operator role is required
  *   instead of facing buttons that cannot work.
+ * - **The unavailable verb says why in one caption (plan 0.6.5, 0.7.5).** One of
+ *   `start` and `stop` is unavailable in either state, and the reason for
+ *   whichever one is disabled renders once as a muted caption beneath the
+ *   control row — the xs/normal muted typography `Button`'s own inline hint and
+ *   `RoleGate`'s reason use — wired to that control through `aria-describedby`
+ *   and its `title` rather than `Button`'s inline hint. A hint inside the
+ *   control row is a column span beside its button, so the sentence's width
+ *   becomes the cell's minimum width and stacks a row's four controls inside a
+ *   narrow table cell; the caption below the row leaves the controls one row
+ *   wide whenever the column has room. Both the control row and the caption
+ *   wrap when the pinned column collapses to its own floor at a narrow
+ *   viewport, so the cell's minimum width stays the widest single control and a
+ *   strip of the data columns remains visible beside it. The access semantics
+ *   are preserved: the disabled control still points at the sentence that
+ *   explains it.
  * - **Every failure is visible (plan 0.14.1).** A refused or failed action
  *   raises a toast with the reason the operator can act on: the wait a `429`
  *   asked for, the host's rejection where the control plane's validation or the
  *   agent's allowlist refused, and a neutral sentence where nothing more
  *   specific was reported. No error object is rendered and nothing is logged.
+ *   The toast mounts at `document.body` through a portal rather than inside
+ *   this cell: the actions column is pinned with `position: sticky` and
+ *   `z-index: 10` (plan 0.6.2, `Table`'s `pin: 'end'`), which makes the cell a
+ *   stacking context, so a `position: fixed` toast inside it would paint beneath
+ *   every later row's pinned cell. The z-index contract puts the toast
+ *   (`--fv-z-toast`, 1000) above the sticky layer (10) and above dialogs (100),
+ *   which only the root stacking context gives it — the route `Modal` already
+ *   takes.
  *
  * Styling obeys the design-layer contract (plan 0.6.5): every length comes from
  * `theme.ts`, `Button` is the only button in the tree and `ConfirmDialog` is
@@ -36,8 +61,9 @@
  * trap and its focus restore are those primitives' own and are neither
  * duplicated nor restated here.
  */
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
+import { createPortal } from 'react-dom';
 
 import { ApiRequestError } from '../../api/client';
 import { useContainerAction } from '../../api/queries';
@@ -45,7 +71,7 @@ import type { Container, ContainerAction, ContainerActionResponse } from '../../
 import { Button } from '../../components/ui/Button';
 import { ConfirmDialog } from '../../components/ui/Modal';
 import { Toast } from '../../components/ui/Toast';
-import { space } from '../../theme';
+import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 import { RoleGate } from '../auth/RoleGate';
 
 /* ============================================================================
@@ -208,17 +234,45 @@ function failureMessage(error: unknown): string {
 
 const styles = {
   /**
-   * One inline-flex row: the controls wrap together inside a narrow table cell
-   * instead of overflowing it. `gap` is a spacing token rather than a margin on
-   * any button, so the wrapper `Button` renders around a disabled control keeps
-   * its own layout. `flex-start` keeps every button top-aligned when a disabled
-   * one carries its reason underneath.
+   * The action cell's right-aligned stack: the control row, then the one-line
+   * reason beneath it. `minWidth: 0` lets the group take the width the table
+   * gives it instead of pushing the cell wider than its column.
+   */
+  group: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    gap: space[1],
+    minWidth: 0,
+  },
+  /**
+   * The four verbs on one row while the column has room: a 287 px column at
+   * 1280 holds the 249.45 px row (measured). `wrap` is the narrow-viewport
+   * behaviour — where the table is at its minimum the pinned column collapses to
+   * its own floor and the controls stack one per line, which is what leaves a
+   * strip of the data columns visible beside the pinned cell instead of a
+   * 273 px column filling the scrollport. `gap` is a spacing token rather than a
+   * margin on any button, so nothing here restates `Button`'s own layout.
    */
   controls: {
     display: 'inline-flex',
     flexWrap: 'wrap',
-    alignItems: 'flex-start',
-    gap: space[2],
+    alignItems: 'center',
+    gap: space[1],
+  },
+  /**
+   * The unavailable verb's reason: the same muted 12/1.5 typography `Button`'s
+   * inline hint and `RoleGate`'s reason use (plan 0.6.5, 0.7.5). It is one line
+   * while the column is wide — the 160.41 px sentence fits a 287 px column — and
+   * wraps when the column collapses, so the caption never sets a floor wider
+   * than the controls already do.
+   */
+  reason: {
+    color: colors.textMuted,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.xs,
+    lineHeight: lineHeight.normal,
+    whiteSpace: 'normal',
   },
 } as const satisfies Record<string, CSSProperties>;
 
@@ -267,12 +321,16 @@ export function ContainerActions({
   const mutation = useContainerAction();
   const [note, setNote] = useState<ContainerActionResultNote | null>(null);
   const [confirming, setConfirming] = useState<ConfirmableAction | null>(null);
+  const reasonId = useId();
 
   // `Container.state` is the daemon's own opaque string (api/types.ts): only
   // `running` carries a meaning this file acts on, and every other value —
   // including one a later daemon introduces — is treated as not running rather
   // than switched over exhaustively.
   const running = container.state === 'running';
+  // Exactly one of the two lifecycle verbs is unavailable in either state, so
+  // the one caption beneath the controls always has something true to say.
+  const blockedReason = running ? ALREADY_RUNNING_REASON : NOT_RUNNING_REASON;
 
   const run = async (verb: ContainerAction): Promise<void> => {
     // A note left from an earlier attempt would otherwise sit under this one
@@ -283,7 +341,7 @@ export function ContainerActions({
       result = await mutation.mutateAsync({ hostId, containerId: container.id, action: verb });
       setNote({
         tone: 'success',
-        message: `${PAST_TENSE[verb]} ${container.name} — action ${result.audit_id}`,
+        message: `${PAST_TENSE[verb]} ${container.name}`,
       });
     } catch (error: unknown) {
       setNote({ tone: 'error', message: failureMessage(error) });
@@ -299,77 +357,87 @@ export function ContainerActions({
 
   return (
     <RoleGate required="operator">
-      <span style={styles.controls}>
-        <Button
-          variant="primary"
-          size={size}
-          aria-label={`Start ${container.name}`}
-          disabled={running || mutation.isPending}
-          disabledReason={running ? ALREADY_RUNNING_REASON : undefined}
-          onClick={() => {
-            void run('start');
-          }}
-        >
-          Start
-        </Button>
-        <Button
-          variant="danger"
-          size={size}
-          disabled={!running || mutation.isPending}
-          disabledReason={running ? undefined : NOT_RUNNING_REASON}
-          onClick={() => setConfirming('stop')}
-        >
-          Stop
-        </Button>
-        <Button
-          variant="danger"
-          size={size}
-          disabled={mutation.isPending}
-          onClick={() => setConfirming('restart')}
-        >
-          Restart
-        </Button>
-        {onOpenLogs === undefined ? null : (
+      <div style={styles.group}>
+        <span style={styles.controls}>
           <Button
-            variant="secondary"
+            variant="primary"
             size={size}
-            aria-label={`View logs for ${container.name}`}
-            onClick={() => onOpenLogs(container)}
+            aria-label={`Start ${container.name}`}
+            disabled={running || mutation.isPending}
+            title={running ? ALREADY_RUNNING_REASON : undefined}
+            aria-describedby={running ? reasonId : undefined}
+            onClick={() => {
+              void run('start');
+            }}
           >
-            Logs
+            Start
           </Button>
-        )}
-      </span>
+          <Button
+            variant="danger"
+            size={size}
+            disabled={!running || mutation.isPending}
+            title={running ? undefined : NOT_RUNNING_REASON}
+            aria-describedby={running ? undefined : reasonId}
+            onClick={() => setConfirming('stop')}
+          >
+            Stop
+          </Button>
+          <Button
+            variant="danger"
+            size={size}
+            disabled={mutation.isPending}
+            onClick={() => setConfirming('restart')}
+          >
+            Restart
+          </Button>
+          {onOpenLogs === undefined ? null : (
+            <Button
+              variant="secondary"
+              size={size}
+              aria-label={`View logs for ${container.name}`}
+              onClick={() => onOpenLogs(container)}
+            >
+              Logs
+            </Button>
+          )}
+        </span>
+        <span id={reasonId} style={styles.reason}>
+          {blockedReason}
+        </span>
 
-      <ConfirmDialog
-        open={confirming === 'stop'}
-        title="Stop container"
-        body={`Stop ${container.name}? Its processes are sent SIGTERM, then SIGKILL if they do not exit.`}
-        confirmLabel="Stop"
-        variant="danger"
-        pending={mutation.isPending}
-        onConfirm={() => {
-          void run('stop');
-        }}
-        onCancel={() => setConfirming(null)}
-      />
+        <ConfirmDialog
+          open={confirming === 'stop'}
+          title="Stop container"
+          body={`Stop ${container.name}? Its processes are sent SIGTERM, then SIGKILL if they do not exit.`}
+          confirmLabel="Stop"
+          variant="danger"
+          pending={mutation.isPending}
+          onConfirm={() => {
+            void run('stop');
+          }}
+          onCancel={() => setConfirming(null)}
+        />
 
-      <ConfirmDialog
-        open={confirming === 'restart'}
-        title="Restart container"
-        body={`Restart ${container.name}? Its processes are sent SIGTERM, then SIGKILL, and the container is started again.`}
-        confirmLabel="Restart"
-        variant="danger"
-        pending={mutation.isPending}
-        onConfirm={() => {
-          void run('restart');
-        }}
-        onCancel={() => setConfirming(null)}
-      />
+        <ConfirmDialog
+          open={confirming === 'restart'}
+          title="Restart container"
+          body={`Restart ${container.name}? Its processes are sent SIGTERM, then SIGKILL, and the container is started again.`}
+          confirmLabel="Restart"
+          variant="danger"
+          pending={mutation.isPending}
+          onConfirm={() => {
+            void run('restart');
+          }}
+          onCancel={() => setConfirming(null)}
+        />
 
-      {note === null ? null : (
-        <Toast tone={note.tone} message={note.message} onDismiss={() => setNote(null)} />
-      )}
+        {note === null
+          ? null
+          : createPortal(
+              <Toast tone={note.tone} message={note.message} onDismiss={() => setNote(null)} />,
+              document.body,
+            )}
+      </div>
     </RoleGate>
   );
 }

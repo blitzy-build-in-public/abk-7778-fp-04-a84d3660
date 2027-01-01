@@ -9,7 +9,7 @@
  * Values are character-identical to the matching `--fv-*` custom properties; a
  * token changed here is changed in `styles/tokens.css` in the same commit.
  *
- * Seven of the tokens below are an intentional additive extension of AAP 0.6.3:
+ * Ten of the tokens below are an intentional additive extension of AAP 0.6.3:
  * no value the plan's token table fixes is changed, and every 0.6.3 row stands
  * exactly as specified, including the four chart-series colours chosen for its
  * open chart-series row. This file and the `styles/tokens.css` header are the
@@ -39,6 +39,15 @@
  * - `--fv-font-weight-semibold` (`fontWeights.semibold`, `600`) — the
  *   emphasised weight: the active nav link, table headers, the fleet total row
  *   and the token-reveal warning; a weight is a unitless number, so no
+ *   contrast ratio.
+ * - `--fv-outline-offset` (`outlineOffset.outward`, `2px`) — the offset the
+ *   global `*:focus-visible` rule draws its ring at outside the focused box; a
+ *   length, so no contrast ratio.
+ * - `--fv-outline-offset-inset` (`outlineOffset.inset`, `-2px`) — the inset
+ *   twin of that offset, for focusable boxes a horizontal scroller would clip
+ *   the ring on; a length, so no contrast ratio.
+ * - `--fv-tracking-wide` (`tracking.wide`, `0.04em`) — the letter spacing of
+ *   the uppercase table-header band; a typographic tracking value, so no
  *   contrast ratio.
  *
  * 6. Text contrast: the 4.5:1 floor is this design layer's own chosen constraint
@@ -191,6 +200,17 @@ export const fontWeights = {
 
 export type FontWeightToken = keyof typeof fontWeights;
 
+/**
+ * Letter spacing — mirrors `--fv-tracking-wide`, the tracking of the uppercase
+ * table-header band. A typographic value, so it carries no contrast ratio, and
+ * it exists so no component writes `0.04em` (AAP 0.6.5).
+ */
+export const tracking = {
+  wide: '0.04em',
+} as const;
+
+export type TrackingToken = keyof typeof tracking;
+
 /** Corner radii — `--fv-radius-sm|md|lg`. */
 export const radii = {
   sm: '4px',
@@ -209,6 +229,22 @@ export type RadiusToken = keyof typeof radii;
  * contrast ratio.
  */
 export const borderWidth = '1px' as const;
+
+/**
+ * Focus-ring offsets — mirrors `--fv-outline-offset` (`outward`) and
+ * `--fv-outline-offset-inset` (`inset`). The global `*:focus-visible` rule of
+ * `styles/tokens.css` draws its ring `outward` outside the focused box; the
+ * `inset` twin keeps the same ring inside a box a horizontal scroller would
+ * clip it on, such as a table row or the table's own scroll region. A length,
+ * so it carries no contrast ratio, and it exists so no component writes `-2px`
+ * (AAP 0.6.5).
+ */
+export const outlineOffset = {
+  outward: '2px',
+  inset: '-2px',
+} as const;
+
+export type OutlineOffsetToken = keyof typeof outlineOffset;
 
 /** Elevation — `--fv-shadow-1|2`. */
 export const shadows = {
@@ -314,4 +350,13 @@ export const chart = {
   },
   threshold: { stroke: colors.critical, strokeDasharray: '4 4' },
   series: chartColors,
+  /**
+   * The partner of a family's own series in a chart that carries two
+   * directions of one metric — network `received` and `sent`. The family token
+   * paints the primary series, so the second takes the muted text tone plus a
+   * dash: two channels that separate the pair without relying on a hue that is
+   * almost the family's own, and that keep both visible where the two
+   * directions hold the same values and their curves lie on top of each other.
+   */
+  secondarySeries: { color: colors.textMuted, strokeDasharray: '8 4' },
 } as const;

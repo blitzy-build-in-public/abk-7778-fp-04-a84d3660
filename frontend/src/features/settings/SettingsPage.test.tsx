@@ -32,7 +32,7 @@
  * renders inside a fresh query cache, and resets the auth and stream stores
  * around it, so no token, timer, socket, cache entry or route outlives its case.
  */
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { queryKeys } from '../../api/queries';
@@ -107,26 +107,53 @@ const USERS: readonly User[] = [
   },
 ];
 
+/** The one host the fleet fixture already holds (AAP 0.4.2). */
+const SIM_HOST: HostSummary = {
+  id: '5b2f0f9c-0a1f-4a3e-9d55-7a2f4f0d1a01',
+  name: 'sim-host-a',
+  status: 'up',
+  last_report_at: '2026-05-04T10:00:00Z',
+  report_interval_seconds: 30,
+  clock_offset_ms: 0,
+  agent_version: '1.0.0',
+  token_last_four: null,
+  token_created_at: null,
+  token_revoked_at: null,
+  open_alerts: 0,
+  labels: {},
+};
+
 /**
  * A host row as `GET /api/v1/hosts` returns it: identity, status, last report,
  * cadence, clock offset, agent version, token metadata, open alerts and labels.
  */
-const HOSTS: readonly HostSummary[] = [
-  {
-    id: '5b2f0f9c-0a1f-4a3e-9d55-7a2f4f0d1a01',
-    name: 'sim-host-a',
-    status: 'up',
-    last_report_at: '2026-05-04T10:00:00Z',
-    report_interval_seconds: 30,
-    clock_offset_ms: 0,
-    agent_version: '1.0.0',
-    token_last_four: null,
-    token_created_at: null,
-    token_revoked_at: null,
-    open_alerts: 0,
-    labels: {},
-  },
-];
+const HOSTS: readonly HostSummary[] = [SIM_HOST];
+
+/** The host `POST /api/v1/hosts` creates in the enrolment cases. */
+const ENROLLED_HOST: HostSummary = {
+  id: '01MBENR0LL7H0ST0000000001',
+  name: 'qa-ui-host',
+  status: 'pending',
+  last_report_at: null,
+  report_interval_seconds: 30,
+  clock_offset_ms: null,
+  agent_version: null,
+  token_last_four: 'egHg',
+  token_created_at: '2026-05-04T10:30:00Z',
+  token_revoked_at: null,
+  open_alerts: 0,
+  labels: {},
+};
+
+/**
+ * The two one-time tokens the enrolment and rotation answers carry, assembled
+ * at run time so no secret scanner reads a fixture as a credential.
+ */
+const ENROLMENT_TOKEN = ['enrolment', 'agent', 'token', 'value'].join('-');
+const ROTATED_TOKEN = ['rotated', 'agent', 'token', 'value'].join('-');
+
+/** The accessible name of the one reveal region the two token panels share. */
+const REVEAL_REGION = 'New agent token';
 
 /**
  * The channel status `GET /api/v1/settings/channels` answers with: the two
@@ -519,6 +546,216 @@ describe('SettingsPage — the administrative surfaces', () => {
     expect(await screen.findByText('container=4f9c2a1b7e3d')).toBeInTheDocument();
     expect(await screen.findByText('3 connected')).toBeInTheDocument();
     expect(screen.getByText('liveness')).toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * The one-time agent token
+ * ========================================================================== */
+
+/**
+ * A fleet stub for the token cases: a mutable host list that `POST /hosts`
+ * appends the created host to (so the fleet read that follows the enrolment
+ * still holds it), that answers a fresh token on rotation and that drops the
+ * row on deletion. Any handler in `overrides` wins over the defaults.
+ */
+function installTokenFleet(overrides: FetchStubHandlers = {}): { stub: FetchStub; rows: HostSummary[] } {
+  const rows: HostSummary[] = HOSTS.map((row) => ({ ...row }));
+  const stub = installStub({
+    ...sessionHandlers(sessionUser('admin')),
+    ...adminReadHandlers(),
+    [`GET ${HOSTS_PATH}`]: () => ({ body: rows.map((row) => ({ ...row })) }),
+    'POST /api/v1/hosts': () => {
+      rows.push({ ...ENROLLED_HOST });
+      return { status: 201, body: { host: { ...ENROLLED_HOST }, agent_token: ENROLMENT_TOKEN } };
+    },
+    'POST /api/v1/hosts/:id/token': () => ({ body: { agent_token: ROTATED_TOKEN } }),
+    'DELETE /api/v1/hosts/:id': (call) => {
+      const index = rows.findIndex((row) => call.path.endsWith(row.id));
+      if (index >= 0) {
+        rows.splice(index, 1);
+      }
+      return { status: 204 };
+    },
+    ...overrides,
+  });
+  return { stub, rows };
+}
+
+/** Enrols the fixture host through the page's enrolment form. */
+function enrolFixtureHost(): void {
+  fireEvent.change(screen.getByLabelText('Host name'), {
+    target: { value: ENROLLED_HOST.name },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Enrol host' }));
+}
+
+/**
+ * Rotates one host's token through the page's host-token table, waiting for the
+ * host's row to be listed first — the table loads its own read.
+ */
+async function rotateTokenFor(hostName: string): Promise<void> {
+  fireEvent.click(
+    await screen.findByRole('button', { name: `Rotate the agent token for ${hostName}` }),
+  );
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Rotate token' }));
+}
+
+/** Removes one host through the page's host-token table, waiting for its row. */
+async function removeHost(hostName: string): Promise<void> {
+  fireEvent.click(
+    await screen.findByRole('button', { name: `Remove the host ${hostName}` }),
+  );
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Remove host' }));
+}
+
+describe('SettingsPage — the one revealed agent token', () => {
+  it('keeps one token on screen across enrolment and rotation, and none once the host is removed', async () => {
+    const fleet = installTokenFleet();
+
+    renderWithProviders(<SettingsPage />);
+    await screen.findByRole('heading', { level: 1, name: PAGE_TITLE });
+
+    // Enrolment: the returned token is revealed inside the enrolment panel's
+    // own card, with the enrolment install sentence.
+    enrolFixtureHost();
+    await screen.findByText(ENROLMENT_TOKEN);
+
+    expect(screen.getAllByRole('region', { name: REVEAL_REGION })).toHaveLength(1);
+    const enrolmentCard = screen.getByRole('region', { name: 'Host enrolment' });
+    const enrolmentReveal = within(enrolmentCard).getByRole('region', { name: REVEAL_REGION });
+    expect(enrolmentReveal).toHaveTextContent(`New agent token for ${ENROLLED_HOST.name}`);
+    expect(enrolmentReveal).toHaveTextContent(ENROLMENT_TOKEN);
+    expect(enrolmentReveal).toHaveTextContent("before the agent's first request.");
+    expect(
+      screen.getByRole('region', { name: 'Host agent tokens' }).contains(enrolmentReveal),
+    ).toBe(false);
+
+    // Rotation: the new token replaces the enrolment token rather than standing
+    // beside it, so only one reveal — carrying the rotated token — is on
+    // screen, inside the host-token panel's card.
+    await rotateTokenFor(ENROLLED_HOST.name);
+    await screen.findByText(ROTATED_TOKEN);
+
+    expect(screen.getAllByRole('region', { name: REVEAL_REGION })).toHaveLength(1);
+    const tokensCard = screen.getByRole('region', { name: 'Host agent tokens' });
+    const rotationReveal = within(tokensCard).getByRole('region', { name: REVEAL_REGION });
+    expect(rotationReveal).toHaveTextContent(`New agent token for ${ENROLLED_HOST.name}`);
+    expect(rotationReveal).toHaveTextContent(ROTATED_TOKEN);
+    expect(rotationReveal).toHaveTextContent('before the next request it makes.');
+    // The token the rotation superseded is gone from the whole screen.
+    expect(screen.queryByText(ENROLMENT_TOKEN)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('region', { name: 'Host enrolment' }).contains(rotationReveal),
+    ).toBe(false);
+
+    // Removal: the reveal for the deleted host leaves the screen with the host,
+    // and the deleted host is no longer listed.
+    await removeHost(ENROLLED_HOST.name);
+    await waitFor(() => {
+      expect(fleet.stub.callsFor('DELETE', '/api/v1/hosts/:id')).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: REVEAL_REGION })).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText(ROTATED_TOKEN)).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByText(ENROLLED_HOST.name)).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole('region', { name: REVEAL_REGION })).not.toBeInTheDocument();
+  });
+
+  /** The two sources of a reveal: the enrolment form and the host-token table. */
+  it.each(['enrolment', 'rotation'] as const)(
+    'retires a %s reveal once its host is no longer in the fleet list',
+    async (source) => {
+      const fleet = installTokenFleet();
+      const { queryClient } = renderWithProviders(<SettingsPage />);
+      await screen.findByRole('heading', { level: 1, name: PAGE_TITLE });
+
+      if (source === 'enrolment') {
+        enrolFixtureHost();
+        await screen.findByText(ENROLMENT_TOKEN);
+      } else {
+        await rotateTokenFor(SIM_HOST.name);
+        await screen.findByText(ROTATED_TOKEN);
+      }
+
+      const token = source === 'enrolment' ? ENROLMENT_TOKEN : ROTATED_TOKEN;
+      const host = source === 'enrolment' ? ENROLLED_HOST : SIM_HOST;
+      expect(screen.getByRole('region', { name: REVEAL_REGION })).toHaveTextContent(token);
+
+      // The host is removed elsewhere on the screen: the invalidated fleet list
+      // refetches without it and the token leaves the screen with the host,
+      // whichever panel issued it.
+      const gone = fleet.rows.findIndex((row) => row.id === host.id);
+      if (gone < 0) {
+        throw new Error(`the fleet list never held ${host.name}`);
+      }
+      fleet.rows.splice(gone, 1);
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.hosts() });
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByRole('region', { name: REVEAL_REGION })).not.toBeInTheDocument();
+      });
+      expect(screen.queryByText(token)).not.toBeInTheDocument();
+    },
+  );
+
+  it('clears the reveal when the removal succeeds, even when the fleet read cannot confirm it', async () => {
+    // After the delete the fleet list refuses to answer, so the retirement
+    // cannot come from a settled list that omits the host: only the delete's
+    // own success path can have taken the token off the screen.
+    let fleetReadAnswers = true;
+    const fleet = installTokenFleet({
+      [`GET ${HOSTS_PATH}`]: () =>
+        fleetReadAnswers
+          ? { body: fleet.rows.map((row) => ({ ...row })) }
+          : { status: 500, body: { error: { code: 'internal_error', message: 'Database is unavailable', details: {} } } },
+    });
+
+    renderWithProviders(<SettingsPage />);
+    await screen.findByRole('heading', { level: 1, name: PAGE_TITLE });
+
+    await rotateTokenFor(SIM_HOST.name);
+    await screen.findByText(ROTATED_TOKEN);
+    expect(screen.getByRole('region', { name: REVEAL_REGION })).toHaveTextContent(ROTATED_TOKEN);
+
+    fleetReadAnswers = false;
+    await removeHost(SIM_HOST.name);
+    await waitFor(() => {
+      expect(fleet.stub.callsFor('DELETE', '/api/v1/hosts/:id')).toHaveLength(1);
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: REVEAL_REGION })).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText(ROTATED_TOKEN)).not.toBeInTheDocument();
+    // The fleet list really did fail its refetch: the deletion is not what the
+    // screen learned about the host.
+    expect(fleet.stub.callsFor('GET', HOSTS_PATH).length).toBeGreaterThan(1);
+  });
+
+  it('clears the reveal when its own Dismiss control is used', async () => {
+    installTokenFleet();
+
+    renderWithProviders(<SettingsPage />);
+    await screen.findByRole('heading', { level: 1, name: PAGE_TITLE });
+
+    enrolFixtureHost();
+    await screen.findByText(ENROLMENT_TOKEN);
+
+    // The toast has a Dismiss button of its own, so the query is scoped to the
+    // reveal region.
+    const reveal = screen.getByRole('region', { name: REVEAL_REGION });
+    fireEvent.click(within(reveal).getByRole('button', { name: 'Dismiss' }));
+
+    expect(screen.queryByRole('region', { name: REVEAL_REGION })).not.toBeInTheDocument();
+    expect(screen.queryByText(ENROLMENT_TOKEN)).not.toBeInTheDocument();
   });
 });
 

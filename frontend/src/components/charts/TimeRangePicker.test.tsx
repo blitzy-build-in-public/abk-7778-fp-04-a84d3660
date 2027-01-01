@@ -7,10 +7,14 @@
  * `RANGE_OPTIONS` order, `aria-pressed` and the variant fill set from the
  * `value` prop alone, and ArrowLeft/ArrowRight (wrapping) plus Home/End moving
  * the selection and the focus while Tab, Enter and Space stay the buttons' own.
+ * Each option's label carries the tone of its own state — the body tone while
+ * pressed, the muted tone at rest — so the control reads as chosen without
+ * relying on the fill alone.
  * It is fully controlled — a click or a handled key reports the range through
  * `onChange` and changes nothing on its own — and it computes no query
- * parameter: the tree is the group and its buttons and nothing else, because
- * range → window → resolution lives in `useMetricRange` (AAP 0.6.4 gap 2).
+ * parameter: the tree is the group, its buttons and each option's label span
+ * and nothing else, because range → window → resolution lives in
+ * `useMetricRange` (AAP 0.6.4 gap 2).
  *
  * Inline declarations are read through `element.style` rather than
  * `toHaveStyle`: jsdom's CSSOM normalises the values it stores (hex colours
@@ -132,6 +136,18 @@ function optionButtons(container: HTMLElement): HTMLButtonElement[] {
   return Array.from(container.querySelectorAll('button'));
 }
 
+/** The one label span inside an option button, or an error naming the miss. */
+function labelSpan(button: HTMLButtonElement): HTMLElement {
+  const spans = button.querySelectorAll<HTMLElement>('span');
+  const [span] = spans;
+  if (spans.length !== 1 || span === undefined) {
+    throw new Error(
+      `expected exactly one label span in "${button.textContent ?? ''}", found ${String(spans.length)}`,
+    );
+  }
+  return span;
+}
+
 /** The one button whose text is `label`, or an error naming the miss. */
 function buttonLabelled(container: HTMLElement, label: string): HTMLButtonElement {
   const matches = optionButtons(container).filter((button) => button.textContent === label);
@@ -200,15 +216,25 @@ describe('TimeRangePicker options', () => {
     expect(RANGE_OPTIONS.map((option) => option.value)).toEqual(['1h', '6h', '24h', '7d', '30d']);
   });
 
-  it('holds nothing but the group and its option buttons: no inputs and no data-* parameters', () => {
+  it('holds nothing but the group, its option buttons and their label spans: no inputs and no data-* parameters', () => {
     const { container } = renderPicker({ value: '24h', onChange: changeSpy() });
 
     const elements = Array.from(container.querySelectorAll('*'));
 
-    expect(elements).toHaveLength(RANGE_OPTIONS.length + 1);
-    expect(elements[0]).toBe(queryGroup(container));
-    for (const element of elements.slice(1)) {
-      expect(element.tagName).toBe('BUTTON');
+    // The group, one Button primitive per offered range and one label span in
+    // each button — nothing else is rendered.
+    expect(elements).toHaveLength(RANGE_OPTIONS.length * 2 + 1);
+    const group = queryGroup(container);
+    expect(elements[0]).toBe(group);
+    const buttons = Array.from(group.children);
+    expect(buttons).toHaveLength(RANGE_OPTIONS.length);
+    for (const [index, button] of buttons.entries()) {
+      expect(button.tagName).toBe('BUTTON');
+      const labels = Array.from(button.children);
+      expect(labels).toHaveLength(1);
+      const [label] = labels;
+      expect(label?.tagName).toBe('SPAN');
+      expect(label?.textContent).toBe(RANGE_OPTIONS[index]?.label);
     }
     expect(container.querySelectorAll('input, select, textarea, form, fieldset')).toHaveLength(0);
     // Range → window → resolution lives in useMetricRange, so the picker emits no
@@ -239,6 +265,25 @@ describe('TimeRangePicker pressed state', () => {
         // `transparent` fill (AAP 0.6.5).
         expect(button.style.backgroundColor, `fill of ${which}`).toBe(
           selected ? rgbOf(colors.primary) : 'transparent',
+        );
+      }
+    },
+  );
+});
+
+describe('TimeRangePicker label tone', () => {
+  it.each(RANGE_OPTIONS)(
+    'paints $label in the body tone and every other option muted',
+    ({ value, label }) => {
+      const { container } = renderPicker({ value, onChange: changeSpy() });
+
+      for (const button of optionButtons(container)) {
+        const selected = button.textContent === label;
+        const which = button.textContent ?? '';
+        // Selected: the body text token. Unselected: the muted token, so the
+        // resting control shows which range is chosen (AAP 0.6.3).
+        expect(labelSpan(button).style.color, `label colour of ${which}`).toBe(
+          selected ? rgbOf(colors.text) : rgbOf(colors.textMuted),
         );
       }
     },

@@ -75,6 +75,23 @@ const UNKNOWN_FAILURE = 'The action failed and the server reported no reason.';
 /** Bound on the reason, matching `AlertSilenceRequest.reason` (plan 0.7.2). */
 const REASON_MAX_LENGTH = 500;
 
+/**
+ * The shape the silence toast prints its instant in: the same module-level
+ * formatter the alert row's "silenced until" column uses (`AlertTable.tsx`),
+ * declared here because each feature file owns its own `Intl.DateTimeFormat`.
+ * It reads the browser's own locale and zone, so the toast names the operator's
+ * wall clock — the row's own wording — instead of the raw UTC instant the
+ * request body carries.
+ */
+const SILENCED_UNTIL_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'short',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
 /* ============================================================================
  * Types
  * ========================================================================== */
@@ -280,13 +297,15 @@ export function AlertActions({ alert, onResult }: AlertActionsProps): ReactEleme
     }
     // An ISO-8601 instant with a Z, never the local string the control holds.
     const body: AlertSilenceRequest = { until: until.toISOString(), reason: reason.trim() };
+    // The same instant the request sends, in the shape the alert row prints it.
+    const silencedUntil = SILENCED_UNTIL_FORMATTER.format(until);
     setDialogError(null);
     silence.mutate(
       { alertId: instance.id, until: body.until, reason: body.reason },
       {
         onSuccess: () => {
           setSilenceOpen(false);
-          report(`${alertLabel} silenced until ${body.until}`, 'success');
+          report(`${alertLabel} silenced until ${silencedUntil}`, 'success');
         },
         onError: (error) => {
           const message = describeFailure(error);

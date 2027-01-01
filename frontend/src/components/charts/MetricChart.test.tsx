@@ -14,6 +14,21 @@
  * - A window holding nothing finite says `no data in this window` through
  *   `StateMessage` instead of drawing an empty axis, and a timestamp one
  *   series lacks stays a gap rather than becoming a zero (plans N3, 0.7.5).
+ * - A silence wider than 1.5× the sampling cadence the series imply breaks
+ *   every line: the pivot synthesises one all-null row inside it, never a
+ *   straight segment across it, while caller-supplied rows are plotted as given
+ *   (plans N3, 0.4.6).
+ * - The x axis spans the window the caller asked for when it passes a usable
+ *   one (plans N1, 0.7.5): a short series inside a long window leaves the rest
+ *   of the window visibly empty, a sample outside the window is clipped at the
+ *   plot edge rather than widening the axis, and a chart with no usable window
+ *   keeps the data extent it has always drawn.
+ * - The chart is one named `role="img"` and nothing inside it is a focusable
+ *   `role="application"` without a name of its own (plan 0.6.5).
+ * - A threshold label is drawn inside the plot band above its own line: a
+ *   threshold near the axis floor never prints over the x-axis tick labels
+ *   below the plot, and thresholds close enough to collide stack into distinct
+ *   labels instead of overlapping each other (plan 0.6.4 gap 1, 0.7.5).
  *
  * Recharts 3.11 sizes a `ResponsiveContainer` from the element's `clientWidth`
  * and `clientHeight`, which `src/test/setup.ts` answers with one fixed 1024x512
@@ -26,9 +41,15 @@
 import { describe, expect, it } from 'vitest';
 
 import { renderWithProviders } from '../../test/render';
-import { chartColors, spacePx } from '../../theme';
-import { MetricChart, formatMetricValue } from './MetricChart';
-import type { MetricChartProps, MetricChartSeries, MetricUnit } from './MetricChart';
+import { chart, chartColors, spacePx } from '../../theme';
+import { MetricChart, formatMetricValue, windowAxisTicks } from './MetricChart';
+import type {
+  MetricChartProps,
+  MetricChartSeries,
+  MetricChartThreshold,
+  MetricChartWindow,
+  MetricUnit,
+} from './MetricChart';
 
 /* ============================================================================
  * Fixtures
@@ -44,6 +65,12 @@ const T1 = T0 + STEP_MS;
 const T2 = T0 + 2 * STEP_MS;
 const T3 = T0 + 3 * STEP_MS;
 
+/** One hour in milliseconds, the step the window fixtures below are built from. */
+const HOUR_MS = 3_600_000;
+
+/** One day in milliseconds, the span the long window fixtures below are built from. */
+const DAY_MS = 24 * HOUR_MS;
+
 /** One four-sample series keyed `cpu`, so it resolves to `chartColors.cpu`. */
 const CPU_SERIES: MetricChartSeries = {
   key: 'cpu',
@@ -53,6 +80,26 @@ const CPU_SERIES: MetricChartSeries = {
     [T1, 52.5],
     [T2, 91.2],
     [T3, 44],
+  ],
+};
+
+/**
+ * A day-long window that opens an hour of empty time before the CPU series and
+ * closes 23 hours after it: the shape a host that reported for 90 seconds
+ * inside a "Last 24 hours" chart produces.
+ */
+const DAY_WINDOW: MetricChartWindow = { from: T0 - HOUR_MS, to: T0 + 23 * HOUR_MS };
+
+/**
+ * A two-hour series whose samples sit an hour either side of `T0`, so a chart
+ * windowed to `[T0, T0 + 3h]` holds one sample before its start and one inside.
+ */
+const STRADDLING_CPU_SERIES: MetricChartSeries = {
+  key: 'cpu',
+  label: 'CPU',
+  points: [
+    [T0 - HOUR_MS, 10],
+    [T0 + HOUR_MS, 20],
   ],
 };
 
@@ -78,6 +125,59 @@ const SINGLE_SAMPLE_SERIES: MetricChartSeries = {
 
 /** A series with no samples at all. */
 const EMPTY_CPU_SERIES: MetricChartSeries = { key: 'cpu', label: 'CPU', points: [] };
+
+/**
+ * A three-minute silence: six 30 s intervals, the hole a host leaves in its
+ * series when its agent stops and later reports again (plan N3).
+ */
+const SILENCE_MS = 180_000;
+
+/** A 30 s series that reports twice, falls silent for `silenceMs`, then reports twice more. */
+function seriesWithSilence(silenceMs: number): MetricChartSeries {
+  return {
+    key: 'cpu',
+    label: 'CPU',
+    points: [
+      [T0, 40],
+      [T1, 52.5],
+      [T2, 91.2],
+      [T2 + silenceMs, 60],
+      [T2 + silenceMs + STEP_MS, 48],
+    ],
+  };
+}
+
+/**
+ * A 30 s series that reports for a minute, falls silent for three minutes and
+ * then reports again: without a break the hole would be drawn as one straight
+ * segment across the gap.
+ */
+const GAP_CPU_SERIES: MetricChartSeries = seriesWithSilence(SILENCE_MS);
+
+/** A second 30 s series silent over the same three minutes as `GAP_CPU_SERIES`. */
+const GAP_MEM_SERIES: MetricChartSeries = {
+  key: 'mem',
+  label: 'Memory',
+  points: [
+    [T0, 60],
+    [T1, 62.5],
+    [T2, 65],
+    [T2 + SILENCE_MS, 66],
+    [T2 + SILENCE_MS + STEP_MS, 64],
+  ],
+};
+
+/**
+ * The same silence a caller hands over already pivoted: one row per reported
+ * timestamp and none inside the hole, which the chart must plot as given.
+ */
+const GAP_PRE_PIVOTED_ROWS: NonNullable<MetricChartProps['data']> = [
+  { t: T0, cpu: 40 },
+  { t: T1, cpu: 52.5 },
+  { t: T2, cpu: 91.2 },
+  { t: T2 + SILENCE_MS, cpu: 60 },
+  { t: T2 + SILENCE_MS + STEP_MS, cpu: 48 },
+];
 
 /** Rows a caller has already pivoted, the shape the `data` prop takes. */
 const PRE_PIVOTED_ROWS: NonNullable<MetricChartProps['data']> = [
@@ -142,6 +242,125 @@ function drawsCurveFor(container: HTMLElement, color: string): boolean {
   ).some(
     (curve) => curve.getAttribute('stroke') === color && (curve.getAttribute('d') ?? '') !== '',
   );
+}
+
+/**
+ * The x-axis tick labels, in DOM order. Recharts 3.11 paints them as
+ * `text.recharts-cartesian-axis-tick-value` inside
+ * `g.recharts-xAxis-tick-labels`, outside the `g.recharts-xAxis` group.
+ */
+function xAxisTickLabels(container: HTMLElement): string[] {
+  return queryAll<SVGTextElement>(
+    container,
+    'g.recharts-xAxis-tick-labels text.recharts-cartesian-axis-tick-value',
+  ).map((label) => label.textContent ?? '');
+}
+
+/**
+ * A numeric SVG attribute, or an error naming the value that was absent: a
+ * geometry assertion reading `NaN` from a missing attribute would pass or fail
+ * by accident.
+ */
+function numericAttribute(element: Element, name: string): number {
+  const raw = element.getAttribute(name);
+  const value = raw === null ? Number.NaN : Number(raw);
+  if (!Number.isFinite(value)) {
+    throw new Error(`expected a finite ${name} attribute, found ${String(raw)}`);
+  }
+  return value;
+}
+
+/**
+ * The vertical centre of each threshold label, in DOM order: the label's `y`
+ * attribute, which the label's `verticalAnchor="middle"` makes the centre of
+ * the box it was placed in rather than the top of the text.
+ */
+function thresholdLabelCentres(container: HTMLElement): number[] {
+  return queryAll<SVGTextElement>(container, 'text.recharts-label').map((label) =>
+    numericAttribute(label, 'y'),
+  );
+}
+
+/** The y each threshold `ReferenceLine` is actually drawn at, in DOM order. */
+function thresholdLineYs(container: HTMLElement): number[] {
+  return queryAll<SVGLineElement>(container, '.recharts-reference-line-line').map((line) =>
+    numericAttribute(line, 'y1'),
+  );
+}
+
+/**
+ * The y of each x-axis tick label: the ticks are painted under the x axis, so
+ * every one of them sits below the plot band a threshold label must stay in.
+ */
+function xAxisTickLabelYs(container: HTMLElement): number[] {
+  return queryAll<SVGTextElement>(
+    container,
+    'g.recharts-xAxis-tick-labels text.recharts-cartesian-axis-tick-value',
+  ).map((label) => numericAttribute(label, 'y'));
+}
+
+/** The breaks between consecutive values once sorted ascending. */
+function sortedGaps(values: readonly number[]): number[] {
+  const sorted = [...values].sort((left, right) => left - right);
+  return sorted.slice(1).map((value, index) => value - (sorted[index] ?? value));
+}
+
+/**
+ * Every x coordinate the path's `d` attribute names, in order. Recharts writes
+ * the curve as SVG commands followed by `x,y` pairs, so a pair match reads the
+ * coordinates without depending on which command precedes them.
+ */
+function pathXCoordinates(path: SVGPathElement): number[] {
+  const d = path.getAttribute('d') ?? '';
+  const coordinates: number[] = [];
+  for (const match of d.matchAll(/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/g)) {
+    const x = match[1];
+    if (x !== undefined) {
+      coordinates.push(Number(x));
+    }
+  }
+  return coordinates;
+}
+
+/**
+ * Leftmost and rightmost x the curve of the series drawn in `color` reaches,
+ * which is how a case reads where the x axis placed the plotted data.
+ */
+function curveXExtent(container: HTMLElement, color: string): [number, number] {
+  const curve = queryAll<SVGPathElement>(
+    container,
+    'path.recharts-line-curve, path.recharts-area-curve',
+  ).find((path) => path.getAttribute('stroke') === color);
+  if (curve === undefined) {
+    throw new Error(`expected a curve stroked in ${color}`);
+  }
+  const coordinates = pathXCoordinates(curve);
+  const [first, second] = coordinates;
+  if (first === undefined || second === undefined) {
+    throw new Error('expected a curve with at least two drawn positions');
+  }
+  return [Math.min(...coordinates), Math.max(...coordinates)];
+}
+
+/** The curve path stroked in `color`, or an error naming the colour that was not found. */
+function curveFor(container: HTMLElement, color: string): SVGPathElement {
+  const curve = queryAll<SVGPathElement>(
+    container,
+    'path.recharts-line-curve, path.recharts-area-curve',
+  ).find((path) => path.getAttribute('stroke') === color);
+  if (curve === undefined) {
+    throw new Error(`expected a curve stroked in ${color}`);
+  }
+  return curve;
+}
+
+/**
+ * How many segments a curve's `d` attribute draws: every continuous run opens
+ * with an `M` command, so two of them mean the line broke in between.
+ */
+function curveSegmentCount(path: SVGPathElement): number {
+  const d = path.getAttribute('d') ?? '';
+  return (d.match(/M/g) ?? []).length;
 }
 
 /** Renders the chart with the defaults a case does not override, through the shared harness. */
@@ -212,6 +431,25 @@ const MIXED_SERIES_CASES: readonly MixedSeriesCase[] = [
       { t: T1, cpu: 52.5, mem: 55 },
     ],
   },
+];
+
+/** A tick inside a window of a day or more: the date joins the time on the label. */
+const DATE_TICK = /^\d{2} [A-Za-z]{3}, \d{2}:\d{2}$/;
+
+/** A tick inside a window under an hour: seconds keep neighbouring labels distinct. */
+const SECOND_TICK = /^\d{2}:\d{2}:\d{2}$/;
+
+/** A window the chart cannot plot, so it keeps the data extent. */
+interface UnusableWindowCase {
+  readonly name: string;
+  readonly bounds: MetricChartWindow;
+}
+
+const UNUSABLE_WINDOW_CASES: readonly UnusableWindowCase[] = [
+  { name: 'a window that ends before it starts', bounds: { from: T3, to: T0 } },
+  { name: 'a window of zero length', bounds: { from: T2, to: T2 } },
+  { name: 'a window whose start does not parse', bounds: { from: 'not-a-timestamp', to: T3 } },
+  { name: 'a window whose end is not finite', bounds: { from: T0, to: Number.POSITIVE_INFINITY } },
 ];
 
 /* ============================================================================
@@ -386,6 +624,341 @@ describe('MetricChart', () => {
       expect(drawsCurveFor(container, chartColors.cpu)).toBe(true);
     },
   );
+
+  it.each(MARKER_MODES)(
+    'dashes the stroke of the series that asks for a pattern in $name mode',
+    ({ area }) => {
+      // Two directions of one family share a chart: the partner series carries
+      // the theme's secondary pattern so the pair is separable by line style
+      // even where both hold the same value and their curves coincide.
+      const { container } = renderChart({
+        series: [
+          CPU_SERIES,
+          { ...SPARSE_MEM_SERIES, strokeDasharray: chart.secondarySeries.strokeDasharray },
+        ],
+        area,
+      });
+
+      const curves = queryAll<SVGPathElement>(container, 'path.recharts-curve');
+      const dashed = curves.filter((curve) => curve.getAttribute('stroke') === chartColors.mem);
+      const solid = curves.filter((curve) => curve.getAttribute('stroke') === chartColors.cpu);
+
+      expect(dashed.length).toBeGreaterThan(0);
+      expect(solid.length).toBeGreaterThan(0);
+      for (const curve of dashed) {
+        expect(curve.getAttribute('stroke-dasharray')).toBe(chart.secondarySeries.strokeDasharray);
+      }
+      for (const curve of solid) {
+        expect(curve.getAttribute('stroke-dasharray')).toBeNull();
+      }
+    },
+  );
+});
+
+/* ============================================================================
+ * Liveness gaps (plan N3, 0.4.6)
+ * ========================================================================== */
+
+/** A silence a 30 s series can hold, and whether the line must break across it. */
+interface SilenceCase {
+  readonly name: string;
+  readonly silenceMs: number;
+  readonly breaks: boolean;
+}
+
+/**
+ * One missed 30 s report is 60 s, past the 1.5 × 30 s = 45 s that the liveness
+ * sweep calls degraded (plan 0.4.6), so the line breaks; exactly 1.5 intervals
+ * stays one segment; a three-minute outage breaks too.
+ */
+const SILENCE_CASES: readonly SilenceCase[] = [
+  { name: 'one missed report (60 s)', silenceMs: 2 * STEP_MS, breaks: true },
+  { name: 'exactly 1.5 intervals (45 s)', silenceMs: 1.5 * STEP_MS, breaks: false },
+  { name: 'a three-minute outage (180 s)', silenceMs: SILENCE_MS, breaks: true },
+];
+
+describe('MetricChart liveness gaps', () => {
+  it('leaves a continuous 30 s series in one segment', () => {
+    const { container } = renderChart();
+
+    expect(curveSegmentCount(curveFor(container, chartColors.cpu))).toBe(1);
+  });
+
+  it.each(SILENCE_CASES)(
+    'handles $name: line breaks = $breaks',
+    ({ silenceMs, breaks }) => {
+      const { container } = renderChart({ series: [seriesWithSilence(silenceMs)] });
+      const segments = curveSegmentCount(curveFor(container, chartColors.cpu));
+
+      if (breaks) {
+        expect(segments).toBeGreaterThanOrEqual(2);
+      } else {
+        expect(segments).toBe(1);
+      }
+    },
+  );
+
+  it('breaks every series across a silence they share, whatever key each plots', () => {
+    const { container } = renderChart({ series: [GAP_CPU_SERIES, GAP_MEM_SERIES] });
+
+    // Both series stop for the same three minutes: the synthesised row is null
+    // for every key, so both curves break across the hole (plan N3).
+    expect(curveSegmentCount(curveFor(container, chartColors.cpu))).toBeGreaterThanOrEqual(2);
+    expect(curveSegmentCount(curveFor(container, chartColors.mem))).toBeGreaterThanOrEqual(2);
+  });
+
+  it('plots caller-supplied rows as given, adding no row inside a silence they carry', () => {
+    const { container } = renderChart({
+      series: [EMPTY_CPU_SERIES],
+      data: GAP_PRE_PIVOTED_ROWS,
+    });
+
+    // The caller's rows are what gets plotted: the hole they carry stays theirs
+    // to draw, so the pivot injects no synthetic row and the curve stays whole.
+    expect(curveSegmentCount(curveFor(container, chartColors.cpu))).toBe(1);
+  });
+});
+
+/* ============================================================================
+ * x-axis window (plan N1, 0.7.5)
+ * ========================================================================== */
+
+/**
+ * The ladder a windowed x axis is labelled with. Recharts takes a time axis's
+ * ticks from the samples when none are given, so without a ladder of the
+ * window's own a host that reported for part of a day-long window carried a
+ * single tick label at its last sample and nothing across the empty rest.
+ */
+describe('windowAxisTicks', () => {
+  it('ladders an hour-long window at five-minute boundaries inside it', () => {
+    const ticks = windowAxisTicks(T0, T0 + HOUR_MS);
+
+    expect(ticks).toBeDefined();
+    // Both ends of the hour are five-minute boundaries, so the ladder opens at
+    // its start and closes on its end: thirteen ticks, never more.
+    expect(ticks).toHaveLength(13);
+    expect(ticks?.[0]).toBe(T0);
+    expect(ticks?.[ticks.length - 1]).toBe(T0 + HOUR_MS);
+    expect(ticks?.every((tick) => tick % (5 * 60_000) === 0)).toBe(true);
+  });
+
+  it('labels a day-long window every two hours across the whole of it', () => {
+    const ticks = windowAxisTicks(T0 - HOUR_MS, T0 + 23 * HOUR_MS);
+
+    // The fixture opens an hour before the day boundary and closes 23 hours
+    // after it: every two-hour boundary inside it, from midnight to 22:00.
+    expect(ticks).toHaveLength(12);
+    expect(ticks?.[0]).toBe(T0);
+    expect(ticks?.[ticks.length - 1]).toBe(T0 + 22 * HOUR_MS);
+    expect(ticks?.every((tick) => (tick - T0) % (2 * HOUR_MS) === 0)).toBe(true);
+  });
+
+  it('ladders a week at day boundaries and a month at three-day boundaries', () => {
+    const week = windowAxisTicks(T0, T0 + 7 * DAY_MS);
+    const month = windowAxisTicks(T0, T0 + 30 * DAY_MS);
+
+    expect(week).toHaveLength(8);
+    expect(week?.every((tick) => (tick - T0) % DAY_MS === 0)).toBe(true);
+    // Thirty days at three-day steps: ten boundaries, where a day step would
+    // have asked for thirty-one. The first sits two days in, because a
+    // three-day boundary is not the window's own start.
+    expect(month).toHaveLength(10);
+    expect(month?.every((tick) => tick % (3 * DAY_MS) === 0)).toBe(true);
+    expect(month?.[0]).toBeGreaterThanOrEqual(T0);
+    expect(month?.[9]).toBeLessThanOrEqual(T0 + 30 * DAY_MS);
+  });
+
+  it('keeps every tick inside the window it labels', () => {
+    const windows: ReadonlyArray<readonly [number, number]> = [
+      [T0 + 17_000, T0 + 90_000],
+      [T0 + HOUR_MS / 3, T0 + 5 * HOUR_MS + 12_345],
+      [T0 - 3 * DAY_MS - 1, T0 + 11 * DAY_MS],
+    ];
+
+    for (const [from, to] of windows) {
+      const ticks = windowAxisTicks(from, to);
+
+      expect(ticks).toBeDefined();
+      expect(ticks?.length).toBeGreaterThanOrEqual(2);
+      for (const tick of ticks ?? []) {
+        expect(tick).toBeGreaterThanOrEqual(from);
+        expect(tick).toBeLessThanOrEqual(to);
+      }
+    }
+  });
+
+  it.each([
+    { name: 'a window shorter than one second', from: T0 + 900, to: T0 + 1_200 },
+    { name: 'a window of zero length', from: T0, to: T0 },
+    { name: 'a window that ends before it starts', from: T3, to: T0 },
+    { name: 'a start that is not finite', from: Number.NaN, to: T0 + HOUR_MS },
+    { name: 'an end that is not finite', from: T0, to: Number.POSITIVE_INFINITY },
+  ])('offers no ladder for $name, leaving Recharts its own ticks', ({ from, to }) => {
+    expect(windowAxisTicks(from, to)).toBeUndefined();
+  });
+});
+
+describe('MetricChart x-axis window', () => {
+  it('spans the requested window instead of the data extent, leaving the empty part empty', () => {
+    const plain = renderChart();
+    const windowed = renderChart({ window: DAY_WINDOW });
+
+    const [plainStart, plainEnd] = curveXExtent(plain.container, chartColors.cpu);
+    const [windowedStart, windowedEnd] = curveXExtent(windowed.container, chartColors.cpu);
+
+    // The same 90-second series: alone it fills the plot from edge to edge, and
+    // inside the day-long window it is a sliver a 960th of the axis wide, set
+    // one empty hour in from the left edge rather than stretched across it.
+    expect(windowedEnd - windowedStart).toBeLessThan((plainEnd - plainStart) / 20);
+    expect(windowedStart).toBeGreaterThan(plainStart);
+
+    // The ticks read the window's length, not the series': a day or more puts
+    // the date on the label where 90 seconds of data printed seconds alone.
+    const windowedTicks = xAxisTickLabels(windowed.container);
+    expect(windowedTicks.length).toBeGreaterThan(0);
+    expect(windowedTicks.every((label) => DATE_TICK.test(label))).toBe(true);
+    expect(xAxisTickLabels(plain.container).every((label) => SECOND_TICK.test(label))).toBe(true);
+
+    // ...and they label the whole day, not the 90 seconds of data: the ladder
+    // is the window's own, so the empty hours carry their own boundaries and
+    // each label is a distinct time across it.
+    expect(windowedTicks.length).toBeGreaterThanOrEqual(8);
+    expect(new Set(windowedTicks).size).toBe(windowedTicks.length);
+  });
+
+  it('clips a sample outside the window at the plot edge instead of widening the axis', () => {
+    const plain = renderChart({ series: [STRADDLING_CPU_SERIES] });
+    const windowed = renderChart({
+      series: [STRADDLING_CPU_SERIES],
+      window: { from: T0, to: T0 + 3 * HOUR_MS },
+    });
+
+    const [plainStart, plainEnd] = curveXExtent(plain.container, chartColors.cpu);
+    const [windowedStart, windowedEnd] = curveXExtent(windowed.container, chartColors.cpu);
+
+    // Alone, the two-hour series sets both plot edges. In the three-hour window
+    // its first sample falls an hour before the window opens, so it is drawn
+    // past the plot's left edge under the curve's clip path, and the in-window
+    // sample lands a third of the way across an axis that still spans exactly
+    // the window.
+    expect(windowedStart).toBeLessThan(plainStart);
+    expect(windowedEnd).toBeCloseTo(plainStart + (plainEnd - plainStart) / 3, 6);
+  });
+
+  it.each(UNUSABLE_WINDOW_CASES)(
+    'draws the data extent for $name, exactly as a chart with no window does',
+    ({ bounds }) => {
+      const plain = renderChart();
+      const fallback = renderChart({ window: bounds });
+
+      expect(xAxisTickLabels(fallback.container)).toEqual(xAxisTickLabels(plain.container));
+      expect(curveXExtent(fallback.container, chartColors.cpu)).toEqual(
+        curveXExtent(plain.container, chartColors.cpu),
+      );
+    },
+  );
+});
+
+/* ============================================================================
+ * Accessibility (plan 0.6.5)
+ * ========================================================================== */
+
+describe('MetricChart accessibility', () => {
+  it.each(MARKER_MODES)(
+    'exposes one named image in $name mode and no unnamed focusable svg inside it',
+    ({ area }) => {
+      const { container, getByRole, queryByRole } = renderChart({
+        title: 'CPU utilisation',
+        area,
+      });
+
+      // Recharts 3.11's accessibility layer would make the inner svg a focusable
+      // `role="application"` with no name; the wrapper `role="img"` carries the
+      // chart's name, so the chart is one named image with no unlabelled tab
+      // stop of its own inside it.
+      expect(queryAll(container, 'svg').length).toBeGreaterThan(0);
+      expect(queryByRole('application')).toBeNull();
+      expect(container.querySelector('[role="application"]')).toBeNull();
+      expect(container.querySelector('svg[tabindex]')).toBeNull();
+      expect(container.querySelector('[tabindex="0"]')).toBeNull();
+      expect(getByRole('img', { name: 'CPU utilisation — CPU metric chart' })).toBeInTheDocument();
+    },
+  );
+});
+
+/* ============================================================================
+ * Threshold label placement (plan 0.6.4 gap 1, 0.7.5)
+ * ========================================================================== */
+
+/**
+ * The thresholds of a crowded chart: a rule at each end of the 0-100 % domain
+ * and three rules close enough that Recharts' fixed `insideTopRight` label
+ * position painted their texts over each other and, for the 1 % rule, over the
+ * x-axis tick labels below the plot.
+ */
+const CROWDED_THRESHOLDS: readonly MetricChartThreshold[] = [
+  { value: 0, label: 'CPU idle floor > 0%' },
+  { value: 1, label: 'CPU fire rule > 1%' },
+  { value: 90, label: 'CPU warning > 90%' },
+  { value: 95, label: 'CPU critical > 95%' },
+  { value: 100, label: 'CPU ceiling > 100%' },
+];
+
+describe('MetricChart threshold label placement', () => {
+  it('keeps a threshold near the axis floor above its line and clear of the x-axis ticks', () => {
+    const { container } = renderChart({
+      thresholds: [{ value: 1, label: 'CPU fire rule > 1%' }],
+    });
+
+    const [labelY] = thresholdLabelCentres(container);
+    const [lineY] = thresholdLineYs(container);
+    if (labelY === undefined || lineY === undefined) {
+      throw new Error('expected one threshold label and one threshold line');
+    }
+    const tickYs = xAxisTickLabelYs(container);
+
+    expect(thresholdLabels(container)).toEqual(['CPU fire rule > 1%']);
+    expect(tickYs.length).toBeGreaterThan(0);
+    // The label sits above its own line, inside the plot band...
+    expect(labelY).toBeLessThan(lineY);
+    expect(labelY).toBeGreaterThan(0);
+    // ...and clear of every x-axis tick label, which Recharts paints below the
+    // plot: not even the bottom of the label's box reaches down to them.
+    for (const tickY of tickYs) {
+      expect(tickY).toBeGreaterThan(lineY);
+      expect(tickY).toBeGreaterThan(labelY + spacePx[4] / 2);
+    }
+  });
+
+  it('stacks crowded thresholds into distinct, non-overlapping labels inside the plot', () => {
+    const { container } = renderChart({ thresholds: CROWDED_THRESHOLDS });
+
+    const centres = thresholdLabelCentres(container);
+    const lineYs = thresholdLineYs(container);
+
+    expect(queryAll(container, '.recharts-reference-line')).toHaveLength(CROWDED_THRESHOLDS.length);
+    expect(thresholdLabels(container)).toEqual(CROWDED_THRESHOLDS.map((entry) => entry.label ?? ''));
+    expect(centres).toHaveLength(CROWDED_THRESHOLDS.length);
+
+    // Every label has its own centre and any two are at least one label box
+    // height apart, so no two labels overlap.
+    expect(new Set(centres).size).toBe(CROWDED_THRESHOLDS.length);
+    const gaps = sortedGaps(centres);
+    expect(gaps).toHaveLength(CROWDED_THRESHOLDS.length - 1);
+    expect(gaps.every((gap) => gap >= spacePx[4])).toBe(true);
+
+    // Every label box lies inside the plot's vertical span: the highest line
+    // (the 100 % threshold) tops the band and the lowest line (0 %) is the x
+    // axis at its bottom, so a box inside them never reaches the tick labels
+    // painted below the plot.
+    const plotTop = Math.min(...lineYs);
+    const plotBottom = Math.max(...lineYs);
+    const halfBox = spacePx[4] / 2;
+    for (const centre of centres) {
+      expect(centre - halfBox).toBeGreaterThanOrEqual(plotTop);
+      expect(centre + halfBox).toBeLessThanOrEqual(plotBottom);
+    }
+  });
 });
 
 /* ============================================================================

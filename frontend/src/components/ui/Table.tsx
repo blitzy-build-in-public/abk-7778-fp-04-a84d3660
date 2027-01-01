@@ -8,25 +8,28 @@
  *
  * The contract its callers rely on:
  *
- * - A table with nothing to show says why. While `rows` is empty the body is
- *   one cell spanning every column that carries a `StateMessage`
- *   (`kind="loading"` while `loading` is true, `kind="empty"` otherwise), never
- *   an empty `<tbody>`. An `empty` string becomes the state message; any other
- *   `empty` node is rendered verbatim in that cell, so a screen can supply its
- *   own explanation (plan 0.7.5).
+ * - A table with nothing to show says why. While `rows` is empty the table
+ *   draws no `<tbody>` and a `StateMessage` block sits beneath the header row
+ *   inside the scroll region (`kind="loading"` while `loading` is true,
+ *   `kind="empty"` otherwise), never a blank panel. An `empty` string becomes
+ *   the state message; any other `empty` node is rendered verbatim in that
+ *   block, so a screen can supply its own explanation (plan 0.7.5).
  *
  * - A table that already has rows never blanks on a refetch. While `loading` is
  *   true over a non-empty `rows`, the caller's rows stay rendered, in order,
- *   and the loading state is appended beneath them as one final row carrying a
- *   single cell spanning every column. A screen whose query keeps previous data
- *   therefore shows the data it has and the refresh in flight at once instead
- *   of choosing between the two (plan 0.7.5).
+ *   and the loading state block is appended beneath the table inside the scroll
+ *   region. A screen whose query keeps previous data therefore shows the data
+ *   it has and the refresh in flight at once instead of choosing between the
+ *   two (plan 0.7.5).
  *
  * - The column header row is drawn whenever the caller supplies columns, in
  *   the loading and empty states as well as the populated one: keeping it in
- *   place stops the panel jumping between states, and the state cell's
- *   `colSpan` then matches the columns actually drawn. The choice costs a
- *   header above an empty state and buys a stable layout and valid markup.
+ *   place stops the panel jumping between states. The state message is a block
+ *   child of the scroll region, not a cell of the table: a spanning cell is as
+ *   wide as the table, so its centred text is clipped to a fragment at a narrow
+ *   viewport, while a block is as wide as the visible region and wraps there.
+ *   The block is sticky at `left: 0`, so it stays at the visible left edge
+ *   while the table scrolls sideways.
  *
  * - `rowKey` is React's `key` and the key the hover state follows, so
  *   reordering or refetching `rows` leaves each row's identity intact, its DOM
@@ -36,13 +39,14 @@
  * - Supplying `onRowClick` makes a row operable by keyboard and pointer (plan
  *   0.6.5): the `<tr>` takes `tabIndex={0}` and `cursor: pointer`, it
  *   activates on click, Enter and Space (Space calls `preventDefault` so the
- *   page does not scroll), and while the pointer is over it the row paints the
- *   `colors.control` hover fill in place of its alternating band, over the
- *   `transition` token's duration (plan 0.6.3). The global `*:focus-visible`
- *   ring of `styles/tokens.css` is the focus indicator and is never restated or
- *   suppressed here; as on the scroll region below, the row states only an
- *   inset `outline-offset`, because a row spans the scroll box and that ring
- *   drawn outward loses its left and right sides to the box's clip.
+ *   page does not scroll), and while the pointer is over it the row paints a
+ *   hover fill blended from `colors.border` and `colors.surface` in place of
+ *   its alternating band, over the `transition` token's duration (plan 0.6.3).
+ *   The global `*:focus-visible` ring of `styles/tokens.css` is the focus
+ *   indicator and is never restated or suppressed here; as on the scroll region
+ *   below, the row states only the `outlineOffset.inset` offset token, because a
+ *   row spans the scroll box and that ring drawn outward loses its left and
+ *   right sides to the box's clip.
  *   `role="button"` is deliberately not set on the row: that would erase the
  *   row semantics the columns depend on, so the visible cursor, the hovered
  *   fill, the focus ring and the cell text carry the affordance. Without
@@ -67,15 +71,27 @@
  *   ancestor happens to carry `overflow-x: auto`: the `<table>` sits in a
  *   `<div role="region" tabIndex={0}>` with `overflow-x: auto` and
  *   `min-width: 0` (plan 0.6.5), so a keyboard-only user tabs to the scroller
- *   and scrolls it with the arrow keys. The region is named from the caller's
- *   `caption` when one is supplied and generically otherwise, while the
- *   `<caption>` inside the table still names the table itself. Because the
- *   region is the innermost scroller, a screen adds no scroll wrapper of its
- *   own. The focus ring is the global `*:focus-visible` rule, as it is for the
- *   row, and no `outline` is written here; the region states only an inset
- *   `outline-offset`, because that rule draws the ring outside the border box
- *   where a card's own scroll wrapper clips it away and the ring would compute
- *   but never paint.
+ *   and scrolls it with the arrow keys. Because the region is the innermost
+ *   scroller, a screen adds no scroll wrapper of its own.
+ *
+ * - The caption is split by what each reader needs. The `<caption>` inside the
+ *   table always names the table for assistive technology and is visually
+ *   hidden (`.fv-visually-hidden`), because a caption box is as wide as the
+ *   table: its wrapped lines run past a narrow viewport's visible edge and
+ *   scroll out of view. For sighted readers the same words are drawn in a
+ *   visible caption block above the table — a block child of the scroll region,
+ *   so it is as wide as the visible scrollport and wraps there, sticky at
+ *   `left: 0` so it stays at the visible left edge — and that block carries
+ *   `aria-hidden` so the label is never read twice. The region itself is named
+ *   from the caller's `caption` when one is supplied and generically otherwise,
+ *   and `showCaption={false}` suppresses the visible block for a screen whose
+ *   panel heading already names the table, leaving the accessible name intact.
+ *
+ * - The focus ring is the global `*:focus-visible` rule, as it is for the row,
+ *   and no `outline` is written here; the region states only the
+ *   `outlineOffset.inset` offset token, because that rule draws the ring
+ *   outside the border box where a card's own scroll wrapper clips it away and
+ *   the ring would compute but never paint.
  *
  * - A bounded table takes its vertical scroll and its header with it. When the
  *   caller supplies `maxHeight`, that same `role="region"` scroller is capped at
@@ -91,8 +107,10 @@
  * design layer carries no border-width token for a table rule, so the header,
  * the body and one row to the next are separated by alternating
  * `colors.bg`/`colors.surface` fills and cell padding instead of hairlines, and
- * no `outline` is written anywhere. A hovered interactive row swaps its band
- * for `colors.control`, the control-well token, and transitions it over the
+ * no `outline` is written anywhere. The header band's tracking comes from
+ * `tracking.wide`. A hovered interactive row swaps its band for a blend of
+ * `colors.border` and `colors.surface` — a step lighter than both band fills,
+ * so the row lifts rather than recesses — and transitions it over the
  * `transition` token's duration (plan 0.6.3). `align` and `width` belong to the
  * caller and are forwarded untouched; this file builds no length of its own.
  */
@@ -106,12 +124,15 @@ import type {
 } from 'react';
 
 import {
+  borderWidth,
   colors,
   fonts,
   fontSizes,
   fontWeights,
   lineHeight,
+  outlineOffset,
   space,
+  tracking,
   transition,
   zIndex,
 } from '../../theme';
@@ -135,6 +156,16 @@ export interface TableColumn<Row> {
   align?: TableAlign;
   /** Column width, forwarded verbatim to the cells' `style.width` as the caller wrote it. */
   width?: string;
+  /**
+   * Pins the column to the trailing edge of the horizontal scroll region
+   * (`position: sticky; right: 0`), so a row's controls stay in reach while the
+   * rest of the table scrolls sideways behind it. Both the header and the body
+   * cells paint an opaque fill — the header band for the `<th>`, the row's own
+   * band, selection or hover fill for the `<td>` — and a `colors.border` rule
+   * marks the seam on their leading edge. An unpinned column renders exactly as
+   * it does without this field.
+   */
+  pin?: 'end';
 }
 
 /** Props of {@link Table}. */
@@ -148,9 +179,9 @@ export interface TableProps<Row> {
   /** Empty-state message: a string becomes the `StateMessage` text, any other node is rendered as given. */
   empty?: ReactNode;
   /**
-   * While true the table renders `StateMessage kind="loading"`: as the body's
-   * only cell when `rows` is empty, or as a final spanning row appended beneath
-   * the rows already on screen.
+   * While true the table renders `StateMessage kind="loading"`: as the state
+   * block beneath the header when `rows` is empty, or as a loading block
+   * appended after the table while the rows already on screen stay.
    */
   loading?: boolean;
   /** Makes each row a click, hover and keyboard target (Enter/Space). Omitted: rows are inert. */
@@ -163,8 +194,18 @@ export interface TableProps<Row> {
    * anywhere and every existing table behaves exactly as before.
    */
   selectedRowKey?: string | null;
-  /** Accessible name of the table, rendered as a `<caption>` inside the table itself. */
+  /**
+   * Accessible name of the table, always rendered as a visually hidden
+   * `<caption>` inside the table itself and used to name the scroll region.
+   */
   caption?: string;
+  /**
+   * Whether the caption is also drawn visibly above the table inside the scroll
+   * region. The accessible name is rendered either way; the visible block is
+   * `aria-hidden` so assistive technology never reads the label twice. Pass
+   * `false` for a screen whose panel heading already names the table.
+   */
+  showCaption?: boolean;
   /**
    * Caps the height of the table's scroll region as a CSS length; the region
    * keeps its horizontal scroll and gains `max-height` and `overflow-y: auto`,
@@ -175,8 +216,9 @@ export interface TableProps<Row> {
 }
 
 /**
- * Inset for the global `*:focus-visible` ring, mirroring the
- * `outline-offset: 2px` that rule sets in `styles/tokens.css`. Both focusable
+ * Inset for the global `*:focus-visible` ring: `outlineOffset.inset`, the
+ * `--fv-outline-offset-inset` token that is the inset twin of the 2px
+ * `--fv-outline-offset` the global rule draws its ring at. Both focusable
  * things this primitive owns span the scroll box, and a ring drawn outward from
  * them is partly or wholly clipped away: a row loses its left and right sides
  * to the box's clip, and the region loses the whole ring under a card that
@@ -184,7 +226,7 @@ export interface TableProps<Row> {
  * inside the box keeps it on screen without restating its colour or width —
  * `outline` itself is never written here.
  */
-const FOCUS_RING_INSET_OFFSET = '-2px';
+const FOCUS_RING_INSET_OFFSET = outlineOffset.inset;
 
 /**
  * The table's own horizontal scroll region: a table wider than the space its
@@ -195,6 +237,14 @@ const FOCUS_RING_INSET_OFFSET = '-2px';
 const SCROLL_REGION_STYLE: CSSProperties = {
   minWidth: 0,
   overflowX: 'auto',
+  // A platform with classic scrollbars paints a themed bar for this region as
+  // soon as the table overflows it, in the design layer's border and background
+  // tokens. A platform with zero-width overlay scrollbars — the headless Chrome
+  // this dashboard is verified in — paints nothing and reserves nothing, so a
+  // scrollbar can never be what keeps a row's controls in reach: the Containers
+  // screen pins its ACTIONS column to the region's trailing edge instead.
+  scrollbarColor: `${colors.border} ${colors.bg}`,
+  scrollbarWidth: 'auto',
   outlineOffset: FOCUS_RING_INSET_OFFSET,
 };
 
@@ -219,8 +269,27 @@ const STICKY_HEADER_CELL_STYLE: CSSProperties = {
 };
 
 /**
+ * The geometry a `pin: 'end'` column adds to its header cell and its body
+ * cells: `right: 0` holds them against the trailing edge of
+ * {@link SCROLL_REGION_STYLE}, `zIndex.sticky` lifts them over the data cells
+ * that scroll behind them, and the leading rule in `colors.border` is the seam
+ * where those cells pass under. A pinned cell has to be opaque to cover what
+ * moves beneath it, so the header keeps its own `colors.bg` band and a body
+ * cell takes the fill {@link rowFill} gives its row.
+ */
+const PINNED_CELL_STYLE: CSSProperties = {
+  position: 'sticky',
+  right: 0,
+  zIndex: zIndex.sticky,
+  borderLeftWidth: borderWidth,
+  borderLeftStyle: 'solid',
+  borderLeftColor: colors.border,
+};
+
+/**
  * The table is a full-width collapsed grid painted on `colors.bg`, so the
- * alternating `surface` rows and the state cell's `StateMessage` lift off it.
+ * alternating `surface` rows, the caption block and the state block's
+ * `StateMessage` lift off it.
  */
 const TABLE_STYLE: CSSProperties = {
   width: '100%',
@@ -232,9 +301,16 @@ const TABLE_STYLE: CSSProperties = {
   lineHeight: lineHeight.normal,
 };
 
-/** Subtle caption: still read aloud as the table's name, visibly muted above it. */
+/**
+ * The visible caption block, a block child of the scroll region so its width is
+ * the visible scrollport rather than the table's full width and the words wrap
+ * where the reader can see them. `position: sticky` with `left: 0` keeps it at
+ * the visible left edge while the table scrolls sideways; the words are
+ * `aria-hidden` because the table's `<caption>` already names the table.
+ */
 const CAPTION_STYLE: CSSProperties = {
-  captionSide: 'top',
+  position: 'sticky',
+  left: 0,
   paddingBlock: space[2],
   paddingInline: space[3],
   color: colors.textMuted,
@@ -257,7 +333,7 @@ const HEADER_CELL_STYLE: CSSProperties = {
   fontSize: fontSizes.xs,
   fontWeight: fontWeights.semibold,
   lineHeight: lineHeight.tight,
-  letterSpacing: '0.04em',
+  letterSpacing: tracking.wide,
   textTransform: 'uppercase',
   whiteSpace: 'nowrap',
   verticalAlign: 'bottom',
@@ -275,8 +351,18 @@ const BODY_CELL_STYLE: CSSProperties = {
   overflowWrap: 'break-word',
 };
 
-/** The single cell carrying `StateMessage`; it spans every column of the table. */
-const STATE_CELL_STYLE: CSSProperties = {
+/**
+ * The empty and loading state block, a block child of the scroll region after
+ * the table: a spanning `<td>` is as wide as the table, so its centred message
+ * is clipped to a middle fragment at a narrow viewport, while a block is as
+ * wide as the visible region and wraps there. `position: sticky` with `left: 0`
+ * keeps the message at the visible left edge while the table scrolls sideways,
+ * and `colors.bg` matches the table's own fill so the block reads as part of
+ * the panel.
+ */
+const STATE_BLOCK_STYLE: CSSProperties = {
+  position: 'sticky',
+  left: 0,
   paddingBlock: space[3],
   paddingInline: space[3],
   backgroundColor: colors.bg,
@@ -285,17 +371,28 @@ const STATE_CELL_STYLE: CSSProperties = {
 /**
  * Hover of an interactive row. Inline styles cannot express `:hover`, so the
  * pointer state lives in component state — the same technique `Button` and
- * `SidebarLink` use — and the hovered row takes `colors.control`, the token
- * `Field` paints a control's well with (plan 0.6.3). That fill keeps the
- * alternation readable: it sits one step below `colors.bg`, so a hovered row
- * differs from both band fills (`colors.surface`/`colors.bg`) and from its
- * neighbours, and `colors.text` on it measures 16.36:1, above the design
- * layer's 4.5:1 minimum. The fill transitions over `transition`, the token
- * plan 0.6.3 reserves for hover and state changes; the pointer cursor and the
- * focus ring remain the row's other affordances.
+ * `SidebarLink` use — and the hovered row takes a fill blended from two tokens
+ * (plan 0.6.3): `colors.border` at `ROW_HOVER_BORDER_PERCENT` of the mix with
+ * the rest drawn from `colors.surface`, which lands on about `#293548`.
+ *
+ * Blending is what makes the hover read as a highlight. The blend is a step
+ * lighter than both band fills (`colors.bg` and `colors.surface`), so a hovered
+ * row lifts off its neighbours instead of reading recessed — which is what the
+ * control well the row used to take did, sitting below both bands. Text on the
+ * blend clears the 4.5:1 floor item 6 of the design record in the headers of
+ * `theme.ts` and `styles/tokens.css` sets: `colors.text` measures 10.05:1 and
+ * `colors.textMuted` 4.83:1. A solid `colors.border` fill would drop muted text
+ * to 4.04:1, and a solid `colors.neutral` fill to 2.96:1, so neither token may
+ * stand in for the blend.
+ *
+ * `color-mix()` over tokens is the route `Button`, `Tabs` and `LogViewer`
+ * already take, so no colour literal is written here. The fill transitions over
+ * `transition`, the token plan 0.6.3 reserves for hover and state changes; the
+ * pointer cursor and the focus ring remain the row's other affordances.
  */
+const ROW_HOVER_BORDER_PERCENT = 50;
 const INTERACTIVE_ROW_CURSOR = 'pointer';
-const INTERACTIVE_ROW_HOVER_FILL = colors.control;
+const INTERACTIVE_ROW_HOVER_FILL = `color-mix(in srgb, ${colors.border} ${ROW_HOVER_BORDER_PERCENT}%, ${colors.surface})`;
 const ROW_HOVER_TRANSITION = `background-color ${transition}`;
 
 /**
@@ -309,6 +406,26 @@ const SELECTED_PRIMARY_PERCENT = 22;
 
 /** The fill of the row whose `rowKey` matches `selectedRowKey`. */
 const SELECTED_ROW_FILL = `color-mix(in srgb, ${colors.primary} ${SELECTED_PRIMARY_PERCENT}%, ${colors.surface})`;
+
+/**
+ * The fill of one body row: the selection fill on the row `selectedRowKey`
+ * names, the hover fill on the interactive row under the pointer, and
+ * otherwise the alternating band — index 0 is `surface` so the first row reads
+ * apart from the `bg`-filled header above it (plan 0.6.5).
+ *
+ * The `<tr>` and a pinned cell inside it both ask this one function, so a
+ * pinned cell always matches the band, the hover fill or the selection fill of
+ * the row it belongs to.
+ */
+function rowFill(index: number, hovered: boolean, selected: boolean): string {
+  if (selected) {
+    return SELECTED_ROW_FILL;
+  }
+  if (hovered) {
+    return INTERACTIVE_ROW_HOVER_FILL;
+  }
+  return index % 2 === 1 ? colors.bg : colors.surface;
+}
 
 /**
  * Elements inside a cell that own their own pointer and keyboard activation. A
@@ -331,8 +448,9 @@ const INTERACTIVE_SELECTOR = [
 
 /**
  * Prefix of the scroll region's accessible name. The region wraps the table
- * and nothing else, so the caption naming that table follows the prefix and the
- * region announces which table it scrolls.
+ * and the caption and state blocks that belong to it, so the caption naming
+ * that table follows the prefix and the region announces which table it
+ * scrolls.
  */
 const SCROLL_REGION_LABEL_PREFIX = 'Scrollable table: ';
 
@@ -382,21 +500,37 @@ function alignOf<Row>(column: TableColumn<Row>): TableAlign {
 
 /**
  * Per-column header geometry; `width` is the caller's string, forwarded as
- * given. A bounded table adds the sticky placement, so an unbounded table's
- * header cell is exactly the object it always was.
+ * given. A bounded table adds the sticky placement and a `pin: 'end'` column
+ * takes {@link PINNED_CELL_STYLE} on top of the opaque `colors.bg` band it
+ * already carries, so the body cells scrolling under it never show through; a
+ * header cell that is neither is exactly the object it always was.
  */
-function headerCellStyle<Row>(column: TableColumn<Row>, bounded: boolean): CSSProperties {
+function headerCellStyle<Row>(
+  column: TableColumn<Row>,
+  bounded: boolean,
+): CSSProperties {
   return {
     ...HEADER_CELL_STYLE,
     ...(bounded ? STICKY_HEADER_CELL_STYLE : {}),
+    ...(column.pin === 'end' ? PINNED_CELL_STYLE : null),
     textAlign: alignOf(column),
     width: column.width,
   };
 }
 
-/** Per-column body geometry, matching its header cell. */
-function bodyCellStyle<Row>(column: TableColumn<Row>): CSSProperties {
-  return { ...BODY_CELL_STYLE, textAlign: alignOf(column), width: column.width };
+/**
+ * Per-column body geometry, matching its header cell. A pinned cell is given
+ * the fill of the row it sits in — {@link rowFill}'s own answer, selection and
+ * hover included — so it stays opaque over the cells scrolling behind it; an
+ * unpinned cell states no background at all.
+ */
+function bodyCellStyle<Row>(column: TableColumn<Row>, fill: string): CSSProperties {
+  return {
+    ...BODY_CELL_STYLE,
+    ...(column.pin === 'end' ? { ...PINNED_CELL_STYLE, backgroundColor: fill } : null),
+    textAlign: alignOf(column),
+    width: column.width,
+  };
 }
 
 /**
@@ -426,13 +560,7 @@ function rowStyle(
   selected: boolean,
 ): CSSProperties {
   return {
-    backgroundColor: selected
-      ? SELECTED_ROW_FILL
-      : hovered
-        ? INTERACTIVE_ROW_HOVER_FILL
-        : index % 2 === 1
-          ? colors.bg
-          : colors.surface,
+    backgroundColor: rowFill(index, hovered, selected),
     transition: interactive ? ROW_HOVER_TRANSITION : undefined,
     cursor: interactive ? INTERACTIVE_ROW_CURSOR : undefined,
     outlineOffset: interactive ? FOCUS_RING_INSET_OFFSET : undefined,
@@ -440,9 +568,9 @@ function rowStyle(
 }
 
 /**
- * The body of the empty state: a string becomes the `StateMessage` sentence,
- * any other present node is drawn as the caller supplied it, and an absent
- * value falls back to the state default.
+ * The empty state message: a string becomes the `StateMessage` sentence, any
+ * other present node is drawn as the caller supplied it, and an absent value
+ * falls back to the state default.
  */
 function renderEmpty(empty: ReactNode): ReactElement {
   if (typeof empty === 'string') {
@@ -455,24 +583,12 @@ function renderEmpty(empty: ReactNode): ReactElement {
 }
 
 /**
- * One body row holding the single spanning state cell: the shape both the
- * state-only body and the loading row appended beneath existing rows take.
- */
-function renderStateRow(colSpan: number, content: ReactNode): ReactElement {
-  return (
-    <tr>
-      <td colSpan={colSpan} style={STATE_CELL_STYLE}>
-        {content}
-      </td>
-    </tr>
-  );
-}
-
-/**
- * The dashboard's data table. Renders a header row whenever columns exist, one
- * spanning `StateMessage` cell when there are no rows to show, and — while a
- * refetch keeps the caller's rows on screen — those rows followed by one
- * spanning loading row.
+ * The dashboard's data table. Renders a header row whenever columns exist, names
+ * the table with a visually hidden `<caption>`, draws that caption visibly
+ * above the table inside the scroll region unless `showCaption` is `false`,
+ * renders rows in a `<tbody>` only when there are rows to show, and draws the
+ * empty or loading state as a block beneath the table inside the scroll region
+ * so it wraps within the visible width.
  */
 export function Table<Row>({
   columns,
@@ -483,6 +599,7 @@ export function Table<Row>({
   onRowClick,
   selectedRowKey,
   caption,
+  showCaption = true,
   maxHeight,
 }: TableProps<Row>): ReactElement {
   const interactive = onRowClick !== undefined;
@@ -496,10 +613,15 @@ export function Table<Row>({
   // table ever sets it.
   const [hoveredRowKey, setHoveredRowKey] = useState<string | null>(null);
   const hasRows = rows.length > 0;
-  // A row's `colSpan` must cover every rendered column; a degenerate call with
-  // no columns still spans one cell so the state row stays valid markup.
-  const stateColSpan = columns.length > 0 ? columns.length : 1;
   const hasCaption = caption !== undefined && caption !== '';
+  // The loading state takes precedence over the empty state; a table that
+  // already has rows shows the loading state beneath them instead of blanking.
+  let stateContent: ReactNode = null;
+  if (loading) {
+    stateContent = <StateMessage kind="loading" />;
+  } else if (!hasRows) {
+    stateContent = renderEmpty(empty);
+  }
 
   const handleRowClick = (event: MouseEvent<HTMLTableRowElement>, row: Row): void => {
     if (onRowClick === undefined) {
@@ -541,8 +663,13 @@ export function Table<Row>({
       aria-label={scrollRegionLabel(caption)}
       style={scrollRegionStyle(maxHeight)}
     >
+      {hasCaption && showCaption ? (
+        <div aria-hidden="true" style={CAPTION_STYLE}>
+          {caption}
+        </div>
+      ) : null}
       <table style={TABLE_STYLE} aria-busy={loading ? true : undefined}>
-        {hasCaption ? <caption style={CAPTION_STYLE}>{caption}</caption> : null}
+        {hasCaption ? <caption className="fv-visually-hidden">{caption}</caption> : null}
         {columns.length > 0 ? (
           <thead>
             <tr>
@@ -554,9 +681,9 @@ export function Table<Row>({
             </tr>
           </thead>
         ) : null}
-        <tbody>
-          {hasRows ? (
-            rows.map((row, index) => {
+        {hasRows ? (
+          <tbody>
+            {rows.map((row, index) => {
               const key = rowKey(row);
               const hovered = interactive && hoveredRowKey === key;
               const selected = selectionAware && selectedRowKey === key;
@@ -591,24 +718,22 @@ export function Table<Row>({
                   }
                 >
                   {columns.map((column) => (
-                    <td key={column.key} style={bodyCellStyle(column)}>
+                    <td
+                      key={column.key}
+                      style={bodyCellStyle(column, rowFill(index, hovered, selected))}
+                    >
                       {column.render(row)}
                     </td>
                   ))}
                 </tr>
               );
-            })
-          ) : (
-            renderStateRow(
-              stateColSpan,
-              loading ? <StateMessage kind="loading" /> : renderEmpty(empty),
-            )
-          )}
-          {hasRows && loading
-            ? renderStateRow(stateColSpan, <StateMessage kind="loading" />)
-            : null}
-        </tbody>
+            })}
+          </tbody>
+        ) : null}
       </table>
+      {stateContent !== null ? (
+        <div style={STATE_BLOCK_STYLE}>{stateContent}</div>
+      ) : null}
     </div>
   );
 }

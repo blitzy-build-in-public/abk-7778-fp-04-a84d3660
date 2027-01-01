@@ -33,7 +33,8 @@
  * button element and the only table element in the tree are the `Button` and
  * `Table` primitives.
  */
-import type { CSSProperties, ReactElement, ReactNode } from 'react';
+import { useEffect, useRef } from 'react';
+import type { CSSProperties, KeyboardEvent, ReactElement, ReactNode } from 'react';
 import { Link } from 'react-router';
 
 import type { ApiRequestError } from '../../api/client';
@@ -452,11 +453,61 @@ interface NodeDetailPanelProps {
  * The panel frame shared by both node kinds: a labelled `<section>` around the
  * `Card` primitive, whose heading is the node's label and whose only control is
  * the ghost `Button` that clears the page's selection.
+ *
+ * Opening the panel moves focus onto the section itself, so a node opened from
+ * the node list or the graph puts the operator inside the detail rather than
+ * leaving focus behind on the row that opened it; Escape dismisses it through
+ * the same `onClose` the Close detail button calls; and unmounting returns
+ * focus to the control that opened the panel, so the operator is back on the
+ * row they came from instead of on `document.body`.
  */
 function NodeDetailPanel({ node, onClose, children }: NodeDetailPanelProps): ReactElement {
   const label = displayLabel(node);
+  const panelRef = useRef<HTMLElement | null>(null);
+  // Callers pass inline closures, so the Escape handler reads the current
+  // `onClose` through a ref instead of re-running the focus effect — which
+  // would re-capture the opener — on every render.
+  const latestOnCloseRef = useRef(onClose);
+  useEffect(() => {
+    latestOnCloseRef.current = onClose;
+  });
+
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (panel === null) {
+      return undefined;
+    }
+    const active = document.activeElement;
+    const opener = active instanceof HTMLElement ? active : null;
+    panel.focus();
+    return () => {
+      // The opener may have been removed from a screen that re-rendered while
+      // the panel was open; focusing a detached node does nothing.
+      if (opener !== null && opener.isConnected) {
+        opener.focus();
+      }
+    };
+  }, []);
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
+    if (event.key !== 'Escape') {
+      return;
+    }
+    // Stopped so a parent dialog or a screen-level key handler never reacts to
+    // a dismissal this panel owns.
+    event.preventDefault();
+    event.stopPropagation();
+    latestOnCloseRef.current();
+  };
+
   return (
-    <section aria-label={`Node detail: ${label}`} style={styles.panel}>
+    <section
+      ref={panelRef}
+      aria-label={`Node detail: ${label}`}
+      tabIndex={-1}
+      onKeyDown={handleKeyDown}
+      style={styles.panel}
+    >
       <Card
         title={label}
         actions={

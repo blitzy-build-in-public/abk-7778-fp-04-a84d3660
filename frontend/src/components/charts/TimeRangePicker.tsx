@@ -11,7 +11,11 @@
  *
  * The control is a `role="group"` of `Button` primitives — the design layer owns
  * the only button element (AAP 0.6.5) — each carrying `aria-pressed`, with the variant
- * distinguishing the selected range from the rest. ArrowLeft/ArrowRight
+ * distinguishing the selected range from the rest. The `ghost` variant paints
+ * its text in the body tone, which is the same tone the `primary` variant uses,
+ * so each option's label carries its own tone as well: `colors.text` while
+ * pressed and `colors.textMuted` at rest, which is what makes the chosen range
+ * legible at rest and not only by its fill. ArrowLeft/ArrowRight
  * (wrapping) and Home/End move the selection; every button stays in the tab
  * order and takes the global `:focus-visible` ring.
  *
@@ -23,7 +27,7 @@ import type { CSSProperties, KeyboardEvent, ReactElement } from 'react';
 
 import { RANGE_OPTIONS } from '../../hooks/useMetricRange';
 import type { RangeOption, TimeRange } from '../../hooks/useMetricRange';
-import { space } from '../../theme';
+import { colors, space } from '../../theme';
 import { Button } from '../ui/Button';
 
 /** Props of {@link TimeRangePicker}. */
@@ -54,6 +58,19 @@ const GROUP_STYLE: CSSProperties = {
   alignItems: 'center',
   gap: space[2],
 };
+
+/**
+ * Label tone of the pressed option: the body text token on the `primary` fill.
+ */
+const SELECTED_LABEL_STYLE: CSSProperties = { color: colors.text };
+
+/**
+ * Label tone of every unpressed option. `Button`'s `ghost` variant paints its
+ * text in the body tone — the same one `primary` uses — so without this the
+ * control showed no resting difference between the chosen range and the rest;
+ * the muted token is the design layer's secondary text tone (AAP 0.6.3).
+ */
+const UNSELECTED_LABEL_STYLE: CSSProperties = { color: colors.textMuted };
 
 /**
  * The index an arrow, Home or End key selects, or `null` for every key the
@@ -133,7 +150,9 @@ export function TimeRangePicker({
               }
             }}
           >
-            {option.label}
+            <span style={selected ? SELECTED_LABEL_STYLE : UNSELECTED_LABEL_STYLE}>
+              {option.label}
+            </span>
           </Button>
         );
       })}

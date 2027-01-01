@@ -618,6 +618,8 @@ export function DeploymentTable({
         empty={emptyMessage ?? DEFAULT_EMPTY_MESSAGE}
         loading={loading}
         caption={CAPTION}
+        /* The History heading already names the table; the caption stays accessible-only. */
+        showCaption={false}
       />
       {pending === null ? null : (
         <ConfirmDialog

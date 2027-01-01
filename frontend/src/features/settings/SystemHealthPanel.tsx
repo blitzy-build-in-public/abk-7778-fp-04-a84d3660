@@ -43,7 +43,11 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
+import type { TableColumn } from '../../components/ui/Table';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { StackedRecord } from './StackedRecord';
+import { MEASURED_REGION_STYLE, useTableDensity } from './useTableDensity';
+import type { TableDensity } from './useTableDensity';
 
 /* ============================================================================
  * Wording — copy, not design: every visual value is a `theme.ts` token below
@@ -65,6 +69,12 @@ const NO_JOBS_MESSAGE = 'No background jobs have reported yet.';
 const COLUMN_JOB = 'Job';
 const COLUMN_LAST_RUN = 'Last run';
 const COLUMN_LAST_ERROR = 'Last error';
+
+/**
+ * Header of the worker-jobs table's single column at the narrow tier, where
+ * each cell stacks the job's fields as a record.
+ */
+const COLUMN_ENTRY_JOB = 'Background job';
 
 /** Badge wording: a healthy component, and the two ways an unhealthy one fails. */
 const OK_LABEL = 'ok';
@@ -221,6 +231,15 @@ const CELL_STYLE: CSSProperties = {
   overflowWrap: 'break-word',
 };
 
+/**
+ * A last-run timestamp that stays on one line: split over two lines it reads
+ * as two values, and its own width bounds the column.
+ */
+const NOWRAP_CELL_STYLE: CSSProperties = {
+  ...CELL_STYLE,
+  whiteSpace: 'nowrap',
+};
+
 /** A cell whose value is absent: the muted placeholder or `never`. */
 const MISSING_VALUE_STYLE: CSSProperties = {
   color: colors.textMuted,
@@ -327,21 +346,96 @@ interface HealthBodyProps {
   query: HealthQuery;
 }
 
+/** The last-run cell: the locale timestamp on one line, or the stated `never`. */
+function lastRunCell(job: WorkerStatus): ReactElement {
+  if (job.last_run_at === null) {
+    return <span style={MISSING_VALUE_STYLE}>{NEVER_RUN}</span>;
+  }
+  return (
+    <time dateTime={job.last_run_at} style={NOWRAP_CELL_STYLE}>
+      {formatTimestamp(job.last_run_at)}
+    </time>
+  );
+}
+
+/** The last-error cell: the readable critical tone, or the placeholder on a clean run. */
+function lastErrorCell(job: WorkerStatus): ReactElement {
+  if (job.last_error === null || job.last_error.trim() === '') {
+    return <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>;
+  }
+  return <span style={ERROR_TEXT_STYLE}>{job.last_error}</span>;
+}
+
+/**
+ * The columns the worker-jobs table shows: job, last run and last error at the
+ * wide and medium tiers, whose minimum is 454 px of the 537 px region a 768 px
+ * viewport gives it; one column whose cell is a record of the three fields at
+ * the narrow tier, so the table, its caption and its empty-state cell span
+ * exactly the visible region.
+ */
+function jobColumns(density: TableDensity): TableColumn<WorkerStatus>[] {
+  if (density === 'narrow') {
+    return [
+      {
+        key: 'record',
+        header: COLUMN_ENTRY_JOB,
+        render: (job) => (
+          <StackedRecord
+            fields={[
+              { label: COLUMN_JOB, value: <code style={JOB_NAME_STYLE}>{job.job}</code> },
+              { label: COLUMN_LAST_RUN, value: lastRunCell(job) },
+              { label: COLUMN_LAST_ERROR, value: lastErrorCell(job) },
+            ]}
+          />
+        ),
+      },
+    ];
+  }
+  return [
+    {
+      key: 'job',
+      header: COLUMN_JOB,
+      render: (job) => <code style={JOB_NAME_STYLE}>{job.job}</code>,
+    },
+    {
+      key: 'last-run',
+      header: COLUMN_LAST_RUN,
+      render: (job) => lastRunCell(job),
+    },
+    {
+      key: 'last-error',
+      header: COLUMN_LAST_ERROR,
+      render: (job) => lastErrorCell(job),
+    },
+  ];
+}
+
 /**
  * What the body shows for the query's current state:
  *
  * - error: `StateMessage kind="error"` carrying the failed request's message and
  *   a retry action — the request failed, so there is no report to render;
  * - loading: `StateMessage kind="loading"` until the first report arrives;
- * - success: the five component rows and the worker-jobs table.
+ * - success: the five component rows and the worker-jobs table inside the
+ *   measured region, whose tier picks the table's columns.
+ *
+ * The measured region is mounted in every state so the density observer follows
+ * the same element for the panel's whole life: the loading and error states
+ * occupy it alone, and the component rows and jobs heading take their place
+ * above it once a report arrives.
  *
  * `isError` is read first on purpose: a background refetch that fails after an
  * earlier success leaves the previous report in `data` while setting `isError`,
  * and the operator has to see the failure instead of a stale green report.
  */
 function HealthBody({ query }: HealthBodyProps): ReactElement {
+  const { ref, density } = useTableDensity<HTMLDivElement>();
+  // The report to render, or `undefined` while the panel shows a state message.
+  const report = query.isError || query.isLoading ? undefined : query.data;
+
+  let region: ReactElement;
   if (query.isError) {
-    return (
+    region = (
       <StateMessage
         kind="error"
         message={failureMessage(query.error)}
@@ -350,58 +444,34 @@ function HealthBody({ query }: HealthBodyProps): ReactElement {
         }}
       />
     );
-  }
-  if (query.isLoading || query.data === undefined) {
-    return <StateMessage kind="loading" message="Checking component health…" />;
-  }
-
-  const report = query.data;
-  const jobs: WorkerStatus[] = report.workers.jobs;
-
-  return (
-    <>
-      <dl style={LIST_STYLE}>
-        {componentEntries(report).map((entry) => (
-          <ComponentRow key={entry.key} entry={entry} />
-        ))}
-      </dl>
-      <h3 style={JOBS_HEADING_STYLE}>Background jobs</h3>
+  } else if (report === undefined) {
+    region = <StateMessage kind="loading" message="Checking component health\u2026" />;
+  } else {
+    region = (
       <Table<WorkerStatus>
-        columns={[
-          {
-            key: 'job',
-            header: COLUMN_JOB,
-            render: (job) => <code style={JOB_NAME_STYLE}>{job.job}</code>,
-          },
-          {
-            key: 'last-run',
-            header: COLUMN_LAST_RUN,
-            render: (job) =>
-              job.last_run_at === null ? (
-                <span style={MISSING_VALUE_STYLE}>{NEVER_RUN}</span>
-              ) : (
-                <time dateTime={job.last_run_at} style={CELL_STYLE}>
-                  {formatTimestamp(job.last_run_at)}
-                </time>
-              ),
-          },
-          {
-            key: 'last-error',
-            header: COLUMN_LAST_ERROR,
-            render: (job) =>
-              job.last_error === null || job.last_error.trim() === '' ? (
-                <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>
-              ) : (
-                <span style={ERROR_TEXT_STYLE}>{job.last_error}</span>
-              ),
-          },
-        ]}
-        rows={jobs}
+        columns={jobColumns(density)}
+        rows={report.workers.jobs}
         rowKey={(job) => job.job}
         loading={query.isLoading}
         empty={NO_JOBS_MESSAGE}
         caption={JOBS_CAPTION}
       />
+    );
+  }
+
+  return (
+    <>
+      {report === undefined ? null : (
+        <dl style={LIST_STYLE}>
+          {componentEntries(report).map((entry) => (
+            <ComponentRow key={entry.key} entry={entry} />
+          ))}
+        </dl>
+      )}
+      {report === undefined ? null : <h3 style={JOBS_HEADING_STYLE}>Background jobs</h3>}
+      <div ref={ref} style={MEASURED_REGION_STYLE}>
+        {region}
+      </div>
     </>
   );
 }

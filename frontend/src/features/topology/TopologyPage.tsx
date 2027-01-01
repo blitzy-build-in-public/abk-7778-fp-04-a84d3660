@@ -42,9 +42,11 @@
  *   row and its last known ports with a staleness marker (plan 0.10.2 row 8,
  *   requirement N3): the only thing that removes a node from the arrays is an
  *   explicit filter, never a quiet host.
- * - **The canvas is not the keyboard path.** `TopologyGraph` draws on a canvas
- *   that takes no focus, so the node list below it selects nodes through the
- *   `Table` primitive, whose rows are Enter/Space targets (plan 0.6.5). The
+ * - **The map has two keyboard paths.** `TopologyGraph` takes focus on its
+ *   wrapper and operates the canvas from the keyboard — arrow keys, zoom, fit
+ *   and Enter to open the focused node — and the node list below it selects the
+ *   same nodes through the `Table` primitive, whose rows are Enter/Space targets
+ *   and which spells out status, ports and markers in text (plan 0.6.5). The
  *   graph and the list are handed the same filtered arrays, so the two can
  *   never disagree about what is on the map.
  *
@@ -93,6 +95,15 @@ import { TopologyGraph } from './TopologyGraph';
  * screen is a panel heading beneath it.
  */
 const TITLE = 'Topology';
+
+/**
+ * One sentence naming what the screen shows, under the page heading in every
+ * state the way the other screens open (plan 0.7.5 Topology row, finding F42):
+ * the map is built from what the agents report, so a reader arriving cold knows
+ * where the nodes, the connections and the open ports come from.
+ */
+const PAGE_LEDE =
+  'Hosts, the connections between them and the open ports each exposes, discovered from what the agents report.';
 
 /**
  * Select value meaning "no host filter". A host filter is a node id — a ULID
@@ -147,6 +158,14 @@ const ALL_HOSTS_LABEL = 'All hosts';
 const PORT_FILTER_LABEL = 'Port';
 const PORT_FILTER_HINT = 'TCP port on a node, 1–65535.';
 const PORT_FILTER_ERROR = 'Enter a port number between 1 and 65535.';
+/**
+ * Field message for digit text with a leading zero. `Number()` reads `000001`
+ * as port 1, so accepting the text would silently filter to a port the operator
+ * never typed and name it in the empty state; the message asks for the
+ * canonical literal instead (plan 0.14.1: no silent failure).
+ */
+const PORT_FILTER_LEADING_ZERO_ERROR =
+  'Enter the port without leading zeros, for example 8080.';
 
 const BUTTON_EXTERNAL_ENDPOINTS = 'External endpoints';
 const BUTTON_CLEAR_FILTERS = 'Clear filters';
@@ -222,6 +241,19 @@ const styles = {
     minWidth: 0,
     overflowWrap: 'break-word',
   },
+  /**
+   * The page lede: the muted small prose every other screen opens with, under
+   * the heading and above whatever state the panel body holds (plan 0.6.3,
+   * 0.6.5). It resets the paragraph's default margin the way `title` does.
+   */
+  lede: {
+    margin: 0,
+    color: colors.textMuted,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.sm,
+    lineHeight: lineHeight.normal,
+    overflowWrap: 'break-word',
+  },
   actions: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -240,7 +272,7 @@ const styles = {
   hostControl: {
     display: 'flex',
     flexDirection: 'column',
-    flexGrow: 2,
+    flexGrow: 1,
     flexShrink: 1,
     flexBasis: 0,
     minWidth: 0,
@@ -248,9 +280,9 @@ const styles = {
   portControl: {
     display: 'flex',
     flexDirection: 'column',
-    flexGrow: 1,
+    flexGrow: 0,
     flexShrink: 1,
-    flexBasis: 0,
+    flexBasis: `${String(spacePx[8] * 2)}px`,
     minWidth: 0,
   },
   toolbarStatus: {
@@ -464,9 +496,12 @@ interface PortFilterState {
 
 /**
  * Reads the port filter text. An empty field applies no filter; anything that
- * is not an integer between 1 and 65535 is refused with a message and applies
- * no filter, so a typo leaves the map as it was instead of emptying it
- * (plan 0.7.5).
+ * is not a canonical integer between 1 and 65535 is refused with a message and
+ * applies no filter, so a typo leaves the map as it was instead of emptying it
+ * (plan 0.7.5). Digits with a leading zero earn their own message rather than
+ * the `Number()` coercion that would read `000001` as port 1 and filter to a
+ * port the operator never typed (plan 0.14.1). A bare `0` has no leading zero,
+ * so it reaches the range check and is refused as out of range.
  */
 function readPortFilter(text: string): PortFilterState {
   const trimmed = text.trim();
@@ -475,6 +510,9 @@ function readPortFilter(text: string): PortFilterState {
   }
   if (!PORT_DIGITS.test(trimmed)) {
     return { port: null, error: PORT_FILTER_ERROR };
+  }
+  if (trimmed.length > 1 && trimmed.startsWith('0')) {
+    return { port: null, error: PORT_FILTER_LEADING_ZERO_ERROR };
   }
   const parsed = Number(trimmed);
   if (!Number.isInteger(parsed) || parsed < PORT_MIN || parsed > PORT_MAX) {
@@ -607,13 +645,22 @@ function plural(count: number, singular: string, pluralForm: string): string {
   return count === 1 ? singular : pluralForm;
 }
 
-/** `3 hosts · 2 external endpoints · 1 inter-host connection · 4 connections in total`. */
-function describeSummary(summary: GraphSummary): string {
+/**
+ * The footer summary of the arrays it is handed: `3 hosts · 2 external
+ * endpoints · 1 inter-host connection · 4 connections in total` for the whole
+ * snapshot, and `… 2 connections shown` once a filter narrows the arrays. The
+ * counts always describe the filtered view the graph, the node list and the
+ * status line render, and `filtered` switches only the closing wording: a
+ * narrowed count worded as the snapshot's total would contradict the status
+ * line directly above it (plan 0.7.5).
+ */
+function describeSummary(summary: GraphSummary, filtered: boolean): string {
+  const connectionTail = filtered ? 'shown' : 'in total';
   return [
     `${String(summary.hosts)} ${plural(summary.hosts, 'host', 'hosts')}`,
     `${String(summary.external)} ${plural(summary.external, 'external endpoint', 'external endpoints')}`,
     `${String(summary.interHostLinks)} inter-host ${plural(summary.interHostLinks, 'connection', 'connections')}`,
-    `${String(summary.links)} ${plural(summary.links, 'connection', 'connections')} in total`,
+    `${String(summary.links)} ${plural(summary.links, 'connection', 'connections')} ${connectionTail}`,
   ].join(SEGMENT_SEPARATOR);
 }
 
@@ -717,9 +764,10 @@ function NodeStatusCell({ node }: { readonly node: TopologyNode }): ReactElement
 }
 
 /**
- * The node list columns. They render the whole filtered graph in text, which
- * is the keyboard and screen-reader path the canvas cannot provide (plan
- * 0.6.5); the rows are the same objects `TopologyGraph` draws.
+ * The node list columns. They render the whole filtered graph in text — kind,
+ * status, ports and staleness markers spelled out for a screen reader — beside
+ * the graph's own keyboard path, and the rows are the same objects
+ * `TopologyGraph` draws (plan 0.6.5).
  */
 const NODE_COLUMNS: TableColumn<TopologyNode>[] = [
   { key: 'node', header: 'Node', render: (node) => nodeLabel(node) },
@@ -816,6 +864,7 @@ export function TopologyPage(): ReactElement {
     return (
       <section aria-labelledby={titleId} style={styles.root}>
         <Card title={pageHeading}>
+          <p style={styles.lede}>{PAGE_LEDE}</p>
           {shownError === null ? (
             <StateMessage kind="loading" message={MESSAGE_LOADING} />
           ) : (
@@ -919,11 +968,12 @@ export function TopologyPage(): ReactElement {
         actions={snapshot.nodes.length === 0 ? undefined : actions}
         footer={
           <>
-            <p style={styles.footerLine}>{describeSummary(total)}</p>
+            <p style={styles.footerLine}>{describeSummary(shown, filtersActive)}</p>
             <p style={styles.footerLine}>{freshnessSentence(snapshot.generated_at)}</p>
           </>
         }
       >
+        <p style={styles.lede}>{PAGE_LEDE}</p>
         {error === null ? null : (
           <StateMessage kind="error" message={MESSAGE_REFRESH_FAILED} onRetry={retry}>
             <p style={styles.stateDetail}>{generatedDetail(snapshot.generated_at)}</p>

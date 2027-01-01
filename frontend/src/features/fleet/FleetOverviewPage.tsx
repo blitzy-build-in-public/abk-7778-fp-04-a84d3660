@@ -6,52 +6,47 @@
  * composes the pieces the fleet folder owns — the summary cards, the host
  * table, the shared host scope selector and the comparison bars — around the
  * four insights no sibling covers: the firing alerts an operator acknowledges
- * or silences here, the hosts that stopped reporting, the top CPU, memory and
- * disk consumers, and the most recent deployments.
+ * or silences here, the hosts that stopped reporting or never reported, the top
+ * CPU, memory and disk consumers, and the most recent deployments.
  *
- * Four rules shape the file:
+ * Five rules shape the file:
  *
  * - **Push is primary and the polls already exist.** The screen holds the
  *   `fleet` topic for its lifetime through `useStream`, whose handler
- *   invalidates `['hosts']`; the 15-second fleet fallback lives in `useHosts`,
- *   the 15-second host-detail poll in `hostDetailQueryOptions` — which the
- *   consumer fan-out shares with `useHost` — and the 30-second alert poll in
- *   `useAlerts` (plan 0.4.5). Nothing here opens a socket, schedules an
- *   interval or declares a cadence of its own, and the `alerts` topic stays
- *   with `AlertBanner`: the shell mounts the banner once for the whole session,
- *   so a second subscription would double-count the same envelopes.
- * - **The fleet, not the filter, is what the summary says.** `GET /hosts`
- *   filters by `?label=` on the server, so the table reads a label-scoped query
- *   while the summary cards, the "hosts not reporting" card and the host-name
- *   lookup read the unfiltered fleet query. Picking a label can therefore never
- *   move a status count, and the header states both numbers.
- * - **Free-text search is the one client-side filter.** `GET /hosts` accepts
- *   `?label=&status=` only (plan 0.7.3) — there is no `q` parameter to send —
- *   so a search term narrows the rows the screen already holds.
- * - **Every panel states its own gap.** A host that stopped reporting is listed
- *   with the age of its last report, a chart with no sample says so through
- *   `FleetBar`'s empty state, an unreadable alert or deployment read degrades
- *   its own panel with a muted line, and an empty fleet names the action that
- *   enrols a host (plan 0.7.5).
+ *   invalidates `['hosts']`; the 15-second fleet fallback lives in
+ *   `useHostSummaries`, and the 30-second alert poll in `useAlerts` (plan
+ *   0.4.5). Nothing here opens a socket, schedules an interval or declares a
+ *   cadence of its own, and the `alerts` topic stays with `AlertBanner`: the
+ *   shell mounts the banner once for the whole session, so a second
+ *   subscription would double-count the same envelopes.
+ * - **One aggregate read answers the whole screen.** `GET /hosts/summary`
+ *   carries the fleet rows with each host's newest cpu, memory and disk sample
+ *   and its CPU trend, so the table, the consumer bars and the row sparklines
+ *   all come from one request and the screen issues no per-host request at all.
+ *   The server answers it with four fleet-wide Flux queries however many hosts
+ *   the fleet holds (plan 0.4.4, 0.7.3), and the response's `total` is the
+ *   fleet's size before the label filter, so the header states both numbers
+ *   while the cards and the silent-host card count the rows in view.
+ * - **Free-text search is the one client-side filter.** `GET /hosts/summary`
+ *   accepts `?label=&status=` only (plan 0.7.3) — there is no `q` parameter to
+ *   send — so a search term narrows the rows the screen already holds.
+ * - **One host picker, and the shell owns it.** `AppShell` mounts the compact
+ *   selector in the header of every screen, and its host choice opens
+ *   `/hosts/{id}`, so this page's labelled selector renders with
+ *   `showHost={false}`: the filter row offers the label filter and the host
+ *   search only, and no screen shows the same host choice twice (QA finding
+ *   F08). Opening a host from this screen stays the header picker's job, beside
+ *   the host table's row click and the host links in the panels below.
+ * - **Every panel states its own gap.** A host that stopped reporting — or that
+ *   has never reported at all — is listed with the age of its last report, a
+ *   chart with no sample says so through `FleetBar`'s empty state, an unreadable
+ *   alert or deployment read degrades its own panel with a muted line, and an
+ *   empty fleet names the action that enrols a host (plan 0.7.5).
  *
- * Top consumers is the one read the screen has to assemble: `GET /hosts` carries
- * no metric field and plan 0.7.3 defines no fleet-wide metric endpoint, so the
- * panels read `latest_metrics` from `GET /hosts/{id}` for at most
- * `CONSUMER_HOST_LIMIT` hosts, through `hostDetailQueryOptions` — the same
- * options `useHost` spreads — so the fan-out shares that read's `['host', id]`
- * cache key, path encoding, fetcher and 15-second poll: a pushed
- * invalidation refreshes them, the cache holds one entry per host, and the
- * charts keep refreshing when the stream is down.
- *
- * The host row's CPU sparkline is the second read the screen assembles, bounded
- * the same way: the very same `CONSUMER_HOST_LIMIT` slice the consumer panels
- * read, requested through `hostMetricsQueryOptions` — which `useHostMetrics`
- * also spreads — so each sparkline shares the host detail screen's
- * `['host', id, 'metrics', …]` cache entry, path encoding, wire parameters and
- * 30-second poll, under the `['host', id]` prefix a pushed invalidation already
- * reaches. Its window comes from `useMetricRange` at the 1 h default, which the
- * server serves from the raw bucket, so the points are the host's own reports
- * (plan 0.6.4, 0.7.3).
+ * The row sparkline's window is the host's last hour (`TREND_WINDOW_FROM`): the
+ * server picks the resolution from the window it is handed (plan 0.4.4), so the
+ * raw bucket answers it, and the relative look-back slides with the server clock
+ * so every poll reads the freshest hour of samples (plan 0.6.4).
  *
  * Styling obeys the design-layer contract (plan 0.6.5): every colour, length and
  * font value below comes from `theme.ts`, the raw controls and tables live only
@@ -60,28 +55,19 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
-import { useQueries } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router';
 
 import { ApiRequestError } from '../../api/client';
-import {
-  hostDetailQueryOptions,
-  hostMetricsQueryOptions,
-  useAlerts,
-  useDeployments,
-  useHosts,
-} from '../../api/queries';
-import type { HostFilters } from '../../api/queries';
+import { useAlerts, useDeployments, useHostSummaries } from '../../api/queries';
+import type { HostSummaryParams } from '../../api/queries';
 import type {
   AlertSeverity,
   AlertWithContext,
   Deployment,
   DeploymentStatus,
-  HostDetailResponse,
   HostLabels,
   HostSummary,
-  MetricResponse,
-  MetricSeries,
+  HostSummaryRow,
   SeriesPoint,
 } from '../../api/types';
 import { FleetBar } from '../../components/charts/DeferredCharts';
@@ -93,7 +79,6 @@ import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
-import { useMetricRange } from '../../hooks/useMetricRange';
 import { useStream } from '../../hooks/useStream';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 import { AlertActions } from '../alerts/AlertActions';
@@ -116,14 +101,6 @@ import {
  * ========================================================================== */
 
 /**
- * Most hosts whose `latest_metrics` the consumer panels read. `GET /hosts`
- * carries no metric field and the API has no fleet-wide metric endpoint (plan
- * 0.7.3), so each visible host costs one detail read; this cap keeps that
- * fan-out bounded however large the fleet grows.
- */
-export const CONSUMER_HOST_LIMIT = 50;
-
-/**
  * Most firing instances the panel lists before counting the rest. The summary
  * cards and the Alerts page carry the whole set, so the overview stays a
  * glanceable panel however many alerts fire at once.
@@ -137,6 +114,15 @@ export const FIRING_ALERTS_LIMIT = 5;
 /** Push topic carrying fleet-wide host changes (plan 0.4.5). */
 const FLEET_TOPIC = 'fleet';
 
+/**
+ * The window the host row's CPU sparkline covers: the host's last hour. The
+ * server picks the resolution from the window it is handed (plan 0.4.4), so a
+ * one-hour look-back is answered from the raw bucket, and a relative look-back
+ * slides with the server clock, so every poll reads the freshest hour of
+ * samples rather than a window anchored to the moment the page opened.
+ */
+const TREND_WINDOW_FROM = '-1h';
+
 const PAGE_TITLE = 'Fleet';
 const PAGE_REGION_LABEL = 'Fleet overview';
 
@@ -146,6 +132,13 @@ const EMPTY_FLEET_MESSAGE =
   'No hosts enrolled yet — create a host in Settings and install its agent.';
 const NO_MATCH_MESSAGE = 'No hosts match this filter.';
 const CLEAR_FILTERS_LABEL = 'Clear filters';
+/**
+ * Accessible name of the filter row. It names what the row now holds — the
+ * label filter and the host search — rather than the `Host scope` name the
+ * shell's header picker carries on the same screen, so the two `role="group"`
+ * regions announce distinctly.
+ */
+const FILTER_GROUP_LABEL = 'Fleet filters';
 
 const ALERTS_UNAVAILABLE_MESSAGE = 'Alert summary unavailable.';
 const DEPLOYMENTS_UNAVAILABLE_MESSAGE = 'Deployment history unavailable.';
@@ -162,7 +155,12 @@ const ALERTS_PATH = '/alerts';
 const ALERTS_PAGE_LABEL = 'Alerts page';
 
 const NOT_REPORTING_TITLE = 'Hosts not reporting';
-const NOT_REPORTING_EMPTY_MESSAGE = 'Every host is reporting on schedule.';
+/**
+ * The card lists the hosts in view and covers both a host past 1.5 report
+ * intervals and one that has never reported, so its empty state names neither
+ * the whole fleet nor a schedule every host is on.
+ */
+const NOT_REPORTING_EMPTY_MESSAGE = 'No hosts in view are overdue for a report.';
 /** Most silent hosts the card lists before counting the rest. */
 const NOT_REPORTING_LIMIT = 5;
 const CLOCK_SKEW_TITLE = 'derived from clock_offset_ms';
@@ -170,17 +168,6 @@ const CLOCK_SKEW_TITLE = 'derived from clock_offset_ms';
 const CONSUMERS_EMPTY_MESSAGE = 'No metric reported yet.';
 /** Most hosts a consumer chart draws: a longer bar list stops being readable. */
 const TOP_CONSUMERS_LIMIT = 10;
-
-/**
- * The CPU family's fields of `GET /hosts/{id}/metrics` (plan 0.4.2, 0.7.2): the
- * agent reports `usage_user`, `usage_system`, `usage_idle`, `usage_iowait` and
- * `usage_steal`, and `usage_total` is derived as `100 - usage_idle` rather than
- * stored (backend/app/schemas/agent.py `CpuMetrics`).
- */
-const CPU_FIELD_TOTAL = 'usage_total';
-const CPU_FIELD_IDLE = 'usage_idle';
-/** Whole-host CPU utilisation is a percentage, so the idle complement sums to 100. */
-const CPU_TOTAL_BASE = 100;
 
 const RECENT_DEPLOYMENTS_TITLE = 'Recent deployments';
 /**
@@ -205,10 +192,9 @@ const MINUTES_PER_HOUR = 60;
  * One stable empty list for the loading and error renders, so the memos below
  * do not re-run on every render while a query has no data yet. Never mutated.
  */
-const NO_HOSTS: HostSummary[] = [];
+const NO_ROWS: HostSummaryRow[] = [];
 const NO_ALERTS: AlertWithContext[] = [];
 const NO_DEPLOYMENTS: Deployment[] = [];
-const NO_SERIES: MetricSeries[] = [];
 
 /* ============================================================================
  * Routes and helpers
@@ -403,42 +389,21 @@ interface ConsumerPoint {
   readonly disk: number | null;
 }
 
-/**
- * The one field the consumer fan-out reads from a detail read. Structural
- * rather than `UseQueryResult`, so the helper takes the array `useQueries`
- * returns without pinning its error generic.
- */
-interface ConsumerReadResult {
-  readonly data: HostDetailResponse | undefined;
-}
-
 /** The metric families the consumer panels draw, one `FleetBar` each. */
 type ConsumerMetric = 'cpu' | 'mem' | 'disk';
 
 /**
- * Pairs each consumer host with the three percentages its detail read carries.
- * A host whose detail read has not landed — loading, failed or without a report
- * yet — contributes nothing rather than a zero, so an unanswered read never
- * shows up as an idle host.
+ * Pairs each summary row with the three percentages its `metrics` carry. A host
+ * with no report yet carries nulls, which `fleetBarRows` leaves out rather than
+ * charting as an idle host.
  */
-function consumerPoints(
-  hosts: readonly HostSummary[],
-  results: readonly ConsumerReadResult[],
-): ConsumerPoint[] {
-  const points: ConsumerPoint[] = [];
-  hosts.forEach((host, index) => {
-    const metrics = results[index]?.data?.latest_metrics;
-    if (metrics === undefined) {
-      return;
-    }
-    points.push({
-      hostName: host.name,
-      cpu: finitePercent(metrics.cpu_percent),
-      mem: finitePercent(metrics.mem_percent),
-      disk: finitePercent(metrics.disk_percent),
-    });
-  });
-  return points;
+function consumerPoints(rows: readonly HostSummaryRow[]): ConsumerPoint[] {
+  return rows.map((row) => ({
+    hostName: row.host.name,
+    cpu: finitePercent(row.metrics.cpu_percent),
+    mem: finitePercent(row.metrics.mem_percent),
+    disk: finitePercent(row.metrics.disk_percent),
+  }));
 }
 
 /**
@@ -463,62 +428,17 @@ function fleetBarRows(points: readonly ConsumerPoint[], metric: ConsumerMetric):
 }
 
 /**
- * The one field the trend fan-out reads from a metrics read. Structural rather
- * than `UseQueryResult`, so the helper takes the array `useQueries` returns
- * without pinning its error generic.
+ * Host id → the CPU trend its row's sparkline draws, taken from each summary
+ * row's `cpu_trend` (the server's whole-host `100 - usage_idle` over the trend
+ * window, in time order). Every row in view has an entry, so a host with no
+ * sample in the window yields the empty list, which `Sparkline` reports as
+ * `no data` (plan 0.7.5).
  */
-interface TrendReadResult {
-  readonly data: MetricResponse | undefined;
-}
-
-/**
- * The whole-host CPU utilisation points of one `GET /hosts/{id}/metrics`
- * response, in the shape `Sparkline` draws.
- *
- * The agent reports `usage_idle` and stores no `usage_total`: the API derives
- * whole-host utilisation as `100 - usage_idle` (backend/app/schemas/agent.py
- * `CpuMetrics`, plan 0.4.2 / 0.7.2). So a response carrying `usage_total` is
- * read as it stands, one carrying only `usage_idle` is complemented point by
- * point, a response holding exactly one series is taken as the whole-host
- * figure, and anything else yields no trend rather than a guess. Mirrors
- * `cpuTotalPoints` on the host detail screen.
- */
-function cpuTotalPoints(response: MetricResponse | undefined): SeriesPoint[] {
-  const series = response?.series ?? NO_SERIES;
-  const total = series.find((entry) => entry.field === CPU_FIELD_TOTAL);
-  if (total !== undefined) {
-    return total.points;
-  }
-  const idle = series.find((entry) => entry.field === CPU_FIELD_IDLE);
-  if (idle !== undefined) {
-    return idle.points.map(([timestamp, value]): SeriesPoint => [
-      timestamp,
-      CPU_TOTAL_BASE - value,
-    ]);
-  }
-  const only = series.length === 1 ? series[0] : undefined;
-  return only?.points ?? [];
-}
-
-/**
- * Host id → the CPU trend its row's sparkline draws. A host whose metrics read
- * has not landed or failed — or one beyond the fan-out cap — is left out of the
- * map, so its row shows the "no series" placeholder rather than a chart: only a
- * landed read that holds no drawable point yields the empty list, which
- * `Sparkline` reports as `no data` (plan 0.7.5).
- */
-function hostTrends(
-  hosts: readonly HostSummary[],
-  results: readonly TrendReadResult[],
-): ReadonlyMap<string, SeriesPoint[]> {
+function hostTrends(rows: readonly HostSummaryRow[]): ReadonlyMap<string, SeriesPoint[]> {
   const trends = new Map<string, SeriesPoint[]>();
-  hosts.forEach((host, index) => {
-    const data = results[index]?.data;
-    if (data === undefined) {
-      return;
-    }
-    trends.set(host.id, cpuTotalPoints(data));
-  });
+  for (const row of rows) {
+    trends.set(row.host.id, row.metrics.cpu_trend);
+  }
   return trends;
 }
 
@@ -566,8 +486,8 @@ const styles = {
   },
   /**
    * The controlled scope selector: it takes the room the heading leaves, up to
-   * twelve base steps, so three fields stay a readable width on a wide screen
-   * and wrap under the heading on a narrow one.
+   * twelve base steps, so the label filter and the host search stay a readable
+   * width on a wide screen and wrap under the heading on a narrow one.
    */
   scope: {
     flex: '1 1 auto',
@@ -628,11 +548,26 @@ const styles = {
     lineHeight: lineHeight.normal,
     whiteSpace: 'nowrap',
   },
-  /** The consumer cards sit side by side and wrap on a narrow viewport. */
+  /**
+   * The consumer cards sit in a wrapping flex row. Each card asks for a
+   * `5.5 × space[8]` (352px) basis: the narrowest card that still leaves its
+   * `FleetBar` SVG about 288px wide once the card's own 2 × `space[5]` padding
+   * is taken off, and below that SVG width Recharts thins the x axis and drops
+   * the middle host label. A basis rather than a fixed width lets the row hold
+   * one card per line on a narrow viewport and lets a card that would
+   * otherwise be an orphan wrap to its own full-width line.
+   */
   consumerGrid: {
-    display: 'grid',
-    gridTemplateColumns: `repeat(auto-fit, minmax(calc(${space[8]} * 4), 1fr))`,
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'stretch',
     gap: space[4],
+    minWidth: 0,
+  },
+  /** One consumer cell: a grid so its `Card` fills the flex item's whole box. */
+  consumerCard: {
+    flex: `1 1 calc(${space[8]} * 5.5)`,
+    display: 'grid',
     minWidth: 0,
   },
   /** Abbreviated shas: monospace so the arrow and the digits line up per row. */
@@ -656,21 +591,44 @@ const styles = {
 
 /** Props of {@link NotReportingCard}. */
 interface NotReportingCardProps {
-  /** The fleet's rows; the card describes the whole fleet, not a label filter. */
+  /** The hosts in view — the caller's filtered rows, as the summary cards take them. */
   hosts: HostSummary[];
   /** The client clock `useNow` produced, passed in so the page runs one tick. */
   now: number;
 }
 
 /**
+ * Whether the card lists a host: one `isNotReporting` marks as silent, or a
+ * `pending` host that has never reported at all.
+ *
+ * `isNotReporting` excludes `pending` by design — the table's stale badge names
+ * a silence, and the backend has already named a pending host's state — but a
+ * host that has never had a report accepted is not reporting on schedule
+ * either, and a card saying every host is would contradict the `never reported`
+ * row the table below paints for it. `auth_failed` and `disabled` stay out:
+ * those are administrative states, not a silence the operator has to read
+ * about here.
+ */
+function isOverdueForReport(host: HostSummary, now: number): boolean {
+  if (isNotReporting(host, now)) {
+    return true;
+  }
+  return host.status === 'pending' && reportAgeMs(host, now) === null;
+}
+
+/**
  * The silent-host panel: the five worst by the age of their last report, each a
- * link to the host. `isNotReporting`, `reportAgeMs`, `reportAgeLabel`,
- * `hasClockSkew` and `clockSkewLabel` are the table's own helpers, so the card
- * and the table below can never disagree about who is stale or by how much.
+ * link to the host. Its population is the hosts in view that are overdue for a
+ * report — `isNotReporting`'s silent hosts plus a `pending` host that has never
+ * reported — so the card never claims every host is on schedule while the
+ * table below shows a row reading `never reported`. `reportAgeMs`,
+ * `reportAgeLabel`, `hasClockSkew` and `clockSkewLabel` are the table's own
+ * helpers, so a host's age and clock skew read the same here and in the table
+ * below.
  */
 function NotReportingCard({ hosts, now }: NotReportingCardProps): ReactElement {
   const notReporting = useMemo(
-    () => hosts.filter((host) => isNotReporting(host, now)),
+    () => hosts.filter((host) => isOverdueForReport(host, now)),
     [hosts, now],
   );
   const worst = useMemo(
@@ -866,39 +824,52 @@ const CONSUMER_PANELS: readonly ConsumerPanelSpec[] = [
 
 /** Props of {@link TopConsumers}. */
 interface TopConsumersProps {
-  /** The hosts whose detail read has landed, with their three percentages. */
+  /** Every host in view, with its three percentages as the summary read reported them. */
   points: readonly ConsumerPoint[];
-  /** How many hosts the current filter leaves visible; the caption's count. */
+  /** How many hosts the current filter leaves visible: every caption's `in view` count. */
   hostCount: number;
-  /** True while the detail reads (or the filtered host list) are still in flight. */
+  /** True while the summary read (or the filtered host list) is still in flight. */
   loading: boolean;
 }
 
 /**
- * The three comparison panels. Each card's footer states how many hosts are in
- * view and, when the fan-out hit `CONSUMER_HOST_LIMIT`, that only the first
- * slice is charted; a family nothing reported yet gets `FleetBar`'s own empty
- * message instead of an empty axis.
+ * The three comparison panels. Each card's footer is accurate for the family
+ * above it: a panel plots every host in view that reported a value for the
+ * family, so a host with no sample for it is counted in "in view" but not in
+ * "plotted" — and a panel held to `TOP_CONSUMERS_LIMIT` bars says how many of
+ * the hosts in view those bars are. A family nothing reported yet gets
+ * `FleetBar`'s own empty message instead of an empty axis.
  */
 function TopConsumers({ points, hostCount, loading }: TopConsumersProps): ReactElement {
-  const caption =
-    hostCount > CONSUMER_HOST_LIMIT
-      ? `${hostCountLabel(hostCount)} in view · showing the first ${CONSUMER_HOST_LIMIT} of ${hostCount}`
-      : `${hostCountLabel(hostCount)} in view`;
-
   return (
     <div style={styles.consumerGrid}>
-      {CONSUMER_PANELS.map((panel) => (
-        <Card key={panel.metric} title={panel.title} footer={caption}>
-          <FleetBar
-            data={fleetBarRows(points, panel.metric)}
-            bars={[panel.bar]}
-            unit="%"
-            loading={loading}
-            emptyMessage={CONSUMERS_EMPTY_MESSAGE}
-          />
-        </Card>
-      ))}
+      {CONSUMER_PANELS.map((panel) => {
+        // The rows are built once and both plotted and counted, so the caption
+        // can never disagree with the bars it sits under (QA finding F71).
+        const rows = fleetBarRows(points, panel.metric);
+        const caption =
+          rows.length === hostCount
+            ? `${hostCountLabel(hostCount)} in view`
+            : `${hostCountLabel(rows.length)} plotted · ${hostCountLabel(hostCount)} in view`;
+
+        return (
+          // The flex item is the cell, so the card fills the whole basis the
+          // grid gives it: a narrow screen wraps the three panels one per row
+          // instead of squeezing two charts until a host label drops
+          // (QA finding F61).
+          <div key={panel.metric} style={styles.consumerCard}>
+            <Card title={panel.title} footer={caption}>
+              <FleetBar
+                data={rows}
+                bars={[panel.bar]}
+                unit="%"
+                loading={loading}
+                emptyMessage={CONSUMERS_EMPTY_MESSAGE}
+              />
+            </Card>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1027,7 +998,6 @@ function RecentDeployments({
  * unreadable or empty.
  */
 export function FleetOverviewPage(): ReactElement {
-  const navigate = useNavigate();
   const now = useNow();
   const { subscribe } = useStream();
   const [scope, setScope] = useState<FleetHostScope>(EMPTY_FLEET_HOST_SCOPE);
@@ -1038,19 +1008,18 @@ export function FleetOverviewPage(): ReactElement {
   // this effect added, and running it on unmount unsubscribes.
   useEffect(() => subscribe([FLEET_TOPIC]), [subscribe]);
 
-  // The whole fleet. The summary cards, the silent-host card and the host-name
-  // lookup describe the fleet rather than the current filter, and the shell's
-  // own scope selector shares this cache entry.
-  const fleetQuery = useHosts();
-
-  // The table's rows. `GET /hosts` filters by label on the server, so the label
-  // is a query parameter; with no label this resolves to the same cache entry
-  // as the fleet query above — one request, one 15-second fallback poll.
-  const hostFilters = useMemo<HostFilters | undefined>(
-    () => (scope.label === null ? undefined : { label: scope.label }),
+  // The one aggregate read behind the whole screen. `GET /hosts/summary`
+  // filters by label on the server, so the label is a query parameter, and the
+  // fixed one-hour look-back lets the server pick the resolution for the row
+  // sparklines (plan 0.4.4, plan 0.6.4). Every panel below reads this response.
+  const summaryParams = useMemo<HostSummaryParams>(
+    () =>
+      scope.label === null
+        ? { from: TREND_WINDOW_FROM }
+        : { label: scope.label, from: TREND_WINDOW_FROM },
     [scope.label],
   );
-  const hostsQuery = useHosts(hostFilters);
+  const summaryQuery = useHostSummaries(summaryParams);
 
   // Firing and acknowledged instances both feed the summary cards, which count
   // each state itself, and the firing read also feeds the firing-alert panel
@@ -1059,14 +1028,21 @@ export function FleetOverviewPage(): ReactElement {
   const acknowledgedAlertsQuery = useAlerts({ state: 'acknowledged' });
   const deploymentsQuery = useDeployments();
 
-  const fleetHosts = fleetQuery.data ?? NO_HOSTS;
-  const scopedHosts = hostsQuery.data ?? NO_HOSTS;
+  const rows = summaryQuery.data?.hosts ?? NO_ROWS;
+  // The fleet's size before the label filter, so the header can state both the
+  // rows in view and the fleet they were drawn from.
+  const fleetHostCount = summaryQuery.data?.total ?? 0;
 
-  // Free-text search is the one client-side filter: `GET /hosts` accepts
-  // `?label=&status=` only (plan 0.7.3), so there is no term to send.
+  // Free-text search is the one client-side filter: `GET /hosts/summary`
+  // accepts `?label=&status=&from=&to=` only (plan 0.7.3), so there is no term
+  // to send.
+  const filteredRows = useMemo(
+    () => rows.filter((row) => matchesSearch(row.host, scope.search)),
+    [rows, scope.search],
+  );
   const filteredHosts = useMemo(
-    () => scopedHosts.filter((host) => matchesSearch(host, scope.search)),
-    [scopedHosts, scope.search],
+    () => filteredRows.map((row) => row.host),
+    [filteredRows],
   );
 
   const firingAlerts = firingAlertsQuery.data;
@@ -1091,86 +1067,41 @@ export function FleetOverviewPage(): ReactElement {
       .slice(0, RECENT_DEPLOYMENT_LIMIT);
   }, [deployments]);
 
-  // Fleet-wide id → name, so a deployment row still names its host after a
-  // label filter has removed that host from the table.
+  // Every host the summary read returned, so a deployment row still names its
+  // host after the search has hidden that host from the table.
   const hostNames = useMemo(() => {
     const names = new Map<string, string>();
-    for (const host of fleetHosts) {
-      names.set(host.id, host.name);
+    for (const row of rows) {
+      names.set(row.host.id, row.host.name);
     }
     return names;
-  }, [fleetHosts]);
+  }, [rows]);
 
-  // Bounded fan-out: at most CONSUMER_HOST_LIMIT detail reads, through the one
-  // definition of that read — `hostDetailQueryOptions`, which `useHost` also
-  // spreads — so the key, path encoding, fetcher and 15 s poll are
-  // shared with the host detail screen rather than copied here.
-  const consumerHosts = useMemo(
-    () => filteredHosts.slice(0, CONSUMER_HOST_LIMIT),
-    [filteredHosts],
-  );
-  const consumerQueries = useMemo(
-    () => consumerHosts.map((host) => hostDetailQueryOptions(host.id)),
-    [consumerHosts],
-  );
-  const consumerResults = useQueries({ queries: consumerQueries });
-  const consumerLoading = consumerResults.some((result) => result.isPending);
-  const points = consumerPoints(consumerHosts, consumerResults);
-
-  // Bounded trend fan-out for the host row's sparkline (plan 0.6.2): the same
-  // capped slice the consumer panels read — no second cap — one metrics read per
-  // host through `hostMetricsQueryOptions`, which `useHostMetrics` also spreads,
-  // so each sparkline shares the host detail screen's `['host', id, 'metrics',
-  // …]` cache entry, path encoding, wire parameters and 30 s poll. The window
-  // comes from `useMetricRange` — the one range rule (plan 0.6.4) — and its 1 h
-  // default is served from the raw bucket, so the points are the host's own
-  // reports.
-  const { range, from, to } = useMetricRange({ initialRange: '1h' });
-  const trendHosts = consumerHosts;
-  const trendQueries = useMemo(
-    () =>
-      trendHosts.map((host) =>
-        hostMetricsQueryOptions(host.id, { family: 'cpu', from, to, rangeKey: range }),
-      ),
-    [trendHosts, from, to, range],
-  );
-  const trendResults = useQueries({ queries: trendQueries });
-  const trends = hostTrends(trendHosts, trendResults);
+  // The consumer bars and the row sparklines both come from the summary rows in
+  // view — no per-host read, so the request count stays flat as the fleet grows.
+  const points = useMemo(() => consumerPoints(filteredRows), [filteredRows]);
+  const trends = useMemo(() => hostTrends(filteredRows), [filteredRows]);
 
   const activeFilter = scope.label !== null || scope.search.trim() !== '';
   // A failed read replaces the body: an empty table on failure would read as an
   // empty fleet (plan 0.7.5, plan 0.14.1).
-  const loadError = hostsQuery.error ?? fleetQuery.error;
+  const loadError = summaryQuery.error;
 
   const clearFilters = (): void => {
     setScope(EMPTY_FLEET_HOST_SCOPE);
   };
 
   const handleScopeChange = (next: FleetHostScope): void => {
-    if (next.hostId !== null) {
-      // This screen has no single-host mode: a host pick is a jump to the host
-      // detail, and the stored scope keeps the rest of the choice without the
-      // selection so the picker is not left pointing at a host that is no
-      // longer on screen.
-      void navigate(hostPath(next.hostId));
-      setScope({ ...next, hostId: null });
-      return;
-    }
     setScope(next);
   };
 
   const retry = (): void => {
-    void hostsQuery.refetch();
-    if (scope.label !== null) {
-      // With no label both reads are the same cache entry, so one refetch
-      // covers them.
-      void fleetQuery.refetch();
-    }
+    void summaryQuery.refetch();
   };
 
-  const hasFleetData = fleetQuery.data !== undefined;
+  const hasFleetData = summaryQuery.data !== undefined;
   const subtitle = hasFleetData
-    ? `${filteredHosts.length} of ${hostCountLabel(fleetHosts.length)}`
+    ? `${filteredHosts.length} of ${hostCountLabel(fleetHostCount)}`
     : null;
 
   let body: ReactElement;
@@ -1178,25 +1109,25 @@ export function FleetOverviewPage(): ReactElement {
     body = (
       <StateMessage kind="error" message={describeLoadError(loadError)} onRetry={retry} />
     );
-  } else if (fleetQuery.isPending) {
+  } else if (summaryQuery.isPending) {
     // Cold start: nothing about the fleet is known yet, so one message stands
     // in for six empty panels.
     body = <StateMessage kind="loading" message={LOADING_MESSAGE} />;
-  } else if (fleetHosts.length === 0 && !activeFilter) {
+  } else if (fleetHostCount === 0 && !activeFilter) {
     body = <StateMessage kind="empty" message={EMPTY_FLEET_MESSAGE} />;
   } else {
     // Only when the filtered list has landed and is empty is the fleet
     // genuinely filterless: a list still in flight must not be reported as
     // "no hosts match".
-    const noMatches = !hostsQuery.isPending && filteredHosts.length === 0;
+    const noMatches = !summaryQuery.isPending && filteredHosts.length === 0;
     body = (
       <>
-        {/* The unfiltered fleet list, so the six status cards and the two alert
-            cards count the whole fleet rather than the current filter. */}
+        {/* The hosts in view, so the six status cards count the rows the table
+            below lists rather than the whole fleet. */}
         <FleetSummaryCards
-          hosts={fleetHosts}
+          hosts={filteredHosts}
           alerts={alerts}
-          loading={hostsQuery.isPending}
+          loading={summaryQuery.isPending}
         />
 
         {/* The firing list carries the operator-gated acknowledge / resolve /
@@ -1210,7 +1141,7 @@ export function FleetOverviewPage(): ReactElement {
           now={now}
         />
 
-        <NotReportingCard hosts={fleetHosts} now={now} />
+        <NotReportingCard hosts={filteredHosts} now={now} />
 
         {noMatches ? (
           <StateMessage kind="empty" message={NO_MATCH_MESSAGE}>
@@ -1220,11 +1151,15 @@ export function FleetOverviewPage(): ReactElement {
           </StateMessage>
         ) : (
           <>
-            <HostTable hosts={filteredHosts} loading={hostsQuery.isPending} trends={trends} />
+            <HostTable
+              hosts={filteredHosts}
+              loading={summaryQuery.isPending}
+              trends={trends}
+            />
             <TopConsumers
               points={points}
               hostCount={filteredHosts.length}
-              loading={hostsQuery.isPending || consumerLoading}
+              loading={summaryQuery.isPending}
             />
           </>
         )}
@@ -1248,7 +1183,14 @@ export function FleetOverviewPage(): ReactElement {
         </div>
         {hasFleetData ? (
           <div style={styles.scope}>
-            <HostScopeSelector value={scope} onChange={handleScopeChange} />
+            {/* Label filter and host search only: the shell's header already
+                mounts the one host picker on screen (QA finding F08). */}
+            <HostScopeSelector
+              value={scope}
+              onChange={handleScopeChange}
+              showHost={false}
+              ariaLabel={FILTER_GROUP_LABEL}
+            />
           </div>
         ) : null}
       </header>

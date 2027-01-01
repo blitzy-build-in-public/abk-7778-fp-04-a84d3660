@@ -76,7 +76,7 @@ import type { TableColumn } from '../../components/ui/Table';
 import { DEFAULT_RANGE, RANGE_OPTIONS } from '../../hooks/useMetricRange';
 import type { TimeRange } from '../../hooks/useMetricRange';
 import { colors, fonts, fontSizes, lineHeight, space, spacePx } from '../../theme';
-import { formatLogTime, logLevelColor, logLevelTone, logLineKey } from './LogViewer';
+import { formatLogTime, logLevelColor, logLevelTone, logLineKey, renderLogMessage } from './LogViewer';
 
 /* ============================================================================
  * The public contract — what the Logs page builds its query from
@@ -964,7 +964,11 @@ export function LogSearch({
   const wideColumns: TableColumn<LogEntry>[] = [
     {
       key: 'ts',
-      header: 'Time',
+      // The cell renders the server's `ts`, the receipt instant the line was
+      // written to the store — which for a backfilled or agent-shipped line can
+      // sit well away from the timestamp the message itself prints (ux-F12) — so
+      // the heading names that instant rather than claiming to be event time.
+      header: 'Received',
       width: COLUMN_WIDTHS.time,
       render: (row) => (
         <time dateTime={row.ts} title={row.ts} style={TIME_CELL_STYLE}>
@@ -995,7 +999,7 @@ export function LogSearch({
       header: 'Message',
       render: (row) => (
         <span title={row.message} style={MESSAGE_CELL_STYLE}>
-          {row.message}
+          {renderLogMessage(row.message, filters.q.trim())}
         </span>
       ),
     },
@@ -1023,7 +1027,7 @@ export function LogSearch({
             <StatusBadge tone={logLevelTone(row.level)} label={levelLabel(row.level)} />
           </span>
           <span title={row.message} style={COMPACT_MESSAGE_STYLE}>
-            {row.message}
+            {renderLogMessage(row.message, filters.q.trim())}
           </span>
         </span>
       ),

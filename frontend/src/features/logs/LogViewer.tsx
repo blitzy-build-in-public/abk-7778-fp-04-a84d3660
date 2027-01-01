@@ -2,11 +2,14 @@
  * LogViewer — the monospace log line renderer with follow/autoscroll and a
  * bounded window (AAP 0.6.2, 0.6.5, 0.7.5, 0.10.2 row 6, 0.11.1).
  *
- * One line is one grid row of time | level | source (+ host) | message, so a
- * row carries the host, source, level and timestamp AAP 0.11.1 requires and a
- * live tail reads like a terminal. The surface is a `Card` — AAP 0.6.2 names
- * this file as a consumer — the jump control is the `Button` primitive, and an
- * empty stream renders `StateMessage` rather than a blank panel (AAP 0.7.5).
+ * One line is one wrapping flex row of time | level | source (+ host) |
+ * message, so a row carries the host, source, level and timestamp AAP 0.11.1
+ * requires and a live tail reads like a terminal at every viewport width: the
+ * metadata keeps its measured positions and the message drops to a full-width
+ * line of its own whenever the row is too narrow to hold both. The surface is a
+ * `Card` — AAP 0.6.2 names this file as a consumer — the jump control is the
+ * `Button` primitive, and an empty stream renders `StateMessage` rather than a
+ * blank panel (AAP 0.7.5).
  *
  * Three behaviours the component owns:
  *
@@ -25,7 +28,9 @@
  * - Search highlight. `onSearch.query` matches each message
  *   case-insensitively and every occurrence is wrapped in a `<mark>` built
  *   from text nodes. React escapes the text, so a query of `.*` renders
- *   literally, and the file holds no raw-HTML injection path at all.
+ *   literally, and the file holds no raw-HTML injection path at all. The
+ *   highlighter is exported as `renderLogMessage` so the fleet-wide search
+ *   results table (LogSearch) marks a hit exactly as this viewer does.
  *
  * Every colour, spacing, radius, font family and font size below comes from
  * `theme.ts` (AAP 0.6.5); this file writes no colour, spacing, radius, shadow
@@ -275,27 +280,51 @@ const SCROLL_STYLE: CSSProperties = {
 };
 
 /**
- * One line: time, level, source and message in fixed columns, so consecutive
- * rows line up like a terminal. The time and level columns are fixed widths,
- * the source column is bounded, and the message takes whatever is left.
+ * One line: time, level, source and message as a wrapping flex row, so
+ * consecutive rows still line up like a terminal while the message stays
+ * readable at every width. The time and level cells keep a fixed flex basis —
+ * never clipped, so their positions are identical on every row — the source
+ * cell shrinks and ellipsises past its cap, and the message asks for a basis
+ * wider than a narrow row can leave it (five steps of the spacing scale) so it
+ * takes a line of its own at full row width there, growing to fill the space
+ * its siblings leave once the row is wide enough to hold all four cells. The
+ * wrap needs no breakpoint and no measurement: it follows the row's own width.
  */
 const ROW_STYLE: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: `calc(${space[8]} * 1.75) calc(${space[8]} * 1.25) minmax(calc(${space[8]} * 1.5), calc(${space[8]} * 3.5)) minmax(0, 1fr)`,
+  display: 'flex',
+  flexWrap: 'wrap',
   columnGap: space[3],
+  rowGap: space[1],
   alignItems: 'baseline',
 };
 
+/** The time cell: a fixed 112px basis, so timestamps stay one aligned column. */
 const TIME_STYLE: CSSProperties = {
+  flexGrow: 0,
+  flexShrink: 0,
+  flexBasis: `calc(${space[8]} * 1.75)`,
   color: colors.textMuted,
   whiteSpace: 'nowrap',
 };
 
+/** The level cell: a fixed 80px basis beside the time, never clipped. */
 const LEVEL_STYLE: CSSProperties = {
+  flexGrow: 0,
+  flexShrink: 0,
+  flexBasis: `calc(${space[8]} * 1.25)`,
   whiteSpace: 'nowrap',
 };
 
+/**
+ * The source (+ host) cell: sized by its content up to the 224px cap the column
+ * has always had, shrinking and ellipsising inside that cap rather than pushing
+ * the message off the row.
+ */
 const SOURCE_STYLE: CSSProperties = {
+  flexGrow: 0,
+  flexShrink: 1,
+  flexBasis: 'auto',
+  maxWidth: `calc(${space[8]} * 3.5)`,
   color: colors.text,
   whiteSpace: 'nowrap',
   overflow: 'hidden',
@@ -308,6 +337,9 @@ const HOST_STYLE: CSSProperties = {
 };
 
 const MESSAGE_STYLE: CSSProperties = {
+  flexGrow: 1,
+  flexShrink: 1,
+  flexBasis: `calc(${space[8]} * 5)`,
   color: colors.text,
   whiteSpace: 'pre-wrap',
   overflowWrap: 'anywhere',
@@ -367,12 +399,15 @@ function escapeRegExp(literal: string): string {
 }
 
 /**
- * The message cell: plain text, with every case-insensitive occurrence of the
- * active query wrapped in a `<mark>`. `split` with one capturing group puts
- * the matches at the odd indices and the surrounding text at the even ones, so
- * the output is Text and `<mark>` nodes only — never HTML.
+ * A log message with every case-insensitive occurrence of `query` wrapped in a
+ * `<mark>`: the viewer's message cell, and the one the fleet-wide search
+ * results table calls so a search hit reads the same on both screens.
+ * `split` with one capturing group puts the matches at the odd indices and the
+ * surrounding text at the even ones, so the output is Text and `<mark>` nodes
+ * only — never HTML. An empty query returns the message untouched, so a
+ * caller need not branch on it.
  */
-function renderMessage(message: string, query: string): ReactNode {
+export function renderLogMessage(message: string, query: string): ReactNode {
   if (query === '') {
     return message;
   }
@@ -527,7 +562,7 @@ export function LogViewer({ lines, follow = false, onSearch }: LogViewerProps): 
                       </>
                     )}
                   </span>
-                  <span style={MESSAGE_STYLE}>{renderMessage(row.message, query)}</span>
+                  <span style={MESSAGE_STYLE}>{renderLogMessage(row.message, query)}</span>
                 </div>
               ))
             )}

@@ -58,6 +58,12 @@
  *   threshold, breach count, target or enabled flag per host (plan 0.7.2), so
  *   the Effective column resolves every nullable override against its rule and
  *   says `inherits` for a row whose fields are all null.
+ * - **The rules table chooses its columns from the room it has.** Below
+ *   `WIDE_LAYOUT_MIN_WIDTH` measured card width the nine columns cannot fit
+ *   and the `Table` primitive's scrollbar sits below the fold unmarked, so the
+ *   table renders two columns — one cell carrying the rule's whole description
+ *   and one carrying its actions — and the Edit, Override and role-reason
+ *   controls stay on screen at 768 and 375 (plan 0.7.5: actions reachable).
  * - **Roles come from `RoleGate` and nowhere else** (plan 0.7.3, 0.7.5). Rules,
  *   instances and hosts are readable by every signed-in role; the New/Edit/
  *   Override controls sit inside `<RoleGate required="admin">` so a viewer reads
@@ -68,7 +74,9 @@
  * - **Nothing is silently empty.** A failed read renders `StateMessage
  *   kind="error"` with a retry bound to the query's own `refetch`; an empty rule
  *   list and an empty queue are the primitives' own empty states rather than
- *   blank panels (plan 0.7.5, 0.14.1).
+ *   blank panels (plan 0.7.5, 0.14.1). The queue's own sentence names the view
+ *   it is empty in and whether the operator's filters are applied, so an
+ *   unfiltered queue never blames filters nobody chose (finding F42).
  * - **No secret passes through here.** The SMTP endpoint, its credentials and
  *   the Slack webhook are process environment on the backend (plan 0.4.7) and
  *   appear in no model this file reads; the Channels column shows the channel
@@ -119,7 +127,13 @@ import { useStream } from '../../hooks/useStream';
 import { RoleGate } from '../auth/RoleGate';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 import { AlertActions } from './AlertActions';
-import { AlertTable, alertSeverityTone } from './AlertTable';
+import {
+  AlertTable,
+  alertSeverityTone,
+  alertStateLabel,
+  tableHeader,
+  useWideLayout,
+} from './AlertTable';
 import type { AlertStateScope } from './AlertTable';
 import { OverrideEditor } from './OverrideEditor';
 import { RuleEditor } from './RuleEditor';
@@ -259,6 +273,78 @@ const OVERRIDE_RULE_LABEL = 'Override';
 const EMPTY_RULES_MESSAGE = 'No alert rules yet.';
 const RULES_ERROR_FALLBACK = 'The alert rules could not be loaded.';
 const ALERTS_ERROR_FALLBACK = 'The alerts could not be loaded.';
+
+/**
+ * The two stems of the empty-queue sentence: the Active view is the open work
+ * queue and the History view is the resolved record, so one sentence cannot
+ * name both (finding F42).
+ */
+const EMPTY_ACTIVE_ALERTS_STEM = 'No active alerts';
+const EMPTY_RESOLVED_ALERTS_STEM = 'No resolved alerts';
+
+/** Clause a stem takes when the operator narrowed the queue with a filter. */
+const EMPTY_FILTERED_CLAUSE = ' match these filters.';
+
+/** Terminator of an unfiltered empty sentence. */
+const SENTENCE_END = '.';
+
+/** Wrapper the state-named History stem is built in: "No firing alerts". */
+const ALERTS_STEM_PREFIX = 'No ';
+const ALERTS_STEM_SUFFIX = ' alerts';
+
+/** Stem of a History queue the operator widened to every state: "No alerts". */
+const EMPTY_ANY_STATE_ALERTS_STEM = `${ALERTS_STEM_PREFIX}alerts`;
+
+/**
+ * True when the operator has narrowed the queue with a filter of their own. The
+ * view's own default `state` is not one: History always asks the API for
+ * `resolved`, so that default alone must leave the sentence unfiltered, while a
+ * state other than the view's default is the operator's choice. A host or a
+ * window is always the operator's.
+ */
+function hasQueueFilter(view: InstanceView, filters: AlertFilters): boolean {
+  return (
+    filters.host_id !== undefined ||
+    filters.from !== undefined ||
+    filters.to !== undefined ||
+    (filters.state !== undefined && filters.state !== INSTANCE_VIEW_DEFAULT_STATE[view])
+  );
+}
+
+/**
+ * The stem the empty sentence starts from. The view's own stem names what that
+ * view holds — "No active alerts" for the open queue, "No resolved alerts" for
+ * the History default. Because History's State filter also offers the other
+ * three states, a History queue narrowed to one of them holds none of those
+ * resolved alerts any more, so the stem names the state asked for instead:
+ * "No firing alerts". Widened to every state ("All states") it names the whole
+ * alert set: "No alerts".
+ */
+function alertsQueueStem(view: InstanceView, filters: AlertFilters): string {
+  if (view === 'history') {
+    if (filters.state === undefined) {
+      return EMPTY_ANY_STATE_ALERTS_STEM;
+    }
+    if (filters.state !== INSTANCE_VIEW_DEFAULT_STATE[view]) {
+      return `${ALERTS_STEM_PREFIX}${alertStateLabel(filters.state).toLowerCase()}${ALERTS_STEM_SUFFIX}`;
+    }
+  }
+  return view === 'active' ? EMPTY_ACTIVE_ALERTS_STEM : EMPTY_RESOLVED_ALERTS_STEM;
+}
+
+/**
+ * The sentence an empty queue shows: the view's own stem — "No active alerts"
+ * or "No resolved alerts", or the state the History queue was narrowed to —
+ * with the filter clause only when the operator narrowed the queue. An
+ * unfiltered empty queue says there are none, and a filtered one says the
+ * filters are why nothing matches (finding F42).
+ */
+function alertsEmptyMessage(view: InstanceView, filters: AlertFilters): string {
+  const stem = alertsQueueStem(view, filters);
+  return hasQueueFilter(view, filters)
+    ? `${stem}${EMPTY_FILTERED_CLAUSE}`
+    : `${stem}${SENTENCE_END}`;
+}
 
 /**
  * The query parameter the incident timeline's "View alert #N" link carries:
@@ -606,10 +692,9 @@ function hostOptionsFrom(hosts: readonly HostSummary[]): { id: string; name: str
  * ========================================================================== */
 
 /**
- * Column widths, as percentages of the table: the caller's geometry, forwarded
- * verbatim by `Table` to the header and body cells. They sum to 100 so the nine
- * columns fill the row, and the table scrolls inside its own box when a narrow
- * viewport cannot meet them, so it never pushes the page sideways.
+ * Column widths of the full rules layout, as percentages of the table: the
+ * caller's geometry, forwarded verbatim by `Table` to the header and body
+ * cells. They sum to 100 so the nine columns fill the row.
  */
 const RULE_COLUMN_WIDTHS = {
   name: '12%',
@@ -624,10 +709,61 @@ const RULE_COLUMN_WIDTHS = {
 } as const;
 
 /**
- * The rules table's columns (plan 0.7.5 "rules with effective thresholds per
- * host"). The action column is the only gated one and carries its own
- * `<RoleGate required="admin">` per row, so a viewer reads the reason RoleGate
- * renders instead of facing controls they cannot use.
+ * Column widths of the compact rules layout: one cell carries the rule's whole
+ * description and one carries the actions, so Edit and Override stay on screen
+ * however narrow the container is. Geometry like the full widths above.
+ */
+const COMPACT_RULE_COLUMN_WIDTHS = {
+  rule: '76%',
+  actions: '24%',
+} as const;
+
+/** Header of the compact layout's single description column. */
+const COMPACT_RULE_HEADER = 'Rule';
+
+/**
+ * The Edit and Override pair, gated per row by `RoleGate`: a viewer reads the
+ * reason RoleGate renders instead of facing controls they cannot use (plan
+ * 0.7.3, 0.7.5). Both layouts share it, so a rule offers the same controls in
+ * either one.
+ */
+function renderRuleActions(
+  entry: AlertRuleWithOverrides,
+  onEdit: (rule: AlertRule) => void,
+  onOverride: (entry: AlertRuleWithOverrides) => void,
+): ReactElement {
+  return (
+    <RoleGate required="admin">
+      <span style={ROW_ACTIONS_STYLE}>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => {
+            onEdit(entry.rule);
+          }}
+          aria-label={`${EDIT_RULE_LABEL} ${entry.rule.name}`}
+        >
+          {EDIT_RULE_LABEL}
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => {
+            onOverride(entry);
+          }}
+          aria-label={`${OVERRIDE_RULE_LABEL} ${entry.rule.name}`}
+        >
+          {OVERRIDE_RULE_LABEL}
+        </Button>
+      </span>
+    </RoleGate>
+  );
+}
+
+/**
+ * The rules table's full columns (plan 0.7.5 "rules with effective thresholds
+ * per host"). The action column is the only gated one and carries its own
+ * `<RoleGate required="admin">` per row, through `renderRuleActions`.
  */
 function buildRuleColumns(
   hostNameFor: (hostId: string) => string,
@@ -637,25 +773,25 @@ function buildRuleColumns(
   return [
     {
       key: 'name',
-      header: COLUMN_HEADERS.name,
+      header: tableHeader(COLUMN_HEADERS.name),
       width: RULE_COLUMN_WIDTHS.name,
       render: (entry) => entry.rule.name,
     },
     {
       key: 'condition',
-      header: COLUMN_HEADERS.condition,
+      header: tableHeader(COLUMN_HEADERS.condition),
       width: RULE_COLUMN_WIDTHS.condition,
       render: (entry) => describeCondition(entry.rule),
     },
     {
       key: 'effective',
-      header: COLUMN_HEADERS.effective,
+      header: tableHeader(COLUMN_HEADERS.effective),
       width: RULE_COLUMN_WIDTHS.effective,
       render: (entry) => describeEffective(entry, hostNameFor),
     },
     {
       key: 'breaches',
-      header: <span title={BREACHES_HINT}>{COLUMN_HEADERS.breaches}</span>,
+      header: tableHeader(COLUMN_HEADERS.breaches, BREACHES_HINT),
       align: 'right',
       width: RULE_COLUMN_WIDTHS.breaches,
       render: (entry) => (
@@ -666,7 +802,7 @@ function buildRuleColumns(
     },
     {
       key: 'severity',
-      header: COLUMN_HEADERS.severity,
+      header: tableHeader(COLUMN_HEADERS.severity),
       width: RULE_COLUMN_WIDTHS.severity,
       // Colour here means severity and nothing else (plan 0.7.5); the tone map
       // is the queue's own `alertSeverityTone`, so one rule and its instances
@@ -677,13 +813,13 @@ function buildRuleColumns(
     },
     {
       key: 'channels',
-      header: COLUMN_HEADERS.channels,
+      header: tableHeader(COLUMN_HEADERS.channels),
       width: RULE_COLUMN_WIDTHS.channels,
       render: (entry) => describeChannels(entry.rule),
     },
     {
       key: 'repeat',
-      header: COLUMN_HEADERS.repeat,
+      header: tableHeader(COLUMN_HEADERS.repeat),
       align: 'right',
       width: RULE_COLUMN_WIDTHS.repeat,
       render: (entry) => (
@@ -692,7 +828,7 @@ function buildRuleColumns(
     },
     {
       key: 'status',
-      header: COLUMN_HEADERS.status,
+      header: tableHeader(COLUMN_HEADERS.status),
       width: RULE_COLUMN_WIDTHS.status,
       render: (entry) => (
         <StatusBadge
@@ -703,34 +839,58 @@ function buildRuleColumns(
     },
     {
       key: 'actions',
-      header: COLUMN_HEADERS.actions,
+      header: tableHeader(COLUMN_HEADERS.actions),
       width: RULE_COLUMN_WIDTHS.actions,
+      render: (entry) => renderRuleActions(entry, onEdit, onOverride),
+    },
+  ];
+}
+
+/**
+ * The rules table's compact columns: below `WIDE_LAYOUT_MIN_WIDTH` the nine
+ * columns cannot fit the card, and the table's horizontal scrollbar sits below
+ * the fold where nothing points to it, so one cell carries the rule's whole
+ * description — name, condition, effective value per host, its badges, and one
+ * meta line of breaches, repeat and channels — and the actions sit beside it
+ * where they stay on screen. What each part says is unchanged: the same
+ * formatters word both layouts.
+ */
+function buildCompactRuleColumns(
+  hostNameFor: (hostId: string) => string,
+  onEdit: (rule: AlertRule) => void,
+  onOverride: (entry: AlertRuleWithOverrides) => void,
+): TableColumn<AlertRuleWithOverrides>[] {
+  return [
+    {
+      key: 'rule',
+      header: tableHeader(COMPACT_RULE_HEADER),
+      width: COMPACT_RULE_COLUMN_WIDTHS.rule,
       render: (entry) => (
-        <RoleGate required="admin">
-          <span style={ROW_ACTIONS_STYLE}>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                onEdit(entry.rule);
-              }}
-              aria-label={`${EDIT_RULE_LABEL} ${entry.rule.name}`}
-            >
-              {EDIT_RULE_LABEL}
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                onOverride(entry);
-              }}
-              aria-label={`${OVERRIDE_RULE_LABEL} ${entry.rule.name}`}
-            >
-              {OVERRIDE_RULE_LABEL}
-            </Button>
+        <span style={COMPACT_RULE_CELL_STYLE}>
+          <span style={COMPACT_RULE_NAME_STYLE}>{entry.rule.name}</span>
+          <span style={COMPACT_TEXT_STYLE}>{describeCondition(entry.rule)}</span>
+          <span style={COMPACT_MUTED_TEXT_STYLE}>{describeEffective(entry, hostNameFor)}</span>
+          <span style={RULE_BADGE_ROW_STYLE}>
+            <StatusBadge
+              tone={alertSeverityTone(entry.rule.severity)}
+              label={entry.rule.severity}
+            />
+            <StatusBadge
+              tone={entry.rule.enabled ? 'up' : 'neutral'}
+              label={entry.rule.enabled ? ENABLED_LABEL : DISABLED_LABEL}
+            />
           </span>
-        </RoleGate>
+          <span style={COMPACT_MUTED_TEXT_STYLE}>
+            {`${formatBreachCount(entry.rule.consecutive_breaches)} ${EFFECTIVE_SEPARATOR} ${formatDurationSeconds(entry.rule.repeat_interval_seconds)} ${EFFECTIVE_SEPARATOR} ${describeChannels(entry.rule)}`}
+          </span>
+        </span>
       ),
+    },
+    {
+      key: 'actions',
+      header: tableHeader(COLUMN_HEADERS.actions),
+      width: COMPACT_RULE_COLUMN_WIDTHS.actions,
+      render: (entry) => renderRuleActions(entry, onEdit, onOverride),
     },
   ];
 }
@@ -824,6 +984,55 @@ const NUMERIC_STYLE: CSSProperties = {
 /** Edit and Override share one row and wrap when the column is too narrow for both. */
 const ROW_ACTIONS_STYLE: CSSProperties = {
   display: 'inline-flex',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: space[2],
+  minWidth: 0,
+};
+
+/**
+ * The box the rules table is measured from: a plain block that adds no
+ * scrolling of its own — the `Table` primitive stays the only scroll region —
+ * and lets a narrow card shrink it.
+ */
+const MEASURED_TABLE_STYLE: CSSProperties = {
+  minWidth: 0,
+};
+
+/** The compact rule cell: the rule's whole description stacks in one column. */
+const COMPACT_RULE_CELL_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: space[1],
+  minWidth: 0,
+};
+
+/**
+ * Compact rule text breaks anywhere: the cell shares a narrow table with the
+ * actions column, so a long unbroken rule name or host name must not set the
+ * column's minimum width.
+ */
+const COMPACT_RULE_NAME_STYLE: CSSProperties = {
+  color: colors.text,
+  overflowWrap: 'anywhere',
+};
+
+const COMPACT_TEXT_STYLE: CSSProperties = {
+  color: colors.text,
+  overflowWrap: 'anywhere',
+};
+
+/** The compact rule's effective value and meta line: muted secondary text. */
+const COMPACT_MUTED_TEXT_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  overflowWrap: 'anywhere',
+};
+
+/** The compact rule's badges wrap rather than widen their column. */
+const RULE_BADGE_ROW_STYLE: CSSProperties = {
+  display: 'flex',
   flexWrap: 'wrap',
   alignItems: 'center',
   gap: space[2],
@@ -1078,7 +1287,10 @@ export function AlertsPage(): ReactElement {
     <AlertActions alert={row} onResult={showToast} />
   );
 
-  const ruleColumns = buildRuleColumns(hostNameFor, openEditRule, openOverrideEditor);
+  const { measureRef: rulesMeasureRef, wide: rulesWide } = useWideLayout();
+  const ruleColumns = rulesWide
+    ? buildRuleColumns(hostNameFor, openEditRule, openOverrideEditor)
+    : buildCompactRuleColumns(hostNameFor, openEditRule, openOverrideEditor);
 
   /*
    * What the instance views show for the URL's selection. The missing sentence
@@ -1137,15 +1349,20 @@ export function AlertsPage(): ReactElement {
             >
               {rulesError === null ? (
                 /* The `Table` primitive owns the focusable horizontal scroll
-                   region, so the rules table adds no scroll wrapper of its own. */
-                <Table<AlertRuleWithOverrides>
-                  columns={ruleColumns}
-                  rows={rulesQuery.data ?? []}
-                  rowKey={(entry) => String(entry.rule.id)}
-                  loading={rulesQuery.isLoading}
-                  empty={<StateMessage kind="empty" message={EMPTY_RULES_MESSAGE} />}
-                  caption={RULES_TABLE_CAPTION}
-                />
+                   region, so the rules table adds no scroll wrapper of its own;
+                   this box only carries the width the layout is measured from. */
+                <div ref={rulesMeasureRef} style={MEASURED_TABLE_STYLE}>
+                  <Table<AlertRuleWithOverrides>
+                    columns={ruleColumns}
+                    rows={rulesQuery.data ?? []}
+                    rowKey={(entry) => String(entry.rule.id)}
+                    loading={rulesQuery.isLoading}
+                    empty={<StateMessage kind="empty" message={EMPTY_RULES_MESSAGE} />}
+                    caption={RULES_TABLE_CAPTION}
+                    /* The card heading already names the table, so the caption is not repeated. */
+                    showCaption={false}
+                  />
+                </div>
               ) : (
                 // The failure replaces the table rather than sitting inside it: a
                 // column header over an empty body would read as "no rules".
@@ -1198,6 +1415,9 @@ export function AlertsPage(): ReactElement {
                     onFiltersChange={handleFiltersChange}
                     hosts={hostOptions}
                     caption={ALERTS_TABLE_CAPTION}
+                    // The view's own empty sentence, naming the view and whether
+                    // the operator's filters are what emptied it (finding F42).
+                    emptyMessage={alertsEmptyMessage(activeView, effectiveFilters)}
                     // The Active view keeps only the open states, so its State
                     // filter offers those alone under "All open"; History passes
                     // no scope and keeps the default four-state filter.

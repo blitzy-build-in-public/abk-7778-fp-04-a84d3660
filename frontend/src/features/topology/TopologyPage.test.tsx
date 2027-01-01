@@ -13,11 +13,12 @@
  * screen with no loading message or loading marker, then recovers to the graph
  * and the node list when the poll answers.
  *
- * The page passed its title to the panel as a plain string, and `Card` renders
- * its own `<h2>` for a title that is not already a heading, so the screen's only
- * heading was a second-level one. The parameterised case below walks the three
- * states the screen has before a snapshot is on it and asserts each starts the
- * heading order at a single h1 whose words name the page's one region.
+ * The page renders exactly one level-1 heading and it is the page title: the
+ * panel renders that heading rather than a level-2 heading of its own, so the
+ * page's heading order starts at level 1. The parameterised case below walks
+ * the three states the screen has before a snapshot is on it and asserts each
+ * starts the heading order at a single h1 whose words name the page's one
+ * region.
  *
  * Selecting a node — through the node list's keyboard activation or a pointer
  * click on its row — opens the node-detail panel for that node (AAP 0.10.2 row
@@ -120,6 +121,110 @@ const SNAPSHOT: TopologySnapshot = {
   generated_at: '2026-05-04T10:15:00.000Z',
   stale: false,
 };
+
+/** A second host reachable from `sim-host-a`, and the host it in turn reaches. */
+const FILTER_HOST_B_NODE: TopologyNode = {
+  id: 'host-b',
+  kind: 'host',
+  label: 'sim-host-b',
+  status: 'up',
+  ports: [8080, 5432],
+  stale: false,
+};
+
+const FILTER_HOST_C_NODE: TopologyNode = {
+  id: 'host-c',
+  kind: 'host',
+  label: 'sim-host-c',
+  status: 'up',
+  ports: [22],
+  stale: false,
+};
+
+/** The two inter-host connections the filter cases narrow. */
+const HOST_A_TO_B_LINK: TopologyLink = {
+  source: HOST_NODE.id,
+  target: FILTER_HOST_B_NODE.id,
+  ports: [5432],
+  established_count: 1,
+};
+
+const HOST_B_TO_C_LINK: TopologyLink = {
+  source: FILTER_HOST_B_NODE.id,
+  target: FILTER_HOST_C_NODE.id,
+  ports: [22],
+  established_count: 1,
+};
+
+/**
+ * A four-node snapshot — three hosts in a chain and the external leaf
+ * `sim-host-a` reaches — so a host filter narrows it the way a real snapshot
+ * narrows: `sim-host-a` keeps itself, `sim-host-b` and the external leaf, and
+ * drops `sim-host-c` with the edge that touches it.
+ */
+const FILTER_SNAPSHOT: TopologySnapshot = {
+  nodes: [HOST_NODE, FILTER_HOST_B_NODE, FILTER_HOST_C_NODE, EXTERNAL_NODE],
+  links: [HOST_A_TO_B_LINK, HOST_B_TO_C_LINK, LINK],
+  generated_at: SNAPSHOT.generated_at,
+  stale: false,
+};
+
+/** The footer summary of {@link FILTER_SNAPSHOT} with no filter applied. */
+const UNFILTERED_FOOTER =
+  '3 hosts · 1 external endpoint · 2 inter-host connections · 3 connections in total';
+
+/** The footer summary once the host filter has narrowed it to `sim-host-a`. */
+const HOST_FILTERED_FOOTER =
+  '2 hosts · 1 external endpoint · 1 inter-host connection · 2 connections shown';
+
+/** The status sentence the same host filter puts under the toolbar. */
+const HOST_FILTERED_STATUS = 'Showing 3 of 4 nodes and 2 of 3 connections.';
+
+/** The graph's accessible name for the same filtered view. */
+const HOST_FILTERED_GRAPH_LABEL = 'Topology graph: 2 hosts, 1 external endpoint, 2 connections';
+
+/** The labels of the toolbar's host and port filter fields. */
+const HOST_FILTER_LABEL = 'Host';
+const PORT_FILTER_LABEL = 'Port';
+
+/** The graph's accessible name for the whole {@link SNAPSHOT}. */
+const FULL_GRAPH_LABEL = 'Topology graph: 1 host, 1 external endpoint, 1 connection';
+
+/** The field message a port entry with a leading zero earns (AAP 0.14.1). */
+const LEADING_ZERO_MESSAGE = 'Enter the port without leading zeros, for example 8080.';
+
+/** The field message a non-integer or out-of-range port entry earns. */
+const RANGE_MESSAGE = 'Enter a port number between 1 and 65535.';
+
+/** One port entry the field must refuse, and the message it states for it. */
+interface InvalidPortEntry {
+  /** The entry's name, interpolated into the case's title. */
+  readonly name: string;
+  /** The text typed into the port field. */
+  readonly text: string;
+  /** The message the field must state for that text. */
+  readonly error: string;
+}
+
+/**
+ * The port texts the field refuses without applying a filter: digits with a
+ * leading zero are not a canonical port literal, `99999` is above the range and
+ * a bare `0` is below it (AAP 0.7.5, 0.14.1).
+ */
+const INVALID_PORT_ENTRIES: readonly InvalidPortEntry[] = [
+  { name: 'leading zeros', text: '000001', error: LEADING_ZERO_MESSAGE },
+  { name: 'above the port range', text: '99999', error: RANGE_MESSAGE },
+  { name: 'zero', text: '0', error: RANGE_MESSAGE },
+];
+
+/** The port text that matches {@link HOST_NODE}'s one listening port. */
+const MATCHING_PORT = '8080';
+
+/** The status sentence, graph label and footer summary once {@link MATCHING_PORT} filters {@link SNAPSHOT}. */
+const PORT_FILTERED_STATUS = 'Showing 1 of 2 nodes and 0 of 1 connections.';
+const PORT_FILTERED_GRAPH_LABEL = 'Topology graph: 1 host, 0 external endpoints, 0 connections';
+const PORT_FILTERED_FOOTER =
+  '1 host · 0 external endpoints · 0 inter-host connections · 0 connections shown';
 
 /** The path pattern the detail panel's host-summary read answers on (AAP 0.7.3). */
 const HOST_DETAIL_PATH = '/api/v1/hosts/:id';
@@ -491,6 +596,88 @@ describe('TopologyPage: a failed read stays on screen while its poll is in fligh
 });
 
 /* ============================================================================
+ * The footer reports the counts the status line and the graph label report
+ * ========================================================================== */
+
+describe('TopologyPage: the footer reports the counts of the shown nodes', () => {
+  it('counts the filtered view in the footer once a host filter is applied', async () => {
+    mountPage(() => ({ body: FILTER_SNAPSHOT }));
+    await waitForNodeList();
+
+    // With no filter the shown arrays are the snapshot, so the footer states the
+    // snapshot's totals "in total" and no narrowed-view status sentence appears
+    // (AAP 0.7.5).
+    expect(screen.getByText(UNFILTERED_FOOTER)).toBeInTheDocument();
+    expect(screen.queryByRole('status')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText(HOST_FILTER_LABEL), {
+      target: { value: HOST_NODE.id },
+    });
+
+    // With the host filter applied, the status line, the graph's accessible
+    // name and the footer all count the same shown nodes and connections, the
+    // footer names its connection count as the shown one, and the node list
+    // holds the same three rows (AAP 0.7.5).
+    expect(screen.getByRole('status')).toHaveTextContent(HOST_FILTERED_STATUS);
+    expect(screen.getByRole('img')).toHaveAttribute('aria-label', HOST_FILTERED_GRAPH_LABEL);
+    expect(screen.getByText(HOST_FILTERED_FOOTER)).toBeInTheDocument();
+    expect(screen.queryByText(/in total/)).toBeNull();
+    expect(within(nodeListTable()).getAllByRole('row')).toHaveLength(4);
+  });
+});
+
+/* ============================================================================
+ * The port filter validates its text before it filters
+ * ========================================================================== */
+
+describe('TopologyPage: the port filter refuses text that is not a canonical port', () => {
+  it.each(INVALID_PORT_ENTRIES)(
+    'refuses $name ($text) with a message and applies no filter',
+    async ({ text, error }) => {
+      mountPage(() => ({ body: SNAPSHOT }));
+      await waitForNodeList();
+
+      fireEvent.change(screen.getByLabelText(PORT_FILTER_LABEL), { target: { value: text } });
+
+      // The field states the message on its live region and marks the input
+      // invalid, so the refusal is visible instead of a silent coercion (AAP
+      // 0.14.1, 0.7.5).
+      expect(screen.getByRole('alert')).toHaveTextContent(error);
+      expect(screen.getByLabelText(PORT_FILTER_LABEL)).toHaveAttribute('aria-invalid', 'true');
+
+      // No filter is applied: no "Showing" sentence appears, the whole snapshot
+      // stays on the graph and in the node list, and the empty-filter state is
+      // never reached.
+      expect(screen.queryByRole('status')).toBeNull();
+      expect(screen.getByRole('img')).toHaveAttribute('aria-label', FULL_GRAPH_LABEL);
+      expect(within(nodeListTable()).getAllByRole('row')).toHaveLength(3);
+      expect(screen.queryByText(/No nodes match the active filters/)).toBeNull();
+    },
+  );
+
+  it('applies a canonical port and narrows the graph, the list and both counts', async () => {
+    mountPage(() => ({ body: SNAPSHOT }));
+    await waitForNodeList();
+
+    fireEvent.change(screen.getByLabelText(PORT_FILTER_LABEL), {
+      target: { value: MATCHING_PORT },
+    });
+
+    // The port is accepted with no message and no invalid state, and it narrows
+    // the graph, the node list, the status sentence and the footer together
+    // (AAP 0.7.5).
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByLabelText(PORT_FILTER_LABEL)).not.toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('status')).toHaveTextContent(PORT_FILTERED_STATUS);
+    expect(screen.getByRole('img')).toHaveAttribute('aria-label', PORT_FILTERED_GRAPH_LABEL);
+    expect(screen.getByText(PORT_FILTERED_FOOTER)).toBeInTheDocument();
+    expect(within(nodeListTable()).getAllByRole('row')).toHaveLength(2);
+    expect(nodeListTable()).toHaveTextContent(HOST_NODE.label);
+    expect(nodeListTable()).not.toHaveTextContent(EXTERNAL_NODE.label);
+  });
+});
+
+/* ============================================================================
  * The heading order starts at h1 in every state
  * ========================================================================== */
 
@@ -559,9 +746,9 @@ describe('TopologyPage: the heading order starts at h1 in every state', () => {
   it.each(SCREEN_STATES)('states the page title as its single h1 ($name)', async (state) => {
     await state.stage();
 
-    // One level-1 heading, and it is the page title: the card's own `<h2>` is
-    // gone, so the screen no longer starts at level 2 with no level-1 heading
-    // above it (AAP 0.6.5, 0.7.5).
+    // The page renders exactly one level-1 heading and it is the page title:
+    // the card renders that heading rather than a level-2 heading of its own
+    // (AAP 0.6.5, 0.7.5).
     const levelOne = screen.getAllByRole('heading', { level: 1 });
     expect(levelOne).toHaveLength(1);
     expect(levelOne[0]?.textContent).toBe(PAGE_TITLE);

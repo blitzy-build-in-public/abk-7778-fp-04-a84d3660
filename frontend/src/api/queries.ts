@@ -79,6 +79,7 @@ import type {
   HostDetailResponse,
   HostStatus,
   HostSummary,
+  HostSummaryList,
   HostUpdateRequest,
   ImagePullFrame,
   Incident,
@@ -117,6 +118,18 @@ import type {
 export interface HostFilters {
   label?: string;
   status?: HostStatus;
+}
+
+/**
+ * Parameters of `useHostSummaries` (`GET /api/v1/hosts/summary`): the fleet
+ * list's own filters plus the window the per-host CPU trend covers. `from`
+ * takes a relative look-back (`-1h`) or an ISO-8601 timestamp and `to` an
+ * ISO-8601 timestamp; the server picks the resolution from that window
+ * (plan 0.4.4), so no step or bucket parameter exists to send.
+ */
+export interface HostSummaryParams extends HostFilters {
+  from?: string;
+  to?: string;
 }
 
 /**
@@ -284,6 +297,10 @@ export interface DeploymentTargetResponse {
  */
 export const queryKeys = {
   hosts: (filters?: HostFilters) => ['hosts', filters ?? null] as const,
+  // The fleet overview's aggregate read. It stays under the `['hosts']` prefix
+  // so a `host.status` or `host.metric_summary` envelope and every host
+  // mutation reach it with the fleet list.
+  hostSummaries: (params?: HostSummaryParams) => ['hosts', 'summary', params ?? null] as const,
   host: (hostId: string) => ['host', hostId] as const,
   hostMetrics: (hostId: string, family: MetricFamily, rangeKey: string) =>
     ['host', hostId, 'metrics', family, rangeKey] as const,
@@ -471,20 +488,48 @@ export function useHosts(
 }
 
 /**
+ * The fleet overview's one aggregate read (`GET /api/v1/hosts/summary`): the
+ * fleet rows with each host's newest cpu, memory and disk sample and its CPU
+ * trend, answered by four fleet-wide store reads whatever the size of the
+ * fleet.
+ *
+ * The 15 s interval is the fleet fallback poll of plan 0.4.5: push on topic
+ * `fleet` is the primary update path and `useStream` invalidates `['hosts']`,
+ * which reaches this key, so the poll only covers a dropped stream. `from` is
+ * the trend window and nothing else: the server chooses the resolution from it
+ * (plan 0.4.4), so this hook can never ask for a step or a bucket.
+ */
+export function useHostSummaries(
+  params?: HostSummaryParams,
+  options?: QueryOptions,
+): UseQueryResult<HostSummaryList, ApiRequestError> {
+  return useQuery<HostSummaryList, ApiRequestError>({
+    queryKey: queryKeys.hostSummaries(params),
+    queryFn: ({ signal }) =>
+      request<HostSummaryList>(
+        `/hosts/summary${toQueryString({
+          label: params?.label,
+          status: params?.status,
+          from: params?.from,
+          to: params?.to,
+        })}`,
+        { signal },
+      ),
+    enabled: options?.enabled !== false,
+    refetchInterval: FLEET_FALLBACK_POLL_MS,
+  });
+}
+
+/**
  * The one definition of the host detail read (`GET /api/v1/hosts/{id}`): key,
- * path encoding, fetcher and cadence in a single place, so `useHost` and the
- * fleet overview's bounded top-consumer fan-out — which spreads these options
- * into `useQueries`, because it needs up to `CONSUMER_HOST_LIMIT` hosts in one
- * hook call — observe the same `['host', id]` cache entry and cannot drift
+ * path encoding, fetcher and cadence in a single place, so `useHost` and any
+ * other observer of `['host', id]` read the same cache entry and cannot drift
  * apart (plan 0.7.1).
  *
  * The 15 s interval is the host-detail poll of plan 0.4.5: the read is polled,
  * and refreshed early when an `action.result` envelope on `host:<id>`
- * invalidates this same `['host', id]` entry. The fan-out reads the same cache
- * key `useHost` polls: one key has one cadence, where a second observer at a
- * chart interval would double-poll the entry. 15 s is tighter than the
- * one-report-interval staleness bound of N5 either way, so the consumer charts
- * stay within it.
+ * invalidates this same `['host', id]` entry. 15 s is tighter than the
+ * one-report-interval staleness bound of N5, so the host screen stays within it.
  */
 export function hostDetailQueryOptions(hostId: string) {
   return {
@@ -499,8 +544,7 @@ export function hostDetailQueryOptions(hostId: string) {
  * One host's detail summary (`GET /api/v1/hosts/{id}`): the host row, its
  * counts and its newest sample per metric family. A 15 s poll, refreshed early
  * when an `action.result` envelope on `host:<id>` invalidates `['host', id]`
- * (plan 0.4.5 pushes no host row); the read itself is `hostDetailQueryOptions`,
- * which the fleet overview's consumer fan-out shares.
+ * (plan 0.4.5 pushes no host row); the read itself is `hostDetailQueryOptions`.
  */
 export function useHost(
   hostId: string,
@@ -614,11 +658,9 @@ export function mergeMetricWindows(
 /**
  * The one definition of a host's chart-series read
  * (`GET /api/v1/hosts/{id}/metrics`): key, path encoding, fetcher and cadence
- * in a single place, so `useHostMetrics` and the fleet overview's bounded trend
- * fan-out — which spreads these options into `useQueries`, because it needs up
- * to `CONSUMER_HOST_LIMIT` hosts' sparklines in one hook call — observe the
- * same `['host', id, 'metrics', family, rangeKey]` cache entry and cannot drift
- * apart (plan 0.7.3).
+ * in a single place, so every observer of
+ * `['host', id, 'metrics', family, rangeKey]` reads the same cache entry and
+ * cannot drift apart (plan 0.7.3).
  *
  * Only `family`, `from` and `to` reach the wire: the server picks the
  * resolution from the window (raw <= 6h, 5m <= 30d, 1h beyond, plan 0.4.4), so
@@ -703,9 +745,9 @@ export function hostMetricsQueryOptions(
 
 /**
  * Chart series for one host and metric family (`GET /api/v1/hosts/{id}/metrics`),
- * spread from `hostMetricsQueryOptions` — the one definition of that read, which
- * the fleet overview's trend fan-out shares — so the key, path encoding, wire
- * parameters and the 30 s poll are shared rather than copied.
+ * spread from `hostMetricsQueryOptions` — the one definition of that read — so
+ * the key, path encoding, wire parameters and the 30 s poll are shared rather
+ * than copied.
  *
  * The poll is incremental (`incrementalPolls`): every host-detail chart surface
  * through this hook reads a raw window at most of 6 h, so the 30 s poll re-reads

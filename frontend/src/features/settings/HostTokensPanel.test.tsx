@@ -23,7 +23,14 @@
  * hand-written double in `test/render.tsx` (plan 0.5.4 pins no mocking library),
  * renders inside a fresh query cache, and resets the auth and stream stores
  * around it, so no token, timer, cache entry or route outlives its case.
+ *
+ * The reveal belongs to `SettingsPage`, which holds the one value this panel
+ * and the enrolment panel share (finding stale-agent-token-reveal), so each case
+ * renders the panel under a harness that supplies the same props the page does
+ * and records what the panel publishes, dismisses and retires.
  */
+import { useState } from 'react';
+import type { ReactElement } from 'react';
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -32,6 +39,7 @@ import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
 import { createFetchStub, renderWithProviders } from '../../test/render';
 import type { FetchStub, FetchStubHandlers } from '../../test/render';
+import type { RevealedAgentToken } from './AgentTokenReveal';
 import { HostTokensPanel } from './HostTokensPanel';
 
 /* ============================================================================
@@ -165,6 +173,53 @@ function rowFor(name: string): HTMLElement {
   return row;
 }
 
+/** Region width reported to a narrow-tier case (a 375 px viewport gives the card 279 px). */
+const NARROW_REGION_WIDTH = 320;
+
+/** The ResizeObserver the harness installed before this module loaded. */
+const harnessResizeObserver = globalThis.ResizeObserver;
+
+/**
+ * Replaces the harness observer with one that reports a fixed content width, so
+ * a case can render the panel at the narrow tier. Restored in `afterEach`.
+ */
+function installFixedWidthObserver(width: number): void {
+  class FixedWidthResizeObserver implements ResizeObserver {
+    private readonly callback: ResizeObserverCallback;
+
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
+    }
+
+    observe(target: Element): void {
+      const entry = {
+        target,
+        contentRect: {
+          width,
+          height: 512,
+          top: 0,
+          left: 0,
+          bottom: 512,
+          right: width,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        },
+      } as unknown as ResizeObserverEntry;
+      this.callback([entry], this);
+    }
+
+    unobserve(): void {
+      // The hook observes one element for its whole life; nothing to release.
+    }
+
+    disconnect(): void {
+      // Nothing is held between calls; the stub delivers one measurement only.
+    }
+  }
+  globalThis.ResizeObserver = FixedWidthResizeObserver;
+}
+
 beforeEach(() => {
   resetAuthForTests();
   resetStreamForTests();
@@ -173,8 +228,82 @@ beforeEach(() => {
 afterEach(() => {
   resetAuthForTests();
   resetStreamForTests();
+  globalThis.ResizeObserver = harnessResizeObserver;
   vi.unstubAllGlobals();
 });
+
+/* ============================================================================
+ * Harness — the reveal `SettingsPage` owns
+ * ========================================================================== */
+
+/**
+ * What the panel tells the page that owns the reveal: the token it published,
+ * the dismissal it passed on and the hosts it removed.
+ */
+interface RevealLog {
+  /** The reveals the panel published, oldest first. */
+  readonly published: RevealedAgentToken[];
+  /** The reveal each dismissal ended, oldest first. */
+  readonly dismissed: RevealedAgentToken[];
+  /** The host ids the panel reported as removed. */
+  readonly removed: string[];
+}
+
+/** A fresh log per case: nothing is shared between tests. */
+function revealLog(): RevealLog {
+  return { published: [], dismissed: [], removed: [] };
+}
+
+/** Props of {@link TokenPanelHarness}: the log the stand-in page records into. */
+interface TokenPanelHarnessProps {
+  /** Collects what the panel publishes, dismisses and removes. */
+  log: RevealLog;
+  /** The reveal the page was already showing when the panel mounted. */
+  initial?: RevealedAgentToken | null;
+}
+
+/**
+ * A stateful stand-in for `SettingsPage`: it holds the reveal the panel
+ * publishes, hands it back as the page does — one slot, replaced by the next
+ * publication, cleared by Dismiss and ended for a removed host — and records
+ * what the panel reported so a case can assert the contract the panel holds to.
+ */
+function TokenPanelHarness({ log, initial = null }: TokenPanelHarnessProps): ReactElement {
+  const [reveal, setReveal] = useState<RevealedAgentToken | null>(initial);
+  return (
+    <HostTokensPanel
+      // The page hands each panel the reveal only when that panel produced it.
+      reveal={reveal !== null && reveal.source === 'rotation' ? reveal : null}
+      onReveal={(next) => {
+        log.published.push(next);
+        setReveal(next);
+      }}
+      onDismissReveal={() => {
+        if (reveal !== null) {
+          log.dismissed.push(reveal);
+        }
+        setReveal(null);
+      }}
+      onHostRemoved={(hostId) => {
+        log.removed.push(hostId);
+        setReveal((current) =>
+          current !== null && current.hostId === hostId ? null : current,
+        );
+      }}
+    />
+  );
+}
+
+/** Renders the panel inside its reveal owner and returns that owner's log. */
+function renderTokensPanel(
+  options: { initial?: RevealedAgentToken | null } = {},
+): { log: RevealLog } & ReturnType<typeof renderWithProviders> {
+  const log = revealLog();
+  const view = renderWithProviders(
+    <TokenPanelHarness log={log} initial={options.initial ?? null} />,
+  );
+  return { ...view, log };
+}
 
 /* ============================================================================
  * Token metadata columns
@@ -184,7 +313,7 @@ describe('HostTokensPanel — the token metadata columns', () => {
   it('renders each host\u2019s last four, created and revoked values and the stated placeholders', async () => {
     installFleet(HOSTS);
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     const liveRow = rowFor('sim-host-a');
@@ -209,7 +338,7 @@ describe('HostTokensPanel — the token metadata columns', () => {
   it('offers rotate on every row and enable only while the host stands disabled', async () => {
     installFleet(HOSTS);
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     expect(screen.getByRole('button', { name: 'Rotate the agent token for sim-host-a' })).toBeInTheDocument();
@@ -229,7 +358,7 @@ describe('HostTokensPanel — disabling and enabling a host', () => {
   it('confirms first, sends {disabled: true} once, toasts the outcome and shows the refetched status', async () => {
     const fleet = installFleet(HOSTS);
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     fireEvent.click(screen.getByRole('button', { name: 'Disable the host sim-host-a' }));
@@ -266,7 +395,7 @@ describe('HostTokensPanel — disabling and enabling a host', () => {
   it('sends nothing when the confirmation is cancelled', async () => {
     const fleet = installFleet(HOSTS);
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     fireEvent.click(screen.getByRole('button', { name: 'Disable the host sim-host-a' }));
@@ -283,7 +412,7 @@ describe('HostTokensPanel — disabling and enabling a host', () => {
   it('re-enables a disabled host with {disabled: false} through its own confirmation', async () => {
     const fleet = installFleet(HOSTS);
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-b');
 
     fireEvent.click(screen.getByRole('button', { name: 'Enable the host sim-host-b' }));
@@ -312,7 +441,7 @@ describe('HostTokensPanel — disabling and enabling a host', () => {
       }),
     });
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     fireEvent.click(screen.getByRole('button', { name: 'Disable the host sim-host-a' }));
@@ -333,7 +462,7 @@ describe('HostTokensPanel — disabling and enabling a host', () => {
       }),
     });
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     fireEvent.click(screen.getByRole('button', { name: 'Disable the host sim-host-a' }));
@@ -360,7 +489,7 @@ describe('HostTokensPanel — disabling and enabling a host', () => {
       },
     });
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     fireEvent.click(screen.getByRole('button', { name: 'Disable the host sim-host-a' }));
@@ -400,7 +529,7 @@ describe('HostTokensPanel — token rotation', () => {
   it('rotates through its own confirmation and reveals the new token once, outside the toast', async () => {
     const fleet = installFleet(HOSTS);
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     fireEvent.click(screen.getByRole('button', { name: 'Rotate the agent token for sim-host-a' }));
@@ -431,6 +560,49 @@ describe('HostTokensPanel — token rotation', () => {
     const reveal = screen.getByRole('region', { name: 'New agent token' });
     fireEvent.click(within(reveal).getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByText(ROTATED_TOKEN)).not.toBeInTheDocument();
+  });
+
+  it('publishes the rotated token to the page-level reveal, so it replaces any token on screen', async () => {
+    installFleet(HOSTS);
+
+    // The page was showing the token the enrolment panel obtained for the same
+    // host: the rotation supersedes it.
+    const { log } = renderTokensPanel({
+      initial: {
+        hostId: HOST_A.id,
+        hostName: HOST_A.name,
+        token: ['enrolment', 'agent', 'token', 'value'].join('-'),
+        source: 'enrolment',
+      },
+    });
+    await screen.findByText('sim-host-a');
+
+    // An enrolment reveal is the enrolment panel's to render, not this one's.
+    expect(screen.queryByRole('region', { name: 'New agent token' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Rotate the agent token for sim-host-a' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Rotate token' }));
+
+    await screen.findByText(ROTATED_TOKEN);
+
+    // The panel keeps no copy of the token: it hands the issued credential to
+    // the Settings page, named as a rotation so the reveal carries the rotation
+    // install sentence, and exactly one reveal region is on screen.
+    expect(log.published).toEqual([
+      {
+        hostId: HOST_A.id,
+        hostName: HOST_A.name,
+        token: ROTATED_TOKEN,
+        source: 'rotation',
+      },
+    ]);
+    expect(screen.getAllByRole('region', { name: 'New agent token' })).toHaveLength(1);
+    const reveal = screen.getByRole('region', { name: 'New agent token' });
+    expect(reveal.textContent ?? '').toContain('/etc/fleetview/agent.token');
+    expect(reveal.textContent ?? '').toContain('before the next request it makes.');
+    // The superseded enrolment token is gone from the screen.
+    expect(screen.queryByText(/enrolment-agent-token-value/)).not.toBeInTheDocument();
   });
 });
 
@@ -466,7 +638,7 @@ describe('HostTokensPanel — removing a host', () => {
   it('confirms first, sends DELETE once, toasts the removal and drops the row on refetch', async () => {
     const { stub } = installRemovableFleet();
 
-    renderWithProviders(<HostTokensPanel />);
+    const { log } = renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     fireEvent.click(screen.getByRole('button', { name: 'Remove the host sim-host-a' }));
@@ -487,6 +659,9 @@ describe('HostTokensPanel — removing a host', () => {
     expect(call?.body).toBeNull();
 
     await screen.findByText('Host removed: sim-host-a');
+    // The page is told the host is gone, so any reveal presenting its token
+    // ends with the delete rather than when the fleet list refetch lands.
+    expect(log.removed).toEqual([HOST_A.id]);
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
@@ -497,10 +672,50 @@ describe('HostTokensPanel — removing a host', () => {
     expect(screen.getByText('sim-host-b')).toBeInTheDocument();
   });
 
+  it('ends the reveal for the host it removed and leaves a reveal for another host alone', async () => {
+    const { stub } = installRemovableFleet({
+      'POST /api/v1/hosts/:id/token': () => ({ body: { agent_token: ROTATED_TOKEN } }),
+    });
+
+    const { log } = renderTokensPanel();
+    await screen.findByText('sim-host-a');
+
+    // sim-host-b's rotated token is the reveal on screen while sim-host-a is
+    // removed.
+    fireEvent.click(screen.getByRole('button', { name: 'Rotate the agent token for sim-host-b' }));
+    const rotateDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(rotateDialog).getByRole('button', { name: 'Rotate token' }));
+    await screen.findByText(ROTATED_TOKEN);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove the host sim-host-a' }));
+    const removeDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(removeDialog).getByRole('button', { name: 'Remove host' }));
+    await waitFor(() => {
+      expect(stub.callsFor('DELETE', '/api/v1/hosts/:id')).toHaveLength(1);
+    });
+
+    // Removing another host says nothing about the credential being installed:
+    // sim-host-b's reveal stays on screen.
+    expect(log.removed).toEqual([HOST_A.id]);
+    expect(screen.getByRole('region', { name: 'New agent token' })).toHaveTextContent(
+      'New agent token for sim-host-b',
+    );
+    expect(screen.getByText(ROTATED_TOKEN)).toBeInTheDocument();
+
+    // Removing the host whose token is revealed ends the reveal with it.
+    fireEvent.click(screen.getByRole('button', { name: 'Remove the host sim-host-b' }));
+    const secondDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(secondDialog).getByRole('button', { name: 'Remove host' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: 'New agent token' })).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText(ROTATED_TOKEN)).not.toBeInTheDocument();
+  });
+
   it('sends nothing when the removal confirmation is cancelled', async () => {
     const { stub } = installRemovableFleet();
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     fireEvent.click(screen.getByRole('button', { name: 'Remove the host sim-host-a' }));
@@ -522,7 +737,7 @@ describe('HostTokensPanel — removing a host', () => {
       }),
     });
 
-    renderWithProviders(<HostTokensPanel />);
+    renderTokensPanel();
     await screen.findByText('sim-host-a');
 
     fireEvent.click(screen.getByRole('button', { name: 'Remove the host sim-host-a' }));
@@ -535,5 +750,91 @@ describe('HostTokensPanel — removing a host', () => {
     });
     expect(screen.getByText('sim-host-a')).toBeInTheDocument();
     expect(stub.callsFor('DELETE', '/api/v1/hosts/:id')).toHaveLength(1);
+  });
+});
+
+/* ============================================================================
+ * Narrow tier
+ * ========================================================================== */
+
+describe('HostTokensPanel — the narrow tier', () => {
+  it('stacks one host per row and keeps Rotate token and Remove host in the record', async () => {
+    installFixedWidthObserver(NARROW_REGION_WIDTH);
+    installFleet(HOSTS);
+
+    renderTokensPanel();
+    await screen.findByText('sim-host-a');
+
+    // One column, named for the row type rather than for one field.
+    expect(screen.getAllByRole('columnheader').map((header) => header.textContent)).toEqual([
+      'Host and token',
+    ]);
+
+    const row = rowFor('sim-host-a');
+    expect(Array.from(row.querySelectorAll('dt')).map((term) => term.textContent)).toEqual([
+      'Host',
+      'Status',
+      'Agent version',
+      'Token last four',
+      'Token created',
+      'Token revoked',
+      'Actions',
+    ]);
+    expect(within(row).getByText('3-J8')).toBeInTheDocument();
+    expect(within(row).getByText('not revoked')).toBeInTheDocument();
+    expect(
+      within(row).getByRole('button', { name: 'Rotate the agent token for sim-host-a' }),
+    ).toBeInTheDocument();
+    expect(
+      within(row).getByRole('button', { name: 'Disable the host sim-host-a' }),
+    ).toBeInTheDocument();
+    expect(within(row).getByRole('button', { name: 'Remove the host sim-host-a' })).toBeInTheDocument();
+
+    // A disabled host still offers Enable host inside its own record.
+    const disabledRow = rowFor('sim-host-b');
+    expect(
+      within(disabledRow).getByRole('button', { name: 'Enable the host sim-host-b' }),
+    ).toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * Retirement of a reveal the panel renders
+ * ========================================================================== */
+
+describe('HostTokensPanel — the reveal it renders', () => {
+  it('retires a reveal whose host is absent from the settled fleet list', async () => {
+    installFleet(HOSTS);
+
+    renderTokensPanel({
+      initial: {
+        hostId: '01MBGONE00000000000000000000',
+        hostName: 'gone-host',
+        token: ROTATED_TOKEN,
+        source: 'rotation',
+      },
+    });
+
+    await screen.findByText('sim-host-a');
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: 'New agent token' })).not.toBeInTheDocument();
+    });
+  });
+
+  it('keeps a reveal whose host is still in the fleet', async () => {
+    installFleet(HOSTS);
+
+    renderTokensPanel({
+      initial: {
+        hostId: HOST_A.id,
+        hostName: HOST_A.name,
+        token: ROTATED_TOKEN,
+        source: 'rotation',
+      },
+    });
+
+    await screen.findByText('sim-host-a');
+    const reveal = await screen.findByRole('region', { name: 'New agent token' });
+    expect(reveal.textContent ?? '').toContain('New agent token for sim-host-a');
   });
 });

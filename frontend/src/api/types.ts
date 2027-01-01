@@ -376,6 +376,40 @@ export interface HostDetailResponse {
 }
 
 /**
+ * The newest samples and the CPU trend `GET /api/v1/hosts/summary` reports for
+ * one host. `cpu_percent` is the newest raw `100 - usage_idle` over the last ten
+ * minutes (the derivation `HostLatestMetrics` applies), `mem_percent` the newest
+ * `used_percent`, `disk_percent` the fullest filesystem's newest
+ * `used_percent`, and `collected_at` the newest of those sample times.
+ * `cpu_trend` is the whole-host CPU utilisation `100 - usage_idle` over the
+ * window the request asked for, ordered by time. A host with no sample carries
+ * nulls and an empty trend rather than zeros.
+ */
+export interface HostSummaryMetrics {
+  collected_at: string | null;
+  cpu_percent: number | null;
+  mem_percent: number | null;
+  disk_percent: number | null;
+  cpu_trend: SeriesPoint[];
+}
+
+/** One row of `GET /api/v1/hosts/summary`: the host and the metric summary beside it. */
+export interface HostSummaryRow {
+  host: HostSummary;
+  metrics: HostSummaryMetrics;
+}
+
+/**
+ * Response of `GET /api/v1/hosts/summary`. `hosts` are the rows the label and
+ * status filters matched, in the fleet list's order; `total` is the size of the
+ * fleet before those filters, so a screen states both numbers from one response.
+ */
+export interface HostSummaryList {
+  total: number;
+  hosts: HostSummaryRow[];
+}
+
+/**
  * Response of `POST /api/v1/hosts`. `agent_token` is returned exactly once and
  * is never re-readable (plan 0.4.2), so the Settings screen shows it once and
  * keeps it out of the query cache.

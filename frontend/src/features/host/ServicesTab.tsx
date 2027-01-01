@@ -1111,6 +1111,8 @@ export function ServicesTab(): ReactElement {
                 selectedService === null ? null : String(selectedService.service.id)
               }
               caption={caption}
+              /* The card heading names the base table; the selected suffix adds information. */
+              showCaption={selectedService !== null}
             />
             {hasNoSystemd ? <p style={styles.notice}>{NO_SYSTEMD_NOTICE}</p> : null}
           </div>

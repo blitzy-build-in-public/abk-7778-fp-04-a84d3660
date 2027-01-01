@@ -9,7 +9,11 @@ take and answer the ``LogSource*`` and ``ServiceCheck*`` models below — the tw
 write endpoints answer :class:`LogSourceResponse` and
 :class:`ServiceCheckResponse`, plan 0.7.3's ``{source}`` and ``{check}`` wrappers
 the dashboard client reads, while the list endpoints answer a plain list of
-:class:`LogSourceRead` or :class:`ServiceCheckRead`.
+:class:`LogSourceRead` or :class:`ServiceCheckRead`. ``GET /hosts/summary``
+answers :class:`HostSummaryList` — one :class:`HostSummaryRow` per host, each
+carrying the :class:`HostSummaryMetrics` the fleet overview's consumer bars and
+row sparklines draw, so the screen reads its fleet-wide numbers in one request
+instead of a fan-out per host.
 
 ``agent_token`` is the one field in this package that carries a secret, and it
 exists on :class:`HostCreated` and :class:`AgentTokenResponse` alone: the token
@@ -58,6 +62,7 @@ from typing import Annotated, Any, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.common import ULID, AppError, UtcDatetime
+from app.schemas.metrics import SeriesPoint
 
 __all__ = [
     "AgentTokenResponse",
@@ -71,6 +76,9 @@ __all__ = [
     "HostRead",
     "HostResponse",
     "HostStatus",
+    "HostSummaryList",
+    "HostSummaryMetrics",
+    "HostSummaryRow",
     "HostUpdate",
     "LogSourceCreate",
     "LogSourceRead",
@@ -434,6 +442,64 @@ class HostDetail(BaseModel):
     counts: dict[str, int] = Field(default_factory=dict)
     latest_metrics: HostLatestMetrics = Field(default_factory=HostLatestMetrics)
     config_sync: ConfigSyncStatus | None = None
+
+
+class HostSummaryMetrics(BaseModel):
+    """One host's newest metric samples and CPU trend, as ``GET /hosts/summary`` reports them.
+
+    The fleet overview reads these for every host in one request, so the row's
+    consumer bars and its sparkline come from the same aggregate read rather than
+    from a per-host fan-out. ``cpu_percent`` is the newest raw sample's
+    ``100 - usage_idle`` over the last ten minutes — the derivation
+    :class:`HostLatestMetrics` applies — ``mem_percent`` the newest
+    ``used_percent`` and ``disk_percent`` the fullest filesystem's newest
+    ``used_percent``; ``collected_at`` is the newest sample time any of those
+    three came from. ``cpu_trend`` is the whole-host CPU utilisation
+    ``100 - usage_idle`` over the window the caller asked for, ordered by time.
+
+    A host with no sample in the window carries nulls and an empty trend: it is
+    a host that has reported nothing yet, which the dashboard draws as an absent
+    bar and a ``no data`` sparkline rather than as zero.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    collected_at: UtcDatetime | None = None
+    cpu_percent: float | None = None
+    mem_percent: float | None = None
+    disk_percent: float | None = None
+    cpu_trend: list[SeriesPoint] = Field(default_factory=list)
+
+
+class HostSummaryRow(BaseModel):
+    """One row of ``GET /hosts/summary``: a host and the metric summary beside it.
+
+    ``host`` is the same :class:`HostRead` the fleet list returns, so a summary
+    row and a list row describe one host identically; ``metrics`` is the
+    per-host reduction of the fleet-wide time-series reads the handler issued.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: HostRead
+    metrics: HostSummaryMetrics = Field(default_factory=HostSummaryMetrics)
+
+
+class HostSummaryList(BaseModel):
+    """Body of ``GET /hosts/summary``: the filtered fleet and its unfiltered size.
+
+    ``hosts`` holds one :class:`HostSummaryRow` per host the label and status
+    filters matched, in the fleet list's ``name, id`` order. ``total`` is the
+    number of hosts in the fleet *before* those filters, so the header can state
+    both "3 of 4 hosts" without a second request; it is the same number on every
+    row's response however many rows the filter left, and ``0`` for an empty
+    fleet.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    total: int
+    hosts: list[HostSummaryRow] = Field(default_factory=list)
 
 
 class HostCreated(BaseModel):

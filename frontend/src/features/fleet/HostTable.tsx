@@ -1,13 +1,13 @@
 /**
  * HostTable — the fleet overview's table of hosts (plan 0.6.2, 0.7.1, 0.7.5).
  *
- * One row per `GET /api/v1/hosts` entry: the host's name and labels, the status
- * the backend reports, its CPU trend over the requested window, the age of its
- * last report, its open alert count and its clock skew. The Trend column renders
- * `Sparkline` (plan 0.6.2, "Sparkline in a host row") and exists only when the
- * screen supplies the per-host series through the `trends` prop: a table mounted
- * without it keeps the five columns that need no series. Three rules shape
- * everything below.
+ * One row per host the screen's fleet read returned: the host's name and labels,
+ * the status the backend reports, its CPU trend over the requested window, the
+ * age of its last report, its open alert count and its clock skew. The Trend
+ * column renders `Sparkline` (plan 0.6.2, "Sparkline in a host row") and exists
+ * only when the screen supplies the per-host series through the `trends` prop: a
+ * table mounted without it keeps the five columns that need no series. Three
+ * rules shape everything below.
  *
  * - A host that stopped reporting is named, not inferred from a colour: the
  *   status word is always the backend's `status`, and a host past 1.5 report
@@ -99,7 +99,7 @@ const NO_CLOCK_SKEW = '—';
 /** Header of the trend column; rendered only when the screen supplies `trends`. */
 const TREND_HEADER = 'Trend';
 
-/** Placeholder in the trend column for a host with no series in the fan-out. */
+/** Placeholder in the trend column for a host the `trends` map holds no entry for. */
 const NO_TREND_PLACEHOLDER = '—';
 
 /** Tooltip of the trend placeholder, saying why the cell holds no sparkline. */
@@ -406,11 +406,12 @@ function trendTone(status: HostStatus): SparklineTone {
 /**
  * The Trend column (plan 0.6.2, "Sparkline in a host row"): the host's CPU trend
  * over the window the screen requested, in the row's status tone, or a muted
- * placeholder when the fan-out holds no series for that host — a host beyond the
- * fan-out cap, or one whose read has not landed or failed. Never a `no data`
- * chart in that case: it would claim the host reported nothing, which this
- * column cannot know. `Sparkline` renders `no data` itself once a supplied
- * series holds fewer than two usable samples (plan 0.7.5).
+ * placeholder when `trends` holds no entry for that host — a host the caller's
+ * map does not cover. Never a `no data` chart in that case: it would claim the
+ * host reported nothing, which this column cannot know. `Sparkline` renders
+ * `no data` itself once a supplied series holds fewer than two usable samples
+ * (plan 0.7.5), which is how a host that reported nothing in the window is
+ * shown.
  */
 function trendColumn(trends: ReadonlyMap<string, SeriesPoint[]>): TableColumn<HostSummary> {
   return {
@@ -449,7 +450,7 @@ function trendColumn(trends: ReadonlyMap<string, SeriesPoint[]>): TableColumn<Ho
 
 /** Props of {@link HostTable}. */
 export interface HostTableProps {
-  /** Rows of `GET /api/v1/hosts`, exactly as the fleet query returned them. */
+  /** Hosts in view, as the screen's fleet read returned them. */
   hosts: HostSummary[];
   /** True while the fleet query is fetching; forwarded to `Table` as its loading state. */
   loading?: boolean;
@@ -457,8 +458,8 @@ export interface HostTableProps {
   empty?: ReactNode;
   /**
    * Per-host CPU series of the requested window, keyed by host id, as the fleet
-   * overview's bounded trend fan-out derived them. Omitted, the Trend column is
-   * not rendered at all (plan 0.6.2).
+   * overview's aggregate summary read delivered them. Omitted, the Trend column
+   * is not rendered at all (plan 0.6.2).
    */
   trends?: ReadonlyMap<string, SeriesPoint[]>;
 }

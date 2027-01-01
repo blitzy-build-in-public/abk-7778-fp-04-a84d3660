@@ -74,8 +74,11 @@ import { Field, Select, TextInput } from '../../components/ui/Field';
 import { ConfirmDialog, Modal } from '../../components/ui/Modal';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
+import type { TableColumn } from '../../components/ui/Table';
 import { Toast } from '../../components/ui/Toast';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { StackedLines, StackedRecord, TruncatedText } from './StackedRecord';
+import { MEASURED_REGION_STYLE, useTableDensity } from './useTableDensity';
 
 /* ============================================================================
  * Wording — copy, not design: every visual value is a `theme.ts` token below
@@ -146,6 +149,15 @@ const COLUMN_BRANCH = 'Branch';
 const COLUMN_SERVICE_KIND = 'Service kind';
 const COLUMN_SERVICE_NAME = 'Service';
 const COLUMN_COMPOSE_FILE = 'Compose file';
+
+/**
+ * Headers of the single column each list shows at the narrow tier: the cell
+ * stacks every field of one row as a record, so the header names the row type
+ * instead of one field.
+ */
+const ENTRY_LOG_SOURCE = 'Log source';
+const ENTRY_SERVICE_CHECK = 'Service check';
+const ENTRY_DEPLOYMENT_TARGET = 'Deployment target';
 
 /** Badge wording for a log source's enabled flag. */
 const ENABLED_LABEL = 'enabled';
@@ -369,6 +381,38 @@ const PATH_STYLE: CSSProperties = {
   lineHeight: lineHeight.normal,
   overflowWrap: 'anywhere',
 };
+
+/**
+ * A path bounded to one line at the narrow tiers: the same monospace stack, so
+ * it still reads as one token, truncated with the whole path in the tooltip.
+ */
+const TRUNCATED_PATH_STYLE: CSSProperties = {
+  fontFamily: fonts.mono,
+};
+
+/** A folded-in secondary value: the remote under the repository path, muted x-small. */
+const SECONDARY_TEXT_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  minWidth: 0,
+};
+
+/**
+ * Upper bounds for the medium (region 537 px at 768) deployment-target columns,
+ * composed from the spacing scale (plan 0.6.5). The five headers alone consume
+ * 521 px of the 537 px region, so each content cap sits at or below its
+ * header's own width: Repository path 112 (column held at its 139 px header),
+ * Branch 48 (held at 78), Service 48 (held at 76) and Compose file 88 (held at
+ * 116). The table's minimum is therefore the header row's 521 px and it never
+ * overflows the region, whatever the repository, branch or service is named.
+ */
+const MEDIUM_REPO_CAP = `calc(${space[8]} + ${space[7]})`;
+const MEDIUM_REMOTE_CAP = `calc(${space[8]} + ${space[7]})`;
+const MEDIUM_BRANCH_CAP = space[7];
+const MEDIUM_SERVICE_CAP = space[7];
+const MEDIUM_COMPOSE_CAP = `calc(${space[8]} + ${space[5]})`;
 
 /* ============================================================================
  * Failure mapping and validation helpers
@@ -888,66 +932,101 @@ function LogSourcesSection({ hostId }: SectionProps): ReactElement {
     );
   };
 
-  const columns = [
-    {
-      key: 'name',
-      header: COLUMN_NAME,
-      render: (source: LogSource) => <span style={CELL_STYLE}>{source.name}</span>,
-    },
-    {
-      key: 'path',
-      header: COLUMN_PATH,
-      render: (source: LogSource) => <code style={PATH_STYLE}>{source.path}</code>,
-    },
-    {
-      key: 'allowed_root',
-      header: COLUMN_ALLOWED_ROOT,
-      render: (source: LogSource) => <code style={PATH_STYLE}>{source.allowed_root}</code>,
-    },
-    {
-      key: 'enabled',
-      header: COLUMN_ENABLED,
-      render: (source: LogSource) => (
-        <StatusBadge
-          tone={source.enabled ? 'up' : 'neutral'}
-          label={source.enabled ? ENABLED_LABEL : DISABLED_LABEL}
-        />
-      ),
-    },
-    {
-      key: 'actions',
-      header: COLUMN_ACTIONS,
-      render: (source: LogSource) => {
-        const busy = busySourceId === source.id;
-        return (
-          <div style={ROW_ACTIONS_STYLE}>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabledReason={busy ? "Changing this source's state…" : undefined}
-              aria-label={`${source.enabled ? DISABLE_LABEL : ENABLE_LABEL} the log source ${source.name}`}
-              onClick={() => {
-                toggleEnabled(source);
-              }}
-            >
-              {source.enabled ? DISABLE_LABEL : ENABLE_LABEL}
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabledReason={busy ? "Changing this source's state…" : undefined}
-              aria-label={`${EDIT_PATH_LABEL} of the log source ${source.name}`}
-              onClick={() => {
-                setEditing(source);
-              }}
-            >
-              {EDIT_PATH_LABEL}
-            </Button>
-          </div>
-        );
-      },
-    },
-  ];
+  const { ref, density } = useTableDensity<HTMLDivElement>();
+
+  /** A source's state badge: the label carries the state, the fill carries the tone. */
+  const enabledBadge = (source: LogSource): ReactElement => (
+    <StatusBadge
+      tone={source.enabled ? 'up' : 'neutral'}
+      label={source.enabled ? ENABLED_LABEL : DISABLED_LABEL}
+    />
+  );
+
+  /** A source's row controls: the enable/disable toggle and the path editor, which wrap. */
+  const rowActions = (source: LogSource): ReactElement => {
+    const busy = busySourceId === source.id;
+    return (
+      <div style={ROW_ACTIONS_STYLE}>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabledReason={busy ? "Changing this source's state…" : undefined}
+          aria-label={`${source.enabled ? DISABLE_LABEL : ENABLE_LABEL} the log source ${source.name}`}
+          onClick={() => {
+            toggleEnabled(source);
+          }}
+        >
+          {source.enabled ? DISABLE_LABEL : ENABLE_LABEL}
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabledReason={busy ? "Changing this source's state…" : undefined}
+          aria-label={`${EDIT_PATH_LABEL} of the log source ${source.name}`}
+          onClick={() => {
+            setEditing(source);
+          }}
+        >
+          {EDIT_PATH_LABEL}
+        </Button>
+      </div>
+    );
+  };
+
+  /**
+   * The columns the list shows: all five at the wide and medium tiers, where the
+   * paths wrap inside their column and the table fits the region; one record per
+   * row at the narrow tier.
+   */
+  const columns: TableColumn<LogSource>[] =
+    density === 'narrow'
+      ? [
+          {
+            key: 'record',
+            header: ENTRY_LOG_SOURCE,
+            render: (source) => (
+              <StackedRecord
+                fields={[
+                  { label: COLUMN_NAME, value: <span style={CELL_STYLE}>{source.name}</span> },
+                  { label: COLUMN_PATH, value: <code style={PATH_STYLE}>{source.path}</code> },
+                  {
+                    label: COLUMN_ALLOWED_ROOT,
+                    value: <code style={PATH_STYLE}>{source.allowed_root}</code>,
+                  },
+                  { label: COLUMN_ENABLED, value: enabledBadge(source) },
+                  { label: COLUMN_ACTIONS, value: rowActions(source) },
+                ]}
+              />
+            ),
+          },
+        ]
+      : [
+          {
+            key: 'name',
+            header: COLUMN_NAME,
+            render: (source: LogSource) => <span style={CELL_STYLE}>{source.name}</span>,
+          },
+          {
+            key: 'path',
+            header: COLUMN_PATH,
+            render: (source: LogSource) => <code style={PATH_STYLE}>{source.path}</code>,
+          },
+          {
+            key: 'allowed_root',
+            header: COLUMN_ALLOWED_ROOT,
+            render: (source: LogSource) => <code style={PATH_STYLE}>{source.allowed_root}</code>,
+          },
+          {
+            key: 'enabled',
+            header: COLUMN_ENABLED,
+            render: (source: LogSource) => enabledBadge(source),
+          },
+          {
+            key: 'actions',
+            header: COLUMN_ACTIONS,
+            render: (source: LogSource) => rowActions(source),
+          },
+        ];
 
   return (
     <section style={SECTION_STYLE} aria-label={LOG_SOURCES_HEADING}>
@@ -964,24 +1043,26 @@ function LogSourcesSection({ hostId }: SectionProps): ReactElement {
         </Button>
       </div>
       <p style={MUTED_TEXT_STYLE}>{LOG_SOURCES_NOTE}</p>
-      {sourcesQuery.isError ? (
-        <StateMessage
-          kind="error"
-          message={failureMessage(sourcesQuery.error)}
-          onRetry={() => {
-            void sourcesQuery.refetch();
-          }}
-        />
-      ) : (
-        <Table<LogSource>
-          columns={columns}
-          rows={sourcesQuery.data ?? []}
-          rowKey={(source) => String(source.id)}
-          loading={sourcesQuery.isLoading}
-          empty={NO_LOG_SOURCES_MESSAGE}
-          caption={LOG_SOURCES_CAPTION}
-        />
-      )}
+      <div ref={ref} style={MEASURED_REGION_STYLE}>
+        {sourcesQuery.isError ? (
+          <StateMessage
+            kind="error"
+            message={failureMessage(sourcesQuery.error)}
+            onRetry={() => {
+              void sourcesQuery.refetch();
+            }}
+          />
+        ) : (
+          <Table<LogSource>
+            columns={columns}
+            rows={sourcesQuery.data ?? []}
+            rowKey={(source) => String(source.id)}
+            loading={sourcesQuery.isLoading}
+            empty={NO_LOG_SOURCES_MESSAGE}
+            caption={LOG_SOURCES_CAPTION}
+          />
+        )}
+      </div>
       {adding ? (
         <LogSourceDialog
           hostId={hostId}
@@ -1373,73 +1454,128 @@ function ServiceChecksSection({ hostId }: SectionProps): ReactElement {
     );
   };
 
-  const columns = [
-    {
-      key: 'kind',
-      header: COLUMN_KIND,
-      render: (check: ServiceCheck) => <span style={CELL_STYLE}>{check.kind}</span>,
-    },
-    {
-      key: 'target',
-      header: COLUMN_TARGET,
-      render: (check: ServiceCheck) => <span style={CELL_STYLE}>{check.target}</span>,
-    },
-    {
-      key: 'port',
-      header: COLUMN_PORT,
-      render: (check: ServiceCheck) =>
-        check.port === null ? (
-          <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>
-        ) : (
-          <span style={CELL_STYLE}>{String(check.port)}</span>
-        ),
-    },
-    {
-      key: 'path',
-      header: COLUMN_CHECK_PATH,
-      render: (check: ServiceCheck) =>
-        check.path === null ? (
-          <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>
-        ) : (
-          <code style={PATH_STYLE}>{check.path}</code>
-        ),
-    },
-    {
-      key: 'interval',
-      header: COLUMN_INTERVAL,
-      render: (check: ServiceCheck) => (
-        <span style={CELL_STYLE}>{`${String(check.interval_seconds)} s`}</span>
-      ),
-    },
-    {
-      key: 'actions',
-      header: COLUMN_ACTIONS,
-      render: (check: ServiceCheck) => (
-        <div style={ROW_ACTIONS_STYLE}>
-          <Button
-            variant="secondary"
-            size="sm"
-            aria-label={`${EDIT_LABEL} the service check for ${check.target}`}
-            onClick={() => {
-              setDialog({ check });
-            }}
-          >
-            {EDIT_LABEL}
-          </Button>
-          <Button
-            variant="danger"
-            size="sm"
-            aria-label={`${REMOVE_CHECK_LABEL} the service check for ${check.target}`}
-            onClick={() => {
-              setRemoving(check);
-            }}
-          >
-            {REMOVE_CHECK_LABEL}
-          </Button>
-        </div>
-      ),
-    },
-  ];
+  const { ref, density } = useTableDensity<HTMLDivElement>();
+
+  /** A check's row controls: the editor and the confirmed removal, which wrap. */
+  const rowActions = (check: ServiceCheck): ReactElement => (
+    <div style={ROW_ACTIONS_STYLE}>
+      <Button
+        variant="secondary"
+        size="sm"
+        aria-label={`${EDIT_LABEL} the service check for ${check.target}`}
+        onClick={() => {
+          setDialog({ check });
+        }}
+      >
+        {EDIT_LABEL}
+      </Button>
+      <Button
+        variant="danger"
+        size="sm"
+        aria-label={`${REMOVE_CHECK_LABEL} the service check for ${check.target}`}
+        onClick={() => {
+          setRemoving(check);
+        }}
+      >
+        {REMOVE_CHECK_LABEL}
+      </Button>
+    </div>
+  );
+
+  /**
+   * The columns the list shows: all six at the wide and medium tiers, where the
+   * path wraps inside its column and the table fits the region (the medium
+   * minimum is 494 px of the 537 px region); one record per row at the narrow
+   * tier.
+   */
+  const columns: TableColumn<ServiceCheck>[] =
+    density === 'narrow'
+      ? [
+          {
+            key: 'record',
+            header: ENTRY_SERVICE_CHECK,
+            render: (check) => (
+              <StackedRecord
+                fields={[
+                  { label: COLUMN_KIND, value: <span style={CELL_STYLE}>{check.kind}</span> },
+                  {
+                    label: COLUMN_TARGET,
+                    value: <span style={CELL_STYLE}>{check.target}</span>,
+                  },
+                  {
+                    label: COLUMN_PORT,
+                    value:
+                      check.port === null ? (
+                        <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>
+                      ) : (
+                        <span style={CELL_STYLE}>{String(check.port)}</span>
+                      ),
+                  },
+                  {
+                    label: COLUMN_CHECK_PATH,
+                    value:
+                      check.path === null ? (
+                        <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>
+                      ) : (
+                        <code style={PATH_STYLE}>{check.path}</code>
+                      ),
+                  },
+                  {
+                    label: COLUMN_INTERVAL,
+                    value: (
+                      <span style={CELL_STYLE}>{`${String(check.interval_seconds)} s`}</span>
+                    ),
+                  },
+                  { label: COLUMN_ACTIONS, value: rowActions(check) },
+                ]}
+              />
+            ),
+          },
+        ]
+      : [
+          {
+            key: 'kind',
+            header: COLUMN_KIND,
+            render: (check: ServiceCheck) => <span style={CELL_STYLE}>{check.kind}</span>,
+          },
+          {
+            key: 'target',
+            header: COLUMN_TARGET,
+            render: (check: ServiceCheck) => <span style={CELL_STYLE}>{check.target}</span>,
+          },
+          {
+            key: 'port',
+            header: COLUMN_PORT,
+            render: (check: ServiceCheck) =>
+              check.port === null ? (
+                <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>
+              ) : (
+                <span style={CELL_STYLE}>{String(check.port)}</span>
+              ),
+          },
+          {
+            key: 'path',
+            header: COLUMN_CHECK_PATH,
+            render: (check: ServiceCheck) =>
+              check.path === null ? (
+                <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>
+              ) : (
+                <code style={PATH_STYLE}>{check.path}</code>
+              ),
+          },
+          {
+            key: 'interval',
+            header: COLUMN_INTERVAL,
+            render: (check: ServiceCheck) => (
+              <span style={CELL_STYLE}>{`${String(check.interval_seconds)} s`}</span>
+            ),
+          },
+          {
+            key: 'actions',
+            header: COLUMN_ACTIONS,
+            render: (check: ServiceCheck) => rowActions(check),
+          },
+        ];
 
   return (
     <section style={SECTION_STYLE} aria-label={SERVICE_CHECKS_HEADING}>
@@ -1456,24 +1592,26 @@ function ServiceChecksSection({ hostId }: SectionProps): ReactElement {
         </Button>
       </div>
       <p style={MUTED_TEXT_STYLE}>{SERVICE_CHECKS_NOTE}</p>
-      {checksQuery.isError ? (
-        <StateMessage
-          kind="error"
-          message={failureMessage(checksQuery.error)}
-          onRetry={() => {
-            void checksQuery.refetch();
-          }}
-        />
-      ) : (
-        <Table<ServiceCheck>
-          columns={columns}
-          rows={checksQuery.data ?? []}
-          rowKey={(check) => String(check.id)}
-          loading={checksQuery.isLoading}
-          empty={NO_SERVICE_CHECKS_MESSAGE}
-          caption={SERVICE_CHECKS_CAPTION}
-        />
-      )}
+      <div ref={ref} style={MEASURED_REGION_STYLE}>
+        {checksQuery.isError ? (
+          <StateMessage
+            kind="error"
+            message={failureMessage(checksQuery.error)}
+            onRetry={() => {
+              void checksQuery.refetch();
+            }}
+          />
+        ) : (
+          <Table<ServiceCheck>
+            columns={columns}
+            rows={checksQuery.data ?? []}
+            rowKey={(check) => String(check.id)}
+            loading={checksQuery.isLoading}
+            empty={NO_SERVICE_CHECKS_MESSAGE}
+            caption={SERVICE_CHECKS_CAPTION}
+          />
+        )}
+      </div>
       {dialog === null ? null : (
         <ServiceCheckDialog
           key={dialog.check === null ? 'add-check' : `edit-check-${String(dialog.check.id)}`}
@@ -1729,43 +1867,153 @@ function DeploymentTargetsSection({ hostId }: SectionProps): ReactElement {
   const [adding, setAdding] = useState(false);
   const [toast, setToast] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
 
-  const columns = [
-    {
-      key: 'repo_path',
-      header: COLUMN_REPO_PATH,
-      render: (target: DeploymentTarget) => <code style={PATH_STYLE}>{target.repo_path}</code>,
-    },
-    {
-      key: 'remote',
-      header: COLUMN_REMOTE,
-      render: (target: DeploymentTarget) => <span style={CELL_STYLE}>{target.remote}</span>,
-    },
-    {
-      key: 'branch',
-      header: COLUMN_BRANCH,
-      render: (target: DeploymentTarget) => <span style={CELL_STYLE}>{target.branch}</span>,
-    },
-    {
-      key: 'service_kind',
-      header: COLUMN_SERVICE_KIND,
-      render: (target: DeploymentTarget) => <span style={CELL_STYLE}>{target.service_kind}</span>,
-    },
-    {
-      key: 'service_name',
-      header: COLUMN_SERVICE_NAME,
-      render: (target: DeploymentTarget) => <span style={CELL_STYLE}>{target.service_name}</span>,
-    },
-    {
-      key: 'compose_file',
-      header: COLUMN_COMPOSE_FILE,
-      render: (target: DeploymentTarget) =>
-        target.compose_file === null ? (
-          <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>
-        ) : (
-          <code style={PATH_STYLE}>{target.compose_file}</code>
-        ),
-    },
-  ];
+  const { ref, density } = useTableDensity<HTMLDivElement>();
+
+  /** The compose file cell: the mono path, or the stated placeholder when the target sets none. */
+  const composeFileCell = (target: DeploymentTarget): ReactElement =>
+    target.compose_file === null ? (
+      <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>
+    ) : (
+      <code style={PATH_STYLE}>{target.compose_file}</code>
+    );
+
+  /**
+   * The columns the list shows, by density tier:
+   *
+   * - `wide` (region ≥ 1024 px): all six columns as they were, the paths
+   *   wrapping inside their columns; the table's minimum is the 597 px header
+   *   row, well inside the 1049 px region a 1280 px viewport gives it.
+   * - `medium` (≥ 536 px): five columns — the repository path bounded with the
+   *   remote folded beneath it, Branch, Service kind, Service and the bounded
+   *   compose file. The five headers alone consume 521 px of the 537 px region,
+   *   so the path, branch, service and compose caps are held at or below their
+   *   headers' widths and the table stays inside the region.
+   * - `narrow` (< 536 px): one column whose record carries every field.
+   */
+  const columns: TableColumn<DeploymentTarget>[] =
+    density === 'wide'
+      ? [
+          {
+            key: 'repo_path',
+            header: COLUMN_REPO_PATH,
+            render: (target: DeploymentTarget) => <code style={PATH_STYLE}>{target.repo_path}</code>,
+          },
+          {
+            key: 'remote',
+            header: COLUMN_REMOTE,
+            render: (target: DeploymentTarget) => <span style={CELL_STYLE}>{target.remote}</span>,
+          },
+          {
+            key: 'branch',
+            header: COLUMN_BRANCH,
+            render: (target: DeploymentTarget) => <span style={CELL_STYLE}>{target.branch}</span>,
+          },
+          {
+            key: 'service_kind',
+            header: COLUMN_SERVICE_KIND,
+            render: (target: DeploymentTarget) => (
+              <span style={CELL_STYLE}>{target.service_kind}</span>
+            ),
+          },
+          {
+            key: 'service_name',
+            header: COLUMN_SERVICE_NAME,
+            render: (target: DeploymentTarget) => (
+              <span style={CELL_STYLE}>{target.service_name}</span>
+            ),
+          },
+          {
+            key: 'compose_file',
+            header: COLUMN_COMPOSE_FILE,
+            render: (target: DeploymentTarget) => composeFileCell(target),
+          },
+        ]
+      : density === 'medium'
+        ? [
+            {
+              key: 'repo_path',
+              width: '26%',
+              header: COLUMN_REPO_PATH,
+              render: (target) => (
+                <StackedLines>
+                  <TruncatedText
+                    text={target.repo_path}
+                    maxInlineSize={MEDIUM_REPO_CAP}
+                    style={TRUNCATED_PATH_STYLE}
+                  />
+                  <TruncatedText
+                    text={target.remote}
+                    maxInlineSize={MEDIUM_REMOTE_CAP}
+                    style={SECONDARY_TEXT_STYLE}
+                  />
+                </StackedLines>
+              ),
+            },
+            {
+              key: 'branch',
+              width: '14%',
+              header: COLUMN_BRANCH,
+              render: (target) => (
+                <TruncatedText text={target.branch} maxInlineSize={MEDIUM_BRANCH_CAP} />
+              ),
+            },
+            {
+              key: 'service_kind',
+              width: '21%',
+              header: COLUMN_SERVICE_KIND,
+              render: (target) => <span style={CELL_STYLE}>{target.service_kind}</span>,
+            },
+            {
+              key: 'service_name',
+              width: '14%',
+              header: COLUMN_SERVICE_NAME,
+              render: (target) => (
+                <TruncatedText text={target.service_name} maxInlineSize={MEDIUM_SERVICE_CAP} />
+              ),
+            },
+            {
+              key: 'compose_file',
+              width: '25%',
+              header: COLUMN_COMPOSE_FILE,
+              render: (target) =>
+                target.compose_file === null ? (
+                  <span style={MISSING_VALUE_STYLE}>{MISSING_VALUE}</span>
+                ) : (
+                  <TruncatedText
+                    text={target.compose_file}
+                    maxInlineSize={MEDIUM_COMPOSE_CAP}
+                    style={TRUNCATED_PATH_STYLE}
+                  />
+                ),
+            },
+          ]
+        : [
+            {
+              key: 'record',
+              header: ENTRY_DEPLOYMENT_TARGET,
+              render: (target) => (
+                <StackedRecord
+                  fields={[
+                    {
+                      label: COLUMN_REPO_PATH,
+                      value: <code style={PATH_STYLE}>{target.repo_path}</code>,
+                    },
+                    { label: COLUMN_REMOTE, value: <span style={CELL_STYLE}>{target.remote}</span> },
+                    { label: COLUMN_BRANCH, value: <span style={CELL_STYLE}>{target.branch}</span> },
+                    {
+                      label: COLUMN_SERVICE_KIND,
+                      value: <span style={CELL_STYLE}>{target.service_kind}</span>,
+                    },
+                    {
+                      label: COLUMN_SERVICE_NAME,
+                      value: <span style={CELL_STYLE}>{target.service_name}</span>,
+                    },
+                    { label: COLUMN_COMPOSE_FILE, value: composeFileCell(target) },
+                  ]}
+                />
+              ),
+            },
+          ];
 
   return (
     <section style={SECTION_STYLE} aria-label={DEPLOYMENT_TARGETS_HEADING}>
@@ -1782,24 +2030,26 @@ function DeploymentTargetsSection({ hostId }: SectionProps): ReactElement {
         </Button>
       </div>
       <p style={MUTED_TEXT_STYLE}>{DEPLOYMENT_TARGETS_NOTE}</p>
-      {targetsQuery.isError ? (
-        <StateMessage
-          kind="error"
-          message={failureMessage(targetsQuery.error)}
-          onRetry={() => {
-            void targetsQuery.refetch();
-          }}
-        />
-      ) : (
-        <Table<DeploymentTarget>
-          columns={columns}
-          rows={targetsQuery.data ?? []}
-          rowKey={(target) => String(target.id)}
-          loading={targetsQuery.isLoading}
-          empty={NO_DEPLOYMENT_TARGETS_MESSAGE}
-          caption={DEPLOYMENT_TARGETS_CAPTION}
-        />
-      )}
+      <div ref={ref} style={MEASURED_REGION_STYLE}>
+        {targetsQuery.isError ? (
+          <StateMessage
+            kind="error"
+            message={failureMessage(targetsQuery.error)}
+            onRetry={() => {
+              void targetsQuery.refetch();
+            }}
+          />
+        ) : (
+          <Table<DeploymentTarget>
+            columns={columns}
+            rows={targetsQuery.data ?? []}
+            rowKey={(target) => String(target.id)}
+            loading={targetsQuery.isLoading}
+            empty={NO_DEPLOYMENT_TARGETS_MESSAGE}
+            caption={DEPLOYMENT_TARGETS_CAPTION}
+          />
+        )}
+      </div>
       {adding ? (
         <DeploymentTargetDialog
           hostId={hostId}

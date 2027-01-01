@@ -75,7 +75,7 @@ import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
 import { useMetricRange } from '../../hooks/useMetricRange';
-import { chartColors, colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { chart, chartColors, colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 
 /* ============================================================================
  * Rule metrics, wire field names and series keys
@@ -115,9 +115,12 @@ const DISK_SERIES_KEY = 'disk';
  * The two network directions cannot share the family key: `MetricChart` uses a
  * series' `key` both as the row column it plots and as its lookup into
  * `theme.chartColors`, so a second series keyed `net` would overwrite the first
- * and both lines would draw the same values. The palette defines one colour per
- * family, so the direction is carried by the label and both series carry the
- * family token `chartColors.net` from `theme.ts` (plan 0.6.3).
+ * and both lines would draw the same values. Received draws in the network
+ * family token `chartColors.net`; sent takes `theme.chart.secondarySeries` —
+ * the muted text tone plus a dash — so the two lines and their legend swatches
+ * are told apart without the tooltip, by tone and by line style, and both stay
+ * visible where loopback's two directions hold the same value and the curves
+ * coincide (plan 0.6.3, 0.6.5; finding ux-F04).
  */
 const NET_RECEIVED_KEY = 'net-received';
 const NET_SENT_KEY = 'net-sent';
@@ -607,7 +610,13 @@ function groupNetInterfaces(series: readonly MetricSeries[]): NetInterface[] {
         key: NET_SENT_KEY,
         label: `${label} sent`,
         points: group.sent.points,
-        color: chartColors.net,
+        // The family token paints `received`; the second direction takes the
+        // theme's secondary-series treatment — muted tone plus a dash — so the
+        // pair is separable without the tooltip, and both stay visible where
+        // loopback's two directions hold the same value and the curves
+        // coincide (plan 0.6.3, 0.6.5; ux-F04).
+        color: chart.secondarySeries.color,
+        strokeDasharray: chart.secondarySeries.strokeDasharray,
       });
     }
     interfaces.push({ key: label, chartSeries: thinChartSeries(chartSeries) });
@@ -1020,6 +1029,7 @@ export function MetricsTab(): ReactElement {
                 title="CPU usage"
                 series={cpuSeries}
                 unit="%"
+                window={{ from, to }}
                 yDomain={PERCENT_DOMAIN}
                 thresholds={cpuThresholds}
                 loading={cpuQuery.isLoading}
@@ -1044,6 +1054,7 @@ export function MetricsTab(): ReactElement {
                 title="Memory usage"
                 series={memSeries}
                 unit="%"
+                window={{ from, to }}
                 yDomain={PERCENT_DOMAIN}
                 thresholds={memThresholds}
                 loading={memQuery.isLoading}
@@ -1073,6 +1084,7 @@ export function MetricsTab(): ReactElement {
                   title="Disk usage"
                   series={EMPTY_SERIES}
                   unit="%"
+                  window={{ from, to }}
                   yDomain={PERCENT_DOMAIN}
                   loading={diskQuery.isLoading}
                   emptyMessage={EMPTY_WINDOW_MESSAGE}
@@ -1085,6 +1097,7 @@ export function MetricsTab(): ReactElement {
                     title={`Disk usage — ${mount.label}`}
                     series={mount.chartSeries}
                     unit="%"
+                    window={{ from, to }}
                     yDomain={PERCENT_DOMAIN}
                     // A `tmpfs` mount is stored but never evaluated (plan 0.4.6),
                     // so its chart carries no threshold to suggest otherwise.
@@ -1114,6 +1127,7 @@ export function MetricsTab(): ReactElement {
               title="Network usage"
               series={EMPTY_SERIES}
               unit="B/s"
+              window={{ from, to }}
               loading={netQuery.isLoading}
               emptyMessage={EMPTY_WINDOW_MESSAGE}
               resolutionLabel={resolutionLabel}
@@ -1125,6 +1139,7 @@ export function MetricsTab(): ReactElement {
                 title={`Network usage — ${entry.key}`}
                 series={entry.chartSeries}
                 unit="B/s"
+                window={{ from, to }}
                 loading={netQuery.isLoading}
                 emptyMessage={EMPTY_WINDOW_MESSAGE}
                 resolutionLabel={resolutionLabel}

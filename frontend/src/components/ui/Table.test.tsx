@@ -2,35 +2,52 @@
  * Behavioural tests for the dashboard's one data-table primitive (AAP 0.6.2,
  * 0.6.5, 0.7.5, 0.11.1, 0.14.2).
  *
- * `Table.tsx` makes the screens that draw through it five promises, and each is
+ * `Table.tsx` makes the screens that draw through it six promises, and each is
  * pinned here against rendered DOM rather than against the source:
  *
- * - A table with nothing to show says why. An empty `rows` array and a
- *   `loading` table each put one `StateMessage` in a single spanning cell, so no
- *   panel in the dashboard ever shows a blank grid (plan 0.7.5). A table that
- *   already has rows never blanks on a refetch either: `loading` keeps those
- *   rows on screen and appends the loading state as one final row spanning every
- *   column, so a screen holding previous data shows both at once. The header
- *   stays in place throughout so the panel does not jump between states.
+ * - A table with nothing to show says why. An empty `rows` array draws no
+ *   `<tbody>` and puts a `StateMessage` block beneath the header row inside the
+ *   scroll region, so no panel in the dashboard ever shows a blank grid (plan
+ *   0.7.5). A table that already has rows never blanks on a refetch either:
+ *   `loading` keeps those rows in the `<tbody>` and appends the loading state
+ *   block after the table, so a screen holding previous data shows both at
+ *   once. The header row stays in place throughout so the panel does not jump
+ *   between states.
+ * - The state message is a block child of the scroll region, not a cell of the
+ *   table: a block is as wide as the visible scrollport and sticky at the
+ *   visible left edge, so the message wraps inside the visible width on a
+ *   narrow screen instead of showing only a middle fragment of a table-wide
+ *   spanning cell.
  * - `rowKey` is React's `key`, so a reorder or a refetch reuses each row's DOM
  *   node instead of rebuilding it.
  * - Supplying `onRowClick` makes a row operable by pointer and keyboard (Enter
- *   and Space), gives it a tab stop, paints the hovered `colors.control` fill
- *   while the pointer is over it and transitions that fill over the `transition`
- *   token, and leaves activation to an interactive descendant inside a cell;
- *   without it a row is inert and keeps its alternating fill on hover.
+ *   and Space), gives it a tab stop, paints a hover fill blended from
+ *   `colors.border` and `colors.surface` — lighter than both band fills, so the
+ *   row lifts rather than recesses — while the pointer is over it, transitions
+ *   that fill over the `transition` token, and leaves activation to an
+ *   interactive descendant inside a cell; without it a row is inert and keeps
+ *   its alternating fill on hover.
  * - Supplying `selectedRowKey` makes the table selection-aware: the matching
  *   row carries `aria-selected="true"` and the `color-mix()` selection fill,
  *   which outranks the hover fill, and every other row carries
  *   `aria-selected="false"`; without it no row emits `aria-selected`.
- * - `caption` names the table, and `align` and `width` reach the cells as the
- *   caller wrote them.
+ * - The `<caption>` always names the table for assistive technology and carries
+ *   the visually-hidden utility class; the same words are drawn visibly above
+ *   the table in a block child of the scroll region marked `aria-hidden`, and
+ *   `showCaption={false}` removes that block while the accessible name remains.
+ *   `align` and `width` reach the cells as the caller wrote them, and the header
+ *   band's tracking and the focus-ring inset come from the theme tokens.
+ * - A column marked `pin: 'end'` sticks to the trailing edge of the scroll
+ *   region, its header and body cells carrying the sticky layer, the seam rule
+ *   and — for a body cell — an opaque fill that matches its row's band, hover
+ *   and selection fills included. A table with no pinned column renders exactly
+ *   as before.
  * - The table owns the horizontal scroll region a table wider than its screen
  *   needs: the `<table>` sits inside a focusable `role="region"` carrying
  *   `overflow-x: auto` and `min-width: 0`, named from the `caption` when one is
- *   supplied and generically otherwise, with the caption, header and body all
- *   inside it — so a keyboard-only user tabs to the scroller and scrolls it
- *   (plan 0.6.5).
+ *   supplied and generically otherwise, with the caption block, the caption
+ *   element, header and body, and the state block all inside it — so a
+ *   keyboard-only user tabs to the scroller and scrolls it (plan 0.6.5).
  * - Supplying `maxHeight` bounds that same region vertically — `max-height`
  *   plus `overflow-y: auto` — and pins every header cell to its top edge on the
  *   sticky layer; without it the region and the header cells keep the unbounded
@@ -57,7 +74,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 
 import { renderWithProviders } from '../../test/render';
-import { colors, transition, zIndex } from '../../theme';
+import { borderWidth, colors, outlineOffset, space, tracking, transition, zIndex } from '../../theme';
 import { Button } from './Button';
 import { Table } from './Table';
 import type { TableColumn } from './Table';
@@ -150,11 +167,26 @@ const ACTION_COLUMNS: TableColumn<Row>[] = [
   },
 ];
 
+/** Header of the trailing action column the pinned-column cases render. */
+const PINNED_HEADER = 'Actions';
+
+/** `COLUMNS` plus a trailing action column pinned to the scroll region's end. */
+const PINNED_COLUMNS: TableColumn<Row>[] = [
+  ...COLUMNS,
+  {
+    key: 'actions',
+    header: PINNED_HEADER,
+    align: 'right',
+    pin: 'end',
+    render: (row) => <Button variant="ghost">{`Open ${row.name}`}</Button>,
+  },
+];
+
 /* ============================================================================
  * Query helpers
  * ========================================================================== */
 
-/** Every `<tr>` in the body, the single state cell included. */
+/** Every `<tr>` in the body; a table with no rows draws no `<tbody>` at all. */
 function bodyRows(container: HTMLElement): HTMLTableRowElement[] {
   return Array.from(container.querySelectorAll<HTMLTableRowElement>('tbody tr'));
 }
@@ -191,13 +223,73 @@ function rowOf(container: HTMLElement, id: string): HTMLTableRowElement {
   return row;
 }
 
-/** The one spanning cell a table with nothing to show renders in its body. */
-function stateCell(container: HTMLElement): HTMLTableCellElement {
-  const cell = container.querySelector<HTMLTableCellElement>('tbody td[colspan]');
+/** One row's pinned body cell, located through the control its render places. */
+function pinnedCellOf(container: HTMLElement, row: Row): HTMLTableCellElement {
+  const action = within(rowOf(container, row.id)).getByRole('button', {
+    name: `Open ${row.name}`,
+  });
+  const cell = action.closest('td');
   if (cell === null) {
-    throw new Error('Table rendered no spanning state cell');
+    throw new Error(`Table rendered the pinned action of row ${row.id} outside a <td>`);
   }
   return cell;
+}
+
+/** The scroll region the primitive owns, located by the accessible name it carries. */
+function regionOf(
+  container: HTMLElement,
+  name: string = SCROLL_REGION_GENERIC_NAME,
+): HTMLElement {
+  return within(container).getByRole('region', { name });
+}
+
+/** The `<table>` inside the scroll region. */
+function tableElement(container: HTMLElement): HTMLTableElement {
+  const table = container.querySelector('table');
+  if (table === null) {
+    throw new Error('Table rendered no <table>');
+  }
+  return table;
+}
+
+/**
+ * The scroll region's direct block children in document order: the visible
+ * caption block (when drawn), the table, and the state block (when there is a
+ * message to show). A block child is as wide as the scrollport, which is what
+ * keeps the caption and the state message inside the visible width.
+ */
+function regionBlocks(
+  container: HTMLElement,
+  regionName: string = SCROLL_REGION_GENERIC_NAME,
+): HTMLElement[] {
+  return Array.from(regionOf(container, regionName).children).filter(
+    (child): child is HTMLElement => child instanceof HTMLElement,
+  );
+}
+
+/**
+ * The state block: the block child of the scroll region that follows the table
+ * and carries the empty or loading message.
+ */
+function stateBlock(container: HTMLElement, regionName?: string): HTMLElement {
+  const blocks = regionBlocks(container, regionName);
+  const tableIndex = blocks.findIndex((child) => child instanceof HTMLTableElement);
+  const block = blocks[tableIndex + 1];
+  if (block === undefined) {
+    throw new Error('Table rendered no state block after the table');
+  }
+  return block;
+}
+
+/** The visible caption block: the block child of the scroll region ahead of the table. */
+function visibleCaptionBlock(container: HTMLElement, regionName?: string): HTMLElement {
+  const blocks = regionBlocks(container, regionName);
+  const tableIndex = blocks.findIndex((child) => child instanceof HTMLTableElement);
+  const block = blocks[tableIndex - 1];
+  if (block === undefined) {
+    throw new Error('Table rendered no visible caption block before the table');
+  }
+  return block;
 }
 
 /**
@@ -211,6 +303,17 @@ function rgbOf(hex: string): string {
   const green = Number.parseInt(value.slice(2, 4), 16);
   const blue = Number.parseInt(value.slice(4, 6), 16);
   return `rgb(${red}, ${green}, ${blue})`;
+}
+
+/**
+ * A hovered interactive row's fill as jsdom's CSSOM stores it. The component
+ * writes `color-mix()` over the two hex tokens in an even split, and jsdom
+ * serialises each token to `rgb()`, dropping the two shares an even split
+ * leaves at their default. Building the expectation from the tokens keeps it
+ * following `theme.ts` rather than repeating a rewritten string.
+ */
+function hoverFill(): string {
+  return `color-mix(in srgb, ${rgbOf(colors.border)}, ${rgbOf(colors.surface)})`;
 }
 
 /** Share of `--fv-color-primary` in a selected row's fill (plan 0.6.3). */
@@ -344,7 +447,7 @@ function startRefresh(container: HTMLElement): void {
 
 describe('Table', () => {
   describe('empty state', () => {
-    it('renders the default empty state message with no data rows', () => {
+    it('renders the default empty state message with no data rows and no tbody', () => {
       const container = renderTable([]);
       const view = within(container);
 
@@ -354,9 +457,25 @@ describe('Table', () => {
       expect(view.getByRole('table')).not.toHaveAttribute('aria-busy');
 
       expect(dataRows(container)).toHaveLength(0);
-      // The one body row left is the state cell spanning every column.
-      expect(bodyRows(container)).toHaveLength(1);
-      expect(stateCell(container)).toHaveTextContent(DEFAULT_EMPTY_MESSAGE);
+      // No rows means no `<tbody>`: the table keeps its header row and the
+      // state message is a block child of the scroll region beneath it.
+      expect(bodyRows(container)).toHaveLength(0);
+      expect(container.querySelector('tbody')).toBeNull();
+
+      const region = regionOf(container);
+      const table = tableElement(container);
+      expect(regionBlocks(container)).toEqual([table, stateBlock(container)]);
+      expect(region.contains(status)).toBe(true);
+      expect(table.contains(status)).toBe(false);
+      expect(stateBlock(container).contains(status)).toBe(true);
+      // The block is as wide as the visible scrollport and stays at the visible
+      // left edge while the table scrolls sideways.
+      const block = stateBlock(container);
+      expect(block.style.position).toBe('sticky');
+      expect(block.style.left).toBe('0px');
+      expect(block.style.backgroundColor).toBe(rgbOf(colors.bg));
+      expect(block.style.getPropertyValue('padding-block')).toBe(space[3]);
+      expect(block.style.getPropertyValue('padding-inline')).toBe(space[3]);
     });
 
     it("uses the string a caller passes as `empty` in place of the default message", () => {
@@ -368,13 +487,15 @@ describe('Table', () => {
       expect(dataRows(container)).toHaveLength(0);
     });
 
-    it('renders a non-string `empty` node verbatim inside the state cell', () => {
+    it('renders a non-string `empty` node verbatim in the state block', () => {
       const container = renderTable([], { empty: <p>{CUSTOM_EMPTY_DETAIL}</p> });
       const view = within(container);
 
       expect(view.queryByRole('status')).toBeNull();
-      expect(stateCell(container)).toHaveTextContent(CUSTOM_EMPTY_DETAIL);
-      expect(view.getByText(CUSTOM_EMPTY_DETAIL)).toBeInTheDocument();
+      expect(stateBlock(container)).toHaveTextContent(CUSTOM_EMPTY_DETAIL);
+      const detail = view.getByText(CUSTOM_EMPTY_DETAIL);
+      expect(detail).toBeInTheDocument();
+      expect(tableElement(container).contains(detail)).toBe(false);
       expect(dataRows(container)).toHaveLength(0);
     });
   });
@@ -391,10 +512,14 @@ describe('Table', () => {
       expect(view.getByRole('table')).toHaveAttribute('aria-busy', 'true');
 
       expect(dataRows(container)).toHaveLength(0);
-      expect(bodyRows(container)).toHaveLength(1);
+      expect(bodyRows(container)).toHaveLength(0);
+      expect(container.querySelector('tbody')).toBeNull();
+      expect(regionOf(container).contains(status)).toBe(true);
+      expect(tableElement(container).contains(status)).toBe(false);
+      expect(stateBlock(container).contains(status)).toBe(true);
     });
 
-    it('keeps the rows on screen and appends the loading state as a final spanning row', () => {
+    it('keeps the rows on screen and appends the loading block after the table', () => {
       const container = renderTable(ROWS, { loading: true });
       const view = within(container);
 
@@ -416,40 +541,52 @@ describe('Table', () => {
       // A table that has rows to show never falls back to its empty message.
       expect(view.queryByText(DEFAULT_EMPTY_MESSAGE)).toBeNull();
 
-      // The caller's rows plus the one trailing loading row.
-      const rowsOnScreen = bodyRows(container);
-      expect(rowsOnScreen).toHaveLength(ROWS.length + 1);
-      const loadingCell = stateCell(container);
-      expect(loadingCell.closest('tr')).toBe(rowsOnScreen.at(-1));
-      expect(loadingCell.getAttribute('colspan')).toBe(String(COLUMNS.length));
-      expect(loadingCell).toHaveTextContent(LOADING_MESSAGE);
+      // The caller's rows stay in the body; the loading message sits in the
+      // state block after the table, not in a row of the table.
+      expect(bodyRows(container)).toHaveLength(ROWS.length);
+      const table = tableElement(container);
+      const block = stateBlock(container);
+      expect(regionBlocks(container)).toEqual([table, block]);
+      expect(block).toHaveTextContent(LOADING_MESSAGE);
+      expect(block.style.position).toBe('sticky');
+      expect(block.style.left).toBe('0px');
+      expect(table.contains(status)).toBe(false);
     });
   });
 
   describe('column headers', () => {
-    it('keeps the header row and a matching colSpan in the empty, loading and loading-with-rows states', () => {
+    it('keeps the header row in the empty, loading and loading-with-rows states', () => {
       const emptyContainer = renderTable([]);
       const emptyView = within(emptyContainer);
       expect(
         emptyView.getAllByRole('columnheader').map((cell) => cell.textContent),
       ).toEqual(['Host', 'State']);
-      expect(stateCell(emptyContainer).getAttribute('colspan')).toBe(String(COLUMNS.length));
+      expect(tableElement(emptyContainer).contains(stateBlock(emptyContainer))).toBe(false);
 
       const loadingContainer = renderTable([], { loading: true });
       const loadingView = within(loadingContainer);
       expect(
         loadingView.getAllByRole('columnheader').map((cell) => cell.textContent),
       ).toEqual(['Host', 'State']);
-      expect(stateCell(loadingContainer).getAttribute('colspan')).toBe(String(COLUMNS.length));
+      expect(stateBlock(loadingContainer)).toHaveTextContent(LOADING_MESSAGE);
+      expect(tableElement(loadingContainer).contains(stateBlock(loadingContainer))).toBe(false);
 
-      // The loading row appended beneath rows already on screen spans the same
-      // columns as the header above it.
+      // The loading block appended beneath rows already on screen leaves the
+      // header above them untouched.
       const refetchContainer = renderTable(ROWS, { loading: true });
       const refetchView = within(refetchContainer);
       expect(
         refetchView.getAllByRole('columnheader').map((cell) => cell.textContent),
       ).toEqual(['Host', 'State']);
-      expect(stateCell(refetchContainer).getAttribute('colspan')).toBe(String(COLUMNS.length));
+      expect(stateBlock(refetchContainer)).toHaveTextContent(LOADING_MESSAGE);
+    });
+
+    it("draws the header band with the tracking token's letter spacing", () => {
+      const container = renderTable(ROWS);
+      const header = within(container).getByRole('columnheader', { name: 'Host' });
+
+      expect(header.style.letterSpacing).toBe(tracking.wide);
+      expect(tracking.wide).toBe('0.04em');
     });
   });
 
@@ -533,14 +670,16 @@ describe('Table', () => {
 
       startRefresh(container);
 
-      // The loading state arrives as a row appended after the rows, so React
-      // matches the rows it already rendered instead of rebuilding them.
+      // The loading state arrives as a block after the table, so React matches
+      // the rows it already rendered instead of rebuilding them.
       expect(rowOf(container, ROW_A.id)).toBe(beforeA);
       expect(rowOf(container, ROW_B.id)).toBe(beforeB);
       expect(rowOf(container, ROW_C.id)).toBe(beforeC);
       expect(renderedMarkers(container)).toEqual(markersInOrder(ROWS));
-      expect(bodyRows(container)).toHaveLength(ROWS.length + 1);
-      expect(within(container).getByRole('status')).toHaveTextContent(LOADING_MESSAGE);
+      expect(bodyRows(container)).toHaveLength(ROWS.length);
+      const status = within(container).getByRole('status');
+      expect(status).toHaveTextContent(LOADING_MESSAGE);
+      expect(stateBlock(container).contains(status)).toBe(true);
     });
   });
 
@@ -558,11 +697,13 @@ describe('Table', () => {
       const { container } = renderInteractiveTable(ROWS);
       const interactiveRow = rowOf(container, ROW_A.id);
 
-      // A row spans the scroll box, so the global ring's outward 2px offset
-      // loses the row's left and right sides to that box's clip; the same inset
-      // the scroll region uses keeps the ring whole. `outline` itself is never
-      // restated, and a row that carries no `onRowClick` has no ring to draw.
-      expect(interactiveRow.style.outlineOffset).toBe('-2px');
+      // A row spans the scroll box, so the global ring's outward offset loses
+      // the row's left and right sides to that box's clip; the inset offset
+      // token the scroll region uses keeps the ring whole. `outline` itself is
+      // never restated, and a row that carries no `onRowClick` has no ring to
+      // draw.
+      expect(interactiveRow.style.outlineOffset).toBe(outlineOffset.inset);
+      expect(outlineOffset.inset).toBe('-2px');
       expect(interactiveRow.style.outline).toBe('');
 
       const plainRow = rowOf(renderTable(ROWS), ROW_A.id);
@@ -574,8 +715,8 @@ describe('Table', () => {
       const { container, onRowClick } = renderInteractiveTable(ROWS, true);
       const row = rowOf(container, ROW_A.id);
 
-      // The refetch indicator sits in its own row beneath the data, so the rows
-      // above it stay exactly as operable as they were before it arrived.
+      // The refetch indicator sits in the state block beneath the table, so the
+      // rows above it stay exactly as operable as they were before it arrived.
       expect(within(container).getByRole('status')).toHaveTextContent(LOADING_MESSAGE);
       expect(row).toHaveAttribute('tabindex', '0');
 
@@ -657,7 +798,7 @@ describe('Table', () => {
   });
 
   describe('row hover', () => {
-    it('paints a hovered interactive row with the control fill and restores its band on leave', () => {
+    it('paints a hovered interactive row with the blended fill and restores its band on leave', () => {
       const { container } = renderInteractiveTable(ROWS);
       const firstRow = rowOf(container, ROW_A.id);
       const secondRow = rowOf(container, ROW_B.id);
@@ -671,7 +812,10 @@ describe('Table', () => {
       expect(firstRow.style.transition).toBe(`background-color ${transition}`);
 
       fireEvent.mouseEnter(firstRow);
-      expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.control));
+      // The hover fill is the `border`/`surface` blend rather than the control
+      // well, which sits below both bands and so reads recessed (F22).
+      expect(firstRow.style.backgroundColor).toBe(hoverFill());
+      expect(firstRow.style.backgroundColor).not.toBe(rgbOf(colors.control));
       // Only the hovered row changes: the other rows keep their alternation.
       expect(secondRow.style.backgroundColor).toBe(rgbOf(colors.bg));
 
@@ -698,13 +842,68 @@ describe('Table', () => {
   });
 
   describe('caption', () => {
-    it('names the table from its caption when one is supplied', () => {
+    it('names the table from its caption and hides the caption element visually', () => {
       const { container } = renderWithProviders(
         <Table columns={COLUMNS} rows={[...ROWS]} rowKey={rowKeyOf} caption={CAPTION} />,
       );
 
       expect(within(container).getByRole('table')).toHaveAccessibleName(CAPTION);
-      expect(container.querySelector('caption')).toHaveTextContent(CAPTION);
+      const caption = container.querySelector('caption');
+      expect(caption).toHaveTextContent(CAPTION);
+      // The caption element is the accessible name and nothing more: the
+      // visible words are the block above the table, so the caption itself is
+      // taken out of layout by the screen-reader-only utility class.
+      expect(caption).toHaveClass('fv-visually-hidden');
+    });
+
+    it('draws the visible caption block above the table inside the region and never reads it twice', () => {
+      const { container } = renderWithProviders(
+        <Table columns={COLUMNS} rows={[...ROWS]} rowKey={rowKeyOf} caption={CAPTION} />,
+      );
+      const region = regionOf(container, SCROLL_REGION_CAPTION_NAME);
+      const table = tableElement(container);
+      const block = visibleCaptionBlock(container, SCROLL_REGION_CAPTION_NAME);
+
+      // A block child of the scroll region is as wide as the visible scrollport
+      // so the caption wraps there, and it comes before the table.
+      expect(regionBlocks(container, SCROLL_REGION_CAPTION_NAME)).toEqual([block, table]);
+      expect(block.tagName).toBe('DIV');
+      expect(block).toHaveTextContent(CAPTION);
+      expect(block).toHaveAttribute('aria-hidden', 'true');
+      expect(block.style.position).toBe('sticky');
+      expect(block.style.left).toBe('0px');
+      expect(block.style.color).toBe(rgbOf(colors.textMuted));
+      expect(block.style.getPropertyValue('padding-block')).toBe(space[2]);
+      expect(block.style.getPropertyValue('padding-inline')).toBe(space[3]);
+      expect(region.contains(block)).toBe(true);
+      expect(table.contains(block)).toBe(false);
+      // The `<caption>` inside the table still carries the accessible name, so
+      // the visible block is hidden from assistive technology.
+      expect(within(region).getByRole('table')).toHaveAccessibleName(CAPTION);
+    });
+
+    it('removes the visible caption block for showCaption={false} while keeping the accessible name', () => {
+      const { container } = renderWithProviders(
+        <Table
+          columns={COLUMNS}
+          rows={[...ROWS]}
+          rowKey={rowKeyOf}
+          caption={CAPTION}
+          showCaption={false}
+        />,
+      );
+      const region = regionOf(container, SCROLL_REGION_CAPTION_NAME);
+      const table = tableElement(container);
+
+      // The caller's panel heading already names the table, so the visible
+      // block is gone; the `<caption>` and the region's name remain.
+      expect(regionBlocks(container, SCROLL_REGION_CAPTION_NAME)).toEqual([table]);
+      expect(container.querySelector('[aria-hidden="true"]')).toBeNull();
+      expect(table).toHaveAccessibleName(CAPTION);
+      const caption = container.querySelector('caption');
+      expect(caption).toHaveTextContent(CAPTION);
+      expect(caption).toHaveClass('fv-visually-hidden');
+      expect(region).toHaveAttribute('aria-label', SCROLL_REGION_CAPTION_NAME);
     });
 
     it('leaves the table unnamed and renders no caption element when none is supplied', () => {
@@ -712,6 +911,8 @@ describe('Table', () => {
 
       expect(within(container).getByRole('table')).not.toHaveAccessibleName();
       expect(container.querySelector('caption')).toBeNull();
+      expect(container.querySelector('[aria-hidden="true"]')).toBeNull();
+      expect(regionBlocks(container)).toEqual([tableElement(container)]);
     });
   });
 
@@ -722,7 +923,7 @@ describe('Table', () => {
 
       // A table wider than the space its screen gives it scrolls inside the
       // primitive, and a keyboard-only user reaches that scroller with Tab.
-      const region = view.getByRole('region', { name: SCROLL_REGION_GENERIC_NAME });
+      const region = regionOf(container);
       expect(region).toHaveAttribute('tabindex', '0');
       expect(region.style.overflowX).toBe('auto');
       // `min-width: 0` is what lets the box shrink below the table's content
@@ -740,34 +941,37 @@ describe('Table', () => {
       const { container } = renderWithProviders(
         <Table columns={COLUMNS} rows={[...ROWS]} rowKey={rowKeyOf} caption={CAPTION} />,
       );
-      const view = within(container);
 
-      const region = view.getByRole('region', { name: SCROLL_REGION_CAPTION_NAME });
+      const region = regionOf(container, SCROLL_REGION_CAPTION_NAME);
       expect(region).toHaveAttribute('tabindex', '0');
       expect(region.style.overflowX).toBe('auto');
       expect(region.style.minWidth).toBe('0px');
 
-      // Everything a keyboard user scrolls reads inside the region: the caption
-      // naming the table, the column headers and the rows. The caption still
-      // names the table itself rather than only the region around it.
+      // Everything a keyboard user scrolls reads inside the region: the visible
+      // caption block, the table with its caption, column headers and rows. The
+      // caption still names the table itself rather than only the region.
       expect(within(region).getByRole('table')).toHaveAccessibleName(CAPTION);
       expect(region.querySelector('caption')).toHaveTextContent(CAPTION);
       expect(within(region).getAllByRole('columnheader')).toHaveLength(COLUMNS.length);
       expect(region.contains(container.querySelector('thead'))).toBe(true);
       expect(region.contains(container.querySelector('tbody'))).toBe(true);
       expect(bodyRows(region)).toHaveLength(ROWS.length);
+      expect(region.contains(visibleCaptionBlock(container, SCROLL_REGION_CAPTION_NAME))).toBe(
+        true,
+      );
     });
 
     it('draws the global focus ring inside the region, where an ancestor scroller cannot clip it', () => {
       const container = renderTable(ROWS);
-      const region = within(container).getByRole('region', { name: SCROLL_REGION_GENERIC_NAME });
+      const region = regionOf(container);
 
       // The ring's colour and width stay the `*:focus-visible` rule's: nothing
-      // here restates or suppresses `outline`. Only the offset is stated, and
-      // it mirrors that rule's outward 2px so the ring lands just inside this
-      // box — a screen that still wraps its table in `overflow-x: auto` clips an
-      // outward-drawn ring away entirely.
-      expect(region.style.outlineOffset).toBe('-2px');
+      // here restates or suppresses `outline`. Only the inset offset token is
+      // stated, so the ring lands just inside this box — a screen that still
+      // wraps its table in `overflow-x: auto` clips an outward-drawn ring away
+      // entirely.
+      expect(region.style.outlineOffset).toBe(outlineOffset.inset);
+      expect(outlineOffset.inset).toBe('-2px');
       expect(region.style.outline).toBe('');
     });
 
@@ -846,7 +1050,7 @@ describe('Table', () => {
 
       // A non-selected interactive row still takes the hover fill.
       fireEvent.mouseEnter(firstRow);
-      expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.control));
+      expect(firstRow.style.backgroundColor).toBe(hoverFill());
       expect(selectedRow.style.backgroundColor).toBe(selectedRowFill());
     });
 
@@ -869,5 +1073,101 @@ describe('Table', () => {
       expect(firstRow.style.backgroundColor).toBe(rgbOf(colors.surface));
     });
   });
-});
 
+  describe('pinned column', () => {
+    it('sticks a pinned header and its body cells to the trailing edge with the seam tokens', () => {
+      const { container } = renderWithProviders(
+        <Table columns={PINNED_COLUMNS} rows={[...ROWS]} rowKey={rowKeyOf} />,
+      );
+      const view = within(container);
+
+      const header = view.getByRole('columnheader', { name: PINNED_HEADER });
+      // Held against the region's trailing edge, above the data cells that
+      // scroll under it, with the design layer's rule as the seam.
+      expect(header.style.position).toBe('sticky');
+      expect(header.style.right).toBe('0px');
+      expect(header.style.zIndex).toBe(String(zIndex.sticky));
+      expect(header.style.borderLeftWidth).toBe(borderWidth);
+      expect(header.style.borderLeftStyle).toBe('solid');
+      expect(header.style.borderLeftColor).toBe(rgbOf(colors.border));
+      // The header keeps its own opaque band so nothing shows through it.
+      expect(header.style.backgroundColor).toBe(rgbOf(colors.bg));
+      // The column's alignment reaches the pinned header like any other.
+      expect(header.style.textAlign).toBe('right');
+
+      for (const row of ROWS) {
+        const cell = pinnedCellOf(container, row);
+        expect(cell.style.position).toBe('sticky');
+        expect(cell.style.right).toBe('0px');
+        expect(cell.style.zIndex).toBe(String(zIndex.sticky));
+        expect(cell.style.borderLeftWidth).toBe(borderWidth);
+        expect(cell.style.borderLeftStyle).toBe('solid');
+        expect(cell.style.borderLeftColor).toBe(rgbOf(colors.border));
+      }
+    });
+
+    it("fills a pinned body cell with its row's band and, on an interactive table, the hover fill", () => {
+      const onRowClick = vi.fn<(row: Row) => void>();
+      const { container } = renderWithProviders(
+        <Table
+          columns={PINNED_COLUMNS}
+          rows={[...ROWS]}
+          rowKey={rowKeyOf}
+          onRowClick={onRowClick}
+        />,
+      );
+      const firstRow = rowOf(container, ROW_A.id);
+      const secondRow = rowOf(container, ROW_B.id);
+      const thirdRow = rowOf(container, ROW_C.id);
+
+      // The same bands the rows themselves carry: index 0 is `surface`, index 1
+      // is `bg` — so a pinned cell is opaque over the cells scrolling behind it
+      // and still reads as part of its row.
+      expect(pinnedCellOf(container, ROW_A).style.backgroundColor).toBe(rgbOf(colors.surface));
+      expect(pinnedCellOf(container, ROW_B).style.backgroundColor).toBe(rgbOf(colors.bg));
+      expect(pinnedCellOf(container, ROW_C).style.backgroundColor).toBe(rgbOf(colors.surface));
+
+      fireEvent.mouseEnter(firstRow);
+      // The hover fill the row itself takes reaches its pinned cell too, so the
+      // cell never shows a band through the highlight.
+      expect(pinnedCellOf(container, ROW_A).style.backgroundColor).toBe(hoverFill());
+      expect(pinnedCellOf(container, ROW_B).style.backgroundColor).toBe(rgbOf(colors.bg));
+      expect(secondRow.style.backgroundColor).toBe(rgbOf(colors.bg));
+      expect(thirdRow.style.backgroundColor).toBe(rgbOf(colors.surface));
+
+      fireEvent.mouseLeave(firstRow);
+      expect(pinnedCellOf(container, ROW_A).style.backgroundColor).toBe(rgbOf(colors.surface));
+    });
+
+    it('leaves the cells of a table with no pinned column exactly as they were', () => {
+      const container = renderTable(ROWS);
+      const view = within(container);
+
+      const dataCells = dataRows(container).flatMap((row) =>
+        Array.from(row.querySelectorAll<HTMLTableCellElement>('td')),
+      );
+      expect(dataCells).toHaveLength(ROWS.length * COLUMNS.length);
+
+      for (const header of view.getAllByRole('columnheader')) {
+        expect(header.style.position).toBe('');
+        expect(header.style.right).toBe('');
+        expect(header.style.zIndex).toBe('');
+        expect(header.style.borderLeftWidth).toBe('');
+        expect(header.style.borderLeftColor).toBe('');
+        // The header band it always had, and nothing added to it.
+        expect(header.style.backgroundColor).toBe(rgbOf(colors.bg));
+      }
+
+      for (const cell of dataCells) {
+        expect(cell.style.position).toBe('');
+        expect(cell.style.right).toBe('');
+        expect(cell.style.zIndex).toBe('');
+        expect(cell.style.borderLeftWidth).toBe('');
+        expect(cell.style.borderLeftColor).toBe('');
+        // An unpinned body cell states no background at all; the row's band
+        // shows through it.
+        expect(cell.style.backgroundColor).toBe('');
+      }
+    });
+  });
+});

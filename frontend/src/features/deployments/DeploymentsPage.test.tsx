@@ -16,8 +16,10 @@
  *    the list, an empty fleet, and the role gate that gives an operator the
  *    form and tells a viewer which role it needs.
  * 2. The History panel's states driven by `useDeployments`: a failed read with
- *    a retry, an empty window, rows named by the fleet list, and the host id
- *    fallback when the fleet list could not be loaded.
+ *    a retry, an empty window (the unfiltered sentence, and the filtered one
+ *    once the host or status filter narrows it — finding F42), rows named by
+ *    the fleet list, and the host id fallback when the fleet list could not be
+ *    loaded.
  * 3. The filters: a host and a status choice each reach `GET /api/v1/deployments`
  *    as `host_id` / `status`, a new window moves `from`/`to`, no request ever
  *    carries a `step`, `bucket` or `resolution` (AAP 0.4.4, 0.7.3), and a host
@@ -192,6 +194,7 @@ const FILTERS_GROUP = 'Deployment history filters';
 const LOADING_HOSTS_MESSAGE = 'Loading hosts…';
 const EMPTY_FLEET_MESSAGE = 'No hosts are enrolled yet.';
 const EMPTY_HISTORY_MESSAGE = 'No deployments in this window.';
+const EMPTY_FILTERED_HISTORY_MESSAGE = 'No deployments match these filters in this window.';
 const HOSTS_UNAVAILABLE_HINT = 'The host list is unavailable.';
 const OPERATOR_ONLY_REASON = 'Requires the operator role';
 
@@ -485,6 +488,40 @@ describe('DeploymentsPage: the History panel', () => {
       await within(region(HISTORY_CARD)).findByText(EMPTY_HISTORY_MESSAGE),
     ).toBeInTheDocument();
     expect(within(region(HISTORY_CARD)).getByRole('table', { name: HISTORY_TABLE })).toBeInTheDocument();
+  });
+
+  it('says no deployment matches the filters once the history is narrowed', async () => {
+    mountPage(loadedHandlers());
+
+    // Unfiltered, the empty history reads as an empty window.
+    expect(
+      await within(region(HISTORY_CARD)).findByText(EMPTY_HISTORY_MESSAGE),
+    ).toBeInTheDocument();
+
+    // The host options come from the fleet list, so wait for them to arrive.
+    expect(await within(filters()).findByRole('option', { name: HOST_B.name })).toBeInTheDocument();
+    fireEvent.change(within(filters()).getByRole('combobox', { name: 'Filter by host' }), {
+      target: { value: HOST_B.id },
+    });
+    expect(
+      await within(region(HISTORY_CARD)).findByText(EMPTY_FILTERED_HISTORY_MESSAGE),
+    ).toBeInTheDocument();
+    expect(within(region(HISTORY_CARD)).queryByText(EMPTY_HISTORY_MESSAGE)).toBeNull();
+
+    // An applied status filter narrows it the same way, and clearing the host
+    // filter on its own returns the unfiltered sentence.
+    fireEvent.change(within(filters()).getByRole('combobox', { name: 'Filter by host' }), {
+      target: { value: '' },
+    });
+    expect(
+      await within(region(HISTORY_CARD)).findByText(EMPTY_HISTORY_MESSAGE),
+    ).toBeInTheDocument();
+    fireEvent.change(within(filters()).getByRole('combobox', { name: 'Status' }), {
+      target: { value: 'succeeded' },
+    });
+    expect(
+      await within(region(HISTORY_CARD)).findByText(EMPTY_FILTERED_HISTORY_MESSAGE),
+    ).toBeInTheDocument();
   });
 
   it('lists a deployment under the host name from the fleet list', async () => {

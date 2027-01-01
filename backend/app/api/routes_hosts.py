@@ -116,7 +116,8 @@ from app.db.models import (
     ServiceCheck,
 )
 from app.influx.client import get_influx
-from app.influx.queries import Resolution, metric_query
+from app.influx.fleet_queries import fleet_latest_query, fleet_trend_query
+from app.influx.queries import Resolution, choose_resolution, metric_query, parse_window
 from app.schemas.common import AppError, ErrorCode, new_ulid, validated_host_id
 from app.schemas.hosts import (
     AgentTokenResponse,
@@ -128,6 +129,9 @@ from app.schemas.hosts import (
     HostLatestMetrics,
     HostRead,
     HostResponse,
+    HostSummaryList,
+    HostSummaryMetrics,
+    HostSummaryRow,
     HostUpdate,
     LogSourceCreate,
     LogSourceRead,
@@ -139,6 +143,7 @@ from app.schemas.hosts import (
     ServiceCheckUpdate,
 )
 from app.schemas.logs import LogBackfillRequest, LogBackfillResponse
+from app.schemas.metrics import SeriesPoint
 from app.schemas.services import ServiceProbeRequest, ServiceProbeResponse
 from app.security.allowlist import validate_log_path
 from app.security.tokens import auth_failures, mint_agent_token
@@ -680,6 +685,193 @@ async def _latest_metrics(host_id: str) -> HostLatestMetrics:
     return _summarise_samples(cpu_records, mem_records, disk_records, net_records)
 
 
+# ----------------------------------------------------------------- fleet summary read
+
+# Whole-host CPU utilisation is a percentage, so the idle complement sums to 100
+# — the derivation `_summarise_samples` applies to the newest sample.
+_FLEET_CPU_TOTAL_BASE: Final[float] = 100.0
+
+# The one CPU field the fleet summary's newest-sample and trend reads carry,
+# named as the column records are matched on rather than as query text: the
+# measurements, fields and tag predicates of the Flux strings live in
+# `app.influx.fleet_queries`.
+_FLEET_CPU_FIELD: Final[str] = "usage_idle"
+
+
+def _summary_statement() -> Any:
+    """Return the single statement listing the fleet summary's hosts and its size.
+
+    The fleet projection of :func:`_fleet_statement` plus one scalar subquery
+    carrying the size of the whole fleet: the summary states both the rows in
+    view and the fleet they were filtered from, and the count before the label
+    and status filters is the same number on every row, so one statement answers
+    both.
+    """
+    fleet_total = select(func.count()).select_from(Host).scalar_subquery()
+    return _fleet_statement().add_columns(fleet_total.label("fleet_total"))
+
+
+def _records_by_host(records: Sequence[Any]) -> dict[str, list[Any]]:
+    """Group one fleet-wide query's records by the ``host_id`` column they carry.
+
+    The fleet queries keep ``host_id`` on every record precisely so a record can
+    be attributed to its host here. A record whose host column is missing, empty
+    or not text names no host and is dropped rather than failing the summary.
+    """
+    grouped: dict[str, list[Any]] = {}
+    for record in records:
+        values = _flux_values(record)
+        host_id = values.get("host_id")
+        if not isinstance(host_id, str) or not host_id:
+            continue
+        grouped.setdefault(host_id, []).append(record)
+    return grouped
+
+
+def _trend_points(records: Sequence[Any]) -> list[SeriesPoint]:
+    """Return one host's whole-host CPU utilisation points, ordered by time.
+
+    Each point is ``100 - usage_idle``, the derivation the newest-sample summary
+    uses, for every record carrying a timestamp and a finite value. A record of
+    another field, without a usable time or without a finite value is dropped, so
+    no point can carry a number JSON cannot represent. The points are sorted by
+    time because the rows of one fleet-wide query arrive interleaved across hosts.
+    """
+    points: list[tuple[datetime, float]] = []
+    for record in records:
+        values = _flux_values(record)
+        if values.get("_field") != _FLEET_CPU_FIELD:
+            continue
+        moment = _flux_time(values)
+        number = _flux_number(values)
+        if moment is None or number is None:
+            continue
+        points.append((moment, _FLEET_CPU_TOTAL_BASE - number))
+    points.sort(key=lambda point: point[0])
+    return points
+
+
+def _summarise_fleet_metrics(
+    host_ids: Sequence[str],
+    cpu_records: Sequence[Any],
+    mem_records: Sequence[Any],
+    disk_records: Sequence[Any],
+    trend_records: Sequence[Any],
+) -> dict[str, HostSummaryMetrics]:
+    """Reduce the four fleet-wide reads to one metric summary per host.
+
+    The numbers are the ones :class:`~app.schemas.hosts.HostSummaryMetrics` names,
+    derived exactly as :func:`_summarise_samples` derives the host detail
+    summary's: ``cpu_percent`` is the newest cpu sample's ``100 - usage_idle``,
+    ``mem_percent`` the newest ``used_percent``, ``disk_percent`` the fullest
+    filesystem's newest ``used_percent`` across paths, and ``collected_at`` the
+    newest of those three sample times. ``cpu_trend`` is the whole window's
+    ``usage_idle`` points in time order, complemented to utilisation.
+
+    A host the fleet queries returned no record for is answered with an empty
+    summary — nulls and an empty trend — which is what a host that has never
+    reported looks like.
+    """
+    cpu_by_host = _records_by_host(cpu_records)
+    mem_by_host = _records_by_host(mem_records)
+    disk_by_host = _records_by_host(disk_records)
+    trend_by_host = _records_by_host(trend_records)
+
+    summaries: dict[str, HostSummaryMetrics] = {}
+    for host_id in host_ids:
+        moments: list[datetime] = []
+
+        idle = _latest_sample(_newest_by_series(cpu_by_host.get(host_id, ()), "usage_idle", ()))
+        cpu_percent: float | None = None
+        if idle is not None:
+            cpu_percent = _FLEET_CPU_TOTAL_BASE - idle[1]
+            moments.append(idle[0])
+
+        memory = _latest_sample(_newest_by_series(mem_by_host.get(host_id, ()), "used_percent", ()))
+        mem_percent: float | None = None
+        if memory is not None:
+            mem_percent = memory[1]
+            moments.append(memory[0])
+
+        disks = _newest_by_series(disk_by_host.get(host_id, ()), "used_percent", ("path",))
+        disk_latest = _latest_sample(disks)
+        disk_percent: float | None = None
+        if disk_latest is not None:
+            disk_percent = max(value for _, value in disks.values())
+            moments.append(disk_latest[0])
+
+        summaries[host_id] = HostSummaryMetrics(
+            collected_at=max(moments) if moments else None,
+            cpu_percent=cpu_percent,
+            mem_percent=mem_percent,
+            disk_percent=disk_percent,
+            cpu_trend=_trend_points(trend_by_host.get(host_id, ())),
+        )
+    return summaries
+
+
+async def _fleet_metrics(
+    host_ids: Sequence[str],
+    start: datetime,
+    stop: datetime,
+    now: datetime,
+) -> dict[str, HostSummaryMetrics]:
+    """Read the four fleet-wide queries that summarise every host at once.
+
+    The number of store reads is fixed at four however many hosts are in view —
+    cpu, memory and disk newest samples over the last ten minutes on the raw
+    bucket, and one CPU trend over the caller's window at the resolution
+    :func:`app.influx.queries.choose_resolution` picks for it — so the fleet
+    overview's time-series cost no longer grows with the size of the fleet. The
+    four reads are independent, so they are issued concurrently (the store client
+    is documented safe to share across coroutines on one event loop,
+    ``app.influx.client``).
+
+    A ``storage_unavailable`` failure from any read is answered with an empty
+    mapping rather than an error: every row then carries an empty
+    :class:`~app.schemas.hosts.HostSummaryMetrics`, so the fleet table, its status
+    counts and its last-report ages still render while the time-series store is
+    away (the rule ``GET /hosts/{id}`` applies, plan 0.14.1). Any other error
+    propagates, because nothing else here can happen and hiding it would hide a
+    defect.
+    """
+    latest_start = now - _LATEST_METRICS_WINDOW
+    resolution = choose_resolution(start, stop, now=now)
+    # Every query is rendered before any read starts: the builders validate the
+    # host ids, the family and the window, so a refusal there raises with no
+    # coroutine left un-awaited behind it.
+    cpu_query = fleet_latest_query("cpu", host_ids, latest_start, now)
+    mem_query = fleet_latest_query("mem", host_ids, latest_start, now)
+    disk_query = fleet_latest_query("disk", host_ids, latest_start, now)
+    trend_query = fleet_trend_query(host_ids, start, stop, resolution)
+    store = get_influx()
+    results = await asyncio.gather(
+        store.query(cpu_query),
+        store.query(mem_query),
+        store.query(disk_query),
+        store.query(trend_query),
+        return_exceptions=True,
+    )
+    for result in results:
+        if isinstance(result, BaseException) and (
+            not isinstance(result, AppError) or result.code is not ErrorCode.storage_unavailable
+        ):
+            # Any failure that is not the store being away is unexpected here, so
+            # it propagates rather than joining the degraded answer.
+            raise result
+    records: list[list[Any]] = []
+    for result in results:
+        if isinstance(result, BaseException):
+            logger.info(
+                "fleet summary answered without metrics: time-series store unavailable",
+                extra={"host_count": len(host_ids)},
+            )
+            return {}
+        records.append(result)
+    cpu_records, mem_records, disk_records, trend_records = records
+    return _summarise_fleet_metrics(host_ids, cpu_records, mem_records, disk_records, trend_records)
+
+
 # --------------------------------------------------------------- agent configuration push
 
 
@@ -984,6 +1176,99 @@ async def list_hosts(
     for host in hosts:
         realtime.hub.mark_host_known(host.id)
     return hosts
+
+
+@router.get("/summary", response_model=HostSummaryList)
+async def fleet_summary(
+    session: deps.SessionDep,
+    _viewer: deps.ViewerDep,
+    label: str | None = Query(
+        default=None,
+        description="Exact label filter written as key=value.",
+    ),
+    status: str | None = Query(
+        default=None,
+        description="One of the six host status values.",
+    ),
+    from_: str | None = Query(
+        default=None,
+        alias="from",
+        description="Window start: an ISO-8601 timestamp or a relative look-back such as -1h.",
+    ),
+    to: str | None = Query(
+        default=None,
+        description="Window end as an ISO-8601 timestamp; absent, it ends at now.",
+    ),
+) -> HostSummaryList:
+    """List the fleet with each host's newest samples and its CPU trend.
+
+    The fleet overview's one aggregate read: the hosts ``GET /hosts`` lists —
+    same filters, same order, same ceiling, same projection — each carrying the
+    newest cpu, memory and disk sample and the CPU trend its row's sparkline
+    draws. The host rows are one SQL statement, whatever the fleet's size, and
+    the time series are four concurrent fleet-wide store reads whatever the
+    number of hosts (``app.influx.fleet_queries``), so neither count grows with
+    the fleet.
+
+    ``total`` is the size of the whole fleet before ``label`` and ``status``
+    narrow the rows, so the header states both numbers from this one response. A
+    filter that matches nothing answers ``total`` all the same, read with one
+    extra count when no row carries it; an empty filtered fleet issues no store
+    read at all, because there is no host to summarise.
+
+    ``from`` and ``to`` are the trend window, parsed by
+    :func:`app.influx.queries.parse_window`: relative look-backs or ISO-8601
+    timestamps, both absent is the six-hour default, and an invalid window is
+    ``422 invalid_range``. The resolution is chosen from the window by
+    :func:`app.influx.queries.choose_resolution` and is never a request
+    parameter.
+
+    A ``storage_unavailable`` failure leaves every row's metrics empty and the
+    answer ``200``, the rule ``GET /hosts/{id}`` applies, so the fleet table
+    still renders while the time-series store is away (plan 0.14.1).
+    """
+    now = _now()
+    start, stop = parse_window(from_, to, now=now)
+
+    statement = _summary_statement()
+    if label is not None:
+        key, value = _parse_label_filter(label)
+        statement = statement.join(
+            HostLabel,
+            sa.and_(
+                HostLabel.host_id == Host.id,
+                HostLabel.key == key,
+                HostLabel.value == value,
+            ),
+        )
+    if status is not None:
+        statement = statement.where(Host.status == _validated_status_filter(status))
+    statement = statement.order_by(Host.name, Host.id).limit(_MAX_HOST_ROWS)
+    rows = (await session.execute(statement)).all()
+
+    hosts = [_host_read(row) for row in rows]
+    if rows:
+        total = int(rows[0].fleet_total or 0)
+    else:
+        # No row carries the fleet size when the filter matched nothing, so the
+        # one count is read on its own: the header still states the fleet's size.
+        total = int((await session.execute(select(func.count()).select_from(Host))).scalar_one())
+
+    # Every host the summary returns is one the dashboard can open, so the hub is
+    # told each exists, exactly as `list_hosts` does for the fleet list.
+    for host in hosts:
+        realtime.hub.mark_host_known(host.id)
+
+    metrics: dict[str, HostSummaryMetrics] = {}
+    if hosts:
+        metrics = await _fleet_metrics([host.id for host in hosts], start, stop, now)
+    return HostSummaryList(
+        total=total,
+        hosts=[
+            HostSummaryRow(host=host, metrics=metrics.get(host.id, HostSummaryMetrics()))
+            for host in hosts
+        ],
+    )
 
 
 @router.post("", response_model=HostCreated, status_code=201)

@@ -168,6 +168,20 @@ let socket: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let pingTimer: ReturnType<typeof setInterval> | null = null;
 
+/**
+ * Window over which `host.metric_summary` envelopes share one fleet-list
+ * invalidation. Every host reports once per report interval, so invalidating
+ * `['hosts']` per envelope would refetch the fleet list and the fleet summary
+ * once per host report — a cost that grows with the size of the fleet (plan
+ * 0.1.3 sizes the deployment at 200 hosts). One fleet refresh per two seconds
+ * keeps the fleet view well inside the one-report-interval bound of N5 while
+ * capping the refresh rate independently of how many hosts report (plan 0.4.5).
+ */
+const FLEET_REFRESH_COALESCE_MS = 2_000;
+
+/** Re-arms the coalesced fleet refresh; `null` while no window is open. */
+let fleetRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
 /** Whether a `mintTicket` call is in flight, so two attempts cannot race for one socket. */
 let mintingTicket = false;
 
@@ -309,6 +323,7 @@ function teardown(): void {
   connectionEpoch += 1;
   mintingTicket = false;
   clearReconnectTimer();
+  clearFleetRefreshTimer();
   stopPing();
   const current = socket;
   // Cleared before closing: `close()` fires the close handler synchronously in
@@ -440,6 +455,13 @@ function clearReconnectTimer(): void {
   if (reconnectTimer !== null) {
     cancelTimeout(reconnectTimer);
     reconnectTimer = null;
+  }
+}
+
+function clearFleetRefreshTimer(): void {
+  if (fleetRefreshTimer !== null) {
+    cancelTimeout(fleetRefreshTimer);
+    fleetRefreshTimer = null;
   }
 }
 
@@ -575,13 +597,15 @@ function dispatch(envelope: StreamEnvelope): void {
       invalidate(queryKeys.host(envelope.data.host_id));
       return;
     case 'host.metric_summary':
-      invalidate(HOSTS_PREFIX);
-      // A report's headline values land every interval, and they are what the
-      // fleet overview's top-consumer panels read under `['host', id]` through
-      // the shared 15 s host-detail poll. Plan 0.4.5 pushes no host row, so
-      // that poll is the refresh; this push brings it forward the moment a
-      // report lands, so the panels never show metrics older than one report
-      // interval (N5). The host subtree goes with the fleet list.
+      // A report's headline values land every interval and are what the fleet
+      // overview's consumer panels and sparklines read, under the `['hosts']`
+      // prefix the aggregate summary query sits in. That list is coalesced: a
+      // fleet-sized burst of reports must not turn into one fleet refetch per
+      // host, so the first report of a window refreshes the fleet view at push
+      // latency and the rest of the window rides on it (N5 bounds the staleness
+      // by one report interval, far longer than the window). The reporting
+      // host's own subtree is not shared and stays immediate.
+      invalidateFleetList();
       invalidate(queryKeys.host(envelope.data.host_id));
       return;
     case 'alert.state':
@@ -622,6 +646,24 @@ function invalidate(queryKey: readonly unknown[]): void {
     return;
   }
   void attachedClient.invalidateQueries({ queryKey });
+}
+
+/**
+ * Invalidate the fleet-list prefixes at most once per coalesce window. The
+ * first call after the window closes invalidates immediately, so one host's
+ * report still reaches the fleet view at push latency; calls inside the window
+ * return without invalidation, because the refresh that opened the window
+ * either is in flight or has just landed. Only `host.metric_summary` uses this
+ * — a rare `host.status` transition invalidates `['hosts']` directly.
+ */
+function invalidateFleetList(): void {
+  if (fleetRefreshTimer !== null) {
+    return;
+  }
+  invalidate(HOSTS_PREFIX);
+  fleetRefreshTimer = scheduleTimeout(() => {
+    fleetRefreshTimer = null;
+  }, FLEET_REFRESH_COALESCE_MS);
 }
 
 /**

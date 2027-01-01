@@ -66,6 +66,7 @@ import {
   useDeployments,
   useHost,
   useHostMetrics,
+  useHostSummaries,
   useHosts,
   useIncidents,
   useLogSearch,
@@ -506,6 +507,20 @@ describe('queryKeys', () => {
     expect(['hosts']).toEqual(filtered.slice(0, 1));
   });
 
+  it('keys the fleet summary under [\'hosts\'] so the stream invalidation reaches it', () => {
+    expect(queryKeys.hostSummaries()).toEqual(['hosts', 'summary', null]);
+    expect(queryKeys.hostSummaries({ label: 'env=prod', from: '-1h' })).toEqual([
+      'hosts',
+      'summary',
+      { label: 'env=prod', from: '-1h' },
+    ]);
+    // The stream hook invalidates `['hosts']` on `host.status` and
+    // `host.metric_summary`, and every host mutation invalidates the same root:
+    // the summary sits under it rather than in a tree of its own.
+    expect(['hosts']).toEqual(queryKeys.hostSummaries().slice(0, 1));
+    expect(['hosts']).toEqual(queryKeys.hostSummaries({ label: 'env=prod' }).slice(0, 1));
+  });
+
   it.each([
     ['hostMetrics', queryKeys.hostMetrics(HOST_ID, 'cpu', '1h')],
     ['hostContainers', queryKeys.hostContainers(HOST_ID, true)],
@@ -631,9 +646,9 @@ describe('hostDetailQueryOptions', () => {
 
     const options = hostDetailQueryOptions(hostId);
 
-    // `useHost` spreads these options and so does the fleet overview's consumer
-    // fan-out, so both must land on the one `['host', id]` cache entry the
-    // stream hook invalidates (AAP 0.7.1).
+    // `useHost` spreads these options and so does `ContainerList`, so both must
+    // land on the one `['host', id]` cache entry the stream hook invalidates
+    // (AAP 0.7.1).
     expect(options.queryKey).toEqual(queryKeys.host(hostId));
     expect(options.queryKey).toEqual(['host', hostId]);
 
@@ -670,10 +685,9 @@ describe('hostMetricsQueryOptions', () => {
       rangeKey: '1h',
     });
 
-    // `useHostMetrics` spreads these options and so does the fleet overview's
-    // trend fan-out, so both land on the one
-    // `['host', id, 'metrics', family, rangeKey]` entry under the `['host', id]`
-    // prefix the stream hook invalidates (AAP 0.7.1).
+    // `useHostMetrics` spreads these options, so every chart screen lands on
+    // the one `['host', id, 'metrics', family, rangeKey]` entry under the
+    // `['host', id]` prefix the stream hook invalidates (AAP 0.7.1).
     expect(options.queryKey).toEqual(queryKeys.hostMetrics(hostId, 'cpu', '1h'));
     expect(options.queryKey).toEqual(['host', hostId, 'metrics', 'cpu', '1h']);
 
@@ -912,6 +926,16 @@ const WIRE_CASES: ReadonlyArray<WireCase> = [
     name: 'useHosts({label: \'\', status: undefined})',
     useHook: () => useHosts({ label: '', status: undefined }),
     target: '/api/v1/hosts',
+  },
+  {
+    name: 'useHostSummaries()',
+    useHook: () => useHostSummaries(),
+    target: '/api/v1/hosts/summary',
+  },
+  {
+    name: 'useHostSummaries({label, from})',
+    useHook: () => useHostSummaries({ label: 'env=prod', from: '-1h' }),
+    target: '/api/v1/hosts/summary?label=env%3Dprod&from=-1h',
   },
   {
     name: 'useHost(\'h 1\')',
@@ -1342,6 +1366,10 @@ describe('read hooks: the enabled guards', () => {
     useHook: () => UseQueryResult<unknown, ApiRequestError>;
   }> = [
     { name: 'useHosts', useHook: () => useHosts(undefined, { enabled: false }) },
+    {
+    name: 'useHostSummaries',
+    useHook: () => useHostSummaries(undefined, { enabled: false }),
+    },
     { name: 'useHost', useHook: () => useHost(HOST_ID, { enabled: false }) },
     {
     name: 'useHostMetrics',
@@ -1441,6 +1469,14 @@ describe('read hooks: poll cadences (AAP 0.4.5)', () => {
     name: 'useHosts',
     useHook: () => useHosts(),
     response: { body: [] },
+    intervalMs: 15_000,
+    },
+    {
+    // Fleet overview's aggregate read: push invalidates ['hosts'], 15 s is the
+    // fallback poll, the same cadence the fleet list runs at.
+    name: 'useHostSummaries',
+    useHook: () => useHostSummaries(),
+    response: { body: { total: 0, hosts: [] } },
     intervalMs: 15_000,
     },
     {

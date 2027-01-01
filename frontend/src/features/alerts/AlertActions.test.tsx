@@ -111,6 +111,20 @@ function toLocalInput(date: Date): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+/**
+ * The locale format the silence toast prints its instant in — the same options
+ * the alert row's "silenced until" column uses — so the expectation holds in any
+ * locale and zone instead of pinning one output string.
+ */
+const SILENCED_UNTIL_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'short',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
 /** The acknowledge endpoint's request path for the fixture instance. */
 const ACK_PATH = '/api/v1/alerts/42/ack';
 const RESOLVE_PATH = '/api/v1/alerts/42/resolve';
@@ -325,9 +339,13 @@ describe('AlertActions: silence', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull();
     });
-    expect(
-      await screen.findByText(`web-1 CPU above 90% silenced until ${until.toISOString()}`),
-    ).toBeInTheDocument();
+    const feedback = await screen.findByRole('status');
+    expect(feedback).toHaveTextContent(
+      `web-1 CPU above 90% silenced until ${SILENCED_UNTIL_FORMATTER.format(until)}`,
+    );
+    // The toast names the operator's wall clock, never the raw UTC instant the
+    // request body carries.
+    expect(feedback).not.toHaveTextContent(until.toISOString());
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['alerts'] });
   });
 

@@ -11,13 +11,22 @@
  *   re-issues the request, and an empty fleet names the action that enrols a
  *   host rather than showing six empty panels (AAP 0.7.5, 0.14.1).
  * - The host scope is controlled by this page and split the way AAP 0.7.3
- *   requires: a label is a server-side `?label=key=value` on `GET /hosts`
- *   while the summary cards, the silent-host card and the host-name lookup
- *   keep reading the unfiltered fleet; the free-text search is client-side
- *   with no request of its own; a host pick is a jump to `/hosts/{id}`.
- * - The top-consumer panels read `latest_metrics` from `GET /hosts/{id}` for
- *   the hosts in view, bounded by `CONSUMER_HOST_LIMIT`, and a host whose
- *   detail read carries no report contributes nothing rather than a zero.
+ *   requires: a label is a server-side `?label=key=value` on
+ *   `GET /hosts/summary` while the free-text search is client-side with no
+ *   request of its own; the summary cards and the silent-host card count the
+ *   rows in view. The filter row renders the label filter and the search only:
+ *   the app shell's header owns the one host picker on screen (QA finding F08).
+ * - Every count is accurate for what the panel shows (QA findings F69, F71,
+ *   F91): the silent-host card lists a host past its report interval and a
+ *   pending host that has never reported, a consumer caption names the hosts it
+ *   plotted whenever a family is missing a value, and the summary cards follow
+ *   the same filter as the table and the subtitle beside them.
+ * - One aggregate read answers the whole screen. `GET /hosts/summary` carries
+ *   every host's newest cpu, memory and disk sample and its CPU trend, so the
+ *   table, the top-consumer panels and the row sparklines all come from one
+ *   request — one per mount and per 15 s poll, and no per-host request at all
+ *   (QA finding F08, AAP 0.4.4, 0.7.3). A host whose summary carries no
+ *   percentage contributes nothing to the bars rather than a zero.
  * - Firing alerts are listed worst first with the operator-gated acknowledge /
  *   resolve / silence controls, so AAP 0.7.5's fleet-overview alert actions are
  *   reachable from this screen: an operator acknowledges a row and the list
@@ -47,12 +56,9 @@ import type {
   AlertWithContext,
   AuthUser,
   Deployment,
-  HostCounts,
-  HostDetailResponse,
-  HostLatestMetrics,
   HostSummary,
-  MetricResponse,
-  MetricSeries,
+  HostSummaryMetrics,
+  HostSummaryRow,
   SeriesPoint,
   StreamClientMessage,
   StreamEnvelope,
@@ -67,11 +73,7 @@ import type {
   StubResponse,
   WebSocketFakeRegistry,
 } from '../../test/render';
-import {
-  CONSUMER_HOST_LIMIT,
-  FIRING_ALERTS_LIMIT,
-  FleetOverviewPage,
-} from './FleetOverviewPage';
+import { FIRING_ALERTS_LIMIT, FleetOverviewPage } from './FleetOverviewPage';
 
 /* ============================================================================
  * Fixtures
@@ -93,6 +95,10 @@ const STALE_REPORT_ISO = '2026-05-04T10:09:30.000Z';
 const WEB_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1W';
 const DB_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1X';
 const CACHE_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1Y';
+/** The host still enrolling that has never had a report accepted. */
+const PENDING_NEW_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1Z';
+/** The pending host that has reported at least once. */
+const PENDING_REPORTED_ID = '01JQZX9K3M4N5P6Q7R8S9T0V2A';
 
 /**
  * The signed-in identity. Both halves of the address are assembled at run time
@@ -117,8 +123,8 @@ const STREAM_TICKET = { ticket: 'stream-ticket-1', expires_at: '2026-05-04T10:16
 /** Path prefixes the stub resolves a host id out of. */
 const HOST_PATH_PREFIX = '/api/v1/hosts/';
 
-/** Path of one host's chart series, the id in the one segment before `/metrics`. */
-const HOST_METRICS_PATH = /^\/api\/v1\/hosts\/([^/]+)\/metrics$/;
+/** The one aggregate endpoint the screen reads for its whole fleet. */
+const HOST_SUMMARY_PATH = '/api/v1/hosts/summary';
 
 /** The captions the two tables render, which is how a case finds each one. */
 const FLEET_TABLE_CAPTION = 'Fleet hosts';
@@ -131,6 +137,9 @@ const EMPTY_FLEET_MESSAGE =
 const NO_MATCH_MESSAGE = 'No hosts match this filter.';
 const CLEAR_FILTERS_LABEL = 'Clear filters';
 const NOT_REPORTING_TITLE = 'Hosts not reporting';
+const NOT_REPORTING_EMPTY_MESSAGE = 'No hosts in view are overdue for a report.';
+/** The age the card and the table print for a host with no report on record. */
+const NEVER_REPORTED_LABEL = 'never reported';
 const RECENT_DEPLOYMENTS_TITLE = 'Recent deployments';
 const TOP_CPU_TITLE = 'Top CPU consumers';
 const TOP_MEMORY_TITLE = 'Top memory consumers';
@@ -146,9 +155,6 @@ const OPERATOR_ROLE_REASON = 'Requires the operator role';
 /** Headings of the two stand-in routes, so a case reads the route that opened. */
 const HOST_DETAIL_WITNESS = 'host detail screen';
 const HOST_DEPLOYMENTS_WITNESS = 'host deployments screen';
-
-/** Counts `GET /api/v1/hosts/{id}` reports beside the host row. */
-const COUNTS: HostCounts = { open_alerts: 0, services: 0, deployments: 0, log_sources: 0 };
 
 /** The uniform error envelope the API sends on a non-2xx response (AAP 0.7.3). */
 function errorEnvelope(code: string, message: string): object {
@@ -178,22 +184,24 @@ function hostSummary(
   };
 }
 
-/** One `latest_metrics` record: every percentage the case does not name is unreported. */
-function latestMetrics(overrides: Partial<HostLatestMetrics> = {}): HostLatestMetrics {
+/** One host's metric summary: every percentage the case does not name is unreported. */
+function summaryMetrics(overrides: Partial<HostSummaryMetrics> = {}): HostSummaryMetrics {
   return {
     collected_at: NOW_ISO,
     cpu_percent: null,
     mem_percent: null,
     disk_percent: null,
-    net_recv_bps: null,
-    net_sent_bps: null,
+    cpu_trend: [],
     ...overrides,
   };
 }
 
-/** A host's detail response carrying the newest sample per family. */
-function hostDetail(host: HostSummary, metrics: HostLatestMetrics): HostDetailResponse {
-  return { host, counts: COUNTS, latest_metrics: metrics };
+/** One summary row: a host and the metric summary the aggregate read reports beside it. */
+function summaryRow(
+  host: HostSummary,
+  metrics: HostSummaryMetrics = summaryMetrics(),
+): HostSummaryRow {
+  return { host, metrics };
 }
 
 /** The reporting web host: up, freshly reported, carrying a prod label. */
@@ -209,20 +217,23 @@ const DB_HOST = hostSummary(DB_ID, 'db-1', {
   labels: { env: 'staging' },
 });
 
-/** A third host whose detail read carries a report with no percentage at all. */
+/** A third host whose summary carries no percentage at all. */
 const CACHE_HOST = hostSummary(CACHE_ID, 'cache-1', { labels: { env: 'prod' } });
 
-/** The detail reads of the two-host fleet most cases mount. */
-const TWO_HOST_DETAILS: Readonly<Record<string, HostDetailResponse>> = {
-  [WEB_ID]: hostDetail(
-    WEB_HOST,
-    latestMetrics({ cpu_percent: 91.5, mem_percent: 42.5, disk_percent: 61.25 }),
-  ),
-  [DB_ID]: hostDetail(
-    DB_HOST,
-    latestMetrics({ cpu_percent: 12, mem_percent: 88, disk_percent: 30 }),
-  ),
-};
+/**
+ * The host still enrolling that has never reported: `status: 'pending'` with no
+ * `last_report_at`, the state the summary read reports for a host whose agent
+ * has not delivered a first sample.
+ */
+const PENDING_NEW_HOST = hostSummary(PENDING_NEW_ID, 'enrolling-1', {
+  status: 'pending',
+  last_report_at: null,
+});
+
+/** The pending host that has reported: its state is pending, its report exists. */
+const PENDING_REPORTED_HOST = hostSummary(PENDING_REPORTED_ID, 'enrolling-2', {
+  status: 'pending',
+});
 
 /**
  * Spacing of the CPU trend fixtures' points: one report interval, the cadence
@@ -231,32 +242,46 @@ const TWO_HOST_DETAILS: Readonly<Record<string, HostDetailResponse>> = {
 const REPORT_INTERVAL_MS = 30_000;
 
 /**
- * A CPU metrics response carrying one `usage_idle` series — the field the agent
- * actually reports. `usage_total` is deliberately not stored: the API derives
- * whole-host utilisation as `100 - usage_idle` (backend/app/schemas/agent.py), so
- * this is the shape `GET /hosts/{id}/metrics` answers with (AAP 0.4.2, 0.7.2).
+ * Whole-host CPU utilisation points for the last hour, one report interval
+ * apart, in the shape `GET /hosts/summary` reports `cpu_trend`. The agent
+ * reports `usage_idle` and stores no `usage_total`: the server derives
+ * whole-host utilisation as `100 - usage_idle` (backend/app/schemas/agent.py,
+ * AAP 0.4.2 / 0.7.2), so the samples arrive already complemented.
  */
-function cpuIdleMetrics(idleValues: readonly number[]): MetricResponse {
-  const points = idleValues.map(
+function cpuTrend(utilisationValues: readonly number[]): SeriesPoint[] {
+  return utilisationValues.map(
     (value, index): SeriesPoint => [
-      new Date(NOW - (idleValues.length - index) * REPORT_INTERVAL_MS).toISOString(),
+      new Date(NOW - (utilisationValues.length - index) * REPORT_INTERVAL_MS).toISOString(),
       value,
     ],
   );
-  const series: MetricSeries = { field: 'usage_idle', tag: {}, points };
-  return { resolution: 'raw', series: [series] };
 }
 
 /**
- * The chart-series reads of the two-host fleet: `web-1` reported three samples
- * inside the window, while `db-1`'s read landed with no series at all. Both hosts
- * therefore reach the table's Trend column — one as a sparkline, one as
- * Sparkline's `no data` state (AAP 0.6.2, 0.7.5).
+ * The aggregate read of the two-host fleet most cases mount: `web-1` reported
+ * CPU, memory, disk and three CPU-trend samples, while `db-1`'s trend is empty.
+ * Both hosts therefore reach the table's Trend column — one as a sparkline, one
+ * as Sparkline's `no data` state (AAP 0.6.2, 0.7.5).
  */
-const TWO_HOST_METRICS: Readonly<Record<string, MetricResponse>> = {
-  [WEB_ID]: cpuIdleMetrics([62, 55, 70]),
-  [DB_ID]: { resolution: 'raw', series: [] },
-};
+const TWO_HOST_ROWS: readonly HostSummaryRow[] = [
+  summaryRow(
+    WEB_HOST,
+    summaryMetrics({
+      cpu_percent: 91.5,
+      mem_percent: 42.5,
+      disk_percent: 61.25,
+      cpu_trend: cpuTrend([38, 45, 30]),
+    }),
+  ),
+  summaryRow(
+    DB_HOST,
+    summaryMetrics({
+      cpu_percent: 12,
+      mem_percent: 88,
+      disk_percent: 30,
+    }),
+  ),
+];
 
 /** Rule ids and names the alert fixtures carry, so both states are distinguishable. */
 const CRITICAL_RULE: AlertRule = {
@@ -376,13 +401,20 @@ function sessionHandlers(): FetchStubHandlers {
 
 /** What the stub answers for one case's fleet, alerts and deployment history. */
 interface FleetFixture {
-  readonly hosts: readonly HostSummary[];
-  /** Host id → the body `GET /hosts/{id}` answers with. */
-  readonly details: Readonly<Record<string, unknown>>;
-  /** Host id → the body `GET /hosts/{id}/metrics` answers with, for the row sparklines. */
-  readonly metrics?: Readonly<Record<string, MetricResponse>>;
+  /** The rows `GET /hosts/summary` answers with, in the fleet's own order. */
+  readonly rows: readonly HostSummaryRow[];
+  /** The fleet's size before filters; defaults to the number of rows supplied. */
+  readonly total?: number;
   readonly alerts?: readonly AlertWithContext[];
   readonly deployments?: readonly Deployment[];
+}
+
+/** Whether a host carries the `key=value` label a `?label=` filter names. */
+function matchesLabel(host: HostSummary, label: string): boolean {
+  const separator = label.indexOf('=');
+  const key = separator === -1 ? label : label.slice(0, separator);
+  const value = separator === -1 ? null : label.slice(separator + 1);
+  return value === null ? key in host.labels : host.labels[key] === value;
 }
 
 /**
@@ -409,64 +441,34 @@ function alertTransition(
 }
 
 /**
- * The four reads the screen composes, answered from the fixtures of one case,
- * plus the three transitions `AlertActions` posts.
+ * The one aggregate fleet read, answered from the fixture of one case, plus the
+ * alert and deployment reads and the three transitions `AlertActions` posts.
  *
- * The handlers mirror the server's own filtering rather than repeating it: a
- * `?label=key=value` narrows `GET /hosts` and a `?state=` narrows
- * `GET /alerts`, and a host id no detail fixture names answers `404` so a
- * fan-out the case did not expect fails loudly instead of hanging.
+ * The handler mirrors the server's own filtering rather than repeating it: a
+ * `?label=key=value` narrows the rows while `total` stays the fleet's size
+ * before the filters. No per-host handler is registered, so a request to
+ * `/hosts/{id}` or `/hosts/{id}/metrics` has no answer and throws instead of
+ * passing unnoticed.
  */
 function fleetHandlers(fixture: FleetFixture): FetchStubHandlers {
   const alerts = fixture.alerts ?? [];
   const deployments = fixture.deployments ?? [];
 
   return {
-    'GET /api/v1/hosts': (call) => {
+    'GET /api/v1/hosts/summary': (call) => {
       const label = new URL(call.url).searchParams.get('label');
-      if (label === null) {
-        return { body: fixture.hosts };
-      }
-      const separator = label.indexOf('=');
-      const key = separator === -1 ? label : label.slice(0, separator);
-      const value = separator === -1 ? null : label.slice(separator + 1);
+      const rows =
+        label === null
+          ? fixture.rows
+          : fixture.rows.filter((row) => matchesLabel(row.host, label));
       return {
-        body: fixture.hosts.filter((host) =>
-          value === null ? key in host.labels : host.labels[key] === value,
-        ),
+        body: { total: fixture.total ?? fixture.rows.length, hosts: rows },
       };
     },
-    'GET /api/v1/hosts/:id': (call) => {
-      const hostId = decodeURIComponent(call.path.slice(HOST_PATH_PREFIX.length));
-      const body = fixture.details[hostId];
-      if (body === undefined) {
-        return {
-          status: 404,
-          body: errorEnvelope('not_found', `no fixture for host ${hostId}`),
-        };
-      }
-      return { body };
-    },
-    // The host row's sparkline read (AAP 0.6.2): answered from the per-host
-    // fixture of the id decoded out of the path. The page asks for the CPU
-    // family and nothing else, so an unexpected family throws rather than
-    // painting a trend from the wrong family's points.
-    'GET /api/v1/hosts/:id/metrics': (call) => {
-      const family = new URL(call.url).searchParams.get('family');
-      if (family !== 'cpu') {
-        throw new Error(`the fleet overview requested an unexpected metrics family: ${String(family)}`);
-      }
-      const match = HOST_METRICS_PATH.exec(call.path);
-      const hostId = decodeURIComponent(match?.[1] ?? '');
-      const body = fixture.metrics?.[hostId];
-      if (body === undefined) {
-        return {
-          status: 404,
-          body: errorEnvelope('not_found', `no metrics fixture for host ${hostId}`),
-        };
-      }
-      return { body };
-    },
+    // `HostScopeSelector` builds its host and label options from the flat fleet
+    // list, so that one read still happens; it is a single fixed request and
+    // never grows with the fleet.
+    'GET /api/v1/hosts': () => ({ body: fixture.rows.map((row) => row.host) }),
     'GET /api/v1/alerts': (call) => {
       const state = new URL(call.url).searchParams.get('state');
       return {
@@ -488,9 +490,9 @@ function LocationWitness(): ReactElement {
 }
 
 /**
- * The page at `/` plus stand-ins for the two routes it navigates to, so a host
- * pick and a deployment row are asserted as the route that opened rather than
- * as an internal call.
+ * The page at `/` plus stand-ins for the two routes it links or navigates to,
+ * so a deployment row is asserted as the route that opened rather than as an
+ * internal call, and the host-detail stand-in is what a host link would open.
  */
 function PageRoutes(): ReactElement {
   return (
@@ -610,6 +612,22 @@ async function waitForTable(caption: string): Promise<HTMLElement> {
   return screen.getByRole('table', { name: caption });
 }
 
+/** Every aggregate summary call the stub answered, oldest first. */
+function summaryCalls(harness: PageHarness): FetchStub['calls'] {
+  return harness.stub.callsFor('GET', HOST_SUMMARY_PATH);
+}
+
+/**
+ * Every request the stub saw to a per-host path — `/hosts/{id}` or
+ * `/hosts/{id}/metrics` — which the fleet overview must issue none of. The
+ * aggregate path is excluded by name because a `:id` pattern would match it.
+ */
+function perHostPaths(harness: PageHarness): string[] {
+  return harness.stub.calls
+    .filter((call) => call.path.startsWith(HOST_PATH_PREFIX) && call.path !== HOST_SUMMARY_PATH)
+    .map((call) => call.path);
+}
+
 beforeEach(() => {
   resetAuthForTests();
   resetStreamForTests();
@@ -638,8 +656,7 @@ describe('FleetOverviewPage — the fleet it paints', () => {
   it('names the cold start, then paints the summary cards, the silent host, the table, the three consumer charts and the recent deployments', async () => {
     mountPage(
       fleetHandlers({
-        hosts: [WEB_HOST, DB_HOST],
-        details: TWO_HOST_DETAILS,
+        rows: TWO_HOST_ROWS,
         alerts: ALERTS,
         deployments: [OLDER_DEPLOYMENT, NEWER_DEPLOYMENT],
       }),
@@ -713,14 +730,14 @@ describe('FleetOverviewPage — the fleet it paints', () => {
   });
 
   it('replaces the body with the error state and re-issues the fleet read from Retry', async () => {
-    let hostsReads = 0;
+    let summaryReads = 0;
     const harness = mountPage({
-      ...fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }),
-      'GET /api/v1/hosts': () => {
-        hostsReads += 1;
-        return hostsReads === 1
+      ...fleetHandlers({ rows: TWO_HOST_ROWS }),
+      'GET /api/v1/hosts/summary': () => {
+        summaryReads += 1;
+        return summaryReads === 1
           ? { status: 503, body: errorEnvelope('unavailable', 'Fleet store is unavailable') }
-          : { body: [WEB_HOST, DB_HOST] };
+          : { body: { total: TWO_HOST_ROWS.length, hosts: TWO_HOST_ROWS } };
       },
     });
 
@@ -732,29 +749,122 @@ describe('FleetOverviewPage — the fleet it paints', () => {
     expect(screen.queryByRole('table', { name: FLEET_TABLE_CAPTION })).toBeNull();
     expect(screen.queryByText(LOADING_MESSAGE)).toBeNull();
 
-    const fleetReadsBeforeRetry = harness.stub.callsFor('GET', '/api/v1/hosts').length;
+    const summaryReadsBeforeRetry = summaryCalls(harness).length;
     fireEvent.click(screen.getByRole('button', { name: RETRY_LABEL }));
 
     await waitUntil(() => {
-      expect(harness.stub.callsFor('GET', '/api/v1/hosts').length).toBeGreaterThan(
-        fleetReadsBeforeRetry,
-      );
+      expect(summaryCalls(harness).length).toBeGreaterThan(summaryReadsBeforeRetry);
       expect(bodyRows(hostTable())).toHaveLength(2);
     });
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('names the action that enrols a host when the fleet is empty', async () => {
-    const harness = mountPage(fleetHandlers({ hosts: [], details: {} }));
+    const harness = mountPage(fleetHandlers({ rows: [] }));
 
     await waitUntil(() => {
       expect(screen.getByText(EMPTY_FLEET_MESSAGE)).toBeInTheDocument();
     });
-    // No empty table, no empty charts and no detail fan-out: an unenrolled
+    // No empty table, no empty charts and no per-host read at all: an unenrolled
     // fleet is one sentence naming Settings (AAP 0.7.5).
     expect(screen.queryByRole('table', { name: FLEET_TABLE_CAPTION })).toBeNull();
     expect(screen.queryByRole('region', { name: TOP_CPU_TITLE })).toBeNull();
-    expect(harness.stub.callsFor('GET', '/api/v1/hosts/:id')).toHaveLength(0);
+    expect(summaryCalls(harness)).toHaveLength(1);
+    expect(perHostPaths(harness)).toEqual([]);
+  });
+});
+
+/* ============================================================================
+ * Hosts not reporting
+ * ========================================================================== */
+
+describe('FleetOverviewPage — hosts not reporting', () => {
+  it('lists a pending host that has never reported, worst first, beside the silent host', async () => {
+    mountPage(
+      fleetHandlers({
+        rows: [
+          summaryRow(WEB_HOST),
+          summaryRow(DB_HOST, summaryMetrics({ cpu_percent: 12 })),
+          summaryRow(PENDING_NEW_HOST),
+          summaryRow(PENDING_REPORTED_HOST),
+        ],
+      }),
+    );
+    await waitUntil(() => {
+      expect(bodyRows(hostTable())).toHaveLength(4);
+    });
+
+    const card = panel(NOT_REPORTING_TITLE);
+    const items = within(card).getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+
+    // The never-reported host leads: it has gone longest without a report. Its
+    // row keeps the pending badge the API reported and the age reads `never
+    // reported` (QA finding F69).
+    const neverReported = items[0];
+    if (neverReported === undefined) {
+      throw new Error('the silent-host card rendered no rows');
+    }
+    expect(neverReported).toHaveTextContent('enrolling-1');
+    expect(neverReported).toHaveTextContent('pending');
+    expect(neverReported).toHaveTextContent(NEVER_REPORTED_LABEL);
+    expect(within(card).getByRole('link', { name: 'enrolling-1' })).toHaveAttribute(
+      'href',
+      `/hosts/${PENDING_NEW_ID}`,
+    );
+
+    // The silent host that did report follows with the age of its last report.
+    const silent = items[1];
+    if (silent === undefined) {
+      throw new Error('the silent-host card listed only one row');
+    }
+    expect(silent).toHaveTextContent('db-1');
+    expect(silent).toHaveTextContent('6m 0s ago');
+
+    // A pending host whose report exists is on schedule, so it is not listed;
+    // nor is the host that reported at the pinned instant.
+    expect(within(card).queryByText('enrolling-2')).toBeNull();
+    expect(within(card).queryByText('web-1')).toBeNull();
+    expect(within(card).queryByText(NOT_REPORTING_EMPTY_MESSAGE)).toBeNull();
+  });
+
+  it('states no host in view is overdue for a report when every row is on schedule', async () => {
+    mountPage(
+      fleetHandlers({
+        rows: [summaryRow(WEB_HOST), summaryRow(PENDING_REPORTED_HOST)],
+      }),
+    );
+    await waitUntil(() => {
+      expect(bodyRows(hostTable())).toHaveLength(2);
+    });
+
+    const card = panel(NOT_REPORTING_TITLE);
+    expect(within(card).getByText(NOT_REPORTING_EMPTY_MESSAGE)).toBeInTheDocument();
+    // The card speaks for the hosts in view, never for the whole fleet: the
+    // sentence it used to print claimed every host was reporting on schedule.
+    expect(within(card).queryByText('Every host is reporting on schedule.')).toBeNull();
+  });
+
+  it('follows the rows the search leaves, so a hidden silent host empties the card', async () => {
+    mountPage(
+      fleetHandlers({
+        rows: [summaryRow(WEB_HOST), summaryRow(DB_HOST), summaryRow(PENDING_NEW_HOST)],
+      }),
+    );
+    await waitUntil(() => {
+      expect(bodyRows(hostTable())).toHaveLength(3);
+    });
+
+    const card = panel(NOT_REPORTING_TITLE);
+    expect(within(card).getAllByRole('listitem')).toHaveLength(2);
+
+    fireEvent.change(screen.getByLabelText('Search'), { target: { value: 'web' } });
+
+    await waitUntil(() => {
+      expect(bodyRows(hostTable())).toHaveLength(1);
+      expect(within(card).getByText(NOT_REPORTING_EMPTY_MESSAGE)).toBeInTheDocument();
+    });
+    expect(within(card).queryByRole('listitem')).toBeNull();
   });
 });
 
@@ -763,10 +873,8 @@ describe('FleetOverviewPage — the fleet it paints', () => {
  * ========================================================================== */
 
 describe('FleetOverviewPage — the controlled host scope', () => {
-  it('sends the chosen label to GET /hosts as key=value while the summary cards keep counting the whole fleet', async () => {
-    const harness = mountPage(
-      fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }),
-    );
+  it('sends the chosen label to GET /hosts/summary as key=value and counts the rows in view', async () => {
+    const harness = mountPage(fleetHandlers({ rows: TWO_HOST_ROWS }));
     await waitForTwoHostTable();
 
     fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'env=prod' } });
@@ -776,30 +884,39 @@ describe('FleetOverviewPage — the controlled host scope', () => {
       expect(within(hostTable()).getByText('web-1')).toBeInTheDocument();
       expect(within(hostTable()).queryByText('db-1')).toBeNull();
     });
+    // The rows in view narrowed to one while the fleet's size stayed two.
     expect(screen.getByText('1 of 2 hosts')).toBeInTheDocument();
 
     // The label reached the server as one `key=value` query parameter, which is
-    // the only filter `GET /hosts` accepts (AAP 0.7.3).
-    const labelCall = harness.stub
-      .callsFor('GET', '/api/v1/hosts')
-      .find((call) => new URL(call.url).searchParams.get('label') === 'env=prod');
+    // the only filter `GET /hosts/summary` accepts (AAP 0.7.3).
+    const labelCall = summaryCalls(harness).find(
+      (call) => new URL(call.url).searchParams.get('label') === 'env=prod',
+    );
     expect(labelCall?.url).toContain('?label=env%3Dprod');
 
-    // The fleet, not the filter, is what the summary says: every status card
-    // still counts both hosts, and the silent-host card still names db-1.
-    expect(screen.getAllByText('of 2 hosts')).toHaveLength(6);
-    expect(within(panel('down')).getByText('of 2 hosts')).toBeInTheDocument();
+    // The cards and the silent-host card count the rows in view: one host is
+    // `up`, none is `down`, and db-1 has left the silent-host list with the
+    // filter that hid it. A one-host view reads `of 1 host`, never `of 1 hosts`
+    // (QA finding F91).
+    expect(screen.getAllByText('of 1 host')).toHaveLength(6);
+    expect(screen.queryByText('of 1 hosts')).toBeNull();
+    expect(within(panel('up')).getByText('1')).toBeInTheDocument();
+    expect(within(panel('down')).getByText('0')).toBeInTheDocument();
     expect(
-      within(panel(NOT_REPORTING_TITLE)).getByRole('link', { name: 'db-1' }),
+      within(panel(NOT_REPORTING_TITLE)).queryByRole('link', { name: 'db-1' }),
+    ).toBeNull();
+    expect(
+      within(panel(NOT_REPORTING_TITLE)).getByText(NOT_REPORTING_EMPTY_MESSAGE),
     ).toBeInTheDocument();
+    // The label filter is a server parameter, so the screen issued no per-host
+    // read for the host it hid either.
+    expect(perHostPaths(harness)).toEqual([]);
   });
 
   it('narrows the rows from the search box on the client, with no fleet read of its own', async () => {
-    const harness = mountPage(
-      fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }),
-    );
+    const harness = mountPage(fleetHandlers({ rows: TWO_HOST_ROWS }));
     await waitForTwoHostTable();
-    const fleetReadsBeforeSearch = harness.stub.callsFor('GET', '/api/v1/hosts').length;
+    const readsBeforeSearch = summaryCalls(harness).length;
 
     fireEvent.change(screen.getByLabelText('Search'), { target: { value: 'web' } });
 
@@ -814,28 +931,33 @@ describe('FleetOverviewPage — the controlled host scope', () => {
       expect(bodyRows(hostTable())).toHaveLength(1);
       expect(within(hostTable()).getByText('db-1')).toBeInTheDocument();
     });
-    // `GET /hosts` has no `q` parameter in the API, so narrowing the rows asks
-    // the server for nothing: the filter is the screen's own.
-    expect(harness.stub.callsFor('GET', '/api/v1/hosts')).toHaveLength(fleetReadsBeforeSearch);
+    // `GET /hosts/summary` has no `q` parameter in the API, so narrowing the
+    // rows asks the server for nothing: the filter is the screen's own.
+    expect(summaryCalls(harness)).toHaveLength(readsBeforeSearch);
   });
 
-  it('jumps to the host detail when a host is picked', async () => {
-    mountPage(fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }));
+  it('renders no Host combobox of its own, leaving the shell the one host picker', async () => {
+    mountPage(fleetHandlers({ rows: TWO_HOST_ROWS }));
     await waitForTwoHostTable();
 
-    fireEvent.change(screen.getByRole('combobox', { name: 'Host scope' }), {
-      target: { value: DB_ID },
-    });
-
-    await waitUntil(() => {
-      expect(screen.getByText(HOST_DETAIL_WITNESS)).toBeInTheDocument();
-    });
-    expect(screen.getByText(`path /hosts/${DB_ID}`)).toBeInTheDocument();
-    expect(screen.queryByText(HOST_DEPLOYMENTS_WITNESS)).toBeNull();
+    // The app shell's header mounts the one host picker on every screen, and
+    // its choice opens `/hosts/{id}`, so this page's filter row offers the
+    // label filter and the host search only: a second host combobox with the
+    // same options and value cannot return here (QA finding F08).
+    const filterGroup = screen.getByRole('group', { name: 'Fleet filters' });
+    expect(within(filterGroup).queryByRole('combobox', { name: 'Host' })).toBeNull();
+    expect(within(filterGroup).getByRole('combobox', { name: 'Label' })).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('searchbox', { name: 'Search' })).toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'Host' })).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Host scope' })).toBeNull();
+    // Without a host picker the page has nothing to navigate to on its own, so
+    // the route stays on the fleet overview.
+    expect(screen.getByText('path /')).toBeInTheDocument();
+    expect(screen.queryByText(HOST_DETAIL_WITNESS)).toBeNull();
   });
 
   it('says nothing matches and restores the whole list from Clear filters', async () => {
-    mountPage(fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }));
+    mountPage(fleetHandlers({ rows: TWO_HOST_ROWS }));
     await waitForTwoHostTable();
 
     fireEvent.change(screen.getByLabelText('Search'), { target: { value: 'nothing-like-this' } });
@@ -846,14 +968,53 @@ describe('FleetOverviewPage — the controlled host scope', () => {
     // The table and the consumer panels stand down: a filtered-out fleet is
     // one message plus the way back, never an empty table.
     expect(screen.queryByRole('table', { name: FLEET_TABLE_CAPTION })).toBeNull();
-    expect(screen.queryByRole('region', { name: TOP_CPU_TITLE })).toBeNull();
+    for (const title of [TOP_CPU_TITLE, TOP_MEMORY_TITLE, TOP_DISK_TITLE]) {
+      expect(screen.queryByRole('region', { name: title }), title).toBeNull();
+    }
     expect(screen.getByText('0 of 2 hosts')).toBeInTheDocument();
+    // The summary cards follow the same filter as the subtitle and the table:
+    // six host cards over the zero rows in view, not the two-host fleet
+    // (QA finding F91).
+    expect(screen.getAllByText('of 0 hosts')).toHaveLength(6);
+    expect(screen.queryByText('of 2 hosts')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: CLEAR_FILTERS_LABEL }));
 
     await waitForTwoHostTable();
     expect(screen.queryByText(NO_MATCH_MESSAGE)).toBeNull();
     expect(screen.getByText('2 of 2 hosts')).toBeInTheDocument();
+  });
+
+  it('answers the whole screen from one GET /hosts/summary per mount and per 15 s poll, with no per-host read', async () => {
+    const harness = mountPage(fleetHandlers({ rows: TWO_HOST_ROWS }));
+    await waitForTwoHostTable();
+
+    // One aggregate read answered the mount, asking for the fixed one-hour
+    // trend window and no label filter: the server picks the resolution from
+    // that window (AAP 0.4.4, 0.6.4).
+    const mounted = summaryCalls(harness);
+    expect(mounted).toHaveLength(1);
+    const mountedCall = mounted[0];
+    if (mountedCall === undefined) {
+      throw new Error('the screen issued no summary read');
+    }
+    const query = new URL(mountedCall.url).searchParams;
+    expect(query.get('from')).toBe('-1h');
+    expect(query.get('label')).toBeNull();
+    expect([...query.keys()].sort()).toEqual(['from']);
+    expect(perHostPaths(harness)).toEqual([]);
+
+    // With the stream down the 15-second fallback poll is what refreshes the
+    // screen, and it re-issues the one aggregate read rather than one request
+    // per host (QA finding F08, AAP 0.4.5).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+
+    await waitUntil(() => {
+      expect(summaryCalls(harness)).toHaveLength(2);
+    });
+    expect(perHostPaths(harness)).toEqual([]);
   });
 });
 
@@ -862,47 +1023,46 @@ describe('FleetOverviewPage — the controlled host scope', () => {
  * ========================================================================== */
 
 describe('FleetOverviewPage — top consumers', () => {
-  it('reads each visible host detail once and charts only the hosts that reported a value', async () => {
+  it('charts the percentages one aggregate read reported for the hosts in view', async () => {
     const harness = mountPage(
       fleetHandlers({
-        hosts: [WEB_HOST, DB_HOST, CACHE_HOST],
-        details: {
-          [WEB_ID]: TWO_HOST_DETAILS[WEB_ID],
-          // A host that reported two families and no disk, a detail read that
-          // carries no report at all, and one whose report holds no percentage:
-          // an unreported family must be absent rather than a zero.
-          [DB_ID]: hostDetail(DB_HOST, latestMetrics({ cpu_percent: 12, mem_percent: 88 })),
-          [CACHE_ID]: hostDetail(CACHE_HOST, latestMetrics()),
-        },
+        rows: [
+          summaryRow(
+            WEB_HOST,
+            summaryMetrics({ cpu_percent: 91.5, mem_percent: 42.5, disk_percent: 61.25 }),
+          ),
+          // A host that reported two families and no disk, and one whose summary
+          // carries no percentage at all: an unreported family must be absent
+          // rather than a zero.
+          summaryRow(DB_HOST, summaryMetrics({ cpu_percent: 12, mem_percent: 88 })),
+          summaryRow(CACHE_HOST, summaryMetrics()),
+        ],
       }),
     );
     await waitUntil(() => {
-      expect(harness.stub.callsFor('GET', '/api/v1/hosts/:id')).toHaveLength(3);
+      expect(bodyRows(hostTable())).toHaveLength(3);
     });
 
-    // One detail read per host in view, in the order the table lists them.
-    const detailPaths = harness.stub
-      .callsFor('GET', '/api/v1/hosts/:id')
-      .map((call) => new URL(call.url).pathname);
-    expect(detailPaths).toEqual([
-      `/api/v1/hosts/${WEB_ID}`,
-      `/api/v1/hosts/${DB_ID}`,
-      `/api/v1/hosts/${CACHE_ID}`,
-    ]);
+    // The three panels and the table come from the one aggregate read: no
+    // per-host detail read is issued for any of the three hosts.
+    expect(summaryCalls(harness)).toHaveLength(1);
+    expect(perHostPaths(harness)).toEqual([]);
 
     // Each panel is drawn from its own family's values, largest first: web-1
     // leads on CPU, db-1 on memory, and web-1 is the only host that reported a
-    // disk percentage at all.
-    const expectedTicks: readonly (readonly [string, readonly string[]])[] = [
-      [TOP_CPU_TITLE, ['web-1', 'db-1']],
-      [TOP_MEMORY_TITLE, ['db-1', 'web-1']],
-      [TOP_DISK_TITLE, ['web-1']],
+    // disk percentage at all. Its caption names the bars it plotted beside the
+    // hosts in view, because cache-1 reported no value and db-1 none for disk
+    // (QA finding F71).
+    const expectedPanels: readonly (readonly [string, readonly string[], string])[] = [
+      [TOP_CPU_TITLE, ['web-1', 'db-1'], '2 hosts plotted · 3 hosts in view'],
+      [TOP_MEMORY_TITLE, ['db-1', 'web-1'], '2 hosts plotted · 3 hosts in view'],
+      [TOP_DISK_TITLE, ['web-1'], '1 host plotted · 3 hosts in view'],
     ];
-    for (const [title, ticks] of expectedTicks) {
+    for (const [title, ticks, caption] of expectedPanels) {
       await waitForDeferredChart(() => {
         const card = panel(title);
         expect(card.querySelector('svg'), title).not.toBeNull();
-        expect(within(card).getByText('3 hosts in view')).toBeInTheDocument();
+        expect(within(card).getByText(caption), title).toBeInTheDocument();
         expect(
           within(card)
             .getAllByText(/^(web-1|db-1|cache-1)$/)
@@ -915,59 +1075,63 @@ describe('FleetOverviewPage — top consumers', () => {
     }
   });
 
-  it('bounds the fan-out at CONSUMER_HOST_LIMIT and says how many hosts are in view', async () => {
-    const fleetSize = CONSUMER_HOST_LIMIT + 1;
-    const hosts = Array.from({ length: fleetSize }, (_, index) =>
-      hostSummary(`01JQCAP0000000000000000${String(index).padStart(2, '0')}`, `host-${String(index)}`),
-    );
-    const details: Record<string, unknown> = {};
-    for (const [index, host] of hosts.entries()) {
-      details[host.id] = hostDetail(
-        host,
-        latestMetrics({ cpu_percent: index, mem_percent: index, disk_percent: index }),
-      );
-    }
-    const harness = mountPage(fleetHandlers({ hosts, details }));
-
-    const caption = `${String(fleetSize)} hosts in view · showing the first ${String(CONSUMER_HOST_LIMIT)} of ${String(fleetSize)}`;
+  it('captions a complete family with the hosts in view and a partial one with the hosts it plotted', async () => {
+    // Four hosts in view: three report every family and the fourth reports CPU
+    // only, so CPU is complete while memory and disk are each missing a value.
+    const cpuOnlyHost = hostSummary('01JQZX9K3M4N5P6Q7R8S9T0V2B', 'batch-1');
+    const rows = [
+      summaryRow(
+        WEB_HOST,
+        summaryMetrics({ cpu_percent: 91.5, mem_percent: 42.5, disk_percent: 61.25 }),
+      ),
+      summaryRow(
+        DB_HOST,
+        summaryMetrics({ cpu_percent: 12, mem_percent: 88, disk_percent: 30 }),
+      ),
+      summaryRow(
+        CACHE_HOST,
+        summaryMetrics({ cpu_percent: 40, mem_percent: 50, disk_percent: 20 }),
+      ),
+      summaryRow(cpuOnlyHost, summaryMetrics({ cpu_percent: 3 })),
+    ];
+    mountPage(fleetHandlers({ rows }));
     await waitUntil(() => {
-      expect(within(panel(TOP_CPU_TITLE)).getByText(caption)).toBeInTheDocument();
+      expect(bodyRows(hostTable())).toHaveLength(4);
     });
 
-    // One detail read per host in view, never more than the cap, and the host
-    // past the cap was never asked for.
-    const detailPaths = harness.stub
-      .callsFor('GET', '/api/v1/hosts/:id')
-      .map((call) => new URL(call.url).pathname);
-    expect(detailPaths).toHaveLength(CONSUMER_HOST_LIMIT);
-    const lastHost = hosts[fleetSize - 1];
-    if (lastHost === undefined) {
-      throw new Error('the generated fleet is missing its last host');
-    }
-    expect(detailPaths).not.toContain(`/api/v1/hosts/${lastHost.id}`);
+    await waitUntil(() => {
+      // Every host in view is plotted for CPU, so the caption keeps its original
+      // wording; a family missing a value names both counts (QA finding F71).
+      expect(within(panel(TOP_CPU_TITLE)).getByText('4 hosts in view')).toBeInTheDocument();
+      expect(
+        within(panel(TOP_MEMORY_TITLE)).getByText('3 hosts plotted · 4 hosts in view'),
+      ).toBeInTheDocument();
+      expect(
+        within(panel(TOP_DISK_TITLE)).getByText('3 hosts plotted · 4 hosts in view'),
+      ).toBeInTheDocument();
+    });
   });
 
-  it('keeps refreshing the consumer detail reads on the shared 15 s poll with the stream down', async () => {
-    const harness = mountPage(
-      fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }),
-    );
+  it('keeps refreshing the aggregate read on the 15 s fallback poll with the stream down', async () => {
+    const harness = mountPage(fleetHandlers({ rows: TWO_HOST_ROWS }));
+    await waitForTwoHostTable();
     await waitUntil(() => {
-      expect(harness.stub.callsFor('GET', '/api/v1/hosts/:id')).toHaveLength(2);
+      expect(summaryCalls(harness)).toHaveLength(1);
     });
 
     // No `host.metric_summary` envelope is sent and the socket is never opened,
-    // so the only thing that can refresh the three consumer charts is the 15 s
-    // host-detail poll the fan-out shares with `useHost`: AAP 0.4.5 pushes no
-    // host row, so this poll is the refresh, and at 15 s it keeps them within
-    // N5's one-report-interval bound.
-    const detailReadsBefore = harness.stub.callsFor('GET', '/api/v1/hosts/:id').length;
+    // so the only thing that can refresh the consumer charts and the sparklines
+    // is the 15 s fallback poll on the aggregate read: at 15 s it keeps the
+    // screen within N5's one-report-interval bound (AAP 0.4.5).
+    const readsBefore = summaryCalls(harness).length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_000);
     });
 
     await waitUntil(() => {
-      expect(harness.stub.callsFor('GET', '/api/v1/hosts/:id')).toHaveLength(detailReadsBefore + 2);
+      expect(summaryCalls(harness)).toHaveLength(readsBefore + 1);
     });
+    expect(perHostPaths(harness)).toEqual([]);
   });
 });
 
@@ -984,94 +1148,75 @@ function trendLabel(hostName: string): string {
 const NO_TREND_TITLE = 'No CPU trend series available for this host';
 
 describe('FleetOverviewPage — host row sparklines', () => {
-  it('reads each visible host CPU series for the window and draws the row trends', async () => {
-    const harness = mountPage(
-      fleetHandlers({
-        hosts: [WEB_HOST, DB_HOST],
-        details: TWO_HOST_DETAILS,
-        metrics: TWO_HOST_METRICS,
-      }),
-    );
+  it('draws each row from the CPU trend one aggregate read reported for the last hour', async () => {
+    const harness = mountPage(fleetHandlers({ rows: TWO_HOST_ROWS }));
     await waitForTwoHostTable();
 
-    // One CPU metrics read per host in view. Only `family`, `from` and `to`
-    // reach the wire: the server picks the resolution from the window and
-    // accepts no client-supplied step, bucket or resolution (AAP 0.6.4, 0.7.3).
-    await waitUntil(() => {
-      expect(harness.stub.callsFor('GET', '/api/v1/hosts/:id/metrics')).toHaveLength(2);
-    });
-    const metricCalls = harness.stub.callsFor('GET', '/api/v1/hosts/:id/metrics');
-    expect(metricCalls.map((call) => new URL(call.url).pathname)).toEqual([
-      `/api/v1/hosts/${WEB_ID}/metrics`,
-      `/api/v1/hosts/${DB_ID}/metrics`,
-    ]);
-    for (const call of metricCalls) {
-      const query = new URL(call.url).searchParams;
-      expect(query.get('family')).toBe('cpu');
-      expect([...query.keys()].sort()).toEqual(['family', 'from', 'to']);
-      const from = Date.parse(query.get('from') ?? '');
-      const to = Date.parse(query.get('to') ?? '');
-      expect(from).toBeLessThan(to);
-      expect(to).toBe(NOW);
+    // The trend comes from the summary response the mount already made: the
+    // page asks for the fixed one-hour window and the server picks the
+    // resolution for it, with no client-supplied step or bucket (AAP 0.6.4,
+    // 0.7.3), and no per-host metrics read is issued at all.
+    const reads = summaryCalls(harness);
+    expect(reads).toHaveLength(1);
+    const read = reads[0];
+    if (read === undefined) {
+      throw new Error('the screen issued no summary read');
     }
+    expect(new URL(read.url).searchParams.get('from')).toBe('-1h');
+    expect(perHostPaths(harness)).toEqual([]);
 
     // The Trend column sits in the fleet table, between Status and Last report.
     expect(within(hostTable()).getByRole('columnheader', { name: 'Trend' })).toBeInTheDocument();
 
-    // web-1's series holds three usable samples, so its row draws the sparkline;
-    // db-1's read landed with no series, so its row says `no data` rather than
+    // web-1's summary carries three trend points, so its row draws the
+    // sparkline; db-1's trend is empty, so its row says `no data` rather than
     // drawing an empty axis (AAP 0.7.5). Both are deferred charts, so the rows
     // are waited for.
     await waitForDeferredChart(() => {
-      expect(within(hostTable()).getByRole('img', { name: trendLabel('web-1') })).toBeInTheDocument();
-      expect(within(hostTable()).getByRole('group', { name: trendLabel('db-1') })).toHaveTextContent(
-        'no data',
-      );
+      expect(
+        within(hostTable()).getByRole('img', { name: trendLabel('web-1') }),
+      ).toBeInTheDocument();
+      expect(
+        within(hostTable()).getByRole('group', { name: trendLabel('db-1') }),
+      ).toHaveTextContent('no data');
     });
   });
 
-  it('bounds the trend fan-out at CONSUMER_HOST_LIMIT and leaves the host past it without a chart', async () => {
-    const fleetSize = CONSUMER_HOST_LIMIT + 1;
-    const hosts = Array.from({ length: fleetSize }, (_, index) =>
-      hostSummary(
-        `01JQTRD00000000000000000${String(index).padStart(2, '0')}`,
-        `host-${String(index)}`,
+  it('charts every host in view from the one aggregate read, however large the fleet', async () => {
+    const fleetSize = 51;
+    const rows = Array.from({ length: fleetSize }, (_, index) =>
+      summaryRow(
+        hostSummary(
+          `01JQTRD00000000000000000${String(index).padStart(2, '0')}`,
+          `host-${String(index)}`,
+        ),
+        summaryMetrics({
+          cpu_percent: index,
+          cpu_trend: cpuTrend([40 + (index % 20), 55]),
+        }),
       ),
     );
-    const details: Record<string, unknown> = {};
-    const metrics: Record<string, MetricResponse> = {};
-    for (const [index, host] of hosts.entries()) {
-      details[host.id] = hostDetail(host, latestMetrics({ cpu_percent: index }));
-      metrics[host.id] = cpuIdleMetrics([40 + (index % 20), 55]);
-    }
-    const harness = mountPage(fleetHandlers({ hosts, details, metrics }));
+    const harness = mountPage(fleetHandlers({ rows }));
 
     await waitUntil(() => {
       expect(bodyRows(hostTable())).toHaveLength(fleetSize);
     });
 
-    // The fan-out reads the same capped slice the consumer panels read, and the
-    // host past the cap is never asked for (AAP 0.6.4).
+    // One aggregate read answered the whole fleet: the query count does not grow
+    // with the number of hosts, and every row carries its own sparkline.
+    expect(summaryCalls(harness)).toHaveLength(1);
+    expect(perHostPaths(harness)).toEqual([]);
+    // The caption counts the capped bars beside the hosts in view: ten bars
+    // drawn from fifty-one hosts (TOP_CONSUMERS_LIMIT, QA finding F71).
     await waitUntil(() => {
-      expect(harness.stub.callsFor('GET', '/api/v1/hosts/:id/metrics')).toHaveLength(
-        CONSUMER_HOST_LIMIT,
-      );
+      expect(
+        within(panel(TOP_CPU_TITLE)).getByText('10 hosts plotted · 51 hosts in view'),
+      ).toBeInTheDocument();
     });
-    const lastHost = hosts[fleetSize - 1];
-    if (lastHost === undefined) {
-      throw new Error('the generated fleet is missing its last host');
-    }
-    const metricPaths = harness.stub
-      .callsFor('GET', '/api/v1/hosts/:id/metrics')
-      .map((call) => new URL(call.url).pathname);
-    expect(metricPaths).not.toContain(`/api/v1/hosts/${lastHost.id}/metrics`);
-
-    // The rows inside the cap carry sparklines, and the one beyond it shows the
-    // muted placeholder rather than a `no data` chart: its series was never read.
     await waitForDeferredChart(() => {
-      expect(within(hostTable()).getAllByRole('img')).toHaveLength(CONSUMER_HOST_LIMIT);
-      expect(within(hostTable()).getAllByTitle(NO_TREND_TITLE)).toHaveLength(1);
+      expect(within(hostTable()).getAllByRole('img')).toHaveLength(fleetSize);
     });
+    expect(within(hostTable()).queryAllByTitle(NO_TREND_TITLE)).toEqual([]);
   });
 });
 
@@ -1080,10 +1225,8 @@ describe('FleetOverviewPage — host row sparklines', () => {
  * ========================================================================== */
 
 describe('FleetOverviewPage — the fleet topic', () => {
-  it('refreshes the fleet list and the changed host from a host.status envelope, and releases the topic on unmount', async () => {
-    const harness = mountPage(
-      fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }),
-    );
+  it('re-issues the aggregate read from a host.status envelope, and releases the topic on unmount', async () => {
+    const harness = mountPage(fleetHandlers({ rows: TWO_HOST_ROWS }));
     await waitForTwoHostTable();
 
     // The session bootstrap and the ticket mint are promise chains the fake
@@ -1101,12 +1244,9 @@ describe('FleetOverviewPage — the fleet topic', () => {
       topics: ['fleet'],
     });
 
-    const hostsReadsBefore = harness.stub.callsFor('GET', '/api/v1/hosts').length;
-    const webDetailReadsBefore = harness.stub
-      .callsFor('GET', '/api/v1/hosts/:id')
-      .filter((call) => call.path === `/api/v1/hosts/${WEB_ID}`).length;
+    const summaryReadsBefore = summaryCalls(harness).length;
     // What the push asks the cache to do, recorded beside the refetch it
-    // triggers: the fleet list root and that host's subtree, and nothing else.
+    // triggers: the fleet root and that host's subtree, and nothing else.
     const invalidateSpy = vi.spyOn(harness.queryClient, 'invalidateQueries');
 
     const envelope: StreamEnvelope = {
@@ -1121,18 +1261,15 @@ describe('FleetOverviewPage — the fleet topic', () => {
       socket.emitMessage(envelope);
     });
 
-    // The push invalidates the fleet list and that host's subtree, which is
-    // what re-issues both reads (AAP 0.4.5).
+    // The push invalidates the `['hosts']` root, which the summary key sits
+    // under, so the aggregate read is re-issued and the screen shows the new
+    // status without any per-host request (AAP 0.4.5, QA finding F08).
     await waitUntil(() => {
-      expect(harness.stub.callsFor('GET', '/api/v1/hosts')).toHaveLength(hostsReadsBefore + 1);
-      expect(
-        harness.stub
-          .callsFor('GET', '/api/v1/hosts/:id')
-          .filter((call) => call.path === `/api/v1/hosts/${WEB_ID}`),
-      ).toHaveLength(webDetailReadsBefore + 1);
+      expect(summaryCalls(harness)).toHaveLength(summaryReadsBefore + 1);
     });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['hosts'] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.host(WEB_ID) });
+    expect(perHostPaths(harness)).toEqual([]);
 
     harness.unmount();
 
@@ -1153,8 +1290,7 @@ describe('FleetOverviewPage — recent deployments', () => {
   it('opens a host deployment history from a row, newest first', async () => {
     mountPage(
       fleetHandlers({
-        hosts: [WEB_HOST, DB_HOST],
-        details: TWO_HOST_DETAILS,
+        rows: TWO_HOST_ROWS,
         deployments: [OLDER_DEPLOYMENT, NEWER_DEPLOYMENT],
       }),
     );
@@ -1175,6 +1311,38 @@ describe('FleetOverviewPage — recent deployments', () => {
       expect(screen.getByText(HOST_DEPLOYMENTS_WITNESS)).toBeInTheDocument();
     });
     expect(screen.getByText(`path /hosts/${WEB_ID}/deployments`)).toBeInTheDocument();
+  });
+
+  it('still names a deployment host the search has hidden from the table', async () => {
+    mountPage(
+      fleetHandlers({
+        rows: TWO_HOST_ROWS,
+        // The deployment belongs to web-1; the search below hides web-1 and
+        // leaves only db-1 in the table.
+        deployments: [NEWER_DEPLOYMENT],
+      }),
+    );
+    await waitForTwoHostTable();
+
+    fireEvent.change(screen.getByLabelText('Search'), { target: { value: 'db-1' } });
+
+    await waitUntil(() => {
+      expect(bodyRows(hostTable())).toHaveLength(1);
+      expect(within(hostTable()).getByText('db-1')).toBeInTheDocument();
+      expect(within(hostTable()).queryByText('web-1')).toBeNull();
+    });
+
+    const table = await waitForTable(DEPLOYMENTS_TABLE_CAPTION);
+    const rows = bodyRows(table);
+    expect(rows).toHaveLength(1);
+    const row = rows[0];
+    if (row === undefined) {
+      throw new Error('the deployments table rendered no body rows');
+    }
+    // The host-name lookup covers every row the aggregate read returned, not
+    // only the rows the search left in the table.
+    expect(row).toHaveTextContent('web-1');
+    expect(row).not.toHaveTextContent(WEB_ID);
   });
 });
 
@@ -1211,8 +1379,7 @@ describe('FleetOverviewPage — firing alerts', () => {
     let acknowledged = false;
     const harness = mountPage({
       ...fleetHandlers({
-        hosts: [WEB_HOST, DB_HOST],
-        details: TWO_HOST_DETAILS,
+        rows: TWO_HOST_ROWS,
         alerts: ALERTS,
       }),
       'GET /api/v1/alerts': (call) => {
@@ -1279,8 +1446,7 @@ describe('FleetOverviewPage — firing alerts', () => {
   it('replaces the action controls with the role reason for a viewer and issues no alert request', async () => {
     const harness = mountPage({
       ...fleetHandlers({
-        hosts: [WEB_HOST, DB_HOST],
-        details: TWO_HOST_DETAILS,
+        rows: TWO_HOST_ROWS,
         alerts: ALERTS,
       }),
       'GET /api/v1/auth/me': () => ({ body: VIEWER }),
@@ -1313,8 +1479,7 @@ describe('FleetOverviewPage — firing alerts', () => {
   it('says no alerts are firing when the firing read succeeded with none', async () => {
     mountPage(
       fleetHandlers({
-        hosts: [WEB_HOST, DB_HOST],
-        details: TWO_HOST_DETAILS,
+        rows: TWO_HOST_ROWS,
         alerts: [ACKNOWLEDGED_ALERT],
       }),
     );
@@ -1333,7 +1498,7 @@ describe('FleetOverviewPage — firing alerts', () => {
 
   it('states the alert list is unavailable instead of claiming none are firing', async () => {
     mountPage({
-      ...fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS }),
+      ...fleetHandlers({ rows: TWO_HOST_ROWS }),
       'GET /api/v1/alerts': () => ({
         status: 503,
         body: errorEnvelope('unavailable', 'Alert store is unavailable'),
@@ -1362,7 +1527,7 @@ describe('FleetOverviewPage — firing alerts', () => {
       ),
     );
     mountPage(
-      fleetHandlers({ hosts: [WEB_HOST, DB_HOST], details: TWO_HOST_DETAILS, alerts: generated }),
+      fleetHandlers({ rows: TWO_HOST_ROWS, alerts: generated }),
     );
     await waitForTwoHostTable();
 

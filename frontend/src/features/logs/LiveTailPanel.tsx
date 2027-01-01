@@ -3,11 +3,19 @@
  * `WS /api/v1/logs/tail` (AAP 0.4.5, 0.7.3, 0.7.5, 0.10.2 row 6).
  *
  * One source, one socket, one bounded buffer. The server batches up to 200
- * lines or 500 ms into a `log` frame, so this panel never polls and never
- * re-requests lines over HTTP: everything it renders arrived on the socket.
+ * lines or 500 ms into a `log` frame, so this panel never polls for lines and
+ * never re-requests them over HTTP: every line it renders arrived on the
+ * socket.
  *
- * Four rules shape the component:
+ * Five rules shape the component:
  *
+ * - Host names come from the fleet list, never from the line. A wire line
+ *   names its host by `host_id` alone, so the socket owner reads the fleet
+ *   list (`useHosts`) and resolves the display name onto each row it builds,
+ *   as the stored rows on the same screen already do; a host the list does not
+ *   carry keeps its identifier. The only HTTP this panel makes is the fleet
+ *   read and the ticket mint — the lines themselves only ever arrive on the
+ *   socket.
  * - The socket lives behind `RoleGate required="operator"` (AAP 0.7.3 gives the
  *   log tail the operator role). The gate wraps an inner component that owns
  *   every hook, so a `viewer` mounts nothing that could mint a ticket or open a
@@ -49,10 +57,11 @@
  * sentences and the delay table — are exported so they are testable without a
  * socket; the socket wiring stays thin and delegates to them.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
 
 import { ApiRequestError, mintTicket, wsUrl } from '../../api/client';
+import { useHosts } from '../../api/queries';
 import type { LogEntry, LogTailFrame, StreamTicket } from '../../api/types';
 import { Button } from '../../components/ui/Button';
 import { StateMessage } from '../../components/ui/StateMessage';
@@ -350,12 +359,19 @@ export function appendTailLines(
  * The rows the viewer renders, oldest first: the one dropped-lines marker
  * (only while the tally is above zero) followed by the buffered lines.
  *
- * `host` carries the line's own `host_id`: this panel is handed the host id
- * rather than a display name, so it passes the identifier on untouched instead
- * of inventing a name to put in the column — the same contract
- * `toLogViewerRows` documents.
+ * `host` is the fleet's display name for the line's `host_id` when `hostNames`
+ * carries one: the wire line names its host by identifier only, so the panel —
+ * which holds the fleet list — resolves the name onto the row it builds, the
+ * way the stored rows do (LogViewer.tsx's `toLogViewerRows` contract). It falls
+ * back to the identifier itself for a host the fleet list does not carry — a
+ * loading or failed fleet read, or a host created since — so a line stays
+ * attributable rather than losing its host (AAP 0.14.1), and a blank `host_id`
+ * stays `''` so the viewer keeps omitting the host part of the cell.
  */
-export function toTailRows(buffer: TailBuffer): LogViewerRow[] {
+export function toTailRows(
+  buffer: TailBuffer,
+  hostNames?: ReadonlyMap<string, string>,
+): LogViewerRow[] {
   const rows: LogViewerRow[] = [];
   if (buffer.dropped > 0) {
     rows.push({ kind: 'dropped', key: 'dropped', count: buffer.dropped });
@@ -366,11 +382,25 @@ export function toTailRows(buffer: TailBuffer): LogViewerRow[] {
       ts: line.entry.ts,
       level: line.entry.level,
       source: line.entry.source,
-      host: line.entry.host_id,
+      host: tailRowHost(line.entry.host_id, hostNames),
       message: line.entry.message,
     });
   }
   return rows;
+}
+
+/**
+ * The host a tail row names in the SOURCE cell: the display name the fleet
+ * list carries for `hostId`, else the identifier unchanged, and `''` for a line
+ * that arrived without a host id — `LogViewer` omits the host cell for an empty
+ * string, so a host-less line does not gain a placeholder.
+ */
+function tailRowHost(hostId: string, hostNames?: ReadonlyMap<string, string>): string {
+  if (hostId === '') {
+    return '';
+  }
+  const name = hostNames?.get(hostId);
+  return name !== undefined && name.trim() !== '' ? name : hostId;
 }
 
 /* ============================================================================
@@ -774,6 +804,24 @@ function TailSocket({ hostId, sourceId, sourceName, running }: TailSocketProps):
   // of a socket the panel closed itself schedules no retry.
   const endedRef = useRef(false);
 
+  // The fleet list, for the host names the SOURCE column prints: a tail line
+  // carries `host_id` and no display name, so without this the column shows the
+  // ULID while the stored rows beside it show the host's name. `useHosts` is
+  // the fleet read every screen shares (AAP 0.7.1, 0.14.1) — the same
+  // `['hosts', null]` entry the global Logs page already holds, at the fleet
+  // fallback cadence AAP 0.4.5 sets, and the tail's own lines still arrive only
+  // over the socket. It runs below the role gate, so a viewer fetches nothing.
+  const hostsQuery = useHosts();
+  const hostNames = useMemo(() => {
+    const names = new Map<string, string>();
+    // While the read is loading or has failed the map is empty, so every row
+    // keeps the identifier it arrived with instead of a blank cell.
+    for (const host of hostsQuery.data ?? []) {
+      names.set(host.id, host.name);
+    }
+    return names;
+  }, [hostsQuery.data]);
+
   useEffect(() => {
     pausedRef.current = paused;
   }, [paused]);
@@ -999,7 +1047,7 @@ function TailSocket({ hostId, sourceId, sourceName, running }: TailSocketProps):
   // as paused or live.
   const status: TailStatus = !running ? 'stopped' : paused && phase === 'open' ? 'paused' : phase;
   const socketOpen = running && phase === 'open';
-  const rows = toTailRows(buffer);
+  const rows = toTailRows(buffer, hostNames);
   const label =
     sourceName !== undefined && sourceName.trim() !== ''
       ? sourceName.trim()

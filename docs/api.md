@@ -155,6 +155,7 @@ the terminal session.
 | `POST /api/v1/users` | Create a user | `{email, role, password}` | `{user}` | admin |
 | `PATCH /api/v1/users/{id}` | Change role, active flag or password | `{role?, is_active?, password?}` | `{user}` | admin |
 | `GET /api/v1/hosts` | Fleet list with status, last report age, open alert count | `?label=&status=` | `[{id, name, status, last_report_at, report_interval_seconds, clock_offset_ms, agent_version, token_last_four, token_created_at, token_revoked_at, open_alerts, labels}]` | viewer+ |
+| `GET /api/v1/hosts/summary` | Fleet list with each host's newest cpu, memory and disk sample and its CPU trend — four store reads per request whatever the size of the fleet | `?label=&status=&from=&to=` | `{total, hosts: [{host, metrics: {collected_at, cpu_percent, mem_percent, disk_percent, cpu_trend: [[ts, value]]}}]}` | viewer+ |
 | `POST /api/v1/hosts` | Create a host and return its one-time agent token | `{name, labels}` | `{host, agent_token}` | admin |
 | `GET /api/v1/hosts/{id}` | Host detail summary | — | `{host, counts, latest_metrics, config_sync}` | viewer+ |
 | `PATCH /api/v1/hosts/{id}` | Rename, relabel or disable | `{name?, labels?, disabled?}` | `{host}` | admin |
@@ -278,6 +279,27 @@ bounded line). `at` is a `UtcDatetime`. The agent anchors every pushed path to w
 local `agent.yaml` grants and refuses only the entries outside those grants, so a
 refusal that is not the whole push stays visible here and on the refused rows' own
 `rejection_reason`.
+
+`GET /api/v1/hosts/summary` answers `{total, hosts}`: the fleet list's rows — the same
+`HostRead` shape, the same `?label=&status=` filters, the same `name, id` order and the
+same 1000-row ceiling — each paired with its `metrics`, and `total` is the number of hosts
+in the fleet before those filters narrowed the rows, so the header states both numbers from
+one response. `hosts` carries
+`{host, metrics: {collected_at, cpu_percent, mem_percent, disk_percent, cpu_trend}}`:
+`cpu_percent` is the newest raw sample's `100 - usage_idle` over the last ten minutes,
+`mem_percent` the newest `used_percent`, `disk_percent` the fullest filesystem's newest
+`used_percent`, `collected_at` the newest of those three sample times, and `cpu_trend` the
+caller's window as whole-host CPU utilisation `100 - usage_idle` in `[[ts, value]]` points
+ordered by time. A host with no sample carries nulls and an empty trend. `from` and `to`
+are that trend window — relative look-backs (`-1h`, `-24h`, …) or ISO-8601 timestamps, both
+absent being the last six hours — and the server picks the resolution from the window, so
+this route takes no `step` parameter either. The request costs four store reads however
+many hosts are in view (none when the filters match no host), and a store outage leaves
+every row's `metrics` empty with a `200`, the rule `GET /api/v1/hosts/{id}` applies to
+`latest_metrics`. The fleet overview reads it on the fleet list's 15-second fallback poll,
+refreshed early by the `host.status` envelope and by the `host.metric_summary` envelope at
+most once every two seconds, so a fleet's reports never turn into one fleet refetch per
+host report.
 
 `POST /api/v1/hosts` answers `{host, agent_token}` and `POST /api/v1/hosts/{id}/token`
 answers `{agent_token}`. The token is 32 random bytes and is returned exactly once: the
@@ -978,6 +1000,7 @@ dashboard declares in `frontend/src/api/queries.ts`; every other dashboard type 
 | `users.UserRead`, `users.UserCreate`, `users.UserUpdate`, `users.UserResponse` | `User`, `UserCreateRequest`, `UserUpdateRequest`, `UserResponse` |
 | `hosts.HostRead`, `hosts.HostCreate`, `hosts.HostUpdate`, `hosts.HostResponse` | `HostSummary`, `HostCreateRequest`, `HostUpdateRequest`, `HostResponse` |
 | `hosts.HostDetail`, `hosts.HostLatestMetrics`, `hosts.HostCreated`, `hosts.AgentTokenResponse` | `HostDetailResponse`, `HostLatestMetrics`, `HostCreated`, `AgentTokenResponse` |
+| `hosts.HostSummaryList`, `hosts.HostSummaryRow`, `hosts.HostSummaryMetrics` | `HostSummaryList`, `HostSummaryRow`, `HostSummaryMetrics` |
 | `hosts.LogSourceRead`, `hosts.LogSourceCreate`, `hosts.LogSourceUpdate`, `hosts.LogSourceResponse` | `LogSource`, `LogSourceCreateRequest`, `LogSourceUpdateRequest`, `LogSourceResponse` |
 | `hosts.ServiceCheckRead`, `hosts.ServiceCheckCreate`, `hosts.ServiceCheckUpdate`, `hosts.ServiceCheckResponse` | `ServiceCheck`, `ServiceCheckCreateRequest`, `ServiceCheckUpdateRequest`, `ServiceCheckResponse` |
 | `metrics.MetricResponse`, `metrics.MetricSeries` | `MetricResponse`, `MetricSeries` |

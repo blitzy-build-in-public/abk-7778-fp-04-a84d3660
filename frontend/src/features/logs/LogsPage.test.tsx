@@ -567,6 +567,24 @@ describe('LogsPage: the cross-host search', () => {
     expect(screen.getByRole('button', { name: 'Older results' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Newer results' })).toBeDisabled();
   });
+
+  it('heads the timestamp column as the receipt instant its cells render', async () => {
+    installStub({ 'GET /api/v1/logs': () => pageResponse([FIRST_ROW], null) });
+
+    renderWithProviders(<LogsPage />);
+    expect(await screen.findByText(FIRST_ROW.message)).toBeInTheDocument();
+
+    const table = screen.getByRole('table', { name: 'Log search results' });
+    // The cell renders the store's `ts`, the instant the line was received —
+    // not the timestamp the message text can print — so the heading says which
+    // instant it shows.
+    expect(within(table).getByRole('columnheader', { name: 'Received' })).toBeInTheDocument();
+    expect(
+      within(table)
+        .getAllByRole('columnheader')
+        .map((cell) => cell.textContent),
+    ).toEqual(['Received', 'Host', 'Source', 'Level', 'Message']);
+  });
 });
 
 /* ============================================================================
@@ -599,6 +617,49 @@ describe('LogsPage: the Host column link', () => {
     expect(within(table).getByText('unknown')).toBeInTheDocument();
     // `/hosts/` names no host, so the row offers no anchor at all.
     expect(within(table).queryByRole('link')).not.toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * Search-term highlighting in the results table (AAP 0.6.2, 0.10.2 row 6)
+ * ========================================================================== */
+
+describe('LogsPage: search-term highlighting', () => {
+  it('marks the submitted query in the matching row and leaves a non-matching row unmarked', async () => {
+    const stub = installStub({
+      'GET /api/v1/logs': () => pageResponse([FIRST_ROW, ORPHAN_ROW], null),
+    });
+
+    renderWithProviders(<LogsPage />);
+    expect(await screen.findByText(FIRST_ROW.message)).toBeInTheDocument();
+    // No query submitted yet: the results carry no highlight at all.
+    expect(
+      screen.getByRole('table', { name: 'Log search results' }).querySelectorAll('mark'),
+    ).toHaveLength(0);
+
+    fireEvent.change(screen.getByLabelText('Query'), { target: { value: '  payment-gateway  ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    await waitFor(() => {
+      expect(logRequests(stub)).toHaveLength(2);
+    });
+
+    const table = await screen.findByRole('table', { name: 'Log search results' });
+    await waitFor(() => {
+      expect(table.querySelectorAll('mark')).toHaveLength(1);
+    });
+    const mark = table.querySelector('mark');
+    if (!(mark instanceof HTMLElement)) {
+      throw new Error('the search term was not wrapped in a <mark>');
+    }
+
+    // The trimmed term is marked on the text the row carried, inside the message
+    // cell whose `title` still names the whole line.
+    expect(mark.textContent).toBe('payment-gateway');
+    expect(mark.closest('span[title]')?.getAttribute('title')).toBe(FIRST_ROW.message);
+    expect(mark.closest('tr')?.textContent).toContain(FIRST_ROW.message);
+    // The row the query does not occur in stays plain text.
+    const other = within(table).getByText(ORPHAN_ROW.message).closest('tr');
+    expect(other?.querySelectorAll('mark')).toHaveLength(0);
   });
 });
 

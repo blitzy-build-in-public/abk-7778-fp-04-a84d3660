@@ -116,7 +116,7 @@ const RESULTS_TABLE_NAME = 'Log search results';
 const RESULTS_REGION_NAME = `Scrollable table: ${RESULTS_TABLE_NAME}`;
 
 /** The headings of the wide table, in column order. */
-const WIDE_HEADERS = ['Time', 'Host', 'Source', 'Level', 'Message'];
+const WIDE_HEADERS = ['Received', 'Host', 'Source', 'Level', 'Message'];
 
 /** The heading of the folded table's single column. */
 const COMPACT_HEADERS = ['Log line'];
@@ -343,5 +343,26 @@ describe('LogSearch results table', () => {
       observer.resize(WIDE_BOX_WIDTH);
     });
     expect(headersOf(container)).toEqual(WIDE_HEADERS);
+  });
+
+  it('marks the submitted query inside the folded single-column line', () => {
+    const observer = installControlledResizeObserver();
+    const container = renderLogSearch({
+      filters: { ...DEFAULT_LOG_SEARCH_FILTERS, q: '  payment-gateway  ' },
+    });
+
+    act(() => {
+      observer.resize(NARROW_BOX_WIDTH);
+    });
+
+    expect(headersOf(container)).toEqual(COMPACT_HEADERS);
+    // Both matching rows carry the term, the folded message marks it exactly as
+    // the wide cell does, and the orphan line without it stays unmarked (F33).
+    const marked = [...container.querySelectorAll('mark')];
+    expect(marked.map((mark) => mark.textContent)).toEqual(['payment-gateway', 'payment-gateway']);
+    // The mark sits inside the message span whose title is the whole line.
+    expect(marked[0]?.closest('span[title]')?.getAttribute('title')).toBe(FIRST_ROW.message);
+    const orphanRow = rowWithMessage(container, ORPHAN_ROW.message);
+    expect(orphanRow.querySelectorAll('mark')).toHaveLength(0);
   });
 });

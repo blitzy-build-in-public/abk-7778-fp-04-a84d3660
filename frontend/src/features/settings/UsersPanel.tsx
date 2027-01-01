@@ -40,6 +40,12 @@
  * - **One toast per settled action**, rendered here: the dashboard has no
  *   global toast provider (plan 0.9.2), so a success borrows this panel's single
  *   `Toast`.
+ * - **The table fits its card at every width** (plan 0.9.2). The table region
+ *   is measured with `useTableDensity`, and the columns follow the resulting
+ *   tier: wide shows all six columns, medium folds the two timestamps into one
+ *   "Activity" cell, and narrow renders one "User" column of stacked
+ *   label/value records — so no column is clipped and every field stays
+ *   reachable without a horizontal scroll.
  * - **Every value comes from `theme.ts`** (plan 0.6.5). The only controls are
  *   the `Field`/`TextInput`/`Select`, `Button`, `Table`, `Modal`, `Toast`,
  *   `StateMessage`, `StatusBadge` and `Card` primitives; no colour, spacing,
@@ -63,6 +69,9 @@ import { Toast } from '../../components/ui/Toast';
 import type { ToastTone } from '../../components/ui/Toast';
 import { refreshSessionUser, useAuth } from '../../hooks/useAuth';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { StackedLines, StackedRecord, TruncatedText } from './StackedRecord';
+import { MEASURED_REGION_STYLE, useTableDensity } from './useTableDensity';
+import type { TableDensity } from './useTableDensity';
 
 /* ============================================================================
  * Rules and vocabulary
@@ -142,7 +151,21 @@ const COLUMN_ROLE = 'Role';
 const COLUMN_STATUS = 'Status';
 const COLUMN_CREATED = 'Created';
 const COLUMN_LAST_LOGIN = 'Last login';
+const COLUMN_ACTIVITY = 'Activity';
 const COLUMN_ACTIONS = 'Actions';
+
+/** The single-column narrow table's header: one account per row. */
+const ENTRY_USER = 'User';
+
+/**
+ * Width caps for the values that would otherwise set a column's minimum width.
+ * Every one is derived from a spacing token (plan 0.6.5): the widest seeded
+ * address is ~197 px, so the wide cap lets a real address show whole and the
+ * medium cap truncates it with the full address in `title`.
+ */
+const EMAIL_CAP = `calc(${space[8]} * 4)`;
+const MEDIUM_EMAIL_CAP = `calc(${space[8]} + ${space[6]})`;
+const MEDIUM_ACTIVITY_CAP = `calc(${space[8]} + ${space[7]})`;
 
 const EMAIL_HINT = 'The address the account signs in with.';
 const ROLE_HINT =
@@ -262,6 +285,21 @@ const MUTED_TEXT_STYLE: CSSProperties = {
   fontSize: fontSizes.sm,
   lineHeight: lineHeight.normal,
   overflowWrap: 'break-word',
+  minWidth: 0,
+};
+
+/**
+ * A timestamp that must not split across two lines: a date broken mid-month
+ * reads wrong. The table cell already carries the body font and colour.
+ */
+const NOWRAP_CELL_STYLE: CSSProperties = { whiteSpace: 'nowrap' };
+
+/** A folded-in secondary value: the account's activity instants in its "Activity" cell. */
+const SECONDARY_TEXT_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
   minWidth: 0,
 };
 
@@ -1089,6 +1127,188 @@ function EditUserDialog({
 
 
 /* ============================================================================
+ * Table cells
+ * ========================================================================== */
+
+/**
+ * The account's role as a badge, matching the signed-in role the shell paints
+ * in the header (`AppShell` renders `StatusBadge tone="neutral"`): the same
+ * value reads the same way everywhere on the dashboard.
+ */
+function RoleBadge({ user }: { user: User }): ReactElement {
+  return <StatusBadge tone="neutral" label={user.role} />;
+}
+
+/** The account's active state as a badge: `up` while active, neutral once inactive. */
+function UserStatusBadge({ user }: { user: User }): ReactElement {
+  return (
+    <StatusBadge
+      tone={user.is_active ? 'up' : 'neutral'}
+      label={user.is_active ? STATUS_ACTIVE : STATUS_INACTIVE}
+    />
+  );
+}
+
+/** The account's creation instant, formatted in the dashboard's one timestamp style. */
+function createdLabel(user: User): string {
+  return formatTimestamp(user.created_at);
+}
+
+/** The account's last sign-in, or "never" for an account that has not signed in yet. */
+function lastLoginLabel(user: User): string {
+  return user.last_login_at === null ? NEVER_SIGNED_IN : formatTimestamp(user.last_login_at);
+}
+
+/** The Edit control for one account, its accessible name naming the account it edits. */
+function EditUserButton({
+  user,
+  onEdit,
+}: {
+  user: User;
+  onEdit: (user: User) => void;
+}): ReactElement {
+  return (
+    <Button
+      variant="secondary"
+      size="sm"
+      onClick={() => {
+        onEdit(user);
+      }}
+      aria-label={`${EDIT_ACTION_LABEL} ${user.email}`}
+    >
+      {EDIT_ACTION_LABEL}
+    </Button>
+  );
+}
+
+/**
+ * The panel's columns for the measured width of its table region.
+ *
+ * - **wide** — all six columns. The address is capped and truncating (the full
+ *   address stays in `title`), the role and status are badges, and the two
+ *   timestamps stay on one line so a date never breaks mid-month.
+ * - **medium** — five columns: the two timestamps fold into one "Activity"
+ *   cell, one small muted line each, so neither value is lost at a narrower
+ *   width.
+ * - **narrow** — one "User" column whose cell is a stacked label/value record
+ *   carrying every field the wide table shows, Edit included.
+ */
+function usersColumns(density: TableDensity, onEdit: (user: User) => void): TableColumn<User>[] {
+  if (density === 'narrow') {
+    return [
+      {
+        key: 'record',
+        header: ENTRY_USER,
+        render: (user) => (
+          <StackedRecord
+            fields={[
+              { label: COLUMN_EMAIL, value: user.email },
+              { label: COLUMN_ROLE, value: <RoleBadge user={user} /> },
+              { label: COLUMN_STATUS, value: <UserStatusBadge user={user} /> },
+              { label: COLUMN_CREATED, value: createdLabel(user) },
+              { label: COLUMN_LAST_LOGIN, value: lastLoginLabel(user) },
+              {
+                label: COLUMN_ACTIONS,
+                value: <EditUserButton user={user} onEdit={onEdit} />,
+              },
+            ]}
+          />
+        ),
+      },
+    ];
+  }
+
+  if (density === 'medium') {
+    return [
+      {
+        key: 'email',
+        width: '22%',
+        header: COLUMN_EMAIL,
+        render: (user) => <TruncatedText text={user.email} maxInlineSize={MEDIUM_EMAIL_CAP} />,
+      },
+      {
+        key: 'role',
+        width: '19%',
+        header: COLUMN_ROLE,
+        render: (user) => <RoleBadge user={user} />,
+      },
+      {
+        key: 'status',
+        width: '17%',
+        header: COLUMN_STATUS,
+        render: (user) => <UserStatusBadge user={user} />,
+      },
+      {
+        key: 'activity',
+        width: '25%',
+        header: COLUMN_ACTIVITY,
+        render: (user) => (
+          <StackedLines>
+            <TruncatedText
+              text={createdLabel(user)}
+              maxInlineSize={MEDIUM_ACTIVITY_CAP}
+              style={SECONDARY_TEXT_STYLE}
+            />
+            <TruncatedText
+              text={lastLoginLabel(user)}
+              maxInlineSize={MEDIUM_ACTIVITY_CAP}
+              style={SECONDARY_TEXT_STYLE}
+            />
+          </StackedLines>
+        ),
+      },
+      {
+        key: 'actions',
+        width: '17%',
+        header: COLUMN_ACTIONS,
+        align: 'right',
+        render: (user) => <EditUserButton user={user} onEdit={onEdit} />,
+      },
+    ];
+  }
+
+  return [
+    {
+      key: 'email',
+      width: '32%',
+      header: COLUMN_EMAIL,
+      render: (user) => <TruncatedText text={user.email} maxInlineSize={EMAIL_CAP} />,
+    },
+    {
+      key: 'role',
+      width: '12%',
+      header: COLUMN_ROLE,
+      render: (user) => <RoleBadge user={user} />,
+    },
+    {
+      key: 'status',
+      width: '10%',
+      header: COLUMN_STATUS,
+      render: (user) => <UserStatusBadge user={user} />,
+    },
+    {
+      key: 'created_at',
+      width: '15%',
+      header: COLUMN_CREATED,
+      render: (user) => <span style={NOWRAP_CELL_STYLE}>{createdLabel(user)}</span>,
+    },
+    {
+      key: 'last_login_at',
+      width: '16%',
+      header: COLUMN_LAST_LOGIN,
+      render: (user) => <span style={NOWRAP_CELL_STYLE}>{lastLoginLabel(user)}</span>,
+    },
+    {
+      key: 'actions',
+      width: '15%',
+      header: COLUMN_ACTIONS,
+      align: 'right',
+      render: (user) => <EditUserButton user={user} onEdit={onEdit} />,
+    },
+  ];
+}
+
+/* ============================================================================
  * Panel
  * ========================================================================== */
 
@@ -1148,48 +1368,8 @@ export function UsersPanel(): ReactElement {
     }
   };
 
-  const columns: TableColumn<User>[] = [
-    { key: 'email', header: COLUMN_EMAIL, render: (user) => user.email },
-    { key: 'role', header: COLUMN_ROLE, render: (user) => user.role },
-    {
-      key: 'status',
-      header: COLUMN_STATUS,
-      render: (user) => (
-        <StatusBadge
-          tone={user.is_active ? 'up' : 'neutral'}
-          label={user.is_active ? STATUS_ACTIVE : STATUS_INACTIVE}
-        />
-      ),
-    },
-    {
-      key: 'created_at',
-      header: COLUMN_CREATED,
-      render: (user) => formatTimestamp(user.created_at),
-    },
-    {
-      key: 'last_login_at',
-      header: COLUMN_LAST_LOGIN,
-      render: (user) =>
-        user.last_login_at === null ? NEVER_SIGNED_IN : formatTimestamp(user.last_login_at),
-    },
-    {
-      key: 'actions',
-      header: COLUMN_ACTIONS,
-      align: 'right',
-      render: (user) => (
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => {
-            openEdit(user);
-          }}
-          aria-label={`${EDIT_ACTION_LABEL} ${user.email}`}
-        >
-          {EDIT_ACTION_LABEL}
-        </Button>
-      ),
-    },
-  ];
+  const { ref, density } = useTableDensity<HTMLDivElement>();
+  const columns = usersColumns(density, openEdit);
 
   return (
     <>
@@ -1202,25 +1382,27 @@ export function UsersPanel(): ReactElement {
         }
         footer={NO_DELETE_NOTE}
       >
-        {usersQuery.isError ? (
-          <StateMessage
-            kind="error"
-            message={failureMessage(usersQuery.error)}
-            onRetry={() => {
-              void usersQuery.refetch();
-            }}
-          />
-        ) : (
-          <Table<User>
-            columns={columns}
-            rows={usersQuery.data ?? []}
-            // `User.id` is a numeric row id on the wire; the table's row key is a string.
-            rowKey={(user) => String(user.id)}
-            loading={usersQuery.isLoading}
-            empty={<StateMessage kind="empty" message={EMPTY_MESSAGE} />}
-            caption={TABLE_CAPTION}
-          />
-        )}
+        <div ref={ref} style={MEASURED_REGION_STYLE}>
+          {usersQuery.isError ? (
+            <StateMessage
+              kind="error"
+              message={failureMessage(usersQuery.error)}
+              onRetry={() => {
+                void usersQuery.refetch();
+              }}
+            />
+          ) : (
+            <Table<User>
+              columns={columns}
+              rows={usersQuery.data ?? []}
+              // `User.id` is a numeric row id on the wire; the table's row key is a string.
+              rowKey={(user) => String(user.id)}
+              loading={usersQuery.isLoading}
+              empty={<StateMessage kind="empty" message={EMPTY_MESSAGE} />}
+              caption={TABLE_CAPTION}
+            />
+          )}
+        </div>
       </Card>
 
       {dialog === null ? null : dialog.mode === 'create' ? (

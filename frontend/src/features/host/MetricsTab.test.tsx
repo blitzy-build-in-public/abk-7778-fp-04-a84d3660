@@ -13,6 +13,13 @@
  * (AAP 0.4.6): disabling one rule removes its line while the global rule keeps
  * drawing, and an overridden threshold is the one labelled.
  *
+ * One case pins the network family's two series: an interface carries `recv_bps`
+ * and `sent_bps` as one chart's pair, received in the family token
+ * `chartColors.net` and sent in the theme's secondary-series treatment — the
+ * muted text tone plus a dash — so the two lines and their legend swatches are
+ * told apart without the tooltip, and both stay visible where the directions
+ * hold the same value (finding ux-F04, AAP 0.6.3, 0.6.5).
+ *
  * The chart headings are pinned as well: every family's charts carry a title in
  * the "CPU usage" / "Memory usage" form the tab already used, so the Disk and
  * Network cards name each filesystem and interface they draw and their empty
@@ -47,6 +54,7 @@ import type {
 import type { MetricChartSeries } from '../../components/charts/MetricChart';
 import { createFetchStub, renderWithProviders } from '../../test/render';
 import type { FetchStub, FetchStubHandlers } from '../../test/render';
+import { chart, chartColors } from '../../theme';
 import { MAX_PLOTTED_ROWS, MetricsTab, thinChartSeries } from './MetricsTab';
 
 /* ============================================================================
@@ -552,5 +560,52 @@ describe('MetricsTab: a wide raw window is drawn within the row cap', () => {
     const ys = curveYs(curve);
     expect(ys.length).toBeGreaterThan(0);
     expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(SPIKE_MIN_Y_SPAN);
+  });
+});
+
+/* ============================================================================
+ * Network family tones
+ * ========================================================================== */
+
+/**
+ * The strokes of the line curves inside one rendered chart, in DOM order.
+ * Recharts draws one `path.recharts-line-curve` per plotted series, so a chart
+ * holding two series reads back as two strokes.
+ */
+function curveStrokes(chart: HTMLElement): string[] {
+  return Array.from(chart.querySelectorAll('path.recharts-line-curve')).map(
+    (curve) => curve.getAttribute('stroke') ?? '',
+  );
+}
+
+describe('MetricsTab: the two network directions are distinguishable', () => {
+  it('draws received in the net family token and sent in the secondary series treatment', async () => {
+    installStub(tabHandlers([], { net: NET_METRICS }));
+    const { getByRole } = renderMetricsTab();
+
+    const netChart = await waitFor(() => getByRole('img', { name: /eth0 received, eth0 sent/ }));
+    const strokes = curveStrokes(netChart);
+    // Read from the same tokens the component reads, never a copied hex.
+    const sentTone = chart.secondarySeries.color;
+
+    expect(strokes).toHaveLength(2);
+    expect(strokes).toContain(chartColors.net);
+    expect(strokes).toContain(sentTone);
+    expect(sentTone).not.toBe(chartColors.net);
+
+    // Colour is not the only channel: only the sent curve carries the dash, so
+    // the legend's two swatches differ in line style as well as in tone and
+    // both curves stay visible where the directions hold the same value.
+    const curves = Array.from(netChart.querySelectorAll('path.recharts-line-curve'));
+    const dashed = curves.filter(
+      (curve) => curve.getAttribute('stroke-dasharray') === chart.secondarySeries.strokeDasharray,
+    );
+    expect(dashed).toHaveLength(1);
+    for (const curve of dashed) {
+      expect(curve.getAttribute('stroke')).toBe(sentTone);
+    }
+    expect(
+      curves.filter((curve) => curve.getAttribute('stroke-dasharray') === null),
+    ).toHaveLength(1);
   });
 });

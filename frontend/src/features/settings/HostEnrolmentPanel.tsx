@@ -8,15 +8,18 @@
  *
  * The panel mounts `useCreateHost()` (frontend/src/api/queries.ts), which no
  * screen mounted before it existed, so the dashboard offered no way to enrol a
- * host: only the seed job could. The created host and its one-time token are
- * handed back to this panel alone and the token is shown once — exactly as the
- * host-token panel shows a rotated token — then discarded when dismissed or
- * when the panel unmounts.
+ * host: only the seed job could. The created host's one-time token is published
+ * to the reveal the Settings page owns and is shown once through
+ * `AgentTokenReveal` — the same component, and the same single reveal slot, the
+ * host-token panel uses for a rotated token. Publishing replaces whatever the
+ * screen was showing, so a rotation and an enrolment can never put two tokens on
+ * screen at once.
  *
  * The rules that shape this file:
  *
  * - **The token is the only secret-bearing value in this folder** (plan §0.4.7).
- *   It lives in component state long enough to be read once. It is never
+ *   The panel hands it straight to the reveal and keeps no copy: the Settings
+ *   page holds it in component memory long enough to be read once. It is never
  *   written to browser storage or a cookie, never placed in a URL or a query
  *   key, never stored in the TanStack Query cache (`useCreateHost` sets
  *   `gcTime: 0` for the same reason), never logged, never copied to the
@@ -27,11 +30,12 @@
  *   checked here before a request leaves the browser and again by the server,
  *   which stays authoritative.
  * - **Server state lives in TanStack Query alone** (plan §0.14.1). The form
- *   holds only the draft, the errors and the one-time reveal; success
- *   invalidates the fleet list so the host-token table below shows the new host
- *   without this panel holding a copy of it.
+ *   holds only the draft, the errors and the toast; success invalidates the
+ *   fleet list so the host-token table below shows the new host without this
+ *   panel holding a copy of it.
  * - **Every value comes from `theme.ts`** (plan §0.6.5); the only controls are
- *   the `Field`/`TextInput`/`TextArea`, `Button` and `Card` primitives.
+ *   the `Field`/`TextInput`/`TextArea`, `Button` and `Card` primitives, and the
+ *   reveal is `AgentTokenReveal`.
  */
 import { useId, useState } from 'react';
 import type { CSSProperties, ChangeEvent, FormEvent, ReactElement } from 'react';
@@ -43,7 +47,9 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { Field, TextArea, TextInput } from '../../components/ui/Field';
 import { Toast } from '../../components/ui/Toast';
-import { borderWidth, colors, fonts, fontSizes, fontWeights, lineHeight, radii, space } from '../../theme';
+import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { AgentTokenReveal, liveReveal } from './AgentTokenReveal';
+import type { RevealedAgentToken } from './AgentTokenReveal';
 
 /* ============================================================================
  * Wording — copy, not design: every visual value is a `theme.ts` token below
@@ -68,14 +74,6 @@ const LABELS_HINT =
 
 /** The submit control's label. */
 const SUBMIT_LABEL = 'Enrol host';
-
-/** The one-time reveal's copy, matching the host-token panel's rotation reveal. */
-const REVEAL_HEADING_PREFIX = 'New agent token for';
-const REVEAL_REGION_LABEL = 'New agent token';
-const REVEAL_WARNING =
-  'Copy this token now and install it on the host. It is shown once and cannot be retrieved again — the backend stores only an argon2id hash.';
-const TOKEN_PATH = '/etc/fleetview/agent.token';
-const TOKEN_MODE = '0600';
 
 /** Client validation messages, in the backend's own terms (plan §0.7.2). */
 const NAME_REQUIRED_MESSAGE = 'Enter a host name.';
@@ -102,7 +100,7 @@ const MAX_LABEL_VALUE_LENGTH = 256;
  * Styles — `theme.ts` tokens only (plan 0.6.5)
  * ========================================================================== */
 
-/** Column of the lead, the form and the reveal. */
+/** Column of the lead, the reveal and the form. */
 const BODY_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
@@ -110,7 +108,7 @@ const BODY_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
-/** Secondary prose: the lead sentence and the reveal's install hint. */
+/** Secondary prose: the lead sentence. */
 const MUTED_TEXT_STYLE: CSSProperties = {
   margin: 0,
   color: colors.textMuted,
@@ -148,96 +146,9 @@ const ACTIONS_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
-/**
- * The one-time reveal panel: a control-filled well with a warning-coloured
- * edge, matching the host-token panel's rotation reveal so both tokens are
- * shown the same way.
- */
-const REVEAL_STYLE: CSSProperties = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: space[3],
-  paddingBlock: space[4],
-  paddingInline: space[4],
-  backgroundColor: colors.control,
-  border: `${borderWidth} solid ${colors.warning}`,
-  borderRadius: radii.md,
-  minWidth: 0,
-};
-
-/** Heading of the reveal panel; `Card` owns the section's `<h2>`, so this is an `<h3>`. */
-const REVEAL_HEADING_STYLE: CSSProperties = {
-  margin: 0,
-  color: colors.text,
-  fontFamily: fonts.body,
-  fontSize: fontSizes.md,
-  lineHeight: lineHeight.tight,
-  overflowWrap: 'break-word',
-};
-
-/** The token itself, set in the monospace stack and readable in full. */
-const REVEAL_TOKEN_STYLE: CSSProperties = {
-  display: 'block',
-  margin: 0,
-  paddingBlock: space[3],
-  paddingInline: space[3],
-  backgroundColor: colors.bg,
-  border: `${borderWidth} solid ${colors.border}`,
-  borderRadius: radii.sm,
-  color: colors.text,
-  fontFamily: fonts.mono,
-  fontSize: fontSizes.sm,
-  lineHeight: lineHeight.normal,
-  // A 32-byte token can be one long unbroken run: break anywhere so it stays
-  // inside the panel instead of widening it.
-  wordBreak: 'break-all',
-  overflowWrap: 'anywhere',
-  minWidth: 0,
-};
-
-/** The unmissable warning sentence: the readable warning tone on the well. */
-const REVEAL_WARNING_STYLE: CSSProperties = {
-  margin: 0,
-  color: colors.warningText,
-  fontFamily: fonts.body,
-  fontSize: fontSizes.sm,
-  fontWeight: fontWeights.semibold,
-  lineHeight: lineHeight.normal,
-  overflowWrap: 'break-word',
-  minWidth: 0,
-};
-
-/** Action row of the reveal panel (the Dismiss button). */
-const REVEAL_ACTIONS_STYLE: CSSProperties = {
-  display: 'flex',
-  flexWrap: 'wrap',
-  alignItems: 'center',
-  gap: space[2],
-  minWidth: 0,
-};
-
-/** Paths and modes inside prose. */
-const INLINE_CODE_STYLE: CSSProperties = {
-  fontFamily: fonts.mono,
-};
-
 /* ============================================================================
  * Types and helpers
  * ========================================================================== */
-
-/**
- * The one-time token a successful enrolment returned, held in component memory
- * only. It is never persisted, cached, logged, copied or put in a URL
- * (plan §0.4.7).
- */
-interface RevealedToken {
-  /** Id of the host the token belongs to, so its removal can end the reveal. */
-  hostId: string;
-  /** Display name of the host the token belongs to. */
-  hostName: string;
-  /** The token itself, replaced in place when another enrolment succeeds. */
-  token: string;
-}
 
 /** The outcome a `Toast` reports; it never carries any part of a token. */
 interface ActionFeedback {
@@ -392,74 +303,58 @@ function parseLabels(text: string): LabelParse {
 }
 
 /* ============================================================================
- * One-time reveal
- * ========================================================================== */
-
-/** Props of {@link EnrolmentReveal}: the issued token and the dismiss path. */
-interface EnrolmentRevealProps {
-  /** The host name and token the enrolment returned. */
-  reveal: RevealedToken;
-  /** Clears the reveal from component state. */
-  onDismiss: () => void;
-}
-
-/**
- * The one-time reveal: the host name, the token in the monospace stack and the
- * warning that it cannot be retrieved again. There is no copy button and no
- * clipboard call — the operator selects and installs the value with whatever
- * tool they already use (plan §0.4.7).
- */
-function EnrolmentReveal({ reveal, onDismiss }: EnrolmentRevealProps): ReactElement {
-  return (
-    <section style={REVEAL_STYLE} aria-label={REVEAL_REGION_LABEL}>
-      <h3 style={REVEAL_HEADING_STYLE}>
-        {REVEAL_HEADING_PREFIX} {reveal.hostName}
-      </h3>
-      <code style={REVEAL_TOKEN_STYLE}>{reveal.token}</code>
-      <p style={REVEAL_WARNING_STYLE}>{REVEAL_WARNING}</p>
-      <p style={MUTED_TEXT_STYLE}>
-        Install it on the host at <code style={INLINE_CODE_STYLE}>{TOKEN_PATH}</code> (mode{' '}
-        <code style={INLINE_CODE_STYLE}>{TOKEN_MODE}</code>) before the agent&apos;s first request.
-      </p>
-      <div style={REVEAL_ACTIONS_STYLE}>
-        <Button variant="secondary" size="sm" onClick={onDismiss}>
-          Dismiss
-        </Button>
-      </div>
-    </section>
-  );
-}
-
-/* ============================================================================
  * Panel
  * ========================================================================== */
 
+/** Props of {@link HostEnrolmentPanel}: the one reveal the Settings page owns. */
+export interface HostEnrolmentPanelProps {
+  /**
+   * The reveal on screen when this panel produced it — the enrolment token that
+   * has not been superseded, dismissed or retired — and `null` otherwise.
+   */
+  reveal: RevealedAgentToken | null;
+  /**
+   * Publishes the token a successful enrolment returned. It replaces whatever
+   * reveal the page was holding, so the previous token leaves the screen at once.
+   */
+  onReveal: (reveal: RevealedAgentToken) => void;
+  /** Ends the reveal: the page drops the token from its state. */
+  onDismissReveal: () => void;
+}
+
 /**
- * The host-enrolment panel of the admin-only `/settings` screen. Takes no
- * props: it submits `POST /api/v1/hosts` through `useCreateHost()` and renders
- * one `Card` titled "Host enrolment" holding the lead sentence, the form and —
- * once a host has been enrolled — the one-time token reveal.
+ * The host-enrolment panel of the admin-only `/settings` screen. It submits
+ * `POST /api/v1/hosts` through `useCreateHost()` and renders one `Card` titled
+ * "Host enrolment" holding the lead sentence, the form and — once a host has
+ * been enrolled and while that enrolment's token is the one being revealed —
+ * the one-time token reveal.
  *
- * A successful enrolment clears the draft so the next host starts empty, shows
- * the returned token once and toasts the host's name (never the token). A
- * refusal names the field the server named, or the server's message when it
- * named none. The reveal is retired when its host is removed from the fleet,
- * so a deleted host's token cannot outlive the host on the screen.
+ * The reveal itself belongs to `SettingsPage`, which holds the single value both
+ * this panel and the host-token panel show, so an enrolment and a rotation can
+ * never put two tokens on screen at once; the page also retires a reveal whose
+ * host has left the fleet. This panel only publishes the token it obtained and
+ * renders it through `AgentTokenReveal`, inside its own `Card`.
+ *
+ * A successful enrolment clears the draft so the next host starts empty and
+ * toasts the host's name (never the token). A refusal names the field the server
+ * named, or the server's message when it named none.
  */
-export function HostEnrolmentPanel(): ReactElement {
+export function HostEnrolmentPanel({
+  reveal,
+  onReveal,
+  onDismissReveal,
+}: HostEnrolmentPanelProps): ReactElement {
   const createHost = useCreateHost();
-  // The fleet list, read only to notice that a just-enrolled host has been
-  // removed again: the reveal below is retired with the host it belongs to, so
-  // a deleted host's one-time token cannot stay on the screen. The same query
-  // key is already read by the host-token and host-configuration panels, so
-  // TanStack Query serves one request for all three.
+  // The fleet list, read only so this panel can retire a reveal whose host has
+  // left it: the same query key the page and the other panels read, so on the
+  // Settings screen it costs no request of its own, and a caller that renders
+  // this panel alone still gets the retirement rule instead of a stale token.
   const hostsQuery = useHosts();
   const formId = useId();
   const [name, setName] = useState('');
   const [labelsText, setLabelsText] = useState('');
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
-  const [revealed, setRevealed] = useState<RevealedToken | null>(null);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const pending = createHost.isPending;
 
@@ -489,12 +384,14 @@ export function HostEnrolmentPanel(): ReactElement {
     setFormError(null);
     try {
       const created = await createHost.mutateAsync(body);
-      // The token stays in this component's memory until it is dismissed or the
-      // panel unmounts: not persisted, not cached, not logged.
-      setRevealed({
+      // The token goes straight to the page's single reveal slot and stays in
+      // component memory only until dismissed, retired or replaced: not
+      // persisted, not cached, not logged.
+      onReveal({
         hostId: created.host.id,
         hostName: created.host.name,
         token: created.agent_token,
+        source: 'enrolment',
       });
       setName('');
       setLabelsText('');
@@ -515,17 +412,10 @@ export function HostEnrolmentPanel(): ReactElement {
   };
 
   // Derived while rendering, never synced in an effect: a settled fleet list
-  // that no longer holds the revealed host retires the reveal. The
-  // `isFetching` guard keeps the invalidation straight after a successful
-  // enrolment from hiding the token for the length of its own refetch, and an
-  // unreadable list (error or no data) leaves the reveal in place because it
-  // cannot prove the host is gone.
-  const hostGone =
-    revealed !== null &&
-    !hostsQuery.isFetching &&
-    hostsQuery.data !== undefined &&
-    !hostsQuery.data.some((host) => host.id === revealed.hostId);
-  const shownReveal = hostGone ? null : revealed;
+  // that no longer holds the revealed host retires it here as well as on the
+  // page, through the one shared rule (plan 0.4.2: the token belongs to a host
+  // record and cannot outlive it).
+  const shownReveal = liveReveal(reveal, hostsQuery);
 
   return (
     <>
@@ -533,12 +423,7 @@ export function HostEnrolmentPanel(): ReactElement {
         <div style={BODY_STYLE}>
           <p style={MUTED_TEXT_STYLE}>{PANEL_LEAD}</p>
           {shownReveal === null ? null : (
-            <EnrolmentReveal
-              reveal={shownReveal}
-              onDismiss={() => {
-                setRevealed(null);
-              }}
-            />
+            <AgentTokenReveal reveal={shownReveal} onDismiss={onDismissReveal} />
           )}
           <form id={formId} onSubmit={handleSubmit} noValidate style={FORM_STYLE}>
             {formError === null ? null : (

@@ -25,34 +25,60 @@
  *   after every shape. They keep a constant on-screen size, so where the
  *   layout parks two nodes closer than the sum of their label half-widths the
  *   name lines collide and one node's port line lands under a neighbour's
- *   name. `onRenderFramePost` plans every block in screen px — the selection
- *   first, then hosts, then external leaves — nudging a colliding block below
- *   the ones already placed and dropping its port line, or the whole label,
- *   when the displacement budget runs out, and then draws what it placed once
- *   every node shape is down, so a shape painted late in the frame cannot
- *   cover a label painted early. The node keeps its shape, its tooltip and its
- *   row in the page's node list either way.
+ *   name. `onRenderFramePost` plans every block in screen px in two passes:
+ *   every name first — the selection first, then hosts, then external leaves —
+ *   stacked further below the labels already placed or nudged above its own
+ *   node when no below position fits, and then the port lines, each added only
+ *   where the taller block still fits beside every name already placed. A name
+ *   no side can hold is left undrawn and keeps its node's tooltip and table
+ *   row. A block never crosses a node's shape: a label over another node's
+ *   circle would read as that node's name. Nor does a block cross the canvas
+ *   frame: the canvas clips what is drawn past its edge, and half a name
+ *   carries no information, so a block that would land outside the frame is
+ *   rejected like one that would cross a shape. What the planner placed is
+ *   then drawn once every node shape is down, so a shape painted late in the
+ *   frame cannot cover a label painted early. The node keeps its shape,
+ *   its tooltip and its row in the page's node list either way.
  * - Colour, font and opacity come only from `theme.graphPalette` (AAP 0.6.3,
  *   0.6.5). The numbers canvas drawing needs — radii, ring gaps, label sizes,
  *   the simulation's tick budget — are the named constants below, beside the
  *   drawing code that uses them.
  *
- * Keyboard path: a canvas cannot take focus and a graph node is not a button,
- * so this component renders one `role="img"` wrapper whose label states the
- * counts, and the page's node list is what selects nodes through `onSelect`.
- * That division is deliberate (AAP 0.6.5): do not add a hidden focusable layer
- * over the canvas.
+ * Accessibility: a canvas cannot take focus and a graph node is not a button,
+ * so the canvas box sits inside one focusable `role="application"` element that
+ * carries the accessible label and the keyboard help it is described by. The
+ * inner box keeps its own `role="img"` label with the snapshot's counts for
+ * readers that announce the drawing as an image, and the page's node list
+ * selects the same nodes through `onSelect`. Below the canvas sit one row with
+ * the legend that names each fill and shape and the Fit to view control, then a
+ * caption that says what node size encodes and lists the keys (AAP 0.6.5,
+ * 0.7.5); keeping the chrome to two rows leaves the node table under the card
+ * on screen. On the focusable wrapper the arrow
+ * keys move the cursor to the nearest node in that direction or pan the view
+ * when nothing lies that way, `+`/`-` zoom, `Home`/`0` fit the view, and
+ * `Enter`/Space open the cursor's node through `onSelect`; a cursor ring marks
+ * that node while the wrapper holds focus.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, ReactElement } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, FocusEvent, KeyboardEvent, ReactElement } from 'react';
 import ForceGraph2D from 'react-force-graph-2d';
 import type { ForceGraphMethods, LinkObject, NodeObject } from 'react-force-graph-2d';
 
 import type { HostStatus, TopologyLink, TopologyNode, TopologyNodeKind } from '../../api/types';
 import { hostStatusTone } from '../../components/ui/Badge';
 import type { StatusTone } from '../../components/ui/Badge';
+import { Button } from '../../components/ui/Button';
 import { StateMessage } from '../../components/ui/StateMessage';
-import { graphPalette, spacePx } from '../../theme';
+import {
+  colors,
+  fonts,
+  fontSizes,
+  graphPalette,
+  lineHeight,
+  radii,
+  space,
+  spacePx,
+} from '../../theme';
 
 /** Props of {@link TopologyGraph}. */
 export interface TopologyGraphProps {
@@ -68,7 +94,11 @@ export interface TopologyGraphProps {
    * reported through `onSelect`; `null` clears the highlight.
    */
   selectedId?: string | null;
-  /** Height of the graph in px; fixed by default so the panel keeps its size between polls. */
+  /**
+   * Height of the graph box in px. When omitted or not positive the height is
+   * derived from the viewport in whole spacing steps and capped by the measured
+   * width, so the node table below the graph stays on screen.
+   */
   height?: number;
 }
 
@@ -119,11 +149,34 @@ type PortEntry = { port: number };
  * ========================================================================== */
 
 /**
- * Canvas height when the page passes none, in px: eight 64px steps plus one
- * 48px step (560). Derived from the spacing scale rather than written as a bare
- * length, so the wrapper's height stays tied to the token scale (AAP 0.6.5).
+ * Canvas height when neither the page nor the viewport supplies one, in px:
+ * eight 64px steps plus one 48px step (560). Derived from the spacing scale
+ * rather than written as a bare length, so the wrapper's height stays tied to
+ * the token scale (AAP 0.6.5).
  */
 const DEFAULT_HEIGHT_PX = spacePx[8] * 8 + spacePx[7];
+
+/**
+ * Viewport-derived default height: three tenths of the viewport height,
+ * quantised to whole spacing steps between three (192 px) and eight (512 px).
+ * The graph sits above the node table on the same screen, so a fixed 560 px box
+ * pushed every table row below the fold of a 1280x900 viewport; scaling with
+ * the viewport keeps the table's rows reachable on that screen while the floor
+ * keeps the map readable in a short window.
+ */
+const VIEWPORT_HEIGHT_SHARE = 3 / 10;
+const HEIGHT_STEPS_MIN = 3;
+const HEIGHT_STEPS_MAX = 8;
+
+/**
+ * Framing padding scales with the canvas's shorter side — the side the fit is
+ * limited by — an eighth of it, never below one 12 px step and never above
+ * {@link FIT_PADDING_PX}. A fixed 64 px padding left a 256 px-tall canvas only
+ * 128 px for the nodes and a 279 px-wide one 151 px, so the hosts bunched and
+ * their labels collided.
+ */
+const MIN_FIT_PADDING_PX = spacePx[3];
+const FIT_PADDING_DIVISOR = 8;
 
 /**
  * Width used until the ResizeObserver reports a real size, in px: ten 64px
@@ -153,6 +206,13 @@ const STALE_RING_DASH_PX = [3, 2];
 /** Selection ring sits beyond the stale ring so both can be seen at once; its lengths are screen px too. */
 const SELECTION_RING_GAP_PX = STALE_RING_GAP_PX + STALE_RING_WIDTH_PX + 1;
 const SELECTION_RING_WIDTH_PX = 2;
+/**
+ * The keyboard cursor ring, drawn only while the graph wrapper holds focus: it
+ * sits outside the selection ring so a node can be both selected and the
+ * cursor target at once, and its lengths are screen px like the other rings.
+ */
+const CURSOR_RING_GAP_PX = SELECTION_RING_GAP_PX + SELECTION_RING_WIDTH_PX + 1;
+const CURSOR_RING_WIDTH_PX = 2;
 
 /**
  * Label metrics: the gap below the shape in screen px (wide enough to clear
@@ -191,12 +251,12 @@ const PORT_LINE_PX = graphPalette.labelFontSize * PORT_LABEL_FONT_RATIO * LABEL_
  */
 const LABEL_CLEARANCE_PX = spacePx[1];
 /**
- * Furthest the placement planner may move a label down from its natural anchor,
- * in screen px: two label blocks, each a name line, a port line and the
- * clearance that follows it. The budget exists because a label pushed further
- * from its own node would sit nearer another node than the one it names, which
- * misreads the graph; past it the label is left undrawn until zooming in
- * separates the nodes again.
+ * Furthest the placement planner may move a label away from its natural anchor,
+ * below or above, in screen px: two label blocks, each a name line, a port line
+ * and the clearance that follows it. The budget exists because a label pushed
+ * further from its own node would sit nearer another node than the one it
+ * names, which misreads the graph; past it the label is left undrawn until
+ * zooming in separates the nodes again.
  */
 const LABEL_MAX_SHIFT_PX = (NAME_LINE_PX + PORT_LINE_PX + LABEL_CLEARANCE_PX) * 2;
 
@@ -224,6 +284,53 @@ const SIMULATION_COOLDOWN_TICKS = 60;
 const FIT_DURATION_MS = 250;
 const FIT_PADDING_PX = spacePx[8];
 
+/**
+ * The framing padding for a canvas `widthPx` by `heightPx`: an eighth of its
+ * shorter side, clamped between one spacing step and {@link FIT_PADDING_PX}. The
+ * padding is room the nodes and their labels need at the canvas edge, so a
+ * short or narrow canvas takes a proportional share instead of the full step
+ * that squeezed its nodes together; the shorter side is the one a fit is
+ * limited by, so that is the one the padding scales with.
+ */
+function fitPaddingFor(widthPx: number, heightPx: number): number {
+  const shorterSide = Math.min(widthPx, heightPx);
+  if (!Number.isFinite(shorterSide) || shorterSide <= 0) {
+    return FIT_PADDING_PX;
+  }
+  const proportional = Math.round(shorterSide / FIT_PADDING_DIVISOR);
+  return Math.min(FIT_PADDING_PX, Math.max(MIN_FIT_PADDING_PX, proportional));
+}
+
+/**
+ * The viewport height in px, or `NaN` when there is no window to measure.
+ *
+ * Read through a module-level function because the React Compiler's purity rule
+ * rejects a direct global read in a component body; a non-finite reading is
+ * what {@link defaultHeightForViewport} treats as "unavailable".
+ */
+function readViewportHeight(): number {
+  return typeof window === 'undefined' ? Number.NaN : window.innerHeight;
+}
+
+/**
+ * The default height of the graph box for a viewport `viewportHeightPx` tall:
+ * whole spacing steps, three to eight of them, so the height stays on the
+ * spacing scale and the node table below the graph stays on the first screen.
+ * The share is rounded to the nearest step rather than down, because a floor
+ * throws away most of a step on the common 768–812 px tall windows — 244 px is
+ * nearly four steps of 64 and flooring it to three left a narrow canvas too
+ * small for the labels around its nodes. A viewport height that cannot be read
+ * falls back to {@link DEFAULT_HEIGHT_PX}.
+ */
+function defaultHeightForViewport(viewportHeightPx: number): number {
+  if (!Number.isFinite(viewportHeightPx)) {
+    return DEFAULT_HEIGHT_PX;
+  }
+  const steps = Math.round((viewportHeightPx * VIEWPORT_HEIGHT_SHARE) / spacePx[8]);
+  const clamped = Math.min(HEIGHT_STEPS_MAX, Math.max(HEIGHT_STEPS_MIN, steps));
+  return clamped * spacePx[8];
+}
+
 const FULL_OPACITY = 1;
 const FULL_CIRCLE = 2 * Math.PI;
 const STALE_MARKER = 'stale';
@@ -232,6 +339,90 @@ const DEGRADED_MARKER = 'degraded';
 const UNKNOWN_ENDPOINT_LABEL = 'unknown endpoint';
 const EMPTY_MESSAGE = 'No topology in this snapshot.';
 const ELLIPSIS = '…';
+
+/* ============================================================================
+ * Legend, fit control and keyboard help
+ *
+ * The canvas draws node radii, colours and rings without words, so the legend
+ * below it states what each fill and shape means and what the radii encode.
+ * The colours are the palette the canvas paints with, so a legend swatch and a
+ * node can never drift apart (AAP 0.6.5, 0.7.5).
+ * ========================================================================== */
+
+/** One legend entry: the words, the fill and the shape the canvas draws for that meaning. */
+interface LegendEntry {
+  readonly label: string;
+  readonly fill: string;
+  readonly shape: 'circle' | 'square';
+}
+
+/**
+ * The legend entries, one per node fill the canvas paints. Host fills follow
+ * `hostStatusTone`, so "down" also covers `auth_failed` and the neutral fill
+ * covers `pending` and `disabled`; an external leaf is a square in the muted
+ * palette colour, the shape that tells an address a host talked to from a host
+ * the fleet manages.
+ */
+const LEGEND_ENTRIES: readonly LegendEntry[] = [
+  { label: 'Host up', fill: graphPalette.hostUp, shape: 'circle' },
+  { label: 'Host degraded', fill: graphPalette.hostDegraded, shape: 'circle' },
+  { label: 'Host down', fill: graphPalette.hostDown, shape: 'circle' },
+  { label: 'Host unknown or pending', fill: graphPalette.hostUnknown, shape: 'circle' },
+  { label: 'External endpoint', fill: graphPalette.external, shape: 'square' },
+];
+
+const LEGEND_LABEL = 'Graph legend';
+const LEGEND_NOTE =
+  'Node size grows with the number of connections; stale or unhealthy nodes are dimmed inside a dashed ring.';
+const BUTTON_FIT_VIEW = 'Fit to view';
+const KEYBOARD_HELP =
+  'Keyboard: arrow keys move between nodes and pan the view, + and - zoom, Home fits the view, Enter opens the focused node.';
+
+/* ============================================================================
+ * Keyboard navigation
+ *
+ * The graph is a canvas with no focusable children, so the wrapper takes focus
+ * and one key press moves the cursor to the nearest node in that direction, or
+ * pans the camera when nothing lies that way. Zoom and fit are clamped and
+ * bounded so a key held down cannot scroll the page or run the zoom away.
+ * ========================================================================== */
+
+/** One arrow key as a unit step in graph space: canvas y grows downward. */
+interface ArrowStep {
+  readonly dx: number;
+  readonly dy: number;
+}
+
+const ARROW_DIRECTIONS: Readonly<Record<string, ArrowStep>> = {
+  ArrowLeft: { dx: -1, dy: 0 },
+  ArrowRight: { dx: 1, dy: 0 },
+  ArrowUp: { dx: 0, dy: -1 },
+  ArrowDown: { dx: 0, dy: 1 },
+};
+
+/** A node the cursor could move to: its laid-out position and its score in the pressed direction. */
+interface CursorCandidate {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly score: number;
+}
+
+/**
+ * Pan distance for one arrow press with nothing to move the cursor to, in
+ * screen px: one spacing step, so the shift is the same on screen whatever the
+ * zoom. Divided by the zoom factor before it reaches the camera.
+ */
+const PAN_STEP_PX = spacePx[8];
+/** Perpendicular distance costs twice its length in the nearest-node score, so a node straight ahead wins over a closer one off-axis. */
+const OFF_AXIS_WEIGHT = 2;
+/** One zoom key press multiplies the scale by this factor, in or out. */
+const ZOOM_STEP = 1.25;
+/** The scale range the zoom keys clamp to, so a held key cannot shrink the map to a dot or blow a node up to fill the canvas. */
+const ZOOM_MIN = 0.05;
+const ZOOM_MAX = 20;
+/** Camera animation for a cursor move, a pan or a zoom step, in ms: short enough to feel direct, long enough to follow. */
+const KEY_DURATION_MS = 200;
 
 /* ============================================================================
  * Canvas geometry
@@ -254,15 +445,99 @@ function pxToGraphUnits(px: number, scale: number): number {
 }
 
 /*
- * The wrapper fills its parent horizontally and takes its height from the
- * `height` prop, so the ResizeObserver measures exactly the box the canvas is
- * sized to (AAP 0.6.2 layout rule: the page gives the panel its width).
+ * The canvas box fills its parent horizontally and takes its height from the
+ * resolved height, so the ResizeObserver measures exactly the box the canvas is
+ * sized to (AAP 0.6.2 layout rule: the page gives the panel its width). The
+ * radius and the overflow clip give the canvas the same rounded corners as the
+ * card around it, so a square-cornered canvas never shows inside a rounded
+ * panel (AAP 0.6.5).
  */
 const WRAPPER_STYLE: CSSProperties = {
   position: 'relative',
   inlineSize: '100%',
   minInlineSize: 0,
 };
+
+/**
+ * The graph's own layout: the canvas box, then one row with the legend and the
+ * fit control, then the caption that explains node size and the keys. Keeping
+ * the three parts to two rows leaves the graph's own chrome short, so the node
+ * table under the card stays on screen. Every value comes from `theme.ts` (AAP
+ * 0.6.5); the radius on the stack rounds the focus ring the global
+ * `*:focus-visible` style draws around the focusable wrapper.
+ */
+const styles = {
+  stack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    minWidth: 0,
+    borderRadius: radii.md,
+  },
+  legendRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[3],
+    minWidth: 0,
+    color: colors.textMuted,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.xs,
+    lineHeight: lineHeight.normal,
+  },
+  legendList: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[3],
+    margin: 0,
+    padding: 0,
+    listStyle: 'none',
+    minWidth: 0,
+    // A zero basis keeps the fit control on this row at every width: the
+    // legend takes the room the button leaves and wraps its own items inside
+    // it, rather than pushing the button onto a row of its own.
+    flex: '1 1 0',
+  },
+  legendItem: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1],
+    minWidth: 0,
+  },
+  fitControl: {
+    display: 'flex',
+    alignItems: 'center',
+    flex: 'none',
+    marginInlineStart: 'auto',
+  },
+  help: {
+    margin: 0,
+    minWidth: 0,
+    color: colors.textMuted,
+    fontFamily: fonts.body,
+    fontSize: fontSizes.xs,
+    lineHeight: lineHeight.normal,
+    overflowWrap: 'break-word',
+  },
+} as const satisfies Record<string, CSSProperties>;
+
+/**
+ * The swatch of one legend entry: a dot for a host and a square for an
+ * external leaf, sized from the spacing scale. The circle uses the largest
+ * radius token, which the browser scales down to half the box, so the swatch
+ * carries no radius literal of its own (AAP 0.6.5).
+ */
+function swatchStyle(entry: LegendEntry): CSSProperties {
+  return {
+    display: 'inline-block',
+    inlineSize: space[2],
+    blockSize: space[2],
+    flex: 'none',
+    backgroundColor: entry.fill,
+    borderRadius: entry.shape === 'square' ? 0 : radii.lg,
+  };
+}
 
 /* ============================================================================
  * Palette mapping
@@ -500,34 +775,69 @@ export interface LabelLayout {
 }
 
 /**
- * How one node's label block is drawn this frame: a downward displacement from
- * the block's natural anchor and whether its port line fits under the name. A
- * node absent from the returned map is drawn with no label at all this frame.
+ * Which side of its node a label block is drawn on: below by default, and above
+ * when no below form fits without covering a node shape or moving past the
+ * displacement budget.
+ */
+export type LabelSide = 'below' | 'above';
+
+/**
+ * How one node's label block is drawn this frame: the side of its node it sits
+ * on, how far it is displaced away from the node's natural anchor on that side,
+ * and whether its port line fits under the name. A node absent from the
+ * returned map is drawn with no label at all this frame.
  */
 export interface LabelPlacement {
-  /** Downward displacement from the natural anchor, in screen px; never negative. */
+  /** Side of the node the block sits on. */
+  readonly side: LabelSide;
+  /** Displacement away from the natural anchor on that side, in screen px; never negative. */
   readonly shiftPx: number;
   /** Whether the port line is drawn under the name line. */
   readonly showPorts: boolean;
 }
 
 /**
- * One form a label block can take — the full block with its port line, or the
- * name alone — with the screen size of the box it needs.
+ * The part of planner space the canvas actually shows, in screen px: the frame
+ * translates everything a planner box is written in by a constant, so the
+ * canvas's own `[0, width] × [0, height]` maps to `[-tx, width - tx] ×
+ * [-ty, height - ty]` here. A block placed outside these bounds is clipped by
+ * the canvas edge — half its name painted, the rest cut off — so the planner
+ * rejects it. `null` leaves the frame unbounded, which is what a canvas with no
+ * transform yet (a test stub) amounts to.
  */
-interface LabelForm {
-  readonly showPorts: boolean;
-  readonly width: number;
-  readonly height: number;
-}
-
-/** A placed label block in screen px: the box the collision test compares. */
-interface LabelRect {
+export interface LabelBounds {
   readonly left: number;
   readonly right: number;
   readonly top: number;
   readonly bottom: number;
 }
+
+/**
+ * A box in screen px: the extent of a placed label block or of a node's drawn
+ * shape, the two things the collision test compares.
+ */
+interface ScreenBox {
+  readonly left: number;
+  readonly right: number;
+  readonly top: number;
+  readonly bottom: number;
+}
+
+/**
+ * A node's drawn shape as one obstacle for the planner: a circle for a host,
+ * whose shape is a disc, and the square an external leaf is drawn as. Naming
+ * the circle as a circle keeps the planner's verdict exact for the disc it
+ * actually paints, so a block that only clips the empty corner of a disc's
+ * bounding square is placed rather than dropped.
+ */
+type ShapeObstacle =
+  | {
+      readonly kind: 'circle';
+      readonly centreX: number;
+      readonly centreY: number;
+      readonly radius: number;
+    }
+  | { readonly kind: 'square'; readonly box: ScreenBox };
 
 /**
  * Rank of a label in the placement order: the selection first, then hosts, then
@@ -543,38 +853,205 @@ function labelRank(label: LabelLayout, selectedId: string | null): number {
   return label.kind === 'host' ? 1 : 2;
 }
 
+/** Does a box reach `other` once the label clearance around both is added? */
+function boxesCollide(box: ScreenBox, other: ScreenBox): boolean {
+  return (
+    box.left < other.right + LABEL_CLEARANCE_PX &&
+    other.left < box.right + LABEL_CLEARANCE_PX &&
+    box.top < other.bottom + LABEL_CLEARANCE_PX &&
+    other.top < box.bottom + LABEL_CLEARANCE_PX
+  );
+}
+
 /**
- * The first position at or below the natural anchor that keeps a label block
- * clear of every block already placed, or `null` when clearing them would push
- * it further down than `LABEL_MAX_SHIFT_PX`. Each collision moves the block to
- * just below its blocker plus the clearance — a tight stack rather than a
- * coarse grid — which strictly increases `top`, so the loop terminates.
+ * A node's drawn shape in screen px, from its radius and its kind: the host is
+ * painted as a filled circle and the external leaf as a filled square, so the
+ * obstacle the planner keeps labels clear of is that same shape.
  */
-function placeRect(
+function shapeObstacle(label: LabelLayout, scale: number): ShapeObstacle {
+  const centreX = label.x * scale;
+  const centreY = label.y * scale;
+  const radius = label.radius * scale;
+  if (label.kind === 'external') {
+    return {
+      kind: 'square',
+      box: {
+        left: centreX - radius,
+        right: centreX + radius,
+        top: centreY - radius,
+        bottom: centreY + radius,
+      },
+    };
+  }
+  return { kind: 'circle', centreX, centreY, radius };
+}
+
+/**
+ * Does `box` reach `shape` once the label clearance is added? A square is the
+ * box test the placed blocks use; a circle is reached when the point of the box
+ * nearest its centre lies within the radius plus the clearance, which is the
+ * exact test for a disc.
+ */
+function boxReachesShape(box: ScreenBox, shape: ShapeObstacle): boolean {
+  if (shape.kind === 'square') {
+    return boxesCollide(box, shape.box);
+  }
+  const nearestX = Math.min(Math.max(shape.centreX, box.left), box.right);
+  const nearestY = Math.min(Math.max(shape.centreY, box.top), box.bottom);
+  const offsetX = nearestX - shape.centreX;
+  const offsetY = nearestY - shape.centreY;
+  const reach = shape.radius + LABEL_CLEARANCE_PX;
+  return offsetX * offsetX + offsetY * offsetY < reach * reach;
+}
+
+/** Does `box` lie wholly inside the canvas frame `bounds`, when one is given? */
+function boxWithinBounds(box: ScreenBox, bounds: LabelBounds | null): boolean {
+  if (bounds === null) {
+    return true;
+  }
+  return (
+    box.left >= bounds.left &&
+    box.right <= bounds.right &&
+    box.top >= bounds.top &&
+    box.bottom <= bounds.bottom
+  );
+}
+
+/**
+ * The canvas frame's visible extent in the planner's own coordinates, read
+ * from where the frame draws one graph point.
+ *
+ * A planner box at `(px, py)` reaches the canvas at `(px + translateX, py +
+ * translateY)`: the planner already multiplies graph units by the frame's scale
+ * and leaves out only the frame's translate, which is the same for every node.
+ * So the canvas's `[0, width] × [0, height]` in screen px is the planner box
+ * `[-translateX, width - translateX] × [-translateY, height - translateY]`.
+ * `graph2ScreenCoords` answers the probe point in CSS px — unlike the raw
+ * canvas transform, which carries the device pixel ratio — and the scale comes
+ * from the caller because a frame painted at a non-positive scale is clamped to
+ * 1 before the planner sees it. A handle that cannot answer (a test stub) leaves
+ * the frame unbounded.
+ */
+function frameBounds(
+  graph: GraphHandle | undefined,
+  probeX: number,
+  probeY: number,
+  scale: number,
+  widthPx: number,
+  heightPx: number,
+): LabelBounds | null {
+  if (graph === undefined || typeof graph.graph2ScreenCoords !== 'function') {
+    return null;
+  }
+  const screen: { readonly x: number; readonly y: number } | null | undefined =
+    graph.graph2ScreenCoords(probeX, probeY);
+  if (
+    screen === undefined ||
+    screen === null ||
+    !Number.isFinite(screen.x) ||
+    !Number.isFinite(screen.y)
+  ) {
+    return null;
+  }
+  const translateX = screen.x - probeX * scale;
+  const translateY = screen.y - probeY * scale;
+  return {
+    left: -translateX,
+    right: widthPx - translateX,
+    top: -translateY,
+    bottom: heightPx - translateY,
+  };
+}
+
+/**
+ * The first position on `side` of the node that keeps a label block clear of
+ * every block already placed, inside the canvas frame `bounds` and clear of
+ * every node shape, or `null` when reaching it would move the block further
+ * than `LABEL_MAX_SHIFT_PX`, would have to cross a node shape, or would leave
+ * the canvas.
+ *
+ * `naturalTop` is the block's top at zero displacement on `side`, so on the
+ * `above` side the caller passes the anchor's bottom minus the block's height.
+ * Each collision with a placed block moves the block to just beyond that block
+ * plus the clearance — a tight stack rather than a coarse grid — which strictly
+ * increases the distance from the natural anchor, so the loop terminates. A
+ * block that overlaps a node shape is rejected outright rather than pushed
+ * past it: a label drawn across another node's shape reads as that node's own
+ * name, so the caller tries the other side instead. A block outside the frame
+ * is rejected too and for the same reason: displacement only moves a block
+ * further from its node, so one that starts past an edge can never be brought
+ * back inside, and a name cut off by the canvas edge is no label at all.
+ */
+function placeBox(
   left: number,
   right: number,
   naturalTop: number,
   heightPx: number,
-  placed: readonly LabelRect[],
-): LabelRect | null {
+  side: LabelSide,
+  placed: readonly ScreenBox[],
+  shapes: readonly ShapeObstacle[],
+  bounds: LabelBounds | null,
+): ScreenBox | null {
   let top = naturalTop;
   for (;;) {
-    const bottom = top + heightPx;
-    const blocker = placed.find(
-      (block) =>
-        left < block.right + LABEL_CLEARANCE_PX &&
-        block.left < right + LABEL_CLEARANCE_PX &&
-        top < block.bottom + LABEL_CLEARANCE_PX &&
-        block.top < bottom + LABEL_CLEARANCE_PX,
-    );
-    if (blocker === undefined) {
-      return { left, right, top, bottom };
-    }
-    top = blocker.bottom + LABEL_CLEARANCE_PX;
-    if (top - naturalTop > LABEL_MAX_SHIFT_PX) {
+    const box: ScreenBox = { left, right, top, bottom: top + heightPx };
+    if (!boxWithinBounds(box, bounds)) {
       return null;
     }
+    if (shapes.some((shape) => boxReachesShape(box, shape))) {
+      return null;
+    }
+    const displacedPx = side === 'below' ? top - naturalTop : naturalTop - top;
+    if (displacedPx > LABEL_MAX_SHIFT_PX) {
+      return null;
+    }
+    const blocker = placed.find((block) => boxesCollide(box, block));
+    if (blocker === undefined) {
+      return box;
+    }
+    top =
+      side === 'below'
+        ? blocker.bottom + LABEL_CLEARANCE_PX
+        : blocker.top - LABEL_CLEARANCE_PX - heightPx;
   }
+}
+
+/**
+ * Is `box` inside the canvas frame, clear of every node shape and clear of
+ * every placed block except `own` — the block this one would grow out of? The
+ * port line of a placed name asks exactly that: the block is taller (or wider,
+ * when the port line is the longer line), and it may only grow where nothing
+ * else claims the room.
+ */
+function boxIsClear(
+  box: ScreenBox,
+  shapes: readonly ShapeObstacle[],
+  placed: readonly ScreenBox[],
+  bounds: LabelBounds | null,
+  own: ScreenBox,
+): boolean {
+  if (!boxWithinBounds(box, bounds)) {
+    return false;
+  }
+  if (shapes.some((shape) => boxReachesShape(box, shape))) {
+    return false;
+  }
+  return !placed.some((block) => block !== own && boxesCollide(box, block));
+}
+
+/**
+ * One label placed by the name pass: the node it names, the side and
+ * displacement it landed on, the width of its name line, and the block's box
+ * together with where that box sits in the planner's list of placed blocks, so
+ * the port pass can grow it in place.
+ */
+interface NamePlacement {
+  readonly label: LabelLayout;
+  readonly side: LabelSide;
+  readonly shiftPx: number;
+  readonly width: number;
+  readonly boxIndex: number;
+  box: ScreenBox;
 }
 
 /**
@@ -587,22 +1064,39 @@ function placeRect(
  * context answers with `measureText` while the labels' on-screen size stays
  * the palette's size.
  *
- * A block's natural anchor is the bottom of its node's shape plus
- * `LABEL_GAP_PX`: the radius is graph units and scales with `scale`, the gap
- * is screen px and is added after the scaling, so the block sits the same
- * distance below its node at every zoom.
+ * A block's natural anchor is below its node's shape plus `LABEL_GAP_PX`, or
+ * symmetrically above it: the radius is graph units and scales with `scale`,
+ * the gap is screen px and is added after the scaling, so the block sits the
+ * same distance from its node at every zoom. Every node's drawn shape is an
+ * obstacle as well as every block already placed, so a label is never painted
+ * over another node — a name across a shape reads as that node's name.
  *
- * A node's port line is offered only at or above `MIN_PORT_LABEL_ZOOM`, and a
- * port line that will not fit is dropped before the name: each label is tried
- * with its port line and without it, and the placement that moves it least
- * wins, a tie keeping the port line. A label no form can place inside
- * `LABEL_MAX_SHIFT_PX` gets no entry, which leaves it undrawn this frame.
+ * Placement runs in two passes, because a name is what a node must say and a
+ * port line is only a caption beneath it:
+ *
+ * 1. Every node's name is placed, in rank order, as a name-only block. Below is
+ *    preferred; the name flips above its node only when no below position
+ *    fits. A name no side can place inside `LABEL_MAX_SHIFT_PX` gets no entry
+ *    and is left undrawn this frame — the node keeps its tooltip and its row in
+ *    the page's node list, and zooming in separates the nodes while the labels
+ *    keep their on-screen size, so the name returns.
+ * 2. A port line is added to each placed name that asked for one, at or above
+ *    `MIN_PORT_LABEL_ZOOM`, where the taller block still clears every shape,
+ *    every other label and the canvas frame. A port line never displaces a
+ *    name and never takes the room a later node's name would have used: it is
+ *    dropped, and the name keeps its place.
+ *
+ * `bounds`, when given, is the canvas frame in the same screen px: no block may
+ * extend past it, because the canvas clips whatever is drawn beyond its edge
+ * and half a name carries no information. Omitting it leaves the frame
+ * unbounded, which is what a caller with no frame transform has.
  */
 export function planLabelPlacements(
   labels: readonly LabelLayout[],
   measure: (text: string, fontSizePx: number) => number,
   scale: number,
   selectedId: string | null,
+  bounds: LabelBounds | null = null,
 ): Map<string, LabelPlacement> {
   const ordered = [...labels].sort((first, second) => {
     const byRank = labelRank(first, selectedId) - labelRank(second, selectedId);
@@ -616,55 +1110,87 @@ export function planLabelPlacements(
   });
 
   const placements = new Map<string, LabelPlacement>();
-  const placed: LabelRect[] = [];
-  const portLineEligible = scale >= MIN_PORT_LABEL_ZOOM;
+  const placed: ScreenBox[] = [];
+  // Every node's shape is an obstacle for every label, including the node's
+  // own: a block sits a whole gap outside its own shape, and nothing is drawn
+  // across it.
+  const shapes = labels.map((label) => shapeObstacle(label, scale));
+  const SIDES: readonly LabelSide[] = ['below', 'above'];
 
+  // The name pass: each node's name, in rank order, on the first side that
+  // holds it.
+  const named: NamePlacement[] = [];
   for (const label of ordered) {
-    const naturalTop = (label.y + label.radius) * scale + LABEL_GAP_PX;
-    const nameWidth = measure(label.name, graphPalette.labelFontSize);
-    const ports = portLineEligible ? label.ports : null;
+    const centreX = label.x * scale;
+    const shapeTop = (label.y - label.radius) * scale;
+    const shapeBottom = (label.y + label.radius) * scale;
+    const width = measure(label.name, graphPalette.labelFontSize);
+    const left = centreX - width / 2;
+    const right = centreX + width / 2;
 
-    const forms: LabelForm[] = [];
-    if (ports !== null) {
-      const portWidth = measure(ports, graphPalette.labelFontSize * PORT_LABEL_FONT_RATIO);
-      forms.push({
-        showPorts: true,
-        width: Math.max(nameWidth, portWidth),
-        height: NAME_LINE_PX + PORT_LINE_PX,
-      });
-    }
-    forms.push({ showPorts: false, width: nameWidth, height: NAME_LINE_PX });
-
-    let chosen: { readonly placement: LabelPlacement; readonly rect: LabelRect } | null = null;
-    for (const form of forms) {
-      const centreX = label.x * scale;
-      const rect = placeRect(
-        centreX - form.width / 2,
-        centreX + form.width / 2,
+    for (const side of SIDES) {
+      const naturalTop =
+        side === 'below' ? shapeBottom + LABEL_GAP_PX : shapeTop - LABEL_GAP_PX - NAME_LINE_PX;
+      const box = placeBox(
+        left,
+        right,
         naturalTop,
-        form.height,
+        NAME_LINE_PX,
+        side,
         placed,
+        shapes,
+        bounds,
       );
-      if (rect === null) {
+      if (box === null) {
         continue;
       }
-      const shiftPx = rect.top - naturalTop;
-      // The port-line form is tried first and only a strictly smaller shift
-      // replaces it, so a tie keeps the port line.
-      if (chosen === null || shiftPx < chosen.placement.shiftPx) {
-        chosen = { placement: { shiftPx, showPorts: form.showPorts }, rect };
-      }
+      const shiftPx = side === 'below' ? box.top - naturalTop : naturalTop - box.top;
+      const entry: NamePlacement = {
+        label,
+        side,
+        shiftPx,
+        width,
+        boxIndex: placed.length,
+        box,
+      };
+      placed.push(box);
+      named.push(entry);
+      placements.set(label.id, { side, shiftPx, showPorts: false });
+      break;
     }
+  }
 
-    if (chosen === null) {
-      // No form fits within the budget, so the label is left undrawn this
-      // frame. The node keeps its shape, its tooltip and its row in the page's
-      // node list, and zooming in separates the nodes while the labels keep
-      // their on-screen size, so the name returns.
-      continue;
+  // The port pass: a caption under (or over) a name that is already placed,
+  // kept only where the taller block still fits.
+  if (scale >= MIN_PORT_LABEL_ZOOM) {
+    for (const entry of named) {
+      const ports = entry.label.ports;
+      if (ports === null) {
+        continue;
+      }
+      const portWidth = measure(ports, graphPalette.labelFontSize * PORT_LABEL_FONT_RATIO);
+      const width = Math.max(entry.width, portWidth);
+      const centreX = entry.label.x * scale;
+      const left = centreX - width / 2;
+      const right = centreX + width / 2;
+      // Growing away from the node keeps the anchor the name pass chose: a
+      // below block hangs off its top edge and grows downward, an above block
+      // hangs off its bottom edge and grows upward.
+      const box: ScreenBox =
+        entry.side === 'below'
+          ? { left, right, top: entry.box.top, bottom: entry.box.bottom + PORT_LINE_PX }
+          : { left, right, top: entry.box.top - PORT_LINE_PX, bottom: entry.box.bottom };
+      if (!boxIsClear(box, shapes, placed, bounds, entry.box)) {
+        continue;
+      }
+      placed[entry.boxIndex] = box;
+      entry.box = box;
+      placements.set(entry.label.id, {
+        side: entry.side,
+        shiftPx: entry.shiftPx,
+        showPorts: true,
+      });
     }
-    placements.set(label.id, chosen.placement);
-    placed.push(chosen.rect);
   }
 
   return placements;
@@ -688,16 +1214,39 @@ export function TopologyGraph({
   links,
   onSelect,
   selectedId,
-  height = DEFAULT_HEIGHT_PX,
+  height,
 }: TopologyGraphProps): ReactElement {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const graphRef = useRef<GraphHandle | undefined>(undefined);
   const fittedNodeKeyRef = useRef<string | null>(null);
   const [measured, setMeasured] = useState<{ width: number; height: number } | null>(null);
   const [lastSelectedId, setLastSelectedId] = useState<string | null>(null);
+  const [viewportHeightPx, setViewportHeightPx] = useState<number>(readViewportHeight);
+  const [cursorId, setCursorId] = useState<string | null>(null);
+  const [hasFocus, setHasFocus] = useState(false);
+  const helpId = useId();
 
   const hasNodes = nodes.length > 0;
-  const resolvedHeight = height > 0 ? height : DEFAULT_HEIGHT_PX;
+  const resolvedHeight =
+    height !== undefined && height > 0 ? height : defaultHeightForViewport(viewportHeightPx);
+
+  /*
+   * Re-read the viewport height when the window resizes, so the graph box
+   * follows a taller or shorter window after the first paint. The listener is
+   * removed on unmount; nothing else is left running.
+   */
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return undefined;
+    }
+    const handleResize = (): void => {
+      setViewportHeightPx(readViewportHeight());
+    };
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+    };
+  }, []);
 
   /*
    * Fresh copies of the snapshot's nodes and links. The force engine mutates
@@ -764,6 +1313,26 @@ export function TopologyGraph({
   const effectiveSelectedId = selectedId !== undefined ? selectedId : lastSelectedId;
 
   /*
+   * The node the keyboard cursor sits on: the one the arrow keys last moved
+   * to while it is still on the graph, else the page's selection, else the
+   * first host, else the first node — so the first key press always has a node
+   * to act on. Only a node the graph holds can carry the cursor frame.
+   */
+  const cursorNodeId = useMemo<string | null>(() => {
+    if (cursorId !== null && graphNodes.some((node) => node.id === cursorId)) {
+      return cursorId;
+    }
+    if (
+      effectiveSelectedId !== null &&
+      graphNodes.some((node) => node.id === effectiveSelectedId)
+    ) {
+      return effectiveSelectedId;
+    }
+    const firstHost = graphNodes.find((node) => node.kind === 'host');
+    return firstHost?.id ?? graphNodes[0]?.id ?? null;
+  }, [cursorId, effectiveSelectedId, graphNodes]);
+
+  /*
    * Measure the wrapper. A zero width — the first paint before layout, or a
    * hidden tab — falls back to a default rather than drawing a 0 × 0 canvas.
    * The observer is disconnected on unmount; nothing else is left running.
@@ -792,7 +1361,17 @@ export function TopologyGraph({
   }, [hasNodes]);
 
   const canvasWidth = measured !== null && measured.width > 0 ? measured.width : FALLBACK_WIDTH_PX;
-  const canvasHeight = measured !== null && measured.height > 0 ? measured.height : resolvedHeight;
+  /*
+   * A narrow box cannot usefully be taller than it is wide: at 375 px the
+   * canvas is 279 px across, so a 560 px tall box sat mostly empty beneath the
+   * clustered hosts. The cap is whole spacing steps of the measured width, with
+   * a floor of three steps so a very narrow box still has room to draw.
+   */
+  const widthCap = Math.max(
+    HEIGHT_STEPS_MIN * spacePx[8],
+    Math.floor(canvasWidth / spacePx[8]) * spacePx[8],
+  );
+  const effectiveHeight = Math.min(resolvedHeight, widthCap);
 
   const endpointLabel = useCallback(
     (id: string | null): string => {
@@ -863,12 +1442,13 @@ export function TopologyGraph({
   /*
    * Node painting replaces the library's own drawing (`nodeCanvasObjectMode`
    * defaults to `replace`). It draws the node's shape only — its fill, dimmed
-   * when its data is stale or its host unhealthy, the dashed ring that says so
-   * and the selection ring — and leaves the label to `paintLabels`. The
-   * library passes the frame's zoom factor as `globalScale`; the shape stays in
-   * graph units, while the ring clearances, stroke widths and dash pattern are
-   * screen px and go through `pxToGraphUnits`, so a ring hugs its node at every
-   * zoom instead of standing tens of pixels off it.
+   * when its data is stale or its host unhealthy, the dashed ring that says so,
+   * the selection ring and the keyboard cursor ring while the wrapper holds
+   * focus — and leaves the label to `paintLabels`. The library passes the
+   * frame's zoom factor as `globalScale`; the shape stays in graph units, while
+   * the ring clearances, stroke widths and dash pattern are screen px and go
+   * through `pxToGraphUnits`, so a ring hugs its node at every zoom instead of
+   * standing tens of pixels off it.
    */
   const paintNode = useCallback(
     (node: SimNode, ctx: CanvasRenderingContext2D, globalScale: number): void => {
@@ -909,8 +1489,21 @@ export function TopologyGraph({
         ctx.stroke();
         ctx.restore();
       }
+
+      // The keyboard cursor ring is drawn only while the wrapper holds focus,
+      // outside the selection ring, so a focused graph shows which node Enter
+      // opens and an unfocused one carries no extra ring.
+      if (hasFocus && node.id === cursorNodeId) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.lineWidth = pxToGraphUnits(CURSOR_RING_WIDTH_PX, globalScale);
+        ctx.strokeStyle = graphPalette.label;
+        ctx.arc(x, y, radius + pxToGraphUnits(CURSOR_RING_GAP_PX, globalScale), 0, FULL_CIRCLE);
+        ctx.stroke();
+        ctx.restore();
+      }
     },
-    [degreeById, effectiveSelectedId],
+    [degreeById, effectiveSelectedId, hasFocus, cursorNodeId],
   );
 
   /*
@@ -928,12 +1521,18 @@ export function TopologyGraph({
    * measures them through `measureText`, and the planner compares the blocks
    * from each node's `x * scale` / `y * scale` — the frame transform is a
    * uniform translate and scale, and the translate is common to every node, so
-   * leaving it out changes no comparison. A node the planner left out carries
+   * leaving it out changes no collision test. It does decide which blocks the
+   * canvas shows, so the planner is given the frame's bounds in those same
+   * coordinates: a block past an edge would be painted half-clipped, which is
+   * why it is rejected instead. A node the planner left out carries
    * no label this frame, and the block it did place hangs off its node's own
-   * centre: the graph-unit radius plus the screen-px `LABEL_GAP_PX` and planned
+   * shape: the graph-unit radius plus the screen-px `LABEL_GAP_PX` and planned
    * displacement divided by the frame's scale, which is the anchor the planner
    * laid the block out from, so the gap stays the same number of screen px at
-   * every zoom.
+   * every zoom. An `above` placement hangs off the node's top edge instead: its
+   * bottom sits the gap and displacement above the shape, and the block's whole
+   * height — the name line, plus the port line when shown — is subtracted to
+   * reach the block's top, so it never covers the shape.
    */
   const paintLabels = useCallback(
     (ctx: CanvasRenderingContext2D, globalScale: number): void => {
@@ -952,7 +1551,15 @@ export function TopologyGraph({
         name: labelNameText(node),
         ports: node.ports.length > 0 ? formatPorts(node.ports) : null,
       }));
-      const placements = planLabelPlacements(layouts, measure, scale, effectiveSelectedId);
+      const bounds = frameBounds(
+        graphRef.current,
+        layouts[0]?.x ?? 0,
+        layouts[0]?.y ?? 0,
+        scale,
+        canvasWidth,
+        effectiveHeight,
+      );
+      const placements = planLabelPlacements(layouts, measure, scale, effectiveSelectedId, bounds);
 
       for (const label of layouts) {
         const placement = placements.get(label.id);
@@ -960,21 +1567,31 @@ export function TopologyGraph({
           continue;
         }
         const { x, y, radius } = label;
-        const labelY = y + radius + (LABEL_GAP_PX + placement.shiftPx) / scale;
+        const ports = placement.showPorts ? label.ports : null;
+        // The block's own height in graph units, so an `above` placement hangs
+        // off the node's top edge without covering its shape.
+        const nameLineUnits = labelSize * LABEL_LINE_HEIGHT;
+        const portLineUnits = labelSize * PORT_LABEL_FONT_RATIO * LABEL_LINE_HEIGHT;
+        const blockHeightUnits = ports === null ? nameLineUnits : nameLineUnits + portLineUnits;
+        const gapUnits = (LABEL_GAP_PX + placement.shiftPx) / scale;
+        const labelY =
+          placement.side === 'below'
+            ? y + radius + gapUnits
+            : y - radius - gapUnits - blockHeightUnits;
         ctx.save();
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         ctx.fillStyle = graphPalette.label;
         ctx.font = `${labelSize}px ${graphPalette.labelFont}`;
         ctx.fillText(label.name, x, labelY);
-        if (placement.showPorts && label.ports !== null) {
+        if (ports !== null) {
           ctx.font = `${labelSize * PORT_LABEL_FONT_RATIO}px ${graphPalette.labelFont}`;
-          ctx.fillText(label.ports, x, labelY + labelSize * LABEL_LINE_HEIGHT);
+          ctx.fillText(ports, x, labelY + nameLineUnits);
         }
         ctx.restore();
       }
     },
-    [graphNodes, degreeById, effectiveSelectedId],
+    [graphNodes, degreeById, effectiveSelectedId, canvasWidth, effectiveHeight],
   );
 
   /*
@@ -1014,27 +1631,176 @@ export function TopologyGraph({
     [snapshotById, onSelect],
   );
 
+  /** Key of the node id set, so the first settle's fit runs once per distinct graph. */
+  const nodeKey = useMemo(() => graphNodes.map((node) => node.id).sort().join('|'), [graphNodes]);
+
+  /*
+   * Frame the whole graph with the padding its canvas can afford. The panel's
+   * own Fit to view control and the first settle both go through here, so an
+   * over-zoomed view is always one press away from showing every node.
+   */
+  const handleFitView = useCallback((): void => {
+    graphRef.current?.zoomToFit?.(FIT_DURATION_MS, fitPaddingFor(canvasWidth, effectiveHeight));
+  }, [canvasWidth, effectiveHeight]);
+
   /*
    * Frame the graph once it has settled. The fit runs again only when the set
    * of node ids changes, so a 30-second poll that brings no new node leaves the
    * operator's own zoom and pan alone.
    */
-  const nodeKey = useMemo(() => graphNodes.map((node) => node.id).sort().join('|'), [graphNodes]);
-
   const handleEngineStop = useCallback((): void => {
     if (fittedNodeKeyRef.current === nodeKey) {
       return;
     }
     fittedNodeKeyRef.current = nodeKey;
-    graphRef.current?.zoomToFit?.(FIT_DURATION_MS, FIT_PADDING_PX);
-  }, [nodeKey]);
+    handleFitView();
+  }, [handleFitView, nodeKey]);
 
   /*
-   * Repaint when the selection moves. The library repaints only while its
-   * simulation runs or when a zoom or pan sets its redraw flag; with the tick
-   * budget spent, a selection change would otherwise wait for the next pointer
-   * move. Re-applying the current zoom is a no-op on the camera that sets the
-   * flag.
+   * Move the keyboard cursor one step: to the nearest node in the pressed
+   * direction when one lies that way, otherwise pan the camera a spacing step
+   * so the operator can still reach nodes that sit off-screen. A candidate
+   * needs a positive projection along the direction; the score charges twice
+   * its perpendicular distance, so a node straight ahead beats a nearer one off
+   * to the side, and the first node in graph order wins a tie.
+   */
+  const moveCursor = useCallback(
+    (dx: number, dy: number): void => {
+      const graph = graphRef.current;
+      if (graph === undefined) {
+        return;
+      }
+      const origin = graphNodes.find((node) => node.id === cursorNodeId);
+      if (origin !== undefined) {
+        const originX = origin.x ?? 0;
+        const originY = origin.y ?? 0;
+        let best: CursorCandidate | null = null;
+        for (const candidate of graphNodes) {
+          if (candidate.id === origin.id) {
+            continue;
+          }
+          const nodeX = candidate.x ?? 0;
+          const nodeY = candidate.y ?? 0;
+          const deltaX = nodeX - originX;
+          const deltaY = nodeY - originY;
+          const along = deltaX * dx + deltaY * dy;
+          if (along <= 0) {
+            continue;
+          }
+          const perpendicular = Math.abs(dx * deltaY - dy * deltaX);
+          const score = along + OFF_AXIS_WEIGHT * perpendicular;
+          if (best === null || score < best.score) {
+            best = { id: candidate.id, x: nodeX, y: nodeY, score };
+          }
+        }
+        if (best !== null) {
+          setCursorId(best.id);
+          graph.centerAt(best.x, best.y, KEY_DURATION_MS);
+          return;
+        }
+      }
+      // Nothing lies in that direction: pan the camera one spacing step, in
+      // graph units so the shift measures the same screen px at any zoom.
+      const zoom = graph.zoom() || 1;
+      const centre = graph.centerAt();
+      graph.centerAt(
+        centre.x + (dx * PAN_STEP_PX) / zoom,
+        centre.y + (dy * PAN_STEP_PX) / zoom,
+        KEY_DURATION_MS,
+      );
+    },
+    [cursorNodeId, graphNodes],
+  );
+
+  /** Zoom one step in or out, clamped to the range the keys may reach. */
+  const zoomBy = useCallback((factor: number): void => {
+    const graph = graphRef.current;
+    if (graph === undefined) {
+      return;
+    }
+    const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, graph.zoom() * factor));
+    graph.zoom(next, KEY_DURATION_MS);
+  }, []);
+
+  /** Open the node the keyboard cursor sits on through the same path a pointer click takes. */
+  const selectCursor = useCallback((): void => {
+    if (cursorNodeId === null) {
+      return;
+    }
+    const node = graphNodes.find((candidate) => candidate.id === cursorNodeId);
+    if (node !== undefined) {
+      handleNodeClick(node);
+    }
+  }, [cursorNodeId, graphNodes, handleNodeClick]);
+
+  /*
+   * Keys pressed on the wrapper itself drive the camera and the cursor. An
+   * event that came from a control inside the wrapper — the Fit to view button
+   * — is left to that control, so Enter and Space keep activating the button
+   * rather than opening a node. A modified key belongs to the browser or the
+   * operating system. Every key handled here calls `preventDefault` so the page
+   * does not scroll under the graph.
+   */
+  const handleWrapperKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>): void => {
+      if (event.target !== event.currentTarget) {
+        return;
+      }
+      if (event.altKey || event.ctrlKey || event.metaKey) {
+        return;
+      }
+      const direction = ARROW_DIRECTIONS[event.key];
+      if (direction !== undefined) {
+        event.preventDefault();
+        moveCursor(direction.dx, direction.dy);
+        return;
+      }
+      switch (event.key) {
+        case '+':
+        case '=':
+          event.preventDefault();
+          zoomBy(ZOOM_STEP);
+          return;
+        case '-':
+        case '_':
+          event.preventDefault();
+          zoomBy(1 / ZOOM_STEP);
+          return;
+        case 'Home':
+        case '0':
+          event.preventDefault();
+          handleFitView();
+          return;
+        case 'Enter':
+        case ' ':
+          event.preventDefault();
+          selectCursor();
+          return;
+        default:
+          return;
+      }
+    },
+    [handleFitView, moveCursor, selectCursor, zoomBy],
+  );
+
+  const handleWrapperFocus = useCallback((event: FocusEvent<HTMLDivElement>): void => {
+    if (event.target === event.currentTarget) {
+      setHasFocus(true);
+    }
+  }, []);
+
+  const handleWrapperBlur = useCallback((event: FocusEvent<HTMLDivElement>): void => {
+    if (event.target === event.currentTarget) {
+      setHasFocus(false);
+    }
+  }, []);
+
+  /*
+   * Repaint when the selection, the keyboard cursor or the focus moves. The
+   * library repaints only while its simulation runs or when a zoom or pan sets
+   * its redraw flag; with the tick budget spent, one of those changes would
+   * otherwise wait for the next pointer move. Re-applying the current zoom is a
+   * no-op on the camera that sets the flag.
    */
   useEffect(() => {
     const graph = graphRef.current;
@@ -1042,7 +1808,7 @@ export function TopologyGraph({
       return;
     }
     graph.zoom(graph.zoom());
-  }, [effectiveSelectedId, hasNodes]);
+  }, [effectiveSelectedId, hasNodes, cursorNodeId, hasFocus]);
 
   if (!hasNodes) {
     // No snapshot nodes: say so instead of laying out an empty force graph
@@ -1059,34 +1825,68 @@ export function TopologyGraph({
 
   return (
     <div
-      ref={containerRef}
-      role="img"
+      role="application"
+      tabIndex={0}
       aria-label={ariaLabel}
-      style={{ ...WRAPPER_STYLE, blockSize: `${resolvedHeight}px` }}
+      aria-describedby={helpId}
+      onKeyDown={handleWrapperKeyDown}
+      onFocus={handleWrapperFocus}
+      onBlur={handleWrapperBlur}
+      style={styles.stack}
     >
-      <ForceGraph2D<GraphNode, GraphLink>
-        ref={graphRef}
-        graphData={graphData}
-        nodeId="id"
-        width={canvasWidth}
-        height={canvasHeight}
-        backgroundColor={graphPalette.background}
-        nodeRelSize={HOST_NODE_RADIUS}
-        onRenderFramePost={paintLabels}
-        nodeCanvasObject={paintNode}
-        nodePointerAreaPaint={paintPointerArea}
-        nodeLabel={nodeTooltip}
-        linkColor={linkColor}
-        linkWidth={linkWidth}
-        linkLabel={linkTooltip}
-        linkDirectionalArrowLength={ARROW_LENGTH}
-        linkDirectionalArrowColor={linkColor}
-        linkDirectionalArrowRelPos={ARROW_REL_POS}
-        linkDirectionalParticles={0}
-        cooldownTicks={SIMULATION_COOLDOWN_TICKS}
-        onNodeClick={handleNodeClick}
-        onEngineStop={handleEngineStop}
-      />
+      <div
+        ref={containerRef}
+        role="img"
+        aria-label={ariaLabel}
+        style={{
+          ...WRAPPER_STYLE,
+          blockSize: `${effectiveHeight}px`,
+          borderRadius: radii.md,
+          overflow: 'hidden',
+        }}
+      >
+        <ForceGraph2D<GraphNode, GraphLink>
+          ref={graphRef}
+          graphData={graphData}
+          nodeId="id"
+          width={canvasWidth}
+          height={effectiveHeight}
+          backgroundColor={graphPalette.background}
+          nodeRelSize={HOST_NODE_RADIUS}
+          onRenderFramePost={paintLabels}
+          nodeCanvasObject={paintNode}
+          nodePointerAreaPaint={paintPointerArea}
+          nodeLabel={nodeTooltip}
+          linkColor={linkColor}
+          linkWidth={linkWidth}
+          linkLabel={linkTooltip}
+          linkDirectionalArrowLength={ARROW_LENGTH}
+          linkDirectionalArrowColor={linkColor}
+          linkDirectionalArrowRelPos={ARROW_REL_POS}
+          linkDirectionalParticles={0}
+          cooldownTicks={SIMULATION_COOLDOWN_TICKS}
+          onNodeClick={handleNodeClick}
+          onEngineStop={handleEngineStop}
+        />
+      </div>
+      <div style={styles.legendRow}>
+        <ul aria-label={LEGEND_LABEL} style={styles.legendList}>
+          {LEGEND_ENTRIES.map((entry) => (
+            <li key={entry.label} style={styles.legendItem}>
+              <span aria-hidden="true" style={swatchStyle(entry)} />
+              {entry.label}
+            </li>
+          ))}
+        </ul>
+        <div style={styles.fitControl}>
+          <Button variant="secondary" size="sm" onClick={handleFitView}>
+            {BUTTON_FIT_VIEW}
+          </Button>
+        </div>
+      </div>
+      <p id={helpId} style={styles.help}>
+        {LEGEND_NOTE} {KEYBOARD_HELP}
+      </p>
     </div>
   );
 }

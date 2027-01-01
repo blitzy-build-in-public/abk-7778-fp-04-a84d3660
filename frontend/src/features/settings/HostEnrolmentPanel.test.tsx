@@ -16,14 +16,23 @@
  *    on a duplicate name), and never in a toast that could carry a token.
  * 4. The reveal is transient: dismissing it removes the token from the screen,
  *    and the form is cleared after a successful enrolment.
+ *
+ * The reveal itself belongs to `SettingsPage`, which holds the one value the
+ * enrolment panel and the host-token panel share (finding
+ * stale-agent-token-reveal), so each case renders the panel under a harness
+ * that supplies the same props the page does and records what the panel
+ * publishes. The retirement of a reveal whose host has left the fleet is the
+ * page's rule and is pinned in `SettingsPage.test.tsx`.
  */
-import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
+import type { ReactElement } from 'react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { queryKeys } from '../../api/queries';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
 import { createFetchStub, renderWithProviders } from '../../test/render';
+import type { RevealedAgentToken } from './AgentTokenReveal';
 import { HostEnrolmentPanel } from './HostEnrolmentPanel';
 
 /* ============================================================================
@@ -58,6 +67,70 @@ const CREATED_HOST = {
   labels: { env: 'prod' },
 };
 
+/* ============================================================================
+ * Harness — the reveal `SettingsPage` owns
+ * ========================================================================== */
+
+/**
+ * What the panel tells the page that owns the reveal: every token it published
+ * and every dismissal it passed on.
+ */
+interface RevealLog {
+  /** The reveals the panel published, oldest first. */
+  readonly published: RevealedAgentToken[];
+  /** The reveal each dismissal ended, oldest first. */
+  readonly dismissed: RevealedAgentToken[];
+}
+
+/** A fresh log per case: nothing is shared between tests. */
+function revealLog(): RevealLog {
+  return { published: [], dismissed: [] };
+}
+
+/** Props of {@link EnrolmentHarness}: the log the stand-in page records into. */
+interface EnrolmentHarnessProps {
+  /** Collects what the panel publishes and dismisses. */
+  log: RevealLog;
+  /** The reveal the stand-in page already holds before the panel mounts. */
+  initial?: RevealedAgentToken | null;
+}
+
+/**
+ * A stateful stand-in for `SettingsPage`: it holds the reveal the panel
+ * publishes, hands it back as the page does — one slot, replaced by the next
+ * publication and cleared by Dismiss — and records what the panel reported so a
+ * case can assert the contract the panel holds to.
+ */
+function EnrolmentHarness({ log, initial = null }: EnrolmentHarnessProps): ReactElement {
+  const [reveal, setReveal] = useState<RevealedAgentToken | null>(initial);
+  return (
+    <HostEnrolmentPanel
+      reveal={reveal}
+      onReveal={(next) => {
+        log.published.push(next);
+        setReveal(next);
+      }}
+      onDismissReveal={() => {
+        if (reveal !== null) {
+          log.dismissed.push(reveal);
+        }
+        setReveal(null);
+      }}
+    />
+  );
+}
+
+/** Renders the panel inside its reveal owner and returns that owner's log. */
+function renderEnrolmentPanel(
+  options: { initial?: RevealedAgentToken | null } = {},
+): { log: RevealLog } & ReturnType<typeof renderWithProviders> {
+  const log = revealLog();
+  const view = renderWithProviders(
+    <EnrolmentHarness log={log} initial={options.initial ?? null} />,
+  );
+  return { ...view, log };
+}
+
 beforeEach(() => {
   resetAuthForTests();
   resetStreamForTests();
@@ -81,7 +154,7 @@ describe('HostEnrolmentPanel — creating a host', () => {
     });
     stub.install();
 
-    renderWithProviders(<HostEnrolmentPanel />);
+    renderEnrolmentPanel();
 
     fireEvent.change(screen.getByLabelText('Host name'), { target: { value: ' web-1 ' } });
     fireEvent.change(screen.getByLabelText('Labels'), {
@@ -103,6 +176,9 @@ describe('HostEnrolmentPanel — creating a host', () => {
     const reveal = screen.getByRole('region', { name: 'New agent token' });
     expect(within(reveal).getByText('New agent token for web-1')).toBeInTheDocument();
     expect(within(reveal).getByText(/shown once/)).toBeInTheDocument();
+    // The enrolment source keeps the enrolment install sentence.
+    expect(reveal.textContent ?? '').toContain('/etc/fleetview/agent.token');
+    expect(reveal.textContent ?? '').toContain("before the agent's first request.");
     expect(screen.getByText('Host enrolled: web-1')).toBeInTheDocument();
     expect(
       screen.queryByText(/Host enrolled:.*issued/),
@@ -113,6 +189,31 @@ describe('HostEnrolmentPanel — creating a host', () => {
     expect(screen.getByLabelText('Labels')).toHaveValue('');
   });
 
+  it('publishes the enrolment token to the page-level reveal, named for its source', async () => {
+    const stub = createFetchStub({
+      'GET /api/v1/hosts': () => ({ body: [CREATED_HOST] }),
+      'POST /api/v1/hosts': () => ({ status: 201, body: { host: CREATED_HOST, agent_token: AGENT_TOKEN } }),
+    });
+    stub.install();
+
+    const { log } = renderEnrolmentPanel();
+
+    fireEvent.change(screen.getByLabelText('Host name'), { target: { value: 'web-1' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enrol host' }));
+    await screen.findByText(AGENT_TOKEN);
+
+    // The panel keeps no copy of the token: it hands the issued credential to
+    // the Settings page, which owns the one reveal slot both token panels use.
+    expect(log.published).toEqual([
+      {
+        hostId: CREATED_HOST.id,
+        hostName: 'web-1',
+        token: AGENT_TOKEN,
+        source: 'enrolment',
+      },
+    ]);
+  });
+
   it('removes the token from the screen when the reveal is dismissed', async () => {
     const stub = createFetchStub({
       'GET /api/v1/hosts': () => ({ body: [CREATED_HOST] }),
@@ -120,7 +221,7 @@ describe('HostEnrolmentPanel — creating a host', () => {
     });
     stub.install();
 
-    renderWithProviders(<HostEnrolmentPanel />);
+    const { log } = renderEnrolmentPanel();
 
     fireEvent.change(screen.getByLabelText('Host name'), { target: { value: 'web-1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Enrol host' }));
@@ -130,33 +231,8 @@ describe('HostEnrolmentPanel — creating a host', () => {
 
     expect(screen.queryByRole('region', { name: 'New agent token' })).not.toBeInTheDocument();
     expect(screen.queryByText(AGENT_TOKEN)).not.toBeInTheDocument();
-  });
-
-  it('retires the reveal once its host is no longer in the fleet', async () => {
-    let fleet = [CREATED_HOST];
-    const stub = createFetchStub({
-      'GET /api/v1/hosts': () => ({ body: fleet.map((row) => ({ ...row })) }),
-      'POST /api/v1/hosts': () => ({ status: 201, body: { host: CREATED_HOST, agent_token: AGENT_TOKEN } }),
-    });
-    stub.install();
-
-    const { queryClient } = renderWithProviders(<HostEnrolmentPanel />);
-
-    fireEvent.change(screen.getByLabelText('Host name'), { target: { value: 'web-1' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Enrol host' }));
-    await screen.findByText(AGENT_TOKEN);
-
-    // The host is removed elsewhere on the screen: the invalidated fleet list
-    // refetches without it and the token leaves the screen with the host.
-    fleet = [];
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.hosts() });
-    });
-
-    await waitFor(() => {
-      expect(screen.queryByRole('region', { name: 'New agent token' })).not.toBeInTheDocument();
-    });
-    expect(screen.queryByText(AGENT_TOKEN)).not.toBeInTheDocument();
+    // The control reports the dismissal to the page that holds the token.
+    expect(log.dismissed).toHaveLength(1);
   });
 
   it('sends an empty label map when no label line is filled in', async () => {
@@ -166,7 +242,7 @@ describe('HostEnrolmentPanel — creating a host', () => {
     });
     stub.install();
 
-    renderWithProviders(<HostEnrolmentPanel />);
+    renderEnrolmentPanel();
 
     fireEvent.change(screen.getByLabelText('Host name'), { target: { value: 'web-1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Enrol host' }));
@@ -175,6 +251,49 @@ describe('HostEnrolmentPanel — creating a host', () => {
     expect(stub.callsFor('POST', '/api/v1/hosts')[0]?.body).toEqual({
       name: 'web-1',
       labels: {},
+    });
+  });
+});
+
+/* ============================================================================
+ * Retirement of a reveal the panel renders
+ * ========================================================================== */
+
+describe('HostEnrolmentPanel — the reveal it renders', () => {
+  it('shows a reveal while its host is in the fleet and drops it once the fleet list no longer holds it', async () => {
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stub = createFetchStub({
+      'GET /api/v1/hosts': async () => {
+        await gate;
+        return { body: [CREATED_HOST] };
+      },
+    });
+    stub.install();
+
+    // A reveal for a host the fleet list will not hold: the panel is given it
+    // directly, as a caller rendering this panel outside SettingsPage does.
+    renderEnrolmentPanel({
+      initial: {
+        hostId: '01MBGONE00000000000000000000',
+        hostName: 'gone-host',
+        token: AGENT_TOKEN,
+        source: 'enrolment',
+      },
+    });
+
+    // While the fleet read is in flight the reveal stands: an unsettled list
+    // proves nothing about the host.
+    expect(screen.getByRole('region', { name: 'New agent token' })).toBeInTheDocument();
+
+    release?.();
+
+    // The settled list does not hold the host, so the panel retires its reveal
+    // through the one shared rule instead of leaving a dead host's token up.
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: 'New agent token' })).not.toBeInTheDocument();
     });
   });
 });
@@ -191,7 +310,7 @@ describe('HostEnrolmentPanel — refusals', () => {
     });
     stub.install();
 
-    renderWithProviders(<HostEnrolmentPanel />);
+    renderEnrolmentPanel();
 
     fireEvent.click(screen.getByRole('button', { name: 'Enrol host' }));
     await screen.findByText('Enter a host name.');
@@ -218,7 +337,7 @@ describe('HostEnrolmentPanel — refusals', () => {
     });
     stub.install();
 
-    renderWithProviders(<HostEnrolmentPanel />);
+    renderEnrolmentPanel();
 
     fireEvent.change(screen.getByLabelText('Host name'), { target: { value: 'web-1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Enrol host' }));
@@ -243,7 +362,7 @@ describe('HostEnrolmentPanel — refusals', () => {
     });
     stub.install();
 
-    renderWithProviders(<HostEnrolmentPanel />);
+    renderEnrolmentPanel();
 
     fireEvent.change(screen.getByLabelText('Host name'), { target: { value: 'web-1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Enrol host' }));
@@ -265,7 +384,7 @@ describe('HostEnrolmentPanel — refusals', () => {
     });
     stub.install();
 
-    renderWithProviders(<HostEnrolmentPanel />);
+    renderEnrolmentPanel();
 
     fireEvent.change(screen.getByLabelText('Host name'), { target: { value: 'web-1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Enrol host' }));

@@ -36,7 +36,10 @@
  *   scroller around it.
  * - **Nothing is silently empty or silently failed** (0.14.1): an empty rule
  *   list and an empty queue say so, and a failed read shows the server's own
- *   message with a retry that re-runs the query.
+ *   message with a retry that re-runs the query. The empty queue's sentence
+ *   names the view it is empty in — "No active alerts" or "No resolved
+ *   alerts" — and adds the filter clause only when the operator's own filters
+ *   are applied, never for History's default `state=resolved` (finding F42).
  * - **The incident link's `?alert=<id>` lands on its instance** (0.7.3
  *   `GET /incidents` returns `alert_id`, 0.7.5 "work the queue"): the id in the
  *   URL selects that instance — Active when it is open, History when it is
@@ -46,6 +49,10 @@
  *   change so the whole view returns.
  * - **Roles come from `RoleGate` and nowhere else** (0.7.3, 0.7.5): a viewer
  *   reads both tables and is told which role each control would need.
+ * - **The rules table becomes two columns in a narrow card** (finding F66): a
+ *   measured width below the wide threshold stacks each rule's description into
+ *   one cell beside its actions, still offering Edit and Override to an admin
+ *   and the role reason to a viewer.
  * - **Push invalidates, the screen reads no payload** (0.4.5): the screen holds
  *   the `alerts` topic for its lifetime and releases exactly that reference on
  *   unmount.
@@ -58,8 +65,8 @@
  * taken at, and the age is matched by its shape rather than its value) and no
  * case depends on another's order.
  */
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
   AlertInstance,
@@ -418,7 +425,17 @@ const RULES_CARD_TITLE = 'Alert rules';
 const ACTIVE_CARD_TITLE = 'Active alerts';
 const HISTORY_CARD_TITLE = 'Resolved alerts';
 const EMPTY_RULES_MESSAGE = 'No alert rules yet.';
-const EMPTY_QUEUE_MESSAGE = 'No alerts match these filters.';
+const EMPTY_ACTIVE_QUEUE_MESSAGE = 'No active alerts.';
+const EMPTY_ACTIVE_FILTERED_MESSAGE = 'No active alerts match these filters.';
+const EMPTY_HISTORY_QUEUE_MESSAGE = 'No resolved alerts.';
+const EMPTY_HISTORY_FILTERED_MESSAGE = 'No resolved alerts match these filters.';
+// A History queue narrowed to a state other than its `resolved` default holds
+// none of those resolved alerts, so the sentence names the state asked for.
+const EMPTY_HISTORY_FIRING_MESSAGE = 'No firing alerts match these filters.';
+// History widened to every state holds the whole alert set, so its sentence
+// names neither the active queue nor the resolved record.
+const EMPTY_ANY_STATE_MESSAGE = 'No alerts.';
+const EMPTY_ANY_STATE_FILTERED_MESSAGE = 'No alerts match these filters.';
 const SHOW_ALL_ALERTS = 'Show all alerts';
 const ADMIN_REASON = 'Requires the admin role';
 const OPERATOR_REASON = 'Requires the operator role';
@@ -578,6 +595,53 @@ async function findToast(message: string): Promise<void> {
   expect(text.closest('[role="status"]')).not.toBeNull();
 }
 
+/**
+ * A `ResizeObserver` the case fires itself: it records when it is observing and
+ * releases on disconnect, so a delivered width reaches exactly the tables that
+ * are still mounted and no timer races the assertion.
+ */
+class ControlledResizeObserver implements ResizeObserver {
+  private static readonly observing = new Set<ControlledResizeObserver>();
+  private readonly callback: ResizeObserverCallback;
+
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+  }
+
+  observe(): void {
+    ControlledResizeObserver.observing.add(this);
+  }
+
+  unobserve(): void {
+    ControlledResizeObserver.observing.delete(this);
+  }
+
+  disconnect(): void {
+    ControlledResizeObserver.observing.delete(this);
+  }
+
+  /** Delivers one container width to every observer still observing. */
+  static deliver(width: number): void {
+    const entry = { contentRect: { width } } as unknown as ResizeObserverEntry;
+    for (const observer of ControlledResizeObserver.observing) {
+      act(() => {
+        observer.callback([entry], observer);
+      });
+    }
+  }
+
+  /** Drops any observer a previous case left behind. */
+  static reset(): void {
+    ControlledResizeObserver.observing.clear();
+  }
+}
+
+/** Installs the controlled resize observer for one case (restored after it). */
+function stubResizeObserver(): void {
+  ControlledResizeObserver.reset();
+  vi.stubGlobal('ResizeObserver', ControlledResizeObserver);
+}
+
 /* ============================================================================
  * Default mount
  * ========================================================================== */
@@ -704,7 +768,10 @@ describe('AlertsPage: the queue rows', () => {
     }
     const observedCell = within(row).getAllByRole('cell')[observedIndex];
     expect(observedCell).toBeDefined();
-    expect(observedCell?.textContent).toBe('—');
+    // The reading is the em dash the cell uses for a missing value, the rule's
+    // threshold still renders beneath it (finding F14), and the undeclared
+    // field is never adopted as a reading.
+    expect(observedCell?.textContent).toBe('—vs > 90 %');
     expect(row).not.toHaveTextContent('42');
   });
 });
@@ -933,8 +1000,9 @@ describe('AlertsPage: the Active view and the open states', () => {
 
     // A resolved row is not a queue row: the Active view narrows it away and
     // the table's own empty state says so rather than showing a fabricated row
-    // (plan 0.7.5).
-    expect(await screen.findByText(EMPTY_QUEUE_MESSAGE)).toBeInTheDocument();
+    // (plan 0.7.5). No operator filter is applied, so the sentence names the
+    // empty Active queue alone (finding F42).
+    expect(await screen.findByText(EMPTY_ACTIVE_QUEUE_MESSAGE)).toBeInTheDocument();
     expect(screen.queryByText(LOW_MEMORY_RULE.name)).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
   });
@@ -1017,7 +1085,7 @@ describe('AlertsPage: the incident link lands on its instance', () => {
 
     expect(await screen.findByText('Alert #999 is not in the alert list.')).toBeInTheDocument();
     expect(screen.queryByRole('table', { name: ALERTS_TABLE_CAPTION })).toBeNull();
-    expect(screen.queryByText(EMPTY_QUEUE_MESSAGE)).toBeNull();
+    expect(screen.queryByText(EMPTY_ACTIVE_QUEUE_MESSAGE)).toBeNull();
     expect(screen.queryByText(/^Showing alert #/u)).toBeNull();
 
     // The control still returns the operator to the whole open queue.
@@ -1194,6 +1262,61 @@ describe('AlertsPage: the rule table', () => {
         host: HOST_A,
       }),
     ).toBe('mount /var/lib/docker');
+  });
+});
+
+describe('AlertsPage: the compact rule table', () => {
+  it('stacks each rule into one cell beside its actions when the card is narrow', async () => {
+    stubResizeObserver();
+    mountPage(undefined, ADMIN);
+    openView('Rules');
+    await findRuleTable();
+
+    // The full nine-column layout is the default; the measured width switches it.
+    act(() => {
+      ControlledResizeObserver.deliver(400);
+    });
+
+    const rules = within(screen.getByRole('table', { name: RULES_TABLE_CAPTION }));
+    expect(rules.getAllByRole('columnheader').map((header) => header.textContent)).toEqual([
+      'Rule',
+      'Actions',
+    ]);
+
+    // One cell carries the rule's whole description: name, condition, the
+    // effective value per host, both badges and one meta line.
+    expect(rules.getByText(CPU_RULE.name)).toBeInTheDocument();
+    expect(rules.getByText('CPU total > 90 %')).toBeInTheDocument();
+    expect(rules.getByText('all hosts 90 % · web-1 95 % · web-2 inherits')).toBeInTheDocument();
+    expect(rules.getAllByText('enabled')).toHaveLength(4);
+    expect(rules.getByText('disabled')).toBeInTheDocument();
+    expect(rules.getByText('2 breaches · 1h · email → 1 recipient')).toBeInTheDocument();
+
+    // The actions stay beside the rule cell, so an admin still reaches both.
+    expect(await rules.findByRole('button', { name: `Edit ${CPU_RULE.name}` })).toBeInTheDocument();
+    expect(
+      rules.getByRole('button', { name: `Override ${CPU_RULE.name}` }),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps the role reason in the compact actions cell for a viewer', async () => {
+    stubResizeObserver();
+    mountPage(undefined, VIEWER);
+    openView('Rules');
+    await findRuleTable();
+
+    act(() => {
+      ControlledResizeObserver.deliver(400);
+    });
+
+    const rules = within(screen.getByRole('table', { name: RULES_TABLE_CAPTION }));
+    expect(rules.getAllByRole('columnheader').map((header) => header.textContent)).toEqual([
+      'Rule',
+      'Actions',
+    ]);
+    expect(rules.getAllByText(ADMIN_REASON)).toHaveLength(RULE_ROWS.length);
+    expect(rules.queryByRole('button', { name: /^Edit /u })).toBeNull();
+    expect(rules.queryByRole('button', { name: /^Override /u })).toBeNull();
   });
 });
 
@@ -1448,11 +1571,118 @@ describe('AlertsPage: empty and failed reads', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('says the queue is empty for the filters in force', async () => {
+  /**
+   * The three queue filters, each applied through the control the queue
+   * renders. A state other than the view's default is the operator's own filter
+   * while History's default `state=resolved` is not, and a host or a window is
+   * always the operator's choice. `expectedHistory` is the History sentence the
+   * choice produces: the state filter narrows History away from its resolved
+   * default, so that sentence names the state instead of the resolved record.
+   */
+  const QUEUE_FILTER_CHOICES: readonly {
+    readonly name: string;
+    readonly apply: () => void;
+    readonly expectedHistory: string;
+  }[] = [
+    {
+      name: 'a host filter',
+      apply: () => {
+        setField('Host', HOST_B_ID);
+      },
+      expectedHistory: EMPTY_HISTORY_FILTERED_MESSAGE,
+    },
+    {
+      name: 'a state filter other than the view default',
+      apply: () => {
+        setField('State', 'firing');
+      },
+      expectedHistory: EMPTY_HISTORY_FIRING_MESSAGE,
+    },
+    {
+      name: 'a window filter',
+      apply: () => {
+        setField('Window', '24h');
+      },
+      expectedHistory: EMPTY_HISTORY_FILTERED_MESSAGE,
+    },
+  ];
+
+  it('says the Active queue holds no active alerts when no filter is applied', async () => {
     mountPage({ 'GET /api/v1/alerts': () => ({ body: [] }) });
 
-    expect(await screen.findByText(EMPTY_QUEUE_MESSAGE)).toBeInTheDocument();
+    expect(await screen.findByText(EMPTY_ACTIVE_QUEUE_MESSAGE)).toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_ACTIVE_FILTERED_MESSAGE)).toBeNull();
+    expect(screen.queryByText(EMPTY_HISTORY_QUEUE_MESSAGE)).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it.each(QUEUE_FILTER_CHOICES)(
+    'says the Active queue matched no alert once $name is chosen',
+    async ({ apply }) => {
+      mountPage({ 'GET /api/v1/alerts': () => ({ body: [] }) });
+
+      expect(await screen.findByText(EMPTY_ACTIVE_QUEUE_MESSAGE)).toBeInTheDocument();
+      apply();
+
+      expect(await screen.findByText(EMPTY_ACTIVE_FILTERED_MESSAGE)).toBeInTheDocument();
+      expect(screen.queryByText(EMPTY_ACTIVE_QUEUE_MESSAGE)).toBeNull();
+    },
+  );
+
+  it('says the History holds no resolved alerts when no filter is applied', async () => {
+    mountPage({ 'GET /api/v1/alerts': () => ({ body: [] }) });
+
+    openView('History');
+
+    // History's own default `state=resolved` is not an operator filter, so the
+    // sentence names the resolved history without blaming the state filter.
+    expect(await screen.findByText(EMPTY_HISTORY_QUEUE_MESSAGE)).toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_HISTORY_FILTERED_MESSAGE)).toBeNull();
+    expect(screen.queryByText(EMPTY_ACTIVE_QUEUE_MESSAGE)).toBeNull();
+  });
+
+  it.each(QUEUE_FILTER_CHOICES)(
+    'says the History matched no alert once $name is chosen',
+    async ({ apply, expectedHistory }) => {
+      mountPage({ 'GET /api/v1/alerts': () => ({ body: [] }) });
+
+      openView('History');
+      expect(await screen.findByText(EMPTY_HISTORY_QUEUE_MESSAGE)).toBeInTheDocument();
+      apply();
+
+      expect(await screen.findByText(expectedHistory)).toBeInTheDocument();
+      expect(screen.queryByText(EMPTY_HISTORY_QUEUE_MESSAGE)).toBeNull();
+    },
+  );
+
+  it('says the History holds no alerts at all once every state is asked for', async () => {
+    mountPage({ 'GET /api/v1/alerts': () => ({ body: [] }) });
+
+    openView('History');
+    expect(await screen.findByText(EMPTY_HISTORY_QUEUE_MESSAGE)).toBeInTheDocument();
+
+    setField('State', 'all');
+
+    // Widened to every state the queue holds the whole alert set, so the
+    // sentence names none of the narrower sets.
+    expect(await screen.findByText(EMPTY_ANY_STATE_MESSAGE)).toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_HISTORY_QUEUE_MESSAGE)).toBeNull();
+    expect(screen.queryByText(EMPTY_ANY_STATE_FILTERED_MESSAGE)).toBeNull();
+  });
+
+  it('says the History matched no alert at all once every state and a host are chosen', async () => {
+    mountPage({ 'GET /api/v1/alerts': () => ({ body: [] }) });
+
+    openView('History');
+    expect(await screen.findByText(EMPTY_HISTORY_QUEUE_MESSAGE)).toBeInTheDocument();
+
+    setField('State', 'all');
+    expect(await screen.findByText(EMPTY_ANY_STATE_MESSAGE)).toBeInTheDocument();
+
+    setField('Host', HOST_B_ID);
+
+    expect(await screen.findByText(EMPTY_ANY_STATE_FILTERED_MESSAGE)).toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_ANY_STATE_MESSAGE)).toBeNull();
   });
 
   it('names the server message for a failed rule read and renders the table after a retry', async () => {

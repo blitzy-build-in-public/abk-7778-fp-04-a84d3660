@@ -7,8 +7,10 @@
  *
  * - A row must never look like a flat zero series. Fewer than two usable
  *   samples cannot describe a trend, and an axis holding one dot reads as a
- *   flat line, so the component renders the `StateMessage` primitive saying
- *   `no data` instead of a chart (AAP 0.6.4, 0.7.5).
+ *   flat line, so the component renders a muted `no data` note inside the
+ *   chart's own footprint instead of a chart (AAP 0.6.4, 0.7.5). The note is
+ *   inline text, not the padded `StateMessage` panel: a host row is one line
+ *   tall, and an empty trend cell must not stretch it.
  * - A coloured sparkline always means something. The stroke is the status
  *   colour its tone names — `success` for a healthy host, `warning` for a
  *   degraded one, `critical` for a fault, `textMuted` for a row with no state
@@ -27,8 +29,7 @@ import type { CSSProperties, ReactElement } from 'react';
 import { Line, LineChart, ResponsiveContainer } from 'recharts';
 
 import type { SeriesPoint } from '../../api/types';
-import { colors, fontSizes, spacePx } from '../../theme';
-import { StateMessage } from '../ui/StateMessage';
+import { colors, fonts, fontSizes, lineHeight, space, spacePx } from '../../theme';
 
 /**
  * The state a host row reads its trend in — four of the tones its badge already
@@ -74,8 +75,8 @@ const DEFAULT_SPARKLINE_HEIGHT = spacePx[5];
 /** Width the box takes when the caller names none: the whole table cell. */
 const DEFAULT_WIDTH = '100%';
 
-/** Inset around the no-data message, one `spacePx[1]` step, so its text never touches the cell edge. */
-const BOX_PADDING = spacePx[1];
+/** Inset around the no-data note, one `space[1]` step, so its text never touches the cell edge. */
+const BOX_PADDING = space[1];
 
 /**
  * Fewest samples that describe a trend. One point cannot, and two are what turn
@@ -101,15 +102,28 @@ const NO_DATA_MESSAGE = 'no data';
 const PLOT_MARGIN = { top: 0, right: 0, bottom: 0, left: 0 } as const;
 
 /**
- * The no-data box: the chart's footprint, with the message inset by
- * `BOX_PADDING` and its text at the `fontSizes.sm` step. It carries a minimum
- * height rather than a fixed one because `StateMessage` owns its own padding —
- * a 24px box cannot hold it, so the row grows to show the state instead of
- * clipping it (AAP 0.6.5: a primitive's internals are never overridden).
+ * The no-data box: the chart's own height and no more. It is a flex row so the
+ * note centres on the chart's line height, and the inset sits inside the box
+ * (`boxSizing: 'border-box'`) so the component still spans exactly the width
+ * its caller gave it instead of overhanging the table cell by its padding.
  */
 const EMPTY_BOX_STYLE: CSSProperties = {
-  padding: BOX_PADDING,
-  fontSize: fontSizes.sm,
+  display: 'flex',
+  alignItems: 'center',
+  boxSizing: 'border-box',
+  paddingInline: BOX_PADDING,
+};
+
+/**
+ * The no-data note: muted body text at the smallest type step, set on the tight
+ * leading, so the cell reads as one line of row-height text rather than as a
+ * panel (AAP 0.6.3, 0.6.5).
+ */
+const NO_DATA_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.tight,
 };
 
 /** One plotted sample, ready for the line's `dataKey="v"`. */
@@ -224,15 +238,18 @@ export function Sparkline({
   // only dot sits on a baseline reads as a flat zero series — the one thing a
   // row must never show. The wrapper is a labelled group rather than an image
   // here because `role="img"` makes its descendants presentational, which would
-  // silence the state message's own `role="status"` text.
+  // silence the note's own `role="status"` text. It is exactly as tall as the
+  // chart it stands in for, so an empty trend cell keeps its row's height.
   if (countUsable(points) < MIN_TREND_SAMPLES) {
     return (
       <div
         role="group"
         aria-label={accessibleName}
-        style={{ ...boxStyle, ...EMPTY_BOX_STYLE, minBlockSize: height }}
+        style={{ ...boxStyle, ...EMPTY_BOX_STYLE, blockSize: height }}
       >
-        <StateMessage kind="empty" message={NO_DATA_MESSAGE} />
+        <span role="status" style={NO_DATA_STYLE}>
+          {NO_DATA_MESSAGE}
+        </span>
       </div>
     );
   }
@@ -240,7 +257,7 @@ export function Sparkline({
   return (
     <div role="img" aria-label={accessibleName} style={{ ...boxStyle, blockSize: height }}>
       <ResponsiveContainer width={responsiveWidth(width)} height={height}>
-        <LineChart data={points} margin={PLOT_MARGIN}>
+        <LineChart data={points} margin={PLOT_MARGIN} accessibilityLayer={false}>
           {/*
             No XAxis, YAxis, Tooltip, Legend or CartesianGrid: plan 0.6.2 asks
             for a line and nothing else. `theme.ts` carries no stroke-width
@@ -249,6 +266,11 @@ export function Sparkline({
             0.6.5). `activeDot` is off for the same reason as the tooltip: there
             is no hover state behind a dot to show. `isAnimationActive` is off
             because plan 0.6.3 confines motion to hover and state transitions.
+            `accessibilityLayer` is off because Recharts defaults it on in 3.x,
+            which makes the inner SVG a focusable `role="application"` with no
+            name inside the labelled `role="img"` wrapper above — a tab stop
+            that announces an unlabelled application instead of the row's trend
+            (AAP 0.6.5, 0.9.2).
           */}
           <Line
             type="monotone"

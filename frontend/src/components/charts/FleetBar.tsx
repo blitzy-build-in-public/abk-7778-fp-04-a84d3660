@@ -106,10 +106,17 @@ export interface FleetBarProps {
 /** Plot height when a caller names none: five times the largest spacing step. */
 const DEFAULT_BAR_HEIGHT = spacePx[7] * 5;
 
-/** Space inside the plot: room for the top tick label and the trailing x tick. */
+/**
+ * Space inside the plot: room for the top tick label, and on the right half a
+ * tick label's width beyond the last band — the last category's label is
+ * centred under its band, so it overhangs the plot's right edge and would
+ * otherwise sit flush against the SVG's own edge on a wide card. A wider gutter
+ * would drop the middle category label on a three-up card, so this is the
+ * smallest step that holds the overhang.
+ */
 const CHART_MARGIN = {
   top: spacePx[2],
-  right: spacePx[3],
+  right: spacePx[5],
   bottom: spacePx[1],
   left: spacePx[1],
 };
@@ -394,7 +401,14 @@ export function FleetBar({
   return (
     <figure style={FIGURE_STYLE} role="img" aria-label={comparisonLabel(bars, data, unit)}>
       <ResponsiveContainer width="100%" height={chartHeight}>
-        <BarChart data={data} margin={CHART_MARGIN}>
+        <BarChart data={data} margin={CHART_MARGIN} accessibilityLayer={false}>
+          {/*
+            `accessibilityLayer` is off because Recharts defaults it on in 3.x,
+            which turns the inner SVG into a focusable `role="application"`
+            with no accessible name of its own — a tab stop announcing an
+            unlabelled application inside the `<figure role="img">` above that
+            already carries the chart's name (AAP 0.6.5, 0.9.2).
+          */}
           <CartesianGrid {...GRID_PROPS} />
           <XAxis
             dataKey="label"

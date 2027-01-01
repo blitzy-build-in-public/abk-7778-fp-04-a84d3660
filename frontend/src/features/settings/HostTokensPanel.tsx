@@ -19,12 +19,12 @@
  * Three rules hold over the whole file:
  *
  * - **The agent token is the only secret-bearing value that reaches this
- *   folder** (plan 0.4.7). The rotated token is held in component state long
- *   enough to be read once, then discarded with the panel. It is never written
- *   to browser storage or a cookie, never placed in a URL or a query key,
- *   never stored in the TanStack Query cache, never logged, never copied to
- *   the clipboard and never included in a `Toast` message or an error string
- *   (plan 0.14.1). Nothing here offers clipboard access.
+ *   folder** (plan 0.4.7). The rotated token is published to the reveal the
+ *   Settings page owns and is held in component state long enough to be read
+ *   once — never written to browser storage or a cookie, never placed in a URL
+ *   or a query key, never stored in the TanStack Query cache, never logged,
+ *   never copied to the clipboard and never included in a `Toast` message or an
+ *   error string (plan 0.14.1). Nothing here offers clipboard access.
  * - **The token columns show the host's own metadata.** Plan 0.7.5 asks this
  *   panel for each token's last four, created and revoked values, and plan 0.7.2
  *   stores them on `host_tokens`. `HostSummary` publishes the stored
@@ -33,20 +33,28 @@
  *   so the three columns render those values and an em dash where the host has
  *   no token row. The argon2id digest is a member of no response, so nothing
  *   here can show it.
+ * - **The table fits its card at every width.** The panel measures the region
+ *   its card gives the table (`useTableDensity.ts`) and picks its columns from
+ *   the density tier: six columns at the wide tier with the agent version
+ *   folded under the host name, one-line names, timestamps and controls; four
+ *   priority columns at the medium tier; and one column of stacked records at
+ *   the narrow tier with the row's controls inside the record.
  * - **Every action is admin-gated by the screen, and composed from the
  *   primitives.** `SettingsPage` wraps the whole page — this panel included — in
  *   `RoleGate required="admin"`, and both routes enforce the same role
- *   server-side, so the panel adds no gate of its own and takes no props. Plan
- *   0.7.5's Settings actions are create user, rotate token and disable host:
- *   the user action belongs to the screen's users panel, and this panel owns
- *   the credential and its enablement only.
+ *   server-side, so the panel adds no gate of its own. Plan 0.7.5's Settings
+ *   actions are create user, rotate token and disable host: the user action
+ *   belongs to the screen's users panel, and this panel owns the credential and
+ *   its enablement only. Its only props are the reveal the page owns, so a
+ *   rotation replaces any token the screen was already showing and a removed
+ *   host's token leaves the screen with it.
  *
  * Every value below comes from `theme.ts`; this file writes no colour, length,
  * radius, shadow or font literal of its own (plan 0.6.5), and the only
  * controls are the `Button`, `Table`, `ConfirmDialog`, `Toast` and
- * `StateMessage` primitives. Server state lives in TanStack Query alone
- * (plan 0.14.1); the local state is the transient one-time reveal and the
- * confirmation currently open.
+ * `StateMessage` primitives, with the reveal drawn by `AgentTokenReveal`.
+ * Server state lives in TanStack Query alone (plan 0.14.1); the local state is
+ * the confirmation currently open and the toast.
  */
 import { useState } from 'react';
 import type { CSSProperties, ReactElement } from 'react';
@@ -60,8 +68,14 @@ import { Card } from '../../components/ui/Card';
 import { ConfirmDialog } from '../../components/ui/Modal';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
+import type { TableColumn } from '../../components/ui/Table';
 import { Toast } from '../../components/ui/Toast';
-import { borderWidth, colors, fonts, fontSizes, fontWeights, lineHeight, radii, space } from '../../theme';
+import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { AgentTokenReveal, liveReveal } from './AgentTokenReveal';
+import type { RevealedAgentToken } from './AgentTokenReveal';
+import { StackedLines, StackedRecord, TruncatedText } from './StackedRecord';
+import { MEASURED_REGION_STYLE, useTableDensity } from './useTableDensity';
+import type { TableDensity } from './useTableDensity';
 
 /* ============================================================================
  * Wording
@@ -93,10 +107,30 @@ export const MISSING_TOKEN_VALUE = '—';
  */
 export const NOT_REVOKED = 'not revoked';
 
+/** Column headers of the wide host table (plan 0.7.5). */
+const COLUMN_HOST = 'Host';
+const COLUMN_STATUS = 'Status';
+const COLUMN_AGENT_VERSION = 'Agent version';
+const COLUMN_ACTIONS = 'Actions';
+
 /** Column headers of the three token-metadata columns (plan 0.7.5). */
 const LAST_FOUR_HEADER = 'Token last four';
 const CREATED_HEADER = 'Token created';
 const REVOKED_HEADER = 'Token revoked';
+
+/** Medium-tier headers: the three token columns fold into one named column. */
+const COLUMN_TOKEN = 'Token';
+
+/**
+ * Header of the host table's single column at the narrow tier, where each cell
+ * stacks one host's fields as a record.
+ */
+const ENTRY_HOST_AND_TOKEN = 'Host and token';
+
+/** Line labels of the medium tier's folded token cell: three values, named in place. */
+const LINE_LAST_FOUR = 'last four';
+const LINE_CREATED = 'created';
+const LINE_REVOKED = 'revoked';
 
 /**
  * Honesty sentence above the table: a host with an unknown token is fixed by
@@ -105,19 +139,6 @@ const REVOKED_HEADER = 'Token revoked';
  */
 const INACCESSIBLE_NOTE =
   'Agent tokens cannot be retrieved after they are issued: the backend stores only an argon2id hash of each token, never the token itself. If a host has lost its token, rotate it here and install the new value on the host — there is no way to look the current one up.';
-
-/** Heading of the one-time reveal panel; the host name completes it. */
-const REVEAL_HEADING_PREFIX = 'New agent token for';
-
-/** Accessible name of the reveal panel. */
-const REVEAL_REGION_LABEL = 'New agent token';
-
-/**
- * The reveal's warning, verbatim from the panel's contract: the token is
- * shown once and the backend keeps only its hash.
- */
-const REVEAL_WARNING =
-  'Copy this token now and install it on the host. It is shown once and cannot be retrieved again — the backend stores only an argon2id hash.';
 
 /** Host path and mode the rotated token replaces (plan 0.4.2). */
 const TOKEN_PATH = '/etc/fleetview/agent.token';
@@ -180,7 +201,7 @@ const BODY_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
-/** Secondary prose: the honesty note and the reveal's install hint. */
+/** Secondary prose: the honesty note above the table. */
 const MUTED_TEXT_STYLE: CSSProperties = {
   margin: 0,
   color: colors.textMuted,
@@ -188,74 +209,6 @@ const MUTED_TEXT_STYLE: CSSProperties = {
   fontSize: fontSizes.sm,
   lineHeight: lineHeight.normal,
   overflowWrap: 'break-word',
-  minWidth: 0,
-};
-
-/**
- * The one-time reveal panel: a control-filled well with a warning-coloured
- * edge so the operator cannot miss it. It sits above the table inside the
- * panel's own `Card`.
- */
-const REVEAL_STYLE: CSSProperties = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: space[3],
-  paddingBlock: space[4],
-  paddingInline: space[4],
-  backgroundColor: colors.control,
-  border: `${borderWidth} solid ${colors.warning}`,
-  borderRadius: radii.md,
-  minWidth: 0,
-};
-
-/** Heading of the reveal panel; `Card` owns the section's `<h2>`, so this is an `<h3>`. */
-const REVEAL_HEADING_STYLE: CSSProperties = {
-  margin: 0,
-  color: colors.text,
-  fontFamily: fonts.body,
-  fontSize: fontSizes.md,
-  lineHeight: lineHeight.tight,
-  overflowWrap: 'break-word',
-};
-
-/** The token itself, set in the monospace stack and readable in full. */
-const REVEAL_TOKEN_STYLE: CSSProperties = {
-  display: 'block',
-  margin: 0,
-  paddingBlock: space[3],
-  paddingInline: space[3],
-  backgroundColor: colors.bg,
-  border: `${borderWidth} solid ${colors.border}`,
-  borderRadius: radii.sm,
-  color: colors.text,
-  fontFamily: fonts.mono,
-  fontSize: fontSizes.sm,
-  lineHeight: lineHeight.normal,
-  // A 32-byte token can be one long unbroken run: break anywhere so it stays
-  // inside the panel instead of widening it.
-  wordBreak: 'break-all',
-  overflowWrap: 'anywhere',
-  minWidth: 0,
-};
-
-/** The unmissable warning sentence: the readable warning tone on the well. */
-const REVEAL_WARNING_STYLE: CSSProperties = {
-  margin: 0,
-  color: colors.warningText,
-  fontFamily: fonts.body,
-  fontSize: fontSizes.sm,
-  fontWeight: fontWeights.semibold,
-  lineHeight: lineHeight.normal,
-  overflowWrap: 'break-word',
-  minWidth: 0,
-};
-
-/** Action row of the reveal panel (the Dismiss button). */
-const REVEAL_ACTIONS_STYLE: CSSProperties = {
-  display: 'flex',
-  flexWrap: 'wrap',
-  alignItems: 'center',
-  gap: space[2],
   minWidth: 0,
 };
 
@@ -270,25 +223,40 @@ const MISSING_VALUE_STYLE: CSSProperties = {
   lineHeight: lineHeight.normal,
 };
 
-/** The token's last four characters: four characters read as a code fragment. */
+/** The token's last four characters: four characters read as a code fragment, on one line. */
 const TOKEN_FRAGMENT_STYLE: CSSProperties = {
   color: colors.text,
   fontFamily: fonts.mono,
   fontSize: fontSizes.sm,
   lineHeight: lineHeight.normal,
+  whiteSpace: 'nowrap',
 };
 
-/** A formatted timestamp cell: ordinary body text. */
+/** A formatted timestamp cell: ordinary body text that stays on one line. */
 const TIMESTAMP_STYLE: CSSProperties = {
   color: colors.text,
   fontFamily: fonts.body,
   fontSize: fontSizes.sm,
   lineHeight: lineHeight.normal,
+  whiteSpace: 'nowrap',
 };
 
 /**
- * The row's action buttons. They wrap instead of widening the table, so a narrow
- * viewport scrolls the table region once rather than clipping a control.
+ * A folded-in secondary value — the agent version under the host name, the
+ * token lines beneath their labels — in muted x-small text.
+ */
+const SECONDARY_TEXT_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  minWidth: 0,
+};
+
+/**
+ * The row's action buttons at the medium and narrow tiers. They wrap instead of
+ * widening the table, so a narrow region keeps every control reachable on its
+ * own line.
  */
 const ROW_ACTIONS_STYLE: CSSProperties = {
   display: 'flex',
@@ -298,6 +266,38 @@ const ROW_ACTIONS_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
+/**
+ * The row's action buttons at the wide tier: Rotate token, Disable host and
+ * Remove host stay on one line, so the three controls do not wrap into a ragged
+ * second row at 1280. `whiteSpace: 'nowrap'` keeps each label on one line and
+ * makes the three buttons' full widths the column's minimum, so a squeezed
+ * column cannot break a caption instead of widening.
+ */
+const ROW_ACTIONS_NOWRAP_STYLE: CSSProperties = {
+  ...ROW_ACTIONS_STYLE,
+  flexWrap: 'nowrap',
+  whiteSpace: 'nowrap',
+};
+
+/**
+ * Upper bounds for the wide tier's bounded cells, composed from the spacing
+ * scale (plan 0.6.5): the host name and the agent version beneath it share one
+ * 96 px cap (a 120 px column), which keeps the six wide columns — Host 120,
+ * Status 97, Token last four 140, Token created 151, Token revoked 151 and
+ * Actions 365 — inside the 1049 px region a 1280 px viewport gives the table.
+ */
+const HOST_NAME_CAP = `calc(${space[8]} + ${space[6]})`;
+const AGENT_VERSION_CAP = HOST_NAME_CAP;
+
+/**
+ * Upper bounds for the medium tier, where four columns share a 537 px region:
+ * the host name and version are capped at 88 px and each labelled token line at
+ * 160 px, keeping the four columns' minimums inside 527 px.
+ */
+const MEDIUM_HOST_NAME_CAP = `calc(${space[8]} + ${space[5]})`;
+const MEDIUM_AGENT_VERSION_CAP = MEDIUM_HOST_NAME_CAP;
+const MEDIUM_TOKEN_CAP = `calc(${space[8]} * 2 + ${space[6]})`;
+
 /** Paths and modes inside prose and the confirmation body. */
 const INLINE_CODE_STYLE: CSSProperties = {
   fontFamily: fonts.mono,
@@ -306,17 +306,6 @@ const INLINE_CODE_STYLE: CSSProperties = {
 /* ============================================================================
  * Types and helpers
  * ========================================================================== */
-
-/**
- * The one-time token a rotation returned, held in component memory only. It is
- * never persisted, cached, logged, copied or put in a URL (plan 0.4.7).
- */
-interface RevealedToken {
-  /** Display name of the host the token belongs to. */
-  hostName: string;
-  /** The token itself, replaced in place when another rotation succeeds. */
-  token: string;
-}
 
 /** The outcome a `Toast` reports; it never carries any part of a token. */
 interface ActionFeedback {
@@ -544,6 +533,8 @@ interface RowActionsProps {
   onToggleLifecycle: (host: HostSummary) => void;
   /** Opens the confirmation dialog for removing the host (plan 0.9.1). */
   onRemove: (host: HostSummary) => void;
+  /** True at the wide tier: the three controls share one line instead of wrapping. */
+  nowrap: boolean;
 }
 
 /**
@@ -565,11 +556,12 @@ function RowActions({
   onRotate,
   onToggleLifecycle,
   onRemove,
+  nowrap,
 }: RowActionsProps): ReactElement {
   const disabledReason = busyReason(busy, host);
   const hostDisabled = isDisabled(host);
   return (
-    <div style={ROW_ACTIONS_STYLE}>
+    <div style={nowrap ? ROW_ACTIONS_NOWRAP_STYLE : ROW_ACTIONS_STYLE}>
       <Button
         variant="secondary"
         size="sm"
@@ -615,6 +607,234 @@ function RowActions({
  * Table
  * ========================================================================== */
 
+/** The host's state badge: the label carries the state, the fill carries the tone. */
+function HostStatusBadge({ host }: { host: HostSummary }): ReactElement {
+  return <StatusBadge tone={hostStatusTone(host.status)} label={host.status} />;
+}
+
+/**
+ * The host cell at the wide and medium tiers: the name, then the agent version
+ * beneath it. Folding the version under the name is what lets the wide table's
+ * six columns and the medium table's four fit their regions; the version stays
+ * on screen rather than leaving with its column.
+ */
+function HostCell({
+  host,
+  maxInlineSize,
+  versionMaxInlineSize,
+}: {
+  host: HostSummary;
+  maxInlineSize: string;
+  versionMaxInlineSize: string;
+}): ReactElement {
+  return (
+    <StackedLines>
+      <TruncatedText text={host.name} maxInlineSize={maxInlineSize} />
+      <TruncatedText
+        text={agentVersionLabel(host)}
+        maxInlineSize={versionMaxInlineSize}
+        style={SECONDARY_TEXT_STYLE}
+      />
+    </StackedLines>
+  );
+}
+
+/**
+ * The token cell at the medium tier: last four, created and revoked as three
+ * labelled small lines, each bounded so the column keeps its share of the row.
+ */
+function TokenLines({ host }: { host: HostSummary }): ReactElement {
+  return (
+    <StackedLines>
+      <TruncatedText
+        text={`${LINE_LAST_FOUR} ${tokenLastFourLabel(host)}`}
+        maxInlineSize={MEDIUM_TOKEN_CAP}
+        style={SECONDARY_TEXT_STYLE}
+      />
+      <TruncatedText
+        text={`${LINE_CREATED} ${tokenCreatedLabel(host)}`}
+        maxInlineSize={MEDIUM_TOKEN_CAP}
+        style={SECONDARY_TEXT_STYLE}
+      />
+      <TruncatedText
+        text={`${LINE_REVOKED} ${tokenRevokedLabel(host)}`}
+        maxInlineSize={MEDIUM_TOKEN_CAP}
+        style={SECONDARY_TEXT_STYLE}
+      />
+    </StackedLines>
+  );
+}
+
+/** The token metadata cells, shared by the wide columns and the narrow record. */
+function TokenLastFourCell({ host }: { host: HostSummary }): ReactElement {
+  return (
+    <TokenMetadataCell
+      text={tokenLastFourLabel(host)}
+      style={hasTokenMetadata(host) ? TOKEN_FRAGMENT_STYLE : MISSING_VALUE_STYLE}
+      dateTime={null}
+    />
+  );
+}
+
+function TokenCreatedCell({ host }: { host: HostSummary }): ReactElement {
+  return (
+    <TokenMetadataCell
+      text={tokenCreatedLabel(host)}
+      style={host.token_created_at === null ? MISSING_VALUE_STYLE : TIMESTAMP_STYLE}
+      dateTime={host.token_created_at}
+    />
+  );
+}
+
+function TokenRevokedCell({ host }: { host: HostSummary }): ReactElement {
+  return (
+    <TokenMetadataCell
+      text={tokenRevokedLabel(host)}
+      style={host.token_revoked_at === null ? MISSING_VALUE_STYLE : TIMESTAMP_STYLE}
+      dateTime={host.token_revoked_at}
+    />
+  );
+}
+
+/**
+ * The columns the host table shows at a density tier:
+ *
+ * - `wide` (region ≥ 1024 px): six columns — Host (name, then agent version
+ *   beneath), Status badge, Token last four, Token created, Token revoked and
+ *   Actions. Host names and timestamps stay on one line and the three row
+ *   controls share one line, so nothing wraps mid-word or onto a second row at
+ *   1280.
+ * - `medium` (≥ 536 px): four columns — Host (name, then version), Status
+ *   badge, Token (last four, created and revoked as labelled small lines) and
+ *   Actions, which may wrap at this width.
+ * - `narrow` (< 536 px): one column whose cell is a record of every field with
+ *   the row's controls inside it, so the table, its caption and its empty-state
+ *   cell span exactly the visible region.
+ */
+function hostColumns(
+  density: TableDensity,
+  busy: BusyMutation | null,
+  onRotate: (host: HostSummary) => void,
+  onToggleLifecycle: (host: HostSummary) => void,
+  onRemove: (host: HostSummary) => void,
+): TableColumn<HostSummary>[] {
+  const actions = (host: HostSummary, nowrap: boolean): ReactElement => (
+    <RowActions
+      host={host}
+      busy={busy}
+      nowrap={nowrap}
+      onRotate={onRotate}
+      onToggleLifecycle={onToggleLifecycle}
+      onRemove={onRemove}
+    />
+  );
+
+  if (density === 'wide') {
+    return [
+      {
+        key: 'host',
+        width: '11%',
+        header: COLUMN_HOST,
+        render: (host) => (
+          <HostCell
+            host={host}
+            maxInlineSize={HOST_NAME_CAP}
+            versionMaxInlineSize={AGENT_VERSION_CAP}
+          />
+        ),
+      },
+      {
+        key: 'status',
+        width: '8%',
+        header: COLUMN_STATUS,
+        render: (host) => <HostStatusBadge host={host} />,
+      },
+      {
+        key: 'token-last-four',
+        width: '13%',
+        header: LAST_FOUR_HEADER,
+        render: (host) => <TokenLastFourCell host={host} />,
+      },
+      {
+        key: 'token-created',
+        width: '14%',
+        header: CREATED_HEADER,
+        render: (host) => <TokenCreatedCell host={host} />,
+      },
+      {
+        key: 'token-revoked',
+        width: '14%',
+        header: REVOKED_HEADER,
+        render: (host) => <TokenRevokedCell host={host} />,
+      },
+      {
+        // Plan 0.7.5 gives the Settings screen three actions: create user,
+        // rotate token and disable host. The credential, its enablement and
+        // the removal plan 0.9.1 lists under host enrolment are the
+        // host-scoped ones and live here; create user belongs to the screen's
+        // users panel and host creation to the enrolment panel.
+        key: 'actions',
+        width: '40%',
+        header: COLUMN_ACTIONS,
+        render: (host) => actions(host, true),
+      },
+    ];
+  }
+  if (density === 'medium') {
+    return [
+      {
+        key: 'host',
+        width: '22%',
+        header: COLUMN_HOST,
+        render: (host) => (
+          <HostCell
+            host={host}
+            maxInlineSize={MEDIUM_HOST_NAME_CAP}
+            versionMaxInlineSize={MEDIUM_AGENT_VERSION_CAP}
+          />
+        ),
+      },
+      {
+        key: 'status',
+        width: '13%',
+        header: COLUMN_STATUS,
+        render: (host) => <HostStatusBadge host={host} />,
+      },
+      {
+        key: 'token',
+        width: '30%',
+        header: COLUMN_TOKEN,
+        render: (host) => <TokenLines host={host} />,
+      },
+      {
+        key: 'actions',
+        width: '35%',
+        header: COLUMN_ACTIONS,
+        render: (host) => actions(host, false),
+      },
+    ];
+  }
+  return [
+    {
+      key: 'record',
+      header: ENTRY_HOST_AND_TOKEN,
+      render: (host) => (
+        <StackedRecord
+          fields={[
+            { label: COLUMN_HOST, value: host.name },
+            { label: COLUMN_STATUS, value: <HostStatusBadge host={host} /> },
+            { label: COLUMN_AGENT_VERSION, value: agentVersionLabel(host) },
+            { label: LAST_FOUR_HEADER, value: <TokenLastFourCell host={host} /> },
+            { label: CREATED_HEADER, value: <TokenCreatedCell host={host} /> },
+            { label: REVOKED_HEADER, value: <TokenRevokedCell host={host} /> },
+            { label: COLUMN_ACTIONS, value: actions(host, false) },
+          ]}
+        />
+      ),
+    },
+  ];
+}
+
 /**
  * The result of `useHosts()`, named once so the table helper below can take it
  * without this file importing TanStack Query's result types.
@@ -640,9 +860,10 @@ interface HostTokensTableProps {
  *
  * - error: `StateMessage kind="error"` carrying the failed request's message
  *   and a retry action, so a failed request never looks like an empty fleet;
- * - loading and success: the host table. `loading` is the query's first-load
- *   flag and the table renders its own `StateMessage kind="loading"` cell while
- *   it holds, so the header and the state cell never appear blank;
+ * - loading and success: the host table inside the measured region, whose tier
+ *   picks the columns. `loading` is the query's first-load flag and the table
+ *   renders its own `StateMessage kind="loading"` cell while it holds, so the
+ *   header and the state cell never appear blank;
  * - an empty fleet: the table's `empty` sentence becomes a `StateMessage
  *   kind="empty"` in the body cell rather than a bare empty table.
  *
@@ -657,138 +878,35 @@ function HostTokensTable({
   onToggleLifecycle,
   onRemove,
 }: HostTokensTableProps): ReactElement {
+  const { ref, density } = useTableDensity<HTMLDivElement>();
+
   if (query.isError) {
     return (
-      <StateMessage
-        kind="error"
-        message={queryFailureMessage(query.error)}
-        onRetry={() => {
-          void query.refetch();
-        }}
-      />
+      <div ref={ref} style={MEASURED_REGION_STYLE}>
+        <StateMessage
+          kind="error"
+          message={queryFailureMessage(query.error)}
+          onRetry={() => {
+            void query.refetch();
+          }}
+        />
+      </div>
     );
   }
 
   const rows: HostSummary[] = query.data ?? [];
 
   return (
-    <Table<HostSummary>
-      columns={[
-        {
-          key: 'host',
-          header: 'Host',
-          render: (host) => host.name,
-        },
-        {
-          key: 'status',
-          header: 'Status',
-          render: (host) => <StatusBadge tone={hostStatusTone(host.status)} label={host.status} />,
-        },
-        {
-          key: 'agent-version',
-          header: 'Agent version',
-          render: (host) => agentVersionLabel(host),
-        },
-        {
-          key: 'token-last-four',
-          header: LAST_FOUR_HEADER,
-          render: (host) => (
-            <TokenMetadataCell
-              text={tokenLastFourLabel(host)}
-              style={hasTokenMetadata(host) ? TOKEN_FRAGMENT_STYLE : MISSING_VALUE_STYLE}
-              dateTime={null}
-            />
-          ),
-        },
-        {
-          key: 'token-created',
-          header: CREATED_HEADER,
-          render: (host) => (
-            <TokenMetadataCell
-              text={tokenCreatedLabel(host)}
-              style={host.token_created_at === null ? MISSING_VALUE_STYLE : TIMESTAMP_STYLE}
-              dateTime={host.token_created_at}
-            />
-          ),
-        },
-        {
-          key: 'token-revoked',
-          header: REVOKED_HEADER,
-          render: (host) => (
-            <TokenMetadataCell
-              text={tokenRevokedLabel(host)}
-              style={host.token_revoked_at === null ? MISSING_VALUE_STYLE : TIMESTAMP_STYLE}
-              dateTime={host.token_revoked_at}
-            />
-          ),
-        },
-        {
-          // Plan 0.7.5 gives the Settings screen three actions: create user,
-          // rotate token and disable host. The credential, its enablement and
-          // the removal plan 0.9.1 lists under host enrolment are the
-          // host-scoped ones and live here; create user belongs to the screen's
-          // users panel and host creation to the enrolment panel.
-          key: 'actions',
-          header: 'Actions',
-          render: (host) => (
-            <RowActions
-              host={host}
-              busy={busy}
-              onRotate={onRotate}
-              onToggleLifecycle={onToggleLifecycle}
-              onRemove={onRemove}
-            />
-          ),
-        },
-      ]}
-      rows={rows}
-      rowKey={(host) => host.id}
-      loading={query.isLoading}
-      empty={EMPTY_FLEET_MESSAGE}
-      caption={TABLE_CAPTION}
-    />
-  );
-}
-
-/* ============================================================================
- * One-time reveal
- * ========================================================================== */
-
-/** Props of {@link TokenReveal}: the rotated token and the dismiss path. */
-interface TokenRevealProps {
-  /** The host name and token the rotation returned. */
-  reveal: RevealedToken;
-  /** Clears the reveal from component state. */
-  onDismiss: () => void;
-}
-
-/**
- * The one-time reveal: the host name, the token in the monospace stack and the
- * warning that it cannot be retrieved again. There is no copy button and no
- * clipboard call — the operator selects and installs the value with whatever
- * tool they already use (plan 0.4.7).
- *
- * The reveal lives in component state only. Unmounting the panel discards it,
- * which is the intended behaviour and needs no cleanup side effect.
- */
-function TokenReveal({ reveal, onDismiss }: TokenRevealProps): ReactElement {
-  return (
-    <section style={REVEAL_STYLE} aria-label={REVEAL_REGION_LABEL}>
-      <h3 style={REVEAL_HEADING_STYLE}>
-        {REVEAL_HEADING_PREFIX} {reveal.hostName}
-      </h3>
-      <code style={REVEAL_TOKEN_STYLE}>{reveal.token}</code>
-      <p style={REVEAL_WARNING_STYLE}>{REVEAL_WARNING}</p>
-      <p style={MUTED_TEXT_STYLE}>
-        Install it on the host at <code style={INLINE_CODE_STYLE}>{TOKEN_PATH}</code> (mode{' '}
-        <code style={INLINE_CODE_STYLE}>{TOKEN_MODE}</code>) before the next request it makes.
-      </p>
-      <div style={REVEAL_ACTIONS_STYLE}>
-        <Button variant="secondary" size="sm" onClick={onDismiss}>
-          Dismiss
-        </Button>
-      </div>
-    </section>
+    <div ref={ref} style={MEASURED_REGION_STYLE}>
+      <Table<HostSummary>
+        columns={hostColumns(density, busy, onRotate, onToggleLifecycle, onRemove)}
+        rows={rows}
+        rowKey={(host) => host.id}
+        loading={query.isLoading}
+        empty={EMPTY_FLEET_MESSAGE}
+        caption={TABLE_CAPTION}
+      />
+    </div>
   );
 }
 
@@ -939,23 +1057,55 @@ function ConfirmationBody({
  * Panel
  * ========================================================================== */
 
+/** Props of {@link HostTokensPanel}: the one reveal the Settings page owns. */
+export interface HostTokensPanelProps {
+  /**
+   * The reveal on screen when this panel produced it — the rotated token that
+   * has not been superseded, dismissed or retired — and `null` otherwise.
+   */
+  reveal: RevealedAgentToken | null;
+  /**
+   * Publishes the token a successful rotation returned. It replaces whatever
+   * reveal the page was holding, so a token the rotation superseded — including
+   * one the enrolment panel was showing for the same host — leaves the screen at
+   * once.
+   */
+  onReveal: (reveal: RevealedAgentToken) => void;
+  /** Ends the reveal: the page drops the token from its state. */
+  onDismissReveal: () => void;
+  /**
+   * Ends the reveal when its host is the one just removed: the host and its
+   * token no longer exist, so neither panel may keep presenting it.
+   */
+  onHostRemoved: (hostId: string) => void;
+}
+
 /**
  * The host agent tokens panel of the admin-only `/settings` screen (plan
- * 0.7.5). Takes no props: it reads `GET /api/v1/hosts` through `useHosts()`,
- * rotates a host's token through `useRotateHostToken()` and disables or
- * re-enables a host through `useUpdateHost()`.
+ * 0.7.5). It reads `GET /api/v1/hosts` through `useHosts()`, rotates a host's
+ * token through `useRotateHostToken()` and disables or re-enables a host
+ * through `useUpdateHost()`.
  *
  * Confirm is the only path to any of the three calls: a row button opens a
  * `ConfirmDialog` naming the host and its consequence, and the mutation is
  * issued from that dialog's confirm handler alone. On a successful rotation the
- * new token is kept in component state and shown once above the table; a second
- * rotation replaces that value rather than accumulating reveals. On a successful
- * lifecycle change a toast names the host and the new state, and the fleet list
- * the mutation invalidated re-reads the host's status — the panel holds no copy
- * of it. On failure the server's message becomes an error toast, with the
+ * new token is published to the reveal `SettingsPage` owns and shown once above
+ * the table through `AgentTokenReveal`, inside this panel's own `Card`; because
+ * that is the page's single reveal slot, a second rotation replaces the value
+ * rather than accumulating reveals, and any token the rotation superseded is
+ * gone. A removal ends the reveal for that host out of the delete's own success
+ * path, whatever the fleet read answers afterwards. On a successful lifecycle
+ * change a toast names the host and the new state, and the fleet list the
+ * mutation invalidated re-reads the host's status — the panel holds no copy of
+ * it. On failure the server's message becomes an error toast, with the
  * `Retry-After` wait appended when the response was a `429`.
  */
-export function HostTokensPanel(): ReactElement {
+export function HostTokensPanel({
+  reveal,
+  onReveal,
+  onDismissReveal,
+  onHostRemoved,
+}: HostTokensPanelProps): ReactElement {
   const hostsQuery = useHosts();
   const rotateToken = useRotateHostToken();
   const updateHost = useUpdateHost();
@@ -964,9 +1114,6 @@ export function HostTokensPanel(): ReactElement {
   // The action the open confirmation dialog asks about, or null while the table
   // is the only surface. Holds no credential.
   const [confirmation, setConfirmation] = useState<OpenConfirmation | null>(null);
-  // The rotation's one-time result: in memory only, discarded on dismiss or
-  // unmount, replaced by the next successful rotation.
-  const [revealed, setRevealed] = useState<RevealedToken | null>(null);
   // The toast's outcome; the message never contains any part of a token.
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
 
@@ -1002,9 +1149,15 @@ export function HostTokensPanel(): ReactElement {
       { hostId: host.id },
       {
         onSuccess: (result) => {
-          // The token stays in this component's memory until it is dismissed
-          // or the panel unmounts: not persisted, not cached, not logged.
-          setRevealed({ hostName: host.name, token: result.agent_token });
+          // The token goes straight to the page's single reveal slot, replacing
+          // any token the screen was showing: not persisted, not cached, not
+          // logged.
+          onReveal({
+            hostId: host.id,
+            hostName: host.name,
+            token: result.agent_token,
+            source: 'rotation',
+          });
           setFeedback({ tone: 'success', message: `${ROTATED_PREFIX} ${host.name}` });
         },
         onError: (error) => {
@@ -1054,8 +1207,12 @@ export function HostTokensPanel(): ReactElement {
       { hostId: host.id },
       {
         onSuccess: () => {
-          // The fleet list the mutation invalidated drops the row; the host's
-          // cached detail subtree was removed rather than refetched.
+          // The host and its token no longer exist, so the reveal presenting
+          // that credential ends with the delete, whatever the fleet read
+          // answers afterwards. The fleet list the mutation invalidated drops
+          // the row; the host's cached detail subtree was removed rather than
+          // refetched.
+          onHostRemoved(host.id);
           setFeedback({ tone: 'success', message: `${REMOVED_PREFIX} ${host.name}` });
         },
         onError: (error) => {
@@ -1084,18 +1241,19 @@ export function HostTokensPanel(): ReactElement {
     }
   };
 
+  // Derived while rendering, never synced in an effect: a settled fleet list
+  // that no longer holds the revealed host retires it here as well as on the
+  // page, through the one shared rule, so a caller rendering this panel alone
+  // cannot show a deleted host's token (plan 0.4.2).
+  const shownReveal = liveReveal(reveal, hostsQuery);
+
   return (
     <>
       <Card title={PANEL_TITLE}>
         <div style={BODY_STYLE}>
           <p style={MUTED_TEXT_STYLE}>{INACCESSIBLE_NOTE}</p>
-          {revealed === null ? null : (
-            <TokenReveal
-              reveal={revealed}
-              onDismiss={() => {
-                setRevealed(null);
-              }}
-            />
+          {shownReveal === null ? null : (
+            <AgentTokenReveal reveal={shownReveal} onDismiss={onDismissReveal} />
           )}
           <HostTokensTable
             query={hostsQuery}

@@ -25,10 +25,12 @@ import {
   fontWeights,
   fonts,
   lineHeight,
+  outlineOffset,
   radii,
   shadows,
   space,
   spacePx,
+  tracking,
   transition,
   zIndex,
 } from './theme';
@@ -175,6 +177,9 @@ describe('theme tokens', () => {
         ['--fv-radius-md', radii.md],
         ['--fv-radius-lg', radii.lg],
         ['--fv-border-width', borderWidth],
+        ['--fv-outline-offset', outlineOffset.outward],
+        ['--fv-outline-offset-inset', outlineOffset.inset],
+        ['--fv-tracking-wide', tracking.wide],
         ['--fv-shadow-1', shadows[1]],
         ['--fv-shadow-2', shadows[2]],
         ['--fv-z-sticky', String(zIndex.sticky)],
@@ -195,19 +200,19 @@ describe('theme tokens', () => {
     });
 
     /**
-     * The `styles/tokens.css` header records, as a table, the seven tokens that
+     * The `styles/tokens.css` header records, as a table, the ten tokens that
      * extend AAP 0.6.3 with a value and a rationale, and that table is the
      * design record for the extension in the CSS half. The table and the
      * declarations it describes are two statements of the same values, so they
      * cannot drift: the recorded value of every row must equal the value the
      * file declares for that custom property and the value exported here, and
-     * the table must name exactly those seven tokens and nothing else. The
+     * the table must name exactly those ten tokens and nothing else. The
      * record is comment text, so it is read from the block comments directly —
      * `tokenDeclarations` strips them, and a lookup must see the record, never
      * the declarations. A font weight carries no contrast ratio, so its
      * rationale names the unitless weight and where it is drawn.
      */
-    it('records the seven tokens that extend AAP 0.6.3 with the values both halves declare', () => {
+    it('records the ten tokens that extend AAP 0.6.3 with the values both halves declare', () => {
       const blockComments = tokensCss.match(/\/\*[\s\S]*?\*\//g) ?? [];
       const recordRow =
         /^[ \t]*\*[ \t]{4}(--fv-[a-z0-9-]+)[ \t]{2,}(\S+)[ \t]{2,}(theme\.[A-Za-z.]+)[ \t]{2,}(\S.*)$/gm;
@@ -247,6 +252,15 @@ describe('theme tokens', () => {
           value: String(fontWeights.semibold),
           themeKey: 'theme.fontWeights.semibold',
         },
+        '--fv-outline-offset': {
+          value: outlineOffset.outward,
+          themeKey: 'theme.outlineOffset.outward',
+        },
+        '--fv-outline-offset-inset': {
+          value: outlineOffset.inset,
+          themeKey: 'theme.outlineOffset.inset',
+        },
+        '--fv-tracking-wide': { value: tracking.wide, themeKey: 'theme.tracking.wide' },
       } as const;
 
       expect([...record.keys()].sort()).toEqual(Object.keys(extension).sort());
@@ -257,6 +271,78 @@ describe('theme tokens', () => {
         expect(entry?.value, `${name} value declared in tokens.css`).toBe(cssToken(name));
         expect((entry?.rationale ?? '').length, `${name} contrast rationale`).toBeGreaterThan(0);
       }
+    });
+  });
+
+  describe('visually hidden utility', () => {
+    it('keeps the utility the table caption uses to name the table without drawing it', () => {
+      // The caption element stays in the accessibility tree while its box is
+      // clipped to a pixel, so the visible caption block can wrap inside the
+      // table's scroll region without the label being read twice.
+      expect(tokenDeclarations).toContain('.fv-visually-hidden {');
+      expect(tokenDeclarations).toContain('clip-path: inset(50%);');
+    });
+  });
+
+  describe('mode media rules', () => {
+    /**
+     * The body of the `@media (<query>)` block: brace-matched from its opening
+     * brace, because the block holds rule braces of its own that a regular
+     * expression would mis-count. Comments are already stripped by
+     * `tokenDeclarations`, so prose cannot be mistaken for a declaration.
+     */
+    function mediaBlock(query: string): string {
+      const start = tokenDeclarations.indexOf(`@media (${query})`);
+      if (start === -1) {
+        throw new Error(`tokens.css declares no @media (${query}) block`);
+      }
+      const open = tokenDeclarations.indexOf('{', start);
+      let depth = 0;
+      for (let index = open; index < tokenDeclarations.length; index += 1) {
+        const character = tokenDeclarations.charAt(index);
+        if (character === '{') {
+          depth += 1;
+        } else if (character === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            return tokenDeclarations.slice(open + 1, index);
+          }
+        }
+      }
+      throw new Error(`@media (${query}) block is never closed`);
+    }
+
+    it('neutralises motion when the user asks for reduced motion', () => {
+      const reduce = mediaBlock('prefers-reduced-motion: reduce');
+
+      // The token override reaches CSS consumers; the universal rule's
+      // `!important` is what reaches the inline `transition` styles the
+      // components build from `theme.transition`, since a media query cannot
+      // rewrite a normal-priority inline declaration.
+      expect(reduce).toContain('--fv-transition-fast: 0ms;');
+      expect(reduce).toContain('transition-duration: 0ms !important;');
+    });
+
+    it('restores in forced colors the boundaries the design draws with fill and elevation', () => {
+      const forced = mediaBlock('forced-colors: active');
+
+      for (const selector of ['[data-fv-card]', '[data-fv-badge]', 'button', "th[scope='col']"]) {
+        expect(forced, selector).toContain(`${selector} {`);
+      }
+      expect(forced).toContain('border: var(--fv-border-width) solid');
+      // The button rule must outrank the primitive's inline `border` shorthand.
+      expect(forced).toContain('border: var(--fv-border-width) solid !important;');
+    });
+
+    it('recolours Recharts tick labels, which Recharts 3 mounts under the tick-label group', () => {
+      const forced = mediaBlock('forced-colors: active');
+
+      // A tick's `<line>` sits in a `recharts-cartesian-axis-tick` group while
+      // its `<text>` sits in a sibling `recharts-cartesian-axis-tick-label`
+      // group, so a selector naming only the `-tick` group matches no label.
+      expect(forced).toContain('.recharts-cartesian-axis-tick-label text');
+      expect(forced).toContain('.recharts-cartesian-axis-tick-value');
+      expect(forced).toContain('fill: currentColor !important;');
     });
   });
 });

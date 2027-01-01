@@ -26,6 +26,13 @@
  *   closed (plan 0.7.2) — reads the stated placeholder rather than a blank.
  * - **Result colour is a badge, never the only carrier of the state**
  *   (plan 0.7.5): the badge's label is the word itself.
+ * - **The table fits its card at every width.** The panel measures the region
+ *   its card gives the table (`useTableDensity.ts`) and picks its columns from
+ *   the density tier: all seven at the wide tier with long cells bounded and
+ *   truncated, four priority columns at the medium tier with the dropped values
+ *   folded beneath the ones that remain, and one column of stacked records at
+ *   the narrow tier. No field leaves the screen and no column hides behind a
+ *   horizontal scroll.
  *
  * Every value below comes from `theme.ts`; this file writes no colour, length,
  * radius, shadow or font literal of its own (plan 0.6.5), and its only controls
@@ -40,7 +47,11 @@ import type { StatusTone } from '../../components/ui/Badge';
 import { Card } from '../../components/ui/Card';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
+import type { TableColumn } from '../../components/ui/Table';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
+import { StackedLines, StackedRecord, TruncatedText } from './StackedRecord';
+import { MEASURED_REGION_STYLE, useTableDensity } from './useTableDensity';
+import type { TableDensity } from './useTableDensity';
 
 /* ============================================================================
  * Wording — copy, not design: every visual value is a `theme.ts` token below
@@ -63,6 +74,14 @@ const COLUMN_ACTION = 'Action';
 const COLUMN_ARGUMENTS = 'Arguments';
 const COLUMN_RESULT = 'Result';
 const COLUMN_DURATION = 'Duration';
+
+/**
+ * Medium-tier headers. Below the wide breakpoint the host and the actor share
+ * one column and the entry itself is the table's single column, so each names
+ * what it holds rather than borrowing the wide column's name.
+ */
+const COLUMN_SUBJECT = 'Subject';
+const COLUMN_ENTRY = 'Audit entry';
 
 /**
  * The boundary of what an audit row may carry, in one sentence (plan 0.4.3): the
@@ -131,6 +150,71 @@ const CELL_STYLE: CSSProperties = {
   overflowWrap: 'break-word',
 };
 
+/**
+ * A value that must stay on one line at the wide tier: a timestamp and a
+ * recorded duration read wrong split over two lines. Its own width bounds the
+ * column, so the wide caps below leave room for it.
+ */
+const NOWRAP_CELL_STYLE: CSSProperties = {
+  ...CELL_STYLE,
+  whiteSpace: 'nowrap',
+};
+
+/**
+ * A folded-in secondary value at the narrow tiers: the actor under the host,
+ * the argument summary under the verb. Muted x-small text, because the primary
+ * value above it is what the row is scanned for.
+ */
+const SECONDARY_TEXT_STYLE: CSSProperties = {
+  color: colors.textMuted,
+  fontFamily: fonts.body,
+  fontSize: fontSizes.xs,
+  lineHeight: lineHeight.normal,
+  minWidth: 0,
+};
+
+/**
+ * The verb as a truncated mono run: the same monospace stack
+ * {@link VERB_STYLE} gives the wide cell, so a dotted verb reads as one token.
+ */
+const MONO_TRUNCATED_STYLE: CSSProperties = {
+  fontFamily: fonts.mono,
+};
+
+/** The duration beside the result badge at the medium tier: muted x-small, one line. */
+const SMALL_NOWRAP_STYLE: CSSProperties = {
+  ...SECONDARY_TEXT_STYLE,
+  whiteSpace: 'nowrap',
+};
+
+/**
+ * Upper bounds for the wide tier's capped cells, each composed from the
+ * spacing scale (plan 0.6.5): a fixed share of the row rather than a pixel
+ * literal. Together with the wide columns' widths they keep the seven-column
+ * trail inside the 1049 px region a 1280 px viewport gives it — Started 151,
+ * Host at most 152, Actor at most 184, Action at most 176, Arguments at most
+ * 176, Result 72 and Duration 102 sum to 1013 px.
+ *
+ * The actor cap is the one worth stating: an operator's address
+ * (`admin@fleetview.local`, ~146 px at the body size) is the value the column
+ * exists for, so the cap leaves it room to show whole and truncates only an
+ * address longer than 160 px, with the full text in the tooltip.
+ */
+const HOST_CAP = `calc(${space[8]} * 2)`;
+const ACTOR_CAP = `calc(${space[8]} * 2 + ${space[6]})`;
+const ACTION_CAP = `calc(${space[8]} * 2 + ${space[5]})`;
+const ARGUMENTS_CAP = `calc(${space[8]} * 2 + ${space[5]})`;
+
+/**
+ * Upper bounds for the medium tier, where four columns share a 537 px region:
+ * the host keeps the wide cap, and the actor, the verb and the arguments
+ * summary are bounded so the four columns' minimums stay inside 491 px.
+ */
+const MEDIUM_HOST_CAP = `calc(${space[8]} + ${space[6]})`;
+const MEDIUM_ACTOR_CAP = `calc(${space[8]} * 2)`;
+const MEDIUM_ACTION_CAP = `calc(${space[8]} * 2 + ${space[5]})`;
+const MEDIUM_ARGUMENTS_CAP = `calc(${space[8]} * 2)`;
+
 /** A cell whose value is absent: the muted placeholder, so a gap reads as stated. */
 const MISSING_VALUE_STYLE: CSSProperties = {
   color: colors.textMuted,
@@ -162,7 +246,9 @@ const ERROR_TEXT_STYLE: CSSProperties = {
   fontFamily: fonts.body,
   fontSize: fontSizes.xs,
   lineHeight: lineHeight.normal,
-  overflowWrap: 'break-word',
+  // The error is arbitrary server text: it may be one unbroken token, so it
+  // breaks anywhere and leaves the column's min-content width to the badge.
+  overflowWrap: 'anywhere',
   minWidth: 0,
 };
 
@@ -244,14 +330,25 @@ function failureMessage(error: Error | null): string | undefined {
  * Cells
  * ========================================================================== */
 
+/** The outcome badge alone: the word carries the state, the fill carries the severity. */
+function ResultBadge({ row }: { row: HostAction }): ReactElement {
+  return <StatusBadge tone={RESULT_TONES[row.result]} label={RESULT_LABELS[row.result]} />;
+}
+
+/** The recorded error of a failed or refused action, or nothing when the row carries none. */
+function ResultError({ row }: { row: HostAction }): ReactElement | null {
+  if (row.error === null || row.error.trim() === '') {
+    return null;
+  }
+  return <span style={ERROR_TEXT_STYLE}>{row.error}</span>;
+}
+
 /** The result cell: the outcome badge and the recorded error, when there is one. */
 function ResultCell({ row }: { row: HostAction }): ReactElement {
   return (
     <div style={RESULT_CELL_STYLE}>
-      <StatusBadge tone={RESULT_TONES[row.result]} label={RESULT_LABELS[row.result]} />
-      {row.error === null || row.error.trim() === '' ? null : (
-        <span style={ERROR_TEXT_STYLE}>{row.error}</span>
-      )}
+      <ResultBadge row={row} />
+      <ResultError row={row} />
     </div>
   );
 }
@@ -273,14 +370,190 @@ interface AuditBodyProps {
 }
 
 /**
+ * The arguments tooltip: the full summary and the digest. The wide and medium
+ * tiers truncate the summary with an ellipsis, so the tooltip is what keeps the
+ * whole text and the digest reachable from the cell.
+ */
+function argumentsTitle(row: HostAction): string {
+  return `${row.args_summary} \u2014 digest ${row.args_digest}`;
+}
+
+/** The started cell: the locale timestamp, on one line at the wide tier. */
+function startedCell(row: HostAction, nowrap: boolean): ReactElement {
+  return (
+    <time dateTime={row.started_at} style={nowrap ? NOWRAP_CELL_STYLE : CELL_STYLE}>
+      {formatTimestamp(row.started_at)}
+    </time>
+  );
+}
+
+/**
+ * The columns the trail shows at a density tier:
+ *
+ * - `wide` (region ≥ 1024 px): all seven columns. Started and Duration stay on
+ *   one line while Host, Actor, Action and Arguments are bounded and truncated
+ *   with a tooltip, so the table fits the 1049 px region a 1280 px viewport
+ *   gives it instead of pushing RESULT and DURATION out of the card.
+ * - `medium` (≥ 536 px): four columns — Started; Subject (host, then actor
+ *   beneath); Action (verb, then arguments summary beneath, digest in the
+ *   tooltip); Result (badge, recorded error, duration).
+ * - `narrow` (< 536 px): one column whose cell is a record of every field in
+ *   the wide order, so the table, its caption and its empty-state cell span
+ *   exactly the visible region.
+ */
+function auditColumns(density: TableDensity): TableColumn<HostAction>[] {
+  if (density === 'wide') {
+    return [
+      {
+        key: 'started',
+        width: '14%',
+        header: COLUMN_STARTED,
+        render: (row) => startedCell(row, true),
+      },
+      {
+        key: 'host',
+        width: '13%',
+        header: COLUMN_HOST,
+        render: (row) => <TruncatedText text={hostLabel(row)} maxInlineSize={HOST_CAP} />,
+      },
+      {
+        key: 'actor',
+        width: '17%',
+        header: COLUMN_ACTOR,
+        render: (row) => <TruncatedText text={actorLabel(row)} maxInlineSize={ACTOR_CAP} />,
+      },
+      {
+        key: 'action',
+        width: '17%',
+        header: COLUMN_ACTION,
+        render: (row) => (
+          <TruncatedText
+            text={row.action}
+            maxInlineSize={ACTION_CAP}
+            style={MONO_TRUNCATED_STYLE}
+          />
+        ),
+      },
+      {
+        key: 'arguments',
+        width: '17%',
+        header: COLUMN_ARGUMENTS,
+        render: (row) => (
+          <TruncatedText
+            text={row.args_summary}
+            maxInlineSize={ARGUMENTS_CAP}
+            title={argumentsTitle(row)}
+          />
+        ),
+      },
+      {
+        key: 'result',
+        width: '9%',
+        header: COLUMN_RESULT,
+        render: (row) => <ResultCell row={row} />,
+      },
+      {
+        key: 'duration',
+        width: '9%',
+        align: 'right',
+        header: COLUMN_DURATION,
+        render: (row) => (
+          <span style={row.duration_ms === null ? MISSING_VALUE_STYLE : NOWRAP_CELL_STYLE}>
+            {durationLabel(row.duration_ms)}
+          </span>
+        ),
+      },
+    ];
+  }
+  if (density === 'medium') {
+    return [
+      {
+        key: 'started',
+        width: '15%',
+        header: COLUMN_STARTED,
+        render: (row) => startedCell(row, false),
+      },
+      {
+        key: 'subject',
+        width: '28%',
+        header: COLUMN_SUBJECT,
+        render: (row) => (
+          <StackedLines>
+            <TruncatedText text={hostLabel(row)} maxInlineSize={MEDIUM_HOST_CAP} />
+            <TruncatedText
+              text={actorLabel(row)}
+              maxInlineSize={MEDIUM_ACTOR_CAP}
+              style={SECONDARY_TEXT_STYLE}
+            />
+          </StackedLines>
+        ),
+      },
+      {
+        key: 'action',
+        width: '32%',
+        header: COLUMN_ACTION,
+        render: (row) => (
+          <StackedLines>
+            <TruncatedText
+              text={row.action}
+              maxInlineSize={MEDIUM_ACTION_CAP}
+              style={MONO_TRUNCATED_STYLE}
+            />
+            <TruncatedText
+              text={row.args_summary}
+              maxInlineSize={MEDIUM_ARGUMENTS_CAP}
+              title={argumentsTitle(row)}
+              style={SECONDARY_TEXT_STYLE}
+            />
+          </StackedLines>
+        ),
+      },
+      {
+        key: 'result',
+        width: '25%',
+        header: COLUMN_RESULT,
+        render: (row) => (
+          <StackedLines>
+            <ResultBadge row={row} />
+            <ResultError row={row} />
+            <span style={row.duration_ms === null ? SECONDARY_TEXT_STYLE : SMALL_NOWRAP_STYLE}>
+              {durationLabel(row.duration_ms)}
+            </span>
+          </StackedLines>
+        ),
+      },
+    ];
+  }
+  return [
+    {
+      key: 'entry',
+      header: COLUMN_ENTRY,
+      render: (row) => (
+        <StackedRecord
+          fields={[
+            { label: COLUMN_STARTED, value: startedCell(row, false) },
+            { label: COLUMN_HOST, value: hostLabel(row) },
+            { label: COLUMN_ACTOR, value: actorLabel(row) },
+            { label: COLUMN_ACTION, value: <code style={VERB_STYLE}>{row.action}</code> },
+            { label: COLUMN_ARGUMENTS, value: row.args_summary },
+            { label: COLUMN_RESULT, value: <ResultCell row={row} /> },
+            { label: COLUMN_DURATION, value: durationLabel(row.duration_ms) },
+          ]}
+        />
+      ),
+    },
+  ];
+}
+
+/**
  * What the panel shows for the query's current state:
  *
  * - error: `StateMessage kind="error"` carrying the failed request's message and
  *   a retry action, never an empty table — a failed request is an error, not an
  *   empty trail;
- * - loading and success: the audit table. `loading` is the query's first-load
- *   flag and the table renders its own `StateMessage kind="loading"` cell while
- *   it holds;
+ * - loading and success: the audit table inside the measured region, whose tier
+ *   picks the columns. `loading` is the query's first-load flag and the table
+ *   renders its own `StateMessage kind="loading"` cell while it holds;
  * - an empty trail: the table's `empty` sentence becomes a `StateMessage
  *   kind="empty"` body cell rather than a bare empty table.
  *
@@ -289,78 +562,35 @@ interface AuditBodyProps {
  * and the operator has to see the failure instead of stale rows.
  */
 function AuditBody({ query }: AuditBodyProps): ReactElement {
+  const { ref, density } = useTableDensity<HTMLDivElement>();
+
   if (query.isError) {
     return (
-      <StateMessage
-        kind="error"
-        message={failureMessage(query.error)}
-        onRetry={() => {
-          void query.refetch();
-        }}
-      />
+      <div ref={ref} style={MEASURED_REGION_STYLE}>
+        <StateMessage
+          kind="error"
+          message={failureMessage(query.error)}
+          onRetry={() => {
+            void query.refetch();
+          }}
+        />
+      </div>
     );
   }
 
   const rows: HostAction[] = query.data ?? [];
 
   return (
-    <Table<HostAction>
-      columns={[
-        {
-          key: 'started',
-          header: COLUMN_STARTED,
-          render: (row) => (
-            <time dateTime={row.started_at} style={CELL_STYLE}>
-              {formatTimestamp(row.started_at)}
-            </time>
-          ),
-        },
-        {
-          key: 'host',
-          header: COLUMN_HOST,
-          render: (row) => <span style={CELL_STYLE}>{hostLabel(row)}</span>,
-        },
-        {
-          key: 'actor',
-          header: COLUMN_ACTOR,
-          render: (row) => <span style={CELL_STYLE}>{actorLabel(row)}</span>,
-        },
-        {
-          key: 'action',
-          header: COLUMN_ACTION,
-          render: (row) => <code style={VERB_STYLE}>{row.action}</code>,
-        },
-        {
-          key: 'arguments',
-          header: COLUMN_ARGUMENTS,
-          render: (row) => (
-            <span style={CELL_STYLE} title={`digest ${row.args_digest}`}>
-              {row.args_summary}
-            </span>
-          ),
-        },
-        {
-          key: 'result',
-          header: COLUMN_RESULT,
-          render: (row) => <ResultCell row={row} />,
-        },
-        {
-          key: 'duration',
-          header: COLUMN_DURATION,
-          align: 'right',
-          render: (row) => (
-            <span style={row.duration_ms === null ? MISSING_VALUE_STYLE : CELL_STYLE}>
-              {durationLabel(row.duration_ms)}
-            </span>
-          ),
-        },
-      ]}
-      rows={rows}
-      rowKey={(row) => String(row.id)}
-      loading={query.isLoading}
-      empty={EMPTY_MESSAGE}
-      caption={TABLE_CAPTION}
-    />
+    <div ref={ref} style={MEASURED_REGION_STYLE}>
+      <Table<HostAction>
+        columns={auditColumns(density)}
+        rows={rows}
+        rowKey={(row) => String(row.id)}
+        loading={query.isLoading}
+        empty={EMPTY_MESSAGE}
+        caption={TABLE_CAPTION}
+      />
+    </div>
   );
 }
 

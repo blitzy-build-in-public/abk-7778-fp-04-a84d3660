@@ -126,10 +126,14 @@ export function hostStatusTone(status: HostStatus): StatusTone {
 /**
  * A status badge: one non-interactive `<span>` filled in the tone's colour
  * with `label` as its only text and, when supplied, `title` as its tooltip.
+ *
+ * `data-fv-badge` is a CSS hook only: in forced-colors mode the tone fills are
+ * replaced by system colours, so `tokens.css` draws a `currentColor` border on
+ * this element to keep the capsule visible (plan 0.6.5).
  */
 export function StatusBadge({ tone, label, title }: StatusBadgeProps): ReactElement {
   return (
-    <span title={title} style={TONE_STYLES[tone]}>
+    <span data-fv-badge="" title={title} style={TONE_STYLES[tone]}>
       {label}
     </span>
   );

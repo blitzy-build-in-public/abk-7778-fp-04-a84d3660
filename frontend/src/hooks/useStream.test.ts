@@ -40,7 +40,7 @@ import type { ReactElement, ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { queryKeys } from '../api/queries';
-import type { AuthUser, StreamClientMessage, StreamEnvelope } from '../api/types';
+import type { AuthUser, HostStatus, StreamClientMessage, StreamEnvelope } from '../api/types';
 import { createFetchStub, installWebSocketFake } from '../test/render';
 import type { FakeWebSocket, FetchStub, WebSocketFakeRegistry } from '../test/render';
 import { resetAuthForTests, useAuth } from './useAuth';
@@ -189,6 +189,44 @@ function laggedEnvelope(dropped: number, topics: string[]): StreamEnvelope {
 function isInvalidated(queryClient: QueryClient, key: readonly unknown[]): boolean {
   return queryClient.getQueryState(key)?.isInvalidated === true;
 }
+
+/**
+ * A `host.metric_summary` envelope for one host, in the shape the ingest
+ * service publishes on topic `fleet` for every report whose samples landed
+ * (`backend/app/services/ingest.py` `_metric_summary`, docs/api.md).
+ */
+function metricSummary(hostId: string, seq: number): StreamEnvelope {
+  return {
+    v: 1,
+    type: 'host.metric_summary',
+    topic: 'fleet',
+    ts: '2026-05-04T10:15:30Z',
+    seq,
+    data: {
+      host_id: hostId,
+      cpu_percent: 41.5,
+      mem_percent: 62.25,
+      disk_percent: 71,
+      net_recv_bps: 1024,
+      net_sent_bps: 2048,
+    },
+  };
+}
+
+/** A `host.status` transition envelope, as plan 0.4.5 pins its payload. */
+function hostStatus(hostId: string, status: HostStatus, seq: number): StreamEnvelope {
+  return {
+    v: 1,
+    type: 'host.status',
+    topic: 'fleet',
+    ts: '2026-05-04T10:15:30Z',
+    seq,
+    data: { host_id: hostId, status, since: '2026-05-04T10:15:30Z' },
+  };
+}
+
+/** The root prefix `['hosts']` every fleet list and the aggregate summary sit under. */
+const FLEET_KEY = ['hosts'];
 
 /** Deliver one envelope the way the server does, then let React commit the hook's snapshot. */
 function deliver(socket: FakeWebSocket, envelope: StreamEnvelope): void {
@@ -370,12 +408,103 @@ describe('stream push invalidation', () => {
 
     expect(lastEventAt()).toBe(NOW);
     expect(isInvalidated(queryClient, queryKeys.hosts())).toBe(true);
-    // `['host', id]` is the key the fleet overview's top-consumer panels read
-    // through the shared 15 s host-detail poll: plan 0.4.5 pushes no host row,
-    // so that poll is the refresh and this push brings it forward, keeping
-    // those metrics within one report interval of the host (N5).
+    // `['host', id]` is the changed host's own subtree, which the host detail
+    // screen reads: this push brings its refresh forward to the moment the
+    // report lands instead of waiting out the shared poll (N5).
     expect(isInvalidated(queryClient, queryKeys.host(HOST_ID))).toBe(true);
     expect(isInvalidated(queryClient, queryKeys.host(OTHER_HOST_ID))).toBe(false);
+  });
+});
+
+describe('stream fleet refresh coalescing', () => {
+  it('refreshes the fleet list once for a burst of host.metric_summary envelopes inside the window', async () => {
+    const { queryClient, socket } = await mountStream({ stub, registry });
+    // The unfiltered fleet list plus the fleet overview's aggregate summary:
+    // both sit under `['hosts']`, so the root invalidation reaches them.
+    queryClient.setQueryData(queryKeys.hosts(), {});
+    queryClient.setQueryData(queryKeys.hostSummaries({ from: '-1h' }), {});
+    const spy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    deliver(socket, metricSummary(HOST_ID, 1));
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenCalledWith({ queryKey: FLEET_KEY });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.host(HOST_ID) });
+
+    // A second host's report lands 500 ms later: every host reports once per
+    // report interval, so a fleet of 200 hosts would otherwise refetch the
+    // fleet list and the aggregate summary once per report (QA finding F08).
+    spy.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    deliver(socket, metricSummary(OTHER_HOST_ID, 2));
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.host(OTHER_HOST_ID) });
+    expect(spy).not.toHaveBeenCalledWith({ queryKey: FLEET_KEY });
+
+    // Once the window has closed the next report refreshes the fleet view
+    // again, so the fleet list is never more than one window behind the push.
+    spy.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_600);
+    });
+    deliver(socket, metricSummary(HOST_ID, 3));
+
+    expect(spy).toHaveBeenCalledWith({ queryKey: FLEET_KEY });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.host(HOST_ID) });
+  });
+
+  it('keeps a host.status transition on the immediate fleet path', async () => {
+    const { queryClient, socket } = await mountStream({ stub, registry });
+    queryClient.setQueryData(queryKeys.hosts(), {});
+    const spy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    deliver(socket, metricSummary(HOST_ID, 1));
+    spy.mockClear();
+
+    // A status change is rare and is what the fleet list's status column and
+    // the summary cards show, so it is never held back by the metric window.
+    deliver(socket, hostStatus(HOST_ID, 'down', 2));
+
+    expect(spy).toHaveBeenCalledWith({ queryKey: FLEET_KEY });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.host(HOST_ID) });
+  });
+
+  it('drops the coalesce window with the connection when the session ends', async () => {
+    const { stub: sessionStub } = installReloginStub();
+    const queryClient = newQueryClient();
+    const shell = renderHook(() => ({ auth: useAuth(), stream: useStream() }), {
+      wrapper: queryWrapper(queryClient),
+    });
+    const socket = await waitForSocket(registry, 0);
+    act(() => {
+      socket.emitOpen();
+    });
+    queryClient.setQueryData(queryKeys.hosts(), {});
+    const spy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    deliver(socket, metricSummary(HOST_ID, 1));
+    expect(spy).toHaveBeenCalledWith({ queryKey: FLEET_KEY });
+    spy.mockClear();
+
+    // Signing out tears the connection down; the window goes with it, so no
+    // timer is left behind and the next session's first report refreshes the
+    // fleet view immediately instead of waiting out the old window.
+    const { logout } = shell.result.current.auth;
+    await act(async () => {
+      await logout();
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(sessionStub.callsFor('POST', '/api/v1/stream/tickets')).toHaveLength(1);
+
+    await act(async () => {
+      await shell.result.current.auth.login(ADMIN.email, PASSWORD);
+    });
+    const nextSocket = await waitForSocket(registry, 1);
+    deliver(nextSocket, metricSummary(OTHER_HOST_ID, 2));
+    expect(spy).toHaveBeenCalledWith({ queryKey: FLEET_KEY });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.host(OTHER_HOST_ID) });
   });
 });
 

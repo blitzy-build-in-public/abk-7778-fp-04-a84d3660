@@ -6,10 +6,13 @@
  * The props are a cross-folder contract: the app shell renders the host picker
  * only — controlled from the URL, with `showLabel={false}` and
  * `showSearch={false}`, because a label filter and a host search belong to the
- * screens that apply them — while the fleet overview, the uptime screen and the
- * deploy form pass `value` and `onChange` to pick a host and, where the screen
- * consumes them, a label and a search term. Both modes therefore work from the
- * same component:
+ * screens that apply them — and each screen renders only the fields it
+ * consumes, through `value` and `onChange`. The fleet overview uses the
+ * labelled selector for the label filter and the host search with
+ * `showHost={false}`, because the shell's header already owns the one host
+ * picker on that screen; the uptime screen and the deploy form render the host
+ * picker with the fields they consume. Both modes therefore work from the same
+ * component:
  *
  * - Uncontrolled (no `value`): the scope lives in this component's own state.
  * - Controlled (`value`): the selector renders from `value` and never from the
@@ -78,7 +81,13 @@ export interface HostScopeSelectorProps {
   showSearch?: boolean;
   /** Header density: one row, no visible labels, each control named by `aria-label`. */
   compact?: boolean;
-  /** Accessible name of the `role="group"` wrapper. Defaults to `'Host scope'`. */
+  /**
+   * Accessible name of the `role="group"` wrapper. Defaults to `'Host scope'`,
+   * which names the shell's header picker; a screen rendering a subset of the
+   * fields passes its own so the groups on one page announce distinctly — the
+   * deploy form `Deploy host`, the uptime screen `Report host scope`, the fleet
+   * filter row `Fleet filters`.
+   */
   ariaLabel?: string;
   /**
    * Accessible name of the host picker: the `<label>` text in labelled mode and
@@ -104,7 +113,11 @@ const HOST_LIST_UNAVAILABLE_HINT = 'host list unavailable';
  */
 const NO_HOSTS: readonly HostSummary[] = [];
 
-/** Labelled mode: one wrapping row of fields. */
+/**
+ * Labelled mode: one row of fields that wraps. Each slot's minimum width is the
+ * wrapping rule (`SLOT_STYLE`): a field that cannot hold that width beside its
+ * neighbour takes a line of its own instead of shrinking inside the row.
+ */
 const GROUP_STYLE: CSSProperties = {
   display: 'flex',
   flexWrap: 'wrap',
@@ -121,13 +134,16 @@ const COMPACT_GROUP_STYLE: CSSProperties = {
 };
 
 /**
- * Labelled slots share the row evenly. `flex: 1 1 0` rather than `width: 100%`
- * on a flex child, so three fields sit side by side instead of each claiming the
- * whole row.
+ * Labelled slots share the row evenly, and never shrink below two `space[8]`
+ * steps plus one `space[4]` step (144 px). That floor is the wrap rule: two
+ * fields that cannot sit beside each other at it move onto separate lines
+ * instead of squeezing, so at 375 px each field takes the row and the whole
+ * `Search hosts` placeholder (83.5 px, which a 144 px control still has room
+ * for) stays readable, while three fields still share a 1280 px row.
  */
 const SLOT_STYLE: CSSProperties = {
-  flex: '1 1 0',
-  minWidth: 0,
+  flex: `1 1 calc(${space[8]} * 2 + ${space[4]})`,
+  minWidth: `calc(${space[8]} * 2 + ${space[4]})`,
 };
 
 /**

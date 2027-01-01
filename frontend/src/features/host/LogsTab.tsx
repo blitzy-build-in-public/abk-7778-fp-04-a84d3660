@@ -823,6 +823,8 @@ export function LogsTab(): ReactElement {
           loading={sources.isPending}
           onRowClick={handleSelectSource}
           caption={SOURCES_CAPTION}
+          /* The card heading already names the table; the caption is its accessible name. */
+          showCaption={false}
           empty={NO_SOURCES_MESSAGE}
         />
       </Card>

@@ -127,6 +127,7 @@ export function Card({ title, actions, footer, children }: CardProps): ReactElem
 
   return (
     <section
+      data-fv-card=""
       style={styles.root}
       aria-labelledby={hasTitle && !callerHeading ? titleId : undefined}
     >

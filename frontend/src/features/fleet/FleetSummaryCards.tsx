@@ -74,7 +74,11 @@ export const SEVERITY_ORDER = ['critical', 'warning'] as const satisfies readonl
 
 /** Props of {@link FleetSummaryCards}. */
 export interface FleetSummaryCardsProps {
-  /** Rows of `GET /api/v1/hosts`, exactly as the fleet query returned them. */
+  /**
+   * The hosts in view: the caller has already applied its own filters (label,
+   * search), so the cards count the rows the table lists rather than the whole
+   * fleet.
+   */
   hosts: HostSummary[];
   /** Rows of `GET /api/v1/alerts`; every state is passed and counted here. */
   alerts: AlertWithContext[];
@@ -360,7 +364,7 @@ export function FleetSummaryCards({
             key={status}
             title={HOST_STATUS_LABELS[status]}
             count={counts.hostsByStatus.get(status) ?? 0}
-            caption={`of ${hosts.length} hosts`}
+            caption={`of ${hosts.length} ${hosts.length === 1 ? 'host' : 'hosts'}`}
             badge={<StatusBadge tone={hostStatusTone(status)} label={HOST_STATUS_LABELS[status]} />}
           />
         ))}

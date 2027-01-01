@@ -104,6 +104,53 @@ function rowFor(row: HostAction): HTMLElement {
   return tableRow;
 }
 
+/** Region width reported to a narrow-tier case (a 375 px viewport gives the card 279 px). */
+const NARROW_REGION_WIDTH = 320;
+
+/** The ResizeObserver the harness installed before this module loaded. */
+const harnessResizeObserver = globalThis.ResizeObserver;
+
+/**
+ * Replaces the harness observer with one that reports a fixed content width, so
+ * a case can render the panel at the narrow tier. Restored in `afterEach`.
+ */
+function installFixedWidthObserver(width: number): void {
+  class FixedWidthResizeObserver implements ResizeObserver {
+    private readonly callback: ResizeObserverCallback;
+
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
+    }
+
+    observe(target: Element): void {
+      const entry = {
+        target,
+        contentRect: {
+          width,
+          height: 512,
+          top: 0,
+          left: 0,
+          bottom: 512,
+          right: width,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        },
+      } as unknown as ResizeObserverEntry;
+      this.callback([entry], this);
+    }
+
+    unobserve(): void {
+      // The hook observes one element for its whole life; nothing to release.
+    }
+
+    disconnect(): void {
+      // Nothing is held between calls; the stub delivers one measurement only.
+    }
+  }
+  globalThis.ResizeObserver = FixedWidthResizeObserver;
+}
+
 beforeEach(() => {
   resetAuthForTests();
   resetStreamForTests();
@@ -112,6 +159,7 @@ beforeEach(() => {
 afterEach(() => {
   resetAuthForTests();
   resetStreamForTests();
+  globalThis.ResizeObserver = harnessResizeObserver;
   vi.unstubAllGlobals();
 });
 
@@ -215,5 +263,45 @@ describe('AuditPanel — the trail rows', () => {
 
     await screen.findByText(SUCCEEDED.args_summary);
     expect(stub.callsFor('GET', '/api/v1/host-actions')).toHaveLength(2);
+  });
+});
+
+/* ============================================================================
+ * Narrow tier
+ * ========================================================================== */
+
+describe('AuditPanel — the narrow tier', () => {
+  it('renders one column of stacked records carrying every field and the outcome badge', async () => {
+    installFixedWidthObserver(NARROW_REGION_WIDTH);
+    const stub = createFetchStub({
+      'GET /api/v1/host-actions': () => ({ body: [SUCCEEDED, REFUSED] }),
+    });
+    stub.install();
+
+    renderWithProviders(<AuditPanel />);
+    await screen.findByText(SUCCEEDED.args_summary);
+
+    // One column, named for the row type rather than for one field.
+    expect(screen.getAllByRole('columnheader').map((header) => header.textContent)).toEqual([
+      'Audit entry',
+    ]);
+
+    // The record carries every field the wide row shows, in the wide order.
+    const succeededRow = rowFor(SUCCEEDED);
+    expect(Array.from(succeededRow.querySelectorAll('dt')).map((term) => term.textContent)).toEqual(
+      ['Started', 'Host', 'Actor', 'Action', 'Arguments', 'Result', 'Duration'],
+    );
+    expect(within(succeededRow).getByText(SUCCEEDED.args_summary)).toBeInTheDocument();
+    expect(within(succeededRow).getByText(SUCCEEDED.action)).toBeInTheDocument();
+    expect(within(succeededRow).getByText('ok')).toBeInTheDocument();
+    expect(within(succeededRow).getByText('420 ms')).toBeInTheDocument();
+
+    // The outcome badge and the recorded error stay with the Result field.
+    const refusedRow = rowFor(REFUSED);
+    expect(within(refusedRow).getByText('denied')).toBeInTheDocument();
+    expect(
+      within(refusedRow).getByText('role viewer may not open a terminal session'),
+    ).toBeInTheDocument();
+    expect(within(refusedRow).getByText('user #7')).toBeInTheDocument();
   });
 });

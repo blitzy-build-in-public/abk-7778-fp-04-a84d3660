@@ -38,6 +38,7 @@ import type { AuthStatus } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
 import { createFetchStub, renderWithProviders } from '../../test/render';
 import type { FetchStub, FetchStubHandlers } from '../../test/render';
+import { colors } from '../../theme';
 import { UsersPanel } from './UsersPanel';
 
 /* ============================================================================
@@ -491,5 +492,207 @@ describe('UsersPanel: sole-active-admin guard', () => {
     const [patchCall] = stub.callsFor('PATCH', '/api/v1/users/1');
     expect(patchCall?.body).toEqual({ password: PASSWORD_VALUE });
     expect(stub.callsFor('GET', '/api/v1/auth/me')).toHaveLength(1);
+  });
+});
+
+/* ============================================================================
+ * Table presentation: the role badge and the measured-width tiers (plan 0.9.2)
+ * ========================================================================== */
+
+/** How jsdom stores a hex colour in an inline declaration: as rgb(). */
+function rgbOf(hex: string): string {
+  const value = hex.replace('#', '');
+  const red = Number.parseInt(value.slice(0, 2), 16);
+  const green = Number.parseInt(value.slice(2, 4), 16);
+  const blue = Number.parseInt(value.slice(4, 6), 16);
+  return `rgb(${String(red)}, ${String(green)}, ${String(blue)})`;
+}
+
+/** The dashboard's one timestamp format, mirrored so a case can assert the text it renders. */
+const timestampFormatter = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+/** The wide table's columns, in order: the role sits between the address and the status. */
+const ROLE_CELL_INDEX = 1;
+const STATUS_CELL_INDEX = 2;
+
+/** Region width reported to a narrow-tier case (a 375 px viewport gives the card 279 px). */
+const NARROW_REGION_WIDTH = 320;
+
+/** Region width reported to a medium-tier case (a 768 px viewport gives the card 537 px). */
+const MEDIUM_REGION_WIDTH = 537;
+
+/** The ResizeObserver the harness installed before this module loaded. */
+const harnessResizeObserver = globalThis.ResizeObserver;
+
+/**
+ * Replaces the harness observer with one that reports a fixed content width, so
+ * a case can render the panel at a chosen tier. Restored in `afterEach`.
+ */
+function installFixedWidthObserver(width: number): void {
+  class FixedWidthResizeObserver implements ResizeObserver {
+    private readonly callback: ResizeObserverCallback;
+
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
+    }
+
+    observe(target: Element): void {
+      const entry = {
+        target,
+        contentRect: {
+          width,
+          height: 512,
+          top: 0,
+          left: 0,
+          bottom: 512,
+          right: width,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        },
+      } as unknown as ResizeObserverEntry;
+      this.callback([entry], this);
+    }
+
+    unobserve(): void {
+      // The hook observes one element for its whole life; nothing to release.
+    }
+
+    disconnect(): void {
+      // Nothing is held between calls; the stub delivers one measurement only.
+    }
+  }
+  globalThis.ResizeObserver = FixedWidthResizeObserver;
+}
+
+/** The table row whose Email cell shows `email`, in whichever tier rendered it. */
+function rowForEmail(email: string): HTMLElement {
+  const emailCell = screen.getByText(email);
+  const row = emailCell.closest('tr');
+  if (row === null) {
+    throw new Error(`no table row for user ${email}`);
+  }
+  return row;
+}
+
+/** The `<dd>` value beside the stacked record's `label` term. */
+function stackedValue(row: HTMLElement, label: string): string {
+  const terms = Array.from(row.querySelectorAll('dt'));
+  const term = terms.find((candidate) => candidate.textContent === label);
+  if (term === undefined) {
+    throw new Error(`no stacked field labeled ${label}`);
+  }
+  return term.nextElementSibling?.textContent ?? '';
+}
+
+afterEach(() => {
+  globalThis.ResizeObserver = harnessResizeObserver;
+});
+
+describe('UsersPanel: role and status cells', () => {
+  it('paints the role as a neutral badge inside the Role cell rather than bare text', async () => {
+    await mountPanel({ 'GET /api/v1/users': () => ({ body: TWO_ADMINS }) });
+    const row = rowForEmail(OPERATOR_EMAIL);
+
+    const cells = within(row).getAllByRole('cell');
+    const roleCell = cells[ROLE_CELL_INDEX];
+    const statusCell = cells[STATUS_CELL_INDEX];
+    expect(roleCell).toBeDefined();
+    expect(statusCell).toBeDefined();
+
+    // The badge is the primitive's span: the value as its only text, the neutral
+    // fill of the shell header's signed-in role badge, upper-cased, never wrapping.
+    const roleBadge = within(roleCell as HTMLElement).getByText('operator');
+    expect(roleBadge.tagName).toBe('SPAN');
+    expect(roleBadge).toHaveStyle({
+      backgroundColor: rgbOf(colors.neutral),
+      color: rgbOf(colors.text),
+      textTransform: 'uppercase',
+      whiteSpace: 'nowrap',
+    });
+    expect(roleCell?.textContent).toBe('operator');
+
+    // The status beside it keeps its own badge, so the two read as one family.
+    const statusBadge = within(statusCell as HTMLElement).getByText('active');
+    expect(statusBadge.tagName).toBe('SPAN');
+    expect(statusBadge).toHaveStyle({ textTransform: 'uppercase' });
+  });
+});
+
+describe('UsersPanel: measured-width tiers', () => {
+  it('renders one stacked "User" column with every field and the Edit control at the narrow tier', async () => {
+    installFixedWidthObserver(NARROW_REGION_WIDTH);
+    await mountPanel({ 'GET /api/v1/users': () => ({ body: TWO_ADMINS }) });
+    const row = rowForEmail(OPERATOR_EMAIL);
+
+    // One column, named for the row type rather than for one field, so the
+    // caption and empty state span the visible region instead of clipping.
+    expect(screen.getAllByRole('columnheader').map((header) => header.textContent)).toEqual([
+      'User',
+    ]);
+
+    // The record carries every field the wide table shows, in the wide order.
+    expect(Array.from(row.querySelectorAll('dt')).map((term) => term.textContent)).toEqual([
+      'Email',
+      'Role',
+      'Status',
+      'Created',
+      'Last login',
+      'Actions',
+    ]);
+
+    expect(stackedValue(row, 'Created')).toBe(
+      timestampFormatter.format(Date.parse(OPERATOR_ROW.created_at)),
+    );
+    expect(stackedValue(row, 'Last login')).toBe('never');
+    expect(within(row).getByText('operator')).toBeInTheDocument();
+    expect(within(row).getByText('active')).toBeInTheDocument();
+
+    // The Edit control lives inside the record and keeps its accessible name.
+    const edit = within(row).getByRole('button', {
+      name: `${EDIT_LABEL} ${OPERATOR_EMAIL}`,
+    });
+    fireEvent.click(edit);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(`Account: ${OPERATOR_EMAIL}`)).toBeInTheDocument();
+    expect(within(dialog).getByLabelText(ROLE_LABEL)).toHaveValue(ROLE_OPERATOR);
+  });
+
+  it('folds both activity timestamps into one "Activity" cell at the medium tier', async () => {
+    installFixedWidthObserver(MEDIUM_REGION_WIDTH);
+    await mountPanel({ 'GET /api/v1/users': () => ({ body: TWO_ADMINS }) });
+    const row = rowForEmail(OPERATOR_EMAIL);
+
+    expect(screen.getAllByRole('columnheader').map((header) => header.textContent)).toEqual([
+      'Email',
+      'Role',
+      'Status',
+      'Activity',
+      'Actions',
+    ]);
+
+    // Neither timestamp is dropped: the created instant and "never" for the
+    // account that has not signed in yet both sit in the Activity cell, one line
+    // each, and the Edit control stays in its own column.
+    const cells = within(row).getAllByRole('cell');
+    const activityCell = cells[3];
+    expect(activityCell).toBeDefined();
+    const activity = within(activityCell as HTMLElement);
+    expect(
+      activity.getByText(timestampFormatter.format(Date.parse(OPERATOR_ROW.created_at))),
+    ).toBeInTheDocument();
+    expect(activity.getByText('never')).toBeInTheDocument();
+    expect(
+      within(row).getByRole('button', {
+        name: `${EDIT_LABEL} ${OPERATOR_EMAIL}`,
+      }),
+    ).toBeInTheDocument();
   });
 });

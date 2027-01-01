@@ -12,6 +12,9 @@
  *   one (plans 0.6.5, 0.9.2). The name format is the component's own; the
  *   expectations below spell it out from the inputs each case passes rather
  *   than reading it back from the component.
+ * - Recharts' accessibility layer is off, because the `<figure>` already names
+ *   the chart: the chart's own SVG is neither a `role="application"` landmark
+ *   nor a tab stop (plans 0.6.5, 0.9.2).
  * - `onBarClick` is progressive enhancement for the click handler only: a
  *   clicked bar hands over its row when the caller supplies the callback, and
  *   a read-only chart renders the same chart with no handler to run.
@@ -110,6 +113,25 @@ describe('FleetBar accessible name', () => {
     const { getByRole } = renderBar({ bars: [CPU_BAR, MEMORY_BAR] });
 
     expect(getByRole('img', { name: TWO_ROW_TWO_BAR_NAME })).toBeInTheDocument();
+  });
+});
+
+/* ============================================================================
+ * Chart accessibility layer
+ * ========================================================================== */
+
+describe('FleetBar chart accessibility layer', () => {
+  it('leaves the figure as the only named chart surface: no application svg and no chart tab stop', () => {
+    const { container, getByRole } = renderBar();
+
+    // The figure still carries the accessible name, and Recharts' own
+    // accessibility layer stays off, so the chart's SVG is neither a
+    // `role="application"` landmark nor a focusable stop of its own (plans
+    // 0.6.5, 0.9.2).
+    expect(getByRole('img', { name: TWO_ROW_CPU_NAME }).tagName).toBe('FIGURE');
+    expect(container.querySelector('svg[role="application"]')).toBeNull();
+    expect(container.querySelector('[role="application"]')).toBeNull();
+    expect(container.querySelector('svg[tabindex]')).toBeNull();
   });
 });
 

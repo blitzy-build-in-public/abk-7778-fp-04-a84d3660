@@ -4,13 +4,15 @@
  * `styles/tokens.css` carry.
  *
  * The viewer is where a log line becomes text an operator reads, so the suite
- * holds it to the three things the plan asks of it: a followed view keeps the
+ * holds it to the four things the plan asks of it: a followed view keeps the
  * newest line in sight and stops following the moment the operator scrolls up
  * (without dropping a line while they read), a bounded window never holds more
- * than `MAX_RENDERED_ROWS` line rows and says what it did with the rest, and a
- * log line is untrusted input that reaches the DOM as text — a search hit is a
+ * than `MAX_RENDERED_ROWS` line rows and says what it did with the rest, a log
+ * line is untrusted input that reaches the DOM as text — a search hit is a
  * `<mark>` built from text nodes, and a message containing `<script>` renders
- * as that text rather than as markup.
+ * as that text rather than as markup — and each row keeps the message readable
+ * at every width, which jsdom can only state as the responsive declarations the
+ * row and its cells carry.
  *
  * The level column and the search-hit fill carry the palette rule `theme.ts`
  * documents: the level cell paints the readable text tone of its status —
@@ -59,7 +61,7 @@ import type { MockInstance } from 'vitest';
 
 import type { LogEntry } from '../../api/types';
 import { renderWithProviders } from '../../test/render';
-import { colors } from '../../theme';
+import { colors, space } from '../../theme';
 import {
   AUTOSCROLL_THRESHOLD_PX,
   LogViewer,
@@ -428,6 +430,43 @@ function levelCellOf(row: HTMLElement): HTMLElement {
   return cell;
 }
 
+/** The source cell: the span third among the row's children. */
+function sourceCellOf(row: HTMLElement): HTMLElement {
+  const cell = row.children[2];
+  if (!(cell instanceof HTMLElement) || cell.tagName !== 'SPAN') {
+    throw new Error('the log line rendered no source span as its third child');
+  }
+  return cell;
+}
+
+/** The message cell: the span fourth among the row's children. */
+function messageCellOf(row: HTMLElement): HTMLElement {
+  const cell = row.children[3];
+  if (!(cell instanceof HTMLElement) || cell.tagName !== 'SPAN') {
+    throw new Error('the log line rendered no message span as its fourth child');
+  }
+  return cell;
+}
+
+/**
+ * The multiples of the last spacing step (`space[8]`, `--fv-space-8`) that
+ * LogViewer.tsx scales for its row geometry. jsdom's CSSOM reduces a
+ * `calc(64px * 1.75)` to `calc(112px)`, so the expectations reproduce that
+ * reduction from the token rather than repeating the resolved literal.
+ */
+const TIME_BASIS_STEPS = 1.75;
+const LEVEL_BASIS_STEPS = 1.25;
+const SOURCE_MAX_STEPS = 3.5;
+const MESSAGE_BASIS_STEPS = 5;
+
+/** The last spacing step in pixels, read from the token itself. */
+const SPACE_8_PX = Number.parseFloat(space[8]);
+
+/** The `calc(...)` string jsdom's CSSOM stores for `space[8]` times `steps`. */
+function calcOf(steps: number): string {
+  return `calc(${String(SPACE_8_PX * steps)}px)`;
+}
+
 describe('logLevelColor', () => {
   it.each(LEVEL_COLOUR_CASES)('$tone: "$level" paints $colour', ({ level, colour }) => {
     expect(logLevelColor(level)).toBe(colour);
@@ -623,6 +662,64 @@ describe('LogViewer rendering', () => {
     const scroll = screen.getByTestId('log-viewer-scroll');
     expect(within(scroll).getByRole('status')).toHaveTextContent('No lines yet');
     expect(screen.queryAllByTestId('log-viewer-line')).toHaveLength(0);
+  });
+});
+
+/* ============================================================================
+ * Row layout
+ * ========================================================================== */
+
+/*
+ * jsdom has no layout engine, so the responsive behaviour is pinned through the
+ * declarations that produce it: the row is a wrapping flex row, the metadata
+ * cells ask for fixed token-derived basis widths, and the message cell asks for
+ * a basis wider than a narrow row leaves it with a zero minimum, which is what
+ * drops it onto a full-width line of its own at 375 and 768 while it stays
+ * inline beside the metadata at 1280.
+ */
+describe('LogViewer row layout', () => {
+  it('lays a row out as a wrapping flex row with token-derived gaps', () => {
+    renderWithProviders(tree({ lines: [line(0)] }));
+    const row = renderedRow(0);
+
+    expect(row.style.display).toBe('flex');
+    expect(row.style.flexWrap).toBe('wrap');
+    expect(row.style.columnGap).toBe(space[3]);
+    expect(row.style.rowGap).toBe(space[1]);
+    expect(row.style.alignItems).toBe('baseline');
+  });
+
+  it('gives the message cell a wide basis, a zero minimum and the growth to fill its own line', () => {
+    renderWithProviders(tree({ lines: [line(0)] }));
+    const message = messageCellOf(renderedRow(0));
+
+    expect(message.style.minWidth).toBe('0px');
+    expect(message.style.flexGrow).toBe('1');
+    expect(message.style.flexShrink).toBe('1');
+    expect(message.style.flexBasis).toBe(calcOf(MESSAGE_BASIS_STEPS));
+  });
+
+  it('holds the time and level cells at fixed token-derived basis widths and caps the source cell', () => {
+    renderWithProviders(tree({ lines: [line(0)] }));
+    const row = renderedRow(0);
+    const time = row.querySelector('time');
+    if (!(time instanceof HTMLElement)) {
+      throw new Error('the log line rendered no <time> as its first child');
+    }
+
+    expect(time.style.flexGrow).toBe('0');
+    expect(time.style.flexShrink).toBe('0');
+    expect(time.style.flexBasis).toBe(calcOf(TIME_BASIS_STEPS));
+
+    const level = levelCellOf(row);
+    expect(level.style.flexGrow).toBe('0');
+    expect(level.style.flexShrink).toBe('0');
+    expect(level.style.flexBasis).toBe(calcOf(LEVEL_BASIS_STEPS));
+
+    const source = sourceCellOf(row);
+    expect(source.style.flexShrink).toBe('1');
+    expect(source.style.minWidth).toBe('0px');
+    expect(source.style.maxWidth).toBe(calcOf(SOURCE_MAX_STEPS));
   });
 });
 

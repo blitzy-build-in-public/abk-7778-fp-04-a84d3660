@@ -51,6 +51,13 @@ would enforce a constraint itself before the validator ran and the allowlist
 would never be the judge — so the validation of a host name runs only through
 ``app.security.allowlist``, and a change to the bound there reaches the request
 body and every other caller of the allowlist together.
+
+A label value is not judged by the allowlist at all: it is free text written
+verbatim into ``host_labels.value``, a PostgreSQL ``text`` column. It is
+therefore held to the characters that column can hold and a stored label may
+carry (``app.schemas.common.validated_text``), so a value PostgreSQL would
+reject — a NUL byte, a lone surrogate — answers ``422`` naming ``labels`` at
+the boundary rather than a ``500`` from the driver.
 """
 
 from __future__ import annotations
@@ -61,7 +68,7 @@ from typing import Annotated, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.schemas.common import ULID, AppError, UtcDatetime
+from app.schemas.common import ULID, AppError, UtcDatetime, validated_text
 from app.schemas.metrics import SeriesPoint
 
 __all__ = [
@@ -102,7 +109,11 @@ HostStatus = Literal["pending", "up", "degraded", "down", "auth_failed", "disabl
 # so they are bounded the way every other privileged value is (plan 0.4.3): a
 # key from one closed character set, a value of at most 256 characters — the
 # width of ``host_labels.value`` — and at most 32 labels per host, which keeps a
-# label set inside one indexed query rather than a scan.
+# label set inside one indexed query rather than a scan. A value is written
+# verbatim into that ``text`` column, so it is also held to the characters
+# PostgreSQL can store (``app.schemas.common.validated_text``): a NUL byte the
+# driver refuses would otherwise answer ``500`` from the ``INSERT`` instead of a
+# ``422`` naming ``labels`` at the boundary.
 _LABEL_KEY_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
 _MAX_LABELS = 32
 _MAX_LABEL_VALUE_LENGTH = 256
@@ -112,6 +123,7 @@ _MAX_LABEL_VALUE_LENGTH = 256
 # both the response body and the log (the rule app.security.allowlist states).
 _LABEL_KEY_RULE = "label key must match ^[a-z0-9._-]{1,64}$"
 _LABEL_VALUE_RULE = "label value must be at most 256 characters"
+_LABEL_VALUE_TEXT_RULE = "label value must not contain control characters or unpaired surrogates"
 _LABEL_COUNT_RULE = "a host may carry at most 32 labels"
 _LOG_PATH_ABSOLUTE_RULE = "log path must be an absolute path"
 _ALLOWED_ROOT_ABSOLUTE_RULE = "allowed_root must be an absolute path"
@@ -182,15 +194,28 @@ def _validate_log_path(path: str, allowed_root: str) -> str:
 
 
 def _validate_labels(labels: Mapping[str, str]) -> dict[str, str]:
-    """Return ``labels`` as a plain dict once every key and value is bounded."""
+    """Return ``labels`` as a plain dict once every key and value is bounded.
+
+    A value is held to the characters ``host_labels.value`` can actually hold:
+    the column is a PostgreSQL ``text`` and the value is written into it
+    verbatim, so a NUL byte the driver refuses (or a lone surrogate no UTF-8
+    encoding can carry) is refused here as a ``422`` naming ``labels`` instead
+    of failing the ``INSERT`` as a ``500``. Control characters are refused with
+    them, because a stored label is rendered back to the dashboard and read by
+    the fleet filter, where a newline or an escape sequence rewrites what the
+    reader sees. The order of the rules is fixed: label count, key shape, value
+    length, then the value's characters.
+    """
     if len(labels) > _MAX_LABELS:
         raise ValueError(_LABEL_COUNT_RULE)
+    bounded: dict[str, str] = {}
     for key, value in labels.items():
         if not _LABEL_KEY_RE.fullmatch(key):
             raise ValueError(_LABEL_KEY_RULE)
         if len(value) > _MAX_LABEL_VALUE_LENGTH:
             raise ValueError(_LABEL_VALUE_RULE)
-    return dict(labels)
+        bounded[key] = validated_text(value, _LABEL_VALUE_TEXT_RULE)
+    return bounded
 
 
 class HostCreate(BaseModel):

@@ -29,6 +29,7 @@ plane.
 | Surface | Path | Authentication |
 |---|---|---|
 | Dashboard API | `/api/v1/...` | `Authorization: Bearer <access token>` — HS256 JWT, 15-minute TTL, `sub` the user id and `role` the granted role |
+| API reference | `GET /api/openapi.json` | `Authorization: Bearer <access token>` with the `admin` role |
 | Dashboard WebSockets | `/api/v1/stream`, `/api/v1/terminals/{session_id}`, `/api/v1/hosts/{id}/containers/{cid}/logs`, `/api/v1/logs/tail`, `/api/v1/deployments/{id}/stream` | Single-use `?ticket=` minted by `POST /api/v1/stream/tickets`, or — for a terminal — by the session-creation call as a `stream`-resource ticket carrying that `session_id`; 60-second TTL. The ticket `resource` enum is closed to `stream`, `logs` and `containers` |
 | Agent ingest and control channel | `/api/v1/agent/reports`, `/api/v1/agent/logs`, `/api/v1/agent/channel` | `Authorization: Bearer <agent token>` plus `X-Fleetview-Host-Id: <host_id>` |
 | Readiness probe | `GET /healthz` | None |
@@ -46,6 +47,23 @@ plane.
   deploys, rollbacks and alert acknowledgement, resolution and silencing; `viewer` is
   read-only. The `Role` column of each endpoint below is the minimum role enforced by the
   route's dependency, not by the handler: `viewer+` means any authenticated role.
+
+### API reference and response headers
+
+`GET /api/openapi.json` publishes the application's OpenAPI document and requires an
+`admin` access token: an anonymous call answers `401 unauthorized`, the operator and
+viewer roles answer `403 forbidden`, and the document lists the `/api/v1/...` routes of
+this reference without listing itself. No interactive documentation page is served —
+`/api/docs` and the other built-in docs paths answer the `404 not_found` envelope — so
+nothing loads third-party script, and this document is the published reference.
+
+Every HTTP response carries the application's four security headers (plan 0.14.2 names
+the first three): `Content-Security-Policy`, `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`. Responses under `/api/v1/*` and `/healthz` additionally carry
+`Cache-Control: no-store`, because authenticated JSON carries host inventory, log lines,
+addresses and token last-four that no browser or intermediary may store. The SPA bundle
+keeps the cache policy its route chose: `no-cache` on the document and
+`public, max-age=31536000, immutable` on the hashed assets under `/assets/`.
 
 ### Error envelope and codes
 
@@ -182,11 +200,11 @@ the terminal session.
 | `DELETE /api/v1/hosts/{id}/service-checks/{cid}` | Remove a check | — | `204` | admin |
 | `POST /api/v1/hosts/{id}/probe` | Run the host's configured health checks now — `probe.run`, additive to plan 0.7.3's table (§0.4.3, §0.7.5); no `host_actions` row | `{check_ids?: [int]}` — absent or empty runs every configured check; a body may be omitted | `{host_id, results: [{name, status, latency_ms, detail}]}` | operator+ |
 | `WS /api/v1/logs/tail` | Live log tail; ticket from `POST /api/v1/stream/tickets` with `resource=logs` | `?host_id=&source_id=&ticket=` | `{type:"log", lines: []}` batches | operator+ |
-| `GET /api/v1/alert-rules` | Rules with their per-host overrides | — | `[{rule, overrides}]` | viewer+ |
+| `GET /api/v1/alert-rules` | Rules with their per-host overrides | — | `[{rule, overrides}]` — `rule.channel_config` is `{recipients: [...]}` to an admin, `{recipient_count: n}` below admin | viewer+ |
 | `POST /api/v1/alert-rules` | Create a rule | `{name, metric, comparison, threshold, unit, target?, consecutive_breaches, severity, channels, channel_config?: {recipients: []}, repeat_interval_seconds?}` — `target` is required when `comparison=absent`, and `channel_config.recipients` when `channels` contains `email` | `{rule}` | admin |
 | `PATCH /api/v1/alert-rules/{id}` | Edit a rule, including `target`, `channel_config` and `repeat_interval_seconds` | partial of the create shape | `{rule}` | admin |
 | `PUT /api/v1/alert-rules/{id}/overrides/{host_id}` | Per-host override, including the process or unit an `absent` rule watches | `{threshold?, consecutive_breaches?, target?, enabled?}` | `{override}` | admin |
-| `GET /api/v1/alerts` | Alert instances with filters | `?state=&host_id=&from=&to=` | `[{instance, rule, host}]` | viewer+ |
+| `GET /api/v1/alerts` | Alert instances with filters | `?state=&host_id=&from=&to=` | `[{instance, rule, host}]` — `rule.channel_config` carried by role as on `GET /api/v1/alert-rules` | viewer+ |
 | `POST /api/v1/alerts/{id}/ack` | Acknowledge an instance | `{note?}` | `{instance}` | operator+ |
 | `POST /api/v1/alerts/{id}/resolve` | Resolve an instance manually | `{note?}` | `{instance}` | operator+ |
 | `POST /api/v1/alerts/{id}/silence` | Silence an instance until a timestamp | `{until, reason}` | `{instance}` | operator+ |
@@ -533,9 +551,15 @@ bytes ≥ 0 — and `null` exactly for an `absent` rule, which compares presence
 CHECK requires a number for every other comparison); `target` is `''` for
 a host-level rule, the mount path for a disk rule, and the process name or systemd unit
 for an `absent` rule; `severity` is `warning` or `critical`; `channels` is a subset of
-`email`, `slack`; `channel_config` is `{recipients: string[]}` or `null` and carries
-recipients only — never a host, credential or webhook URL. `repeat_interval_seconds` is
-60–86400 (default 3600) and `consecutive_breaches` is 1–10 (default 2).
+`email`, `slack`; `channel_config` is `null` or an object that carries recipients only —
+never a host, credential or webhook URL — whose shape follows the caller's role. An admin
+receives `{recipients: string[]}`, because the admin-only rule editor edits that list;
+a caller below admin — a viewer or an operator, on `GET /api/v1/alert-rules` and on the
+`rule` of every `GET /api/v1/alerts` row — receives `{recipient_count: n}`, because the
+addresses are personal data the rules table only counts. The admin-only `POST` and `PATCH`
+answers keep `{recipients: string[]}`, and a rule with no `channel_config` answers `null`
+for every role. `repeat_interval_seconds` is 60–86400 (default 3600) and
+`consecutive_breaches` is 1–10 (default 2).
 
 The system-owned `Host down` rule (`metric: "host.alive"`, `comparison: "absent"`,
 `threshold: null`, `target: ""`, `consecutive_breaches: 1`, `severity: "critical"`,
@@ -554,11 +578,13 @@ metric before `alerting.put_override` reaches that guard, and `host.alive` is no
 this control plane evaluates, so a threshold-bearing override answers `422 validation_error`
 with `details.fields.threshold` stating exactly that, while only a body with no threshold
 (absent or `null`) reaches the `404`. It is readable as the `rule` of each host-down alert
-in `GET /api/v1/alerts`. An administrator retargets the host-silence
-notification through `PATCH /api/v1/alert-rules/{id}`: the patch may carry `channels` and
-`channel_config` only — the stored row is authoritative from then on, and `email` still
-needs recipients because the merged rule is validated — while any other member (`name`,
-`metric`, `comparison`, `threshold`, `unit`, `target`, `consecutive_breaches`, `severity`,
+in `GET /api/v1/alerts` — its `channel_config` shaped by the caller's role like every other
+rule's, so an admin sees the addresses and a caller below admin sees `{recipient_count: 1}`.
+An administrator retargets the host-silence notification through
+`PATCH /api/v1/alert-rules/{id}`: the patch may carry `channels` and `channel_config` only —
+the stored row is authoritative from then on, and `email` still needs recipients because
+the merged rule is validated — while any other member (`name`, `metric`, `comparison`,
+`threshold`, `unit`, `target`, `consecutive_breaches`, `severity`,
 `repeat_interval_seconds`, `enabled`) answers `422 validation_error` with the field named
 in `details.fields` and stores nothing. Its instances are silenced and resolved through
 the ordinary `POST /api/v1/alerts/{id}/silence` and `POST /api/v1/alerts/{id}/resolve`

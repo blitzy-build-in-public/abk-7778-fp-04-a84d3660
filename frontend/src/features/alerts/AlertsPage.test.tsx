@@ -18,6 +18,11 @@
  *   client-side to the open states (pending, firing, acknowledged), while
  *   History asks the API for `state=resolved`; switching views rewrites `state`
  *   and keeps the host and window the operator already chose.
+ * - **A chosen window is a relative look-back** (finding RF-24, 0.4.5, N5): a
+ *   preset leaves the browser as `from=-<range>` with no `to` bound, so the
+ *   server anchors the upper bound at each request and the 30 s poll and every
+ *   `alerts` push refetch read the freshest window while the control keeps
+ *   reading the preset.
  * - **Each instance reads as itself** (0.7.5 "active instances with age, silence
  *   state"): host, rule and target, the observed value and breach count, the age
  *   as a real `<time>`, and a silenced instance still in the queue with its
@@ -61,9 +66,9 @@
  * registry and its own query cache through `test/render.tsx`; the two
  * module-scoped stores (`useAuth`, `useStream`) are reset before and after each
  * case; the fixture ids are fixed ULIDs; no case reads the wall clock (the
- * window case asserts the span a range produces rather than the instant it was
- * taken at, and the age is matched by its shape rather than its value) and no
- * case depends on another's order.
+ * window cases assert the relative look-back the picker sends and that no upper
+ * bound is sent rather than any instant, and the age is matched by its shape
+ * rather than its value) and no case depends on another's order.
  */
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -78,6 +83,7 @@ import type {
   AuthUser,
   HostSummary,
   StreamClientMessage,
+  StreamEnvelope,
   StreamTicket,
 } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
@@ -86,6 +92,7 @@ import {
   createFetchStub,
   installWebSocketFake,
   renderWithProviders,
+  seedSessionHint,
 } from '../../test/render';
 import type {
   FetchCall,
@@ -416,9 +423,6 @@ const ALL_STATE_ROWS: readonly AlertWithContext[] = [
   RESOLVED_ROW,
 ];
 
-/** Milliseconds in an hour, so the window case asserts the span the picker names. */
-const MS_PER_HOUR = 3_600_000;
-
 /** The sentences and labels the screen renders, spelled as the operator reads them. */
 const PAGE_INTRO = 'Thresholds evaluated against every agent report, and the instances they open.';
 const RULES_CARD_TITLE = 'Alert rules';
@@ -463,6 +467,7 @@ beforeEach(() => {
   // Both stores are module-scoped singletons — the session keeps the access
   // token and the stream keeps the held topics — so neither may carry over.
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
   registry = installWebSocketFake();
 });
@@ -896,22 +901,69 @@ describe('AlertsPage: the queue filters', () => {
     });
     expect(lastAlertsParams(stub).get('state')).toBe('acknowledged');
 
-    // Choosing a window adds `from` and `to` and drops neither of the other two.
+    // Choosing a window sends that range's relative look-back as `from` with no
+    // upper bound and drops neither of the other two filters.
     setField('Window', '6h');
     await waitFor(() => {
-      expect(lastAlertsParams(stub).get('to')).not.toBeNull();
+      expect(lastAlertsParams(stub).get('from')).toBe('-6h');
     });
     const params = lastAlertsParams(stub);
-    const from = params.get('from');
-    const to = params.get('to');
-    if (from === null || to === null) {
-      throw new Error('The window filter sent no from/to pair');
-    }
-    // The span the picker names, rather than the instant it was taken at: the
-    // case reads no wall clock (plan 0.14.2).
-    expect(Date.parse(to) - Date.parse(from)).toBe(6 * MS_PER_HOUR);
+    expect(params.get('to')).toBeNull();
     expect(params.get('state')).toBe('acknowledged');
     expect(params.get('host_id')).toBe(HOST_B_ID);
+  });
+
+  it('sends a chosen window as a relative look-back with no upper bound and re-sends it on an alerts push', async () => {
+    const stub = mountPage();
+    await findAlertTable();
+
+    setField('Window', '6h');
+    await waitFor(() => {
+      expect(lastAlertsParams(stub).get('from')).toBe('-6h');
+    });
+    // The server anchors the upper bound at the instant each request arrives,
+    // so the browser sends none: the poll and every push refetch read the
+    // freshest six hours and an alert fired after the choice still appears
+    // (finding RF-24, plan 0.4.5, N5). The control keeps naming the range.
+    expect(lastAlertsParams(stub).get('to')).toBeNull();
+    expect(screen.getByLabelText('Window')).toHaveDisplayValue('Last 6 hours');
+
+    await waitFor(() => {
+      expect(registry.instances).toHaveLength(1);
+    });
+    const socket = registry.last();
+    act(() => {
+      socket.emitOpen();
+    });
+    const readsBefore = stub.callsFor('GET', '/api/v1/alerts').length;
+
+    const envelope: StreamEnvelope = {
+      v: 1,
+      type: 'alert.state',
+      topic: 'alerts',
+      ts: '2026-05-04T10:15:30Z',
+      seq: 1,
+      data: {
+        instance_id: FIRING_INSTANCE.id,
+        host_id: HOST_A_ID,
+        rule_id: CPU_RULE.id,
+        state: 'firing',
+        severity: 'critical',
+      },
+    };
+    act(() => {
+      socket.emitMessage(envelope);
+    });
+
+    // The push invalidates the `['alerts']` root, so the queue re-issues the
+    // same relative window and the server anchors it again at this instant.
+    await waitFor(() => {
+      expect(stub.callsFor('GET', '/api/v1/alerts').length).toBeGreaterThan(readsBefore);
+    });
+    const reissued = lastAlertsParams(stub);
+    expect(reissued.get('from')).toBe('-6h');
+    expect(reissued.get('to')).toBeNull();
+    expect(screen.getByLabelText('Window')).toHaveDisplayValue('Last 6 hours');
   });
 });
 
@@ -1231,6 +1283,23 @@ describe('AlertsPage: the rule table', () => {
     expect(rules.getByText('disabled')).toBeInTheDocument();
     expect(rules.getAllByText('critical')).toHaveLength(3);
     expect(rules.getAllByText('warning')).toHaveLength(2);
+  });
+
+  it('counts the recipients of the summary shape a caller below admin receives', async () => {
+    // A viewer is answered `{recipient_count: n}` in place of the addresses, so the
+    // Channels cell reads the count off that shape: the two-recipient memory rule
+    // still words as "email → 2 recipients", exactly as it does for an admin.
+    const summaryRule: AlertRule = { ...MEMORY_RULE, channel_config: { recipient_count: 2 } };
+    mountPage(
+      { 'GET /api/v1/alert-rules': () => ({ body: [{ rule: summaryRule, overrides: [] }] }) },
+      VIEWER,
+    );
+    openView('Rules');
+    const rules = within(await screen.findByRole('table', { name: RULES_TABLE_CAPTION }));
+    expect(await rules.findByText(MEMORY_RULE.name)).toBeInTheDocument();
+
+    expect(rules.getByText('email → 2 recipients, slack')).toBeInTheDocument();
+    expect(rules.queryByText(/fleetview\.local/u)).toBeNull();
   });
 
   it("words a target by its rule metric and keeps a threshold rule's target in the all-hosts part", async () => {

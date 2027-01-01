@@ -65,7 +65,7 @@ import { queryKeys } from '../../api/queries';
 import type { Deployment, DeploymentAccepted, StreamTicket } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
-import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, WebSocketFakeRegistry } from '../../test/render';
 import { DeploymentProgress } from './DeploymentProgress';
 
@@ -220,6 +220,7 @@ beforeEach(() => {
   // Both stores are module-scoped singletons: the stream hook keeps the held
   // topics and the session hook keeps the token, so neither may carry over.
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
   registry = installWebSocketFake();
 });

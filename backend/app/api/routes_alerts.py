@@ -74,6 +74,21 @@ columns. No response carries a credential: ``channel_config`` holds email
 recipients only, and the SMTP relay and the Slack webhook URL are process
 configuration that no model here can carry (plan 0.4.7).
 
+What a caller is told about recipients
+--------------------------------------
+The two rule reads answer every role from ``viewer`` up, and the addresses in
+``channel_config.recipients`` are personal data only the role that can edit a
+rule needs — the rules table renders their number and names no address. So the
+answers are shaped by the caller ``ViewerDep`` resolved: an admin receives each
+rule's ``channel_config`` whole, because the editor it opens edits the list, and
+a caller below admin receives it as an
+:class:`app.schemas.alerts.ChannelConfigSummary` — a recipient count — on both
+``GET /api/v1/alert-rules`` and the ``rule`` of every row of ``GET /api/v1/alerts``.
+A rule with no channel configuration answers ``null`` for every role, and the
+admin-only ``POST``/``PATCH`` answers keep the whole list. This shapes an answer
+and is not a role gate: which roles may call a route is still decided in
+``app.api.deps`` alone.
+
 No user rules govern this file (plan 0.12 records that none were provided).
 """
 
@@ -88,8 +103,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import AdminDep, OperatorDep, SessionDep, ViewerDep
-from app.db.models import AlertRule
+from app.api.deps import AdminDep, OperatorDep, SessionDep, ViewerDep, role_satisfies
+from app.db.models import AlertRule, User
 from app.influx.queries import parse_window
 from app.schemas.alerts import (
     AlertAckRequest,
@@ -98,12 +113,14 @@ from app.schemas.alerts import (
     AlertRuleCreate,
     AlertRuleOverridePut,
     AlertRuleOverrideResponse,
+    AlertRuleRead,
     AlertRuleResponse,
     AlertRuleUpdate,
     AlertRuleWithOverrides,
     AlertSilenceRequest,
     AlertState,
     AlertWithContext,
+    hide_recipients,
 )
 from app.schemas.common import AppError, ErrorCode, ErrorEnvelope
 from app.security.allowlist import validate_threshold
@@ -262,6 +279,22 @@ def _is_unique_violation(error: IntegrityError) -> bool:
     return getattr(error.orig, "pgcode", None) == _UNIQUE_VIOLATION
 
 
+def _rule_for_caller(rule: AlertRuleRead, viewer: User) -> AlertRuleRead:
+    """Return ``rule`` as ``viewer`` may read it: whole for an admin, counted below.
+
+    ``channel_config.recipients`` is a distribution list of personal addresses and
+    only the role that creates or edits a rule needs it; the rules table renders
+    the number of recipients and names no address. So an administrator receives
+    the rule as stored, and every caller below admin — viewer and operator alike —
+    receives :func:`app.schemas.alerts.hide_recipients`'s restatement of it.
+
+    This shapes an answer; it is not a role gate. Who may call the route at all is
+    decided by the ``ViewerDep`` dependency the handler is given, and this only
+    reads the role that dependency has already resolved.
+    """
+    return rule if role_satisfies(viewer.role, "admin") else hide_recipients(rule)
+
+
 def _duplicate_name(name: str) -> AppError:
     """Return the ``409 conflict`` a taken rule name answers with.
 
@@ -289,7 +322,7 @@ def _duplicate_name(name: str) -> AppError:
 )
 async def list_alert_rules(
     session: SessionDep,
-    _viewer: ViewerDep,
+    viewer: ViewerDep,
 ) -> list[AlertRuleWithOverrides]:
     """Return every alert rule with its per-host overrides, ordered by rule id.
 
@@ -298,8 +331,16 @@ async def list_alert_rules(
     (plan 0.7.3). A rule nobody overrode answers ``200`` with an empty ``overrides`` list,
     and an empty table is ``[]`` rather than an error: a fresh installation has no rule
     until an administrator creates one.
+
+    Each ``rule`` is shaped by the caller's role through :func:`_rule_for_caller`: an
+    admin receives the stored recipient list, because the editor it opens edits it, and a
+    caller below admin receives the recipient count in its place.
     """
-    return await alerting.list_rules(session)
+    rules = await alerting.list_rules(session)
+    return [
+        AlertRuleWithOverrides(rule=_rule_for_caller(entry.rule, viewer), overrides=entry.overrides)
+        for entry in rules
+    ]
 
 
 @router.post(
@@ -431,7 +472,7 @@ async def put_alert_rule_override(
 )
 async def list_alerts(
     session: SessionDep,
-    _viewer: ViewerDep,
+    viewer: ViewerDep,
     state: Annotated[
         str | None,
         Query(description="Restrict the list to one state of the alert state machine."),
@@ -466,15 +507,28 @@ async def list_alerts(
     supplied no window is applied and every retained instance is listed — the alerts page
     lists history, and the six-hour default belongs to the charts. Ordering is newest
     first, by start and then by id, so the list does not move between reads.
+
+    Each row's ``rule`` is shaped by the caller's role through :func:`_rule_for_caller`,
+    exactly as ``GET /alert-rules`` shapes its rows — including the system-owned "Host
+    down" rule, whose stored recipient list reaches an admin alone and reads as a
+    recipient count to a caller below admin.
     """
     start, stop = _resolve_window(from_, to)
-    return await alerting.list_alerts(
+    alerts = await alerting.list_alerts(
         session,
         state=_parse_state_filter(state),
         host_id=_filter_value(host_id),
         start=start,
         stop=stop,
     )
+    return [
+        AlertWithContext(
+            instance=row.instance,
+            rule=_rule_for_caller(row.rule, viewer),
+            host=row.host,
+        )
+        for row in alerts
+    ]
 
 
 @router.post(

@@ -7,7 +7,10 @@ the dump. The strictness is kept where it decides behaviour — ``schema_version
 (only :data:`SUPPORTED_SCHEMA_VERSIONS`), ``host_id`` (a ULID) and ``sequence`` — and
 the field names, bounds, defaults and literal vocabularies asserted here are the payload
 shape of plan 0.4.2. The models are validated directly: ingest runs these same pydantic
-models through ``model_validate`` and serialises through the JSON dump exercised here.
+models through ``model_validate`` and serialises through the JSON dump exercised here. A
+log line's ``message`` is additionally held to the characters ``log_entries.message`` can
+hold — no control character and no unpaired surrogate — so the boundary answers ``422
+message`` instead of failing the insert.
 """
 
 from __future__ import annotations
@@ -51,6 +54,10 @@ NAIVE_TIMESTAMP = datetime(2026, 5, 4, 10, 15, 30)
 PLUS_TWO = timezone(timedelta(hours=2))
 CPU_FIELDS = ("usage_user", "usage_system", "usage_idle", "usage_iowait", "usage_steal")
 MEM_BYTE_FIELDS = ("used_bytes", "available_bytes", "total_bytes", "cached_bytes")
+
+# The rule text `AgentLogLine.message` raises, asserted verbatim: a reworded rule is a
+# contract change and must fail here rather than pass silently.
+_MESSAGE_TEXT_RULE = "message must not contain control characters or unpaired surrogates"
 
 
 def _cpu(**overrides: object) -> dict[str, object]:
@@ -1519,6 +1526,63 @@ def test_agent_log_line_normalises_its_timestamp_to_utc() -> None:
 
     assert line.ts == COLLECTED_AT
     assert line.ts.tzinfo is UTC
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param("qa-nul\x00line", id="nul-byte"),
+        pytest.param("bell\x07", id="bell"),
+        pytest.param("two\nlines", id="newline"),
+        pytest.param("esc\x1b[31mred", id="escape"),
+        pytest.param("del\x7f", id="del"),
+    ],
+)
+def test_agent_log_line_refuses_a_message_carrying_a_control_character(message: str) -> None:
+    """A shipped log line is one line of the UTF-8 text ``log_entries.message`` holds.
+
+    PostgreSQL refuses a NUL byte outright, so a line carrying one reached the driver
+    and failed the ``INSERT`` as an unhandled ``500`` (QA-O002-F04-BACKEND-SCHEMA-CHARS).
+    The boundary refuses it instead, at the ``message`` member the body named, and
+    never echoes the refused line in the rule text.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        AgentLogLine.model_validate({"ts": COLLECTED_AT, "message": message})
+
+    assert [(e["type"], e["loc"], e["msg"]) for e in excinfo.value.errors()] == [
+        ("value_error", ("message",), f"Value error, {_MESSAGE_TEXT_RULE}")
+    ]
+
+
+def test_agent_log_line_refuses_a_lone_surrogate_in_its_message() -> None:
+    """A lone surrogate is not UTF-8 text; the refusal names ``message`` all the same.
+
+    Pydantic's own ``str`` check refuses it before the character rule runs, because
+    ``message`` declares a ``max_length`` constraint, so the error type is pydantic's
+    ``string_unicode`` rather than the rule the model raises.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        AgentLogLine.model_validate({"ts": COLLECTED_AT, "message": "a\ud800b"})
+
+    assert [(e["type"], e["loc"]) for e in excinfo.value.errors()] == [
+        ("string_unicode", ("message",))
+    ]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param("GET /healthz 200", id="plain"),
+        pytest.param("  leading and trailing  ", id="spaces"),
+        pytest.param("café — naïve", id="accented-unicode"),
+        pytest.param("deployed 🚀 to web-1", id="astral-emoji"),
+    ],
+)
+def test_agent_log_line_accepts_printable_message_text(message: str) -> None:
+    """The character rule refuses controls only: a space, any script and an emoji pass."""
+    line = AgentLogLine.model_validate({"ts": COLLECTED_AT, "message": message})
+
+    assert line.message == message
 
 
 def test_agent_log_batch_carries_lines_for_one_source() -> None:

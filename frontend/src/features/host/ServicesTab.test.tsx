@@ -54,7 +54,7 @@ import type {
 } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
-import { createFetchStub, renderWithProviders } from '../../test/render';
+import { createFetchStub, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
 import { colors } from '../../theme';
 import { ServicesTab } from './ServicesTab';
@@ -330,6 +330,7 @@ beforeEach(() => {
   // The auth and stream stores are module-scoped singletons, so neither may
   // carry over from an earlier case (AAP 0.14.2).
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
   // AAP 0.14.2: no wall clock. The 30 s poll starts only when a case advances
   // the fake clock, and the answer a case holds open pins the in-flight state.

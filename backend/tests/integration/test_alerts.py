@@ -382,6 +382,141 @@ async def test_list_alert_rules_is_empty_before_any_rule_is_created(
     assert response.json() == []
 
 
+# The two roles that read rules without the entitlement to edit one: both are answered
+# the recipient count in place of the addresses.
+_BELOW_ADMIN_ROLES = ("viewer", "operator")
+
+
+def _headers_for(
+    role: str,
+    *,
+    admin: Mapping[str, str],
+    operator: Mapping[str, str],
+    viewer: Mapping[str, str],
+) -> Mapping[str, str]:
+    """Return the bearer header of ``role`` from the three the fixtures mint."""
+
+    return {"admin": admin, "operator": operator, "viewer": viewer}[role]
+
+
+@pytest.mark.parametrize("role", _BELOW_ADMIN_ROLES)
+async def test_a_caller_below_admin_reads_a_recipient_count_on_both_rule_lists(
+    client: httpx.AsyncClient,
+    role: str,
+    admin_headers: dict[str, str],
+    operator_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    make_host: Any,
+    make_report: Any,
+) -> None:
+    """A viewer and an operator read how many recipients a rule has, never who they are.
+
+    ``channel_config.recipients`` is a distribution list of personal addresses, and the
+    rules table renders only the number of them. Both ``GET /alert-rules`` and the
+    ``rule`` of each ``GET /alerts`` row therefore answer a caller below admin
+    ``{"recipient_count": n}`` with no address anywhere in the body, while an admin reading
+    the same two endpoints receives the stored list the rule editor edits.
+    """
+    host, token = await make_host(name="web-1")
+    rule = await _create_rule(
+        client,
+        admin_headers,
+        name="cpu-high",
+        consecutive_breaches=1,
+        channel_config={"recipients": [_RECIPIENT, _SECOND_RECIPIENT]},
+    )
+    assert rule["channel_config"] == {"recipients": [_RECIPIENT, _SECOND_RECIPIENT]}
+    await _breach(client, make_report, host, token, 1)
+
+    headers = _headers_for(
+        role, admin=admin_headers, operator=operator_headers, viewer=viewer_headers
+    )
+
+    rules = await client.get("/api/v1/alert-rules", headers=headers)
+    assert rules.status_code == 200, rules.text
+    rows = rules.json()
+    assert len(rows) == 1
+    assert set(rows[0]["rule"]) == _RULE_KEYS, rows[0]["rule"]
+    assert rows[0]["rule"]["channel_config"] == {"recipient_count": 2}
+    assert _RECIPIENT not in rules.text and _SECOND_RECIPIENT not in rules.text
+
+    alerts = await client.get("/api/v1/alerts", headers=headers)
+    assert alerts.status_code == 200, alerts.text
+    alert_rows = alerts.json()
+    assert len(alert_rows) == 1
+    assert set(alert_rows[0]["rule"]) == _RULE_KEYS, alert_rows[0]["rule"]
+    assert alert_rows[0]["rule"]["channel_config"] == {"recipient_count": 2}
+    assert _RECIPIENT not in alerts.text and _SECOND_RECIPIENT not in alerts.text
+
+    # The admin reads the same two endpoints and receives the addresses themselves.
+    stored = {"recipients": [_RECIPIENT, _SECOND_RECIPIENT]}
+    admin_rules = await client.get("/api/v1/alert-rules", headers=admin_headers)
+    assert admin_rules.status_code == 200, admin_rules.text
+    assert admin_rules.json()[0]["rule"]["channel_config"] == stored
+    admin_alerts = await client.get("/api/v1/alerts", headers=admin_headers)
+    assert admin_alerts.status_code == 200, admin_alerts.text
+    assert admin_alerts.json()[0]["rule"]["channel_config"] == stored
+
+
+@pytest.mark.parametrize("role", ("viewer", "operator", "admin"))
+async def test_a_rule_without_a_channel_config_answers_null_for_every_role(
+    client: httpx.AsyncClient,
+    role: str,
+    admin_headers: dict[str, str],
+    operator_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+) -> None:
+    """A Slack-only rule has no recipients to withhold, so every role reads ``null``."""
+    await _create_rule(
+        client, admin_headers, name="cpu-slack", channels=["slack"], channel_config=None
+    )
+    headers = _headers_for(
+        role, admin=admin_headers, operator=operator_headers, viewer=viewer_headers
+    )
+
+    response = await client.get("/api/v1/alert-rules", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()[0]["rule"]["channel_config"] is None
+
+
+@pytest.mark.parametrize("role", _BELOW_ADMIN_ROLES)
+async def test_a_host_down_alert_carries_the_system_rules_recipient_count_below_admin(
+    client: httpx.AsyncClient,
+    role: str,
+    db_session: AsyncSession,
+    admin_headers: dict[str, str],
+    operator_headers: dict[str, str],
+    viewer_headers: dict[str, str],
+    make_host: Any,
+) -> None:
+    """The system-owned "Host down" rule is shaped by role on ``GET /alerts`` too.
+
+    Its stored ``channel_config`` addresses the operations mailbox, so a caller below
+    admin reads ``{"recipient_count": 1}`` with no address in the body, and an admin reads
+    the stored list — the same rule the two operator-rule endpoints never list.
+    """
+    host, _token = await make_host(name="web-1")
+    await alerting.host_down(db_session, host, opened_at=_FAR_PAST)
+    await db_session.commit()
+
+    headers = _headers_for(
+        role, admin=admin_headers, operator=operator_headers, viewer=viewer_headers
+    )
+    alerts = await client.get("/api/v1/alerts", headers=headers)
+    assert alerts.status_code == 200, alerts.text
+    rows = alerts.json()
+    assert [row["rule"]["metric"] for row in rows] == ["host.alive"]
+    assert rows[0]["rule"]["channel_config"] == {"recipient_count": 1}
+    for recipient in alerting.HOST_DOWN_RECIPIENTS:
+        assert recipient not in alerts.text
+
+    admin_alerts = await client.get("/api/v1/alerts", headers=admin_headers)
+    assert admin_alerts.status_code == 200, admin_alerts.text
+    assert admin_alerts.json()[0]["rule"]["channel_config"] == {
+        "recipients": list(alerting.HOST_DOWN_RECIPIENTS)
+    }
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -876,7 +1011,9 @@ async def test_rule_writes_require_the_admin_role(
     # Nothing a refused caller sent was written, and the rule still holds its own values.
     assert await _row_count(AlertRule) == 1
     assert await _row_count(AlertRuleOverride) == 0
-    stored = (await client.get("/api/v1/alert-rules", headers=viewer_headers)).json()[0]["rule"]
+    # Read back as an admin: a caller below admin is answered the recipient count, so the
+    # whole stored rule — addresses included — is the admin's answer alone.
+    stored = (await client.get("/api/v1/alert-rules", headers=admin_headers)).json()[0]["rule"]
     assert stored == rule
 
     anonymous = await client.post("/api/v1/alert-rules", json=_rule_body(name="third-rule"))

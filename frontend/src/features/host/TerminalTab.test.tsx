@@ -34,7 +34,7 @@ import type {
 } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
-import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders, seedSessionHint } from '../../test/render';
 import type {
   FakeWebSocket,
   FetchStub,
@@ -275,6 +275,7 @@ function errorEnvelope(code: string, message: string): object {
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
 });
 

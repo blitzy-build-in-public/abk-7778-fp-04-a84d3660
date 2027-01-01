@@ -467,6 +467,44 @@ export function createFetchStub(handlers: FetchStubHandlers): FetchStub {
 }
 
 /* ============================================================================
+ * Session-presence hint
+ * ========================================================================== */
+
+/**
+ * The `localStorage` key of the dashboard's non-secret session-presence hint.
+ *
+ * `frontend/src/hooks/useAuth.ts` owns this key: it writes the hint whenever it
+ * adopts a token and clears it on a refused session, a logout and its test
+ * reset. This harness does not import that module (see the header above), so
+ * the literal is repeated here and the two must be kept in step — a drift shows
+ * up as a bootstrap probe that never fires.
+ */
+export const SESSION_HINT_STORAGE_KEY = 'fleetview.auth.session-hint'
+
+/**
+ * The hint's lifetime: the refresh cookie's 7-day sliding lifetime, as
+ * `useAuth.ts` computes it (`SESSION_HINT_TTL_MS` there).
+ */
+export const SESSION_HINT_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * Seed the session-presence hint, so the browser under test looks like one that
+ * holds a refresh session.
+ *
+ * The hint gates the bootstrap probe: without it `bootstrapAuth()` resolves
+ * anonymous and sends no `POST /api/v1/auth/refresh`, so a test whose stub
+ * answers that probe as a signed-in browser needs the hint present first. Call
+ * it after `resetAuthForTests()`, which clears the hint along with the rest of
+ * the module's state.
+ *
+ * `ttlMs` is relative to now, so a case can seed a hint that is already expired
+ * by passing a negative value.
+ */
+export function seedSessionHint(ttlMs: number = SESSION_HINT_TTL_MS): void {
+  localStorage.setItem(SESSION_HINT_STORAGE_KEY, String(Date.now() + ttlMs))
+}
+
+/* ============================================================================
  * FakeWebSocket
  * ========================================================================== */
 

@@ -29,7 +29,7 @@ from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.schemas.common import ULID, UtcDatetime
+from app.schemas.common import ULID, UtcDatetime, validated_text
 
 __all__ = [
     "SUPPORTED_SCHEMA_VERSIONS",
@@ -537,11 +537,35 @@ class AgentReport(BaseModel):
         return value
 
 
+# Refused log-line message text, as a rule message: fixed text that names the
+# rule and never interpolates the line, which can itself carry a secret-shaped
+# string and reaches both the response body and the log.
+_MESSAGE_TEXT_RULE: Final[str] = (
+    "message must not contain control characters or unpaired surrogates"
+)
+
+
 class AgentLogLine(BaseModel):
     """One shipped log line. ``message`` is capped at the store-side limit.
 
     65 536 characters matches the cap the log store enforces (plan 0.4.8), so a
     line the agent sends is one the store can hold whole.
+
+    A shipped log line is one line of plain text, so ``message`` is also held to
+    the characters a stored line may carry (``app.schemas.common.validated_text``):
+    every C0 control character — a NUL byte above all, which PostgreSQL refuses
+    with ``invalid byte sequence for encoding "UTF8": 0x00`` — DEL, and an
+    unpaired surrogate are refused here as a ``422`` naming ``message``. The NUL
+    byte and the surrogate are the two the store cannot hold, so the
+    ``log_entries`` ``INSERT`` would otherwise fail as a ``500``; the remaining
+    controls — a tab, a newline, an escape sequence, DEL — PostgreSQL would store,
+    and they are refused alongside the two it cannot, because a log line is kept
+    verbatim and rendered back in the dashboard's log view, where a newline or an
+    escape sequence rewrites what the operator reads. The refusal costs the agent
+    the whole batch it travels in, because the agent drops a batch the control
+    plane rejects (``agent/internal/tailer/tailer.go``), so the rule is
+    deliberately limited to the characters a stored log line must never carry: a
+    space, ordinary unicode and emoji stay accepted.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -549,6 +573,12 @@ class AgentLogLine(BaseModel):
     ts: UtcDatetime
     level: str = Field(default="info", max_length=16)
     message: str = Field(max_length=65536)
+
+    @field_validator("message")
+    @classmethod
+    def _check_message_text(cls, value: str) -> str:
+        """Refuse a message carrying a control character or an unpaired surrogate."""
+        return validated_text(value, _MESSAGE_TEXT_RULE)
 
 
 class AgentLogBatch(BaseModel):

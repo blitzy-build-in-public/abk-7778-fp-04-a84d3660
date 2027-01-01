@@ -335,6 +335,22 @@ describe('HostTokensPanel — the token metadata columns', () => {
     expect(screen.queryByText(/not exposed by the API/i)).not.toBeInTheDocument();
   });
 
+  it('reads an auth_failed host\u2019s status as \u2018Auth failed\u2019 and not as the raw token', async () => {
+    installFleet(HOSTS);
+
+    renderTokensPanel();
+    await screen.findByText('sim-host-a');
+
+    // The badge renders its label as its only text — the CSS uppercases it to
+    // `AUTH FAILED` — and that label is its accessible name too, so the
+    // humanised wording is what the operator reads and what assistive
+    // technology announces; the API's enum token reaches neither.
+    const failedRow = rowFor('sim-host-c');
+    expect(within(failedRow).getByText('Auth failed')).toBeInTheDocument();
+    expect(failedRow.textContent ?? '').not.toContain('auth_failed');
+    expect(screen.queryByText(/auth_failed/i)).not.toBeInTheDocument();
+  });
+
   it('offers rotate on every row and enable only while the host stands disabled', async () => {
     installFleet(HOSTS);
 
@@ -775,9 +791,9 @@ describe('HostTokensPanel — the narrow tier', () => {
       'Host',
       'Status',
       'Agent version',
-      'Token last four',
-      'Token created',
-      'Token revoked',
+      'Last four',
+      'Created',
+      'Revoked',
       'Actions',
     ]);
     expect(within(row).getByText('3-J8')).toBeInTheDocument();

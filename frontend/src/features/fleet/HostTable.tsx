@@ -139,11 +139,17 @@ const TREND_COLUMN_WIDTHS = {
  * Styles — theme.ts tokens only (plan 0.6.5)
  * ========================================================================== */
 
-/** Name and labels stack in one cell, `space[1]` apart. */
+/**
+ * The host name and its muted label summary share one row of the cell,
+ * `space[2]` apart: a single line is what keeps every host row the same height
+ * whether or not the host carries labels. Neither span may wrap, so the row can
+ * never become two.
+ */
 const NAME_CELL_STYLE: CSSProperties = {
   display: 'flex',
-  flexDirection: 'column',
-  gap: space[1],
+  flexDirection: 'row',
+  alignItems: 'baseline',
+  gap: space[2],
   minWidth: 0,
 };
 
@@ -154,19 +160,25 @@ const NAME_CELL_STYLE: CSSProperties = {
  * `nowrap` the column's min-content width is the whole name, so typical names
  * fit compactly and a name too long for the screen widens the table into
  * `Table`'s own horizontal scroll region instead of collapsing the column. The
- * label line beneath keeps wrapping, so a long label list cannot do the same.
+ * inline label summary beside it makes the same trade: a name or a label
+ * summary wider than the column widens the table into that same scroll region
+ * instead of wrapping and growing the row.
  */
 const NAME_STYLE: CSSProperties = {
   color: colors.text,
   whiteSpace: 'nowrap',
 };
 
-/** The label line under the name: small and muted so the name leads. */
+/**
+ * The label summary sits on the name's line, on the smallest muted type step so
+ * the name leads. It cannot wrap: a summary wrapped onto a second line would
+ * make a labelled row taller than its unlabelled neighbours.
+ */
 const LABELS_STYLE: CSSProperties = {
   color: colors.textMuted,
   fontSize: fontSizes.xs,
   lineHeight: lineHeight.normal,
-  overflowWrap: 'break-word',
+  whiteSpace: 'nowrap',
 };
 
 /**
@@ -365,12 +377,12 @@ export { useNow };
  * ========================================================================== */
 
 /**
- * The label line under a host's name: up to `MAX_VISIBLE_LABELS` labels as
+ * The label summary beside a host's name: up to `MAX_VISIBLE_LABELS` labels as
  * `key=value`, then `+N more` when the host carries more.
  *
  * Keys are sorted so the two labels a row shows do not change from one refetch
  * to the next. A host with no labels — the field is a record the wire may send
- * empty or omit — has no label line at all.
+ * empty or omit — has no label summary at all.
  */
 function labelSummary(labels: HostLabels | null | undefined): string | null {
   if (labels === null || labels === undefined) {

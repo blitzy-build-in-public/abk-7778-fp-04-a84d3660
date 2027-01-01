@@ -342,6 +342,43 @@ describe('HostTable host name column', () => {
     // their colour: jsdom's CSSOM stores the keyword verbatim.
     expect(name.style.whiteSpace).toBe('nowrap');
   });
+
+  /**
+   * A host that carries labels used to stack the muted summary under the name,
+   * which made its row 59 px tall at 768 px where an unlabelled row is 40 px.
+   * The two share one row of the cell, and the summary cannot wrap, so the row
+   * stays one line tall whatever labels the host carries.
+   */
+  it('lays the name and its label summary out on one line', () => {
+    const { container } = renderWithProviders(
+      <HostTable
+        hosts={[
+          {
+            ...host('a', 0),
+            name: 'qa-empty-host',
+            labels: { env: 'qa', region: 'eu-west' },
+          },
+        ]}
+      />,
+    );
+    const [row] = bodyRows(container);
+    if (row === undefined) {
+      throw new Error('the table rendered no host row');
+    }
+
+    const name = within(row).getByText('qa-empty-host');
+    const labels = within(row).getByText('env=qa region=eu-west');
+    const nameCell = name.parentElement;
+    if (nameCell === null) {
+      throw new Error('the host name rendered outside its cell');
+    }
+
+    // Read as inline declarations, the same way the name and age cases read
+    // theirs: jsdom's CSSOM stores each keyword verbatim.
+    expect(nameCell.style.display).toBe('flex');
+    expect(nameCell.style.flexDirection).toBe('row');
+    expect(labels.style.whiteSpace).toBe('nowrap');
+  });
 });
 
 /**

@@ -51,10 +51,10 @@ import type { ReactElement, ReactNode } from 'react';
 import { Link, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { AuthUser, HostSummary, StreamEnvelope } from '../../api/types';
+import type { AuthUser, HostStatus, HostSummary, StreamEnvelope } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests, useStream } from '../../hooks/useStream';
-import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, WebSocketFakeRegistry } from '../../test/render';
 import { colors, fontWeights, space, spacePx, zIndex } from '../../theme';
 import { AppShell } from './AppShell';
@@ -76,6 +76,7 @@ const ACCESS_TTL_SECONDS = 900;
 /** Host ids in the ULID form `hosts.id` carries. */
 const WEB_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1W';
 const DB_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1X';
+const AUTH_FAILED_ID = '01JQZX9K3M4N5P6Q7R8S9T0V1Y';
 
 /**
  * The signed-in identity. Both halves of the address are assembled at run time
@@ -93,12 +94,12 @@ const ADMIN_USER: AuthUser = { ...OPERATOR, role: 'admin' };
 /** The one-use ticket the stubbed `POST /api/v1/stream/tickets` hands back. */
 const STREAM_TICKET = { ticket: 'stream-ticket-1', expires_at: '2026-05-04T10:16:30Z' };
 
-/** One `HostSummary` row for the stubbed fleet list. */
-function hostSummary(id: string, name: string): HostSummary {
+/** One `HostSummary` row for the stubbed fleet list, healthy unless a case needs otherwise. */
+function hostSummary(id: string, name: string, status: HostStatus = 'up'): HostSummary {
   return {
     id,
     name,
-    status: 'up',
+    status,
     last_report_at: NOW_ISO,
     report_interval_seconds: 30,
     clock_offset_ms: 0,
@@ -412,6 +413,7 @@ function laggedEnvelope(dropped: number): StreamEnvelope {
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
   // `index.html` ships the bare brand; the document survives between cases in
   // one worker, so every case starts from what a fresh page load carries.
@@ -562,6 +564,24 @@ describe('AppShell — the host scope picker', () => {
     expect(screen.queryByRole('searchbox')).toBeNull();
     expect(screen.queryByRole('textbox')).toBeNull();
     expect(within(header()).getAllByRole('combobox')).toHaveLength(1);
+  });
+
+  it('names a host option with the status word the dashboard shows, not the API token', async () => {
+    const authFailed = hostSummary(AUTH_FAILED_ID, 'qa-auth-failed-host', 'auth_failed');
+    mountShell('/', { 'GET /api/v1/hosts': () => ({ body: [authFailed] }) });
+
+    // The suffix is `hostStatusLabel`'s word for the status (plan 0.6.2), so the
+    // picker reads 'Auth failed' where the API spells the internal enum
+    // `auth_failed`.
+    await waitUntil(() => {
+      expect(
+        within(hostSelect()).getByRole('option', { name: 'qa-auth-failed-host (Auth failed)' }),
+      ).toBeInTheDocument();
+    });
+    const optionTexts = within(hostSelect())
+      .getAllByRole('option')
+      .map((option) => option.textContent ?? '');
+    expect(optionTexts.some((text) => text.includes('auth_failed'))).toBe(false);
   });
 });
 

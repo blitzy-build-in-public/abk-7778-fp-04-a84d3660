@@ -48,7 +48,7 @@ import type {
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { useSharedMetricRange } from '../../hooks/useMetricRange';
 import { resetStreamForTests } from '../../hooks/useStream';
-import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders, seedSessionHint } from '../../test/render';
 import type {
   FetchStub,
   FetchStubHandlers,
@@ -298,6 +298,7 @@ function selectedTabLabels(tablist: HTMLElement): (string | null)[] {
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
 });
 

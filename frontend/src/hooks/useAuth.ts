@@ -13,6 +13,19 @@
  * the exported state (plan 0.4.5, 0.4.7). `api/client.ts` borrows it through
  * the bridge installed below, and the refresh credential is an HttpOnly cookie
  * this module never reads.
+ *
+ * The one item this module does store is the non-secret session-presence hint
+ * in `localStorage` (`SESSION_HINT_STORAGE_KEY`): a locally computed expiry
+ * instant, and no token, secret, session id, user id or server-supplied value
+ * of any kind. It exists for one reason. The refresh credential is HttpOnly, so
+ * no script can see whether the browser still holds one, and the only question
+ * that answers it — `POST /auth/refresh` — is answered `401` when it does not.
+ * Chrome records every non-2xx response as a console error line that JavaScript
+ * cannot suppress, so a signed-out page load would log one on every load before
+ * the sign-in screen appears. The hint therefore gates that probe, and only that
+ * probe: nothing else in the module reads it. A hint that is absent, unparsable
+ * or past its expiry means "nothing to restore", and every refusal clears it so
+ * the next load stays quiet too.
  */
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 
@@ -55,6 +68,33 @@ const REFRESH_AT_FRACTION = 0.8;
 
 /** Floor on the refresh delay, so a very short token lifetime cannot spin. */
 const MIN_REFRESH_DELAY_MS = 5_000;
+
+/**
+ * The `localStorage` key of the non-secret session-presence hint: the one item
+ * this module stores anywhere (see the module header). Its value is an absolute
+ * ms epoch after which the browser is assumed to hold no refresh session, so a
+ * signed-out page load issues no probe whose `401` Chrome logs as a console
+ * error.
+ */
+const SESSION_HINT_STORAGE_KEY = 'fleetview.auth.session-hint';
+
+/**
+ * How long a hint stays valid: the refresh cookie's documented 7-day sliding
+ * lifetime — `REFRESH_TTL = timedelta(days=7)` in `backend/app/security/jwt.py`,
+ * `docs/api.md`'s 7-day TTL for `fleetview_refresh`.
+ *
+ * The two stay in step because the same events re-arm both: the backend sets
+ * `max_age=int(REFRESH_TTL.total_seconds())` on every login and on every
+ * rotation (`_set_refresh_cookie` in `backend/app/api/routes_auth.py`), and
+ * `applyToken` re-arms this hint on every answer that carried one of those
+ * tokens. So a hint can only fall behind the cookie if the client clock jumps
+ * forward, which is the same clock the timed refresh already trusts, and a
+ * refusal clears the hint at once. The hazard to keep in mind is an
+ * under-estimate: expiring the hint before the cookie would skip the restore
+ * probe for a live session, so this value must never be shortened below the
+ * cookie's lifetime.
+ */
+const SESSION_HINT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Shown when a live session ends without the operator ending it. */
 const SESSION_EXPIRED_MESSAGE = 'Your session has expired. Sign in again.';
@@ -229,6 +269,94 @@ function canAct(required: Role): boolean {
 }
 
 /**
+ * Whether a `localStorage` call threw during this page load: a browser that
+ * blocks site data throws on the property access itself, and an exhausted quota
+ * throws on the write. `armSessionHint` and `clearSessionHint` raise it, and
+ * `sessionHintPresent` reads it as "hint present".
+ *
+ * The distinction matters because a hint's absence has two possible causes: the
+ * browser never signed in, or it could not record the hint. Only the first
+ * justifies skipping the probe, so a store that has already refused a call is
+ * treated as one that cannot hold evidence either way and the load falls back to
+ * the probing this module did before the hint existed. Module state does not
+ * survive a reload, so a browser that refuses writes while allowing reads still
+ * looks hint-less after one; nothing can be persisted in a store that refuses
+ * writes, and a browser that blocks site data refuses both.
+ */
+let sessionHintStoreUnusable = false;
+
+/**
+ * Whether the browser may still hold a refresh session, according to the hint
+ * `armSessionHint` writes. Read by `runBootstrap` alone, before it decides to
+ * probe.
+ *
+ * A hint that is absent, unparsable or already in the past means there is
+ * nothing to restore, so the probe is skipped and the load resolves anonymous
+ * without a request. Storage this browser refuses to open is the reverse case:
+ * a hint cannot be trusted to say "no session" there, and answering "no
+ * session" would silently strand a live one, so an unreadable store is treated
+ * as "hint present" and the page falls back to probing.
+ */
+function sessionHintPresent(): boolean {
+  if (sessionHintStoreUnusable) {
+    return true;
+  }
+  try {
+    const raw = localStorage.getItem(SESSION_HINT_STORAGE_KEY);
+    if (raw === null) {
+      return false;
+    }
+    const expiresAt = Number(raw);
+    // `Number('')` and `Number('garbage')` are `0` and `NaN`, neither of which
+    // is a future instant, so a corrupted value reads as "no hint".
+    return Number.isFinite(expiresAt) && expiresAt > Date.now();
+  } catch {
+    // No readable storage: fall back to probing rather than refuse a restore.
+    return true;
+  }
+}
+
+/**
+ * Write the hint: the instant this browser stops believing a session can be
+ * restored, computed here on the client. No token, secret, session id, user id
+ * or server-supplied expiry goes into the value.
+ *
+ * Called from `applyToken`, which is every token adoption — login, bootstrap,
+ * the timed refresh and the API client's own transparent refresh — and so the
+ * same set of answers on which the backend re-issues the refresh cookie with a
+ * fresh 7-day `Max-Age`. A store that refuses the write leaves this page load
+ * probing, which is the pre-hint behaviour and never hides a session.
+ */
+function armSessionHint(): void {
+  const expiresAt = Date.now() + SESSION_HINT_TTL_MS;
+  try {
+    localStorage.setItem(SESSION_HINT_STORAGE_KEY, String(expiresAt));
+  } catch {
+    // Storage is full, blocked or unavailable: the browser probes instead of
+    // trusting a hint it cannot keep.
+    sessionHintStoreUnusable = true;
+  }
+}
+
+/**
+ * Drop the hint, so the next page load issues no probe. Called only where the
+ * session is *known* dead — a refusal (`401`/`403`), a logout, or the test
+ * reset. A genuine fault (a network failure or a `5xx`) deliberately keeps it:
+ * such a failure says nothing about the refresh cookie, and clearing the hint
+ * would drop the banner on the next reload and strand a live session's restore
+ * path.
+ */
+function clearSessionHint(): void {
+  try {
+    localStorage.removeItem(SESSION_HINT_STORAGE_KEY);
+  } catch {
+    // Nothing to clear in a store that cannot be opened, and a store that has
+    // just refused a call is treated as "hint present" from here on.
+    sessionHintStoreUnusable = true;
+  }
+}
+
+/**
  * Adopt a token this module just received — from login, from bootstrap, from
  * the timer, or from the API client's own transparent refresh — and arm the
  * timer that replaces it.
@@ -237,6 +365,10 @@ function applyToken(response: LoginResponse): void {
   accessToken = response.access_token;
   const expiresAt = Date.now() + response.expires_in * 1000;
   sessionEpoch += 1;
+  // Every token adoption is also a moment the backend re-armed the refresh
+  // cookie, so the presence hint is re-armed here with it and never drifts
+  // behind a session that is still alive.
+  armSessionHint();
   // The client keeps the token from its own transparent refresh in an override
   // that outranks `getAccessToken()`. Reinstalling the bridge drops it, so the
   // token a request carries is always the one this module holds.
@@ -273,6 +405,9 @@ function forgetToken(): void {
 function onUnauthorized(): void {
   const wasAuthenticated = state.status === 'authenticated';
   forgetToken();
+  // The client's own refresh was refused too, so the session is over: drop the
+  // presence hint with it and the next page load probes nothing.
+  clearSessionHint();
   setState({
     status: 'anonymous',
     user: null,
@@ -313,6 +448,16 @@ installBridge();
 
 /** Resolve the session once: refresh with the cookie, then read who it is. */
 async function runBootstrap(): Promise<void> {
+  // The probe is the whole cost of a signed-out page load: the API answers it
+  // `401`, and Chrome logs every non-2xx response as a console error line no
+  // script can suppress. With no hint there is no session the browser could
+  // restore, so the load resolves anonymous without a request at all — the
+  // state the refusal path would have produced, and the only place the hint
+  // gates anything.
+  if (!sessionHintPresent()) {
+    setState({ status: 'anonymous', user: null, expiresAt: null, lastError: null });
+    return;
+  }
   let epoch = sessionEpoch;
   // A page load begins with a token this module has not seen; reinstalling the
   // bridge keeps any override from a previous session off the request.
@@ -339,13 +484,19 @@ async function runBootstrap(): Promise<void> {
       return;
     }
     forgetToken();
+    // A refused credential here is the normal cold start — the hint outlived
+    // the refresh cookie — so it is neither an error nor something to retry,
+    // and the hint goes with it: the session is known dead, so the next load
+    // makes no probe. A genuine fault (network, 5xx) says nothing about the
+    // cookie and keeps the hint, so the banner below still shows on reload and
+    // a session that is merely unreachable keeps its restore path.
+    if (isSessionRefusal(error)) {
+      clearSessionHint();
+    }
     setState({
       status: 'anonymous',
       user: null,
       expiresAt: null,
-      // A refused credential here is the normal cold start — no session cookie
-      // yet — so it is neither an error nor something to retry. Only a genuine
-      // fault (network, 5xx) is worth a banner.
       lastError: isSessionRefusal(error) ? null : errorMessage(error),
     });
   }
@@ -355,7 +506,8 @@ async function runBootstrap(): Promise<void> {
  * Resolve the session for this page load. Idempotent: every concurrent and
  * repeated caller shares one promise, so React StrictMode's double-invoked
  * effect, `App.tsx`'s own call and a route guard mounting later produce exactly
- * one `POST /auth/refresh`.
+ * one `POST /auth/refresh` — or none at all, when the browser holds no
+ * session-presence hint and so has no session to restore.
  */
 export function bootstrapAuth(): Promise<void> {
   if (state.status === 'authenticated') {
@@ -416,6 +568,9 @@ async function runRefresh(): Promise<void> {
       return;
     }
     forgetToken();
+    // The timed refresh was refused, so the refresh cookie is gone: clear the
+    // presence hint too, or the next page load would spend a 401 on it.
+    clearSessionHint();
     setState({
       status: 'anonymous',
       user: null,
@@ -496,8 +651,11 @@ export async function refreshSessionUser(): Promise<void> {
     }
     // The account behind the session was refused — a deactivated one answers
     // `403` — so the session is over and the server's own reason is what the
-    // sign-in screen shows.
+    // sign-in screen shows. The presence hint goes with it: the account will
+    // not answer a refresh cookie until an operator re-enables it, so a reload
+    // has nothing to restore.
     forgetToken();
+    clearSessionHint();
     setState({
       status: 'anonymous',
       user: null,
@@ -526,6 +684,11 @@ async function login(email: string, password: string): Promise<AuthUser> {
     return user;
   } catch (error) {
     forgetToken();
+    // The presence hint is deliberately left alone here. A failed sign-in — a
+    // wrong password, a rate limit, or a control plane that never answered —
+    // says nothing about any refresh cookie the browser still holds, and
+    // clearing the hint would drop this banner on the next reload and hide a
+    // live session's restore path behind a quiet anonymous load.
     setState({
       status: 'anonymous',
       user: null,
@@ -556,14 +719,18 @@ async function logout(): Promise<void> {
     // closes the user's WebSockets server-side, and `useStream` stops its own
     // socket when it sees the status change (plan 0.4.5).
     forgetToken();
+    // The session is over whatever the server answered: the hint goes too, so
+    // the next page load after signing out issues no probe.
+    clearSessionHint();
     setState({ status: 'anonymous', user: null, expiresAt: null, lastError: null });
   }
 }
 
 /**
  * Put the module back to its initial state for a test. The token, the timer,
- * the memoised promises and the client's override are all cleared, so nothing
- * one test did can reach the next (plan 0.14.2).
+ * the memoised promises, the client's override and the stored session-presence
+ * hint are all cleared, so nothing one test did can reach the next
+ * (plan 0.14.2). A case that drives the bootstrap probe seeds the hint itself.
  */
 export function resetAuthForTests(): void {
   accessToken = null;
@@ -571,6 +738,8 @@ export function resetAuthForTests(): void {
   bootstrapPromise = null;
   refreshPromise = null;
   sessionEpoch += 1;
+  clearSessionHint();
+  sessionHintStoreUnusable = false;
   // The bridge stays installed — it holds only closures over this module's
   // state — and reinstalling it clears any refreshed-token override the client
   // still had from the test that just ended.

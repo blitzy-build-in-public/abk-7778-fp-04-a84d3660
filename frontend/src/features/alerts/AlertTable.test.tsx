@@ -25,8 +25,11 @@
  *   History view's actionless queue becomes the single Alert column.
  * - **The Window filter names the window the query runs under**: `All time`
  *   while the filters carry no `from`/`to` — what `GET /api/v1/alerts` lists
- *   every retained instance for — the range whose span the filters' window
- *   equals when one is applied, and choosing `All time` drops both bounds.
+ *   every retained instance for — the range a relative look-back names or an
+ *   absolute window's span equals, and choosing a range writes the relative
+ *   look-back as `from` with no `to` bound, so the server anchors the upper
+ *   bound at each request (finding RF-24); choosing `All time` drops both
+ *   bounds.
  * - **The empty sentence is the caller's when it passes one** (F42 support).
  *
  * Determinism (AAP 0.14.2): the clock is a fixed `now` prop, the observer is a
@@ -47,6 +50,7 @@ import type {
 } from '../../api/types';
 import type { StatusTone } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
+import type { TimeRange } from '../../hooks/useMetricRange';
 import { renderWithProviders } from '../../test/render';
 import { radii } from '../../theme';
 import { AlertTable, alertStateTone, alertThresholdText, formatAlertAge } from './AlertTable';
@@ -587,6 +591,25 @@ function windowSelect(): HTMLSelectElement {
   return screen.getByLabelText<HTMLSelectElement>('Window');
 }
 
+/**
+ * The five presets and the relative look-back each asks `GET /api/v1/alerts`
+ * for, spelled out here rather than derived from the hook so a case pins the
+ * wire form the API reads (plan 0.7.3) and the label the operator sees.
+ */
+interface WindowLookback {
+  readonly range: TimeRange;
+  readonly lookback: string;
+  readonly label: string;
+}
+
+const WINDOW_LOOKBACKS: readonly WindowLookback[] = [
+  { range: '1h', lookback: '-1h', label: 'Last hour' },
+  { range: '6h', lookback: '-6h', label: 'Last 6 hours' },
+  { range: '24h', lookback: '-24h', label: 'Last 24 hours' },
+  { range: '7d', lookback: '-7d', label: 'Last 7 days' },
+  { range: '30d', lookback: '-30d', label: 'Last 30 days' },
+];
+
 describe('AlertTable: the WINDOW filter', () => {
   it('reads All time while the filters carry no window', () => {
     renderTable({ filters: {} });
@@ -609,20 +632,54 @@ describe('AlertTable: the WINDOW filter', () => {
     expect(windowSelect()).toHaveValue('6h');
   });
 
-  it('asks for a window spanning the range chosen', () => {
-    const onFiltersChange = vi.fn<(next: AlertFilters) => void>();
-    renderTable({ filters: {}, onFiltersChange });
+  it.each(WINDOW_LOOKBACKS)(
+    'reads back $range from the relative look-back $lookback with no upper bound',
+    ({ range, lookback, label }) => {
+      renderTable({ filters: { from: lookback } });
 
-    fireEvent.change(windowSelect(), { target: { value: '24h' } });
+      expect(windowSelect()).toHaveDisplayValue(label);
+      expect(windowSelect()).toHaveValue(range);
+    },
+  );
 
-    expect(onFiltersChange).toHaveBeenCalledTimes(1);
-    const next = onFiltersChange.mock.calls[0]?.[0];
-    if (next === undefined) {
-      throw new Error('The window control reported no filters');
-    }
-    expect(Date.parse(next.to ?? '') - Date.parse(next.from ?? '')).toBe(24 * MS_PER_HOUR);
-    expect(next.to).toBe(new Date(NOW).toISOString());
+  it('reads All time for a look-back no preset names', () => {
+    // An `m`-unit look-back is a window the API accepts but no preset offers, so
+    // the control has no range to show for it.
+    renderTable({ filters: { from: '-90m' } });
+
+    expect(windowSelect()).toHaveDisplayValue('All time');
+    expect(windowSelect()).toHaveValue('all');
   });
+
+  it.each(WINDOW_LOOKBACKS)(
+    'asks for the $lookback look-back with no upper bound once $range is chosen, keeping the other filters',
+    ({ range, lookback }) => {
+      const onFiltersChange = vi.fn<(next: AlertFilters) => void>();
+      renderTable({
+        // An absolute window no preset names, so every choice is a change and
+        // the case also pins that its upper bound cannot linger in `to`.
+        filters: {
+          state: 'firing',
+          host_id: HOST.id,
+          from: new Date(NOW - 3 * MS_PER_HOUR).toISOString(),
+          to: new Date(NOW - MS_PER_HOUR).toISOString(),
+        },
+        onFiltersChange,
+      });
+
+      fireEvent.change(windowSelect(), { target: { value: range } });
+
+      expect(onFiltersChange).toHaveBeenCalledTimes(1);
+      // The look-back alone: the server anchors the upper bound at the instant
+      // each request arrives, so the poll and every push refetch read the
+      // freshest window instead of one frozen at this click (plan 0.4.5, N5).
+      expect(onFiltersChange).toHaveBeenCalledWith({
+        state: 'firing',
+        host_id: HOST.id,
+        from: lookback,
+      });
+    },
+  );
 
   it('drops both bounds when All time is chosen, keeping the other filters', () => {
     const onFiltersChange = vi.fn<(next: AlertFilters) => void>();

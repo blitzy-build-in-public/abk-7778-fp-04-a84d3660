@@ -46,7 +46,7 @@ import type {
   HostSummary,
 } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
-import { createFetchStub, renderWithProviders } from '../../test/render';
+import { createFetchStub, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, StubHandler, StubResponse } from '../../test/render';
 import { ContainerList } from './ContainerList';
 
@@ -290,6 +290,7 @@ function ancestorsBetween(element: HTMLElement, root: HTMLElement): HTMLElement[
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
 });
 
 afterEach(() => {

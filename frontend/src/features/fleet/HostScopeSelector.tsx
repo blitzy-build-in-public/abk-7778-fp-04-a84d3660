@@ -43,6 +43,7 @@ import type { ChangeEvent, CSSProperties, ReactElement } from 'react';
 
 import { useHosts } from '../../api/queries';
 import type { HostSummary } from '../../api/types';
+import { hostStatusLabel } from '../../components/ui/Badge';
 import { Field, Select, TextInput } from '../../components/ui/Field';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 
@@ -183,12 +184,15 @@ interface ScopeOption {
 
 /**
  * Whether every host in the list can carry the `name (status)` suffix without
- * two options reading the same. Host names are unique `[a-z0-9-]` strings
- * (plan 0.7.2), so this only fails on a list that violates that; the options
- * then fall back to bare names rather than showing two identical texts.
+ * two options reading the same. The status word is the one
+ * `components/ui/Badge` gives a host status — never the API's own token — so the
+ * option reads as the same status every other surface shows (plan 0.6.2, 0.7.5).
+ * Host names are unique `[a-z0-9-]` strings (plan 0.7.2), so this only fails on a
+ * list that violates that; the options then fall back to bare names rather than
+ * showing two identical texts.
  */
 function statusLabelsDistinct(hosts: readonly HostSummary[]): boolean {
-  const labels = new Set(hosts.map((host) => `${host.name} (${host.status})`));
+  const labels = new Set(hosts.map((host) => `${host.name} (${hostStatusLabel(host.status)})`));
   return labels.size === hosts.length;
 }
 
@@ -229,7 +233,7 @@ function buildHostOptions(
     }
     options.push({
       value: host.id,
-      label: appendStatus ? `${host.name} (${host.status})` : host.name,
+      label: appendStatus ? `${host.name} (${hostStatusLabel(host.status)})` : host.name,
     });
   }
 

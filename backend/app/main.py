@@ -15,11 +15,12 @@ The pieces
   reports, audit, system and agent. Each keeps its own prefix and role dependencies,
   so the role gate stays in ``app.api.deps`` and never in a handler, and a new surface
   is added by adding its module.
-* **One error contract.** Four handlers render every failure as
+* **One error contract.** Five handlers render every failure as
   ``{"error": {"code", "message", "details"}}``: :class:`app.schemas.common.AppError`,
-  FastAPI's request validation, Starlette's own HTTP errors (an unknown path, a wrong
-  method) and an unhandled exception. The ``AppError`` handler is also what puts a
-  429's ``Retry-After`` header on the wire (plan 0.7.3).
+  FastAPI's request validation, a driver ``DataError`` on a value PostgreSQL cannot
+  encode, Starlette's own HTTP errors (an unknown path, a wrong method) and an unhandled
+  exception. The ``AppError`` handler is also what puts a 429's ``Retry-After`` header on
+  the wire (plan 0.7.3).
 * **Lifespan.** Settings, the root log handler and log redaction, the PostgreSQL
   probe, the InfluxDB bootstrap, the notification workers, the uptime repair and the
   job scheduler start in dependency order, and stop in reverse inside the 10-second
@@ -35,11 +36,12 @@ The pieces
   ``app.settings.install_log_redaction`` attaches no handler on purpose and uvicorn
   configures only its own loggers, so the entry point owns it; importing this module
   still configures no logging.
-* **Middleware.** Pure-ASGI middleware for the request id and access log, the
-  dashboard's security headers (plan 0.14.2), CORS from the configured origins and gzip
-  compression of the responses above :data:`GZIP_MINIMUM_SIZE` bytes. Pure ASGI rather
-  than ``BaseHTTPMiddleware`` because the latter buffers a streaming response and cannot
-  be trusted around the WebSocket routes; compression is Starlette's own
+* **Middleware.** Pure-ASGI middleware for the request id and access log, the security
+  headers every response carries and the ``Cache-Control: no-store`` the API's JSON
+  answers add (plan 0.14.2), CORS from the configured origins and gzip compression of the
+  responses above :data:`GZIP_MINIMUM_SIZE` bytes. Pure ASGI rather than
+  ``BaseHTTPMiddleware`` because the latter buffers a streaming response and cannot be
+  trusted around the WebSocket routes; compression is Starlette's own
   :class:`GZipMiddleware`, which streams a body chunk by chunk, leaves a response that
   already carries a ``Content-Encoding`` alone and passes the WebSocket routes through.
 * **``GET /healthz``.** Unauthenticated readiness reporting database, storage, agent
@@ -48,6 +50,11 @@ The pieces
   0.10.1). Because nothing signs in to read it, it carries the workers component's ``ok``
   and ``detail`` alone and sends ``jobs: []``: the per-job list, with each job's error
   text, is published by the authenticated ``GET /api/v1/system/health``.
+* **The API reference.** ``GET /api/openapi.json`` is the one schema surface the
+  application publishes, gated by the admin dependency; FastAPI's own documentation routes
+  are off, so no Swagger page is served and nothing loads third-party script, and
+  ``/api/docs`` answers the 404 ``not_found`` envelope through the SPA catch-all
+  (``docs/api.md`` is the published reference).
 * **The SPA.** The built dashboard is served from the first of
   :func:`app.services.health.bundle_candidates` that holds one —
   :data:`app.services.health.STATIC_DIR`, the runtime image's ``/app/static``, with a
@@ -80,7 +87,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.routing import APIRoute
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.exc import NoInspectionAvailable
+from sqlalchemy.exc import DataError, NoInspectionAvailable
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.cors import CORSMiddleware
@@ -90,6 +97,7 @@ from starlette.types import ASGIApp, ExceptionHandler, Message, Receive, Scope, 
 
 from app import api as api_package
 from app.agent_hub import registry as hub_registry
+from app.api.deps import AdminDep
 from app.db import session as db_session
 from app.influx import client as influx_client
 from app.schemas.common import AppError, ErrorCode, ErrorDetail, ErrorEnvelope, new_ulid
@@ -115,10 +123,10 @@ APP_VERSION: Final[str] = "1.0.0"
 #: The versioned prefix every dashboard route is mounted under (plan 0.7.3).
 API_PREFIX: Final[str] = "/api/v1"
 
-#: The interactive docs sit under the same prefix so nothing unversioned shadows a
-#: client-side route of the SPA. ReDoc and the OAuth2 redirect page are switched off in
-#: :func:`create_app`: neither is part of the published surface (``docs/api.md``).
-DOCS_URL: Final[str] = "/api/docs"
+#: The path the OpenAPI document is published at, under the same prefix so nothing
+#: unversioned shadows a client-side route of the SPA. :func:`_mount_api_reference`
+#: serves it to an admin caller; FastAPI's own schema and docs routes are switched off
+#: in :func:`create_app`.
 OPENAPI_URL: Final[str] = "/api/openapi.json"
 
 #: The container readiness probe: unauthenticated, outside ``/api/v1``.
@@ -166,10 +174,12 @@ SHUTDOWN_BUDGET_SECONDS: Final[float] = 10.0
 #: costs this much and the rest still run.
 SHUTDOWN_STEP_SECONDS: Final[float] = 2.0
 
-#: Fixed messages for the two failures whose text must not reach a client: an exception
-#: message can name a DSN or a webhook URL, and a stack frame can name the code.
+#: Fixed messages for the failures whose text must not reach a client: an exception
+#: message can name a DSN or a webhook URL, a stack frame can name the code, and a
+#: driver's message carries the rejected parameter value.
 INTERNAL_ERROR_MESSAGE: Final[str] = "an unexpected error occurred"
 VALIDATION_ERROR_MESSAGE: Final[str] = "the request failed validation"
+UNSTORABLE_VALUE_MESSAGE: Final[str] = "the submitted value cannot be stored"
 
 #: The response header carrying the request id, and the status recorded when the
 #: application raised before it could send a response.
@@ -199,6 +209,21 @@ SECURITY_HEADERS: Final[tuple[tuple[str, str], ...]] = (
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
     ("X-Frame-Options", "DENY"),
+)
+
+#: The cache policy every JSON answer under ``/api`` carries: authenticated payloads hold
+#: host inventory, log lines, addresses and token last-four, so no browser or
+#: intermediary may store them. The SPA bundle keeps the policy its route chose —
+#: :data:`DOCUMENT_CACHE_CONTROL` for the document, :data:`IMMUTABLE_CACHE_CONTROL` for the
+#: hashed assets — because these headers replace only what they name.
+API_CACHE_CONTROL: Final[str] = "no-store"
+
+#: What :class:`SecurityHeadersMiddleware` adds to a response under ``/api`` or to
+#: ``/healthz``: the four security headers every response carries plus the API's
+#: ``Cache-Control``.
+API_SECURITY_HEADERS: Final[tuple[tuple[str, str], ...]] = (
+    *SECURITY_HEADERS,
+    ("Cache-Control", API_CACHE_CONTROL),
 )
 
 #: The prefix pydantic reports in an error's ``loc`` for each part of a request.
@@ -503,6 +528,31 @@ async def handle_validation_error(_request: Request, exc: RequestValidationError
     )
 
 
+async def handle_data_error(request: Request, exc: DataError) -> JSONResponse:
+    """Answer 422 when a submitted text value is one the store cannot encode.
+
+    PostgreSQL refuses text it cannot encode — a NUL byte or a lone surrogate is what a
+    request can produce — and the driver raises :class:`sqlalchemy.exc.DataError` from
+    the write. That is a property of the value the caller sent, not a defect in this
+    process, so it answers the same 422 ``validation_error`` the request schemas answer
+    instead of the 500 the catch-all would give it (plan 0.7.3, 0.14.1: a refused input
+    is a 4xx, never a 5xx with SQL in it).
+
+    Neither the driver's message nor its parameters reach the body or the log: ``str(exc)``
+    renders the statement with the rejected value (``[parameters: ('a\\x00b',)]``), so
+    the WARNING line carries the method, the path and the exception class names alone,
+    and the body carries the fixed sentence with empty ``details``.
+    """
+    logger.warning(
+        "Unstorable value answering %s %s: %s: %s",
+        request.method,
+        request.url.path,
+        type(exc).__name__,
+        type(exc.orig).__name__,
+    )
+    return _envelope_response(422, ErrorCode.validation_error, UNSTORABLE_VALUE_MESSAGE)
+
+
 async def handle_http_exception(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
     """Render Starlette's own HTTP errors in the uniform envelope.
 
@@ -540,10 +590,10 @@ async def handle_unhandled_exception(request: Request, exc: Exception) -> JSONRe
 
 
 def _install_exception_handlers(app: FastAPI) -> None:
-    """Register the four handlers that own the application's error contract.
+    """Register the five handlers that own the application's error contract.
 
     Starlette types a handler as taking ``Exception``, which a handler declared for
-    one subclass does not satisfy under contravariance, so the three specific ones are
+    one subclass does not satisfy under contravariance, so the four specific ones are
     cast at the registration site; each is only ever invoked for the class it is
     registered under, because Starlette looks handlers up by the exception's MRO.
     """
@@ -551,6 +601,7 @@ def _install_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(
         RequestValidationError, cast(ExceptionHandler, handle_validation_error)
     )
+    app.add_exception_handler(DataError, cast(ExceptionHandler, handle_data_error))
     app.add_exception_handler(StarletteHTTPException, cast(ExceptionHandler, handle_http_exception))
     app.add_exception_handler(Exception, handle_unhandled_exception)
 
@@ -574,28 +625,44 @@ def _with_headers(message: Message, headers: Iterable[tuple[str, str]]) -> Messa
 
 
 def _is_api_path(path: str) -> bool:
-    """Whether ``path`` answers JSON under the API's own contract rather than as a document."""
+    """Whether ``path`` answers JSON under the API's own contract rather than as a document.
+
+    It is what the SPA catch-all refuses to shadow, and it selects the API's header set —
+    the four security headers plus ``Cache-Control: no-store`` — over the document's own.
+    """
     return path == "/api" or path.startswith("/api/") or path == HEALTHZ_PATH
 
 
 class SecurityHeadersMiddleware:
-    """Add the dashboard's security headers to every non-API response (plan 0.14.2).
+    """Add the hardening headers to every HTTP response and ``no-store`` to the API's.
 
-    The SPA document, its assets and every other non-API answer carry them; the
-    ``/api/*`` and ``/healthz`` JSON responses do not, because nothing loads them as a
-    document and the policy would constrain the interactive docs for no gain. The
-    middleware is pure ASGI: it never buffers a body and it passes every non-HTTP
-    scope — the WebSocket routes — through untouched.
+    Every response carries the four :data:`SECURITY_HEADERS` — the SPA document and its
+    assets, and the ``/api/*`` and ``/healthz`` JSON answers alike: a JSON body a browser
+    tab fetched is still sniffed, framed and referred from, so the baseline does not stop
+    at the document. Plan 0.14.2 names the first three for the dashboard;
+    ``X-Frame-Options: DENY`` sits beside them as the frame refusal an engine that
+    predates ``frame-ancestors`` still reads. The JSON answers under ``/api`` and
+    ``/healthz`` additionally carry ``Cache-Control: no-store``
+    (:data:`API_SECURITY_HEADERS`), because authenticated JSON carries host inventory,
+    log lines, addresses and token last-four that no browser or intermediary may store.
+    The SPA bundle keeps the cache policy its route chose — ``no-cache`` on the document,
+    ``immutable`` on the hashed assets — because a header the set does not name is left
+    untouched. A header already present under the same name is replaced, never
+    duplicated. The middleware is pure ASGI: it never buffers a body and it passes every
+    non-HTTP scope — the WebSocket routes — through untouched.
     """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or _is_api_path(str(scope.get("path", ""))):
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        await self.app(scope, receive, _header_adding_send(send, SECURITY_HEADERS))
+        headers = (
+            API_SECURITY_HEADERS if _is_api_path(str(scope.get("path", ""))) else SECURITY_HEADERS
+        )
+        await self.app(scope, receive, _header_adding_send(send, headers))
 
 
 def _header_adding_send(send: Send, headers: tuple[tuple[str, str], ...]) -> Send:
@@ -797,6 +864,37 @@ class RequestLogMiddleware:
                 _CURRENT_REQUEST_ID.reset(token)
 
 
+# ------------------------------------------------------------------------ API reference
+
+
+def _mount_api_reference(app: FastAPI) -> None:
+    """Add the admin-only ``GET /api/openapi.json`` schema endpoint.
+
+    FastAPI's own documentation routes are switched off in :func:`create_app` for two
+    reasons. Neither carried authentication: the schema and the Swagger page answered any
+    anonymous caller, and the schema is the complete map of the API — every route, model,
+    enum and the agent ingest contract — in a console that holds a shell on every managed
+    host. And the built-in Swagger page loads ``swagger-ui-bundle`` and ``swagger-ui.css``
+    from a public CDN with no integrity metadata, which puts third-party script in front
+    of an authenticated session. No vendored Swagger assets and no dependency are added
+    to replace it: ``docs/api.md`` is the published reference, and the schema itself is
+    published here to the admin role through :data:`app.api.deps.AdminDep` like every
+    other administrative endpoint — 401 without a bearer token and 403 for the operator
+    and viewer roles (plan 0.7.3, 0.14.2).
+
+    ``/api/docs`` and every other path under ``/api`` that no route claims reach the SPA
+    catch-all instead, which answers the 404 ``not_found`` envelope rather than the
+    dashboard document. The route is kept out of the document it serves
+    (``include_in_schema=False``) because that document describes the data surface, and
+    the document is built from the routes FastAPI has mounted, so a route added later
+    appears in it without changing this function.
+    """
+
+    @app.get(OPENAPI_URL, include_in_schema=False, response_model=None)
+    async def openapi_document(_user: AdminDep) -> JSONResponse:
+        return JSONResponse(app.openapi())
+
+
 # ---------------------------------------------------------------- SPA and static files
 
 
@@ -859,9 +957,9 @@ class _SpaRoute(APIRoute):
 def _mount_spa(app: FastAPI) -> None:
     """Add the catch-all ``GET`` and ``HEAD`` route that serves the built dashboard.
 
-    Registered last — after the API routers, ``/healthz`` and FastAPI's own docs
-    routes — so it cannot shadow any of them, because Starlette matches routes in
-    registration order. The route is an :class:`_SpaRoute`, which declines a ``HEAD``
+    Registered last — after the API routers, ``/healthz`` and the API reference route —
+    so it cannot shadow any of them, because Starlette matches routes in registration
+    order. The route is an :class:`_SpaRoute`, which declines a ``HEAD``
     under the API namespace so those paths keep the answers the API's own routes give
     them; a path under ``/api`` or ``/healthz`` that reaches this handler matched no
     route and raises ``not_found``, so an unknown API path answers the JSON envelope
@@ -1182,11 +1280,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     safe to call while this module is imported. ``settings`` exists for tests: the
     process passes none and the lifespan resolves the configuration from the environment.
     """
+    # FastAPI's own schema and documentation routes are off: neither was authenticated and
+    # the Swagger page loaded third-party script from a CDN. :func:`_mount_api_reference`
+    # publishes the schema to an admin caller instead.
     app = FastAPI(
         title=APP_TITLE,
         version=APP_VERSION,
-        docs_url=DOCS_URL,
-        openapi_url=OPENAPI_URL,
+        docs_url=None,
+        openapi_url=None,
         redoc_url=None,
         swagger_ui_oauth2_redirect_url=None,
         lifespan=lifespan,
@@ -1203,6 +1304,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     _install_exception_handlers(app)
     _mount_healthz(app)
+    _mount_api_reference(app)
     _mount_spa(app)
 
     # The last middleware added is the outermost: the access log wraps the security

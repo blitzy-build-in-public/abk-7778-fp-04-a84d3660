@@ -354,7 +354,12 @@ function initialDraft(rule: AlertRule | null): Draft {
     consecutiveBreaches: String(rule.consecutive_breaches),
     severity: rule.severity,
     channels: selectionFromChannels(rule.channels),
-    recipients: rule.channel_config === null ? '' : rule.channel_config.recipients.join(', '),
+    // The dialog is an admin's, so the API answers the addresses; a caller below
+    // admin receives only the recipient count, which no field of this form takes.
+    recipients:
+      rule.channel_config !== null && 'recipients' in rule.channel_config
+        ? rule.channel_config.recipients.join(', ')
+        : '',
     repeatInterval: String(rule.repeat_interval_seconds),
     target: rule.target,
     enabled: rule.enabled ? 'enabled' : 'disabled',

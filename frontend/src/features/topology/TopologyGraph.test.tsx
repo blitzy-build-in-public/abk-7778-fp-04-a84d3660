@@ -767,6 +767,12 @@ const NAME_LINE_PX = graphPalette.labelFontSize * LABEL_LINE_HEIGHT;
 const PORT_LINE_PX = graphPalette.labelFontSize * PORT_LABEL_FONT_RATIO * LABEL_LINE_HEIGHT;
 /** One spacing step: the clearance the planner keeps between two label blocks. */
 const LABEL_CLEARANCE_PX = spacePx[1];
+/**
+ * The component's private `LABEL_MAX_SHIFT_PX`: two label blocks, each a name
+ * line, a port line and the clearance that follows it — the furthest the
+ * planner may move a label block away from its natural anchor.
+ */
+const LABEL_MAX_SHIFT_PX = (NAME_LINE_PX + PORT_LINE_PX + LABEL_CLEARANCE_PX) * 2;
 /** The component's private `MIN_PORT_LABEL_ZOOM`: at it the port line is still eligible. */
 const MIN_PORT_LABEL_ZOOM = 0.7;
 
@@ -779,7 +785,10 @@ function measureHalfEm(text: string, fontSizePx: number): number {
   return (text.length * fontSizePx) / 2;
 }
 
-/** One planner input: a node of `kind` at (x, y) in graph units, `NODE_RADIUS` wide, with its two lines. */
+/**
+ * One planner input: a node of `kind` at (x, y) in graph units, `NODE_RADIUS`
+ * wide unless the node's own drawn `radius` is named, with its two lines.
+ */
 function labelLayout(
   id: string,
   kind: TopologyNodeKind,
@@ -787,8 +796,9 @@ function labelLayout(
   x: number,
   y: number,
   ports: string | null,
+  radius: number = NODE_RADIUS,
 ): LabelLayout {
-  return { id, kind, x, y, radius: NODE_RADIUS, name, ports };
+  return { id, kind, x, y, radius, name, ports };
 }
 
 /**
@@ -1252,6 +1262,111 @@ describe('planLabelPlacements', () => {
     ]);
     expect(placements.get('sim-host-f')?.shiftPx).toBeGreaterThan(
       NAME_LINE_PX + LABEL_CLEARANCE_PX,
+    );
+  });
+
+  /**
+   * The spin is not confined to a stack on one anchor. This is a captured
+   * early layout of six fixture nodes — hosts at radius 6 and 8.4, external
+   * leaves at radius 5 — in which the block for `qa-empty-host-4` above its
+   * node lands an ulp inside the block it just cleared and recomputes the same
+   * displacement: an arithmetic-only pass spins there for ever and the frame
+   * never paints. Every returned placement must still clear every node shape
+   * and every other placed block, inside the shift budget.
+   */
+  it('places a scattered layout with zero-link hosts without spinning on a cleared blocker', () => {
+    const labels = [
+      labelLayout(
+        'qa-auth-failed-host-0',
+        'host',
+        'qa-auth-failed-host',
+        -21.83668613433838,
+        10.477825999259949,
+        null,
+        6,
+      ),
+      labelLayout(
+        'edge-gateway-02-1',
+        'host',
+        'edge-gateway-02',
+        -14.708483219146729,
+        16.845252513885498,
+        null,
+        8.4,
+      ),
+      labelLayout(
+        'web-01-2',
+        'external',
+        'web-01',
+        -13.638115525245667,
+        4.820566177368164,
+        null,
+        5,
+      ),
+      labelLayout(
+        '172.22.0.6:8000-3',
+        'host',
+        '172.22.0.6:8000',
+        -24.67909812927246,
+        1.4972037076950073,
+        null,
+        6,
+      ),
+      labelLayout(
+        'qa-empty-host-4',
+        'host',
+        'qa-empty-host',
+        -17.403266429901123,
+        1.8077319860458374,
+        null,
+        6,
+      ),
+      labelLayout(
+        'edge-gateway-02-5',
+        'external',
+        'edge-gateway-02',
+        11.563584208488464,
+        20.908620357513428,
+        null,
+        5,
+      ),
+    ];
+
+    const placements = planLabelPlacements(labels, measureHalfEm, 1, null);
+
+    const boxes: { id: string; box: ReturnType<typeof placedBox> }[] = [];
+    for (const label of labels) {
+      const placement = placements.get(label.id);
+      if (placement === undefined) {
+        continue;
+      }
+      expect(
+        placement.shiftPx,
+        `${label.id}'s shift stays inside the budget`,
+      ).toBeLessThanOrEqual(LABEL_MAX_SHIFT_PX);
+      const box = placedBox(label, placement, 1);
+      for (const shape of labels) {
+        expect(
+          reachesShape(box, shape, 1),
+          `${label.id}'s label box overlaps the shape of ${shape.id}`,
+        ).toBe(false);
+      }
+      for (const placed of boxes) {
+        expect(collide(box, placed.box), `${label.id}'s label box overlaps ${placed.id}'s`).toBe(
+          false,
+        );
+      }
+      boxes.push({ id: label.id, box });
+    }
+    // The name whose placement the arithmetic-only pass spun on is still drawn
+    // above its node, moved clear of the block that held it, and the leaf at
+    // the far side of the layout still lands below its own node.
+    expect(placements.get('qa-empty-host-4')?.side, 'the blocked name flips above its node').toBe(
+      'above',
+    );
+    expect(placements.get('qa-empty-host-4')?.shiftPx ?? 0).toBeGreaterThan(0);
+    expect(placements.get('edge-gateway-02-5')?.side, 'the leaf keeps its below anchor').toBe(
+      'below',
     );
   });
 });

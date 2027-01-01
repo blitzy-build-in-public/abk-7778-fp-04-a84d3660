@@ -41,6 +41,12 @@
  *    next history read covers the new row's `started_at` and the row appears in
  *    the History table without a reload (AAP 0.7.5, finding F03), while the
  *    window still spans the chosen range and carries no resolution parameter.
+ * 7. The deploy form's required semantics: the "Deploy host" select conveys its
+ *    requirement with `aria-required` and carries neither a native `required`
+ *    attribute nor an invalid state while the resting "All hosts" choice is
+ *    selected, and the error state — the "Choose a host." message with
+ *    `aria-invalid="true"` on the control — appears only after a failed submit
+ *    (finding RF-06-deploy-host-aria-invalid).
  *
  * Determinism (AAP 0.14.2): each case installs its own fetch stub from
  * `test/render.tsx` and its own WebSocket registry, renders through
@@ -64,6 +70,7 @@ import {
   createFetchStub,
   installWebSocketFake,
   renderWithProviders,
+  seedSessionHint,
 } from '../../test/render';
 import type {
   FetchCall,
@@ -201,6 +208,7 @@ const EMPTY_FLEET_MESSAGE = 'No hosts are enrolled yet.';
 const EMPTY_HISTORY_MESSAGE = 'No deployments in this window.';
 const EMPTY_FILTERED_HISTORY_MESSAGE = 'No deployments match these filters in this window.';
 const HOSTS_UNAVAILABLE_HINT = 'The host list is unavailable.';
+const HOST_REQUIRED_MESSAGE = 'Choose a host.';
 const OPERATOR_ONLY_REASON = 'Requires the operator role';
 
 /** The server's own sentences for the failed reads these cases stage. */
@@ -227,6 +235,7 @@ beforeEach(() => {
   // Both stores are module-scoped singletons: the stream hook keeps the held
   // topics and the session hook keeps the token, so neither may carry over.
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
   registry = installWebSocketFake();
 });
@@ -439,6 +448,47 @@ describe('DeploymentsPage: the Deploy panel', () => {
     expect(within(region(DEPLOY_CARD)).getByRole('textbox', { name: 'Revision' })).toBeInTheDocument();
     expect(within(region(DEPLOY_CARD)).getByRole('button', { name: DEPLOY_CARD })).toBeInTheDocument();
     expect(within(region(DEPLOY_CARD)).queryByText(OPERATOR_ONLY_REASON)).toBeNull();
+  });
+
+  it('marks the Deploy host select required without reporting it invalid before a submit', async () => {
+    mountPage(loadedHandlers(), OPERATOR);
+
+    const deploy = region(DEPLOY_CARD);
+    const hostSelect = await within(deploy).findByRole('combobox', { name: 'Deploy host' });
+
+    // The resting "All hosts" choice is a valid value: the requirement reaches
+    // assistive technology through aria-required, while the native `required`
+    // attribute and any invalid state are absent until a submit fails (finding
+    // RF-06-deploy-host-aria-invalid).
+    expect(hostSelect).toHaveValue('');
+    expect(hostSelect).toHaveAttribute('aria-required', 'true');
+    expect(hostSelect).not.toHaveAttribute('required');
+    expect(hostSelect).not.toHaveAttribute('aria-invalid');
+    expect(hostSelect).toBeValid();
+  });
+
+  it('reports the missing host only when the form is submitted without one', async () => {
+    mountPage(loadedHandlers(), OPERATOR);
+
+    const deploy = region(DEPLOY_CARD);
+    const hostSelect = await within(deploy).findByRole('combobox', { name: 'Deploy host' });
+    // The fleet list names the options the selector offers, so its first option
+    // marks the point the form is fully loaded.
+    expect(
+      await within(deploy).findByRole('option', { name: new RegExp(HOST_A.name) }),
+    ).toBeInTheDocument();
+
+    expect(within(deploy).queryByText(HOST_REQUIRED_MESSAGE)).toBeNull();
+    expect(hostSelect).toBeValid();
+
+    fireEvent.click(within(deploy).getByRole('button', { name: DEPLOY_CARD }));
+
+    // The error state exists only after the failed submit: the form's own
+    // validation sets the message and the control's aria-invalid together.
+    const message = await within(deploy).findByText(HOST_REQUIRED_MESSAGE);
+    expect(message).toHaveAttribute('role', 'alert');
+    expect(hostSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(hostSelect).toBeInvalid();
   });
 
   it('tells a viewer the deploy form requires the operator role', async () => {

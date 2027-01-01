@@ -52,6 +52,35 @@ export function rangeToWindow(range: TimeRange, now: number): { from: string; to
   };
 }
 
+/**
+ * The relative look-back each range asks for, written out per range rather than
+ * assembled from the value: the API reads a look-back only in its own
+ * `-<count><m|h|d>` grammar, so a range added later whose unit that grammar
+ * does not take fails to compile here instead of sending a bound the server
+ * refuses.
+ */
+const RANGE_LOOKBACKS: Record<TimeRange, string> = {
+  '1h': '-1h',
+  '6h': '-6h',
+  '24h': '-24h',
+  '7d': '-7d',
+  '30d': '-30d',
+};
+
+/**
+ * Turns a range into the relative look-back a polled window requests. This is
+ * the range's one home (plan 0.6.4 gap 2): the server anchors a look-back at
+ * the instant each request arrives, and anchors a missing upper bound at that
+ * same instant, so a screen that polls or refetches on a pushed event reads the
+ * freshest window of that length rather than one frozen when the operator chose
+ * it. The result is the look-back alone: the server picks the resolution from
+ * the window, so no `step`, `bucket` or `resolution` parameter may ever be
+ * produced here.
+ */
+export function rangeToLookback(range: TimeRange): string {
+  return RANGE_LOOKBACKS[range];
+}
+
 export interface MetricRangeOptions {
   initialRange?: TimeRange;
   resolution?: MetricResolution | null;

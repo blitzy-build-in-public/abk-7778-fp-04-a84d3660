@@ -32,6 +32,13 @@ notification delivery (no endpoint lists one), none for a rule's internal breach
 state (it belongs to ``app.services.alerting``), and none for escalation,
 inhibition or grouping policy, which plan 0.9.2 places out of scope.
 
+:class:`ChannelConfig` is also the request shape, and the addresses in it are
+personal data that only the role able to edit a rule needs — the rules table
+renders their number and nothing more. The read model therefore admits
+:class:`ChannelConfigSummary`, which carries that count and no address, and
+:func:`hide_recipients` restates a rule in it for a caller below ``admin``. Which
+caller receives which shape is the router's decision; no model here reads a role.
+
 ``app.security.allowlist`` is imported **inside** the validator helpers below
 rather than at module scope. It imports :class:`app.schemas.common.AppError`, so
 a module-level import here would make ``app.schemas`` depend on ``app.security``
@@ -79,6 +86,8 @@ __all__ = [
     "AlertState",
     "AlertWithContext",
     "ChannelConfig",
+    "ChannelConfigSummary",
+    "hide_recipients",
 ]
 
 # The four rule types a client may name through ``POST /alert-rules`` and
@@ -304,6 +313,29 @@ class ChannelConfig(BaseModel):
     recipients: list[AlertRecipient] = Field(default_factory=list)
 
 
+class ChannelConfigSummary(BaseModel):
+    """The rule's channel configuration as a caller below ``admin`` receives it.
+
+    ``channel_config.recipients`` is a distribution list of personal email
+    addresses, and only the role that can create or edit a rule — an admin —
+    needs the addresses themselves. The rules table renders the number of
+    recipients and names no address (plan 0.4.7), so a viewer or an operator is
+    answered a count: this model is the whole of what such a caller receives for
+    ``channel_config``, which is why it declares no field that could hold an
+    address.
+
+    It is closed for the same reason :class:`ChannelConfig` is: an object carrying
+    anything else is a validation error, never a field silently dropped. It is an
+    answer shape only — ``POST`` and ``PATCH`` bodies take
+    :class:`ChannelConfig` — and ``recipient_count`` is ``ge=0`` because a rule
+    with no recipient has a count of zero, never a negative one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    recipient_count: int = Field(ge=0)
+
+
 class AlertRuleCreate(BaseModel):
     """Body of ``POST /alert-rules``: an administrator defines one threshold rule.
 
@@ -443,9 +475,11 @@ class AlertRuleRead(BaseModel):
 
     ``threshold`` is nullable because an ``absent`` rule compares presence and
     stores no number (plan 0.7.2); for every other comparison the column's CHECK
-    requires one. ``channel_config`` is returned because the operator edits it;
-    it carries recipients only, and no credential can reach it through this model
-    because :class:`ChannelConfig` declares no field that could hold one.
+    requires one. ``channel_config`` is returned because the operator edits it,
+    so it is either the stored :class:`ChannelConfig` or the
+    :class:`ChannelConfigSummary` that :func:`hide_recipients` restates it as for
+    a caller below ``admin``; a credential can reach it through neither, because
+    neither model declares a field that could hold one.
 
     ``metric`` is typed :data:`AlertRuleMetric` rather than :data:`AlertMetric`,
     so the system-owned ``host.alive`` rule behind the synthetic host-down alert
@@ -464,9 +498,31 @@ class AlertRuleRead(BaseModel):
     consecutive_breaches: int
     severity: AlertSeverity
     channels: list[AlertChannel]
-    channel_config: ChannelConfig | None = None
+    channel_config: ChannelConfig | ChannelConfigSummary | None = None
     repeat_interval_seconds: int
     enabled: bool
+
+
+def hide_recipients(rule: AlertRuleRead) -> AlertRuleRead:
+    """Return ``rule`` with its recipient addresses restated as their count.
+
+    This is the read-side half of the field's protection: a caller below
+    ``admin`` needs to know how many addresses a rule notifies, never who they
+    are, and the addresses are personal data only the role that edits a rule is
+    entitled to read. A rule carrying a :class:`ChannelConfig` comes back with a
+    :class:`ChannelConfigSummary` of the same list's length, so nothing about the
+    rule's identity, condition or channels changes and the rules table still
+    counts its recipients.
+
+    A rule whose ``channel_config`` is already ``None`` — or already a summary —
+    is returned unchanged, which makes the function safe to apply twice and
+    keeps a rule with no channel configuration answering ``null`` for every role.
+    """
+    config = rule.channel_config
+    if not isinstance(config, ChannelConfig):
+        return rule
+    summary = ChannelConfigSummary(recipient_count=len(config.recipients))
+    return rule.model_copy(update={"channel_config": summary})
 
 
 class AlertRuleResponse(BaseModel):
@@ -476,9 +532,10 @@ class AlertRuleResponse(BaseModel):
     single-object responses use — and the dashboard client reads ``body.rule``, so
     the affected rule is nested under that key instead of returned flat. The
     wrapper adds no field and validates nothing of its own: ``rule`` is the same
-    :class:`AlertRuleRead` the ``GET /alert-rules`` rows carry, whose only
-    notification configuration is ``channel_config.recipients``, so a credential
-    still has no path into a response through it.
+    :class:`AlertRuleRead` the ``GET /alert-rules`` rows carry. Both routes are
+    admin-only, so the rule is always answered whole and its ``channel_config``
+    is the stored :class:`ChannelConfig` — the addresses the editor has just
+    written — and no credential has a path into the response through either.
     """
 
     model_config = ConfigDict(extra="forbid")

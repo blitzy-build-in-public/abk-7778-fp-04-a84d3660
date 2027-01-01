@@ -68,9 +68,22 @@ _REDACTED = "***"
 # stub (`http://slackstub:8099/webhook`), Slack itself and any relay in front of
 # it. Ordinary application URLs (the public URL, the API base) carry none of
 # these markers and stay readable.
-_WEBHOOK_URL_PATTERN = re.compile(
-    r"(?i)\bhttps?://[^\s\"'<>]*(?:webhook|hooks?(?:[./]|:)|slack)[^\s\"'<>]*"
-)
+#
+# One expression cannot find those URLs in linear time: a pattern whose URL body
+# scans forward for a marker retries the whole tail from every ``http(s)://``
+# start it finds no marker after, so a caller-supplied string of repeated
+# schemes costs the square of its length — measured at 381 ms for 14 KB and 24 s
+# for 112 KB inside ``redact()``, which runs on every log record with the logging
+# lock and the event loop thread held. The three expressions below are each
+# linear on their own, and each token is examined once: the tokeniser
+# isolates one maximal run of the characters a URL may hold, the scheme search
+# finds the leftmost ``http(s)://`` in it, and the marker search asks once
+# whether the rest of the token holds a marker. A token whose leftmost candidate
+# has no marker behind it can hold none behind a later candidate either, because
+# that suffix is shorter, so one failed marker search settles the whole token.
+_URL_TOKEN_PATTERN = re.compile(r"[^\s\"'<>]+")
+_WEBHOOK_URL_SCHEME_PATTERN = re.compile(r"(?i)\bhttps?://")
+_WEBHOOK_URL_MARKER_PATTERN = re.compile(r"(?i)(?:webhook|hooks?(?:[./]|:)|slack)")
 _BEARER_PATTERN = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]+")
 # The scheme run is guarded by a fixed-width lookbehind so matching stays linear.
 # Without it the engine tries a match at every start position, and inside a long
@@ -80,7 +93,19 @@ _BEARER_PATTERN = re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]+")
 # loop thread for minutes. Only the first character of a maximal run can start a
 # match that ``://`` follows, and that is where the leftmost match already
 # started, so the guard changes no match and each run is scanned once.
-_DSN_CREDENTIAL_PATTERN = re.compile(r"(?i)(?<![a-z+])([a-z+]+://[^:/\s]+:)[^@\s]+@")
+#
+# The guard alone still leaves the password search quadratic once repeated
+# schemes are involved: in a token of ``http://http://...`` holding no ``@``, the
+# engine retries the unbounded password class from every start position it
+# passes, which measured about 10 s at 175 KB. The DSN is therefore masked by
+# walking the scheme candidates left to right inside one whitespace token
+# (``_mask_dsn_credential``), with the token's last ``@`` computed once so a
+# candidate that no ``@`` follows is dismissed in constant time. The tokeniser is
+# anchored at whitespace so each token is scanned once, however many ``://`` it
+# holds.
+_DSN_TOKEN_PATTERN = re.compile(r"(?<![^\s])\S*://\S*")
+_DSN_SCHEME_PATTERN = re.compile(r"(?i)(?<![a-z+])[a-z+]+://")
+_DSN_USERNAME_STOP_PATTERN = re.compile(r"[:/]")
 # A browser socket cannot set a request header, so it presents its single-use
 # ticket as ``?ticket=<value>`` in the handshake target, and uvicorn's own
 # handshake log prints that target with its query string on both the accepted
@@ -598,7 +623,7 @@ class Settings(BaseSettings):
         This is the only form allowed in a log line, a health message or a
         startup error: the real DSN carries the database password.
         """
-        return _DSN_CREDENTIAL_PATTERN.sub(rf"\1{_REDACTED}@", self.database_url)
+        return _redact_dsn_passwords(self.database_url)
 
     @property
     def influx_buckets(self) -> dict[str, str]:
@@ -648,6 +673,75 @@ def _register_known_secrets(values: Iterable[str]) -> None:
             _known_secrets = _known_secrets | usable
 
 
+def _mask_webhook_url(match: re.Match[str]) -> str:
+    """Return one URL-shaped token with a webhook URL in it replaced by ``***``.
+
+    The token is one maximal run of the characters a URL may hold, and the mask
+    starts at its leftmost ``http(s)://`` when the rest of the token holds a
+    webhook marker — the host does not have to be a known one. Any characters
+    before the scheme stay readable, so ``(https://hooks.slack.com/x`` keeps its
+    opening parenthesis.
+    """
+    token = match.group(0)
+    scheme = _WEBHOOK_URL_SCHEME_PATTERN.search(token)
+    if scheme is None or _WEBHOOK_URL_MARKER_PATTERN.search(token, scheme.end()) is None:
+        return token
+    return f"{token[: scheme.start()]}{_REDACTED}"
+
+
+def _redact_webhook_urls(value: str) -> str:
+    """Return ``value`` with every webhook URL in it replaced by ``***``."""
+    return _URL_TOKEN_PATTERN.sub(_mask_webhook_url, value)
+
+
+def _mask_dsn_credential(match: re.Match[str]) -> str:
+    """Return one whitespace token with every DSN password in it replaced by ``***``.
+
+    A candidate credential starts at a maximal ``[A-Za-z+]`` run that ``://``
+    follows; its username runs to the first ``:`` or ``/`` behind the scheme,
+    which has to be a colon with at least one character before it, and its
+    password runs to the first ``@`` behind that colon. Candidates are walked
+    left to right, and the token's last ``@`` is taken once, so a candidate with
+    no ``@`` behind its colon is dismissed without a scan.
+    """
+    token = match.group(0)
+    last_at = token.rfind("@")
+    if last_at == -1:
+        return token
+    parts: list[str] = []
+    consumed = 0
+    search_from = 0
+    while True:
+        scheme = _DSN_SCHEME_PATTERN.search(token, search_from)
+        if scheme is None:
+            break
+        start, after_scheme = scheme.start(), scheme.end()
+        stop = _DSN_USERNAME_STOP_PATTERN.search(token, after_scheme)
+        if stop is None or stop.group(0) != ":" or stop.start() == after_scheme:
+            search_from = start + 1
+            continue
+        colon = stop.start()
+        if last_at <= colon + 1 or token[colon + 1] == "@":
+            search_from = start + 1
+            continue
+        at = token.find("@", colon + 1)
+        parts.append(token[consumed : colon + 1])
+        parts.append(f"{_REDACTED}@")
+        consumed = at + 1
+        search_from = at + 1
+    if not parts:
+        return token
+    parts.append(token[consumed:])
+    return "".join(parts)
+
+
+def _redact_dsn_passwords(value: str) -> str:
+    """Return ``value`` with every DSN password in it replaced by ``***``."""
+    if "://" not in value or "@" not in value:
+        return value
+    return _DSN_TOKEN_PATTERN.sub(_mask_dsn_credential, value)
+
+
 def _mask_cookie_header(match: re.Match[str]) -> str:
     """Return one ``Cookie`` header match with its value replaced by ``***``.
 
@@ -672,9 +766,9 @@ def redact(value: str) -> str:
     header values — and, once a configuration has been loaded, the literal secret
     values it holds.
     """
-    redacted = _WEBHOOK_URL_PATTERN.sub(_REDACTED, value)
+    redacted = _redact_webhook_urls(value)
     redacted = _BEARER_PATTERN.sub(_REDACTED, redacted)
-    redacted = _DSN_CREDENTIAL_PATTERN.sub(rf"\1{_REDACTED}@", redacted)
+    redacted = _redact_dsn_passwords(redacted)
     redacted = _TICKET_PARAM_PATTERN.sub(rf"\1{_REDACTED}", redacted)
     redacted = _AUTHORIZATION_HEADER_PATTERN.sub(rf"\1{_REDACTED}", redacted)
     redacted = _COOKIE_HEADER_PATTERN.sub(_mask_cookie_header, redacted)

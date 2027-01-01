@@ -41,7 +41,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { queryKeys } from '../api/queries';
 import type { AuthUser, HostStatus, StreamClientMessage, StreamEnvelope } from '../api/types';
-import { createFetchStub, installWebSocketFake } from '../test/render';
+import { createFetchStub, installWebSocketFake, seedSessionHint } from '../test/render';
 import type { FakeWebSocket, FetchStub, WebSocketFakeRegistry } from '../test/render';
 import { resetAuthForTests, useAuth } from './useAuth';
 import { resetStreamForTests, useStream } from './useStream';
@@ -294,6 +294,7 @@ let registry: WebSocketFakeRegistry;
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
   vi.useFakeTimers();
   vi.setSystemTime(NOW);

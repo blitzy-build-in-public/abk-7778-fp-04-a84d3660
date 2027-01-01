@@ -149,12 +149,24 @@ const EMPTY_BOX_STYLE: CSSProperties = {
  * The no-data note: muted body text at the smallest type step, set on the tight
  * leading, so the cell reads as one line of row-height text rather than as a
  * panel (AAP 0.6.3, 0.6.5).
+ *
+ * The note cannot wrap. At 768 px the fleet table's Trend cell leaves about
+ * 35 px of content box, and the two words need about 43 px on one line, so
+ * without `nowrap` the note breaks into two line boxes that stand 30 px tall
+ * inside the 24 px box and overhang it. With `nowrap` the note stays on one
+ * line, and because it cannot wrap the flex box's min-content width is the note
+ * itself, so the table's auto layout gives the Trend column that width — the
+ * same trade `NAME_STYLE` and `AGE_STYLE` make in `HostTable`, widening the
+ * table into `Table`'s own horizontal scroll region instead of shrinking the
+ * text. `nowrap` is a CSS keyword, not a design value, so it needs no token
+ * (AAP 0.6.5).
  */
 const NO_DATA_STYLE: CSSProperties = {
   color: colors.textMuted,
   fontFamily: fonts.body,
   fontSize: fontSizes.xs,
   lineHeight: lineHeight.tight,
+  whiteSpace: 'nowrap',
 };
 
 /** One plotted sample, ready for the line's `dataKey="v"`. */

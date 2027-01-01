@@ -50,7 +50,7 @@ import type {
 } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
-import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders, seedSessionHint } from '../../test/render';
 import type {
   FetchStub,
   FetchStubHandlers,
@@ -335,6 +335,7 @@ let registry: WebSocketFakeRegistry;
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
   // The shared stream opens for every authenticated session, so each case's
   // ticket mint constructs a socket: the fake keeps it off the network.

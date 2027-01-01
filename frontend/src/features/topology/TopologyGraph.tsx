@@ -985,20 +985,26 @@ function frameBounds(
  * `above` side the caller passes the anchor's bottom minus the block's height.
  * Each collision with a placed block moves the block to just beyond that block
  * plus the clearance — a tight stack rather than a coarse grid. The pass walks
- * outward from the natural anchor and never returns to a displacement it has
+ * outward from the natural anchor and must not return to a displacement it has
  * already tried: clearing a blocker by arithmetic can round the recomputed
- * block back onto that same blocker, and the pass would then find it at that
- * same displacement for ever and hang the frame — every node sits on the origin
- * on the first paint, which stacks every label on one anchor and reaches this
- * case. Each pass therefore advances the displacement by at least
- * `LABEL_MIN_SHIFT_STEP_PX`, which guarantees progress and bounds the passes by
- * the shift budget. A block that overlaps a node shape is rejected outright
- * rather than pushed past it: a label drawn across another node's shape reads
- * as that node's own name, so the caller tries the other side instead. A block
- * outside the frame is rejected too and for the same reason: displacement only
- * moves a block further from its node, so one that starts past an edge can
- * never be brought back inside, and a name cut off by the canvas edge is no
- * label at all.
+ * block back onto that same blocker and recompute the same displacement, which
+ * would hang the frame — every node sits on the origin on the first paint,
+ * which stacks every label on one anchor, and a scattered layout reaches the
+ * case as well. Termination is therefore structural rather than an invariant
+ * of that arithmetic: each pass advances the displacement by at least
+ * `LABEL_MIN_SHIFT_STEP_PX`, the guard returns once it passes
+ * `LABEL_MAX_SHIFT_PX`, and the loop counts at most
+ * `ceil(LABEL_MAX_SHIFT_PX / LABEL_MIN_SHIFT_STEP_PX) + 1` passes — one for
+ * every step the displacement could take before the guard, plus the pass that
+ * crosses the budget — returning `null` if the counter is ever reached. A
+ * displacement that stops growing, or is not a number at all, then ends the
+ * pass instead of spinning it. A block that overlaps a node shape is rejected
+ * outright rather than pushed past it: a label drawn across another node's
+ * shape reads as that node's own name, so the caller tries the other side
+ * instead. A block outside the frame is rejected too and for the same reason:
+ * displacement only moves a block further from its node, so one that starts
+ * past an edge can never be brought back inside, and a name cut off by the
+ * canvas edge is no label at all.
  */
 function placeBox(
   left: number,
@@ -1010,8 +1016,15 @@ function placeBox(
   shapes: readonly ShapeObstacle[],
   bounds: LabelBounds | null,
 ): ScreenBox | null {
+  // Each pass either returns or advances `shiftPx` by at least
+  // `LABEL_MIN_SHIFT_STEP_PX`, and a pass whose displacement is past
+  // `LABEL_MAX_SHIFT_PX` returns before advancing again, so no more passes
+  // than this can run before the guard would have fired. Counting them makes
+  // the loop end on the bound itself even where the arithmetic stops making
+  // progress, instead of relying on the progress step alone.
+  const maxPasses = Math.ceil(LABEL_MAX_SHIFT_PX / LABEL_MIN_SHIFT_STEP_PX) + 1;
   let shiftPx = 0;
-  for (;;) {
+  for (let pass = 0; pass < maxPasses; pass += 1) {
     const top = side === 'below' ? naturalTop + shiftPx : naturalTop - shiftPx;
     const box: ScreenBox = { left, right, top, bottom: top + heightPx };
     if (!boxWithinBounds(box, bounds)) {
@@ -1035,6 +1048,7 @@ function placeBox(
         : naturalTop - (blocker.top - LABEL_CLEARANCE_PX - heightPx);
     shiftPx = Math.max(shiftPx + LABEL_MIN_SHIFT_STEP_PX, clearingPx);
   }
+  return null;
 }
 
 /**

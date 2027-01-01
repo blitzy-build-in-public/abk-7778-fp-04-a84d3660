@@ -25,7 +25,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiRequestError, request } from '../api/client';
 import type { AuthUser, Role } from '../api/types';
-import { createFetchStub } from '../test/render';
+import { createFetchStub, seedSessionHint, SESSION_HINT_STORAGE_KEY, SESSION_HINT_TTL_MS } from '../test/render';
 import type { FetchStub, StubHandler, StubResponse } from '../test/render';
 import { bootstrapAuth, refreshNow, resetAuthForTests, useAuth } from './useAuth';
 import type { AuthState, AuthStatus, UseAuthResult } from './useAuth';
@@ -173,6 +173,17 @@ function dumpStorage(storage: Storage): string {
   return entries.join('\n');
 }
 
+/** The session-presence hint as the browser holds it, or `null` when absent. */
+function storedHint(): string | null {
+  return localStorage.getItem(SESSION_HINT_STORAGE_KEY);
+}
+
+/** The expiry instant the stored hint carries, or `null` when there is no hint. */
+function hintExpiry(): number | null {
+  const raw = storedHint();
+  return raw === null ? null : Number(raw);
+}
+
 /** What `renderHook(() => useAuth())` returns, named so the helpers can be typed. */
 type AuthHook = RenderHookResult<UseAuthResult, unknown>;
 
@@ -185,8 +196,13 @@ type AuthHook = RenderHookResult<UseAuthResult, unknown>;
  * already been through the module, and `stub.reset()` leaves the log holding
  * only what the case itself does. Each caller's stub must answer
  * `POST /api/v1/auth/refresh` with `UNAUTHORIZED` for that one call.
+ *
+ * The hint is seeded first so that the probe happens at all: a browser carrying
+ * the hint but no valid refresh cookie is exactly the case this starts from,
+ * and the 401 clears the hint again before the case's own work begins.
  */
 async function mountAnonymous(stub: FetchStub): Promise<AuthHook> {
+  seedSessionHint();
   await bootstrapAuth();
   stub.reset();
   return renderHook(() => useAuth());
@@ -209,6 +225,9 @@ describe('session bootstrap', () => {
       'GET /api/v1/auth/me': () => ({ body: ADMIN }),
     });
     stub.install();
+    // A browser that holds a refresh session carries the presence hint; it is
+    // what makes the load issue the probe below.
+    seedSessionHint();
 
     await bootstrapAuth();
 
@@ -234,6 +253,9 @@ describe('session bootstrap', () => {
   it('treats a 401 from /auth/refresh as the normal cold start: anonymous and silent', async () => {
     const stub = createFetchStub({ 'POST /api/v1/auth/refresh': () => UNAUTHORIZED });
     stub.install();
+    // The hint outlived the cookie — the browser was closed for longer than the
+    // session lived — so the probe runs once and the refusal clears the hint.
+    seedSessionHint();
 
     await bootstrapAuth();
 
@@ -246,6 +268,173 @@ describe('session bootstrap', () => {
       expiresAt: null,
       lastError: null,
     });
+  });
+
+  it('issues no request at all on a cold start with no session hint', async () => {
+    const stub = createFetchStub({
+      'POST /api/v1/auth/refresh': () => tokenBody('probe-token'),
+      'GET /api/v1/auth/me': () => ({ body: ADMIN }),
+    });
+    stub.install();
+    // The reset in `beforeEach` cleared the hint, which is what a browser that
+    // never signed in holds.
+    expect(storedHint()).toBeNull();
+
+    await bootstrapAuth();
+
+    // Chrome logs every non-2xx response as a console error no script can
+    // suppress, so a signed-out load sends neither the probe nor the identity
+    // read that would follow it.
+    expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(0);
+    expect(stub.callsFor('GET', '/api/v1/auth/me')).toHaveLength(0);
+    expect(stub.calls).toHaveLength(0);
+
+    const { result } = renderHook(() => useAuth());
+    expect(authState(result.current)).toEqual({
+      status: 'anonymous',
+      user: null,
+      expiresAt: null,
+      lastError: null,
+    });
+    // A skipped probe writes nothing either: the store stays as it was.
+    expect(storedHint()).toBeNull();
+  });
+
+  it('clears the hint on a refused bootstrap, so the next load makes no probe', async () => {
+    const stub = createFetchStub({ 'POST /api/v1/auth/refresh': () => UNAUTHORIZED });
+    stub.install();
+    seedSessionHint();
+
+    await bootstrapAuth();
+
+    expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(1);
+    // The refusal itself cleared the hint: the session is known dead, so no
+    // later load spends a 401 on it.
+    expect(storedHint()).toBeNull();
+
+    // A fresh load — module state as a reset leaves it, the store as the refusal
+    // left it — sends nothing at all.
+    resetAuthForTests();
+    stub.reset();
+    await bootstrapAuth();
+    expect(stub.calls).toHaveLength(0);
+  });
+
+  /** One stored hint that carries no live session. */
+  interface UnusableHintCase {
+    name: string;
+    seed: () => void;
+  }
+
+  const UNUSABLE_HINTS: readonly UnusableHintCase[] = [
+    {
+      name: 'the 7-day lifetime ran out with no refresh',
+      seed: () => {
+        seedSessionHint();
+        // The clock moved on with no token adopted, which is what closing the
+        // browser for longer than the session lives looks like.
+        vi.setSystemTime(NOW + SESSION_HINT_TTL_MS);
+      },
+    },
+    {
+      name: 'the stored instant is already in the past',
+      seed: () => {
+        localStorage.setItem(SESSION_HINT_STORAGE_KEY, String(NOW - 1));
+      },
+    },
+    {
+      name: 'the stored value is not a number',
+      seed: () => {
+        localStorage.setItem(SESSION_HINT_STORAGE_KEY, 'not-a-number');
+      },
+    },
+    {
+      name: 'the stored value is empty',
+      seed: () => {
+        localStorage.setItem(SESSION_HINT_STORAGE_KEY, '');
+      },
+    },
+  ];
+
+  it.each(UNUSABLE_HINTS)('skips the probe when $name', async ({ seed }) => {
+    const stub = createFetchStub({
+      'POST /api/v1/auth/refresh': () => tokenBody('unusable-hint-token'),
+      'GET /api/v1/auth/me': () => ({ body: ADMIN }),
+    });
+    stub.install();
+    seed();
+
+    await bootstrapAuth();
+
+    expect(stub.calls).toHaveLength(0);
+    const { result } = renderHook(() => useAuth());
+    expect(authState(result.current)).toEqual({
+      status: 'anonymous',
+      user: null,
+      expiresAt: null,
+      lastError: null,
+    });
+  });
+
+  it('probes when the browser refuses to read localStorage', async () => {
+    const stub = createFetchStub({
+      'POST /api/v1/auth/refresh': () => tokenBody('degraded-storage-token'),
+      'GET /api/v1/auth/me': () => ({ body: ADMIN }),
+    });
+    stub.install();
+    // A browser that blocks site data throws on the read itself.
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('The operation is insecure.', 'SecurityError');
+    });
+    try {
+      await bootstrapAuth();
+    } finally {
+      read.mockRestore();
+    }
+
+    // An unreadable store cannot be evidence of "no session", so the load falls
+    // back to the probe instead of silently stranding a live session.
+    expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(1);
+    const { result } = renderHook(() => useAuth());
+    expect(authState(result.current)).toEqual({
+      status: 'authenticated',
+      user: ADMIN,
+      expiresAt: NOW + ACCESS_TTL_SECONDS * 1000,
+      lastError: null,
+    });
+  });
+
+  it('keeps probing when the browser refuses to store the hint', async () => {
+    const stub = createFetchStub({
+      'POST /api/v1/auth/refresh': () => tokenBody('unwritable-store-token'),
+      'GET /api/v1/auth/me': () => ({ body: ADMIN }),
+      'POST /api/v1/auth/logout': () => NO_CONTENT,
+    });
+    stub.install();
+    seedSessionHint();
+    // A browser whose site-data quota is exhausted answers the read and throws
+    // on the write, so the session it just adopted cannot be recorded.
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded.', 'QuotaExceededError');
+    });
+    try {
+      await bootstrapAuth();
+      const { result } = renderHook(() => useAuth());
+      await act(async () => {
+        await result.current.logout();
+      });
+      stub.reset();
+
+      // The store holds no hint and this browser has proved it cannot keep one,
+      // so the absence is not read as "no session": the load probes.
+      expect(storedHint()).toBeNull();
+      await act(async () => {
+        await bootstrapAuth();
+      });
+      expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(1);
+    } finally {
+      write.mockRestore();
+    }
   });
 
   /** One non-401 bootstrap failure and the banner text it has to produce. */
@@ -280,6 +469,8 @@ describe('session bootstrap', () => {
     async ({ refresh, lastError }) => {
       const stub = createFetchStub({ 'POST /api/v1/auth/refresh': refresh });
       stub.install();
+      // A fault is only reachable for a browser that had a session to restore.
+      seedSessionHint();
 
       await bootstrapAuth();
 
@@ -293,6 +484,10 @@ describe('session bootstrap', () => {
       });
       // A banner carries a sentence: never a token, a payload or a URL.
       expect(result.current.lastError).not.toMatch(/https?:\/\//);
+      // A fault says nothing about the refresh cookie, so the hint stays: this
+      // banner shows again on the next load, and a session that was merely
+      // unreachable keeps its restore path.
+      expect(hintExpiry()).toBe(NOW + SESSION_HINT_TTL_MS);
     },
   );
 
@@ -308,6 +503,7 @@ describe('session bootstrap', () => {
       'GET /api/v1/auth/me': () => ({ body: ADMIN }),
     });
     stub.install();
+    seedSessionHint();
 
     const first = bootstrapAuth();
     const second = bootstrapAuth();
@@ -332,6 +528,7 @@ describe('session bootstrap', () => {
       'GET /api/v1/auth/me': () => ({ body: OPERATOR }),
     });
     stub.install();
+    seedSessionHint();
 
     const firstSeen: AuthStatus[] = [];
     const secondSeen: AuthStatus[] = [];
@@ -405,6 +602,29 @@ describe('login and logout', () => {
     ]);
     expect(Object.keys(result.current).sort()).toEqual([...RESULT_KEYS]);
     expect(JSON.stringify(result.current)).not.toContain('login-token');
+  });
+
+  it('establishes the session hint when a login is adopted', async () => {
+    const stub = createFetchStub({
+      'POST /api/v1/auth/refresh': () => UNAUTHORIZED,
+      'POST /api/v1/auth/login': () => tokenBody('login-token'),
+      'GET /api/v1/auth/me': () => ({ body: ADMIN }),
+    });
+    stub.install();
+    const { result } = await mountAnonymous(stub);
+    // The refused probe left no hint behind, so the login below is what writes it.
+    expect(storedHint()).toBeNull();
+
+    await act(async () => {
+      await result.current.login(EMAIL, PASSWORD);
+    });
+
+    // The value is a locally computed expiry instant and nothing else: no
+    // token, no email, no user id, and not the access token's own expiry.
+    expect(storedHint()).toMatch(/^\d+$/);
+    expect(hintExpiry()).toBe(NOW + SESSION_HINT_TTL_MS);
+    expect(storedHint()).not.toContain('login-token');
+    expect(hintExpiry()).not.toBe(result.current.expiresAt);
   });
 
   it('re-throws a refused login as it arrived, with its status and Retry-After wait', async () => {
@@ -491,6 +711,8 @@ describe('login and logout', () => {
     await act(async () => {
       await result.current.login(EMAIL, PASSWORD);
     });
+    // The signed-in session carries the presence hint, and the logout clears it.
+    expect(storedHint()).not.toBeNull();
 
     await act(async () => {
       await result.current.logout();
@@ -504,6 +726,8 @@ describe('login and logout', () => {
       expiresAt: null,
       lastError: null,
     });
+    // The next page load after signing out issues no probe at all.
+    expect(storedHint()).toBeNull();
 
     await request<unknown[]>('/hosts');
     const [hostsCall] = stub.callsFor('GET', '/api/v1/hosts');
@@ -540,6 +764,7 @@ describe('login and logout', () => {
       await act(async () => {
         await result.current.login(EMAIL, PASSWORD);
       });
+      expect(storedHint()).not.toBeNull();
 
       // Resolves: a failed revocation must not leave the operator on a live dashboard.
       await act(async () => {
@@ -553,6 +778,8 @@ describe('login and logout', () => {
         expiresAt: null,
         lastError: null,
       });
+      // Whatever the server answered, the session is over: the hint went with it.
+      expect(storedHint()).toBeNull();
 
       // The session's refresh timer went with it.
       await advance(REFRESH_DELAY_MS * 2);
@@ -599,6 +826,35 @@ describe('token refresh', () => {
     // The timer is armed again for the token just adopted.
     await advance(REFRESH_DELAY_MS);
     expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(2);
+  });
+
+  it('re-arms the session hint when a refresh adopts a new token', async () => {
+    let refreshes = 0;
+    const stub = createFetchStub({
+      'POST /api/v1/auth/refresh': () => {
+        refreshes += 1;
+        return refreshes === 1
+          ? tokenBody('bootstrap-token')
+          : tokenBody('refreshed-token', 600);
+      },
+      'GET /api/v1/auth/me': () => ({ body: ADMIN }),
+    });
+    stub.install();
+    seedSessionHint();
+    await bootstrapAuth();
+    expect(hintExpiry()).toBe(NOW + SESSION_HINT_TTL_MS);
+
+    // Seven days on with no refresh in between: the stored hint has expired.
+    const later = NOW + SESSION_HINT_TTL_MS + 1;
+    vi.setSystemTime(later);
+    await refreshNow();
+
+    // The backend re-issued the refresh cookie with a fresh 7-day Max-Age on
+    // that rotation, and adopting the token re-arms the hint with it — from the
+    // instant the answer arrived, so the store holds a valid hint again.
+    expect(refreshes).toBe(2);
+    expect(hintExpiry()).toBe(later + SESSION_HINT_TTL_MS);
+    expect(hintExpiry()).toBeGreaterThan(Date.now());
   });
 
   it('holds a very short-lived token to the 5000 ms floor before refreshing', async () => {
@@ -759,6 +1015,9 @@ describe('token refresh', () => {
       // No retry is scheduled: the timer stays spent until the next token arms it.
       await advance(REFRESH_DELAY_MS);
       expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(1);
+      // The fault said nothing about the refresh cookie, so the presence hint
+      // was left in place with the session it belongs to.
+      expect(hintExpiry()).toBe(NOW + SESSION_HINT_TTL_MS);
     },
   );
 
@@ -885,6 +1144,7 @@ describe('token refresh', () => {
       'GET /api/v1/auth/me': () => ({ body: ADMIN }),
     });
     stub.install();
+    seedSessionHint();
 
     // The cold start authenticates without a component, so the case drives
     // refreshNow() directly.
@@ -951,6 +1211,7 @@ describe('token refresh', () => {
       'GET /api/v1/hosts': () => ({ body: [] }),
     });
     stub.install();
+    seedSessionHint();
     await bootstrapAuth();
     const { result } = renderHook(() => useAuth());
 
@@ -993,6 +1254,7 @@ describe('token refresh', () => {
       'GET /api/v1/hosts': () => ({ body: [] }),
     });
     stub.install();
+    seedSessionHint();
     await bootstrapAuth();
     const { result } = renderHook(() => useAuth());
 
@@ -1239,10 +1501,15 @@ describe('roles, token confinement and test reset', () => {
       'GET /api/v1/auth/me': () => ({ body: ADMIN }),
     });
     stub.install();
+    seedSessionHint();
     await bootstrapAuth();
     expect(refreshes).toBe(1);
 
     resetAuthForTests();
+    // The reset simulates the module state of a fresh page load, which clears
+    // the hint with everything else; localStorage, like a real reload, is the
+    // browser's and is seeded again here so the second load probes.
+    seedSessionHint();
 
     // A consumer mounting now reads exactly the reset state, and its effect
     // bootstraps again — which only an `unknown` session does.
@@ -1274,9 +1541,13 @@ describe('roles, token confinement and test reset', () => {
       'GET /api/v1/auth/me': () => ({ body: ADMIN }),
     });
     stub.install();
+    seedSessionHint();
 
     const abandoned = bootstrapAuth();
     resetAuthForTests();
+    // The reset clears the hint with the module's other state; the browser keeps
+    // it across a reload, so the next load is seeded to probe again.
+    seedSessionHint();
 
     // The memoised promise went with the reset, so this caller resolves the
     // cold start anew instead of joining the attempt the reset abandoned.

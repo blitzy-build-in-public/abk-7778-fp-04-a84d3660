@@ -643,12 +643,22 @@ function describeEffective(
  * The Channels cell: the channel names, and for email the recipient count only.
  * Recipient addresses never appear in the table (plan 0.4.7: no secret or
  * address is rendered here), and a rule with no channel says `none`.
+ *
+ * The count is read from whichever shape the API answered with: an admin
+ * receives the recipient list and counts it, while a caller below admin receives
+ * the count itself, because the addresses are withheld from that caller.
  */
 function describeChannels(rule: AlertRule): string {
   if (rule.channels.length === 0) {
     return NO_CHANNELS_LABEL;
   }
-  const recipients = rule.channel_config?.recipients.length ?? 0;
+  const config = rule.channel_config;
+  const recipients =
+    config === null
+      ? 0
+      : 'recipients' in config
+        ? config.recipients.length
+        : config.recipient_count;
   return rule.channels
     .map((channel) =>
       channel === 'email'

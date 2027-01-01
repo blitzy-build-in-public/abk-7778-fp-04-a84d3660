@@ -3,10 +3,11 @@
 The module is the whole body surface of the host routes (plan 0.7.3), and this suite pins the
 rules its own docstrings state: a host name is ``^[a-z0-9-]{1,64}$`` and is neither trimmed nor
 case-folded; a host carries at most 32 labels whose keys match ``^[a-z0-9._-]{1,64}$`` and whose
-values are at most 256 characters; a log source's path is absolute and confined under its
-``allowed_root`` on a path boundary, and the normalised path is what the model returns; a service
-check's ``kind`` fixes which of ``port`` and ``path`` are meaningful, while the update models judge
-no cross-field rule because a partial body names only the members it changes.
+values are at most 256 characters of printable text — no C0 control character, DEL or unpaired
+surrogate; a log source's path is absolute and confined under its ``allowed_root`` on a path
+boundary, and the normalised path is what the model returns; a service check's ``kind`` fixes which
+of ``port`` and ``path`` are meaningful, while the update models judge no cross-field rule because
+a partial body names only the members it changes.
 
 Three properties are pinned here because a later change could quietly reverse them. Every model is
 closed (``extra="forbid"``), so a member the contract does not declare is refused instead of
@@ -73,6 +74,7 @@ PLUS_TWO = timezone(timedelta(hours=2))
 _HOST_NAME_RULE = "host name must match ^[a-z0-9-]{1,64}$"
 _LABEL_KEY_RULE = "label key must match ^[a-z0-9._-]{1,64}$"
 _LABEL_VALUE_RULE = "label value must be at most 256 characters"
+_LABEL_VALUE_TEXT_RULE = "label value must not contain control characters or unpaired surrogates"
 _LABEL_COUNT_RULE = "a host may carry at most 32 labels"
 _LOG_PATH_ABSOLUTE_RULE = "log path must be an absolute path"
 _ALLOWED_ROOT_ABSOLUTE_RULE = "allowed_root must be an absolute path"
@@ -314,9 +316,56 @@ def test_host_create_refuses_labels_outside_the_bounds(labels: dict[str, str], r
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("a\x00b", id="nul-byte"),
+        pytest.param("a\x07b", id="bell"),
+        pytest.param("a\nb", id="newline"),
+        pytest.param("a\x1fb", id="unit-separator"),
+        pytest.param("a\x7fb", id="del"),
+        pytest.param("a\ud800b", id="lone-surrogate"),
+        pytest.param("a\udfffb", id="lone-surrogate-at-the-top-of-the-range"),
+    ],
+)
+def test_host_create_refuses_a_label_value_carrying_control_characters_or_a_surrogate(
+    value: str,
+) -> None:
+    """``host_labels.value`` is a UTF-8 ``text`` column written verbatim.
+
+    PostgreSQL refuses a NUL byte outright and no UTF-8 encoding can carry a lone
+    surrogate, so both reached the driver and failed the ``INSERT`` as an unhandled
+    ``500`` (QA-O002-F04-BACKEND-SCHEMA-CHARS). The boundary refuses them instead, at
+    the ``labels`` member the client named.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        HostCreate(name="sim-a", labels={"env": value})
+
+    assert _errors(excinfo) == [
+        ("value_error", ("labels",), f"Value error, {_LABEL_VALUE_TEXT_RULE}")
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("prod value", id="space"),
+        pytest.param("café", id="accented-latin"),
+        pytest.param("東京", id="cjk"),
+        pytest.param("deployed 🚀", id="astral-emoji"),
+    ],
+)
+def test_host_create_accepts_a_label_value_of_printable_text(value: str) -> None:
+    """The character rule refuses controls only: a space, any script and an emoji pass."""
+    created = HostCreate(name="sim-a", labels={"env": value})
+
+    assert created.labels == {"env": value}
+
+
+@pytest.mark.parametrize(
     ("labels", "refused", "rule"),
     [
         pytest.param({"env": "hunter2" * 40}, "hunter2", _LABEL_VALUE_RULE, id="value"),
+        pytest.param({"env": "hunter2\x00"}, "hunter2", _LABEL_VALUE_TEXT_RULE, id="value-text"),
         pytest.param({"Hunter2": "prod"}, "Hunter2", _LABEL_KEY_RULE, id="key"),
     ],
 )
@@ -390,6 +439,27 @@ def test_a_host_update_validates_a_name_and_labels_it_was_given() -> None:
         HostUpdate.model_validate({"labels": {"env": "v" * 257}})
 
     assert _errors(excinfo) == [("value_error", ("labels",), f"Value error, {_LABEL_VALUE_RULE}")]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("a\x00b", id="nul-byte"),
+        pytest.param("a\x07b", id="control-character"),
+        pytest.param("a\x7fb", id="del"),
+        pytest.param("a\ud800b", id="lone-surrogate"),
+    ],
+)
+def test_a_host_update_refuses_a_label_value_carrying_control_characters_or_a_surrogate(
+    value: str,
+) -> None:
+    """``PATCH /hosts/{id}`` judges ``labels`` with the same rules as ``POST /hosts``."""
+    with pytest.raises(ValidationError) as excinfo:
+        HostUpdate.model_validate({"labels": {"env": value}})
+
+    assert _errors(excinfo) == [
+        ("value_error", ("labels",), f"Value error, {_LABEL_VALUE_TEXT_RULE}")
+    ]
 
 
 # ------------------------------------------------------------------------------- host read

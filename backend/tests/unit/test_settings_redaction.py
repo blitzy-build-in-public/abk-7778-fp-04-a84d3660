@@ -71,12 +71,23 @@ _ENCODED_CREDENTIAL_QUERY = (
 # Runs of the characters the DSN scheme class matches — letters and ``+`` — long
 # enough that a scheme scanned quadratically costs minutes while one scanned
 # linearly costs milliseconds: 200 KB of it took about 150 s inside `redact()`
-# before the lookbehind guard on `_DSN_CREDENTIAL_PATTERN` and takes about 10 ms
+# before the lookbehind guard on the DSN scheme search and takes about 10 ms
 # after. Each is one run holding no ``://``, so no DSN match can start in it.
 _LONG_LETTER_RUN = "a" * 200_000
 _LONG_MIXED_CASE_RUN = "aB" * 100_000
 _LONG_PLUS_LETTER_RUN = "a+" * 100_000
-# The wall-clock ceiling the linearity regression allows a 200 KB run: two orders
+# Whitespace-free tokens of repeated scheme starts — the shape that made the
+# webhook pattern quadratic, because at every ``http(s)://`` start it rescanned
+# the rest of the token for a marker: 14 KB of it took 381 ms inside `redact()`
+# and 112 KB took 24 s, which holds the logging lock and the event loop thread.
+# The one with an ``@`` ahead of the schemes also drives the DSN password scan
+# through every start position, and the last carries its only marker at the very
+# end of the token.
+_REPEATED_HTTP_SCHEMES = "http://" * 25_000
+_REPEATED_HTTPS_SCHEMES = "https://h/" * 20_000
+_AT_THEN_REPEATED_HTTP_SCHEMES = "@" + "http://" * 25_000
+_REPEATED_HTTP_SCHEMES_THEN_WEBHOOK = "http://" * 25_000 + "webhook"
+# The wall-clock ceiling the linearity regressions allow a 200 KB run: two orders
 # of magnitude above the ~10 ms a linear scan costs, so it cannot flake on a
 # loaded host, and four orders below the quadratic pattern's ~150 s.
 _LINEAR_REDACTION_BUDGET_SECONDS = 5.0
@@ -196,6 +207,52 @@ def test_webhook_url_redacted_on_any_host(url: str) -> None:
     assert redact(f"posting to {url} now") == "posting to *** now"
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            "http://ahttps://hooks.example.com/x",
+            "***",
+            id="marker-behind-a-later-scheme-in-the-same-token",
+        ),
+        pytest.param(
+            "http://a.com/x(https://hooks.slack.com/y",
+            "***",
+            id="second-scheme-in-one-url-token",
+        ),
+        pytest.param(
+            "(https://hooks.slack.com/y",
+            "(***",
+            id="prefix-before-the-scheme-stays-readable",
+        ),
+        pytest.param(
+            "slack-https://example.com/x",
+            "slack-https://example.com/x",
+            id="marker-before-the-scheme-is-not-a-webhook-url",
+        ),
+        pytest.param(
+            "webhook=http://example.com/cb",
+            "webhook=http://example.com/cb",
+            id="marker-outside-the-url-token-is-not-redacted",
+        ),
+        pytest.param(
+            "xhttp://a/webhook",
+            "xhttp://a/webhook",
+            id="scheme-inside-a-longer-word-has-no-word-boundary",
+        ),
+    ],
+)
+def test_webhook_url_masking_keeps_the_whole_match_set(text: str, expected: str) -> None:
+    """The linear tokenising pass masks exactly the URLs the old pattern masked.
+
+    A marker outside the URL token or a scheme with word characters in front of
+    it is not a webhook URL; a token holding two schemes whose suffix carries a
+    marker is masked whole from the leftmost scheme, leaving only the characters
+    before that scheme readable.
+    """
+    assert redact(text) == expected
+
+
 def test_padded_basic_credential_does_not_swallow_the_next_field() -> None:
     """The padding of a base64 credential is an ``=`` too."""
     header = f"Authorization: Basic {_BASIC_CREDENTIAL} status=401"
@@ -256,6 +313,38 @@ def test_dsn_password_is_redacted_whatever_the_scheme_looks_like(text: str, expe
     assert redact(text) == expected
 
 
+def test_a_dsn_password_may_carry_a_scheme_of_its_own() -> None:
+    """The linear DSN walk takes the password up to the next ``@``, ``://`` included.
+
+    The password class never excluded a colon or a slash, so a password holding
+    ``://`` is masked whole; stopping the walk at the second scheme would leave
+    part of the credential in the log line.
+    """
+    password = "unit" + "://" + "pw"
+    text = "postgresql://u:" + password + "@h"
+
+    redacted = redact(text)
+
+    assert redacted == "postgresql://u:***@h"
+    assert password not in redacted
+
+
+def test_a_scheme_token_with_no_at_sign_is_left_alone_beside_a_dsn() -> None:
+    """A token carrying ``://`` but no ``@`` cannot hold a DSN credential.
+
+    The walk dismisses such a token in constant time while it redacts the DSN
+    beside it, so a value carrying both keeps the credential-free token readable.
+    """
+    text = f"connect {_DSN} then a://b/c"
+
+    redacted = redact(text)
+
+    assert redacted == (
+        "connect postgresql+asyncpg://fleetview:***@postgres:5432/fleetview then a://b/c"
+    )
+    assert _DSN_PASSWORD not in redacted
+
+
 @pytest.mark.parametrize(
     "run",
     [
@@ -279,6 +368,44 @@ def test_redacting_a_long_run_of_scheme_characters_stays_linear(run: str) -> Non
     elapsed = time.perf_counter() - started
 
     assert redacted == run
+    assert elapsed < _LINEAR_REDACTION_BUDGET_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(_REPEATED_HTTP_SCHEMES, _REPEATED_HTTP_SCHEMES, id="repeated-http-schemes"),
+        pytest.param(_REPEATED_HTTPS_SCHEMES, _REPEATED_HTTPS_SCHEMES, id="repeated-https-schemes"),
+        pytest.param(
+            _AT_THEN_REPEATED_HTTP_SCHEMES,
+            _AT_THEN_REPEATED_HTTP_SCHEMES,
+            id="at-before-repeated-http-schemes",
+        ),
+        pytest.param(
+            _REPEATED_HTTP_SCHEMES_THEN_WEBHOOK, "***", id="marker-at-the-end-still-redacts"
+        ),
+    ],
+)
+def test_redacting_a_long_run_of_repeated_scheme_starts_stays_linear(
+    text: str, expected: str
+) -> None:
+    """Repeated scheme starts cost one scan, not one scan from every start position.
+
+    ``redact()`` runs the webhook and DSN patterns on every log record message
+    and argument while the logging lock is held, so a pattern that rescans the
+    tail from every ``http(s)://`` start would hold that lock — and the event
+    loop thread — for tens of seconds on a 200 KB string a caller can influence:
+    the old webhook pattern measured 381 ms at 14 KB and 24 s at 112 KB, and the
+    old DSN password scan about 10 s at 175 KB. Both are linear now, so the
+    ceiling sits two orders of magnitude above the real cost. The first three
+    tokens hold no webhook marker and come back unchanged; the fourth carries a
+    marker at its very end, which still redacts the whole token.
+    """
+    started = time.perf_counter()
+    redacted = redact(text)
+    elapsed = time.perf_counter() - started
+
+    assert redacted == expected
     assert elapsed < _LINEAR_REDACTION_BUDGET_SECONDS
 
 

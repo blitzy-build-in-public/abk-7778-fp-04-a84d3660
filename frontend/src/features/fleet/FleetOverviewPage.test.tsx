@@ -66,7 +66,7 @@ import type {
 import { queryKeys } from '../../api/queries';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
-import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders, seedSessionHint } from '../../test/render';
 import type {
   FetchStub,
   FetchStubHandlers,
@@ -630,6 +630,7 @@ function perHostPaths(harness: PageHarness): string[] {
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
   // AAP 0.14.2: no wall clock. The clock pins "now" for report ages and the
   // fake timers hold back the page's one-second display tick and its 15-second

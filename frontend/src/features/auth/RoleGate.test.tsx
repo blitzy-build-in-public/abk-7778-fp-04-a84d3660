@@ -38,7 +38,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AuthUser } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
-import { createFetchStub, renderWithProviders } from '../../test/render';
+import { createFetchStub, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
 import { RoleGate } from './RoleGate';
 
@@ -127,6 +127,7 @@ function requestGate(): RequestGate {
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
 });
 
 afterEach(() => {

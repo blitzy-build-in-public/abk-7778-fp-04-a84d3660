@@ -317,9 +317,16 @@ async def test_an_admin_creates_a_rule_and_it_round_trips_under_rule(
     assert rule["enabled"] is True
     assert isinstance(rule["id"], int)
 
-    listed = await client.request("GET", "/api/v1/alert-rules", headers=viewer_headers)
+    listed = await client.request("GET", "/api/v1/alert-rules", headers=admin_headers)
     assert listed.status_code == 200
     assert listed.json() == [{"rule": rule, "overrides": []}]
+
+    # The same rule read by a viewer: the recipients are reduced to their count.
+    hidden = await client.request("GET", "/api/v1/alert-rules", headers=viewer_headers)
+    assert hidden.status_code == 200
+    assert hidden.json() == [
+        {"rule": {**rule, "channel_config": {"recipient_count": 1}}, "overrides": []}
+    ]
 
 
 async def test_a_duplicate_rule_name_is_a_conflict(
@@ -500,7 +507,8 @@ async def test_a_patch_is_judged_on_the_merged_rule_and_stores_nothing_when_refu
     stored = listed.json()[0]["rule"]
     assert stored["threshold"] == 90.0
     assert stored["comparison"] == "gt"
-    assert stored["channel_config"] == {"recipients": [RECIPIENT]}
+    # The recipient list is untouched: the viewer reads its one recipient as a count.
+    assert stored["channel_config"] == {"recipient_count": 1}
 
 
 async def test_a_patch_can_clear_the_recipients_of_a_slack_only_rule(
@@ -601,7 +609,12 @@ async def test_an_override_upserts_and_answers_under_override(
     assert cleared.json()["override"]["enabled"] is False
 
     listed = await client.request("GET", "/api/v1/alert-rules", headers=viewer_headers)
-    assert listed.json() == [{"rule": rule, "overrides": [cleared.json()["override"]]}]
+    assert listed.json() == [
+        {
+            "rule": {**rule, "channel_config": {"recipient_count": 1}},
+            "overrides": [cleared.json()["override"]],
+        }
+    ]
 
 
 async def test_an_override_threshold_is_bounded_by_the_rules_metric(
@@ -839,7 +852,7 @@ async def test_a_firing_instance_is_listed_with_its_rule_and_host(
     rows = response.json()
     assert len(rows) == 1
     row = rows[0]
-    assert row["rule"] == rule
+    assert row["rule"] == {**rule, "channel_config": {"recipient_count": 1}}
     instance = row["instance"]
     assert instance["state"] == "firing"
     assert instance["host_id"] == database.host_id

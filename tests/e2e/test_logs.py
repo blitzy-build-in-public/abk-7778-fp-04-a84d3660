@@ -28,6 +28,18 @@ it reads, the backend stores the lines and answers search, and the live tail is 
 Nothing here reads a log file on a host — proving the pipeline delivers on its own is the
 point of the module.
 
+Precondition: a host deleted from the fleet keeps its lines. ``log_entries.host_id``
+carries no foreign key to ``hosts`` by design (plan 0.4.5), so ``DELETE /api/v1/hosts/{id}``
+removes the host record and leaves every line it shipped in place until the day partition
+is dropped by retention. On a retained stack — one whose database has had a host deleted and
+re-seeded, which is what a second ``make verify`` run on the same volumes does — a fleet-wide
+phrase search therefore returns those retained lines beside the seeded fleet's, and the
+fleet-wide comparison tolerates them: each one is still checked line by line (its source,
+level, ``evt`` and phrase must be the fixture's), the per-host walks stay exact for the
+seeded hosts, and the fleet total is the seeded total plus the retained lines. Asserting
+the fleet-wide count against the seeded fleet alone would fail a stack whose product
+behaviour is exactly what the plan specifies.
+
 Retention is not waited for. Dropping an expired day partition is a day-boundary behaviour
 the suite cannot wait out, so the window is asserted to be documented and to match the
 default the stack ships with instead of being observed.
@@ -463,7 +475,13 @@ def _assert_every_generation_is_complete(admin: Any, host: dict[str, Any]) -> No
 
 
 def test_search_returns_the_exact_seeded_match_count(admin: Any) -> None:
-    """``payment-gateway`` returns the fixture's own lines for every seeded host."""
+    """``payment-gateway`` returns the fixture's own lines for every seeded host.
+
+    The seeded hosts' counts are exact; a retained stack's lines of a deleted host
+    come back beside them (see the module docstring) and are each held to the
+    fixture's own level, source, ``evt`` and phrase without being counted against
+    the seeded fleet.
+    """
     hosts = _seeded_hosts(admin)
     phrase_records = CORPUS.matching(SEARCH_PHRASE)
     expected_evts = frozenset(record.evt for record in phrase_records)
@@ -515,12 +533,18 @@ def test_search_returns_the_exact_seeded_match_count(admin: Any) -> None:
                 f"evt={evt} carries no timestamp: {item!r}"
             )
 
+    retained_items = [item for item in fleet_items if item["host_id"] not in per_host]
     for item in fleet_items:
-        assert item["host_id"] in per_host, (
-            f"the fleet-wide search returned a line of a host outside the seeded fleet: "
-            f"{item['host_id']!r}"
-        )
-        assert item["source"] in CORPUS.sources, f"unexpected source: {item!r}"
+        if item["host_id"] in per_host:
+            assert item["source"] in CORPUS.sources, f"unexpected source: {item!r}"
+        else:
+            # The deleted host took its log_sources rows with it, and the search
+            # renders the source id as the name of a line whose source row is gone
+            # (app.services.logs.search outer-joins log_sources for exactly that),
+            # so a retained line carries a corpus source or a decimal id.
+            assert item["source"] in CORPUS.sources or str(item["source"]).isdigit(), (
+                f"unexpected source on a retained line: {item!r}"
+            )
         assert item["level"] in CORPUS.levels, f"unexpected level: {item!r}"
         assert SEARCH_PHRASE in str(item["message"]), f"no phrase on the line: {item!r}"
         assert _evt_id(str(item["message"])) in expected_evts, (
@@ -543,14 +567,16 @@ def test_search_returns_the_exact_seeded_match_count(admin: Any) -> None:
             f"its host-scoped search returned {len(evts)}"
         )
 
-    assert len(fleet_items) == expected_total, (
+    assert len(fleet_items) == expected_total + len(retained_items), (
         f"the fleet-wide search returned {len(fleet_items)} lines; the fixture's "
         f"{len(expected_evts)} records per host per generation across {len(per_host)} "
-        f"hosts is {expected_total}"
+        f"hosts is {expected_total}, plus {len(retained_items)} retained line(s) of "
+        f"hosts no longer in the fleet"
     )
     print(
         f"MEASURE fleet total: expected {expected_total} = {len(expected_evts)} per host "
-        f"per generation x {len(per_host)} hosts x k, actual {len(fleet_items)}"
+        f"per generation x {len(per_host)} hosts x k, plus {len(retained_items)} retained "
+        f"line(s) of deleted hosts, actual {len(fleet_items)}"
     )
 
 

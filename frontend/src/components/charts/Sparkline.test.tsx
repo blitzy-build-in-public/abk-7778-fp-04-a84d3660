@@ -248,6 +248,10 @@ describe('Sparkline no data state', () => {
       expect(note.style.color).toBe(rgbOf(colors.textMuted));
       expect(note.style.fontSize).toBe(fontSizes.xs);
       expect(note.style.lineHeight).toBe(String(lineHeight.tight));
+      // One line: the note cannot wrap, so it stays inside the 24 px box and
+      // its min-content width widens the Trend column instead of splitting the
+      // two words over two line boxes (plan 0.6.5).
+      expect(note.style.whiteSpace).toBe('nowrap');
       // The box is the chart's own height, so an empty trend cell keeps its
       // row's height instead of stretching the table (plan 0.6.5).
       expect(surface.style.blockSize).toBe('24px');

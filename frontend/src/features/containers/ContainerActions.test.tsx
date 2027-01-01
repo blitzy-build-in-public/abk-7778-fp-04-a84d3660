@@ -33,7 +33,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AuthUser, Container, ContainerActionResponse } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
-import { createFetchStub, renderWithProviders } from '../../test/render';
+import { createFetchStub, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, StubHandler } from '../../test/render';
 import { ContainerActions } from './ContainerActions';
 
@@ -201,6 +201,7 @@ function installActionStub(respond: StubHandler, user: AuthUser = OPERATOR): Fet
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
 });
 
 afterEach(() => {

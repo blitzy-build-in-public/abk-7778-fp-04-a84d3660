@@ -30,7 +30,7 @@ import type {
   HostSummary,
 } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
-import { createFetchStub, renderWithProviders } from '../../test/render';
+import { createFetchStub, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
 import { AlertActions, validateSilence } from './AlertActions';
 
@@ -163,6 +163,7 @@ function instanceResponse(overrides: Partial<AlertInstance> = {}): StubResponse 
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
 });
 
 afterEach(() => {

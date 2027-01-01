@@ -44,7 +44,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { AuthUser, HostSummary, LogEntry, LogSearchResponse, LogSource } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
-import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchCall, FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
 import {
   DEFAULT_LOG_SEARCH_FILTERS,
@@ -191,6 +191,7 @@ function track<T extends { uninstall(): void }>(resource: T): T {
 beforeEach(() => {
   cleanups = [];
   resetAuthForTests();
+  seedSessionHint();
 });
 
 afterEach(() => {

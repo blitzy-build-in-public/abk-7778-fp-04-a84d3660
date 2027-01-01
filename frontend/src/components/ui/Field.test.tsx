@@ -14,8 +14,11 @@
  * The rest of the contract is the wiring the control reads from the context:
  * `aria-describedby` names only the hint and error that rendered, on ids derived
  * from the generated base, `aria-invalid` appears only for a non-empty error,
- * and `required` mirrors the field. Outside a `Field` a control is inert: it
- * keeps what it was given and gains no association.
+ * and requiredness mirrors the field — the native `required` attribute on the
+ * text controls, `aria-required` on the `Select`, whose empty-valued placeholder
+ * option would otherwise be natively invalid from its first render, before any
+ * submission. Outside a `Field` a control is inert: it keeps what it was given
+ * and gains no association.
  *
  * An error is also announced, not merely described: the message paragraph is a
  * `role="alert"` live region on the same id the control names, so a message
@@ -411,6 +414,94 @@ describe('Field wiring read by its control', () => {
     expect(hintId?.startsWith(control.id)).toBe(false);
     expect(document.getElementById(hintId ?? '')?.textContent).toBe('FQDN or IP address');
     expect(document.getElementById(errorId ?? '')?.textContent).toBe('Host name is required');
+  });
+});
+
+/** One way a select's required state can be set, and what it must render. */
+interface SelectRequiredCase {
+  readonly name: string;
+  /** Whether the enclosing `Field` is required; `undefined` renders no `Field`. */
+  readonly fieldRequired?: boolean;
+  /** The control's own `required` prop, when the case supplies one. */
+  readonly required?: boolean;
+  /** The control's own `aria-required` prop, when the case supplies one. */
+  readonly ariaRequired?: boolean;
+  /** The `aria-required` attribute the DOM must carry; `null` means absent. */
+  readonly ariaRequiredAttr: string | null;
+}
+
+/**
+ * A required `Select` must convey its requirement through `aria-required` and
+ * never through the native `required` attribute: its first option is the
+ * empty-valued placeholder every form offers ("All hosts", "Select a host
+ * first"), so a native `required` attribute puts the control in the `:invalid`
+ * constraint state from its first render, before the operator has submitted
+ * anything (finding RF-06-deploy-host-aria-invalid).
+ */
+const SELECT_REQUIRED_CASES: readonly SelectRequiredCase[] = [
+  {
+    name: 'a required Field marks the select aria-required and never natively required',
+    fieldRequired: true,
+    ariaRequiredAttr: 'true',
+  },
+  {
+    name: 'a select given its own required prop marks itself aria-required',
+    required: true,
+    ariaRequiredAttr: 'true',
+  },
+  {
+    name: 'a select given its own aria-required marks itself aria-required',
+    ariaRequired: true,
+    ariaRequiredAttr: 'true',
+  },
+  {
+    name: 'an unrequired Field leaves the select without aria-required',
+    fieldRequired: false,
+    ariaRequiredAttr: null,
+  },
+  {
+    name: "a select's own aria-required wins over the required Field",
+    fieldRequired: true,
+    ariaRequired: false,
+    ariaRequiredAttr: 'false',
+  },
+];
+
+describe('select required semantics', () => {
+  it.each(SELECT_REQUIRED_CASES)('$name', ({
+    fieldRequired,
+    required,
+    ariaRequired,
+    ariaRequiredAttr,
+  }) => {
+    const control = (
+      <Select value="" aria-required={ariaRequired} required={required} onChange={() => undefined}>
+        <option value="">All hosts</option>
+        <option value="host-a">web-1</option>
+      </Select>
+    );
+    const { container } = render(
+      fieldRequired === undefined ? (
+        control
+      ) : (
+        <Field label="Deploy host" required={fieldRequired}>
+          {control}
+        </Field>
+      ),
+    );
+
+    const element = queryControl(container);
+    if (!(element instanceof HTMLSelectElement)) {
+      throw new Error('the field rendered no <select>');
+    }
+
+    expect(element.getAttribute('aria-required')).toBe(ariaRequiredAttr);
+    // No native `required`, so the resting placeholder value is not missing and
+    // the control is not invalid before anything was submitted.
+    expect(element.hasAttribute('required')).toBe(false);
+    expect(element.required).toBe(false);
+    expect(element.validity.valueMissing).toBe(false);
+    expect(element.getAttribute('aria-invalid')).toBeNull();
   });
 });
 

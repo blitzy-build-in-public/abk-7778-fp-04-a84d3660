@@ -50,6 +50,7 @@ import {
   createFetchStub,
   installWebSocketFake,
   renderWithProviders,
+  seedSessionHint,
 } from '../../test/render';
 import type {
   FetchStub,
@@ -179,6 +180,7 @@ beforeEach(() => {
   // Both stores are module-scoped singletons: the stream hook keeps the held
   // topics and the session hook keeps the token, so neither may carry over.
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
   registry = installWebSocketFake();
 });

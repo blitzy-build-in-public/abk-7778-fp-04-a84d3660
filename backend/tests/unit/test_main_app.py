@@ -5,10 +5,12 @@ server is started — and the stores are stubbed at the module boundary, so noth
 here touches PostgreSQL, InfluxDB or the agent registry. What is asserted is what the
 findings ask of the assembled app: every route module in ``app.api`` mounted under
 ``/api/v1``, the uniform error envelope for ``AppError``, a 429's ``Retry-After``
-header, 422 validation details the login form can read, 404/405 and 500 in the same
-envelope, ``/healthz`` answering 503 only when PostgreSQL is down, the security
-headers on the SPA document, the SPA fallback that never shadows an API path, and the
-lifespan that starts and stops everything even when a store is unavailable.
+header, 422 validation details the login form can read, a driver ``DataError`` as a 422
+that echoes nothing, 404/405 and 500 in the same envelope, ``/healthz`` answering 503
+only when PostgreSQL is down, the security headers on every response with
+``Cache-Control: no-store`` on the API JSON, the admin-gated schema and the absent docs
+page, the SPA fallback that never shadows an API path, and the lifespan that starts and
+stops everything even when a store is unavailable.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import pytest
 from _pytest.logging import LogCaptureFixture
 from fastapi import FastAPI, Request
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import DataError
 from sqlalchemy.orm import make_transient_to_detached
 from sqlalchemy.orm.exc import DetachedInstanceError
 
@@ -37,13 +40,15 @@ from app.db import session as db_session
 from app.db.models import User
 from app.influx import client as influx_client
 from app.main import (
+    API_CACHE_CONTROL,
     API_PREFIX,
     APP_TITLE,
     APP_VERSION,
-    DOCS_URL,
+    DOCUMENT_CACHE_CONTROL,
     HEALTHZ_PATH,
     INDEX_DOCUMENT,
     OPENAPI_URL,
+    SECURITY_HEADERS,
     create_app,
 )
 from app.schemas.common import AppError, ErrorCode
@@ -315,9 +320,10 @@ def test_create_app_declares_the_title_version_and_docs_urls() -> None:
 
     assert app.title == APP_TITLE == "Fleetview"
     assert app.version == APP_VERSION
-    assert app.docs_url == DOCS_URL == "/api/docs"
-    assert app.openapi_url == OPENAPI_URL == "/api/openapi.json"
+    assert app.docs_url is None
+    assert app.openapi_url is None
     assert app.redoc_url is None
+    assert OPENAPI_URL in _registered_route_paths(app)
 
 
 def test_openapi_lists_the_baseline_surfaces_under_the_versioned_prefix() -> None:
@@ -477,6 +483,18 @@ async def test_a_body_that_is_not_json_is_reported_under_the_body_key() -> None:
     assert set(error["details"]["fields"]) == {"body"}
 
 
+async def test_the_api_schema_requires_an_admin_and_no_interactive_docs_page_is_served() -> None:
+    app = _app()
+
+    schema = await _request(app, "GET", OPENAPI_URL)
+    docs = await _request(app, "GET", "/api/docs")
+
+    assert schema.status_code == 401
+    assert _error_body(schema)["code"] == "unauthorized"
+    assert docs.status_code == 404
+    assert _error_body(docs)["code"] == "not_found"
+
+
 async def test_an_unknown_path_answers_the_not_found_envelope() -> None:
     response = await _request(_app(), "GET", "/api/v1/does-not-exist")
 
@@ -514,6 +532,45 @@ async def test_an_unhandled_exception_answers_the_internal_error_envelope() -> N
     assert "RuntimeError" not in response.text
     assert "postgresql" not in response.text
     assert "Traceback" not in response.text
+
+
+async def test_a_driver_data_error_answers_422_without_echoing_the_value_or_the_sql(
+    caplog: LogCaptureFixture,
+) -> None:
+    app = create_app()
+
+    async def unstorable() -> None:
+        raise DataError(
+            "INSERT INTO hosts (id, labels) VALUES ($1, $2)",
+            {"labels": "a\x00b"},
+            Exception('invalid byte sequence for encoding "UTF8": 0x00'),
+        )
+
+    _add_probe_route(app, "/__probe__/unstorable", unstorable)
+
+    with caplog.at_level(logging.WARNING, logger="app.main"):
+        response = await _request(app, "GET", "/__probe__/unstorable", raise_app_exceptions=False)
+
+    assert response.status_code == 422
+    error = _error_body(response)
+    assert error["code"] == "validation_error"
+    assert error["details"] == {}
+    assert "INSERT INTO" not in response.text
+    assert "invalid byte sequence" not in response.text
+    assert "\x00" not in response.text
+    assert "\\u0000" not in response.text
+    assert "Traceback" not in response.text
+
+    records = [record for record in caplog.records if record.name == "app.main"]
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == logging.WARNING
+    assert "DataError" in record.getMessage()
+    assert "/__probe__/unstorable" in record.getMessage()
+    assert "INSERT INTO" not in record.getMessage()
+    assert "invalid byte sequence" not in record.getMessage()
+    assert "\x00" not in record.getMessage()
+    assert "\\u0000" not in record.getMessage()
 
 
 # ----------------------------------------------------------------------------- /healthz
@@ -700,7 +757,7 @@ async def test_healthz_never_carries_a_credential_in_any_detail(
 # -------------------------------------------------------------------------- middleware
 
 
-async def test_security_headers_are_on_the_spa_document_and_not_on_api_json(
+async def test_security_headers_are_on_every_response_and_no_store_on_api_json(
     bundle: Path,
     monkeypatch: pytest.MonkeyPatch,
     idle_scheduler: Scheduler,
@@ -725,8 +782,10 @@ async def test_security_headers_are_on_the_spa_document_and_not_on_api_json(
     assert document.headers["x-content-type-options"] == "nosniff"
     assert document.headers["referrer-policy"] == "no-referrer"
     assert document.headers["x-frame-options"] == "DENY"
-    assert "content-security-policy" not in health.headers
-    assert "x-frame-options" not in health.headers
+    assert document.headers["cache-control"] == DOCUMENT_CACHE_CONTROL
+    for name, value in SECURITY_HEADERS:
+        assert health.headers[name.lower()] == value, name
+    assert health.headers["cache-control"] == API_CACHE_CONTROL == "no-store"
 
 
 async def test_responses_carry_a_request_id_and_the_access_log_omits_the_query_string(

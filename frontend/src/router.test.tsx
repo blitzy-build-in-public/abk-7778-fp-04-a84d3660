@@ -69,7 +69,7 @@ import { App, AppErrorBoundary } from './App';
 import { resetAuthForTests } from './hooks/useAuth';
 import { resetStreamForTests } from './hooks/useStream';
 import { AppRoutes } from './router';
-import { createFetchStub, installWebSocketFake, renderWithProviders } from './test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders, seedSessionHint } from './test/render';
 import type {
   FetchStub,
   FetchStubHandlers,
@@ -350,6 +350,17 @@ function installStub(handlers: FetchStubHandlers): FetchStub {
   return stub;
 }
 
+/**
+ * Installs the handlers of a signed-in browser: the session-presence hint the
+ * bootstrap probe is gated on, then the handlers themselves. A case whose
+ * subject is a signed-out visitor uses `installStub(anonymousHandlers())`
+ * instead, which leaves the hint absent so the load sends no probe at all.
+ */
+function installSessionStub(handlers: FetchStubHandlers): FetchStub {
+  seedSessionHint();
+  return installStub(handlers);
+}
+
 /** Renders the real route table at `route` with a witness of the router's location. */
 function mountRoutes(route: string): void {
   renderWithProviders(
@@ -456,7 +467,7 @@ describe('AppRoutes: the public and guarded split', () => {
 
 describe('AppRoutes: a signed-in screen inside the shell', () => {
   it('renders /alerts inside AppShell with the primary navigation and the Alerts screen', async () => {
-    installStub({
+    installSessionStub({
       ...sessionHandlers(OPERATOR),
       ...SHELL_HANDLERS,
       'GET /api/v1/alerts': () => ({ body: [FIRING_ROW] }),
@@ -495,7 +506,7 @@ describe('AppRoutes: a signed-in screen inside the shell', () => {
 describe('App: the composition main.tsx mounts', () => {
   it('serves a routed deep link through the providers with one session bootstrap', async () => {
     window.history.pushState({}, '', '/alerts');
-    const stub = installStub({
+    const stub = installSessionStub({
       ...sessionHandlers(OPERATOR),
       ...SHELL_HANDLERS,
       'GET /api/v1/alerts': () => ({ body: [FIRING_ROW] }),
@@ -529,7 +540,7 @@ describe('App: the composition main.tsx mounts', () => {
 
 describe('AppRoutes: /settings is admin-only', () => {
   it('tells an operator the screen requires the admin role and reads none of its panels', async () => {
-    const stub = installStub({
+    const stub = installSessionStub({
       ...sessionHandlers(OPERATOR),
       ...SHELL_HANDLERS,
       ...SETTINGS_HANDLERS,
@@ -545,7 +556,7 @@ describe('AppRoutes: /settings is admin-only', () => {
   });
 
   it('renders the Settings screen and its three panels for an admin', async () => {
-    installStub({ ...sessionHandlers(ADMIN), ...SHELL_HANDLERS, ...SETTINGS_HANDLERS });
+    installSessionStub({ ...sessionHandlers(ADMIN), ...SHELL_HANDLERS, ...SETTINGS_HANDLERS });
 
     mountRoutes('/settings');
 
@@ -572,7 +583,7 @@ describe('AppRoutes: /settings is admin-only', () => {
 
 describe('AppRoutes: the host detail layout and its sections', () => {
   it('renders the host layout with the index Metrics section at /hosts/:id', async () => {
-    installStub({ ...sessionHandlers(OPERATOR), ...SHELL_HANDLERS, ...HOST_HANDLERS });
+    installSessionStub({ ...sessionHandlers(OPERATOR), ...SHELL_HANDLERS, ...HOST_HANDLERS });
 
     mountRoutes(`/hosts/${HOST_ID}`);
 
@@ -598,7 +609,7 @@ describe('AppRoutes: the host detail layout and its sections', () => {
   });
 
   it('routes /hosts/:id/containers to the Containers card with the route host id', async () => {
-    const stub = installStub({
+    const stub = installSessionStub({
       ...sessionHandlers(OPERATOR),
       ...SHELL_HANDLERS,
       ...HOST_HANDLERS,
@@ -628,7 +639,7 @@ describe('AppRoutes: the host detail layout and its sections', () => {
   });
 
   it('routes /hosts/:id/logs to the Logs tab with the route host id', async () => {
-    const stub = installStub({
+    const stub = installSessionStub({
       ...sessionHandlers(OPERATOR),
       ...SHELL_HANDLERS,
       ...HOST_HANDLERS,
@@ -678,7 +689,7 @@ describe('AppRoutes: the host detail layout and its sections', () => {
 
 describe('AppRoutes: a screen split out of the initial bundle', () => {
   it('resolves /topology through the shell suspense boundary and renders it inside the shell', async () => {
-    const stub = installStub({
+    const stub = installSessionStub({
       ...sessionHandlers(OPERATOR),
       ...SHELL_HANDLERS,
       'GET /api/v1/topology': () => ({ body: TOPOLOGY_SNAPSHOT }),
@@ -720,7 +731,7 @@ describe('AppRoutes: an address no route names', () => {
     '/no-such-screen',
     '/toString',
   ])('renders the not-found state inside the shell at %s rather than a blank screen', async (route) => {
-    installStub({ ...sessionHandlers(OPERATOR), ...SHELL_HANDLERS });
+    installSessionStub({ ...sessionHandlers(OPERATOR), ...SHELL_HANDLERS });
 
     mountRoutes(route);
 

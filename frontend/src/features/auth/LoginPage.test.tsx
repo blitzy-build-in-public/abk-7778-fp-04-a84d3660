@@ -30,7 +30,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AuthUser } from '../../api/types';
 import { bootstrapAuth, refreshNow, resetAuthForTests } from '../../hooks/useAuth';
-import { createFetchStub, renderWithProviders } from '../../test/render';
+import { createFetchStub, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, FetchStubHandlers, StubResponse } from '../../test/render';
 import { LoginPage } from './LoginPage';
 
@@ -113,6 +113,9 @@ afterEach(() => {
 describe('LoginPage — the session store\u2019s own fault', () => {
   it('shows the fault a cold-start bootstrap records instead of an unexplained form', async () => {
     installStub({ 'POST /api/v1/auth/refresh': () => SERVER_ERROR });
+    // Only a browser holding the session hint reaches the probe at all, and it
+    // is that answer's fault the screen has to show.
+    seedSessionHint();
 
     // The real order of events: the screen mounts while the session is still
     // unresolved, then the bootstrap fails under it.
@@ -131,6 +134,7 @@ describe('LoginPage — the session store\u2019s own fault', () => {
         throw new Error('socket hang up');
       },
     });
+    seedSessionHint();
     await bootstrapAuth();
 
     renderLogin();
@@ -139,8 +143,15 @@ describe('LoginPage — the session store\u2019s own fault', () => {
   });
 
   it('stays silent on a refused cold start, so a signed-out visitor sees only the form', async () => {
-    installStub({ 'POST /api/v1/auth/refresh': () => UNAUTHORIZED });
+    const stub = installStub({ 'POST /api/v1/auth/refresh': () => UNAUTHORIZED });
+    // The hint is what makes the load probe at all: a browser whose session
+    // cookie expired before its hint did. The refusal itself settles the
+    // question silently, and it is that answer this case is about.
+    seedSessionHint();
     await bootstrapAuth();
+
+    // The refusal path ran: the probe went out and was turned away.
+    expect(stub.callsFor('POST', '/api/v1/auth/refresh')).toHaveLength(1);
 
     renderLogin();
 
@@ -157,6 +168,7 @@ describe('LoginPage — the session store\u2019s own fault', () => {
       },
       'GET /api/v1/auth/me': () => ({ body: ADMIN }),
     });
+    seedSessionHint();
     await bootstrapAuth();
     // The refresh is refused: the store ends the session and records why.
     await refreshNow();
@@ -175,6 +187,7 @@ describe('LoginPage — the session store\u2019s own fault', () => {
       },
       'GET /api/v1/auth/me': () => ({ body: ADMIN }),
     });
+    seedSessionHint();
     await bootstrapAuth();
 
     renderLogin();

@@ -12,10 +12,18 @@
  * `Field` resolves the `aria-describedby` list and the invalid/required flags
  * once and the three controls read them, so a call site writes
  * `<Field label="Host name"><TextInput ... /></Field>` and gets the label
- * association, the hint and error descriptions, `aria-invalid` and `required`
- * with no boilerplate. An explicit `aria-describedby`, `aria-invalid` or
- * `required` on the control always wins over the context, because a caller who
- * supplied one is describing the control from outside the field.
+ * association, the hint and error descriptions and `aria-invalid` with no
+ * boilerplate. Requiredness reaches the text controls as the native `required`
+ * attribute and reaches `Select` as `aria-required` instead: a select's
+ * placeholder option has an empty value, so a native `required` attribute makes
+ * it `:invalid` — and Chrome's accessibility tree reports the combobox invalid
+ * — from the moment it renders, before the operator has submitted anything.
+ * Every form in the product validates on submit and marks the control
+ * `aria-invalid` only when its own validation fails, so `aria-required` carries
+ * the requirement without that false constraint state. An explicit
+ * `aria-describedby`, `aria-invalid`, `aria-required` or `required` on the
+ * control always wins over the context, because a caller who supplied one is
+ * describing the control from outside the field.
  *
  * An explicit `id` on the control wins over the context id for the same reason,
  * and the label follows it: a control that carries its own `id` registers that
@@ -275,9 +283,12 @@ export interface FieldProps {
   /** Validation message; a non-empty value makes the control `aria-invalid`. */
   error?: string;
   /**
-   * Marks the field required: a visible marker on the label and the native
-   * `required` attribute on the control, so the requirement is conveyed by
-   * semantics rather than by the marker alone.
+   * Marks the field required: a visible marker on the label and a required
+   * semantic on the control, so the requirement is conveyed by semantics rather
+   * than by the marker alone. `TextInput` and `TextArea` carry the native
+   * `required` attribute; `Select` carries `aria-required` instead, because a
+   * select whose placeholder option has an empty value is `:invalid` from its
+   * first render under the native `required` attribute.
    */
   required?: boolean;
   /** The control inside the field, normally one `TextInput`, `Select` or `TextArea`. */
@@ -390,9 +401,11 @@ export function Field({
           {required ? (
             // The marker sits beside the `<label>` rather than inside it, so the
             // label's text is exactly the label and the accessible name stays
-            // clean. The native `required` attribute is what tells assistive
-            // technology the field is required; the marker is decorative and
-            // stays out of the accessibility tree instead of being read out.
+            // clean. The control's own required semantic — the native `required`
+            // attribute on the text controls, `aria-required` on the `Select` —
+            // is what tells assistive technology the field is required; the
+            // marker is decorative and stays out of the accessibility tree
+            // instead of being read out.
             <span aria-hidden="true" style={requiredMarkerStyle}>
               *
             </span>
@@ -611,9 +624,10 @@ export function TextInput({
  * ========================================================================== */
 
 /**
- * Props of {@link Select}: every native `<select>` attribute passes through,
- * its label, description and invalid state come from the enclosing
- * {@link Field}, and styling is token-only.
+ * Props of {@link Select}: every native `<select>` attribute passes through
+ * except `required`, which becomes `aria-required` on the rendered control; its
+ * label, description and invalid state come from the enclosing {@link Field},
+ * and styling is token-only.
  */
 export interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
   /** React 19 ref prop; it points at the `<select>`. */
@@ -624,6 +638,16 @@ export interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
  * Native `<select>`. Its `<option>`s arrive as children — there is no `options`
  * prop — and the element keeps its own type-ahead, arrow-key and listbox
  * behaviour, which is this control's keyboard path.
+ *
+ * Requiredness is conveyed with `aria-required` and never with the native
+ * `required` attribute. A select's placeholder option carries an empty value, so
+ * a native `required` attribute puts the control in the `:invalid` constraint
+ * state — and Chrome's accessibility tree reports it invalid — from the moment
+ * it renders, before the operator has submitted anything, while that placeholder
+ * ("All hosts", "Select a host first") is the control's valid resting choice.
+ * Every form in the product validates on submit and marks the control
+ * `aria-invalid` only when its own validation fails, so `aria-required` states
+ * the requirement without the false constraint state.
  */
 export function Select({
   id,
@@ -631,6 +655,7 @@ export function Select({
   ref,
   'aria-describedby': ariaDescribedBy,
   'aria-invalid': ariaInvalid,
+  'aria-required': ariaRequired,
   required,
   disabled,
   onMouseEnter,
@@ -646,6 +671,12 @@ export function Select({
   const invalid = isInvalidControl(wiring.ariaInvalid);
   const hover = useControlHover(onMouseEnter, onMouseLeave, disabled !== true);
 
+  // An own `aria-required` wins over the field's flag, and an unrequired select
+  // omits the attribute altogether — the same shape `aria-invalid` takes. The
+  // native `required` attribute is deliberately not rendered: see the comment on
+  // `Select` above.
+  const ariaRequiredValue = ariaRequired ?? (wiring.required ? true : undefined);
+
   return (
     <select
       {...rest}
@@ -654,7 +685,7 @@ export function Select({
       disabled={disabled}
       aria-describedby={wiring.describedBy}
       aria-invalid={wiring.ariaInvalid}
-      required={wiring.required}
+      aria-required={ariaRequiredValue}
       onMouseEnter={hover.onMouseEnter}
       onMouseLeave={hover.onMouseLeave}
       style={{

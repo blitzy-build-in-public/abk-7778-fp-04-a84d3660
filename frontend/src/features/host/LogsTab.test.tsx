@@ -59,7 +59,7 @@ import type {
 import { queryKeys } from '../../api/queries';
 import { resetAuthForTests } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
-import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders, seedSessionHint } from '../../test/render';
 import type {
   FetchCall,
   FetchStub,
@@ -235,6 +235,7 @@ beforeEach(() => {
   // Both stores are module-scoped singletons, so neither may carry over from an
   // earlier case (AAP 0.14.2).
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
   // AAP 0.14.2: no wall clock. The fixed instant makes every window an exact
   // value, and the fake clock is advanced deterministically by `settle()`.

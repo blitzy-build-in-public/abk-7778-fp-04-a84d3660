@@ -25,7 +25,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { AuthUser, HostSummary, LogEntry } from '../../api/types';
 import { resetAuthForTests } from '../../hooks/useAuth';
-import { createFetchStub, installWebSocketFake, renderWithProviders } from '../../test/render';
+import { createFetchStub, installWebSocketFake, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, FetchStubHandlers } from '../../test/render';
 import { EMPTY_TAIL_BUFFER, LiveTailPanel, appendTailLines, toTailRows } from './LiveTailPanel';
 import type { LogViewerRow } from './LogViewer';
@@ -105,6 +105,7 @@ function track<T extends { uninstall(): void }>(resource: T): T {
 beforeEach(() => {
   cleanups = [];
   resetAuthForTests();
+  seedSessionHint();
 });
 
 afterEach(() => {

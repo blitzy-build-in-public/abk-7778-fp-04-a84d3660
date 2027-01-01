@@ -8,6 +8,7 @@ paging types from here without closing a cycle.
 
 from __future__ import annotations
 
+import re
 import secrets
 import threading
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ __all__ = [
     "new_ulid",
     "validate_email_address",
     "validated_host_id",
+    "validated_text",
 ]
 
 
@@ -366,6 +368,37 @@ def validated_host_id(value: str) -> str:
             message=_HOST_ID_RULE,
             status_code=422,
         ) from error
+
+
+# Characters a stored string may not carry: the C0 controls (``\x00``-``\x1f``), DEL
+# (``\x7f``) and the surrogate code points (``\ud800``-``\udfff``). PostgreSQL refuses
+# a NUL byte in a UTF-8 text value outright — the driver fails the statement with
+# ``invalid byte sequence for encoding "UTF8": 0x00`` — and a lone surrogate is not a
+# Unicode scalar value at all, so no ``text`` column can hold it either: a value
+# carrying either one reaches the driver and comes back as an unhandled ``500``
+# instead of being refused at the boundary as the caller's own ``422``. The remaining
+# members of the class are never legitimate data in the fields that gate on this
+# rule: the value is stored verbatim and rendered back to the dashboard, where a
+# newline or an escape sequence rewrites what whoever reads it next sees. A plain
+# space (``0x20``), ordinary unicode and astral characters such as emoji pass.
+_FORBIDDEN_TEXT_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+
+
+def validated_text(value: str, rule: str) -> str:
+    """Return ``value`` when a UTF-8 text column can hold it, else raise ``ValueError(rule)``.
+
+    The one definition of "text this control plane may store", so a schema that
+    writes a value verbatim into a ``text`` column refuses what PostgreSQL cannot
+    hold at the request boundary rather than letting the driver fail the statement.
+    ``rule`` is the caller's own rule text — a module constant that names the field
+    and never interpolates the rejected value, which can itself carry a secret-shaped
+    string and reaches both the response body and the log. Raising :class:`ValueError`
+    from a pydantic field validator is what turns the refusal into this API's ``422
+    validation_error`` envelope naming that field instead of a ``500 internal_error``.
+    """
+    if _FORBIDDEN_TEXT_RE.search(value):
+        raise ValueError(rule)
+    return value
 
 
 def _require_aware(value: datetime) -> datetime:

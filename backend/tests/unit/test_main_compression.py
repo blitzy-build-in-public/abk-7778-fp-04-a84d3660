@@ -21,6 +21,7 @@ from fastapi import FastAPI
 
 from app.db import session as db_session
 from app.main import (
+    API_CACHE_CONTROL,
     DOCUMENT_CACHE_CONTROL,
     GZIP_MINIMUM_SIZE,
     IMMUTABLE_CACHE_CONTROL,
@@ -170,8 +171,9 @@ async def test_a_large_json_response_is_gzipped_only_when_gzip_is_offered(
     client that asked for identity. A client that offers nothing or asks for identity
     receives the uncompressed body with no ``Content-Encoding`` and the original length.
     In every case the decoded body is the identity body and the response keeps its
-    request id and its API-only header policy (no security headers, which belong to the
-    dashboard documents alone).
+    request id, the four security headers every response carries and
+    ``Cache-Control: no-store``: the API's header policy is the same around a compressed
+    body as around an identity one.
     """
     app = _app()
     _add_probe_route(app, "/api/v1/__probe__/large", _large_json)
@@ -187,8 +189,9 @@ async def test_a_large_json_response_is_gzipped_only_when_gzip_is_offered(
     assert response.json() == identity.json()
     assert response.headers["content-type"] == identity.headers["content-type"]
     assert response.headers["x-request-id"]
-    assert "content-security-policy" not in response.headers
-    assert "x-frame-options" not in response.headers
+    for name, value in SECURITY_HEADERS:
+        assert response.headers[name.lower()] == value, name
+    assert response.headers["cache-control"] == API_CACHE_CONTROL
     if content_encoding is None:
         assert "content-encoding" not in response.headers
         assert response.headers["content-length"] == str(len(identity.content))

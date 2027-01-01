@@ -36,7 +36,7 @@ import type { AuthUser, Role, User } from '../../api/types';
 import { refreshNow, resetAuthForTests, useAuth } from '../../hooks/useAuth';
 import type { AuthStatus } from '../../hooks/useAuth';
 import { resetStreamForTests } from '../../hooks/useStream';
-import { createFetchStub, renderWithProviders } from '../../test/render';
+import { createFetchStub, renderWithProviders, seedSessionHint } from '../../test/render';
 import type { FetchStub, FetchStubHandlers } from '../../test/render';
 import { colors } from '../../theme';
 import { UsersPanel } from './UsersPanel';
@@ -204,6 +204,7 @@ function save(dialog: HTMLElement): void {
 
 beforeEach(() => {
   resetAuthForTests();
+  seedSessionHint();
   resetStreamForTests();
 });
 

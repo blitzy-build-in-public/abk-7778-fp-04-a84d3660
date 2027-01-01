@@ -92,7 +92,7 @@ import { Field, Select } from '../../components/ui/Field';
 import { StateMessage } from '../../components/ui/StateMessage';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
-import { RANGE_OPTIONS, rangeDurationMs, rangeToWindow } from '../../hooks/useMetricRange';
+import { RANGE_OPTIONS, rangeDurationMs, rangeToLookback } from '../../hooks/useMetricRange';
 import type { TimeRange } from '../../hooks/useMetricRange';
 import { useNow } from '../../hooks/useNow';
 import { colors, fonts, fontSizes, lineHeight, space, spacePx } from '../../theme';
@@ -906,23 +906,35 @@ function ageMomentOf(instance: AlertInstance, now: number): AgeMoment {
  * ========================================================================== */
 
 /**
- * The `TimeRange` a `from`/`to` window corresponds to, or `null` when the
+ * The `TimeRange` the filters' window corresponds to, or `null` when the
  * filters carry no window this control names.
  *
  * The page owns the window in `AlertFilters`, so the range picker reads the
- * window it finds rather than keeping a second opinion: a span that matches one
- * of `RANGE_OPTIONS` is shown as that range, and no window at all is shown as
- * the no-window option, because `GET /api/v1/alerts` applies no window when
- * neither bound is supplied (plan 0.7.3). This control is the only writer of
- * `from`/`to` and measures the span with `rangeToWindow`, the same helper
- * `rangeDurationMs` is read for here, so a window it wrote always reads back as
- * the range that wrote it and the label and the request cannot drift apart
- * (plan 0.6.4 gap 2 — one range implementation for every screen).
+ * window it finds rather than keeping a second opinion: a relative look-back
+ * this control wrote (`-1h` … `-30d`, plan 0.7.3) is matched against
+ * `rangeToLookback`, an absolute `from`/`to` pair whose span equals one of
+ * `RANGE_OPTIONS` is shown as that range, and no window at all is shown as the
+ * no-window option, because `GET /api/v1/alerts` applies no window when neither
+ * bound is supplied (plan 0.7.3). The window the control writes is translated
+ * by `rangeToLookback` and an absolute one reads back through
+ * `rangeDurationMs`, both taken from `RANGE_OPTIONS`, so a window the control
+ * wrote always reads back as the range that wrote it and the label and the
+ * request cannot drift apart (plan 0.6.4 gap 2 — one range implementation for
+ * every screen).
  */
 function rangeFromWindow(filters: AlertFilters): TimeRange | null {
   const from = filters.from;
   const to = filters.to;
-  if (from === undefined || to === undefined) {
+  if (from === undefined) {
+    return null;
+  }
+  if (to === undefined) {
+    const lookback = from.trim();
+    for (const option of RANGE_OPTIONS) {
+      if (rangeToLookback(option.value) === lookback) {
+        return option.value;
+      }
+    }
     return null;
   }
   const fromMs = Date.parse(from);
@@ -953,13 +965,28 @@ function withoutKey(filters: AlertFilters, key: 'state' | 'host_id'): AlertFilte
 
 /**
  * The filters with the window dropped, leaving the object that was passed
- * untouched. `All time` asks for no window at all, so both bounds go: the API
- * takes a pair, and with neither supplied it applies no window and lists every
- * retained instance (plan 0.7.3) — the filters the page mounts with.
+ * untouched. `All time` asks for no window at all, so both bounds go: with
+ * neither supplied the API applies no window and lists every retained instance
+ * (plan 0.7.3) — the filters the page mounts with.
  */
 function withoutWindow(filters: AlertFilters): AlertFilters {
   const next: AlertFilters = { ...filters };
   delete next.from;
+  delete next.to;
+  return next;
+}
+
+/**
+ * The filters asking for the range chosen: its relative look-back in `from`,
+ * with no `to` bound at all. The server anchors the upper bound at the instant
+ * each request arrives, so the 30 s poll and every push-driven refetch read the
+ * freshest window of that length instead of a pair frozen when the operator
+ * picked it, and an alert that fires after the choice still lands in the queue
+ * (plan 0.4.5, N5). The look-back replaces any bound already carried, so an
+ * absolute window picked before cannot linger in `to`.
+ */
+function withLookbackWindow(filters: AlertFilters, range: TimeRange): AlertFilters {
+  const next: AlertFilters = { ...filters, from: rangeToLookback(range) };
   delete next.to;
   return next;
 }
@@ -1420,7 +1447,9 @@ function buildCompactColumns(
  * the rows themselves arrive already scoped by the page. Every control reads
  * its selection from `filters` — including the Window filter, whose options are
  * `All time` (no `from`/`to` at all, what the page mounts with) and the five
- * ranges — so a control can never name a window the query is not running under.
+ * ranges, each written as the range's relative look-back in `from` with no `to`
+ * bound so the server anchors the upper bound at request time — so a control
+ * can never name a window the query is not running under.
  * The width the table's own box was last measured at, which decides between the
  * full and the compact layouts, is the only local state.
  */
@@ -1441,8 +1470,8 @@ export function AlertTable({
   const { measureRef, wide } = useWideLayout();
 
   // One instant per render: every row's age and every silence is measured
-  // against the same moment, and a window the picker writes starts from it.
-  // The shared 1 s clock redraws the ages between the screen's 30 s polls.
+  // against the same moment. The shared 1 s clock redraws the ages between the
+  // screen's 30 s polls.
   const liveNow = useNow();
   const nowMs = now ?? liveNow;
   const currentWindow = rangeFromWindow(filters) ?? ANY_VALUE;
@@ -1467,10 +1496,12 @@ export function AlertTable({
     if (option === undefined) {
       return;
     }
-    // Only `from` and `to`: the server picks the resolution from the window, so
-    // no `step`, `bucket` or `resolution` parameter is ever produced (plan 0.6.4).
-    const { from, to } = rangeToWindow(option.value, nowMs);
-    onFiltersChange({ ...filters, from, to });
+    // A relative look-back rather than the pair taken at this click: the server
+    // anchors the upper bound at request time, so the poll and every push
+    // refetch read the freshest window of that length (plan 0.4.5). Only `from`
+    // is ever sent: the server picks the resolution from the window, so no
+    // `step`, `bucket` or `resolution` parameter is produced (plan 0.6.4).
+    onFiltersChange(withLookbackWindow(filters, option.value));
   };
 
   return (

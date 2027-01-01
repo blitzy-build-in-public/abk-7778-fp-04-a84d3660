@@ -81,6 +81,7 @@ from app.db.models import (
     DeploymentTarget,
     Host,
     HostAction,
+    HostLabel,
     LogSource,
     ServiceCheck,
 )
@@ -229,6 +230,59 @@ async def test_patch_host_answers_the_host_wrapper(
     listed = await client.request("GET", "/api/v1/hosts", headers=viewer_headers)
     assert listed.status_code == 200
     assert [row["name"] for row in listed.json()] == ["sim-host-b"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b'{"labels": {"k": "a\\u0000b"}}', id="nul-byte"),
+        pytest.param(b'{"labels": {"k": "a\\ud800b"}}', id="lone-surrogate"),
+    ],
+)
+async def test_patch_host_refuses_a_label_value_the_store_cannot_hold(
+    client: httpx.AsyncClient,
+    admin_headers: dict[str, str],
+    database: _Database,
+    body: bytes,
+) -> None:
+    """A label value PostgreSQL cannot hold is ``422`` naming ``labels``, not a ``500``.
+
+    ``host_labels.value`` is a UTF-8 ``text`` column written verbatim, so a NUL byte (and
+    a lone surrogate, which no UTF-8 encoding can carry) used to reach the driver and
+    fail the ``INSERT`` as an unhandled ``500`` (QA-O002-F04-BACKEND-SCHEMA-CHARS). The
+    body is sent as raw JSON text because a client's own JSON serialiser cannot encode a
+    lone surrogate, while a JSON body can still carry one as the escape ``\ud800``.
+    """
+    seeded = await client.request(
+        "PATCH",
+        f"/api/v1/hosts/{database.host_id}",
+        json={"labels": {"env": "prod"}},
+        headers=admin_headers,
+    )
+    assert seeded.status_code == 200
+
+    refused = await client.request(
+        "PATCH",
+        f"/api/v1/hosts/{database.host_id}",
+        content=body,
+        headers={**admin_headers, "Content-Type": "application/json"},
+    )
+
+    assert refused.status_code == 422
+    error = refused.json()["error"]
+    assert error["code"] == ErrorCode.validation_error.value
+    assert set(error["details"]["fields"]) == {"labels"}
+
+    rows = (
+        (
+            await database.session.execute(
+                sa.select(HostLabel).where(HostLabel.host_id == database.host_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert {row.key: row.value for row in rows} == {"env": "prod"}
 
 
 def _utc_instant(value: object) -> datetime:

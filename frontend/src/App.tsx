@@ -255,8 +255,9 @@ export function App(): ReactElement {
   // `RequireAuth`'s own `useAuth` subscription, so subscribing here would only
   // re-render the boundary and the provider on every session write — a timed
   // token refresh included. `bootstrapAuth()` memoises its in-flight promise,
-  // so this call and the ones `RequireAuth` and `useAuth` make send exactly one
-  // `POST /api/v1/auth/refresh` per page load — including under StrictMode's
+  // so this call and the ones `RequireAuth` and `useAuth` make send at most one
+  // `POST /api/v1/auth/refresh` per page load — one for a browser that holds a
+  // session to restore, none for a signed-out one — including under StrictMode's
   // double-invoked effect.
   useEffect(() => {
     void bootstrapAuth();

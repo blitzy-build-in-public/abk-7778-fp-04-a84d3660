@@ -706,6 +706,36 @@ async def test_a_log_batch_naming_another_host_is_refused_403(
     assert stored == 0
 
 
+async def test_a_log_line_the_store_cannot_hold_is_refused_422_and_writes_nothing(
+    client: httpx.AsyncClient,
+    database: _Database,
+) -> None:
+    """A NUL byte in a line's message is ``422`` naming ``message``, not a ``500``.
+
+    ``log_entries.message`` is a UTF-8 ``text`` column and the store writes the line
+    verbatim, so the batch used to reach the driver and fail the ``INSERT`` with
+    ``invalid byte sequence for encoding "UTF8": 0x00`` — an unhandled ``500`` that the
+    agent's reporter spools and retries as long as the line stays in the file
+    (QA-O002-F04-BACKEND-SCHEMA-CHARS). The schema refuses the line at the boundary
+    now, and no row is stored.
+    """
+    payload = _log_batch(database.host_id, database.source_id)
+    payload["lines"][0]["message"] = "qa-nul\x00line"
+
+    response = await client.request(
+        "POST",
+        "/api/v1/agent/logs",
+        json=payload,
+        headers=agent_headers(database.host_id, database.host_token),
+    )
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.validation_error.value
+    assert set(error["details"]["fields"]) == {"message"}
+    assert await _stored_log_lines(database) == 0
+
+
 # --------------------------------------------------------------------------- channel
 #
 # The control channel is driven through ``run_ws_handler``: the real ``agent_channel``

@@ -62,7 +62,7 @@ import type { CSSProperties, ReactElement } from 'react';
 import { ApiRequestError } from '../../api/client';
 import { useDeleteHost, useHosts, useRotateHostToken, useUpdateHost } from '../../api/queries';
 import type { HostSummary } from '../../api/types';
-import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
+import { StatusBadge, hostStatusLabel, hostStatusTone } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { ConfirmDialog } from '../../components/ui/Modal';
@@ -113,10 +113,16 @@ const COLUMN_STATUS = 'Status';
 const COLUMN_AGENT_VERSION = 'Agent version';
 const COLUMN_ACTIONS = 'Actions';
 
-/** Column headers of the three token-metadata columns (plan 0.7.5). */
-const LAST_FOUR_HEADER = 'Token last four';
-const CREATED_HEADER = 'Token created';
-const REVOKED_HEADER = 'Token revoked';
+/**
+ * Column headers of the three token-metadata columns, in the plan 0.7.5 wording
+ * "host tokens (last four, created, revoked)": the host column is already
+ * headed `Host`, so the values need no second qualifier, and the shorter
+ * headers are what leave the widest tier room to show a host name whole (see
+ * `HOST_NAME_CAP` below).
+ */
+const LAST_FOUR_HEADER = 'Last four';
+const CREATED_HEADER = 'Created';
+const REVOKED_HEADER = 'Revoked';
 
 /** Medium-tier headers: the three token columns fold into one named column. */
 const COLUMN_TOKEN = 'Token';
@@ -282,11 +288,29 @@ const ROW_ACTIONS_NOWRAP_STYLE: CSSProperties = {
 /**
  * Upper bounds for the wide tier's bounded cells, composed from the spacing
  * scale (plan 0.6.5): the host name and the agent version beneath it share one
- * 96 px cap (a 120 px column), which keeps the six wide columns — Host 120,
- * Status 97, Token last four 140, Token created 151, Token revoked 151 and
- * Actions 365 — inside the 1032 px region a 1280 px viewport gives the table.
+ * 128 px cap — at most a 152 px column once the cell's padding is counted — the
+ * same bound `AuditPanel` puts on its host column.
+ *
+ * 128 px is what a host name is worth on screen. Plan 0.7.2 allows 1–64
+ * characters of `[a-z0-9-]`, and a 19-character name such as
+ * `qa-auth-failed-host` measures 125.5 px at the body size, so this cap shows
+ * it whole where the old 96 px one cut it at `qa-auth-faile…` and left the rest
+ * in the tooltip; a longer name still truncates here, with its full value in
+ * the tooltip.
+ *
+ * The cap and the three token headers are one decision rather than two.
+ * Widening the cap on its own pushes the six wide columns past the 1032 px
+ * region a 1280 px viewport gives the table: the widest header-driven column is
+ * the one over the token's last four characters, whose `Token last four` header
+ * is 116 px of text, and the shorter `Last four` plan 0.7.5's own wording asks
+ * for is what gives the host column that width back. Measured with the shorter
+ * headers, the six columns fill the region exactly at 1280 (Host 149.5, Status
+ * 114.6, Last four 106.5, Created 140.5, Revoked 140.5, Actions 380.4) and still
+ * fill it at the 1024 px wide-tier floor `useTableDensity.ts` sets (Host 149.5,
+ * Status 114.6, Last four 103.7, Created 139.8, Revoked 139.8, Actions 376.6),
+ * with no horizontal scroll at either width.
  */
-const HOST_NAME_CAP = `calc(${space[8]} + ${space[6]})`;
+const HOST_NAME_CAP = `calc(${space[8]} * 2)`;
 const AGENT_VERSION_CAP = HOST_NAME_CAP;
 
 /**
@@ -608,9 +632,15 @@ function RowActions({
  * Table
  * ========================================================================== */
 
-/** The host's state badge: the label carries the state, the fill carries the tone. */
+/**
+ * The host's state badge: the label carries the state, the fill carries the tone.
+ * The word comes from `hostStatusLabel` so the operator reads the status the way
+ * every other screen spells it and the raw enum token — `auth_failed`, which is
+ * no phrase anyone writes — never reaches the cell or its accessible name
+ * (plan 0.6.2, 0.7.2).
+ */
 function HostStatusBadge({ host }: { host: HostSummary }): ReactElement {
-  return <StatusBadge tone={hostStatusTone(host.status)} label={host.status} />;
+  return <StatusBadge tone={hostStatusTone(host.status)} label={hostStatusLabel(host.status)} />;
 }
 
 /**
@@ -701,10 +731,9 @@ function TokenRevokedCell({ host }: { host: HostSummary }): ReactElement {
  * The columns the host table shows at a density tier:
  *
  * - `wide` (region ≥ 1024 px): six columns — Host (name, then agent version
- *   beneath), Status badge, Token last four, Token created, Token revoked and
- *   Actions. Host names and timestamps stay on one line and the three row
- *   controls share one line, so nothing wraps mid-word or onto a second row at
- *   1280.
+ *   beneath), Status badge, Last four, Created, Revoked and Actions. Host names
+ *   and timestamps stay on one line and the three row controls share one line,
+ *   so nothing wraps mid-word or onto a second row at 1280.
  * - `medium` (≥ 496 px): four columns — Host (name, then version), Status
  *   badge, Token (last four, created and revoked as labelled small lines) and
  *   Actions, which may wrap at this width.

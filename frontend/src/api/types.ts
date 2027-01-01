@@ -758,15 +758,37 @@ export type AlertState = 'pending' | 'firing' | 'acknowledged' | 'resolved';
 /**
  * Email recipients for a rule. Recipients only: no SMTP host, credential or
  * webhook URL can appear here (plan 0.4.7).
+ *
+ * This is the request shape of `POST`/`PATCH /api/v1/alert-rules` and the shape
+ * an admin receives back: only the role that edits the list is given the
+ * addresses.
  */
 export interface ChannelConfig {
   recipients: string[];
 }
 
 /**
+ * The channel configuration a caller below admin receives: the number of
+ * recipients and no address. `channel_config.recipients` is personal data, and
+ * the rules table renders only its count, so `GET /api/v1/alert-rules` and the
+ * `rule` of each `GET /api/v1/alerts` row answer a viewer or an operator with
+ * this shape in place of `ChannelConfig`.
+ */
+export interface ChannelConfigSummary {
+  recipient_count: number;
+}
+
+/**
+ * What a rule carries in `channel_config`: the recipient addresses to an admin,
+ * their count to a caller below admin.
+ */
+export type AlertChannelConfig = ChannelConfig | ChannelConfigSummary;
+
+/**
  * One alert rule (`GET /api/v1/alert-rules`). `target` is `''` for host-level
  * rules and the process name or systemd unit for `process.present` rules;
- * `channel_config` is nullable and holds recipients only.
+ * `channel_config` is nullable, holds recipients only, and is a recipient count
+ * rather than the addresses when the caller is below admin.
  */
 export interface AlertRule {
   id: number;
@@ -779,7 +801,7 @@ export interface AlertRule {
   consecutive_breaches: number;
   severity: AlertSeverity;
   channels: AlertChannel[];
-  channel_config: ChannelConfig | null;
+  channel_config: AlertChannelConfig | null;
   repeat_interval_seconds: number;
   enabled: boolean;
 }

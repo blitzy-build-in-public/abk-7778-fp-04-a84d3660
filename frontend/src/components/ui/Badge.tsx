@@ -4,12 +4,15 @@
  * Every status surface in the dashboard — a host's liveness, an alert's
  * severity, a discovered service's health, a role in the shell header — draws
  * through this module, because colour is reserved for status and a red badge
- * always means something is wrong (AAP 0.7.5). Two consequences shape the code:
+ * always means something is wrong (AAP 0.7.5). Three consequences shape the code:
  *
  * - `hostStatusTone` is the only place the `HostStatus` union becomes a tone,
  *   so nothing else in the tree can hand a status a colour of its own. Its
  *   `switch` is exhaustive over the union, which makes a status added by the
  *   backend a compile error until it has been given a tone (AAP 0.14.1).
+ * - `hostStatusLabel` is its companion for the word: the only place a
+ *   `HostStatus` becomes text an operator reads, so one status reads the same
+ *   wherever the dashboard shows it. It is exhaustive over the union too.
  * - The badge is not an action: it renders one non-interactive `<span>` with
  *   its label as its only text, takes no click handler and never takes focus.
  *   The label carries the meaning to assistive technology, so no `aria-label`
@@ -117,6 +120,52 @@ export function hostStatusTone(status: HostStatus): StatusTone {
       // fails the build instead of falling through to a wrong colour. Returning
       // the value keeps an unrecognised runtime status out of `TONE_STYLES`,
       // which leaves it uncoloured rather than wearing a state it has not earned.
+      const exhaustiveCheck: never = status;
+      return exhaustiveCheck;
+    }
+  }
+}
+
+/**
+ * The word a host's lifecycle or liveness state is shown as (AAP 0.7.2, 0.7.5).
+ *
+ * This is the one place a `HostStatus` becomes text an operator reads, for the
+ * same reason `hostStatusTone` above is the one place it becomes a colour: the
+ * API's value is an internal enum, and every screen that puts it on the glass
+ * has to spell it the same way for one status to read as one thing wherever the
+ * operator meets it. `auth_failed` carries an underscore and is not a phrase
+ * anyone writes, so it is spelled as the sentence it stands for; the other five
+ * are already the word the dashboard uses and come back unchanged.
+ *
+ * The badge renders the result through its own `text-transform: uppercase`, so
+ * the label is written here in sentence case and the raw token never reaches
+ * the screen.
+ *
+ * The `switch` is exhaustive over the union exactly as `hostStatusTone`'s is, so
+ * a status the backend adds fails the build here until it has been given a
+ * label. A value outside the union can only arrive at runtime, from a backend
+ * newer than this bundle: it is returned as it arrived rather than dressed in a
+ * label it has not earned.
+ */
+export function hostStatusLabel(status: HostStatus): string {
+  switch (status) {
+    case 'up':
+      return 'up';
+    case 'degraded':
+      return 'degraded';
+    case 'down':
+      return 'down';
+    case 'pending':
+      return 'pending';
+    case 'auth_failed':
+      return 'Auth failed';
+    case 'disabled':
+      return 'disabled';
+    default: {
+      // `status` is `never` here, so a `HostStatus` member with no case above
+      // fails the build instead of reaching the screen as a raw token. Returning
+      // the value keeps an unrecognised runtime status as the backend wrote it,
+      // which is a true statement about it where a borrowed word would not be.
       const exhaustiveCheck: never = status;
       return exhaustiveCheck;
     }

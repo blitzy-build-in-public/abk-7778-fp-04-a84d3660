@@ -569,8 +569,8 @@ async function waitUntil(assert: () => void, passes = 50, advanceMs = 0): Promis
  * Waits for a deferred chart (`DeferredCharts`) to appear. Its component sits
  * behind a dynamic import, whose resolution needs a real event-loop turn that
  * only a non-zero advance yields — a zero-length `settle()` never gives it one.
- * One millisecond a pass settles the import while leaving the page's 15-second
- * tick and its 15-second poll untouched.
+ * One millisecond a pass settles the import while leaving the page's one-second
+ * display tick and its 15-second poll untouched.
  */
 async function waitForDeferredChart(assert: () => void, passes = 200): Promise<void> {
   await waitUntil(assert, passes, 1);
@@ -1343,6 +1343,34 @@ describe('FleetOverviewPage — recent deployments', () => {
     // only the rows the search left in the table.
     expect(row).toHaveTextContent('web-1');
     expect(row).not.toHaveTextContent(WEB_ID);
+  });
+
+  it('reads a sub-second deployment as <1s from the shared duration policy', async () => {
+    // A run that finished inside its first second: truncating the span to whole
+    // seconds would report 0s for a deployment that demonstrably took time, so
+    // the card reads the `<1s` every other deployments surface shows for it.
+    const subSecondDeployment = deployment({
+      id: 44,
+      started_at: '2026-05-04T10:10:00Z',
+      finished_at: '2026-05-04T10:10:00.676Z',
+    });
+    mountPage(
+      fleetHandlers({
+        rows: TWO_HOST_ROWS,
+        deployments: [subSecondDeployment],
+      }),
+    );
+    await waitForTwoHostTable();
+
+    const table = await waitForTable(DEPLOYMENTS_TABLE_CAPTION);
+    const rows = bodyRows(table);
+    expect(rows).toHaveLength(1);
+    const row = rows[0];
+    if (row === undefined) {
+      throw new Error('the deployments table rendered no body rows');
+    }
+    expect(row).toHaveTextContent('<1s');
+    expect(row).not.toHaveTextContent('0s');
   });
 });
 

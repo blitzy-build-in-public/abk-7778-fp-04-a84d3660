@@ -28,7 +28,7 @@ import { useNavigate } from 'react-router';
 import type { HostLabels, HostStatus, HostSummary, SeriesPoint } from '../../api/types';
 import { Sparkline } from '../../components/charts/DeferredCharts';
 import type { SparklineTone } from '../../components/charts/Sparkline';
-import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
+import { StatusBadge, hostStatusLabel, hostStatusTone } from '../../components/ui/Badge';
 import { Table } from '../../components/ui/Table';
 import type { TableColumn } from '../../components/ui/Table';
 import { useNow } from '../../hooks/useNow';
@@ -169,7 +169,11 @@ const LABELS_STYLE: CSSProperties = {
   overflowWrap: 'break-word',
 };
 
-/** The age and its stale marker share one line and wrap on a narrow column. */
+/**
+ * The age and its stale marker share one row, and on a narrow column what
+ * wraps is the marker alone: the `not reporting` badge moves to a second line
+ * while the age itself stays whole (see `AGE_STYLE`).
+ */
 const AGE_CELL_STYLE: CSSProperties = {
   display: 'inline-flex',
   flexWrap: 'wrap',
@@ -178,9 +182,19 @@ const AGE_CELL_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
-/** Monospace age: digits that do not shift the layout as the seconds tick. */
+/**
+ * Monospace age: digits that do not shift the layout as the seconds tick, and
+ * one line. At 768 px the six-column geometry gives the Last report cell about
+ * 84 px of content box, so `never reported` breaks at its space into a second
+ * 21 px line box and a row whose age is the tallest cell grows to 58 px where
+ * its neighbours are 40 px. With `nowrap` the column's min-content width is
+ * the whole label, the same trade `NAME_STYLE` makes for the host name: the
+ * table widens into `Table`'s own horizontal scroll region rather than
+ * collapsing the age, and only the stale marker beside it may wrap.
+ */
 const AGE_STYLE: CSSProperties = {
   fontFamily: fonts.mono,
+  whiteSpace: 'nowrap',
 };
 
 /** Muted placeholder in the clock column. */
@@ -500,9 +514,10 @@ export function HostTable({ hosts, loading, empty, trends }: HostTableProps): Re
       header: 'Status',
       width: widths.status,
       render: (host) => (
-        // The status word is always the backend's own `status`; the age column
-        // beside it says how fresh it is and never re-derives the state.
-        <StatusBadge tone={hostStatusTone(host.status)} label={host.status} />
+        // The status word is always the backend's own `status`, spelled for the
+        // screen by `hostStatusLabel`; the age column beside it says how fresh
+        // it is and never re-derives the state.
+        <StatusBadge tone={hostStatusTone(host.status)} label={hostStatusLabel(host.status)} />
       ),
     },
     // The Trend column sits between Status and Last report, and only when the

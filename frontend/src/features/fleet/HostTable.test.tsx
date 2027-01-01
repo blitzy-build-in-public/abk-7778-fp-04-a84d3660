@@ -343,3 +343,27 @@ describe('HostTable host name column', () => {
     expect(name.style.whiteSpace).toBe('nowrap');
   });
 });
+
+/**
+ * A pending host that has never reported reads `never reported` in the Last
+ * report column. The six-column geometry gives that cell about 84 px of content
+ * box at 768 px, so without a nowrap declaration the label breaks at its space
+ * into a second line and the row grows to 58 px where its neighbours are 40 px.
+ */
+describe('HostTable last report column', () => {
+  it('keeps the never-reported age on one line', () => {
+    const { container } = renderWithProviders(
+      <HostTable hosts={[{ ...host('a', 0), status: 'pending', last_report_at: null }]} />,
+    );
+    const [row] = bodyRows(container);
+    if (row === undefined) {
+      throw new Error('the table rendered no host row');
+    }
+
+    const age = within(row).getByText('never reported');
+
+    // Read as an inline declaration, the same way the name and alert-count
+    // cases read theirs: jsdom's CSSOM stores the keyword verbatim.
+    expect(age.style.whiteSpace).toBe('nowrap');
+  });
+});

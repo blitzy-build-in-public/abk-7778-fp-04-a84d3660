@@ -72,7 +72,7 @@ import type {
 } from '../../api/types';
 import { FleetBar } from '../../components/charts/DeferredCharts';
 import type { FleetBarRow, FleetBarSpec } from '../../components/charts/FleetBar';
-import { StatusBadge, hostStatusTone } from '../../components/ui/Badge';
+import { StatusBadge, hostStatusLabel, hostStatusTone } from '../../components/ui/Badge';
 import type { StatusTone } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
@@ -83,6 +83,7 @@ import { useStream } from '../../hooks/useStream';
 import { colors, fonts, fontSizes, lineHeight, space } from '../../theme';
 import { AlertActions } from '../alerts/AlertActions';
 import { alertSeverityTone, formatAlertAge } from '../alerts/AlertTable';
+import { formatDeploymentDuration } from '../deployments/format';
 import { FleetSummaryCards } from './FleetSummaryCards';
 import { EMPTY_FLEET_HOST_SCOPE, HostScopeSelector } from './HostScopeSelector';
 import type { FleetHostScope } from './HostScopeSelector';
@@ -184,9 +185,6 @@ const RUNNING_LABEL = 'running';
 /** Stands in for a value the record does not carry. */
 const PLACEHOLDER = '—';
 const SHORT_SHA_LENGTH = 7;
-const MS_PER_SECOND = 1_000;
-const SECONDS_PER_MINUTE = 60;
-const MINUTES_PER_HOUR = 60;
 
 /**
  * One stable empty list for the loading and error renders, so the memos below
@@ -349,36 +347,20 @@ function revisionLabel(deployment: Deployment): string {
   return `${abbreviate(deployment.from_sha)} → ${abbreviate(deployment.to_sha)}`;
 }
 
-/** `42s`, `3m 12s`, `1h 04m` — the same shapes the deployment history uses. */
-function formatDuration(elapsedMs: number): string {
-  const totalSeconds = Math.floor(elapsedMs / MS_PER_SECOND);
-  if (totalSeconds < SECONDS_PER_MINUTE) {
-    return `${totalSeconds}s`;
-  }
-  const totalMinutes = Math.floor(totalSeconds / SECONDS_PER_MINUTE);
-  if (totalMinutes < MINUTES_PER_HOUR) {
-    return `${totalMinutes}m ${totalSeconds % SECONDS_PER_MINUTE}s`;
-  }
-  const hours = Math.floor(totalMinutes / MINUTES_PER_HOUR);
-  const minutes = totalMinutes % MINUTES_PER_HOUR;
-  return `${hours}h ${String(minutes).padStart(2, '0')}m`;
-}
-
 /**
- * The recorded duration of a deployment, or `running` while `finished_at` is
- * absent. A negative span — a clock corrected mid-run — is clamped to zero
- * rather than shown as negative.
+ * The recorded duration of a deployment in the deployments screens' one
+ * duration policy (`formatDeploymentDuration`), so this card cannot describe a
+ * run differently from the output card, the history table or the host
+ * Deployments tab. Only the wording around that value is this card's own:
+ * `running` while `finished_at` is absent, and the placeholder when the policy
+ * has no duration to give — an unparseable timestamp. A negative span, a clock
+ * corrected mid-run, is clamped to zero by that same policy.
  */
 function deploymentDurationLabel(deployment: Deployment): string {
   if (deployment.finished_at === null || deployment.finished_at === '') {
     return RUNNING_LABEL;
   }
-  const startedAt = parseTimestamp(deployment.started_at);
-  const finishedAt = parseTimestamp(deployment.finished_at);
-  if (startedAt === null || finishedAt === null) {
-    return PLACEHOLDER;
-  }
-  return formatDuration(Math.max(0, finishedAt - startedAt));
+  return formatDeploymentDuration(deployment.started_at, deployment.finished_at) ?? PLACEHOLDER;
 }
 
 /** One host's newest sample per consumer family, as the panels read them. */
@@ -652,7 +634,10 @@ function NotReportingCard({ hosts, now }: NotReportingCardProps): ReactElement {
                 <Link to={hostPath(host.id)} style={styles.hostLink}>
                   {host.name}
                 </Link>
-                <StatusBadge tone={hostStatusTone(host.status)} label={host.status} />
+                <StatusBadge
+                  tone={hostStatusTone(host.status)}
+                  label={hostStatusLabel(host.status)}
+                />
                 <span style={styles.age}>{reportAgeLabel(host, now)}</span>
                 {hasClockSkew(host) ? (
                   <StatusBadge

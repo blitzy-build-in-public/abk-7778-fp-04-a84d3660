@@ -32,7 +32,8 @@
  *
  * Styling obeys the design-layer contract (plan 0.6.5): every colour, length
  * and font value below is a `theme.ts` token, and the only literals are
- * structural keywords and grid units (`flex`, `grid`, `repeat`, `minmax`,
+ * structural keywords, grid units and the unitless counts that turn a spacing
+ * token into a track floor (`flex`, `grid`, `repeat`, `minmax`, `max`,
  * `auto-fill`, `1fr`, `100%`, `0`).
  */
 import { useMemo } from 'react';
@@ -147,24 +148,26 @@ const ROOT_STYLE: CSSProperties = {
 };
 
 /**
- * One group of cards: an equal-column grid whose column floor is
- * `space[8] * 4` (256 px), so the cards reflow on a narrow viewport without a
- * media query or a second stylesheet (plan 0.9.2) while every card in a row is
- * the same width rather than content-driven — a wrapping flex row gave the six
- * host cards six different widths and left the last one alone on a full-width
- * line.
+ * One group of cards: an equal-column grid whose column floor is the larger of
+ * `space[8] * 2.5` (160 px — the narrowest card that still holds a status
+ * heading with its badge on its own line) and a sixth of the row after its
+ * five `space[3]` gutters. Six tracks are therefore the cap: once six of them
+ * fit — from a 1220 px viewport up — the six host status cards share one row
+ * and both groups keep the identical tracks while the row fills the content
+ * column; a narrower viewport reflows them without a media query or a second
+ * stylesheet (plan 0.9.2). Tracks are equal rather than content-driven, so an
+ * alert card is as wide as a host card above it and no card is left alone on a
+ * full-width line.
  *
  * `auto-fill`, not `auto-fit`, is deliberate: `auto-fit` collapses the empty
  * tracks of a partly filled row, which would stretch the two alert cards across
- * the whole row and let a lone card occupy a full-width line — the layout this
- * rule exists to prevent. With `auto-fill` both groups keep the same column
- * tracks at every width, so an alert card is as wide as a host card above it.
- * `stretch` gives the cells of a row one height, which keeps the cards' shadows
- * aligned.
+ * the whole row. With `auto-fill` both groups keep the same column tracks at
+ * every width. `stretch` gives the cells of a row one height, which keeps the
+ * cards' shadows aligned.
  */
 const GROUP_STYLE: CSSProperties = {
   display: 'grid',
-  gridTemplateColumns: `repeat(auto-fill, minmax(calc(${space[8]} * 4), 1fr))`,
+  gridTemplateColumns: `repeat(auto-fill, minmax(max(calc(${space[8]} * 2.5), calc((100% - calc(${space[3]} * 5)) / 6)), 1fr))`,
   alignItems: 'stretch',
   gap: space[3],
   minWidth: 0,
@@ -183,7 +186,26 @@ const CARD_CELL_STYLE: CSSProperties = {
   minWidth: 0,
 };
 
+/**
+ * Card body: the badge on its own line under the heading, then the count
+ * block. Every card renders this one structure, so a heading that wraps its
+ * badge can never make one card taller than its neighbours.
+ *
+ * `alignItems: flex-start` keeps the badge its own width. A column flex box
+ * stretches its children across the cross axis by default, and `StatusBadge`
+ * is an inline-flex pill sized to its label: without this the badge would be
+ * drawn as a full-width bar, a shape it wears on no other surface.
+ */
 const BODY_STYLE: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'flex-start',
+  gap: space[2],
+  minWidth: 0,
+};
+
+/** The count and its qualifier, with the optional second line beneath them. */
+const COUNT_BLOCK_STYLE: CSSProperties = {
   display: 'flex',
   flexDirection: 'column',
   gap: space[1],
@@ -284,17 +306,20 @@ interface SummaryCardProps {
   /** Optional muted line beneath the count, e.g. `1 acknowledged`. */
   secondary?: string;
   /**
-   * Badge for the card, placed in the header's actions slot so it sits beside
-   * the heading instead of competing with the number.
+   * Badge for the card, rendered on its own line beneath the heading rather
+   * than in the header's actions slot: every card then has one structure, so
+   * all six status cards — and both alert cards — keep the same height with
+   * their counts on one baseline however narrow the track gets.
    */
   badge: ReactElement;
 }
 
 /**
- * One count card: heading and badge in the header, the number and its qualifier
- * in the body, and an optional muted second line. `Card` renders the heading as
- * a real `<h2>` and names the section with it, so heading navigation reaches
- * every card.
+ * One count card: the heading, then the badge on its own line inside the card
+ * body, the number and its qualifier, and an optional muted second line. `Card`
+ * renders the heading as a real `<h2>` and names the section with it, so
+ * heading navigation reaches every card; the badge stays inside the card and
+ * carries the status tone from `hostStatusTone`.
  *
  * The count carries no `aria-label`: the heading immediately above it already
  * names the population ("down"), and the qualifier beside it states the
@@ -304,13 +329,16 @@ interface SummaryCardProps {
 function SummaryCard({ title, count, caption, secondary, badge }: SummaryCardProps): ReactElement {
   return (
     <div style={CARD_CELL_STYLE}>
-      <Card title={title} actions={badge}>
+      <Card title={title}>
         <div style={BODY_STYLE}>
-          <p style={COUNT_ROW_STYLE}>
-            <span style={COUNT_STYLE}>{count}</span>
-            <span style={CAPTION_STYLE}>{caption}</span>
-          </p>
-          {secondary === undefined ? null : <p style={SECONDARY_STYLE}>{secondary}</p>}
+          {badge}
+          <div style={COUNT_BLOCK_STYLE}>
+            <p style={COUNT_ROW_STYLE}>
+              <span style={COUNT_STYLE}>{count}</span>
+              <span style={CAPTION_STYLE}>{caption}</span>
+            </p>
+            {secondary === undefined ? null : <p style={SECONDARY_STYLE}>{secondary}</p>}
+          </div>
         </div>
       </Card>
     </div>

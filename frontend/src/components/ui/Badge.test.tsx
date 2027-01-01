@@ -16,7 +16,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { HostStatus } from '../../api/types';
 import { colors, fonts, fontSizes, lineHeight, radii, space } from '../../theme';
-import { StatusBadge, hostStatusTone } from './Badge';
+import { StatusBadge, hostStatusLabel, hostStatusTone } from './Badge';
 import type { StatusTone } from './Badge';
 
 /** Every tone the primitive claims, so a new one cannot skip the fill assertions. */
@@ -155,6 +155,31 @@ describe('hostStatusTone', () => {
     for (const status of statuses) {
       expect(TONES, `tone for ${status}`).toContain(hostStatusTone(status));
     }
+  });
+});
+
+describe('hostStatusLabel', () => {
+  it('maps every HostStatus to the word the operator reads', () => {
+    const expected: Record<HostStatus, string> = {
+      pending: 'pending',
+      up: 'up',
+      degraded: 'degraded',
+      down: 'down',
+      auth_failed: 'Auth failed',
+      disabled: 'disabled',
+    };
+
+    for (const [status, label] of Object.entries(expected) as [HostStatus, string][]) {
+      expect(hostStatusLabel(status), `label of ${status}`).toBe(label);
+    }
+  });
+
+  it('returns a status outside the union as it arrived rather than inventing a word', () => {
+    // Only a backend newer than this bundle can hand over one of these, so the
+    // union type cannot express it at the call site.
+    const fromNewerBackend = 'paused' as unknown as HostStatus;
+
+    expect(hostStatusLabel(fromNewerBackend)).toBe('paused');
   });
 });
 

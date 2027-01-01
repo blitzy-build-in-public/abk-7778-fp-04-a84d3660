@@ -1197,4 +1197,61 @@ describe('planLabelPlacements', () => {
       }
     },
   );
+
+  /**
+   * The first paint of a snapshot has no laid-out positions yet, so every node
+   * sits on the origin and every label stacks on one anchor. Six names is the
+   * depth at which the sixth is pushed above the fifth, and clearing a blocker
+   * by arithmetic can round the recomputed block one ulp back inside it — the
+   * displacement that clears it then repeats unchanged for ever and the tab
+   * stops responding. Every label must still be placed, and pass the same
+   * geometry checks as the cases above.
+   */
+  it('places every name in a six-node stack on the origin without spinning on a blocker it cleared', () => {
+    const labels = [
+      'sim-host-a',
+      'sim-host-b',
+      'sim-host-c',
+      'sim-host-d',
+      'sim-host-e',
+      'sim-host-f',
+    ].map((name) => labelLayout(name, 'host', name, 0, 0, null));
+
+    const placements = planLabelPlacements(labels, measureHalfEm, 1, null);
+
+    expect(placements.size, 'every name is placed').toBe(labels.length);
+    const boxes: { id: string; box: ReturnType<typeof placedBox> }[] = [];
+    for (const label of labels) {
+      const placement = placements.get(label.id);
+      if (placement === undefined) {
+        throw new Error(`expected a placement for ${label.id}, got none`);
+      }
+      const box = placedBox(label, placement, 1);
+      for (const shape of labels) {
+        expect(
+          reachesShape(box, shape, 1),
+          `${label.id}'s label box overlaps the shape of ${shape.id}`,
+        ).toBe(false);
+      }
+      for (const placed of boxes) {
+        expect(collide(box, placed.box), `${label.id}'s label box overlaps ${placed.id}'s`).toBe(
+          false,
+        );
+      }
+      boxes.push({ id: label.id, box });
+    }
+    // Four names stack below the origin, the fifth moves above it, and the sixth
+    // lands past the fifth rather than back on it.
+    expect(labels.map((label) => placements.get(label.id)?.side)).toEqual([
+      'below',
+      'below',
+      'below',
+      'below',
+      'above',
+      'above',
+    ]);
+    expect(placements.get('sim-host-f')?.shiftPx).toBeGreaterThan(
+      NAME_LINE_PX + LABEL_CLEARANCE_PX,
+    );
+  });
 });

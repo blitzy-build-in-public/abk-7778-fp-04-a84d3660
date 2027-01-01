@@ -259,6 +259,17 @@ const LABEL_CLEARANCE_PX = spacePx[1];
  * zooming in separates the nodes again.
  */
 const LABEL_MAX_SHIFT_PX = (NAME_LINE_PX + PORT_LINE_PX + LABEL_CLEARANCE_PX) * 2;
+/**
+ * The least a placement pass moves a label block further from its natural
+ * anchor, in screen px: an eighth of the clearance between two blocks. Clearing
+ * a blocker by arithmetic can round the recomputed block back onto that same
+ * blocker — `blocker.top - clearance - height` plus the height and the clearance
+ * again can land an ulp inside `blocker.top` — so a pass that moved only by that
+ * arithmetic could sit at one displacement for ever (see `placeBox`). A step
+ * this size makes every pass progress and bounds the passes by the shift
+ * budget. It is a numerical guard, not a distance anything is drawn at.
+ */
+const LABEL_MIN_SHIFT_STEP_PX = spacePx[1] / 8;
 
 /** Edge geometry: a thin line, thicker for a link that carries several connections. */
 const LINK_WIDTH = 1;
@@ -973,14 +984,21 @@ function frameBounds(
  * `naturalTop` is the block's top at zero displacement on `side`, so on the
  * `above` side the caller passes the anchor's bottom minus the block's height.
  * Each collision with a placed block moves the block to just beyond that block
- * plus the clearance — a tight stack rather than a coarse grid — which strictly
- * increases the distance from the natural anchor, so the loop terminates. A
- * block that overlaps a node shape is rejected outright rather than pushed
- * past it: a label drawn across another node's shape reads as that node's own
- * name, so the caller tries the other side instead. A block outside the frame
- * is rejected too and for the same reason: displacement only moves a block
- * further from its node, so one that starts past an edge can never be brought
- * back inside, and a name cut off by the canvas edge is no label at all.
+ * plus the clearance — a tight stack rather than a coarse grid. The pass walks
+ * outward from the natural anchor and never returns to a displacement it has
+ * already tried: clearing a blocker by arithmetic can round the recomputed
+ * block back onto that same blocker, and the pass would then find it at that
+ * same displacement for ever and hang the frame — every node sits on the origin
+ * on the first paint, which stacks every label on one anchor and reaches this
+ * case. Each pass therefore advances the displacement by at least
+ * `LABEL_MIN_SHIFT_STEP_PX`, which guarantees progress and bounds the passes by
+ * the shift budget. A block that overlaps a node shape is rejected outright
+ * rather than pushed past it: a label drawn across another node's shape reads
+ * as that node's own name, so the caller tries the other side instead. A block
+ * outside the frame is rejected too and for the same reason: displacement only
+ * moves a block further from its node, so one that starts past an edge can
+ * never be brought back inside, and a name cut off by the canvas edge is no
+ * label at all.
  */
 function placeBox(
   left: number,
@@ -992,8 +1010,9 @@ function placeBox(
   shapes: readonly ShapeObstacle[],
   bounds: LabelBounds | null,
 ): ScreenBox | null {
-  let top = naturalTop;
+  let shiftPx = 0;
   for (;;) {
+    const top = side === 'below' ? naturalTop + shiftPx : naturalTop - shiftPx;
     const box: ScreenBox = { left, right, top, bottom: top + heightPx };
     if (!boxWithinBounds(box, bounds)) {
       return null;
@@ -1001,18 +1020,20 @@ function placeBox(
     if (shapes.some((shape) => boxReachesShape(box, shape))) {
       return null;
     }
-    const displacedPx = side === 'below' ? top - naturalTop : naturalTop - top;
-    if (displacedPx > LABEL_MAX_SHIFT_PX) {
+    if (shiftPx > LABEL_MAX_SHIFT_PX) {
       return null;
     }
     const blocker = placed.find((block) => boxesCollide(box, block));
     if (blocker === undefined) {
       return box;
     }
-    top =
+    // The displacement that puts the block one clearance past the blocker, in
+    // the direction this side moves: down for `below`, up for `above`.
+    const clearingPx =
       side === 'below'
-        ? blocker.bottom + LABEL_CLEARANCE_PX
-        : blocker.top - LABEL_CLEARANCE_PX - heightPx;
+        ? blocker.bottom + LABEL_CLEARANCE_PX - naturalTop
+        : naturalTop - (blocker.top - LABEL_CLEARANCE_PX - heightPx);
+    shiftPx = Math.max(shiftPx + LABEL_MIN_SHIFT_STEP_PX, clearingPx);
   }
 }
 

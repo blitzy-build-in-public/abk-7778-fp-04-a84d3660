@@ -754,8 +754,12 @@ stack up and reproducing the acceptance suite are in
 1. Mint the new token: the host tokens panel on the admin-only Settings screen, or
    `POST $API/api/v1/hosts/{id}/token` as an `admin`. The plaintext is returned once and is
    never readable again.
-2. Write it to `/etc/fleetview/agent.token` on the host at mode `0600` and restart the
-   agent. The file, its owner and the restart are in [docs/agent.md](agent.md).
+2. Write it into the host's `/etc/fleetview/agent.token` at mode `0600`, owned by
+   `fleetview`, then bring the agent back:
+   `systemctl reset-failed fleetview-agent && systemctl start fleetview-agent`. The agent
+   exited 1 on the refused token, so its crash loop has normally reached the unit's start
+   limit — 5 starts in 60 s — which a plain `systemctl restart` cannot pass until the
+   minute has elapsed. The file, its owner and the restart are in [docs/agent.md](agent.md).
 3. The old token stops working at the next request. A host left presenting it answers
    `401`, and five consecutive rejections revoke the token again and mark the host
    `auth_failed`.
@@ -973,8 +977,12 @@ fallback of its own, so the value shown is the one `.env.example` ships for the 
   envelope sender alone, and a health `detail` names a reason rather than a DSN, URL or
   token.
 - The log redaction filter strips authorization headers, bearer tokens, DSN credentials,
-  stream tickets and webhook URLs, so a pasted log line is safe; a configured secret value
-  is replaced wherever it appears in a log record.
+  stream tickets, webhook URLs and `Cookie` and `Set-Cookie` header values — the header
+  name stays readable and the value becomes `***` — so a pasted log line is safe. A
+  configured secret value of four characters or more is replaced wherever it appears in a
+  log record; a shorter one is left alone so that a common word is not rewritten to `***`.
+  uvicorn's access line omits the query string and carries the request path alone; a
+  WebSocket handshake line keeps its query string, with the `ticket=` value masked.
 - The operator's own rule: never paste a webhook URL, an agent token or a password into a
   ticket, a chat message or a screenshot. If an agent token is exposed, rotate it
   (`### Rotate an agent token`). If the pepper or the JWT signing key is exposed, change it

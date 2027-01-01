@@ -302,8 +302,9 @@ skips its compose steps where the runner has none.
   old token at the next request.
 - No secret is returned by any API response and none is compiled into the browser bundle:
   `GET /api/v1/settings/channels` reports `enabled` flags and the envelope sender only, and
-  the log redaction filter strips authorization headers, bearer tokens, DSN credentials and
-  webhook URLs from every log record.
+  the log redaction filter strips authorization headers, bearer tokens, DSN credentials,
+  stream tickets, webhook URLs and `Cookie` and `Set-Cookie` header values from every log
+  record; uvicorn's access line omits the query string and carries the request path alone.
 - Every privileged host action — container start, stop, restart and pull, deploy, rollback
   and terminal sessions — is audited in `host_actions` with the acting user, host, action,
   arguments digest, result and duration; no keystroke is recorded.
